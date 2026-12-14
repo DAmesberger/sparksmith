@@ -103,8 +103,11 @@ pub fn render(
         layer_decls.push(LayerDecl::new(&name, "SIGNAL", side, None));
         if let Some(d) = project.stackup.dielectrics.get(idx) {
             let func = match d.kind {
-                DielectricKind::Core => "DIELCORE",
+                DielectricKind::Core | DielectricKind::FlexCore => "DIELCORE",
                 DielectricKind::Prepreg => "DIELPREG",
+                DielectricKind::Coverlay => "COVERLAY",
+                DielectricKind::Adhesive => "DIELADHV",
+                DielectricKind::Stiffener => "OTHER",
             };
             layer_decls.push(LayerDecl::new(
                 &format!("DIELECTRIC_{}", idx + 1),
@@ -337,8 +340,8 @@ impl<'a> IpcBoard<'a> {
                 .iter()
                 .map(|i| (i.id, i.designator.clone()))
                 .collect(),
-            mask_expansion: rules.mask.expansion,
-            paste_reduction: rules.paste.reduction,
+            mask_expansion: rules.mask.expansion_nm.to_mm_f64(),
+            paste_reduction: rules.paste.reduction_nm.to_mm_f64(),
         }
     }
 
@@ -512,13 +515,13 @@ fn write_stackup(
         let _ = writeln!(
             xml,
             "          <StackupLayer layerOrGroupRef=\"TOP_MASK\" thickness=\"{}\" tolPlus=\"0.005000\" tolMinus=\"0.005000\" sequence=\"{seq}\" material=\"SOLDERMASK\"/>",
-            fmt_mm(stackup.mask_um / 1000.0),
+            fmt_mm(stackup.mask_nm.to_mm_f64()),
         );
         seq += 1;
     }
     for (idx, layer) in copper_layers.iter().enumerate() {
         let name = copper_layer_name(project, *layer);
-        let um = stackup.copper.get(idx).map_or(35.0, |c| c.thickness_um);
+        let um = stackup.copper.get(idx).map_or(35.0, |c| c.thickness_um());
         let weight = format!("{:.2}oz", um / 35.0);
         let _ = writeln!(
             xml,
@@ -531,12 +534,16 @@ fn write_stackup(
             let mat = match d.kind {
                 DielectricKind::Core => "FR4_CORE",
                 DielectricKind::Prepreg => "FR4_PREPREG",
+                DielectricKind::FlexCore => "POLYIMIDE_CORE",
+                DielectricKind::Coverlay => "COVERLAY",
+                DielectricKind::Adhesive => "ADHESIVE",
+                DielectricKind::Stiffener => "STIFFENER",
             };
             let _ = writeln!(
                 xml,
                 "          <StackupLayer layerOrGroupRef=\"DIELECTRIC_{}\" thickness=\"{}\" tolPlus=\"0.020000\" tolMinus=\"0.020000\" sequence=\"{seq}\" material=\"{mat}\"/>",
                 idx + 1,
-                fmt_mm(d.thickness_mm),
+                fmt_mm(d.thickness_mm()),
             );
             seq += 1;
         }
@@ -545,7 +552,7 @@ fn write_stackup(
         let _ = writeln!(
             xml,
             "          <StackupLayer layerOrGroupRef=\"BOT_MASK\" thickness=\"{}\" tolPlus=\"0.005000\" tolMinus=\"0.005000\" sequence=\"{seq}\" material=\"SOLDERMASK\"/>",
-            fmt_mm(stackup.mask_um / 1000.0),
+            fmt_mm(stackup.mask_nm.to_mm_f64()),
         );
         seq += 1;
     }
@@ -734,9 +741,9 @@ fn write_copper_layer(
         open_set(xml, net_name.as_deref());
         for region in regions.iter() {
             xml.push_str("            <Surface>\n");
-            write_polygon_ring(xml, "              ", "Polygon", &region.outer);
-            for hole in &region.holes {
-                write_polygon_ring(xml, "              ", "Cutout", hole);
+            write_polygon_ring(xml, "              ", "Polygon", &region.outer_mm());
+            for hole in region.holes_mm() {
+                write_polygon_ring(xml, "              ", "Cutout", &hole);
             }
             xml.push_str("            </Surface>\n");
         }
@@ -766,18 +773,20 @@ fn write_copper_layer(
         open_set(xml, Some(&net_name));
         xml.push_str("            <Features>\n");
         for track in tracks {
+            let start = track.start_mm();
+            let end = track.end_mm();
             let _ = writeln!(
                 xml,
                 "              <Line startX=\"{}\" startY=\"{}\" endX=\"{}\" endY=\"{}\">",
-                fmt_mm(track.start[0]),
-                fmt_mm(track.start[1]),
-                fmt_mm(track.end[0]),
-                fmt_mm(track.end[1]),
+                fmt_mm(start[0]),
+                fmt_mm(start[1]),
+                fmt_mm(end[0]),
+                fmt_mm(end[1]),
             );
             let _ = writeln!(
                 xml,
                 "                <LineDesc lineEnd=\"ROUND\" lineWidth=\"{}\"/>",
-                fmt_mm(track.width),
+                fmt_mm(track.width_mm()),
             );
             xml.push_str("              </Line>\n");
         }
@@ -786,25 +795,27 @@ fn write_copper_layer(
     }
 
     // 4. Vias grouped by net
+    let stack = project.stackup.layers();
     let mut vias_by_net: BTreeMap<String, Vec<&crate::model::Via>> = BTreeMap::new();
-    for via in &project.vias {
+    for via in project.vias.iter().filter(|v| v.on(layer, &stack)) {
         let net_name = project.net_name(via.net).to_owned();
         vias_by_net.entry(net_name).or_default().push(via);
     }
     for (net_name, vias) in vias_by_net {
         open_set(xml, Some(&net_name));
         for via in vias {
+            let pos = via.position_mm();
             xml.push_str("            <Pad padstackDefRef=\"VIA\" padUsage=\"VIA\">\n");
             let _ = writeln!(
                 xml,
                 "              <Location x=\"{}\" y=\"{}\"/>",
-                fmt_mm(via.position[0]),
-                fmt_mm(via.position[1]),
+                fmt_mm(pos[0]),
+                fmt_mm(pos[1]),
             );
             let _ = writeln!(
                 xml,
                 "              <Circle diameter=\"{}\"/>",
-                fmt_mm(via.diameter),
+                fmt_mm(via.diameter_mm()),
             );
             xml.push_str("            </Pad>\n");
         }
@@ -866,7 +877,7 @@ fn write_copper_layer(
                 PadShape::Custom { outline } => Some(outline),
                 _ => None,
             };
-            let usage = if pad.pad.kind == PadKind::Smd {
+            let usage = if matches!(pad.pad.kind, PadKind::Smd | PadKind::ExposedThermal) {
                 "TOEPRINT"
             } else {
                 "NONE"
@@ -888,13 +899,19 @@ fn write_mask_layer(xml: &mut String, board: &IpcBoard<'_>, side: Layer, layer_n
         xml_escape(layer_name)
     );
     open_set(xml, None);
-    for via in project.vias.iter().filter(|v| !v.tented) {
+    let stack = project.stackup.layers();
+    for via in project
+        .vias
+        .iter()
+        .filter(|v| !v.is_tented_on(side) && v.on(CopperLayer::from(side), &stack))
+    {
+        let pos = via.position_mm();
         xml.push_str("            <Pad padstackDefRef=\"MASK_VIA\">\n");
         let _ = writeln!(
             xml,
             "              <Location x=\"{}\" y=\"{}\"/>",
-            fmt_mm(via.position[0]),
-            fmt_mm(via.position[1]),
+            fmt_mm(pos[0]),
+            fmt_mm(pos[1]),
         );
         let _ = writeln!(
             xml,
@@ -905,16 +922,17 @@ fn write_mask_layer(xml: &mut String, board: &IpcBoard<'_>, side: Layer, layer_n
     }
     for hole in &project.board().holes {
         let size = if hole.plated {
-            hole.pad_diameter.unwrap_or(hole.drill)
+            hole.pad_diameter_mm().unwrap_or_else(|| hole.drill_mm())
         } else {
-            hole.drill
+            hole.drill_mm()
         };
+        let at = hole.at_mm();
         xml.push_str("            <Pad padstackDefRef=\"MASK_HOLE\">\n");
         let _ = writeln!(
             xml,
             "              <Location x=\"{}\" y=\"{}\"/>",
-            fmt_mm(hole.at[0]),
-            fmt_mm(hole.at[1]),
+            fmt_mm(at[0]),
+            fmt_mm(at[1]),
         );
         let _ = writeln!(
             xml,
@@ -950,7 +968,9 @@ fn paste_pieces(board: &IpcBoard<'_>, pad: &PlacedPad) -> Vec<OffsetPiece> {
     let shrink = |by: f64| pad.pad.shape.offset_pieces(-by, CHECK_CHORD_MM);
     match &pad.pad.paste {
         PasteRule::Inherit => match pad.pad.kind {
-            PadKind::Smd | PadKind::Mechanical if pad.pad.hole.is_none() => {
+            PadKind::Smd | PadKind::ExposedThermal | PadKind::Mechanical
+                if pad.pad.hole.is_none() =>
+            {
                 shrink(board.paste_reduction)
             }
             _ => Vec::new(),

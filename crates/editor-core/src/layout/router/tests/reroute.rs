@@ -11,23 +11,27 @@ use crate::model::fill::{KeepoutLayers, KeepoutRules, KeepoutSpec};
 type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> Outline {
+    let pt = |p: Point| crate::units::PointNm::from_mm_f64_rounded(p).unwrap_or_default();
     Outline {
-        start: [x0, y0],
+        start: pt([x0, y0]),
         segments: vec![
-            Segment::Line { to: [x1, y0] },
-            Segment::Line { to: [x1, y1] },
-            Segment::Line { to: [x0, y1] },
-            Segment::Line { to: [x0, y0] },
+            Segment::Line { to: pt([x1, y0]) },
+            Segment::Line { to: pt([x1, y1]) },
+            Segment::Line { to: pt([x0, y1]) },
+            Segment::Line { to: pt([x0, y0]) },
         ],
     }
 }
 
 fn mv(instance: Id, position: [f64; 2]) -> Operation {
-    Operation::Layout(LayoutCommand::Move {
-        instance,
-        position,
-        rotation_deg: 0.0,
-        layer: Layer::Top,
+    Operation::Layout(LayoutCommand::MoveParts {
+        moves: vec![layout::arrange::PartMove {
+            instance,
+            position,
+            rotation_deg: 0.0,
+            layer: Layer::Top,
+        }],
+        copper: None,
     })
 }
 
@@ -90,7 +94,7 @@ fn a_dragged_track_with_no_way_through_is_left_unrouted() -> Fallible {
     engine.apply(engine.revision(), mv(r2, [25.0, 20.0]))?;
     // The move applied; the track that could not follow is gone.
     assert_eq!(
-        engine.project().placement_of(r2).map(|p| p.position),
+        engine.project().placement_of(r2).map(|p| p.position_mm()),
         Some([25.0, 20.0])
     );
     assert!(engine.project().tracks.is_empty());
@@ -133,7 +137,7 @@ fn beside(engine: &Engine, r2: Id, at: Point) -> Fallible<Point> {
         .filter(|p| p.instance == r2)
         .min_by(|a, b| a.position[0].total_cmp(&b.position[0]))
         .ok_or("no pad")?;
-    let part = engine.project().placement_of(r2).ok_or("r2")?.position;
+    let part = engine.project().placement_of(r2).ok_or("r2")?.position_mm();
     let centre = at[0] + 0.3 + 0.1 + pad.size[0] / 2.0;
     Ok([
         part[0] + centre - pad.position[0],
@@ -145,11 +149,15 @@ fn beside(engine: &Engine, r2: Id, at: Point) -> Fallible<Point> {
 /// nothing is reported re-routed or lost, and the gap is a finding.
 fn crowd(engine: &mut Engine, r2: Id, id: Id) -> Fallible {
     let before = engine.project().clone();
-    let at = before.via(id).ok_or("via")?.position;
+    let at = before.via(id).ok_or("via")?.position_mm();
     let to = beside(engine, r2, at)?;
     engine.apply(engine.revision(), mv(r2, to))?;
     let after = engine.project();
-    assert_eq!(after.placement_of(r2).map(|p| p.position), Some(to));
+    let got = after.placement_of(r2).map(|p| p.position_mm());
+    assert!(
+        got.is_some_and(|p| (p[0] - to[0]).abs() <= 1e-6 && (p[1] - to[1]).abs() <= 1e-6),
+        "got {got:?}, expected {to:?}"
+    );
     assert_eq!(after.vias, before.vias, "every via stays");
     assert_eq!(after.tracks, before.tracks, "every track stays");
     assert!(engine.rerouted().is_empty(), "{:?}", engine.rerouted());
@@ -167,7 +175,16 @@ fn a_part_dropped_beside_another_nets_lone_via_keeps_it() -> Fallible {
     for locked in [false, true] {
         let (mut engine, r2) = parts()?;
         let id = add_via(&mut engine, [30.0, 25.0])?;
-        do_(&mut engine, LayoutCommand::SetViaLock { id, locked })?;
+        do_(
+            &mut engine,
+            LayoutCommand::LockObjects {
+                objects: layout::several::Objects {
+                    vias: vec![id],
+                    ..Default::default()
+                },
+                locked,
+            },
+        )?;
         crowd(&mut engine, r2, id)?;
     }
     Ok(())
@@ -256,12 +273,15 @@ fn a_part_dropped_beside_a_stitching_via_keeps_the_pours_joined() -> Fallible {
     let wall = engine.project().vias.last().map(|v| v.id).ok_or("wall")?;
     do_(
         &mut engine,
-        LayoutCommand::SetViaLock {
-            id: wall,
+        LayoutCommand::LockObjects {
+            objects: layout::several::Objects {
+                vias: vec![wall],
+                ..Default::default()
+            },
             locked: true,
         },
     )?;
-    let part = engine.project().placement_of(r2).ok_or("r2")?.position;
+    let part = engine.project().placement_of(r2).ok_or("r2")?.position_mm();
     do_(
         &mut engine,
         LayoutCommand::MoveParts {
@@ -279,7 +299,7 @@ fn a_part_dropped_beside_a_stitching_via_keeps_the_pours_joined() -> Fallible {
         },
     )?;
     assert_eq!(
-        engine.project().via(id).map(|v| v.position),
+        engine.project().via(id).map(|v| v.position_mm()),
         Some([35.3, 25.0])
     );
     Ok(())
@@ -367,8 +387,11 @@ fn a_lost_plane_via_of_the_moved_part_is_reported_unrouted() -> Fallible {
     let wall = add_via(&mut engine, [at[0], 25.2])?;
     do_(
         &mut engine,
-        LayoutCommand::SetViaLock {
-            id: wall,
+        LayoutCommand::LockObjects {
+            objects: layout::several::Objects {
+                vias: vec![wall],
+                ..Default::default()
+            },
             locked: true,
         },
     )?;
@@ -397,7 +420,16 @@ fn locked_wall(engine: &mut Engine, start: Point, end: Point) -> Fallible {
         },
     )?;
     let id = engine.project().tracks.last().map(|t| t.id).ok_or("wall")?;
-    do_(engine, LayoutCommand::SetTrackLock { id, locked: true })
+    do_(
+        engine,
+        LayoutCommand::LockObjects {
+            objects: layout::several::Objects {
+                tracks: vec![id],
+                ..Default::default()
+            },
+            locked: true,
+        },
+    )
 }
 
 fn pad_of(engine: &Engine, part: Id, right: bool) -> Fallible<layout::WorldPad> {
@@ -437,7 +469,7 @@ fn a_carried_stub_in_the_way_stays() -> Fallible {
         .tracks
         .iter()
         .find(|t| t.id == stub)
-        .map(|t| t.end)
+        .map(|t| t.end_mm())
         .ok_or("the stub is gone")?;
     assert!(close(at, [x + 3.0, y + 15.0]), "{at:?}");
     assert!(!violations(engine.project()).is_empty());
@@ -561,7 +593,7 @@ fn a_shoved_via_stays_in_its_pour() -> Fallible {
         &request(B, [25.0, 19.6], [35.0, 19.6], RouteMode::Shove),
     );
     commit(&mut p, &plan)?;
-    let y = p.via(v).ok_or("via")?.position[1];
+    let y = p.via(v).ok_or("via")?.position_mm()[1];
     assert!((18.0..=20.22).contains(&y), "shoved out to {y}");
     Ok(())
 }
@@ -705,7 +737,7 @@ fn a_shoved_chain_stays_in_the_pour_its_middle_crosses() -> Fallible {
         .tracks
         .iter()
         .filter(|t| t.net == A)
-        .map(|t| (t.start, t.end))
+        .map(|t| (t.start_mm(), t.end_mm()))
         .collect();
     let met = crate::layout::connectivity::pours_met(&p, A, Top, &lines);
     assert_eq!(met.len(), 1, "{lines:?}");
@@ -752,7 +784,7 @@ fn with_cutout(p: &mut Project, outline: Outline) {
         },
         solved,
         current: true,
-        outline_fit: 0.01,
+        outline_fit_nm: crate::units::Nm::from_mm_f64_rounded(0.01).unwrap_or_default(),
         fault: None,
         idle: Vec::new(),
     }));
@@ -781,11 +813,14 @@ fn moved_past(
     let mut after = before.clone();
     apply(
         &mut after,
-        LayoutCommand::Move {
-            instance: r2,
-            position: [25.0, 30.0],
-            rotation_deg: 0.0,
-            layer: Layer::Top,
+        LayoutCommand::MoveParts {
+            moves: vec![layout::arrange::PartMove {
+                instance: r2,
+                position: [25.0, 30.0],
+                rotation_deg: 0.0,
+                layer: Layer::Top,
+            }],
+            copper: None,
         },
     )?;
     let report = layout::dimensions::carry(&before, &mut after, &graph, &[r2], None)?;
@@ -840,11 +875,14 @@ fn copper_kept_over_a_cutout_refuses_the_move() -> Fallible {
     let move_r2 = |p: &mut Project, at| {
         apply(
             p,
-            LayoutCommand::Move {
-                instance: r2,
-                position: at,
-                rotation_deg: 0.0,
-                layer: Layer::Top,
+            LayoutCommand::MoveParts {
+                moves: vec![layout::arrange::PartMove {
+                    instance: r2,
+                    position: at,
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             },
         )
     };
@@ -896,7 +934,8 @@ fn copper_kept_over_a_cutout_refuses_the_move() -> Fallible {
     // The track dragged there as loose copper, no part with it.
     let mut lone = before.clone();
     for t in lone.tracks.iter_mut().filter(|t| t.id == stub) {
-        (t.start, t.end) = ([x + 1.0, 35.0], [x + 4.0, 35.0]);
+        t.start = crate::units::PointNm::from_mm_f64_rounded([x + 1.0, 35.0])?;
+        t.end = crate::units::PointNm::from_mm_f64_rounded([x + 4.0, 35.0])?;
     }
     let graph = CopperGraph::of(&lone);
     let mut after = lone.clone();

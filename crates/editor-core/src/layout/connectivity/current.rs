@@ -62,7 +62,7 @@ fn section(
         .stackup
         .copper
         .get(project.stackup.index(bridge.layer)?)?;
-    Some(low * foil.thickness_um / 1000.0)
+    Some(low * foil.thickness_um() / 1000.0)
 }
 
 impl CopperGraph {

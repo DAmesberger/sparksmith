@@ -276,17 +276,35 @@ impl Area {
 
     pub(crate) fn of_outline(outline: &Outline) -> Self {
         let mut edges = Vec::new();
-        let mut a = outline.start;
+        let mut a_nm = outline.start;
         for s in &outline.segments {
-            let b = s.to();
+            let b_nm = s.to();
+            let a = a_nm.to_mm_f64();
+            let b = b_nm.to_mm_f64();
             match *s {
-                _ if len(sub(a, b)) < 1e-12 => {}
-                Segment::Arc { bulge, .. } if bulge.abs() > 1e-12 => {
-                    edges.push(Edge::of_bulge(a, b, bulge));
+                Segment::Arc(arc_nm) if a_nm == b_nm => {
+                    // Full circle split into two semicircles.
+                    let c = arc_nm.centre.to_mm_f64();
+                    let opp = [2.0 * c[0] - a[0], 2.0 * c[1] - a[1]];
+                    let sign = match arc_nm.direction {
+                        crate::units::ArcDirection::CounterClockwise => 1.0,
+                        crate::units::ArcDirection::Clockwise => -1.0,
+                    };
+                    edges.push(Edge::of_bulge(a, opp, sign));
+                    edges.push(Edge::of_bulge(opp, a, sign));
                 }
-                _ => edges.push(Edge::Line { a, b }),
+                _ if len(sub(a, b)) < 1e-12 => {}
+                Segment::Arc(arc_nm) => {
+                    let bulge = arc_nm.to_bulge(a_nm);
+                    if bulge.abs() > 1e-12 {
+                        edges.push(Edge::of_bulge(a, b, bulge));
+                    } else {
+                        edges.push(Edge::Line { a, b });
+                    }
+                }
+                Segment::Line { .. } => edges.push(Edge::Line { a, b }),
             }
-            a = b;
+            a_nm = b_nm;
         }
         Self::new(edges)
     }
@@ -549,8 +567,8 @@ impl Frame {
     /// rotation.
     fn of(placement: &Placement, footprint: &FootprintDefinition, pad: &Pad) -> Self {
         Self {
-            position: placement.position,
-            rotation: placement.rotation_deg,
+            position: placement.position_mm(),
+            rotation: placement.rotation_deg(),
             bottom: placement.layer == Layer::Bottom,
             datum: footprint.datum.offset.to_mm_f64(),
             datum_turn: footprint.datum.rotation_mdeg.to_degrees_f64(),
@@ -562,8 +580,8 @@ impl Frame {
     /// The frame of a footprint's own drawings: no pad of its own.
     pub(crate) fn of_part(placement: &Placement, footprint: &FootprintDefinition) -> Self {
         Self {
-            position: placement.position,
-            rotation: placement.rotation_deg,
+            position: placement.position_mm(),
+            rotation: placement.rotation_deg(),
             bottom: placement.layer == Layer::Bottom,
             datum: footprint.datum.offset.to_mm_f64(),
             datum_turn: footprint.datum.rotation_mdeg.to_degrees_f64(),
@@ -721,7 +739,7 @@ pub(crate) fn has_copper(pad: &DesignPad, layer: CopperLayer) -> bool {
     match pad.pad.kind {
         PadKind::PlatedThrough => true,
         PadKind::NonPlatedHole => false,
-        PadKind::Smd | PadKind::Fiducial | PadKind::Mechanical => {
+        PadKind::Smd | PadKind::ExposedThermal | PadKind::Fiducial | PadKind::Mechanical => {
             layer
                 == match pad.layer {
                     Layer::Top => CopperLayer::Top,
@@ -737,9 +755,9 @@ pub(crate) fn copper(project: &Project, layer: CopperLayer) -> Vec<Prim> {
     let mut out = Vec::new();
     for fill in project.fills.iter().filter(|f| f.layer == layer) {
         for region in fill.computed.iter().flat_map(|c| &c.regions) {
-            let mut area = Area::of_ring(&region.outer);
-            for hole in &region.holes {
-                area.edges.extend(Area::of_ring(hole).edges);
+            let mut area = Area::of_ring(&region.outer_mm());
+            for hole in region.holes_mm() {
+                area.edges.extend(Area::of_ring(&hole).edges);
             }
             let area = area.filed();
             out.push(Prim::new(area, Frame::still([0.0; 2]), 0.0, "a fill"));
@@ -757,9 +775,11 @@ pub(crate) fn copper_but_fills(project: &Project, layer: CopperLayer) -> Vec<Pri
     }
     out.extend(bridges(project, layer));
     for t in project.tracks.iter().filter(|t| t.layer == layer) {
+        let start = t.start_mm();
+        let end = t.end_mm();
         out.push(Prim::new(
-            Area::capsule([0.0; 2], sub(t.end, t.start), t.width / 2.0),
-            Frame::still(t.start),
+            Area::capsule([0.0; 2], sub(end, start), t.width_mm() / 2.0),
+            Frame::still(start),
             0.0,
             "a track",
         ));
@@ -767,17 +787,17 @@ pub(crate) fn copper_but_fills(project: &Project, layer: CopperLayer) -> Vec<Pri
     let stack = project.stackup.layers();
     for v in project.vias.iter().filter(|v| v.on(layer, &stack)) {
         out.push(Prim::new(
-            Area::disc([0.0; 2], v.diameter / 2.0),
-            Frame::still(v.position),
+            Area::disc([0.0; 2], v.diameter_mm() / 2.0),
+            Frame::still(v.position_mm()),
             0.0,
             "a via",
         ));
     }
     for h in &project.board().holes {
-        if let (true, Some(d)) = (h.plated, h.pad_diameter) {
+        if let (true, Some(d)) = (h.plated, h.pad_diameter_mm()) {
             out.push(Prim::new(
                 Area::disc([0.0; 2], d / 2.0),
-                Frame::still(h.at),
+                Frame::still(h.at_mm()),
                 0.0,
                 "a washer",
             ));
@@ -927,14 +947,14 @@ pub(crate) fn legend(project: &Project, side: Layer) -> Fallible<(Vec<Ink>, Vec<
                     }
                     if text.rotation != Rotation::R0
                         || text.justify != Justify::default()
-                        || placement.rotation_deg != 0.0
+                        || placement.rotation_deg() != 0.0
                         || content.contains('\n')
                     {
                         return Err(format!("the oracle reads no turned text (‘{content}’)").into());
                     }
                     let at = frame.to_board(text.at.to_mm_f64());
                     let h = text.height_nm.to_mm_f64();
-                    let pen = (silk.text_stroke_share * h).max(silk.line_width_min);
+                    let pen = (silk.text_stroke_share * h).max(silk.line_width_min_nm.to_mm_f64());
                     inks.extend(letters(&content, at, h, pen / 2.0, side == Layer::Bottom));
                     texts.push(InkText { at, text: content });
                 }
@@ -1055,7 +1075,7 @@ fn drawn(shape: &ShapeNm) -> Fallible<Vec<Edge>> {
 /// board rule's; a tented pad and a tented via open nothing; a through pad
 /// and a bare hole open both sides.
 pub(crate) fn mask(project: &Project, side: Layer) -> Vec<Prim> {
-    let rule = project.rules.effective().mask.expansion;
+    let rule = project.rules.effective().mask.expansion_nm.to_mm_f64();
     let mut out = Vec::new();
     for pad in pads(project) {
         let here = matches!(
@@ -1075,23 +1095,23 @@ pub(crate) fn mask(project: &Project, side: Layer) -> Vec<Prim> {
     for v in project
         .vias
         .iter()
-        .filter(|v| !v.tented && v.on(CopperLayer::from(side), &stack))
+        .filter(|v| !v.is_tented_on(side) && v.on(CopperLayer::from(side), &stack))
     {
         out.push(Prim::new(
-            Area::disc([0.0; 2], v.diameter / 2.0),
-            Frame::still(v.position),
+            Area::disc([0.0; 2], v.diameter_mm() / 2.0),
+            Frame::still(v.position_mm()),
             rule,
             "an open via",
         ));
     }
     for h in &project.board().holes {
-        let size = match (h.plated, h.pad_diameter) {
+        let size = match (h.plated, h.pad_diameter_mm()) {
             (true, Some(d)) => d,
-            _ => h.drill,
+            _ => h.drill_mm(),
         };
         out.push(Prim::new(
             Area::disc([0.0; 2], size / 2.0),
-            Frame::still(h.at),
+            Frame::still(h.at_mm()),
             rule,
             "a mounting hole",
         ));
@@ -1102,7 +1122,7 @@ pub(crate) fn mask(project: &Project, side: Layer) -> Vec<Prim> {
 /// The paste of `side`: a surface pad without a hole shrunk by the board's
 /// reduction, or by its own, or its explicit windows.
 pub(crate) fn paste(project: &Project, side: Layer) -> Fallible<Vec<Prim>> {
-    let rule = project.rules.effective().paste.reduction;
+    let rule = project.rules.effective().paste.reduction_nm.to_mm_f64();
     let terminals: std::collections::BTreeMap<_, _> = crate::layout::placed_pads(project)
         .into_iter()
         .map(|p| ((p.instance, p.pad.id), p.terminal))
@@ -1119,8 +1139,10 @@ pub(crate) fn paste(project: &Project, side: Layer) -> Fallible<Vec<Prim>> {
         let shrunk = |by: f64| Prim::new(land(&pad.pad.shape), pad.frame, -by, &pad.name);
         match &pad.pad.paste {
             PasteRule::Inherit => {
-                if matches!(pad.pad.kind, PadKind::Smd | PadKind::Mechanical)
-                    && pad.pad.hole.is_none()
+                if matches!(
+                    pad.pad.kind,
+                    PadKind::Smd | PadKind::ExposedThermal | PadKind::Mechanical
+                ) && pad.pad.hole.is_none()
                 {
                     out.push(shrunk(rule));
                 }
@@ -1208,10 +1230,11 @@ fn drawn_slot(outline: &Outline) -> Fallible<(Point, Point, f64)> {
 pub(crate) fn holes(project: &Project) -> Fallible<Vec<DesignHole>> {
     let mut out = Vec::new();
     for v in &project.vias {
+        let pos = v.position_mm();
         out.push(DesignHole {
-            from: v.position,
-            to: v.position,
-            width: v.drill,
+            from: pos,
+            to: pos,
+            width: v.drill_mm(),
             plated: true,
             via: true,
             capped: v.fill == crate::model::ViaFill::Capped,
@@ -1264,10 +1287,11 @@ pub(crate) fn holes(project: &Project) -> Fallible<Vec<DesignHole>> {
     }
     let board = project.board();
     for h in &board.holes {
+        let at = h.at_mm();
         out.push(DesignHole {
-            from: h.at,
-            to: h.at,
-            width: h.drill,
+            from: at,
+            to: at,
+            width: h.drill_mm(),
             plated: h.plated,
             via: false,
             capped: false,

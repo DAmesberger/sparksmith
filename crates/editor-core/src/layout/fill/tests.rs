@@ -26,14 +26,26 @@ fn showcase() -> Fallible<Engine> {
     Ok(Engine::from_file(file)?)
 }
 
+fn pt(p: Point) -> crate::units::PointNm {
+    crate::units::PointNm::from_mm_f64_rounded(p).unwrap_or(crate::units::PointNm::ORIGIN)
+}
+
+fn nm(mm: f64) -> crate::units::Nm {
+    crate::units::Nm::from_mm_f64_rounded(mm).unwrap_or(crate::units::Nm::ZERO)
+}
+
+fn deg_a(d: f64) -> crate::units::Angle {
+    crate::units::Angle::from_degrees_f64_rounded(d).unwrap_or(crate::units::Angle::ZERO)
+}
+
 fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Outline {
     Outline {
-        start: [x0, y0],
+        start: pt([x0, y0]),
         segments: vec![
-            Segment::Line { to: [x1, y0] },
-            Segment::Line { to: [x1, y1] },
-            Segment::Line { to: [x0, y1] },
-            Segment::Line { to: [x0, y0] },
+            Segment::Line { to: pt([x1, y0]) },
+            Segment::Line { to: pt([x1, y1]) },
+            Segment::Line { to: pt([x0, y1]) },
+            Segment::Line { to: pt([x0, y0]) },
         ],
     }
 }
@@ -144,14 +156,15 @@ fn via_relief(
     via: &crate::model::Via,
     relief: crate::rules::ThermalRelief,
 ) -> (usize, bool) {
-    let r = via.diameter / 2.0 + relief.gap / 2.0;
+    let r = via.diameter_mm() / 2.0 + relief.gap_mm() / 2.0;
     let n = relief.spoke_count.max(1);
     let step = 360.0 / f64::from(n);
-    let angle = |k: u32| relief.angle_deg + step * f64::from(k);
+    let angle = |k: u32| relief.angle_deg() + step * f64::from(k);
+    let pos = via.position_mm();
     let spokes = (0..n)
-        .filter(|k| copper_towards(f, via.position, r, angle(*k)))
+        .filter(|k| copper_towards(f, pos, r, angle(*k)))
         .count();
-    let gaps = (0..n).all(|k| !copper_towards(f, via.position, r, angle(k) + step / 2.0));
+    let gaps = (0..n).all(|k| !copper_towards(f, pos, r, angle(k) + step / 2.0));
     (spokes, gaps)
 }
 
@@ -170,7 +183,9 @@ fn showcase_with(layer: CopperLayer) -> Fallible<(Engine, Id, Id)> {
 fn edges(fill: &Fill) -> Vec<(Point, Point)> {
     let mut out = Vec::new();
     for r in fill.computed.iter().flat_map(|c| &c.regions) {
-        for ring in std::iter::once(&r.outer).chain(&r.holes) {
+        let outer = r.outer_mm();
+        let holes = r.holes_mm();
+        for ring in std::iter::once(&outer).chain(&holes) {
             for i in 0..ring.len() {
                 out.push((ring[i], ring[(i + 1) % ring.len()]));
             }
@@ -181,9 +196,9 @@ fn edges(fill: &Fill) -> Vec<(Point, Point)> {
 
 fn inside(fill: &Fill, p: Point) -> bool {
     fill.computed.iter().flat_map(|c| &c.regions).any(|r| {
-        crate::geometry::polygon_contains(&r.outer, p)
+        crate::geometry::polygon_contains(&r.outer_mm(), p)
             && !r
-                .holes
+                .holes_mm()
                 .iter()
                 .any(|h| crate::geometry::polygon_contains(h, p))
     })
@@ -216,13 +231,14 @@ fn assert_clear(project: &Project, f: &Fill, rule: impl Fn(CopperObject) -> f64)
     let layers = project.stackup.layers();
     for v in &project.vias {
         if Some(v.net) != f.net && v.on(f.layer, &layers) {
-            let gap = gap_to_segment(f, v.position, v.position) - v.diameter / 2.0;
+            let pos = v.position_mm();
+            let gap = gap_to_segment(f, pos, pos) - v.diameter_mm() / 2.0;
             assert!(gap >= rule(CopperObject::Via) - 1e-6, "via {}: {gap}", v.id);
         }
     }
     for t in &project.tracks {
         if Some(t.net) != f.net && t.layer == f.layer {
-            let gap = gap_to_segment(f, t.start, t.end) - t.width / 2.0;
+            let gap = gap_to_segment(f, t.start_mm(), t.end_mm()) - t.width_mm() / 2.0;
             assert!(
                 gap >= rule(CopperObject::Track) - 1e-6,
                 "track {}: {gap}",
@@ -273,7 +289,7 @@ fn net_class_and_rule_clearances_widen_the_gap() -> Fallible<()> {
         Operation::Rules(RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: "Ground".into(),
-                clearance: Some(0.5),
+                clearance_nm: Some(nm(0.5)),
                 ..Default::default()
             },
         }),
@@ -305,7 +321,7 @@ fn net_class_and_rule_clearances_widen_the_gap() -> Fallible<()> {
                 a: CopperObject::Fill,
                 b: CopperObject::Track,
             },
-            value: RuleValue::Length(0.8),
+            value: RuleValue::Length(nm(0.8)),
         }),
     )?;
     refill(&mut engine)?;
@@ -367,8 +383,8 @@ fn pads_vias_and_tracks_of_the_net_join_the_fill_with_their_connection_style() -
         }
         d
     };
-    let spoke = frame.rotation_deg + t.angle_deg;
-    let at = |deg: f64| copper_towards(f, centre, edge(deg) + t.gap / 2.0, deg);
+    let spoke = frame.rotation_deg + t.angle_deg();
+    let at = |deg: f64| copper_towards(f, centre, edge(deg) + t.gap_mm() / 2.0, deg);
     let spokes = (0..t.spoke_count)
         .filter(|k| at(spoke + 360.0 * f64::from(*k) / f64::from(t.spoke_count)))
         .count();
@@ -395,12 +411,10 @@ fn pads_vias_and_tracks_of_the_net_join_the_fill_with_their_connection_style() -
     };
     edit(&mut engine, edited.clone())?;
     let p = engine.project();
-    assert!(inside(fill(p, id)?, via.position) || via.drill > 0.0);
-    let ring = via.diameter / 2.0 + 0.01;
-    assert!(inside(
-        fill(p, id)?,
-        [via.position[0] + ring, via.position[1]]
-    ));
+    let vpos = via.position_mm();
+    assert!(inside(fill(p, id)?, vpos) || via.drill_mm() > 0.0);
+    let ring = via.diameter_mm() / 2.0 + 0.01;
+    assert!(inside(fill(p, id)?, [vpos[0] + ring, vpos[1]]));
     edited.settings.connections.via = Some(PadConnection::None);
     edit(&mut engine, edited)?;
     let p = engine.project();
@@ -411,7 +425,7 @@ fn pads_vias_and_tracks_of_the_net_join_the_fill_with_their_connection_style() -
             .any(|o| matches!(o, ObjectRef::Via { .. }))
     );
     assert_clear(p, f, |_| 0.2);
-    let gap = gap_to_segment(f, via.position, via.position) - via.diameter / 2.0;
+    let gap = gap_to_segment(f, vpos, vpos) - via.diameter_mm() / 2.0;
     assert!(gap >= 0.2 - 1e-6, "{gap}");
     Ok(())
 }
@@ -493,9 +507,11 @@ fn a_plane_connects_what_its_track_used_to() -> Fallible<()> {
     let via = moved
         .vias
         .iter_mut()
-        .find(|v| v.net == gnd && v.position == [22.7, 18.5])
+        .find(|v| v.net == gnd && v.position_mm() == [22.7, 18.5])
         .ok_or("strap via")?;
-    via.position[0] += 0.02;
+    let mut vp = via.position_mm();
+    vp[0] += 0.02;
+    via.position = pt(vp);
     assert!(super::is_stale(&moved, &moved.fills[moved.fills.len() - 1]));
     assert!(joined_to(&moved, id).is_empty(), "stale joins are dropped");
     assert!(!joined_to(&filled, id).is_empty());
@@ -597,28 +613,44 @@ fn copper_narrower_than_the_minimum_width_is_removed() -> Fallible<()> {
     let gnd = net(&engine, "GND")?;
     // A dumbbell: two pads of copper joined by a 0.15 mm neck.
     let outline = Outline {
-        start: [36.0, 22.0],
+        start: pt([36.0, 22.0]),
         segments: vec![
-            Segment::Line { to: [38.0, 22.0] },
-            Segment::Line { to: [38.0, 24.0] },
-            Segment::Line { to: [40.0, 24.0] },
-            Segment::Line { to: [40.0, 22.0] },
-            Segment::Line { to: [42.0, 22.0] },
-            Segment::Line { to: [42.0, 24.15] },
-            Segment::Line { to: [36.0, 24.15] },
-            Segment::Line { to: [36.0, 22.0] },
+            Segment::Line {
+                to: pt([38.0, 22.0]),
+            },
+            Segment::Line {
+                to: pt([38.0, 24.0]),
+            },
+            Segment::Line {
+                to: pt([40.0, 24.0]),
+            },
+            Segment::Line {
+                to: pt([40.0, 22.0]),
+            },
+            Segment::Line {
+                to: pt([42.0, 22.0]),
+            },
+            Segment::Line {
+                to: pt([42.0, 24.15]),
+            },
+            Segment::Line {
+                to: pt([36.0, 24.15]),
+            },
+            Segment::Line {
+                to: pt([36.0, 22.0]),
+            },
         ],
     };
     let mut s = spec(Some(gnd), CopperLayer::Top, outline);
     s.settings.islands = IslandRemoval::Never;
-    s.settings.width_min = Some(0.1);
+    s.settings.width_min_nm = Some(nm(0.1));
     let id = add(&mut engine, s.clone())?;
     refill(&mut engine)?;
     let thin = fill(engine.project(), id)?.clone();
     assert_eq!(thin.computed.as_ref().map(|c| c.regions.len()), Some(1));
     // A minimum width above the neck splits it into two islands.
     let mut wide = thin.clone();
-    wide.settings.width_min = Some(0.3);
+    wide.settings.width_min_nm = Some(nm(0.3));
     let _ = s;
     edit(&mut engine, wide)?;
     let c = fill(engine.project(), id)?
@@ -661,10 +693,11 @@ fn keepouts_clear_fill_copper_and_flag_tracks() -> Fallible<()> {
     q.tracks.push(crate::model::Track {
         id: track,
         net: gnd,
-        start: [37.0, 25.0],
-        end: [43.0, 25.0],
-        width: 0.3,
+        start: pt([37.0, 25.0]),
+        end: pt([43.0, 25.0]),
+        width_nm: nm(0.3),
         layer: CopperLayer::Bottom,
+        teardrop: None,
         locked: false,
     });
     let findings = layout::checks(&q, &Default::default());
@@ -691,10 +724,11 @@ fn stale_copper_is_checked_for_clearance() -> Fallible<()> {
     p.tracks.push(crate::model::Track {
         id: t,
         net: vcc,
-        start: [40.0, 25.0],
-        end: [42.0, 25.0],
-        width: 0.3,
+        start: pt([40.0, 25.0]),
+        end: pt([42.0, 25.0]),
+        width_nm: nm(0.3),
         layer: CopperLayer::Bottom,
+        teardrop: None,
         locked: false,
     });
     assert!(super::is_stale(&p, fill(&p, id)?));
@@ -735,10 +769,11 @@ fn a_hole_through_stale_copper_is_reported() -> Fallible<()> {
     p.tracks.push(crate::model::Track {
         id: t,
         net: gnd,
-        start: [1.0, 1.0],
-        end: [2.0, 1.0],
-        width: 0.3,
+        start: pt([1.0, 1.0]),
+        end: pt([2.0, 1.0]),
+        width_nm: nm(0.3),
         layer: CopperLayer::Bottom,
+        teardrop: None,
         locked: false,
     });
     assert!(super::is_stale(&p, fill(&p, id)?));
@@ -774,8 +809,8 @@ fn hatched_fills_keep_a_border_and_grid() -> Fallible<()> {
             .iter()
             .flat_map(|c| &c.regions)
             .map(|r| {
-                let mut region = vec![r.outer.clone()];
-                region.extend(r.holes.iter().cloned());
+                let mut region = vec![r.outer_mm()];
+                region.extend(r.holes_mm());
                 super::geom::region_area(&region)
             })
             .sum()
@@ -783,9 +818,9 @@ fn hatched_fills_keep_a_border_and_grid() -> Fallible<()> {
     let full = area(fill(engine.project(), solid)?);
     let mut hatched = fill(engine.project(), solid)?.clone();
     hatched.settings.hatch = Some(Hatch {
-        width: 0.3,
-        gap: 0.7,
-        angle_deg: 45.0,
+        width_nm: nm(0.3),
+        gap_nm: nm(0.7),
+        angle_mdeg: deg_a(45.0),
     });
     edit(&mut engine, hatched)?;
     let h = area(fill(engine.project(), solid)?);
@@ -818,7 +853,7 @@ fn with_solved_board(p: &mut Project, solved: crate::model::board::SolvedBoard) 
         },
         solved,
         current: true,
-        outline_fit: 0.01,
+        outline_fit_nm: nm(0.01),
         fault: None,
         idle: Vec::new(),
     }));
@@ -839,28 +874,26 @@ fn a_fresh_fill_is_never_reported_in_the_keepout_it_was_cut_by() -> Fallible<()>
     for k in 0..80 {
         let h = 60.0 + 0.25 * f64::from(k);
         let mut p = engine.project().clone();
-        p.board_size = [w, h];
+        p.board_size = pt([w, h]);
         let mut solved = SolvedBoard::rectangle(p.board_size);
+        let arc = |from: Point, to: Point| -> Fallible<Segment> {
+            Ok(Segment::Arc(crate::units::ArcNm::from_bulge_mm(
+                from, to, bulge,
+            )?))
+        };
         solved.outer = Outline {
-            start: [0.0, r],
+            start: pt([0.0, r]),
             segments: vec![
-                Segment::Arc {
-                    to: [r, 0.0],
-                    bulge,
+                arc([0.0, r], [r, 0.0])?,
+                Segment::Line {
+                    to: pt([w - r, 0.0]),
                 },
-                Segment::Line { to: [w - r, 0.0] },
-                Segment::Arc { to: [w, r], bulge },
-                Segment::Line { to: [w, h - r] },
-                Segment::Arc {
-                    to: [w - r, h],
-                    bulge,
-                },
-                Segment::Line { to: [r, h] },
-                Segment::Arc {
-                    to: [0.0, h - r],
-                    bulge,
-                },
-                Segment::Line { to: [0.0, r] },
+                arc([w - r, 0.0], [w, r])?,
+                Segment::Line { to: pt([w, h - r]) },
+                arc([w, h - r], [w - r, h])?,
+                Segment::Line { to: pt([r, h]) },
+                arc([r, h], [0.0, h - r])?,
+                Segment::Line { to: pt([0.0, r]) },
             ],
         };
         with_solved_board(&mut p, solved);
@@ -906,10 +939,10 @@ fn cutouts_mounting_holes_and_edge_clearance_shape_the_fill() -> Fallible<()> {
     });
     solved.holes.push(SolvedMountingHole {
         id: BoardFeatureId(2),
-        at: [3.0, 25.0],
-        drill: 3.2,
+        at: pt([3.0, 25.0]),
+        drill_nm: nm(3.2),
         plated: false,
-        pad_diameter: None,
+        pad_diameter_nm: None,
     });
     with_solved_board(&mut p, solved);
     p.rules.overrides.push(crate::rules::RuleOverride {
@@ -917,7 +950,7 @@ fn cutouts_mounting_holes_and_edge_clearance_shape_the_fill() -> Fallible<()> {
             a: CopperObject::Fill,
             b: CopperObject::BoardEdge,
         },
-        value: RuleValue::Length(0.5),
+        value: RuleValue::Length(nm(0.5)),
     });
     let c = super::compute(&p, id)?;
     let mut f = fill(&p, id)?.clone();
@@ -967,16 +1000,16 @@ fn a_fill_keeps_the_plated_hole_clearance_from_a_plated_hole() -> Fallible<()> {
                     a: CopperObject::Fill,
                     b,
                 },
-                value: RuleValue::Length(0.5),
+                value: RuleValue::Length(nm(0.5)),
             });
         }
         let mut solved = SolvedBoard::rectangle(p.board_size);
         solved.holes.push(SolvedMountingHole {
             id: BoardFeatureId(2),
-            at: [3.0, 25.0],
-            drill: 3.2,
+            at: pt([3.0, 25.0]),
+            drill_nm: nm(3.2),
             plated,
-            pad_diameter: None,
+            pad_diameter_nm: None,
         });
         with_solved_board(&mut p, solved);
         let mut f = fill(&p, id)?.clone();
@@ -1016,7 +1049,7 @@ fn the_fill_keeps_the_profile_edge() -> Fallible<()> {
         assert!(edge > 0.0, "{}", profile.id);
         let (engine, id, _) = showcase_with(CopperLayer::Bottom)?;
         let mut p = engine.project().clone();
-        let [w, h] = p.board_size;
+        let [w, h] = p.board_size_mm();
         crate::rules::apply(
             &mut p.rules,
             crate::rules::RulesCommand::set_profile(profile.clone(), false),
@@ -1051,20 +1084,22 @@ fn the_cache_key_ignores_edits_out_of_reach() -> Fallible<()> {
     q.tracks.push(crate::model::Track {
         id: far,
         net: gnd,
-        start: [1.0, 1.0],
-        end: [3.0, 1.0],
-        width: 0.3,
+        start: pt([1.0, 1.0]),
+        end: pt([3.0, 1.0]),
+        width_nm: nm(0.3),
         layer: CopperLayer::Top,
+        teardrop: None,
         locked: false,
     });
     let under = q.allocate()?;
     q.tracks.push(crate::model::Track {
         id: under,
         net: gnd,
-        start: [35.0, 25.0],
-        end: [40.0, 25.0],
-        width: 0.3,
+        start: pt([35.0, 25.0]),
+        end: pt([40.0, 25.0]),
+        width_nm: nm(0.3),
         layer: CopperLayer::Bottom,
+        teardrop: None,
         locked: false,
     });
     assert_eq!(inputs_key(&q, id)?, key);
@@ -1219,7 +1254,7 @@ fn strip_fill(
     let mut s = spec(Some(fixture.gnd), layer, fixture.strip.clone());
     s.settings.connections = connections;
     s.settings.thermal = Some(STRIP_RELIEF);
-    s.settings.width_min = Some(0.1);
+    s.settings.width_min_nm = Some(nm(0.1));
     let id = add(&mut fixture.engine, s)?;
     refill(&mut fixture.engine)?;
     Ok(id)
@@ -1232,10 +1267,10 @@ fn via_joined(project: &Project, fill_id: Id, via: Id) -> bool {
 
 /// The strip fills' relief: four 0.3 mm spokes across a 0.25 mm gap.
 const STRIP_RELIEF: crate::rules::ThermalRelief = crate::rules::ThermalRelief {
-    spoke_width: 0.3,
+    spoke_width_nm: crate::units::Nm::const_new(300_000),
     spoke_count: 4,
-    gap: 0.25,
-    angle_deg: 0.0,
+    gap_nm: crate::units::Nm::const_new(250_000),
+    angle_mdeg: crate::units::Angle::ZERO,
 };
 
 /// The other half of gap 17: a fill can join vias solidly. It leaves no
@@ -1259,7 +1294,8 @@ fn a_fill_can_join_its_vias_solidly() -> Fallible<()> {
     // Solid copper runs up to the via's drill: 0.05 mm off its barrel is
     // copper on the 0.6 mm pad's ring, where a thermal would have a gap.
     let v = p.via(f.beside).ok_or("via")?;
-    let copper_at = [v.position[0], v.position[1] + v.drill / 2.0 + 0.05];
+    let vp = v.position_mm();
+    let copper_at = [vp[0], vp[1] + v.drill_mm() / 2.0 + 0.05];
     assert!(inside(fill(p, id)?, copper_at));
 
     // Per fill: another fill's vias keep their thermals.
@@ -1294,7 +1330,7 @@ fn track_gap(project: &Project, f: &Fill, pick: impl Fn(Id) -> bool) -> f64 {
         .tracks
         .iter()
         .filter(|t| t.layer == f.layer && pick(t.net))
-        .map(|t| gap_to_segment(f, t.start, t.end) - t.width / 2.0)
+        .map(|t| gap_to_segment(f, t.start_mm(), t.end_mm()) - t.width_mm() / 2.0)
         .fold(f64::INFINITY, f64::min)
 }
 
@@ -1321,7 +1357,7 @@ fn a_class_fill_clearance_moves_the_pour_and_nothing_else() -> Fallible<()> {
         Operation::Rules(RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: "USB".into(),
-                fill_clearance: Some(0.5),
+                fill_clearance_nm: Some(nm(0.5)),
                 ..Default::default()
             },
         }),
@@ -1367,7 +1403,7 @@ fn a_large_board_fills_in_seconds() -> Fallible<()> {
         .find(|n| n.name == "VCC")
         .map(|n| n.id)
         .ok_or("vcc")?;
-    project.board_size = [200.0, 200.0];
+    project.board_size = pt([200.0, 200.0]);
     project.placements.clear();
     project.tracks.clear();
     project.vias.clear();
@@ -1377,12 +1413,13 @@ fn a_large_board_fills_in_seconds() -> Fallible<()> {
             project.vias.push(crate::model::Via {
                 id,
                 net: if (i + j) % 2 == 0 { gnd } else { vcc },
-                position: [1.0 + 1.98 * f64::from(i), 1.0 + 1.98 * f64::from(j)],
-                drill: 0.3,
-                diameter: 0.6,
+                position: pt([1.0 + 1.98 * f64::from(i), 1.0 + 1.98 * f64::from(j)]),
+                drill_nm: nm(0.3),
+                diameter_nm: nm(0.6),
                 span: crate::model::ViaSpan::Through,
-                tented: true,
+                tenting: crate::model::ViaTenting::Both,
                 fill: Default::default(),
+                backdrill: None,
                 locked: false,
             });
         }
@@ -1512,7 +1549,7 @@ fn part_and_pad_overrides_change_how_the_fill_joins_a_pad() -> Fallible<()> {
         }
         d
     };
-    let between = frame.rotation_deg + t.angle_deg + 180.0 / f64::from(t.spoke_count);
+    let between = frame.rotation_deg + t.angle_deg() + 180.0 / f64::from(t.spoke_count);
     let copper_at = |engine: &Engine, deg: f64, out: f64| -> Fallible<bool> {
         Ok(copper_towards(
             fill(engine.project(), id)?,
@@ -1522,7 +1559,7 @@ fn part_and_pad_overrides_change_how_the_fill_joins_a_pad() -> Fallible<()> {
         ))
     };
     // The fill's thermal relief: no copper between the spokes.
-    assert!(!copper_at(&engine, between, t.gap / 2.0)?);
+    assert!(!copper_at(&engine, between, t.gap_mm() / 2.0)?);
     let key = inputs_key(engine.project(), id)?;
 
     // The part's override: solid. Copper now meets the pad between spokes,
@@ -1541,7 +1578,7 @@ fn part_and_pad_overrides_change_how_the_fill_joins_a_pad() -> Fallible<()> {
     )?;
     assert_ne!(inputs_key(engine.project(), id)?, key);
     refill(&mut engine)?;
-    assert!(copper_at(&engine, between, t.gap / 2.0)?);
+    assert!(copper_at(&engine, between, t.gap_mm() / 2.0)?);
     assert!(joined_to(engine.project(), id).contains(&ObjectRef::Pad { instance, pad }));
 
     // The pad's own override wins: not joined, cleared at the clearance it
@@ -1563,16 +1600,18 @@ fn part_and_pad_overrides_change_how_the_fill_joins_a_pad() -> Fallible<()> {
     let turned = PadFillOverride {
         connection: Some(PadConnection::Thermal),
         spoke_angle: Some(crate::units::Angle::from_degrees_f64_rounded(
-            t.angle_deg + 45.0,
+            t.angle_deg() + 45.0,
         )?),
-        spoke_width: Some(crate::units::Nm::from_mm_f64_rounded(t.spoke_width * 1.5)?),
+        spoke_width: Some(crate::units::Nm::from_mm_f64_rounded(
+            t.spoke_width_mm() * 1.5,
+        )?),
         ..Default::default()
     };
     set_override(&mut engine, instance, Some(pad), turned)?;
     assert!(joined_to(engine.project(), id).contains(&ObjectRef::Pad { instance, pad }));
-    let spoke = frame.rotation_deg + t.angle_deg + 45.0;
-    assert!(copper_at(&engine, spoke, t.gap / 2.0)?);
-    assert!(!copper_at(&engine, spoke + 45.0, t.gap / 2.0)?);
+    let spoke = frame.rotation_deg + t.angle_deg() + 45.0;
+    assert!(copper_at(&engine, spoke, t.gap_mm() / 2.0)?);
+    assert!(!copper_at(&engine, spoke + 45.0, t.gap_mm() / 2.0)?);
 
     // Empty settings remove the override; out-of-bounds ones are refused.
     let bad = PadFillOverride {
@@ -1600,7 +1639,7 @@ fn part_and_pad_overrides_change_how_the_fill_joins_a_pad() -> Fallible<()> {
         .find(|p| p.instance == instance)
         .ok_or("no placement")?;
     assert!(placement.fill_override.is_empty() && placement.pad_fill_overrides.is_empty());
-    assert!(!copper_at(&engine, between, t.gap / 2.0)?);
+    assert!(!copper_at(&engine, between, t.gap_mm() / 2.0)?);
     Ok(())
 }
 
@@ -1613,9 +1652,9 @@ fn part_and_pad_overrides_change_how_the_fill_joins_a_pad() -> Fallible<()> {
 fn a_spoke_that_reaches_no_copper_is_removed() -> Fallible<()> {
     let mut f = pad_strip()?;
     let v = f.engine.project().via(f.beside).ok_or("via")?.clone();
-    let ring = v.diameter / 2.0 + STRIP_RELIEF.gap;
+    let ring = v.diameter_mm() / 2.0 + STRIP_RELIEF.gap_mm();
     let edge = ring + 0.05;
-    let (x, y) = (v.position[0], v.position[1]);
+    let [x, y] = v.position_mm();
     let mut s = spec(
         Some(f.gnd),
         CopperLayer::Top,
@@ -1627,22 +1666,25 @@ fn a_spoke_that_reaches_no_copper_is_removed() -> Fallible<()> {
         via: Some(PadConnection::Thermal),
     };
     s.settings.thermal = Some(STRIP_RELIEF);
-    s.settings.width_min = Some(0.25);
+    s.settings.width_min_nm = Some(nm(0.25));
     let id = add(&mut f.engine, s)?;
     refill(&mut f.engine)?;
     let p = f.engine.project();
     let fl = fill(p, id)?;
-    let mid = v.diameter / 2.0 + STRIP_RELIEF.gap / 2.0;
+    let mid = v.diameter_mm() / 2.0 + STRIP_RELIEF.gap_mm() / 2.0;
     for deg in [90.0, 270.0] {
-        assert!(copper_towards(fl, v.position, mid, deg), "spoke at {deg}°");
+        assert!(
+            copper_towards(fl, v.position_mm(), mid, deg),
+            "spoke at {deg}°"
+        );
     }
     for deg in [0.0, 180.0] {
         assert!(
-            !copper_towards(fl, v.position, mid, deg),
+            !copper_towards(fl, v.position_mm(), mid, deg),
             "no spoke at {deg}°"
         );
         assert!(
-            !copper_towards(fl, v.position, ring + 0.025, deg),
+            !copper_towards(fl, v.position_mm(), ring + 0.025, deg),
             "no stub at {deg}°"
         );
     }
@@ -1701,7 +1743,7 @@ fn removed_spokes_are_reported_as_information() -> Fallible<()> {
     }
     let center = pad.pad_transform().apply([0.0, 0.0]);
     let y = center[1];
-    let edge = STRIP_RELIEF.gap + 0.05;
+    let edge = STRIP_RELIEF.gap_mm() + 0.05;
     let mut s = spec(
         Some(f.gnd),
         CopperLayer::Top,
@@ -1714,7 +1756,7 @@ fn removed_spokes_are_reported_as_information() -> Fallible<()> {
         via: Some(PadConnection::Solid),
     };
     s.settings.thermal = Some(STRIP_RELIEF);
-    s.settings.width_min = Some(0.25);
+    s.settings.width_min_nm = Some(nm(0.25));
     let id = add(&mut f.engine, s)?;
     refill(&mut f.engine)?;
     let me = ObjectRef::Pad {
@@ -1729,19 +1771,19 @@ fn removed_spokes_are_reported_as_information() -> Fallible<()> {
     let kept = [0.0, 90.0, 180.0, 270.0]
         .into_iter()
         .zip([half[0], half[1], half[0], half[1]])
-        .filter(|(deg, h)| copper_towards(fl, center, h + STRIP_RELIEF.gap / 2.0, *deg))
+        .filter(|(deg, h)| copper_towards(fl, center, h + STRIP_RELIEF.gap_mm() / 2.0, *deg))
         .count();
     // The left and right ones end at the fill's edge.
     assert!(!copper_towards(
         fl,
         center,
-        half[0] + STRIP_RELIEF.gap / 2.0,
+        half[0] + STRIP_RELIEF.gap_mm() / 2.0,
         0.0
     ));
     assert!(!copper_towards(
         fl,
         center,
-        half[0] + STRIP_RELIEF.gap / 2.0,
+        half[0] + STRIP_RELIEF.gap_mm() / 2.0,
         180.0
     ));
     let lost = 4 - u32::try_from(kept)?;
@@ -1836,7 +1878,7 @@ fn removed_spokes_are_reported_as_information() -> Fallible<()> {
 fn the_fill_follows_a_via_clearance_to_the_chord_tolerance() -> Fallible<()> {
     let mut f = pad_strip()?;
     let vcc = net(&f.engine, "VCC")?;
-    let beside = f.engine.project().via(f.beside).ok_or("via")?.position;
+    let beside = f.engine.project().via(f.beside).ok_or("via")?.position_mm();
     // The first free place near the strip's via.
     let (at, other) = [[0.0, 2.0], [0.0, -2.0], [2.0, 0.0], [3.0, 0.0], [0.0, 3.0]]
         .into_iter()
@@ -1855,7 +1897,8 @@ fn the_fill_follows_a_via_clearance_to_the_chord_tolerance() -> Fallible<()> {
     let p = f.engine.project();
     let v = p.via(other).ok_or("via")?;
     let fl = fill(p, id)?;
-    let gap = gap_to_segment(fl, v.position, v.position) - v.diameter / 2.0;
+    let vp = v.position_mm();
+    let gap = gap_to_segment(fl, vp, vp) - v.diameter_mm() / 2.0;
     let rule = 0.2;
     assert!(gap >= rule - 1e-6, "gap {gap}");
     // The chords touch the true circle at their middles: no margin is
@@ -1907,14 +1950,14 @@ fn round_pads_and_vias_take_the_round_pad_spoke_angle() -> Fallible<()> {
             engine.revision(),
             Operation::Rules(RulesCommand::SetOverride {
                 key,
-                value: RuleValue::Angle(deg),
+                value: RuleValue::Angle(deg_a(deg)),
             }),
         )?;
     }
     refill(&mut engine)?;
     let p = engine.project();
     let rules = p.rules.effective();
-    assert_eq!(rules.fill.thermal_angle_round, Some(45.0));
+    assert_eq!(rules.fill.thermal_angle_round_mdeg, Some(deg_a(45.0)));
     let t = rules.fill.thermal;
     let f = fill(p, id)?;
     let joined = joined_to(p, id);
@@ -1938,14 +1981,14 @@ fn round_pads_and_vias_take_the_round_pad_spoke_angle() -> Fallible<()> {
         .find(|pad| !matches!(pad.pad.shape, PadShape::Circle { .. }))
         .ok_or("no ground pad that is not round")?;
     // The round pad: spokes at 45°, nothing along its axes.
-    let (spokes, between) = pad_spokes(f, round, t.gap, 45.0);
+    let (spokes, between) = pad_spokes(f, round, t.gap_mm(), 45.0);
     assert!(spokes >= 1 && !between, "round pad: {spokes} spokes");
     // The pad that is not round: spokes along its axes, nothing at 45°.
-    let (spokes, between) = pad_spokes(f, square, t.gap, 0.0);
+    let (spokes, between) = pad_spokes(f, square, t.gap_mm(), 0.0);
     assert!(spokes >= 1 && !between, "other pad: {spokes} spokes");
     // Vias are round: their spokes run at 45°.
     let diagonal = crate::rules::ThermalRelief {
-        angle_deg: 45.0,
+        angle_mdeg: deg_a(45.0),
         ..t
     };
     let gnd_vias: Vec<_> = p.vias.iter().filter(|v| v.net == gnd).cloned().collect();
@@ -1968,7 +2011,7 @@ fn round_pads_and_vias_take_the_round_pad_spoke_angle() -> Fallible<()> {
         .into_iter()
         .find(|pad| pad.instance == round_instance && pad.pad.id == round_pad)
         .ok_or("round pad")?;
-    let (spokes, between) = pad_spokes(fill(p, id)?, &round, t.gap, 0.0);
+    let (spokes, between) = pad_spokes(fill(p, id)?, &round, t.gap_mm(), 0.0);
     assert!(spokes >= 1 && !between, "overridden pad: {spokes} spokes");
 
     // A fill's own relief states one angle for every pad and via.
@@ -1990,10 +2033,10 @@ fn without_a_round_pad_angle_every_pad_keeps_the_one_spoke_angle() -> Fallible<(
     let (engine, id, gnd) = showcase_with(CopperLayer::Bottom)?;
     let p = engine.project();
     let rules = p.rules.effective();
-    assert_eq!(rules.fill.thermal_angle_round, None);
+    assert_eq!(rules.fill.thermal_angle_round_mdeg, None);
     assert_eq!(
         RuleKey::ThermalAngleRound.get(&rules),
-        RuleValue::Angle(rules.fill.thermal.angle_deg)
+        RuleValue::Angle(rules.fill.thermal.angle_mdeg)
     );
     let t = rules.fill.thermal;
     let f = fill(p, id)?;
@@ -2155,7 +2198,7 @@ fn the_fill_keeps_the_edge_rule_from_a_corner_that_goes_in() -> Fallible<()> {
     let mut solved = crate::model::SolvedBoard::rectangle(project.board_size);
     let corners = [[20.0, 26.5], [24.0, 26.5]];
     solved.outer = Outline {
-        start: [0.0, 0.0],
+        start: pt([0.0, 0.0]),
         segments: [
             [44.0, 0.0],
             [44.0, 28.0],
@@ -2167,7 +2210,7 @@ fn the_fill_keeps_the_edge_rule_from_a_corner_that_goes_in() -> Fallible<()> {
             [0.0, 0.0],
         ]
         .into_iter()
-        .map(|to| Segment::Line { to })
+        .map(|to| Segment::Line { to: pt(to) })
         .collect(),
     };
     with_solved_board(&mut project, solved);
@@ -2210,21 +2253,11 @@ fn the_fill_keeps_the_edge_rule_from_a_corner_that_goes_in() -> Fallible<()> {
         let regions: Vec<super::geom::Region> = copper
             .regions
             .iter()
-            .map(|r| {
-                std::iter::once(r.outer.clone())
-                    .chain(r.holes.clone())
-                    .collect()
-            })
+            .map(|r| std::iter::once(r.outer_mm()).chain(r.holes_mm()).collect())
             .collect();
         copper.regions = super::geom::offset(&regions, 0.008, FILL_CHORD_MM)
             .into_iter()
-            .filter_map(|mut r| {
-                let outer = r.first().cloned()?;
-                Some(crate::model::fill::FilledRegion {
-                    outer,
-                    holes: r.split_off(1),
-                })
-            })
+            .filter_map(super::region_to_filled)
             .collect();
     }
     let stored = project
@@ -2496,11 +2529,11 @@ fn fill_compute_evaluates_rule_formulas_once_not_per_obstacle() -> Fallible<()> 
         .overrides
         .push(crate::rules::RuleOverride {
             key: RuleKey::ViaDrillDefault,
-            value: RuleValue::Length(0.35),
+            value: RuleValue::Length(nm(0.35)),
         });
     let mut engine = Engine::from_file(file)?;
     let gnd = net(&engine, "GND")?;
-    let [w, h] = engine.project().board_size;
+    let [w, h] = engine.project().board_size_mm();
     let id = add(
         &mut engine,
         spec(Some(gnd), CopperLayer::Top, rect(0.0, 0.0, w, h)),
@@ -2571,7 +2604,7 @@ fn region_index_diagonal_edges_use_linear_cells() {
 #[test]
 fn dense_hatch_grid_is_rejected_before_union_blowup() -> Fallible<()> {
     let mut file = showcase()?.to_file();
-    file.project.board_size = [500.0, 500.0];
+    file.project.board_size = pt([500.0, 500.0]);
     file.project.board_shape = crate::model::BoardShape::Rectangle;
     let mut engine = Engine::from_file(file)?;
     let gnd = net(&engine, "GND")?;
@@ -2579,9 +2612,9 @@ fn dense_hatch_grid_is_rejected_before_union_blowup() -> Fallible<()> {
     // 400 mm / 0.2 mm = 2000 lines/axis (well below MAX_HATCH_LINES = 8192),
     // but 2000 × 2000 = 4,000,000 cells (> MAX_HATCH_CELLS = 262,144).
     s.settings.hatch = Some(Hatch {
-        width: 0.1,
-        gap: 0.1,
-        angle_deg: 45.0,
+        width_nm: nm(0.1),
+        gap_nm: nm(0.1),
+        angle_mdeg: deg_a(45.0),
     });
     let id = add(&mut engine, s)?;
     let mut ctx = super::compute::Ctx::new(engine.project());

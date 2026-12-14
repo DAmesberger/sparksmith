@@ -98,8 +98,7 @@ fn a_radius_rounds_a_corner_in_one_undo_step_and_survives_save() -> Result<()> {
             { "at": { "x_nm": 20_000_000, "y_nm": 20_000_000 } }
         ])
     );
-    let bytes = format::encode(&engine.to_file())?;
-    let opened = Engine::from_file(format::decode(&bytes)?)?;
+    let opened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(opened.project(), engine.project());
     set(&mut engine, wire, 0, 0.0)?;
     assert_eq!(radii(&engine, wire)?, vec![0.0, 0.0]);

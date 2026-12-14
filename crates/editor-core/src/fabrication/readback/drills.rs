@@ -172,13 +172,13 @@ fn order(r: &mut Reading<'_, '_>, holes: &[DesignHole]) {
             || when.copper_layers.iter().any(|n| *n as usize == layers);
         let on_via = project.vias.iter().any(|v| {
             when.fill.is_none_or(|f| f == v.fill)
-                && when.drill_below_mm.is_none_or(|mm| v.drill < mm - 1e-9)
+                && when.drill_below_nm.is_none_or(|limit| v.drill_nm < limit)
                 && when
-                    .diameter_below_mm
-                    .is_none_or(|mm| v.diameter < mm - 1e-9)
+                    .diameter_below_nm
+                    .is_none_or(|limit| v.diameter_nm < limit)
                 && when
-                    .diameter_at_most_mm
-                    .is_none_or(|mm| v.diameter <= mm + 1e-9)
+                    .diameter_at_most_nm
+                    .is_none_or(|limit| v.diameter_nm <= limit)
         });
         if on_board && on_via && !charges.contains(&charge.text.as_str()) {
             charges.push(&charge.text);

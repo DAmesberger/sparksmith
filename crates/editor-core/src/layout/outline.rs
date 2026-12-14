@@ -403,8 +403,14 @@ pub fn apply(
 ) -> Result<BoardApplied> {
     match command {
         BoardCommand::SetRectangle { size } => {
+            if !size
+                .iter()
+                .all(|v| v.is_finite() && (5.0..=1000.0).contains(v))
+            {
+                return Err(Error::Invalid("board dimensions must be 5–1000 mm".into()));
+            }
             project.board_shape = BoardShape::Rectangle;
-            super::apply_staged(project, super::LayoutCommand::SetBoardSize { size })?;
+            project.board_size = crate::units::PointNm::from_mm_f64_rounded(size)?;
             Ok(BoardApplied::Nothing)
         }
         BoardCommand::StartSketch => {
@@ -415,7 +421,7 @@ pub fn apply(
                 ));
             }
             project.rules.require()?;
-            let sketch = evaluator.rectangle(project.board_size, outline_fit(project))?;
+            let sketch = evaluator.rectangle(project.board_size_mm(), outline_fit(project))?;
             commit(project, sketch, evaluator)?;
             Ok(BoardApplied::Nothing)
         }
@@ -804,7 +810,7 @@ pub(crate) fn commit(
     evaluator: &dyn BoardShapeEvaluator,
 ) -> Result<()> {
     project.rules.require()?;
-    sketch.outline_fit = outline_fit(project);
+    sketch.outline_fit_nm = outline_fit_nm(project);
     let evaluation = evaluator.evaluate(&sketch)?;
     if let Some(f) = evaluation.findings.iter().find(|f| refuses(&f.code)) {
         return Err(Error::Invalid(format!("{}: {}", f.code, f.message)));
@@ -830,21 +836,26 @@ pub(crate) fn commit(
         sketch.sketch = blob;
     }
     identify_cutouts(&mut sketch)?;
-    project.board_size = size;
+    project.board_size = crate::units::PointNm::from_mm_f64_rounded(size)?;
     project.board_shape = BoardShape::Sketch(Box::new(sketch));
     Ok(())
 }
 
-/// The effective `board.outline_fit` rule, mm.
-pub(crate) fn outline_fit(project: &Project) -> f64 {
+/// The effective `board.outline_fit` rule, nm.
+pub(crate) fn outline_fit_nm(project: &Project) -> crate::units::Nm {
     match project
         .rules
         .resolve(crate::rules::RuleKey::BoardOutlineFit)
         .value
     {
-        crate::rules::RuleValue::Length(mm) => mm,
-        _ => 0.0,
+        crate::rules::RuleValue::Length(nm) => nm,
+        _ => crate::units::Nm::ZERO,
     }
+}
+
+/// The effective `board.outline_fit` rule, mm.
+pub(crate) fn outline_fit(project: &Project) -> f64 {
+    outline_fit_nm(project).to_mm_f64()
 }
 
 /// Re-solve a sketch board whose stored fit is not the effective
@@ -854,7 +865,7 @@ pub fn refit(project: &mut Project, evaluator: Option<&dyn BoardShapeEvaluator>)
     let BoardShape::Sketch(sketch) = &project.board_shape else {
         return Ok(());
     };
-    if project.rules.profile.is_none() || sketch.outline_fit == outline_fit(project) {
+    if project.rules.profile.is_none() || sketch.outline_fit_nm == outline_fit_nm(project) {
         return Ok(());
     }
     let sketch = (**sketch).clone();
@@ -952,7 +963,7 @@ pub fn validate(project: &Project) -> Result<()> {
     if let BoardShape::Sketch(sketch) = &project.board_shape {
         validate_sketch(sketch)?;
         project.rules.require()?;
-        if sketch.outline_fit != outline_fit(project) {
+        if sketch.outline_fit_nm != outline_fit_nm(project) {
             return Err(Error::Invalid(
                 "board.outline_fit: the board was fitted at another board.outline_fit than the \
                  rules give"
@@ -960,7 +971,8 @@ pub fn validate(project: &Project) -> Result<()> {
             ));
         }
         let size = sketch_size(&sketch.solved)?;
-        if !(near_mm(size[0], project.board_size[0]) && near_mm(size[1], project.board_size[1])) {
+        let board_size = project.board_size_mm();
+        if !(near_mm(size[0], board_size[0]) && near_mm(size[1], board_size[1])) {
             return Err(Error::Invalid(
                 "board.size_sketch: a sketch board's size is its outline's box; change the \
                  sketch's parameters (board.edit) or go back to a rectangle"
@@ -1103,13 +1115,13 @@ fn validate_sketch(sketch: &BoardSketch) -> Result<()> {
             return bad("mounting holes need drill expressions");
         }
     }
-    if !crate::rules::OUTLINE_FIT_RANGE_MM.contains(&sketch.outline_fit) {
+    if !crate::rules::OUTLINE_FIT_RANGE_NM.contains(&sketch.outline_fit_nm.get()) {
         return bad("the outline fit is out of range");
     }
     if let Some(f) = &sketch.fault
         && (f.message.len() > MAX_FAULT_TEXT
             || f.at.len() > MAX_FAULT_POINTS
-            || !f.at.iter().all(|p| point_valid(*p)))
+            || !f.at.iter().all(|p| point_valid(p.to_mm_f64())))
     {
         return bad("the shape fault is out of range");
     }
@@ -1120,27 +1132,37 @@ fn validate_sketch(sketch: &BoardSketch) -> Result<()> {
         if !(curves.is_empty() || curves.len() == o.segments.len()) {
             return bad("a solved loop names one curve per segment");
         }
-        let finite = point_valid(o.start)
-            && o.segments.iter().all(|s| match s {
-                crate::library::Segment::Line { to } => point_valid(*to),
-                crate::library::Segment::Arc { to, bulge } => {
-                    point_valid(*to) && bulge.is_finite() && bulge.abs() <= MAX_BULGE
+        let mut from = o.start;
+        let mut finite = point_valid(o.start.to_mm_f64());
+        for s in &o.segments {
+            match s {
+                crate::library::Segment::Line { to } => {
+                    finite &= point_valid(to.to_mm_f64());
+                    from = *to;
                 }
-            });
+                crate::library::Segment::Arc(arc) => {
+                    finite &= point_valid(arc.end.to_mm_f64())
+                        && arc.check(from).is_ok()
+                        && arc.to_bulge(from).abs() <= MAX_BULGE;
+                    from = arc.end;
+                }
+            }
+        }
         if o.segments.is_empty() || o.segments.len() > MAX_OUTLINE_SEGMENTS || !finite {
             return bad("the solved outline is out of range");
         }
     }
     if solved.edges.len() > MAX_NAMED_EDGES
         || solved.holes.iter().any(|h| {
-            !(point_valid(h.at) && h.drill.is_finite() && h.drill > 0.0)
-                || h.pad_diameter
-                    .is_some_and(|d| !(d.is_finite() && d > h.drill))
+            !(point_valid(h.at_mm()) && h.drill_nm.get() > 0)
+                || h.pad_diameter_nm.is_some_and(|d| d <= h.drill_nm)
         })
-        || solved
-            .edges
-            .iter()
-            .any(|e| !point_valid(e.a) || !point_valid(e.b) || !e.bulge.is_finite())
+        || solved.edges.iter().any(|e| {
+            !point_valid(e.a_mm())
+                || !point_valid(e.b_mm())
+                || e.arc.is_some_and(|arc| arc.check(e.a).is_err())
+                || !e.bulge().is_finite()
+        })
     {
         return bad("the solved holes or edges are out of range");
     }

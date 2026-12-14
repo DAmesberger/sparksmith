@@ -337,7 +337,7 @@ fn the_expected_layers_of_the_showcase_hold_its_known_features() -> Fallible<()>
     let pixel = 0.02;
     let mut board = expected::board_bitmap(p, 1.0, pixel)?;
     expected::outline(p, &mut board)?;
-    let [w, h] = p.board_size;
+    let [w, h] = p.board_size_mm();
     close(board.area_mm2(), w * h, 2.0 * (w + h), pixel);
     let mut drills = board.blank();
     expected::drills(p, true, &mut drills)?;
@@ -348,9 +348,10 @@ fn the_expected_layers_of_the_showcase_hold_its_known_features() -> Fallible<()>
         expected::copper(p, layer, &mut copper)?;
         assert!(copper.area_mm2() > 0.0, "{layer:?}");
         for via in &p.vias {
-            assert!(copper.at(via.position), "{layer:?}");
-            assert!(drills.at(via.position));
-            assert_eq!(mask.at(via.position), !via.tented);
+            let pos = via.position_mm();
+            assert!(copper.at(pos), "{layer:?}");
+            assert!(drills.at(pos));
+            assert_eq!(mask.at(pos), !via.is_tented_on(Layer::Top));
         }
     }
     let mut top = board.blank();

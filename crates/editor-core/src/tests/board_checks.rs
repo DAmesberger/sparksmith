@@ -8,22 +8,23 @@ use crate::ids::Id;
 use crate::layout::{LayoutCommand, RouteRequest, ViaRequest};
 use crate::library::{Outline, Segment};
 use crate::model::board::{BoardFeatureId, BoardSketch, CutoutKind, SolvedBoard, SolvedCutout};
-use crate::model::{BoardShape, CopperLayer, Project, Track, Via, ViaSpan};
+use crate::model::{BoardShape, CopperLayer, Project, Track, Via, ViaSpan, ViaTenting};
 use crate::rules::{
     CopperObject, NetClassSpec, ProfileImpact, ProjectRules, RuleKey, RuleProfile, RuleValue,
     RulesCommand, fixtures,
 };
-use crate::tests::support::nm;
+use crate::tests::support::{mdeg, nm, pt};
 use crate::{Engine, Operation, Outcome, Query, QueryResult};
 
 fn track(id: Id, net: Id, start: Point, end: Point, width: f64) -> Track {
     Track {
         id,
         net,
-        start,
-        end,
-        width,
+        start: pt(start),
+        end: pt(end),
+        width_nm: nm(width),
         layer: CopperLayer::Top,
+        teardrop: None,
         locked: false,
     }
 }
@@ -32,12 +33,13 @@ fn via(id: Id, net: Id, position: Point, drill: f64, diameter: f64) -> Via {
     Via {
         id,
         net,
-        position,
-        drill,
-        diameter,
+        position: pt(position),
+        drill_nm: nm(drill),
+        diameter_nm: nm(diameter),
         span: ViaSpan::Through,
-        tented: true,
+        tenting: ViaTenting::Both,
         fill: Default::default(),
+        backdrill: None,
         locked: false,
     }
 }
@@ -64,7 +66,7 @@ fn override_mm(project: &mut Project, key: RuleKey, mm: f64) -> Result<()> {
         project,
         RulesCommand::SetOverride {
             key,
-            value: RuleValue::Length(mm),
+            value: RuleValue::Length(nm(mm)),
         },
     )
 }
@@ -152,7 +154,7 @@ fn copper_clearance_follows_overrides_profiles_and_net_classes() -> Result<()> {
         RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: "Power".into(),
-                clearance: Some(0.4),
+                clearance_nm: Some(nm(0.4)),
                 ..NetClassSpec::default()
             },
         },
@@ -203,7 +205,7 @@ fn routing_refuses_what_the_net_class_forbids() -> Result<()> {
         Operation::Rules(RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: "Power".into(),
-                clearance: Some(0.4),
+                clearance_nm: Some(nm(0.4)),
                 ..NetClassSpec::default()
             },
         }),
@@ -437,8 +439,8 @@ fn a_legend_over_a_cutout_is_reported_as_one() -> Result<()> {
     // Its centre to the middle of the 4 × 4 mm cutout at (20, 20).
     for placement in &mut project.placements {
         if placement.instance == instance {
-            placement.position[0] += 22.0 - at[0];
-            placement.position[1] += 22.0 - at[1];
+            let p = placement.position_mm();
+            placement.position = pt([p[0] + 22.0 - at[0], p[1] + 22.0 - at[1]]);
         }
     }
     let report = preflight::report(&project, &Default::default(), None, &Default::default())?;
@@ -474,7 +476,8 @@ fn a_legend_line_past_the_board_edge_is_not_reported() -> Result<()> {
     // That line's first point half a millimetre past x = 0.
     for placement in &mut project.placements {
         if placement.instance == instance {
-            placement.position[0] -= x + 0.5;
+            let p = placement.position_mm();
+            placement.position = pt([p[0] - (x + 0.5), p[1]]);
         }
     }
     let crosses = layout::placed_graphics(&project)
@@ -529,16 +532,16 @@ fn the_default_profile_reports_copper_at_the_board_edge() -> Result<()> {
 
 fn square(min: Point, max: Point) -> Outline {
     Outline {
-        start: min,
+        start: pt(min),
         segments: vec![
             Segment::Line {
-                to: [max[0], min[1]],
+                to: pt([max[0], min[1]]),
             },
-            Segment::Line { to: max },
+            Segment::Line { to: pt(max) },
             Segment::Line {
-                to: [min[0], max[1]],
+                to: pt([min[0], max[1]]),
             },
-            Segment::Line { to: min },
+            Segment::Line { to: pt(min) },
         ],
     }
 }
@@ -547,7 +550,7 @@ fn square(min: Point, max: Point) -> Outline {
 /// (x 40–50, y 30–40, by the outline) and a 4 × 4 mm cutout at (20, 20).
 fn sketched(project: &mut Project, slot: bool) {
     let outer = Outline {
-        start: [0.0, 0.0],
+        start: pt([0.0, 0.0]),
         segments: [
             [60.0, 0.0],
             [60.0, 40.0],
@@ -559,7 +562,7 @@ fn sketched(project: &mut Project, slot: bool) {
             [0.0, 0.0],
         ]
         .into_iter()
-        .map(|to| Segment::Line { to })
+        .map(|to| Segment::Line { to: pt(to) })
         .collect(),
     };
     let solved = SolvedBoard {
@@ -590,7 +593,7 @@ fn sketched(project: &mut Project, slot: bool) {
         solve: Default::default(),
         solved,
         current: true,
-        outline_fit: 0.01,
+        outline_fit_nm: nm(0.01),
         fault: None,
         idle: Vec::new(),
     }));
@@ -684,8 +687,8 @@ fn with_large_body(project: &mut Project, x: f64, rotation: f64) -> Result<Strin
         .first_mut()
         .ok_or_else(|| Error::NotFound("a placement".into()))?;
     let id = placement.instance;
-    placement.position = [x, 25.0];
-    placement.rotation_deg = rotation;
+    placement.position = pt([x, 25.0]);
+    placement.rotation_mdeg = mdeg(rotation);
     let instance = project
         .instance(id)
         .ok_or_else(|| Error::NotFound("the instance".into()))?;
@@ -694,7 +697,7 @@ fn with_large_body(project: &mut Project, x: f64, rotation: f64) -> Result<Strin
         .physical
         .ok_or_else(|| Error::NotFound("a footprint".into()))?;
     let package = physical.package.id;
-    project.board_size = [50.0, 50.0];
+    project.board_size = pt([50.0, 50.0]);
     for published in &mut project.library.packages {
         if published.id == package {
             published.definition.envelope_nm = [nm(10.0), nm(4.0), nm(1.0)];
@@ -771,10 +774,10 @@ fn with_hole(project: &mut Project, at: Point) {
     let mut solved = SolvedBoard::rectangle(project.board_size);
     solved.holes.push(SolvedMountingHole {
         id: BoardFeatureId(1),
-        at,
-        drill: 3.2,
+        at: pt(at),
+        drill_nm: nm(3.2),
         plated: false,
-        pad_diameter: None,
+        pad_diameter_nm: None,
     });
     project.board_shape = BoardShape::Sketch(Box::new(BoardSketch {
         evaluator: Default::default(),
@@ -787,7 +790,7 @@ fn with_hole(project: &mut Project, at: Point) {
         solve: Default::default(),
         solved,
         current: true,
-        outline_fit: 0.01,
+        outline_fit_nm: nm(0.01),
         fault: None,
         idle: Vec::new(),
     }));
@@ -896,7 +899,7 @@ fn a_plated_mounting_hole_keeps_the_pth_annular_ring() -> Result<()> {
         if let BoardShape::Sketch(sketch) = &mut project.board_shape {
             for hole in &mut sketch.solved.holes {
                 hole.plated = true;
-                hole.pad_diameter = pad;
+                hole.pad_diameter_nm = pad.map(nm);
             }
         }
         found(project, "board.pth_annular_ring")
@@ -936,7 +939,7 @@ fn a_plated_hole_keeps_the_plated_hole_clearance() -> Result<()> {
                 a: CopperObject::Track,
                 b,
             },
-            value: crate::rules::RuleValue::Length(mm),
+            value: crate::rules::RuleValue::Length(nm(mm)),
         });
     };
     set(&mut project, CopperObject::ViaHole, 0.5);
@@ -995,7 +998,7 @@ fn the_default_rules_keep_every_former_verdict() -> Result<()> {
 fn shrinking_the_board_names_the_copper_left_outside() -> Result<()> {
     let mut project = Engine::showcase()?.project().clone();
     let none = Default::default();
-    crate::layout::copper_fits(&project, project.board_size, &none)?;
+    crate::layout::copper_fits(&project, project.board_size_mm(), &none)?;
     let net = project
         .nets
         .first()

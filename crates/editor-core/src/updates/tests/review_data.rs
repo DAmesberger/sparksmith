@@ -255,12 +255,18 @@ fn blockers_have_plain_titles_and_locate_their_objects() -> Result<()> {
         })
     })?;
     for operation in [
-        LayoutCommand::SetTrackLock {
-            id: shared,
+        LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                tracks: vec![shared],
+                ..Default::default()
+            },
             locked: true,
         },
-        LayoutCommand::SetPlacementLock {
-            instance: r1,
+        LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                parts: vec![r1],
+                ..Default::default()
+            },
             locked: true,
         },
     ] {

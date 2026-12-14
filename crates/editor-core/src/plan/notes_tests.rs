@@ -5,8 +5,8 @@ mod tests {
     use crate::issues::IssueScope;
     use crate::layout::fill::FillCommand;
     use crate::layout::impedance;
+    use crate::library::Outline;
     use crate::library::footprint_source::SketchBlob;
-    use crate::library::{Outline, Segment};
     use crate::model::board::{BoardFeatureId, BoardShape, BoardSketch, SolvedMountingHole};
     use crate::model::fill::{KeepoutLayers, KeepoutRules, KeepoutSpec};
     use crate::model::floorplan::{
@@ -46,15 +46,7 @@ mod tests {
     }
 
     fn rect_outline(x0: f64, y0: f64, x1: f64, y1: f64) -> Outline {
-        Outline {
-            start: [x0, y0],
-            segments: vec![
-                Segment::Line { to: [x1, y0] },
-                Segment::Line { to: [x1, y1] },
-                Segment::Line { to: [x0, y1] },
-                Segment::Line { to: [x0, y0] },
-            ],
-        }
+        Outline::from_polygon_mm(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap_or_default()
     }
 
     fn apply_plan(engine: &mut Engine, cmd: PlanCommand) -> crate::Result<Outcome> {
@@ -228,8 +220,8 @@ mod tests {
             &mut engine,
             NetClassSpec {
                 name: "BusA".into(),
-                track_width: Some(0.30),
-                clearance: Some(0.20),
+                track_width_nm: Some(Nm::from_mm_f64_rounded(0.30)?),
+                clearance_nm: Some(Nm::from_mm_f64_rounded(0.20)?),
                 ..Default::default()
             },
         )?;
@@ -237,8 +229,8 @@ mod tests {
             &mut engine,
             NetClassSpec {
                 name: "BusB".into(),
-                track_width: Some(0.40),
-                clearance: Some(0.20),
+                track_width_nm: Some(Nm::from_mm_f64_rounded(0.40)?),
+                clearance_nm: Some(Nm::from_mm_f64_rounded(0.20)?),
                 ..Default::default()
             },
         )?;
@@ -261,7 +253,7 @@ mod tests {
             RulesCommand::SetClassClearance {
                 a: cls_a,
                 b: cls_b,
-                mm: Some(0.35),
+                nm: Some(nm(0.35)?),
                 isolation: false,
             },
         )?;
@@ -395,10 +387,10 @@ mod tests {
         for (idx, &(x, y, drill)) in holes.iter().enumerate() {
             solved.holes.push(SolvedMountingHole {
                 id: BoardFeatureId(base_id + idx as u32),
-                at: [x, y],
-                drill,
+                at: PointNm::from_mm_f64_rounded([x, y]).unwrap_or_default(),
+                drill_nm: Nm::from_mm_f64_rounded(drill).unwrap_or(Nm::ZERO),
                 plated: false,
-                pad_diameter: None,
+                pad_diameter_nm: None,
             });
         }
         let next_feature = base_id + holes.len() as u32;
@@ -413,7 +405,7 @@ mod tests {
             solve: Default::default(),
             solved,
             current: true,
-            outline_fit: 0.01,
+            outline_fit_nm: Nm::from_mm_f64_rounded(0.01).unwrap_or(Nm::ZERO),
             fault: None,
             idle: Vec::new(),
         }));
@@ -516,7 +508,7 @@ mod tests {
             .first()
             .ok_or_else(|| missing("placement"))?
             .clone();
-        let py = first_pl.position[1];
+        let py = first_pl.position_mm()[1];
         let l_cid = add_corridor(
             &mut locked_engine,
             CopperLayer::Top,
@@ -1000,12 +992,12 @@ mod tests {
                 rows: vec![
                     CurrentPoint {
                         rise_c: 10.0,
-                        area_mm2: 0.035,
+                        area_um2: 35_000,
                         amperes: 1.0,
                     },
                     CurrentPoint {
                         rise_c: 10.0,
-                        area_mm2: 0.070,
+                        area_um2: 70_000,
                         amperes: 2.0,
                     },
                 ],
@@ -1046,12 +1038,12 @@ mod tests {
                         rows: vec![
                             CurrentPoint {
                                 rise_c: 10.0,
-                                area_mm2: 0.035,
+                                area_um2: 35_000,
                                 amperes: 1.0,
                             },
                             CurrentPoint {
                                 rise_c: 10.0,
-                                area_mm2: 0.070,
+                                area_um2: 70_000,
                                 amperes: 2.0,
                             },
                         ],
@@ -1202,8 +1194,8 @@ mod tests {
                     name: "FastBus".into(),
                     nets: vec![net0],
                     pairs: Vec::new(),
-                    target: Some(20.0),
-                    tolerance: 2.0,
+                    target_nm: Some(Nm::from_mm_f64_rounded(20.0)?),
+                    tolerance_nm: Nm::from_mm_f64_rounded(2.0)?,
                 },
             },
         )? {

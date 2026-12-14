@@ -300,21 +300,21 @@ pub enum PlanCommand {
 }
 
 declare_entries!(PlanCommand in plan {
-    AreaAdd "plan.area_add" Edit "Add a floorplan area" [since(1, 0)],
-    AreaEdit "plan.area_edit" Edit "Edit a floorplan area" [since(1, 0)],
-    AreaDelete "plan.area_delete" Edit "Delete a floorplan area" [since(1, 0)],
-    EdgeReshape "plan.edge_reshape" Edit "Reshape a floorplan edge" [since(1, 0)],
-    CornerMove "plan.corner_move" Edit "Move a floorplan corner" [since(1, 0)],
-    EdgeLock "plan.edge_lock" Edit "Lock or unlock floorplan edges" [since(1, 0)],
-    CorridorAdd "plan.corridor_add" Edit "Add a floorplan corridor" [since(1, 0)],
-    CorridorReshape "plan.corridor_reshape" Edit "Reshape a floorplan corridor" [since(1, 0)],
-    CorridorEdit "plan.corridor_edit" Edit "Edit a floorplan corridor" [since(1, 0)],
-    CorridorDelete "plan.corridor_delete" Edit "Delete a floorplan corridor" [since(1, 0)],
-    PowerSet "plan.power_set" Edit "Set a power rail plan" [since(1, 0)],
-    IntentSet "plan.intent_set" Edit "Set placement intents" [since(1, 0)],
-    RoughPlace "plan.rough_place" Edit "Compute rough floorplan positions" [since(1, 1)],
-    Propose "plan.propose" Edit "Propose a floorplan revision" [since(1, 1)],
-    Decide "plan.decide" Edit "Decide a floorplan proposal" [since(1, 1)],
+    AreaAdd "plan.area_add" Edit "Add a floorplan area",
+    AreaEdit "plan.area_edit" Edit "Edit a floorplan area",
+    AreaDelete "plan.area_delete" Edit "Delete a floorplan area",
+    EdgeReshape "plan.edge_reshape" Edit "Reshape a floorplan edge",
+    CornerMove "plan.corner_move" Edit "Move a floorplan corner",
+    EdgeLock "plan.edge_lock" Edit "Lock or unlock floorplan edges",
+    CorridorAdd "plan.corridor_add" Edit "Add a floorplan corridor",
+    CorridorReshape "plan.corridor_reshape" Edit "Reshape a floorplan corridor",
+    CorridorEdit "plan.corridor_edit" Edit "Edit a floorplan corridor",
+    CorridorDelete "plan.corridor_delete" Edit "Delete a floorplan corridor",
+    PowerSet "plan.power_set" Edit "Set a power rail plan",
+    IntentSet "plan.intent_set" Edit "Set placement intents",
+    RoughPlace "plan.rough_place" Edit "Compute rough floorplan positions",
+    Propose "plan.propose" Edit "Propose a floorplan revision",
+    Decide "plan.decide" Edit "Decide a floorplan proposal",
 });
 
 /// Result of applying a [`PlanCommand`].

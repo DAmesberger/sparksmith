@@ -8,7 +8,7 @@ use crate::fields::{self, FieldSelection, MAX_FIELDS};
 use crate::functions::{
     self, FunctionConstraint, Resource, TerminalDeclaration, TerminalFunctions,
 };
-use crate::ids::{BindingRef, DefinitionId, DefinitionRef, SymbolRef, TerminalId};
+use crate::ids::{BindingRef, ContentHash, DefinitionId, DefinitionRef, SymbolRef, TerminalId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,40 +58,48 @@ pub struct ComponentDefinition {
     /// C3/C5: import review state (F8); `None` when nothing is pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<Box<super::pinout::ImportReview>>,
-    /// The generating parameters of an on-demand generic part the
-    /// retired in-code templates built: a record of where the part came
-    /// from. Nothing reads it to build a part any more; generated parts
-    /// carry their generator's record instead (`library.generated`).
+    /// Simulation models (SPICE, IBIS, Touchstone S-parameters) attached to this component.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sim_models: Vec<SimModelRef>,
+    /// Thermal ratings and junction-to-ambient/board/case resistances.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generic: Option<Box<GenericSpec>>,
+    pub thermal: Option<ThermalSpec>,
 }
 
-/// The chip constructions a generic part names.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+/// Simulation model format for [`SimModelRef`].
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
-pub enum ChipPart {
-    Resistor,
-    Capacitor,
-    Inductor,
-    Led,
+pub enum SimModelKind {
+    Spice,
+    Ibis,
+    Touchstone,
 }
 
-/// A generic part's generating parameters, as the retired templates
-/// recorded them on the component they built. Per-instance values (10 kΩ,
-/// Red) are not part of it.
+/// A simulation model attached to a component definition.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum GenericSpec {
-    /// A straight pin header; 5×2 and 2×5 are different parts.
-    Header {
-        rows: u32,
-        columns: u32,
-        pitch_mm: crate::quantity::Decimal,
-    },
-    /// A chip part by its imperial size code.
-    Chip { part: ChipPart, imperial: String },
-    /// A diode in a molded package, by the starter row's name.
-    Diode { package: String },
+#[serde(deny_unknown_fields)]
+pub struct SimModelRef {
+    pub kind: SimModelKind,
+    pub asset: ContentHash,
+    pub model_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pin_map: Vec<TerminalId>,
+}
+
+/// Thermal ratings for a component definition (non-length SI quantities).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ThermalSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tj_max_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r_theta_ja_c_per_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r_theta_jb_c_per_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r_theta_jc_c_per_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_power_mw: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -256,12 +264,30 @@ impl ComponentDefinition {
                 .fields
                 .iter()
                 .all(|f| f.default.as_ref().is_none_or(|d| d.within_bounds()))
+            && self.sim_models.len() <= MAX_COMPONENT_LISTS
+            && self
+                .sim_models
+                .iter()
+                .all(|m| m.model_name.len() <= MAX_LABEL && m.pin_map.len() <= MAX_TERMINALS)
     }
 
     pub(super) fn values_finite(&self) -> bool {
-        self.fields
-            .iter()
-            .all(|f| f.default.as_ref().is_none_or(|d| d.values_finite()))
+        let thermal_ok = self.thermal.is_none_or(|t| {
+            [
+                t.tj_max_c,
+                t.r_theta_ja_c_per_w,
+                t.r_theta_jb_c_per_w,
+                t.r_theta_jc_c_per_w,
+            ]
+            .into_iter()
+            .flatten()
+            .all(f64::is_finite)
+        });
+        thermal_ok
+            && self
+                .fields
+                .iter()
+                .all(|f| f.default.as_ref().is_none_or(|d| d.values_finite()))
     }
 
     /// Terminal, function, resource and role IDs: one namespace.

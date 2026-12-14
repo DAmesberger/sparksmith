@@ -194,15 +194,40 @@ pub fn derive_companion_links(project: &Project) -> Vec<CompanionLink> {
         // -------------------------------------------------------------------
         // Priority 1 — Explicit Companion Tag (`companion_of` or property)
         // -------------------------------------------------------------------
-        if let Some(raw_tag) = explicit_companion_tag(project, inst)
-            && let Some((target_des, pin_hint)) = instances::parse_companion_target(&raw_tag)
-            && let Some(&target_id) = inst_by_des.get(&target_des.to_ascii_lowercase())
-            && target_id != id
-        {
+        let explicit_match: Option<(Id, Option<String>, String)> =
+            if let Some(target) = inst.companion_of {
+                inst_by_id
+                    .get(&target.instance)
+                    .filter(|_| target.instance != id)
+                    .map(|target_inst| {
+                        let pin_hint = target.terminal.and_then(|term_id| {
+                            project
+                                .library
+                                .component(target_inst.component)
+                                .and_then(|comp| comp.definition.terminal(term_id))
+                                .map(|t| t.name.clone())
+                        });
+                        let label = match &pin_hint {
+                            Some(pin) => format!("{}:{pin}", target_inst.designator),
+                            None => target_inst.designator.clone(),
+                        };
+                        (target.instance, pin_hint, label)
+                    })
+            } else if let Some(raw_tag) = explicit_companion_field(project, inst)
+                && let Some((target_des, pin_hint)) = parse_companion_field(&raw_tag)
+                && let Some(&target_id) = inst_by_des.get(&target_des.to_ascii_lowercase())
+                && target_id != id
+            {
+                Some((target_id, pin_hint.map(str::to_owned), raw_tag))
+            } else {
+                None
+            };
+
+        if let Some((target_id, pin_hint, raw_label)) = explicit_match {
             let shared_net = find_explicit_shared_net(
                 id,
                 target_id,
-                pin_hint,
+                pin_hint.as_deref(),
                 &nets_of_inst,
                 &net_name_by_id,
                 &declared_power_rails,
@@ -211,11 +236,11 @@ pub fn derive_companion_links(project: &Project) -> Vec<CompanionLink> {
             links.push(CompanionLink {
                 instance: id,
                 target_instance: target_id,
-                pin_hint: pin_hint.map(str::to_owned),
+                pin_hint,
                 shared_net,
                 max_distance_nm: Nm::new(EXPLICIT_COMPANION_MAX_NM).unwrap_or(Nm::ZERO),
                 kind: CompanionKind::ExplicitTag,
-                source: format!("companion tag ({raw_tag})"),
+                source: format!("companion tag ({raw_label})"),
             });
             continue;
         }
@@ -536,15 +561,9 @@ pub fn distance_to_target_pin_or_center(
         .fold(f64::INFINITY, f64::min)
 }
 
-/// Check whether `inst` carries an explicit companion tag on `inst.companion_of`
-/// or in an effective component field named `decouples`, `near`, or `companion_of`.
-fn explicit_companion_tag(project: &Project, inst: &ComponentInstance) -> Option<String> {
-    if let Some(tag) = inst.companion_of.as_deref() {
-        let trimmed = tag.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
-    }
+/// Check whether `inst` carries an explicit companion tag in an effective
+/// component field named `decouples`, `near`, or `companion_of`.
+fn explicit_companion_field(project: &Project, inst: &ComponentInstance) -> Option<String> {
     let effective = instances::effective_fields(&project.library, inst).ok()?;
     for field in effective {
         let key = field.label.trim().to_ascii_lowercase();
@@ -558,6 +577,25 @@ fn explicit_companion_tag(project: &Project, inst: &ComponentInstance) -> Option
         }
     }
     None
+}
+
+/// Parse a free-form component field like `"U1"` or `"U1:VDD"` into
+/// `(designator, optional_pin_hint)`.
+fn parse_companion_field(raw: &str) -> Option<(&str, Option<&str>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((des, pin)) = trimmed.split_once(':') {
+        let des = des.trim();
+        let pin = pin.trim();
+        if des.is_empty() || pin.is_empty() {
+            return None;
+        }
+        Some((des, Some(pin)))
+    } else {
+        Some((trimmed, None))
+    }
 }
 
 fn find_explicit_shared_net(

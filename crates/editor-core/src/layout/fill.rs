@@ -543,15 +543,26 @@ pub fn status(project: &Project) -> Vec<FillStatus> {
 }
 
 fn outline_ok(o: &Outline) -> bool {
-    point_valid(o.start)
-        && (3..=MAX_OUTLINE_SEGMENTS).contains(&o.segments.len())
-        && o.closed()
-        && o.segments.iter().all(|s| match s {
-            Segment::Line { to } => point_valid(*to),
-            Segment::Arc { to, bulge } => {
-                point_valid(*to) && bulge.is_finite() && bulge.abs() <= 1e3
-            }
-        })
+    if !point_valid(o.start.to_mm_f64())
+        || !(3..=MAX_OUTLINE_SEGMENTS).contains(&o.segments.len())
+        || !o.closed()
+    {
+        return false;
+    }
+    let mut from = o.start;
+    o.segments.iter().all(|s| match s {
+        Segment::Line { to } => {
+            from = *to;
+            point_valid(to.to_mm_f64())
+        }
+        Segment::Arc(arc) => {
+            let ok = point_valid(arc.end.to_mm_f64())
+                && arc.check(from).is_ok()
+                && arc.to_bulge(from).abs() <= 1e3;
+            from = arc.end;
+            ok
+        }
+    })
 }
 
 fn mm_ok(v: Option<f64>) -> bool {
@@ -578,17 +589,17 @@ pub fn validate(project: &Project) -> Result<()> {
     for f in &project.fills {
         let s = &f.settings;
         let thermal_ok = s.thermal.is_none_or(|t| {
-            mm_ok(Some(t.spoke_width))
-                && mm_ok(Some(t.gap))
+            mm_ok(Some(t.spoke_width_mm()))
+                && mm_ok(Some(t.gap_mm()))
                 && (1..=8).contains(&t.spoke_count)
-                && t.angle_deg.is_finite()
+                && t.angle_deg().is_finite()
         });
         let hatch_ok = s.hatch.is_none_or(|h| {
-            h.width > 0.0
-                && mm_ok(Some(h.width))
-                && h.gap > 0.0
-                && mm_ok(Some(h.gap))
-                && h.angle_deg.is_finite()
+            h.width_mm() > 0.0
+                && mm_ok(Some(h.width_mm()))
+                && h.gap_mm() > 0.0
+                && mm_ok(Some(h.gap_mm()))
+                && h.angle_deg().is_finite()
         });
         let copper_ok = f.computed.as_ref().is_none_or(|c| {
             c.key.len() <= 64
@@ -598,14 +609,14 @@ pub fn validate(project: &Project) -> Result<()> {
                         && r.outer
                             .iter()
                             .chain(r.holes.iter().flatten())
-                            .all(|p| point_valid(*p))
+                            .all(|p| point_valid(p.to_mm_f64()))
                 })
         });
         if !outline_ok(&f.outline)
             || !project.stackup.has(f.layer)
             || f.name.len() > crate::rules::MAX_PROFILE_TEXT
-            || !mm_ok(s.clearance)
-            || !mm_ok(s.width_min)
+            || !mm_ok(s.clearance_nm.map(|v| v.to_mm_f64()))
+            || !mm_ok(s.width_min_nm.map(|v| v.to_mm_f64()))
             || !thermal_ok
             || !hatch_ok
             || !copper_ok
@@ -663,9 +674,31 @@ impl FillContact {
 }
 
 fn as_region(region: &crate::model::fill::FilledRegion) -> geom::Region {
-    std::iter::once(region.outer.clone())
-        .chain(region.holes.iter().cloned())
+    std::iter::once(region.outer_mm())
+        .chain(region.holes_mm())
         .collect()
+}
+
+pub(crate) fn ring_to_nm(ring: geom::Ring) -> Vec<crate::units::PointNm> {
+    ring.into_iter()
+        .filter_map(|p| crate::units::PointNm::from_mm_f64_rounded(p).ok())
+        .collect()
+}
+
+pub(crate) fn region_to_filled(mut r: geom::Region) -> Option<crate::model::fill::FilledRegion> {
+    if r.is_empty() {
+        return None;
+    }
+    let outer = ring_to_nm(r.remove(0));
+    if outer.len() < 3 {
+        return None;
+    }
+    let holes = r
+        .into_iter()
+        .map(ring_to_nm)
+        .filter(|h| h.len() >= 3)
+        .collect();
+    Some(crate::model::fill::FilledRegion { outer, holes })
 }
 
 /// Whether stored regions are what a fill computation returns: no region
@@ -678,14 +711,14 @@ pub(crate) fn sound(regions: &[crate::model::fill::FilledRegion]) -> bool {
     let mut shapes: Vec<geom::Region> = Vec::with_capacity(regions.len());
     let (mut area, mut around) = (0.0, 0.0);
     for region in regions {
-        let Some(outer) = geom::ccw(region.outer.clone()) else {
+        let Some(outer) = geom::ccw(region.outer_mm()) else {
             continue;
         };
         let mut left = geom::area2(&outer) / 2.0;
         around += ring_length(&outer);
         let mut shape = vec![outer];
-        for hole in &region.holes {
-            if let Some(mut hole) = geom::ccw(hole.clone()) {
+        for hole in region.holes_mm() {
+            if let Some(mut hole) = geom::ccw(hole) {
                 left -= geom::area2(&hole) / 2.0;
                 around += ring_length(&hole);
                 hole.reverse();
@@ -719,24 +752,15 @@ pub(crate) fn united<'a>(
     let parts: Vec<geom::Region> = regions
         .into_iter()
         .filter_map(|r| {
-            let outer = geom::ccw(r.outer.clone())?;
-            let holes: Vec<geom::Ring> = r
-                .holes
-                .iter()
-                .filter_map(|h| geom::ccw(h.clone()))
-                .collect();
+            let outer = geom::ccw(r.outer_mm())?;
+            let holes: Vec<geom::Ring> = r.holes_mm().into_iter().filter_map(geom::ccw).collect();
             Some(geom::difference_rings(&[vec![outer]], &holes))
         })
         .flatten()
         .collect();
     geom::union_regions(&parts)
         .into_iter()
-        .filter_map(|mut r| {
-            (!r.is_empty()).then(|| crate::model::fill::FilledRegion {
-                outer: r.remove(0),
-                holes: r,
-            })
-        })
+        .filter_map(region_to_filled)
         .collect()
 }
 
@@ -757,12 +781,13 @@ pub(crate) fn copper_in_holes(
     under: &crate::model::fill::FilledRegion,
     over: &crate::model::fill::FilledRegion,
 ) -> Vec<crate::model::fill::FilledRegion> {
-    let Some(bounds) = geom::bounds([&under.outer]) else {
+    let under_outer = under.outer_mm();
+    let Some(bounds) = geom::bounds([&under_outer]) else {
         return Vec::new();
     };
     let mut index = None;
-    let holes: Vec<geom::Region> = over
-        .holes
+    let over_holes = over.holes_mm();
+    let holes: Vec<geom::Region> = over_holes
         .iter()
         .filter(|h| geom::bounds([*h]).is_some_and(|b| geom::overlaps(bounds, b, 0.0)))
         // Cheap first: a hole clear of every edge of `under` and not inside
@@ -780,12 +805,12 @@ pub(crate) fn copper_in_holes(
     if holes.is_empty() {
         return Vec::new();
     }
-    let Some(outer) = geom::ccw(under.outer.clone()) else {
+    let Some(outer) = geom::ccw(under_outer) else {
         return Vec::new();
     };
     let mut region = vec![outer];
-    for hole in &under.holes {
-        if let Some(mut hole) = geom::ccw(hole.clone()) {
+    for hole in under.holes_mm() {
+        if let Some(mut hole) = geom::ccw(hole) {
             hole.reverse();
             region.push(hole);
         }
@@ -794,12 +819,7 @@ pub(crate) fn copper_in_holes(
         .into_iter()
         // Less than a square 0.1 µm on a side is rounding.
         .filter(|r| geom::region_area(r) > 1e-8)
-        .filter_map(|mut r| {
-            (!r.is_empty()).then(|| crate::model::fill::FilledRegion {
-                outer: r.remove(0),
-                holes: r,
-            })
-        })
+        .filter_map(region_to_filled)
         .collect()
 }
 
@@ -813,12 +833,12 @@ pub fn copper_union<'a>(
 ) -> Vec<crate::model::fill::FilledRegion> {
     let mut all = Vec::new();
     for region in regions {
-        let Some(outer) = geom::ccw(region.outer.clone()) else {
+        let Some(outer) = geom::ccw(region.outer_mm()) else {
             continue;
         };
         let mut shape = vec![outer];
-        for hole in &region.holes {
-            if let Some(mut hole) = geom::ccw(hole.clone()) {
+        for hole in region.holes_mm() {
+            if let Some(mut hole) = geom::ccw(hole) {
                 hole.reverse();
                 shape.push(hole);
             }
@@ -833,16 +853,7 @@ pub fn copper_union<'a>(
     );
     geom::union_regions(&all)
         .into_iter()
-        .filter_map(|mut region| {
-            if region.is_empty() {
-                return None;
-            }
-            let outer = region.remove(0);
-            Some(crate::model::fill::FilledRegion {
-                outer,
-                holes: region,
-            })
-        })
+        .filter_map(region_to_filled)
         .collect()
 }
 

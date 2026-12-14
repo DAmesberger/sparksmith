@@ -26,7 +26,7 @@ use crate::geometry::{Point, Shape, distance};
 use crate::ids::{Endpoint, Id, PadId};
 use crate::library::names::capitalised;
 use crate::library::{HoleShape, Outline, PadCopper, Segment};
-use crate::model::board::{BoardFeatureId, CutoutKind, arc_geometry};
+use crate::model::board::{BoardFeatureId, CutoutKind, arc_nm_geometry};
 use crate::model::{CopperLayer, Layer, Project};
 use crate::rules::RuleKey;
 use schemars::JsonSchema;
@@ -126,7 +126,7 @@ pub fn mounting_hole_name(plated: bool, at: Point) -> String {
 pub fn feature_name(project: &Project, id: BoardFeatureId) -> String {
     let board = project.board();
     if let Some(hole) = board.holes.iter().find(|h| h.id == id) {
-        let name = mounting_hole_name(hole.plated, hole.at);
+        let name = mounting_hole_name(hole.plated, hole.at_mm());
         return name.strip_prefix("the ").unwrap_or(&name).to_owned();
     }
     let Some(cutout) = board.cutouts.iter().find(|c| c.id == Some(id)) else {
@@ -197,20 +197,21 @@ pub fn washers(project: &Project) -> Vec<Land> {
         .holes
         .iter()
         .filter_map(|hole| {
-            let (true, Some(diameter)) = (hole.plated, hole.pad_diameter) else {
+            let (true, Some(diameter)) = (hole.plated, hole.pad_diameter_mm()) else {
                 return None;
             };
+            let at = hole.at_mm();
             Some(Land {
                 owner: LandOwner::Washer { hole: hole.id },
                 conductor: Conductor::Alone { instance: None },
                 layer: Layer::Top,
                 through: true,
                 outline: Shape::Circle {
-                    center: hole.at,
+                    center: at,
                     radius: diameter / 2.0,
                 },
-                ring: CopperRing::of_circle(hole.at, diameter),
-                name: mounting_hole_name(true, hole.at),
+                ring: CopperRing::of_circle(at, diameter),
+                name: mounting_hole_name(true, at),
             })
         })
         .collect()
@@ -407,8 +408,8 @@ pub fn holes(project: &Project) -> Vec<Hole> {
 pub(crate) fn via_hole(project: &Project, via: &crate::model::Via) -> Hole {
     Hole {
         feature: HoleFeature::Round {
-            at: via.position,
-            diameter: via.drill,
+            at: via.position_mm(),
+            diameter: via.drill_mm(),
         },
         plated: true,
         function: HoleFunction::Via,
@@ -475,17 +476,18 @@ pub fn board_holes(project: &Project) -> Vec<Hole> {
     let mut out = Vec::new();
     let board = project.board();
     for hole in &board.holes {
+        let at = hole.at_mm();
         out.push(Hole {
             feature: HoleFeature::Round {
-                at: hole.at,
-                diameter: hole.drill,
+                at,
+                diameter: hole.drill_mm(),
             },
             plated: hole.plated,
             function: HoleFunction::Mechanical,
             fill: Default::default(),
             net: None,
             owner: HoleOwner::MountingHole(hole.id),
-            name: mounting_hole_name(hole.plated, hole.at),
+            name: mounting_hole_name(hole.plated, at),
         });
     }
     for cutout in &board.cutouts {
@@ -584,13 +586,14 @@ fn track_width(project: &Project, track: &crate::model::Track) -> Option<Finding
     let min = project
         .rules
         .track_width_min(super::net_class(project, track.net));
-    (track.width < min.value - super::EPS).then(|| {
+    let width = track.width_mm();
+    (width < min.value - super::EPS).then(|| {
         Finding::new(
             FindingCode::BoardTrackWidth,
             format!(
                 "A track on {}: width {} mm is under the minimum; needs {} mm ({}: min track width)",
                 project.net_name(track.net),
-                mm(track.width),
+                mm(width),
                 mm(min.value),
                 min.source.describe()
             ),
@@ -600,9 +603,9 @@ fn track_width(project: &Project, track: &crate::model::Track) -> Option<Finding
             &project.rules,
             &min.source,
             RuleKey::TrackWidthMin,
-            track.width,
+            width,
         ))
-        .measuring([super::limits::at_least_mm(track.width, min.value)])
+        .measuring([super::limits::at_least_mm(width, min.value)])
     })
 }
 
@@ -617,7 +620,12 @@ fn drill_size(project: &Project, drill_min: &super::limits::Need, hole: &Hole) -
     let effective_min = match hole.owner {
         HoleOwner::Via(id)
             if project.via(id).is_some_and(|v| v.span.is_microvia())
-                && project.rules.effective().hdi.microvia_drill_min.is_some() =>
+                && project
+                    .rules
+                    .effective()
+                    .hdi
+                    .microvia_drill_min_nm
+                    .is_some() =>
         {
             let rules = &project.rules;
             super::limits::need(rules, &rules.effective(), RuleKey::MicroviaDrillMin)
@@ -676,27 +684,27 @@ const STADIUM_MM: f64 = 1e-4;
 /// arcs tangentially or do not close, and arcs of another sweep are not
 /// slots.
 pub fn stadium(outline: &Outline) -> Option<HoleFeature> {
-    let mut from = outline.start;
+    let mut from_nm = outline.start;
     // Each segment with length: its ends, and the arc.
     let mut segments = Vec::new();
     for s in &outline.segments {
-        let to = s.to();
+        let to_nm = s.to();
+        let from = from_nm.to_mm_f64();
+        let to = to_nm.to_mm_f64();
         let arc = match *s {
-            Segment::Arc { bulge, .. } if bulge.abs() > 1e-12 => {
-                Some(arc_geometry(from, to, bulge)?)
-            }
+            Segment::Arc(arc_nm) => Some(arc_nm_geometry(from_nm, &arc_nm)?),
             _ => None,
         };
         if arc.is_some() || distance(from, to) > 1e-9 {
             segments.push((from, to, arc));
         }
-        from = to;
+        from_nm = to_nm;
         if segments.len() > 4 {
             return None;
         }
     }
     let near = |a: Point, b: Point| distance(a, b) <= STADIUM_MM;
-    if !near(from, outline.start) {
+    if !near(from_nm.to_mm_f64(), outline.start.to_mm_f64()) {
         return None;
     }
     if segments.first().is_some_and(|s| s.2.is_none()) {

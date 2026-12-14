@@ -105,14 +105,15 @@ fn effective_permittivity(project: &Project, layer: CopperLayer) -> f64 {
     let mut sum_dk: f64 = 0.0;
     let mut sum_t: f64 = 0.0;
     for d in &project.stackup.dielectrics {
+        let thickness = d.thickness_mm();
         if let Some(dk) = d.dk
             && dk.is_finite()
             && dk >= 1.0
-            && d.thickness_mm.is_finite()
-            && d.thickness_mm > 0.0
+            && thickness.is_finite()
+            && thickness > 0.0
         {
-            sum_dk += dk * d.thickness_mm;
-            sum_t += d.thickness_mm;
+            sum_dk += dk * thickness;
+            sum_t += thickness;
         }
     }
     if sum_t > 0.0 {
@@ -258,10 +259,14 @@ pub fn signal_length_with(project: &Project, graph: &CopperGraph, net: Id) -> f6
 pub fn gap_tolerance(project: &Project, positive: Id, gap: f64) -> f64 {
     super::net_class(project, positive)
         .and_then(|c| project.rules.class(c))
-        .and_then(|c| c.signal.pair_gap_tolerance)
+        .and_then(|c| {
+            c.signal
+                .pair_gap_tolerance_nm
+                .map(crate::units::Nm::to_mm_f64)
+        })
         .unwrap_or_else(|| {
             let pair = project.rules.effective().pair;
-            (pair.gap_tolerance_share * gap).max(pair.gap_tolerance)
+            (pair.gap_tolerance_share * gap).max(pair.gap_tolerance_nm.to_mm_f64())
         })
 }
 
@@ -386,23 +391,27 @@ fn pair_coupling(project: &Project, pair: &DiffPair) -> PairCoupling {
     let mut out = Coupling::default();
     let mut intervals: [BTreeMap<Id, Vec<(f64, f64)>>; 2] = Default::default();
     for p in &tracks[0] {
-        let lp = crate::geometry::distance(p.start, p.end);
+        let p_start = p.start_mm();
+        let p_end = p.end_mm();
+        let lp = crate::geometry::distance(p_start, p_end);
         if lp < 1e-12 {
             continue;
         }
-        let dp = [(p.end[0] - p.start[0]) / lp, (p.end[1] - p.start[1]) / lp];
+        let dp = [(p_end[0] - p_start[0]) / lp, (p_end[1] - p_start[1]) / lp];
         for n in tracks[1].iter().filter(|n| n.layer == p.layer) {
-            let ln = crate::geometry::distance(n.start, n.end);
+            let n_start = n.start_mm();
+            let n_end = n.end_mm();
+            let ln = crate::geometry::distance(n_start, n_end);
             if ln < 1e-12 {
                 continue;
             }
-            let dn = [(n.end[0] - n.start[0]) / ln, (n.end[1] - n.start[1]) / ln];
+            let dn = [(n_end[0] - n_start[0]) / ln, (n_end[1] - n_start[1]) / ln];
             if cross(dp, dn).abs() > PARALLEL_SIN {
                 continue;
             }
             // Parameterize the negative segment by its travelled distance.
             // Its projection along p and signed offset across p are both linear.
-            let delta = sub(n.start, p.start);
+            let delta = sub(n_start, p_start);
             let x = dot(dp, delta);
             let dx = dot(dp, dn);
             let Some(span) = clip_band((0.0, ln), x, dx, 0.0, lp) else {
@@ -411,7 +420,7 @@ fn pair_coupling(project: &Project, pair: &DiffPair) -> PairCoupling {
             let y = cross(dp, delta);
             let dy = cross(dp, dn);
             let offset = |s: f64| y + dy * s;
-            let width = (p.width + n.width) / 2.0;
+            let width = (p.width_mm() + n.width_mm()) / 2.0;
             let gap = gap_on(p.layer);
             let tol = gap_tolerance(project, pair.positive, gap);
             let (a, b) = (offset(span.0), offset(span.1));
@@ -464,7 +473,7 @@ fn pair_coupling(project: &Project, pair: &DiffPair) -> PairCoupling {
     for (side, list) in tracks.iter().enumerate() {
         let total: f64 = list
             .iter()
-            .map(|t| crate::geometry::distance(t.start, t.end))
+            .map(|t| crate::geometry::distance(t.start_mm(), t.end_mm()))
             .sum();
         let coupled: f64 = intervals[side].values().map(|v| covered(v.clone())).sum();
         if let (Some(c), Some(u)) = (out.coupled.get_mut(side), out.uncoupled.get_mut(side)) {
@@ -577,11 +586,12 @@ fn group_rows(project: &Project, lengths: &Measured) -> Vec<GroupRow> {
             let members = g.member_nets(rules);
             let len = |n: &Id| lengths.length(*n);
             let longest = members.iter().map(len).fold(0.0, f64::max);
-            let (target, explicit) = match g.target {
-                Some(t) => (t, true),
+            let (target, explicit) = match g.target_nm {
+                Some(t) => (t.to_mm_f64(), true),
                 None => (longest, false),
             };
-            let (lo, hi) = window(target, explicit, g.tolerance);
+            let tolerance = g.tolerance_nm.to_mm_f64();
+            let (lo, hi) = window(target, explicit, tolerance);
             let worst = members
                 .iter()
                 .map(len)
@@ -593,7 +603,7 @@ fn group_rows(project: &Project, lengths: &Measured) -> Vec<GroupRow> {
                 name: g.name.clone(),
                 target,
                 explicit,
-                tolerance: g.tolerance,
+                tolerance,
                 members,
                 worst,
                 ok: worst <= 1e-6,
@@ -631,7 +641,11 @@ fn tune_target_of(project: &Project, lengths: &Measured, net: Id) -> Option<(f64
         && let Some(partner) = pair.partner(net)
     {
         let class = super::net_class(project, pair.positive);
-        if let Some(skew) = rules.signal(class).pair_max_skew {
+        if let Some(skew) = rules
+            .signal(class)
+            .pair_max_skew_nm
+            .map(crate::units::Nm::to_mm_f64)
+        {
             let other = lengths.length(partner);
             if other > 0.0 {
                 consider(other, skew);
@@ -704,9 +718,11 @@ pub fn report_with(project: &Project, graph: &CopperGraph) -> LengthReport {
                 positive: a,
                 negative: b,
                 skew: (a - b).abs(),
-                max_skew: signal.pair_max_skew,
+                max_skew: signal.pair_max_skew_nm.map(crate::units::Nm::to_mm_f64),
                 uncoupled: uncoupled[0].max(uncoupled[1]),
-                max_uncoupled: signal.pair_max_uncoupled,
+                max_uncoupled: signal
+                    .pair_max_uncoupled_nm
+                    .map(crate::units::Nm::to_mm_f64),
             }
         })
         .collect();
@@ -828,7 +844,7 @@ fn check_pair(
     let (a, b) = (len(pair.positive), len(pair.negative));
     let objects = vec![net(pair.positive), net(pair.negative)];
     // Skew is checked only against a limit the net class sets.
-    if let Some(max_skew) = signal.pair_max_skew
+    if let Some(max_skew) = signal.pair_max_skew_nm.map(crate::units::Nm::to_mm_f64)
         && a > 0.0
         && b > 0.0
         && (a - b).abs() > max_skew + 1e-6
@@ -848,7 +864,10 @@ fn check_pair(
     let coupled = pair_coupling(project, pair);
     let uncoupled = lengths.uncoupled(pair.id, &coupled);
     let c = coupled.coupling;
-    if let Some(max) = signal.pair_max_uncoupled {
+    if let Some(max) = signal
+        .pair_max_uncoupled_nm
+        .map(crate::units::Nm::to_mm_f64)
+    {
         let worst = uncoupled[0].max(uncoupled[1]);
         if worst > max + 1e-6 && (a > 0.0 || b > 0.0) {
             findings.push(Finding::new(
@@ -958,7 +977,7 @@ fn single_ended_impedance(
             unchecked.insert(track.net);
             continue;
         };
-        let z = line.structure.z0(track.width, line.t);
+        let z = line.structure.z0(track.width_mm(), line.t);
         let off = (z - target).abs() / target * 100.0;
         if off > tolerance + 1e-9 {
             let entry = worst
@@ -1176,10 +1195,11 @@ mod pin_delay_tests {
             project.tracks.push(crate::model::Track {
                 id: 9500 + idx as u64,
                 net: n.id,
-                start: [5.0, y],
-                end: [15.0, y],
-                width: 0.25,
+                start: crate::units::PointNm::from_mm_f64_rounded([5.0, y]).unwrap_or_default(),
+                end: crate::units::PointNm::from_mm_f64_rounded([15.0, y]).unwrap_or_default(),
+                width_nm: Nm::from_mm_f64_rounded(0.25).unwrap_or_default(),
                 layer: CopperLayer::Top,
+                teardrop: None,
                 locked: false,
             });
         }

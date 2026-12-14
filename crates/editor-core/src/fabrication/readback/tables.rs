@@ -111,8 +111,8 @@ pub(super) fn job(r: &mut Reading<'_, '_>) -> Fallible<()> {
     let thickness: f64 = stack
         .copper
         .iter()
-        .map(|c| c.thickness_um / 1000.0)
-        .chain(stack.dielectrics.iter().map(|d| d.thickness_mm))
+        .map(|c| c.thickness_mm())
+        .chain(stack.dielectrics.iter().map(|d| d.thickness_mm()))
         .sum();
     let rules = project.rules.effective();
     let gap = |a, b| rules.copper.clearance.get(a, b);
@@ -161,7 +161,7 @@ pub(super) fn job(r: &mut Reading<'_, '_>) -> Fallible<()> {
         (
             "the track width",
             &rule["MinLineWidth"],
-            rules.copper.track_width_min,
+            rules.copper.track_width_min_nm.to_mm_f64(),
             JOB_MM,
         ),
     ] {
@@ -214,7 +214,7 @@ type Material = (String, String, Option<f64>, String);
 fn materials(project: &Project) -> Vec<Material> {
     let stack = &project.stackup;
     let mut out = Vec::new();
-    let mask = Some(stack.mask_um / 1000.0);
+    let mask = Some(stack.mask_nm.to_mm_f64());
     let mut put = |kind: &str, name: String, mm: Option<f64>, notes: String| {
         out.push((kind.to_owned(), name, mm, notes));
     };
@@ -228,11 +228,15 @@ fn materials(project: &Project) -> Vec<Material> {
     for (k, foil) in stack.copper.iter().enumerate() {
         let layer = stack.layers().get(k).map(|l| l.name());
         let name = format!("{} copper", layer.unwrap_or_default());
-        put("Copper", name, Some(foil.thickness_um / 1000.0), none());
+        put("Copper", name, Some(foil.thickness_mm()), none());
         if let Some(d) = stack.dielectrics.get(k) {
             let kind = match d.kind {
                 DielectricKind::Core => "Core",
                 DielectricKind::Prepreg => "Prepreg",
+                DielectricKind::FlexCore => "Flex core",
+                DielectricKind::Coverlay => "Coverlay",
+                DielectricKind::Adhesive => "Adhesive",
+                DielectricKind::Stiffener => "Stiffener",
             };
             let mut notes = Vec::new();
             if let Some(glass) = d.glass.designation() {
@@ -244,7 +248,7 @@ fn materials(project: &Project) -> Vec<Material> {
             put(
                 "Dielectric",
                 format!("{kind} {}", k + 1),
-                Some(d.thickness_mm),
+                Some(d.thickness_mm()),
                 notes.join(", "),
             );
         }
@@ -385,9 +389,10 @@ fn places(r: &Reading<'_, '_>, side: Layer) -> Fallible<Vec<Place>> {
         if !decision.placement {
             continue;
         }
-        let [x, y] = placement.position;
+        let pos = placement.position_mm();
+        let [x, y] = pos;
         let (mut x, y) = (x - origin[0], y - origin[1]);
-        let mut angle = placement.rotation_deg;
+        let mut angle = placement.rotation_deg();
         if side == Layer::Bottom {
             if convention.bottom == BottomRotation::ViewedFromBottom {
                 angle = 180.0 - angle;
@@ -407,7 +412,7 @@ fn places(r: &Reading<'_, '_>, side: Layer) -> Fallible<Vec<Place>> {
             package,
             at: [x, y],
             angle,
-            on_board: placement.position,
+            on_board: pos,
         });
     }
     Ok(out)

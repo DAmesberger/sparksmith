@@ -75,7 +75,7 @@ impl EdgeLoop {
         let curved = outline
             .segments
             .iter()
-            .any(|s| matches!(s, Segment::Arc { bulge, .. } if bulge.abs() > 1e-12));
+            .any(|s| matches!(s, Segment::Arc(_)));
         Some(Self {
             ring,
             bounds,
@@ -146,7 +146,7 @@ impl BoardEdges {
     pub fn of(project: &Project) -> Self {
         if let BoardShape::Rectangle = project.board_shape {
             return Self {
-                rect: Some(project.board_size),
+                rect: Some(project.board_size_mm()),
                 loops: Vec::new(),
             };
         }

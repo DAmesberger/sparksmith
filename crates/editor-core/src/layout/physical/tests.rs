@@ -50,16 +50,16 @@ pub(crate) struct Gate {
 
 pub(crate) fn rect(min: Point, max: Point) -> Outline {
     Outline {
-        start: min,
+        start: pt(min),
         segments: vec![
             Segment::Line {
-                to: [max[0], min[1]],
+                to: pt([max[0], min[1]]),
             },
-            Segment::Line { to: max },
+            Segment::Line { to: pt(max) },
             Segment::Line {
-                to: [min[0], max[1]],
+                to: pt([min[0], max[1]]),
             },
-            Segment::Line { to: min },
+            Segment::Line { to: pt(min) },
         ],
     }
 }
@@ -68,10 +68,11 @@ fn track(id: Id, net: Id, layer: CopperLayer, start: Point, end: Point, width: f
     Track {
         id,
         net,
-        start,
-        end,
-        width,
+        start: pt(start),
+        end: pt(end),
+        width_nm: nm(width),
         layer,
+        teardrop: None,
         locked: false,
     }
 }
@@ -137,10 +138,10 @@ pub(crate) fn gate_board_with(with: &[&str]) -> Result<(Engine, Gate)> {
     if want("washer") {
         solved.holes.push(SolvedMountingHole {
             id: hole,
-            at: [40.0, 20.0],
-            drill: 3.0,
+            at: pt([40.0, 20.0]),
+            drill_nm: nm(3.0),
             plated: true,
-            pad_diameter: Some(6.0),
+            pad_diameter_nm: Some(nm(6.0)),
         });
     }
     project.board_shape = BoardShape::Sketch(Box::new(BoardSketch {
@@ -154,7 +155,7 @@ pub(crate) fn gate_board_with(with: &[&str]) -> Result<(Engine, Gate)> {
         solve: Default::default(),
         solved,
         current: true,
-        outline_fit: 0.01,
+        outline_fit_nm: nm(0.01),
         fault: None,
         idle: Vec::new(),
     }));
@@ -166,7 +167,7 @@ pub(crate) fn gate_board_with(with: &[&str]) -> Result<(Engine, Gate)> {
             &mut project.rules,
             RulesCommand::SetOverride {
                 key,
-                value: RuleValue::Length(mm),
+                value: RuleValue::Length(nm(mm)),
             },
         )?;
     }
@@ -284,7 +285,12 @@ pub(crate) fn gate_board_with(with: &[&str]) -> Result<(Engine, Gate)> {
                 copper: Box::new(FilledCopper {
                     key,
                     regions: vec![FilledRegion {
-                        outer: vec![[46.0, 31.0], [54.0, 31.0], [54.0, 37.0], [46.0, 37.0]],
+                        outer: vec![
+                            pt([46.0, 31.0]),
+                            pt([54.0, 31.0]),
+                            pt([54.0, 37.0]),
+                            pt([46.0, 37.0]),
+                        ],
                         holes: Vec::new(),
                     }],
                     removed_islands: 0,
@@ -472,7 +478,7 @@ fn raising_the_minimum_by_class_or_profile_finds_existing_tracks() -> Result<()>
         Operation::Rules(RulesCommand::AddNetClass {
             class: crate::rules::NetClassSpec {
                 name: "Wide".into(),
-                track_width_min: Some(0.3),
+                track_width_min_nm: Some(nm(0.3)),
                 ..Default::default()
             },
         }),
@@ -503,7 +509,7 @@ fn raising_the_minimum_by_class_or_profile_finds_existing_tracks() -> Result<()>
         engine.revision(),
         Operation::Rules(RulesCommand::SetOverride {
             key: RuleKey::TrackWidthMin,
-            value: RuleValue::Length(0.3),
+            value: RuleValue::Length(nm(0.3)),
         }),
     )?;
     let found = findings(&engine, "board.track_width");
@@ -579,8 +585,8 @@ fn every_hole_kind_keeps_the_minimum_drill() -> Result<()> {
     }
     if let BoardShape::Sketch(sketch) = &mut project.board_shape {
         for hole in &mut sketch.solved.holes {
-            hole.drill = 0.1;
-            hole.pad_diameter = Some(0.6);
+            hole.drill_nm = nm(0.1);
+            hole.pad_diameter_nm = Some(nm(0.6));
         }
     }
     let engine = Engine::from_file(file)?;

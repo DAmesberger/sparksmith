@@ -1204,14 +1204,12 @@ fn sheets_labels_symbols_and_furniture_survive_save_and_reopen() -> Result<()> {
             offset: Some(nm(10.0)),
         },
     )?;
-    let bytes = format::encode(&engine.to_file())?;
-    let reopened = format::decode(&bytes)?;
+    let reopened = format::roundtrip_tree(&engine.to_file())?;
     assert_eq!(reopened.project, *engine.project());
-    let text = String::from_utf8_lossy(&bytes);
+    let text = serde_json::to_string(&engine.to_file())?;
     assert!(text.contains("\"sheet_symbols\"") && text.contains("\"sheet_pin\""));
     // A design that uses none of it writes none of it.
-    let plain = format::encode(&Engine::default().to_file())?;
-    let plain = String::from_utf8_lossy(&plain);
+    let plain = serde_json::to_string(&Engine::default().to_file())?;
     for absent in ["\"sheets\"", "\"labels\"", "\"drawings\"", "\"sheet\""] {
         assert!(!plain.contains(absent), "{absent}");
     }
@@ -1588,8 +1586,7 @@ fn repeated_front_ends_have_independent_parts_and_copper() -> Result<()> {
             index: 0,
         },
     )?;
-    let saved = format::encode(&engine.to_file())?;
-    let reopen = Engine::from_file(format::decode(&saved)?)?;
+    let reopen = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopen.project(), engine.project());
     engine = reopen;
     assert_eq!(net_name(&engine, ep(r1, 2))?, "Left/FB");
@@ -1714,8 +1711,7 @@ fn nested_feedback_uses_the_whole_path_and_unused_parts_leave_the_board() -> Res
             && e.project().nets.is_empty()
     );
     assert!(e.project().sheet(filter).is_some() && e.project().sheet_symbol(sub).is_some());
-    let bytes = format::encode(&e.to_file())?;
-    e = Engine::from_file(format::decode(&bytes)?)?;
+    e = Engine::from_file(format::roundtrip_tree(&e.to_file())?)?;
     let c = put_sheet(&mut e, top, front, "C")?;
     let third = lookup(&e, &[c, sub])?;
     assert!(third != local && third != second);
@@ -1810,13 +1806,26 @@ fn a_cancelled_or_stale_sheet_worker_cannot_place_any_parts() -> Result<()> {
 fn single_use_files_gain_bindings_without_reallocating_physical_parts_or_nets() -> Result<()> {
     let Hier { mut engine, .. } = hierarchy()?;
     sync_onto_board(&mut engine)?;
-    let mut old: serde_json::Value = serde_json::from_slice(&format::encode(&engine.to_file())?)?;
-    let sheets = old["project"]["sheets"]
+    let mut tree = format::encode_tree(&engine.to_file())?;
+    tree.remove(format::records::SHEET_USES.path);
+    let sheets_bytes = tree
+        .get(format::records::SHEETS.path)
+        .ok_or_else(|| Error::Invalid("saved sheets".into()))?
+        .as_slice();
+    let mut sheets_doc: serde_json::Value = serde_json::from_slice(sheets_bytes)?;
+    let obj = sheets_doc
         .as_object_mut()
         .ok_or_else(|| Error::Invalid("saved sheets".into()))?;
-    sheets.remove("uses");
-    sheets.remove("definitions");
-    let reopened = Engine::from_file(format::decode(&serde_json::to_vec(&old)?)?)?;
+    obj.remove("format");
+    obj.remove("version");
+    obj.remove("definitions");
+    let rewritten = format::layout::write_document(
+        &format::records::SHEETS,
+        format::FILE_VERSION,
+        &sheets_doc,
+    )?;
+    tree.insert_text(format::records::SHEETS.path, rewritten)?;
+    let reopened = Engine::from_file(format::decode_tree(&tree, format::LoadMode::Full)?)?;
     assert_eq!(reopened.project(), engine.project());
     Ok(())
 }
@@ -1828,15 +1837,22 @@ fn repeated_files_require_a_physical_part_record_for_each_binding() -> Result<()
     } = hierarchy()?;
     let root = engine.project().sheets.first();
     put_sheet(&mut engine, root, child, "Second")?;
-    let mut stored: serde_json::Value =
-        serde_json::from_slice(&format::encode(&engine.to_file())?)?;
-    let parts = stored["occurrence_parts"]
-        .as_array_mut()
-        .ok_or_else(|| Error::Invalid("saved parts".into()))?;
-    assert_eq!(parts.len(), 1);
-    assert!(parts[0].get("properties").is_none());
-    parts.clear();
-    assert!(format::decode(&serde_json::to_vec(&stored)?).is_err());
+    let mut tree = format::encode_tree(&engine.to_file())?;
+    let parts_text = std::str::from_utf8(
+        tree.get(format::records::OCCURRENCE_PARTS.path)
+            .ok_or_else(|| Error::Invalid("saved parts".into()))?
+            .as_slice(),
+    )
+    .map_err(|e| Error::Invalid(e.to_string()))?;
+    let rows: Vec<serde_json::Value> = parts_text
+        .lines()
+        .skip(1)
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get("properties").is_none());
+    tree.remove(format::records::OCCURRENCE_PARTS.path);
+    assert!(format::decode_tree(&tree, format::LoadMode::Full).is_err());
     Ok(())
 }
 
@@ -1945,7 +1961,7 @@ fn replacing_from_channel_b_maps_the_drawing_and_both_physical_parts() -> Result
 
 /// C4: per-occurrence `ties` (purpose and Kelvin anchors), `bom_excluded` and
 /// `placement_excluded` on derived hierarchical sheet occurrences must survive
-/// save/reload via `format::encode` / `format::decode`.
+/// save/reload via `format::roundtrip_tree`.
 #[test]
 fn repeated_sheet_preserves_ties_and_exclusions_across_save_and_reload() -> Result<()> {
     use crate::ids::{TerminalId, TieId};
@@ -2002,8 +2018,7 @@ fn repeated_sheet_preserves_ties_and_exclusions_across_save_and_reload() -> Resu
             inst.ties.insert(TieId(1), TieUse::default());
         }
     }
-    let bytes = format::encode(&file)?;
-    let reopened = format::decode(&bytes)?;
+    let reopened = format::roundtrip_tree(&file)?;
     let after = reopened
         .project
         .instance(second)

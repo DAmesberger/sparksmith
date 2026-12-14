@@ -11,7 +11,7 @@ use crate::ids::{
 };
 use crate::instances::{self, UnitState};
 use crate::library::{self, Draft, Drafts, Grid, Library};
-use crate::model::{Project, WireEnd};
+use crate::model::{CompanionTarget, Project, WireEnd};
 use crate::nets;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,7 @@ pub struct InstanceReport {
     pub instance: Id,
     pub designator: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub companion_of: Option<String>,
+    pub companion_of: Option<CompanionTarget>,
     pub component: ComponentRef,
     pub representation: SymbolRef,
     pub physical: Option<PhysicalReport>,
@@ -315,7 +315,7 @@ pub fn instance(project: &Project, id: Id) -> Result<InstanceReport> {
     Ok(InstanceReport {
         instance: id,
         designator: item.designator.clone(),
-        companion_of: item.companion_of.clone(),
+        companion_of: item.companion_of,
         component: item.component,
         representation: SymbolRef::new(resolved.symbol.id, resolved.symbol.revision),
         physical: resolved.physical.map(|p| PhysicalReport {

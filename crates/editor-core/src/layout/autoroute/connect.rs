@@ -27,7 +27,7 @@ use crate::layout::router::{self, RouteIndex, RouteMode, RoutePlan, RouteStepReq
 use crate::layout::{self, CURVE_SLACK_MM, EPS, ViaRequest, WorldPad, apply_routes, via_class};
 use crate::library::{PadKind, PasteRule};
 use crate::model::fill::{Fill, FillRegion};
-use crate::model::{CopperLayer, Project, Track, ViaFill, ViaSpan};
+use crate::model::{CopperLayer, Project, Track, ViaFill, ViaSpan, ViaTenting};
 use crate::rules::signal::{DiffPair, DiffPairId};
 use crate::rules::{ClassLayer, ClassSpan, CopperObject};
 use schemars::JsonSchema;
@@ -169,15 +169,17 @@ fn select_hdi_via_span(
     if hdi.allow_microvias && hi == lo + 1 {
         let holes = project.rules.effective().holes;
         let mv_drill = hdi
-            .microvia_drill_min
+            .microvia_drill_min_nm
+            .map(crate::units::Nm::to_mm_f64)
             .filter(|&d| d > 0.0)
-            .unwrap_or(holes.drill_min)
+            .unwrap_or(holes.drill_min_nm.to_mm_f64())
             .min(drill)
             .max(0.05);
         let mv_diam = hdi
-            .microvia_diameter_min
+            .microvia_diameter_min_nm
+            .map(crate::units::Nm::to_mm_f64)
             .filter(|&d| d > mv_drill)
-            .unwrap_or(mv_drill + 2.0 * holes.via_annular_ring_min)
+            .unwrap_or(mv_drill + 2.0 * holes.via_annular_ring_min_nm.to_mm_f64())
             .min(diameter)
             .max(mv_drill + 0.04);
         return (
@@ -328,16 +330,13 @@ pub(crate) fn is_plane_fill(project: &Project, fill: &Fill) -> bool {
     if fill_area2 <= 1e-6 {
         return false;
     }
+    let [bw, bh] = project.board_size_mm();
     let board_ring = project.board().outer.flatten(FILL_CHORD_MM);
     let board_area2 = if board_ring.len() >= 3 {
         let a2 = signed_area2(&board_ring).abs();
-        if a2 > 1e-6 {
-            a2
-        } else {
-            2.0 * project.board_size[0] * project.board_size[1]
-        }
+        if a2 > 1e-6 { a2 } else { 2.0 * bw * bh }
     } else {
-        2.0 * project.board_size[0] * project.board_size[1]
+        2.0 * bw * bh
     };
     board_area2 > 1e-6 && fill_area2 >= OUTER_PLANE_MIN_BOARD_FRACTION * board_area2
 }
@@ -455,9 +454,9 @@ pub fn diff_route_edits(before: &Project, after: &Project) -> layout::RouteEditS
         if !before_track_ids.contains(&t.id) {
             edits.add.push(layout::RouteRequest {
                 net: t.net,
-                start: t.start,
-                end: t.end,
-                width: t.width,
+                start: t.start_mm(),
+                end: t.end_mm(),
+                width: t.width_mm(),
                 layer: t.layer,
             });
         }
@@ -468,11 +467,11 @@ pub fn diff_route_edits(before: &Project, after: &Project) -> layout::RouteEditS
     let before_via_ids: BTreeSet<Id> = before.vias.iter().map(|v| v.id).collect();
     for v in &before.vias {
         if let Some(nv) = after_vias.get(&v.id)
-            && euclid(v.position, nv.position) > 1e-9
+            && euclid(v.position_mm(), nv.position_mm()) > 1e-9
         {
             edits.move_vias.push(layout::ViaMove {
                 id: v.id,
-                position: nv.position,
+                position: nv.position_mm(),
             });
         }
     }
@@ -480,12 +479,13 @@ pub fn diff_route_edits(before: &Project, after: &Project) -> layout::RouteEditS
         if !before_via_ids.contains(&v.id) {
             edits.vias.push(ViaRequest {
                 net: v.net,
-                position: v.position,
-                drill: v.drill,
-                diameter: v.diameter,
+                position: v.position_mm(),
+                drill: v.drill_mm(),
+                diameter: v.diameter_mm(),
                 span: v.span,
-                tented: v.tented,
+                tenting: v.tenting,
                 fill: v.fill,
+                backdrill: v.backdrill,
             });
         }
     }
@@ -866,7 +866,7 @@ fn pad_reaches_fill(project: &Project, graph: &CopperGraph, pad: &WorldPad, fill
     for &vid in &island.vias {
         if let Some(via) = project.via(vid)
             && via.on(layer, &stack)
-            && fill_covers_point(project, fill, via.position)
+            && fill_covers_point(project, fill, via.position_mm())
         {
             return true;
         }
@@ -874,8 +874,8 @@ fn pad_reaches_fill(project: &Project, graph: &CopperGraph, pad: &WorldPad, fill
     for &tid in &island.tracks {
         if let Some(t) = project.tracks.iter().find(|t| t.id == tid)
             && t.layer == layer
-            && (fill_covers_point(project, fill, t.start)
-                || fill_covers_point(project, fill, t.end))
+            && (fill_covers_point(project, fill, t.start_mm())
+                || fill_covers_point(project, fill, t.end_mm()))
         {
             return true;
         }
@@ -1003,13 +1003,15 @@ fn new_tracks_violate_forbid(
         if t.id < before_next_id {
             return false;
         }
-        if !g.segment_violates_forbid_corridor(t.net, t.layer, t.start, t.end) {
+        let t_start = t.start_mm();
+        let t_end = t.end_mm();
+        if !g.segment_violates_forbid_corridor(t.net, t.layer, t_start, t_end) {
             return false;
         }
         let is_short_pad_escape = pad_positions.iter().any(|&pp| {
             g.segment_violates_forbid_corridor(t.net, t.layer, pp, pp)
-                && euclid(t.start, pp) <= 1.5
-                && euclid(t.end, pp) <= 1.5
+                && euclid(t_start, pp) <= 1.5
+                && euclid(t_end, pp) <= 1.5
         });
         !is_short_pad_escape
     })
@@ -1035,7 +1037,7 @@ pub(crate) fn fanout_specific_pads_to_plane_with_share_radius(
     let (drill, diameter) = work.rules.via_size(class).value;
     let min_width = work.rules.track_width_min(class).value;
     let fan_w = width.min(0.4).max(min_width);
-    let tented = work.rules.effective().mask.tent_vias;
+    let tenting = work.rules.effective().mask.via_tenting;
 
     let mut connected = 0usize;
     let mut length_mm = 0.0;
@@ -1097,14 +1099,15 @@ pub(crate) fn fanout_specific_pads_to_plane_with_share_radius(
             if v.net != net || !v.on(pad_layer, &stack_layers) {
                 continue;
             }
-            let d = euclid(pad.position, v.position);
+            let v_pos = v.position_mm();
+            let d = euclid(pad.position, v_pos);
             if d > 1e-3
                 && d <= share_radius
                 && pad_planes.iter().any(|&pl| {
-                    v.on(pl, &stack_layers) && net_plane_covers_point(work, net, pl, v.position)
+                    v.on(pl, &stack_layers) && net_plane_covers_point(work, net, pl, v_pos)
                 })
             {
-                anchors.push((d, v.position));
+                anchors.push((d, v_pos));
             }
         }
         for other in g_now.pads() {
@@ -1299,8 +1302,9 @@ pub(crate) fn fanout_specific_pads_to_plane_with_share_radius(
                     drill: via_drill,
                     diameter: via_diam,
                     span: via_span,
-                    tented,
+                    tenting,
                     fill: ViaFill::None,
+                    backdrill: None,
                 };
                 let step_req = RouteStepRequest {
                     net,
@@ -1539,7 +1543,7 @@ pub(crate) fn connect_pad_pair_cached(
         0.0
     };
     let (via_drill, via_diameter) = work.rules.via_size(class).value;
-    let tented = work.rules.effective().mask.tent_vias;
+    let tenting = work.rules.effective().mask.via_tenting;
     let planes = plane_layers_for(work, &[net]);
     let straight_mm = euclid(pad_a.position, pad_b.position);
 
@@ -1691,7 +1695,7 @@ pub(crate) fn connect_pad_pair_cached(
                 width,
                 via_drill,
                 via_diameter,
-                tented,
+                tenting,
                 mode,
                 max_detour,
                 straight_mm,
@@ -1733,14 +1737,17 @@ pub(crate) fn connect_pad_pair_cached(
                     if let Some(ObjectRef::Track { id: tid }) = blocker
                         && let Some(bt) = work.tracks.iter().find(|t| t.id == tid)
                         && let Some(ls) = space.layers.iter().find(|l| l.layer == bt.layer)
-                        && let Some(tb) = crate::geometry::Bounds::of([bt.start, bt.end])
+                        && let Some(tb) = crate::geometry::Bounds::of([bt.start_mm(), bt.end_mm()])
                     {
+                        let bt_start = bt.start_mm();
+                        let bt_end = bt.end_mm();
+                        let bt_w = bt.width_mm();
                         let mut near = Vec::new();
-                        ls.portal_grid.near(&tb, bt.width * 0.5 + 0.5, &mut near);
+                        ls.portal_grid.near(&tb, bt_w * 0.5 + 0.5, &mut near);
                         for pid in near {
                             if let Some(p) = ls.portals.get(pid)
-                                && crate::geometry::segments_gap(p.a, p.b, bt.start, bt.end)
-                                    <= bt.width * 0.5 + 0.35
+                                && crate::geometry::segments_gap(p.a, p.b, bt_start, bt_end)
+                                    <= bt_w * 0.5 + 0.35
                             {
                                 failed_portals.push((ls.layer, p.id));
                                 params.banned_portals.insert((ls.layer, p.id));
@@ -1809,7 +1816,7 @@ pub(crate) fn connect_pad_pair_cached(
                     width,
                     via_drill,
                     via_diameter,
-                    tented,
+                    tenting,
                     mode,
                     max_detour,
                     straight_mm,
@@ -1882,16 +1889,20 @@ pub(crate) fn connect_pad_pair_cached(
                             && let Some(ObjectRef::Track { id: tid }) = blocker
                             && let Some(bt) = work.tracks.iter().find(|t| t.id == tid)
                             && let Some(ls) = space.layers.iter().find(|l| l.layer == bt.layer)
-                            && let Some(tb) = crate::geometry::Bounds::of([bt.start, bt.end])
+                            && let Some(tb) =
+                                crate::geometry::Bounds::of([bt.start_mm(), bt.end_mm()])
                         {
                             // Blocking track was added incrementally after `space` was
                             // built: ban its nearby portals directly via `portal_grid`.
+                            let bt_start = bt.start_mm();
+                            let bt_end = bt.end_mm();
+                            let bt_w = bt.width_mm();
                             let mut near = Vec::new();
-                            ls.portal_grid.near(&tb, bt.width * 0.5 + 0.5, &mut near);
+                            ls.portal_grid.near(&tb, bt_w * 0.5 + 0.5, &mut near);
                             for pid in near {
                                 if let Some(p) = ls.portals.get(pid)
-                                    && crate::geometry::segments_gap(p.a, p.b, bt.start, bt.end)
-                                        <= bt.width * 0.5 + 0.35
+                                    && crate::geometry::segments_gap(p.a, p.b, bt_start, bt_end)
+                                        <= bt_w * 0.5 + 0.35
                                 {
                                     failed_portals.push((ls.layer, p.id));
                                     banned_any |= params.banned_portals.insert((ls.layer, p.id));
@@ -2378,15 +2389,17 @@ fn bus_geometry_cost(
             .iter()
             .filter(|t| t.layer == layer && t.net != net)
         {
-            if t.start[0].max(t.end[0]) < smin_x
-                || t.start[0].min(t.end[0]) > smax_x
-                || t.start[1].max(t.end[1]) < smin_y
-                || t.start[1].min(t.end[1]) > smax_y
+            let ts = t.start_mm();
+            let te = t.end_mm();
+            if ts[0].max(te[0]) < smin_x
+                || ts[0].min(te[0]) > smax_x
+                || ts[1].max(te[1]) < smin_y
+                || ts[1].min(te[1]) > smax_y
             {
                 continue;
             }
-            let tdx = t.end[0] - t.start[0];
-            let tdy = t.end[1] - t.start[1];
+            let tdx = te[0] - ts[0];
+            let tdy = te[1] - ts[1];
             let tlen = (tdx * tdx + tdy * tdy).sqrt();
             if tlen < 1.5 {
                 continue;
@@ -2396,18 +2409,17 @@ fn bus_geometry_cost(
             let align = (ux * tux + uy * tuy).abs();
             if !is_diag && align > 0.98 {
                 // Parallel orthogonal neighbour: measure lateral gap and longitudinal overlap.
-                let lat =
-                    ((t.start[0] - seg.start[0]) * (-uy) + (t.start[1] - seg.start[1]) * ux).abs();
+                let lat = ((ts[0] - seg.start[0]) * (-uy) + (ts[1] - seg.start[1]) * ux).abs();
                 if lat > 0.05 && lat <= BUS_BAND_MM {
-                    let p0 = (t.start[0] - seg.start[0]) * ux + (t.start[1] - seg.start[1]) * uy;
-                    let p1 = (t.end[0] - seg.start[0]) * ux + (t.end[1] - seg.start[1]) * uy;
+                    let p0 = (ts[0] - seg.start[0]) * ux + (ts[1] - seg.start[1]) * uy;
+                    let p1 = (te[0] - seg.start[0]) * ux + (te[1] - seg.start[1]) * uy;
                     let ov = p0.max(p1).min(len) - p0.min(p1).max(0.0);
                     if ov >= 1.0 {
                         parallel_bonus += ov * 0.12;
                     }
                 }
             } else if is_diag && len > 3.5 && (tdx.abs() <= 1e-3 || tdy.abs() <= 1e-3) {
-                let gap = crate::geometry::segments_gap(seg.start, seg.end, t.start, t.end);
+                let gap = crate::geometry::segments_gap(seg.start, seg.end, ts, te);
                 if gap <= 2.0 {
                     oblique_pen += 0.35;
                 }
@@ -2433,7 +2445,7 @@ fn plan_chamfered_ortho_ignore(
     let pts = chamfered_ortho_points(from, to, v_first)?;
     // Keep the chamfered corner well inside the board outline so an open-space
     // H-45°-V box never hugs the board edge and starves perimeter nets.
-    let [bw, bh] = cand.board_size;
+    let [bw, bh] = cand.board_size_mm();
     if bw > 4.0 && bh > 4.0 {
         const EDGE_MARGIN_MM: f64 = 0.8;
         if pts[1..3].iter().any(|p| {
@@ -2733,7 +2745,7 @@ fn realize_topo_path(
     width: f64,
     via_drill: f64,
     via_diameter: f64,
-    tented: bool,
+    tenting: ViaTenting,
     mode: RouteMode,
     max_detour: Option<f64>,
     straight_mm: f64,
@@ -2881,7 +2893,7 @@ fn realize_topo_path(
                 prev_dir,
                 via_drill,
                 via_diameter,
-                tented,
+                tenting,
                 mode,
             )
             .or_else(|orig_err| {
@@ -2907,7 +2919,7 @@ fn realize_topo_path(
                         prev_dir,
                         via_drill,
                         via_diameter,
-                        tented,
+                        tenting,
                         mode,
                     ) {
                         return Ok(ok);
@@ -2954,7 +2966,7 @@ fn realize_topo_path(
                             dir1,
                             via_drill,
                             via_diameter,
-                            tented,
+                            tenting,
                             RouteMode::Walkaround,
                         ) {
                             cand = trial;
@@ -3507,7 +3519,7 @@ fn step_layer_change(
     prev_dir: Option<Point>,
     drill: f64,
     diameter: f64,
-    tented: bool,
+    tenting: ViaTenting,
     mode: RouteMode,
 ) -> std::result::Result<(Point, f64, usize), (String, Option<ObjectRef>)> {
     let offsets: &[Point] = &[
@@ -3553,12 +3565,12 @@ fn step_layer_change(
         let vpos = [via_pos[0] + off[0], via_pos[1] + off[1]];
         let hits_via = cand.vias.iter().any(|ov| {
             let need_pad = if ov.net == net {
-                0.5 * (drill + ov.drill) + via_hole_clear
+                0.5 * (drill + ov.drill_mm()) + via_hole_clear
             } else {
-                (0.5 * (diameter + ov.diameter) + via_via_clear)
-                    .max(0.5 * (drill + ov.drill) + via_hole_clear)
+                (0.5 * (diameter + ov.diameter_mm()) + via_via_clear)
+                    .max(0.5 * (drill + ov.drill_mm()) + via_hole_clear)
             };
-            euclid(vpos, ov.position) + 1e-6 < need_pad
+            euclid(vpos, ov.position_mm()) + 1e-6 < need_pad
         });
         if hits_via {
             continue;
@@ -3592,8 +3604,9 @@ fn step_layer_change(
             drill: via_drill,
             diameter: via_diam,
             span: via_span,
-            tented,
+            tenting,
             fill: ViaFill::None,
+            backdrill: None,
         };
         for &m in modes {
             let mut best: Option<(f64, Project, f64, usize)> = None;
@@ -4366,7 +4379,7 @@ fn try_duplicate_pad_via_bridge(
 ) -> Option<Project> {
     let class = layout::net_class(work, net);
     let (drill, diameter) = work.rules.via_size(class).value;
-    let tented = work.rules.effective().mask.tent_vias;
+    let tenting = work.rules.effective().mask.via_tenting;
     if via_class::check_change(work, net, alt_layer, true).is_err() {
         return None;
     }
@@ -4441,8 +4454,9 @@ fn try_duplicate_pad_via_bridge(
                         drill: via1_drill,
                         diameter: via1_diam,
                         span: via1_span,
-                        tented,
+                        tenting,
                         fill: ViaFill::None,
+                        backdrill: None,
                     };
                     let mut after_v1_opt: Option<Project> = None;
                     for &flipped in &[false, true] {
@@ -4514,8 +4528,9 @@ fn try_duplicate_pad_via_bridge(
                             drill: via2_drill,
                             diameter: via2_diam,
                             span: via2_span,
-                            tented,
+                            tenting,
                             fill: ViaFill::None,
+                            backdrill: None,
                         };
                         let mut after_v2_opt: Option<Project> = None;
                         for &flipped in &[false, true] {
@@ -4620,19 +4635,21 @@ fn duplicate_pad_track_tap(
         if t.net != net || t.layer != pad_layer {
             continue;
         }
-        let seg_len = euclid(t.start, t.end);
+        let t_start = t.start_mm();
+        let t_end = t.end_mm();
+        let seg_len = euclid(t_start, t_end);
         if seg_len < 0.5 {
             continue;
         }
-        let d_start = euclid(t.start, pad.position);
-        let d_end = euclid(t.end, pad.position);
+        let d_start = euclid(t_start, pad.position);
+        let d_end = euclid(t_end, pad.position);
         if d_start.min(d_end) > 1.5 {
             continue;
         }
         let (near_pt, far_pt) = if d_start <= d_end {
-            (t.start, t.end)
+            (t_start, t_end)
         } else {
-            (t.end, t.start)
+            (t_end, t_start)
         };
         let d_far = euclid(far_pt, pad.position);
         if d_far < tap_dist_mm * 0.75 {
@@ -5517,9 +5534,11 @@ fn is_axis_aligned_long_exit(start: Point, end: Point, min_len_mm: f64) -> bool 
 fn duplicate_pair_exit_is_clear(cand_proj: &Project, pads: &[WorldPad; 2]) -> bool {
     pads.iter().all(|pad| {
         cand_proj.tracks.iter().any(|t| {
+            let ts = t.start_mm();
+            let te = t.end_mm();
             t.net == pad.net
-                && (euclid(t.start, pad.position) <= 0.25 || euclid(t.end, pad.position) <= 0.25)
-                && is_axis_aligned_long_exit(t.start, t.end, 1.1)
+                && (euclid(ts, pad.position) <= 0.25 || euclid(te, pad.position) <= 0.25)
+                && is_axis_aligned_long_exit(ts, te, 1.1)
         })
     })
 }
@@ -6634,7 +6653,12 @@ fn match_pair_skew(work: &mut Project, pair: &DiffPair, before_drc: &LocalDrcAnc
     type PairLengthMeasurement = (f64, f64, Option<[BTreeSet<Id>; 2]>);
 
     let class = layout::net_class(work, pair.positive);
-    let Some(max_skew) = work.rules.signal(class).pair_max_skew else {
+    let Some(max_skew) = work
+        .rules
+        .signal(class)
+        .pair_max_skew_nm
+        .map(crate::units::Nm::to_mm_f64)
+    else {
         return;
     };
     let target_tol = max_skew.clamp(0.02, 0.10);
@@ -6681,7 +6705,7 @@ fn match_pair_skew(work: &mut Project, pair: &DiffPair, before_drc: &LocalDrcAnc
             .filter(|t| {
                 t.net == shorter_net && !t.locked && path_set.is_none_or(|set| set.contains(&t.id))
             })
-            .map(|t| (euclid(t.start, t.end), t.id))
+            .map(|t| (euclid(t.start_mm(), t.end_mm()), t.id))
             .filter(|(len, _)| *len >= 0.6)
             .collect();
         candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -6827,7 +6851,7 @@ fn realize_pair_topo_path_to(
     let mut layers_used = BTreeSet::new();
     layers_used.insert(cur_layer);
 
-    let tented = cand.rules.effective().mask.tent_vias;
+    let tented = !cand.rules.effective().mask.via_tenting.is_none();
 
     // Flatten `(layer, waypoint, via_before_this_step, is_final)` targets.
     let mut targets: Vec<(CopperLayer, Point, Option<PairVias>, bool)> = Vec::new();
@@ -7007,7 +7031,7 @@ fn find_last_pair_tracks(project: &Project, nets: [Id; 2], head: PairHead) -> Op
             .tracks
             .iter()
             .rev()
-            .find(|t| t.net == net && euclid(t.end, end) < 1e-9)
+            .find(|t| t.net == net && euclid(t.end_mm(), end) < 1e-9)
             .cloned()
     };
     Some([find(nets[0], head.ends[0])?, find(nets[1], head.ends[1])?])
@@ -7083,12 +7107,12 @@ impl LocalDrcAnchor {
         self.tracks = project
             .tracks
             .iter()
-            .map(|t| (t.id, (t.start, t.end, t.width, t.layer)))
+            .map(|t| (t.id, (t.start_mm(), t.end_mm(), t.width_mm(), t.layer)))
             .collect();
         self.vias = project
             .vias
             .iter()
-            .map(|v| (v.id, (v.position, v.drill, v.diameter)))
+            .map(|v| (v.id, (v.position_mm(), v.drill_mm(), v.diameter_mm())))
             .collect();
     }
 }
@@ -7099,12 +7123,12 @@ pub(crate) fn drc_defect_counts(project: &Project) -> LocalDrcAnchor {
     let tracks = project
         .tracks
         .iter()
-        .map(|t| (t.id, (t.start, t.end, t.width, t.layer)))
+        .map(|t| (t.id, (t.start_mm(), t.end_mm(), t.width_mm(), t.layer)))
         .collect();
     let vias = project
         .vias
         .iter()
-        .map(|v| (v.id, (v.position, v.drill, v.diameter)))
+        .map(|v| (v.id, (v.position_mm(), v.drill_mm(), v.diameter_mm())))
         .collect();
     let placed = layout::placed_pads(project);
     let holes: Vec<(CopperRing, CopperObject)> = physical::holes_but_vias(project, &placed)
@@ -7131,9 +7155,9 @@ pub(crate) fn adds_drc_defect(before: &LocalDrcAnchor, after: &Project) -> bool 
     for t in &after.tracks {
         let same = before.tracks.get(&t.id).is_some_and(|&(s, e, w, l)| {
             l == t.layer
-                && (w - t.width).abs() < 1e-12
-                && euclid(s, t.start) < 1e-12
-                && euclid(e, t.end) < 1e-12
+                && (w - t.width_mm()).abs() < 1e-12
+                && euclid(s, t.start_mm()) < 1e-12
+                && euclid(e, t.end_mm()) < 1e-12
         });
         if !same {
             changed_tracks.insert(t.id);
@@ -7145,9 +7169,9 @@ pub(crate) fn adds_drc_defect(before: &LocalDrcAnchor, after: &Project) -> bool 
     let mut changed_via_refs: Vec<&crate::model::Via> = Vec::new();
     for v in &after.vias {
         let same = before.vias.get(&v.id).is_some_and(|&(pos, d, dia)| {
-            euclid(pos, v.position) < 1e-12
-                && (d - v.drill).abs() < 1e-12
-                && (dia - v.diameter).abs() < 1e-12
+            euclid(pos, v.position_mm()) < 1e-12
+                && (d - v.drill_mm()).abs() < 1e-12
+                && (dia - v.diameter_mm()).abs() < 1e-12
         });
         if !same {
             changed_vias.insert(v.id);
@@ -7191,7 +7215,10 @@ pub(crate) fn adds_drc_defect(before: &LocalDrcAnchor, after: &Project) -> bool 
         if before.edges.verdict(&via_ring, pad_edge_clear) != EdgeVerdict::Clear {
             return true;
         }
-        let drill_ring = CopperRing::of_circle(v.position, v.drill);
+        let v_pos = v.position_mm();
+        let v_drill = v.drill_mm();
+        let v_diam = v.diameter_mm();
+        let drill_ring = CopperRing::of_circle(v_pos, v_drill);
         let drill_edge_clear = rules.clearance(
             CopperObject::ViaHole,
             Some(v.net),
@@ -7201,9 +7228,7 @@ pub(crate) fn adds_drc_defect(before: &LocalDrcAnchor, after: &Project) -> bool 
         if before.edges.verdict(&drill_ring, drill_edge_clear) != EdgeVerdict::Clear {
             return true;
         }
-        if v.fill.is_none()
-            && via_hits_open_paste_pad(after, v.position, v.drill, v.diameter, v.fill)
-        {
+        if v.fill.is_none() && via_hits_open_paste_pad(after, v_pos, v_drill, v_diam, v.fill) {
             return true;
         }
         // Pad-hole & mounting-hole spacing (applies even on same net!).
@@ -7224,8 +7249,8 @@ pub(crate) fn adds_drc_defect(before: &LocalDrcAnchor, after: &Project) -> bool 
             if other.id == v.id {
                 continue;
             }
-            let min_center_dist = 0.5 * (v.drill + other.drill) + via_hole_need;
-            if euclid(v.position, other.position) + 1e-6 < min_center_dist {
+            let min_center_dist = 0.5 * (v_drill + other.drill_mm()) + via_hole_need;
+            if euclid(v_pos, other.position_mm()) + 1e-6 < min_center_dist {
                 return true;
             }
         }
@@ -7257,11 +7282,13 @@ pub(crate) fn pair_impedance_defects(project: &Project, pair: &DiffPair) -> usiz
         let Some(t) = tracks_by_id.get(&tid) else {
             return false;
         };
-        if euclid(t.start, t.end) > PAD_ESCAPE_EXEMPT_MM {
+        let ts = t.start_mm();
+        let te = t.end_mm();
+        if euclid(ts, te) > PAD_ESCAPE_EXEMPT_MM {
             return false;
         }
         pad_centers.iter().any(|&pc| {
-            euclid(t.start, pc) <= PAD_ESCAPE_EXEMPT_MM && euclid(t.end, pc) <= PAD_ESCAPE_EXEMPT_MM
+            euclid(ts, pc) <= PAD_ESCAPE_EXEMPT_MM && euclid(te, pc) <= PAD_ESCAPE_EXEMPT_MM
         })
     };
 
@@ -7306,7 +7333,7 @@ pub(crate) fn pair_impedance_defects(project: &Project, pair: &DiffPair) -> usiz
     // 3. Uncoupled-length limit (`pair.uncoupled`) when configured on the pair
     //    or its net class (e.g. catches split-layer uncoupled trunks while
     //    leaving skew to `match_pair_skew` after routing).
-    if signal.pair_max_uncoupled.is_some() {
+    if signal.pair_max_uncoupled_nm.is_some() {
         let pair_graph = CopperGraph::of_nets(project, &[pair.positive, pair.negative]);
         let has_uncoupled = layout::length::pair_checks(
             project,
@@ -7338,7 +7365,7 @@ fn via_hits_open_paste_pad(
         return false;
     }
     let reach = 0.5 * drill.max(diameter);
-    let reduction = project.rules.effective().paste.reduction;
+    let reduction = project.rules.effective().paste.reduction_nm.to_mm_f64();
     for pad in layout::placed_pads(project) {
         let grown = match &pad.pad.paste {
             PasteRule::Inherit => -reduction,
@@ -7541,11 +7568,12 @@ fn try_fine_pitch_escape(
                 .vias
                 .iter()
                 .filter(|v| {
+                    let vp = v.position_mm();
                     v.net == net
-                        && euclid(v.position, other_pad.position) >= 0.80
-                        && euclid(v.position, tight_pad.position) >= 0.80
+                        && euclid(vp, other_pad.position) >= 0.80
+                        && euclid(vp, tight_pad.position) >= 0.80
                 })
-                .map(|v| v.position)
+                .map(|v| v.position_mm())
                 .collect();
             vs.sort_by(|&a, &b| {
                 euclid(a, tight_pad.position).total_cmp(&euclid(b, tight_pad.position))
@@ -7681,7 +7709,7 @@ fn try_fine_pitch_escape(
             let class = layout::net_class(&trial, net);
             let min_w = trial.rules.track_width_min(class).value;
             let (via_drill, via_diameter) = trial.rules.via_size(class).value;
-            let tented = trial.rules.effective().mask.tent_vias;
+            let tenting = trial.rules.effective().mask.via_tenting;
             let end_layers: Vec<CopperLayer> = allowed_layers
                 .iter()
                 .copied()
@@ -7746,8 +7774,9 @@ fn try_fine_pitch_escape(
                         drill: vdrill,
                         diameter: vdiam,
                         span: vspan,
-                        tented,
+                        tenting,
                         fill: ViaFill::None,
+                        backdrill: None,
                     };
                     let mut with_via = trial.clone();
                     let via_edit = layout::RouteEditSet {
@@ -7800,7 +7829,7 @@ fn try_fine_pitch_escape(
                     width,
                     via_drill,
                     via_diameter,
-                    tented,
+                    tenting,
                     mode,
                     max_detour,
                     straight_mm,
@@ -7846,7 +7875,7 @@ fn try_fine_pitch_escape(
                         width,
                         via_drill,
                         via_diameter,
-                        tented,
+                        tenting,
                         mode,
                         max_detour,
                         euclid(tight_pad.position, tap_via).max(0.5),
@@ -7989,7 +8018,7 @@ fn try_fine_pitch_escape(
                     let class = layout::net_class(&trial, net);
                     let min_w = trial.rules.track_width_min(class).value;
                     let (via_drill, via_diameter) = trial.rules.via_size(class).value;
-                    let tented = trial.rules.effective().mask.tent_vias;
+                    let tenting = trial.rules.effective().mask.via_tenting;
                     let space = RouteSpace::of(&trial);
                     let aux = SpaceGraphAux::of(&space);
                     let rules = BoardRules::of(&trial);
@@ -8049,7 +8078,7 @@ fn try_fine_pitch_escape(
                         nw_a.min(nw_b),
                         via_drill,
                         via_diameter,
-                        tented,
+                        tenting,
                         mode,
                         max_detour,
                         straight_mm,
@@ -8202,10 +8231,11 @@ mod tests {
         p.tracks.push(Track {
             id: 9001,
             net: 42,
-            start: [0.8, 0.0],
-            end: [0.8, 22.0],
-            width: 0.25,
+            start: crate::units::PointNm::from_mm_f64_rounded([0.8, 0.0])?,
+            end: crate::units::PointNm::from_mm_f64_rounded([0.8, 22.0])?,
+            width_nm: crate::units::Nm::from_mm_f64_rounded(0.25)?,
             layer: CopperLayer::Bottom,
+            teardrop: None,
             locked: false,
         });
         let cost_v = bus_geometry_cost(&p, 99, CopperLayer::Bottom, &ortho_v_reqs);

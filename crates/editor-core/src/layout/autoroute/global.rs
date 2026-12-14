@@ -701,7 +701,7 @@ pub fn solve_global_with_prior(
     // ascending length.
     let mut order: Vec<usize> = (0..tasks.len()).collect();
     if let Some(l3a) = strategy.and_then(|s| s.l3a.as_ref()) {
-        let feats = extract_l3a_features(&tasks, space, project.board_size);
+        let feats = extract_l3a_features(&tasks, space, project.board_size_mm());
         let keys: Vec<i64> = feats.iter().map(|f| l3a.order_key(f)).collect();
         order.sort_by(|&a, &b| {
             let ta = &tasks[a];
@@ -802,7 +802,7 @@ pub fn solve_global_with_prior(
     // automatically when `tasks.len() >= LARGE_BOARD_NET_THRESHOLD` or when
     // explicitly enabled / backed by a caller-supplied `WavefrontBackend`.
     if force_wavefront || wavefront_backend.is_some() || tasks.len() >= LARGE_BOARD_NET_THRESHOLD {
-        let wf_problem = build_wavefront_problem(space, &tasks, project.board_size);
+        let wf_problem = build_wavefront_problem(space, &tasks, project.board_size_mm());
         let default_backend = CpuWavefrontBackend;
         let backend: &dyn WavefrontBackend = wavefront_backend.unwrap_or(&default_backend);
         let wf_map = backend.compute_wavefront_congestion(&wf_problem);

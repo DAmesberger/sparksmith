@@ -94,12 +94,12 @@ impl CopperGraph {
                         .vias
                         .iter()
                         .filter_map(|id| vias.get(id))
-                        .any(|v| v.on(*layer, &layers) && within(v.position))
+                        .any(|v| v.on(*layer, &layers) && within(v.position_mm()))
                     || island
                         .tracks
                         .iter()
                         .filter_map(|id| tracks.get(id))
-                        .any(|t| t.layer == *layer && (within(t.start) || within(t.end)));
+                        .any(|t| t.layer == *layer && (within(t.start_mm()) || within(t.end_mm())));
                 if met {
                     dsu.union(i, islands.len() + k);
                 }

@@ -242,7 +242,9 @@ fn partner_line(
         (t.net == partner
             && t.layer == line.layer
             && !state.hidden.contains(&k)
-            && coupled(t.width).beside(here, [t.start, t.end]).is_some())
+            && coupled(t.width_mm())
+                .beside(here, [t.start_mm(), t.end_mm()])
+                .is_some())
         .then_some(k)
     })?;
     adopt_line(ctx, state, k)
@@ -479,8 +481,8 @@ fn apart(ctx: &Ctx<'_>, line: &Line, other: &Line, bent: &Bent) -> bool {
 /// that neither a source nor the user set.
 fn added_skew_limit(ctx: &Ctx<'_>, pair: &DiffPair) -> f64 {
     let class = crate::layout::net_class(ctx.project, pair.positive);
-    match ctx.project.rules.signal(class).pair_max_skew {
-        Some(max) => max * ADDED_SKEW_SHARE,
+    match ctx.project.rules.signal(class).pair_max_skew_nm {
+        Some(max) => max.to_mm_f64() * ADDED_SKEW_SHARE,
         None => LENGTH_TOLERANCE_MM,
     }
 }

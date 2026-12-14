@@ -350,7 +350,7 @@ mod tests {
             &mut rules,
             crate::rules::RulesCommand::SetOverride {
                 key: crate::rules::RuleKey::SilkPadClearance,
-                value: crate::rules::RuleValue::Length(SILK_PAD_CLEARANCE_MM),
+                value: crate::rules::RuleValue::Length(nm(SILK_PAD_CLEARANCE_MM)),
             },
         )?;
         for case in CASES {

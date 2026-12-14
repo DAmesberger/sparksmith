@@ -216,11 +216,13 @@ impl CopperGraph {
                         let Some(t) = self.tracks.get(index) else {
                             continue;
                         };
-                        let length = (t.end[0] - t.start[0]).hypot(t.end[1] - t.start[1]);
+                        let start = t.start_mm();
+                        let end_pt = t.end_mm();
+                        let length = (end_pt[0] - start[0]).hypot(end_pt[1] - start[1]);
                         let end = if vertex.station <= JOIN_TOLERANCE_MM {
-                            Some(t.start)
+                            Some(start)
                         } else if vertex.station >= length - JOIN_TOLERANCE_MM {
-                            Some(t.end)
+                            Some(end_pt)
                         } else {
                             None
                         };
@@ -262,7 +264,7 @@ impl CopperGraph {
                         .sum();
                     joints <= 1
                 })
-                .filter_map(|&index| self.vias.get(index).map(|v| v.position))
+                .filter_map(|&index| self.vias.get(index).map(|v| v.position_mm()))
                 .collect();
             let floating = members
                 .first()

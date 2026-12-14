@@ -334,13 +334,12 @@ fn orient_unit_round_trips_as_json_and_rejects_bad_params() -> Result<()> {
         request
     );
     apply(&mut engine, operation)?;
-    let saved = crate::format::encode(&engine.to_file())?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&saved).map_err(|e| Error::Invalid(e.to_string()))?;
+    let value =
+        serde_json::to_value(engine.to_file()).map_err(|e| Error::Invalid(e.to_string()))?;
     let stored = &value["project"]["occurrences"][0];
     assert_eq!(stored["rotation"], "r270");
     assert_eq!(stored["mirror"], true);
-    let reopened = crate::format::decode(&saved)?;
+    let reopened = crate::format::roundtrip_tree(&engine.to_file())?;
     assert_eq!(reopened, engine.to_file());
     for bad in [
         json!({"occurrence": o.id, "rotation": "r45", "mirror": false}),
@@ -362,7 +361,6 @@ fn orient_unit_round_trips_as_json_and_rejects_bad_params() -> Result<()> {
         o.remove("rotation");
         o.remove("mirror");
     }
-    let bytes = serde_json::to_vec(&old).map_err(|e| Error::Invalid(e.to_string()))?;
-    assert!(crate::format::decode(&bytes).is_err());
+    assert!(serde_json::from_value::<crate::format::EditorFile>(old).is_err());
     Ok(())
 }

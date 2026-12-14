@@ -41,7 +41,7 @@ fn profile(id: &str, fabricator: &str, clearance: f64) -> Fallible<RuleProfile> 
     p.set(
         key(),
         RuleEntry::value(
-            RuleValue::Length(clearance),
+            RuleValue::Length(nm(clearance)),
             &format!("Invented row: pad to NPTH {clearance} mm"),
         ),
     )?;
@@ -66,11 +66,14 @@ fn connector_board(board: RuleProfile) -> Fallible<Project> {
     for (designator, x) in [("R1", 10.0), ("R2", 25.0)] {
         crate::layout::apply(
             &mut project,
-            LayoutCommand::Move {
-                instance: by_designator(&engine, designator)?,
-                position: [x, 10.0],
-                rotation_deg: 0.0,
-                layer: Layer::Top,
+            LayoutCommand::MoveParts {
+                moves: vec![crate::layout::arrange::PartMove {
+                    instance: by_designator(&engine, designator)?,
+                    position: [x, 10.0],
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             },
         )?;
     }
@@ -225,9 +228,9 @@ fn the_same_fabricators_profile_is_suggested_first() -> Fallible<()> {
 fn a_profile_that_does_not_state_the_need_comes_last_and_says_so() -> Fallible<()> {
     let unclear = |id: &str, fabricator: &str, to: f64| -> Fallible<RuleProfile> {
         let mut p = profile(id, fabricator, 0.2)?;
-        let mut entry = RuleEntry::value(RuleValue::Length(0.2), "Invented row");
+        let mut entry = RuleEntry::value(RuleValue::Length(nm(0.2)), "Invented row");
         entry.unclear = Some(crate::rules::profile::Unclear {
-            to,
+            to: RuleValue::Length(nm(to)),
             source: "Page A says 0.2 mm, page B less.".into(),
         });
         p.set(key(), entry)?;
@@ -424,7 +427,7 @@ fn under_jlcpcb_a_pad_beside_an_unplated_hole_is_not_stated() -> Fallible<()> {
 /// wording the production check uses, never the track's 0.2 mm as a need.
 #[test]
 fn under_jlcpcb_a_via_beside_an_unplated_hole_is_not_stated() -> Fallible<()> {
-    use crate::model::{Via, ViaSpan};
+    use crate::model::{Via, ViaSpan, ViaTenting};
     let profile = fixtures::jlcpcb_example()?;
     for key in [CopperObject::Via, CopperObject::Fill, CopperObject::Pad] {
         let key = RuleKey::Clearance {
@@ -432,7 +435,11 @@ fn under_jlcpcb_a_via_beside_an_unplated_hole_is_not_stated() -> Fallible<()> {
             b: CopperObject::NpthHole,
         }
         .normalized();
-        assert_eq!(profile.unclear(key).map(|u| u.to), Some(0.0), "{key:?}");
+        assert_eq!(
+            profile.unclear(key).and_then(|u| u.to_scalar()),
+            Some(0.0),
+            "{key:?}"
+        );
     }
     let mut project = connector_board(profile)?;
     let hole = placed_pads(&project)
@@ -446,12 +453,13 @@ fn under_jlcpcb_a_via_beside_an_unplated_hole_is_not_stated() -> Fallible<()> {
     project.vias.push(Via {
         id,
         net,
-        position: [at[0], at[1] - HOLE / 2.0 - 0.15 - 0.3],
-        drill: 0.3,
-        diameter: 0.6,
+        position: pt([at[0], at[1] - HOLE / 2.0 - 0.15 - 0.3]),
+        drill_nm: nm(0.3),
+        diameter_nm: nm(0.6),
         span: ViaSpan::Through,
-        tented: true,
+        tenting: ViaTenting::Both,
         fill: Default::default(),
+        backdrill: None,
         locked: false,
     });
     let report = report(&project)?;

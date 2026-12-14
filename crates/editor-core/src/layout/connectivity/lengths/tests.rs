@@ -204,11 +204,14 @@ fn collinear(n: usize) -> Result<Project> {
         .ok_or_else(|| crate::Error::NotFound("R2".into()))?;
     layout::apply(
         &mut project,
-        layout::LayoutCommand::Move {
-            instance: r2,
-            position: [end + 0.8, 10.0],
-            rotation_deg: 0.0,
-            layer: crate::model::Layer::Top,
+        layout::LayoutCommand::MoveParts {
+            moves: vec![layout::arrange::PartMove {
+                instance: r2,
+                position: [end + 0.8, 10.0],
+                rotation_deg: 0.0,
+                layer: crate::model::Layer::Top,
+            }],
+            copper: None,
         },
     )?;
     for k in 0..n {

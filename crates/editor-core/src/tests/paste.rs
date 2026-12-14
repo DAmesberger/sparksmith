@@ -478,10 +478,9 @@ fn a_paste_into_another_project_never_changes_a_pin_mapping() -> Result<()> {
     pasted(&mut destination, copy(true)?, [0.0, 60.0])?;
     assert_eq!(destination.project().library.revisions().len(), imported);
     // It saves and reopens, and undo takes the paste and its import back.
-    let bytes = crate::format::encode(&crate::format::EditorFile::from_document(
+    crate::format::roundtrip_tree(&crate::format::EditorFile::from_document(
         destination.document(),
     ))?;
-    crate::format::decode(&bytes)?;
     destination.undo()?;
     destination.undo()?;
     assert_eq!(destination.project(), &original, "undone");

@@ -65,8 +65,8 @@ pub enum FabricationCommand {
 declare_entries!(FabricationCommand in checks {
     Waive "fabrication.waive" Ask "Waive a production finding",
     Unwaive "fabrication.unwaive" Edit "Withdraw a waiver",
-    PanelSet "fab.panel_set" Edit "Set panelization spec" [in fab, since(4, 0)],
-    PanelClear "fab.panel_clear" Edit "Clear panelization spec" [in fab, since(4, 0)],
+    PanelSet "fab.panel_set" Edit "Set panelization spec" [in fab],
+    PanelClear "fab.panel_clear" Edit "Clear panelization spec" [in fab],
 });
 
 /// Apply one waiver command; `reason_required` refuses a waiver without a
@@ -731,7 +731,12 @@ fn legend_name(text: &str, designator: &str) -> String {
 /// to an edge than the silkscreen edge clearance
 /// ([`legend_check::legend_off_board`]), under its production codes.
 fn legend_against_the_board(project: &Project, items: &mut Vec<PreflightItem>) {
-    let limit = project.rules.effective().silkscreen.edge_clearance;
+    let limit = project
+        .rules
+        .effective()
+        .silkscreen
+        .edge_clearance_nm
+        .to_mm_f64();
     let names: BTreeMap<Id, (&str, DefinitionId)> = project
         .instances
         .iter()

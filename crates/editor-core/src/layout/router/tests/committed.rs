@@ -24,7 +24,7 @@ fn committed_routes_are_refused_as_the_whole_board_refuses_them() -> Fallible {
     let whole = world::RouteIndex::of(project);
     let stack = project.stackup.layers();
     let nets: Vec<Id> = project.nets.iter().map(|n| n.id).collect();
-    let [w, h] = project.board_size;
+    let [w, h] = project.board_size_mm();
     let mut rng = Rng(0x0dd_ba11_cafe_f00d);
     let (mut refused, mut clear) = (0, 0);
     for k in 0..400 {
@@ -35,12 +35,13 @@ fn committed_routes_are_refused_as_the_whole_board_refuses_them() -> Fallible {
             let via = Via {
                 id: 0,
                 net,
-                position: at,
-                drill: 0.3,
-                diameter: 0.6,
+                position: crate::units::PointNm::from_mm_f64_rounded(at)?,
+                drill_nm: crate::units::Nm::from_mm_f64_rounded(0.3)?,
+                diameter_nm: crate::units::Nm::from_mm_f64_rounded(0.6)?,
                 span: crate::model::ViaSpan::Through,
-                tented: true,
+                tenting: crate::model::ViaTenting::Both,
                 fill: Default::default(),
+                backdrill: None,
                 locked: false,
             };
             pieces.push(world::Piece::via(&via, &stack));

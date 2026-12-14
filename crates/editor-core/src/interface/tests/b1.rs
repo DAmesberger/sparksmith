@@ -23,6 +23,7 @@ use crate::model::dimension::{BoardRef, FeatureRef, FollowedFaceId, PadPoint};
 use crate::model::interface::{
     AutoRule, DatumId, DatumSource, PublishedDatum, PublishedRecord, Slot, Tier,
 };
+use crate::units::{Nm, PointNm};
 use crate::{Engine, Error, InstanceCommand, Operation, Query, QueryResult, schematic};
 use std::collections::BTreeSet;
 
@@ -55,17 +56,19 @@ fn first_instance(engine: &Engine) -> Fallible<Id> {
 }
 
 fn square(min: [f64; 2], max: [f64; 2]) -> Outline {
+    let pt = |p: [f64; 2]| PointNm::from_mm_f64_rounded(p).unwrap_or_default();
+    let start = pt(min);
     Outline {
-        start: min,
+        start,
         segments: vec![
             Segment::Line {
-                to: [max[0], min[1]],
+                to: pt([max[0], min[1]]),
             },
-            Segment::Line { to: max },
+            Segment::Line { to: pt(max) },
             Segment::Line {
-                to: [min[0], max[1]],
+                to: pt([min[0], max[1]]),
             },
-            Segment::Line { to: min },
+            Segment::Line { to: start },
         ],
     }
 }
@@ -81,10 +84,10 @@ fn sketched() -> Fallible<Engine> {
     project.interface = Default::default();
     let hole = |id, at: [f64; 2]| SolvedMountingHole {
         id: BoardFeatureId(id),
-        at,
-        drill: 3.2,
+        at: PointNm::from_mm_f64_rounded(at).unwrap_or_default(),
+        drill_nm: Nm::from_mm_f64_rounded(3.2).unwrap_or(Nm::ZERO),
         plated: false,
-        pad_diameter: None,
+        pad_diameter_nm: None,
     };
     let role = |id, center: &str| MountingHoleRole {
         id: BoardFeatureId(id),
@@ -132,11 +135,11 @@ fn sketched() -> Fallible<Engine> {
             }],
         },
         current: true,
-        outline_fit: 0.01,
+        outline_fit_nm: Nm::from_mm_f64_rounded(0.01)?,
         fault: None,
         idle: Vec::new(),
     }));
-    project.board_size = [60.0, 40.0];
+    project.board_size = PointNm::from_mm_f64_rounded([60.0, 40.0])?;
     file.project = project;
     Ok(Engine::from_file(file)?)
 }
@@ -215,7 +218,7 @@ fn open_outline() -> ShapeFault {
     ShapeFault {
         kind: ShapeFaultKind::Open,
         message: "The board outline is open.".into(),
-        at: vec![[0.0, 0.0]],
+        at: vec![PointNm::ORIGIN],
     }
 }
 
@@ -343,8 +346,7 @@ fn an_invalid_outline_blocks_publishing() -> Fallible {
 
 /// Save and reopen through the document format.
 fn reopened(engine: &Engine) -> Fallible<Engine> {
-    let bytes = format::encode(&engine.to_file())?;
-    let file: EditorFile = format::decode(&bytes)?;
+    let file: EditorFile = format::roundtrip_tree(&engine.to_file())?;
     Ok(Engine::from_file(file)?)
 }
 
@@ -594,7 +596,10 @@ fn b1_refused_exports_change_nothing() -> Fallible {
     export(&mut engine, ExportTarget::PartFrame { instance: part })?;
     let refusals = [
         ExportTarget::Feature {
-            feature: BoardRef::FollowedFace(FollowedFaceId(1)),
+            feature: BoardRef::FollowedFace {
+                link: crate::model::AssemblyLinkId(1),
+                id: FollowedFaceId(1),
+            },
         },
         ExportTarget::PartFrame { instance: 999_999 },
         ExportTarget::PartEnvelope { instance: 999_999 },
@@ -897,7 +902,9 @@ fn b1_selection_never_changes_the_interface() -> Fallible {
 fn unrelated_edits_leave_the_table_shared() -> Fallible {
     let mut engine = sketched()?;
     assert!(
-        !String::from_utf8(format::encode(&engine.to_file())?)?.contains("\"interface\""),
+        !format::encode_tree(&engine.to_file())?
+            .iter()
+            .any(|(path, _)| path.contains("interface")),
         "an untouched document writes no interface"
     );
     let part = first_instance(&engine)?;

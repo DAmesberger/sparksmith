@@ -14,7 +14,7 @@ use crate::layout::{self, WorldPad};
 use crate::library::{Outline, PadShape, Segment};
 use crate::model::fill::{FillSettings, FillSpec};
 use crate::model::{CopperLayer, Fill, Layer, Project, Stackup, Track, Via, ViaSpan};
-use crate::tests::support::pt;
+use crate::tests::support::{nm, pt};
 
 pub(super) const R1_2: Point = [10.8, 10.0];
 pub(super) const R2_1: Point = [24.2, 10.0];
@@ -29,10 +29,11 @@ pub(super) fn track(
     project.tracks.push(Track {
         id,
         net: SHARED,
-        start,
-        end,
-        width: 0.3,
+        start: pt(start),
+        end: pt(end),
+        width_nm: nm(0.3),
         layer,
+        teardrop: None,
         locked: false,
     });
     Ok(id)
@@ -43,12 +44,13 @@ pub(super) fn via(project: &mut Project, position: Point, span: ViaSpan) -> Resu
     project.vias.push(Via {
         id,
         net: SHARED,
-        position,
-        drill: 0.3,
-        diameter: 0.6,
+        position: pt(position),
+        drill_nm: nm(0.3),
+        diameter_nm: nm(0.6),
         span,
-        tented: true,
+        tenting: crate::model::ViaTenting::Both,
         fill: Default::default(),
+        backdrill: None,
         locked: false,
     });
     Ok(id)
@@ -184,9 +186,9 @@ fn c4_a_blind_via_joins_only_the_layers_it_spans() -> Result<()> {
     let blind = via(
         &mut project,
         [17.0, 10.0],
-        ViaSpan::Between {
-            from: CopperLayer::Top,
-            to: CopperLayer::Inner(1),
+        ViaSpan::Blind {
+            start_layer: CopperLayer::Top,
+            end_layer: CopperLayer::Inner(1),
         },
     )?;
     let bottom = track(
@@ -229,12 +231,12 @@ fn c4_a_blind_via_joins_only_the_layers_it_spans() -> Result<()> {
 
 pub(super) fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Outline {
     Outline {
-        start: [x0, y0],
+        start: pt([x0, y0]),
         segments: vec![
-            Segment::Line { to: [x1, y0] },
-            Segment::Line { to: [x1, y1] },
-            Segment::Line { to: [x0, y1] },
-            Segment::Line { to: [x0, y0] },
+            Segment::Line { to: pt([x1, y0]) },
+            Segment::Line { to: pt([x1, y1]) },
+            Segment::Line { to: pt([x0, y1]) },
+            Segment::Line { to: pt([x0, y0]) },
         ],
     }
 }
@@ -274,7 +276,7 @@ fn c5_a_track_leaving_a_fill_to_an_open_end_is_a_stub() -> Result<()> {
     assert!(stub.message.contains("(17, 15) mm"), "{}", stub.message);
     // Moved, the track makes the fill stale: its joins stop counting.
     if let Some(t) = project.tracks.iter_mut().find(|t| t.id == open) {
-        t.end = [17.5, 15.0];
+        t.end = pt([17.5, 15.0]);
     }
     assert_eq!(codes(&connectivity(&project), "board.unrouted").len(), 2);
     Ok(())
@@ -765,15 +767,15 @@ fn thermal_pad_barrels_connect_a_bottom_route_only_at_the_drilled_rings() -> Res
         .iter_mut()
         .find(|t| t.id == id)
         .ok_or_else(|| Error::NotFound("route".into()))?;
-    route.start[1] += 0.35;
-    route.end[1] += 0.35;
+    route.start = pt([route.start_mm()[0], route.start_mm()[1] + 0.35]);
+    route.end = pt([route.end_mm()[0], route.end_mm()[1] + 0.35]);
     assert_eq!(CopperGraph::of(&project).airwires().len(), 1);
     project.tracks.clear();
     // A bottom plane along y=10.11 contacts the walls but misses both bores.
     let fill = project.allocate()?;
     let outline = rect(10., 10.11, 25., 11.);
     let region = crate::model::fill::FilledRegion {
-        outer: outline.flatten(0.001),
+        outer: outline.flatten(0.001).into_iter().map(pt).collect(),
         holes: vec![],
     };
     project.fills.push(Fill::from_spec(

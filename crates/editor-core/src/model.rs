@@ -6,7 +6,7 @@ pub use crate::geometry::Point;
 use crate::ids::{ComponentRef, DefinitionId, Endpoint, Id, PartRef, SheetId, TerminalId, UnitId};
 use crate::library::{Drafts, Library, Rotation};
 use crate::shared::Shared;
-use crate::units::{Nm, PointNm};
+use crate::units::{Angle, Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +28,7 @@ pub mod sheet;
 mod stackup;
 pub mod variants;
 mod via;
+pub use assembly_link::AssemblyLinkId;
 pub use block::Block;
 pub use board::{BoardShape, SolvedBoard};
 pub use board_text::{BoardText, BoardTextSpec};
@@ -40,16 +41,27 @@ pub use sheet::{
     SheetDrawing, SheetItem, SheetPin, SheetSide, SheetSymbol, Sheets,
 };
 pub use stackup::{
-    BarrelPlating, COPPER_UM_RANGE, CopperFoil, CopperLayer, DIELECTRIC_MM_RANGE, DK_RANGE,
-    Dielectric, DielectricKind, DielectricSheet, GlassDk, GlassStep, GlassStyle, MASK_UM_RANGE,
+    BarrelPlating, BendLine, COPPER_NM_RANGE, COPPER_UM_RANGE, CopperFoil, CopperLayer, DF_RANGE,
+    DIELECTRIC_MM_RANGE, DIELECTRIC_NM_RANGE, DK_RANGE, Dielectric, DielectricKind,
+    DielectricSheet, GlassDk, GlassStep, GlassStyle, MASK_NM_RANGE, MASK_UM_RANGE,
     MAX_COPPER_LAYERS, MIN_COPPER_LAYERS, OUNCE_UM, PickedStackup, PresetDielectric, Stackup,
-    StackupPresets, Unsaved, sheets_dk, weighted_dk,
+    StackupPresets, StackupZone, StackupZoneId, Unsaved, sheets_dk, weighted_dk,
 };
 pub use variants::{AssemblyVariant, AssemblyVariants, Population, VariantOverride};
-pub use via::{Via, ViaFill, ViaSpan};
+pub use via::{Via, ViaBackdrill, ViaFill, ViaSpan, ViaTenting};
 
 /// Maximum JSON document size in a project container (see the file format).
 pub const DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Typed companion / decoupling target pointing to a parent component instance
+/// and optionally a specific terminal on that parent.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct CompanionTarget {
+    pub instance: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalId>,
+}
 
 /// The physical implementation an instance uses, as lineages resolved
 /// through its pinned component revision.
@@ -123,11 +135,15 @@ pub struct ComponentInstance {
     /// population and purchasing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub placement_excluded: bool,
-    /// Optional companion / decoupling parent designator (e.g. `"U1"` or
-    /// `"U1:VDD"`), tagging this part (decoupling capacitor, crystal, ESD
-    /// diode, or bias passive) to be placed tightly beside that parent part.
+    /// Optional typed companion / decoupling target pointing to a parent
+    /// instance (and optionally a specific terminal on that parent), tagging
+    /// this part (decoupling capacitor, crystal, ESD diode, or bias passive)
+    /// to be placed tightly beside that parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub companion_of: Option<String>,
+    pub companion_of: Option<CompanionTarget>,
+    /// Approved drop-in alternate manufacturer parts for purchasing/sourcing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternates: Vec<PartRef>,
 }
 
 impl ComponentInstance {
@@ -161,6 +177,7 @@ impl ComponentInstance {
             bom_excluded,
             placement_excluded,
             companion_of,
+            alternates,
         } = self;
         ComponentInstance {
             // A copied part has no board placement yet. An anchor refers to
@@ -194,7 +211,8 @@ impl ComponentInstance {
             population: *population,
             bom_excluded: *bom_excluded,
             placement_excluded: *placement_excluded,
-            companion_of: companion_of.clone(),
+            companion_of: *companion_of,
+            alternates: alternates.clone(),
         }
     }
 }
@@ -202,17 +220,23 @@ impl ComponentInstance {
 /// Where one instance prints a text of its footprint, relative to where the
 /// footprint prints it. It belongs to the part: it turns and flips with the
 /// placement.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TextPlacement {
-    /// Added to the text's position, in the footprint's own axes, mm.
-    pub offset: Point,
+    /// Added to the text's position, in the footprint's own axes, nm.
+    pub offset: PointNm,
     /// Quarter turns added to the text's rotation.
     #[serde(default)]
     pub turn: crate::library::graphics::Rotation,
     /// Omit this text from silkscreen, drawings and preflight on this instance.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+}
+
+impl TextPlacement {
+    pub fn offset_mm(&self) -> Point {
+        self.offset.to_mm_f64()
+    }
 }
 
 /// One unit of one instance drawn on the sheet. Each (instance, unit) has at
@@ -466,12 +490,12 @@ pub enum Layer {
     Bottom,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
     pub instance: Id,
-    pub position: Point,
-    pub rotation_deg: f64,
+    pub position: PointNm,
+    pub rotation_mdeg: Angle,
     pub layer: Layer,
     pub locked: bool,
     /// How fills join this part's pads, over each fill's settings
@@ -485,6 +509,16 @@ pub struct Placement {
 }
 
 impl Placement {
+    /// Position in millimetres for computation.
+    pub fn position_mm(&self) -> Point {
+        self.position.to_mm_f64()
+    }
+
+    /// Rotation in degrees counter-clockwise for computation.
+    pub fn rotation_deg(&self) -> f64 {
+        self.rotation_mdeg.to_degrees_f64()
+    }
+
     /// The fill override of one pad: its own over the part's.
     pub fn fill_override_of(&self, pad: crate::ids::PadId) -> fill::PadFillOverride {
         self.pad_fill_overrides
@@ -494,16 +528,46 @@ impl Placement {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+/// Teardrop fillet specification on one or both ends of a copper track.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct TrackTeardrop {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub end: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_nm: Option<Nm>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Track {
     pub id: Id,
     pub net: Id,
-    pub start: Point,
-    pub end: Point,
-    pub width: f64,
+    pub start: PointNm,
+    pub end: PointNm,
+    pub width_nm: Nm,
     pub layer: CopperLayer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teardrop: Option<TrackTeardrop>,
     pub locked: bool,
+}
+
+impl Track {
+    pub fn start_mm(&self) -> Point {
+        self.start.to_mm_f64()
+    }
+
+    pub fn end_mm(&self) -> Point {
+        self.end.to_mm_f64()
+    }
+
+    pub fn width_mm(&self) -> f64 {
+        self.width_nm.to_mm_f64()
+    }
 }
 
 /// Soldermask colour as fabricators offer it.
@@ -708,7 +772,7 @@ pub struct Project {
     pub placements: Shared<Vec<Placement>>,
     pub tracks: Shared<Vec<Track>>,
     pub vias: Shared<Vec<Via>>,
-    pub board_size: Point,
+    pub board_size: PointNm,
     /// Copper and dielectric layers; sets the board's thickness.
     pub stackup: Stackup,
     /// What the fabricator is asked to build. Saved with the design; the 3D
@@ -778,10 +842,14 @@ pub struct Project {
     /// their append-only slot table (docs/architecture/board-interface.md).
     #[serde(default, skip_serializing_if = "interface_is_empty")]
     pub interface: Shared<interface::InterfaceTable>,
-    /// The link to a linked design, its references, bindings and
-    /// snapshot (`interface::assembly_link`); `None` until `assembly.link`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assembly_link: Option<Box<assembly_link::AssemblyLink>>,
+    /// Links to one or more external mechanical assemblies, each with its
+    /// followed faces, parameter bindings, consumers and snapshot
+    /// (`interface::assembly_link`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assembly_links: Shared<Vec<assembly_link::AssemblyLink>>,
+    /// Next [`AssemblyLinkId`]; ids are never reused.
+    #[serde(default = "first_assembly_link_id")]
+    pub next_assembly_link: u32,
     /// Where an imported board and its schematic disagreed about nets
     /// (the schematic's kept); findings while they still disagree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -827,6 +895,10 @@ fn floorplan_is_empty(floorplan: &Shared<floorplan::Floorplan>) -> bool {
     floorplan.is_empty()
 }
 
+pub(crate) fn first_assembly_link_id() -> u32 {
+    1
+}
+
 /// The name of a new project, and the stem of the file name proposed for
 /// a project without one.
 pub const UNTITLED: &str = "Untitled";
@@ -864,10 +936,12 @@ impl NewBoard {
                 barrel_plating: None,
                 mask_top: false,
                 mask_bottom: false,
-                mask_um: 0.0,
-                mask_laminate_nm: crate::units::Nm::ZERO,
+                mask_nm: Nm::ZERO,
+                mask_laminate_nm: Nm::ZERO,
                 silkscreen_top: false,
                 silkscreen_bottom: false,
+                zones: Vec::new(),
+                bend_lines: Vec::new(),
                 dk_estimates: Unsaved::default(),
                 picked: None,
             },
@@ -901,7 +975,7 @@ impl Project {
             placements: Shared::default(),
             tracks: Shared::default(),
             vias: Shared::default(),
-            board_size: board.size,
+            board_size: PointNm::from_mm_f64_rounded(board.size).unwrap_or(PointNm::ORIGIN),
             stackup: board.stackup.clone(),
             fabrication: Fabrication::default(),
             material_table: crate::materials::BUILTIN_REVISION,
@@ -923,7 +997,8 @@ impl Project {
             harnesses: Shared::default(),
             production: production::Production::default(),
             interface: Shared::default(),
-            assembly_link: None,
+            assembly_links: Shared::default(),
+            next_assembly_link: first_assembly_link_id(),
             net_disagreements: Vec::new(),
             refused_import_tracks: Vec::new(),
             variants: AssemblyVariants::default(),
@@ -1086,6 +1161,29 @@ impl Project {
     }
     pub fn board_text(&self, id: Id) -> Option<&BoardText> {
         by_id(&self.board_texts, id, |t| t.id)
+    }
+    /// Board bounding box size in millimetres.
+    pub fn board_size_mm(&self) -> Point {
+        self.board_size.to_mm_f64()
+    }
+    /// Look up one linked mechanical assembly by id.
+    pub fn assembly_link(&self, id: AssemblyLinkId) -> Option<&assembly_link::AssemblyLink> {
+        self.assembly_links.iter().find(|l| l.id == id)
+    }
+    /// Mutable lookup of one linked mechanical assembly by id.
+    pub fn assembly_link_mut(
+        &mut self,
+        id: AssemblyLinkId,
+    ) -> Option<&mut assembly_link::AssemblyLink> {
+        self.assembly_links.iter_mut().find(|l| l.id == id)
+    }
+    /// Allocate a fresh [`AssemblyLinkId`].
+    pub fn allocate_assembly_link(&mut self) -> crate::Result<AssemblyLinkId> {
+        let id = self.next_assembly_link;
+        self.next_assembly_link = id
+            .checked_add(1)
+            .ok_or_else(|| crate::Error::Limit("assembly link identity space exhausted".into()))?;
+        Ok(AssemblyLinkId(id))
     }
     /// The solved board outline: the sketch's last solve, or the
     /// `board_size` rectangle.

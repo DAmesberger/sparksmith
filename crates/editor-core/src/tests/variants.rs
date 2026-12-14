@@ -566,14 +566,20 @@ fn variant_edits_undo_round_trip_and_follow_removed_parts() -> Result<()> {
         },
     )?;
     let file = format::EditorFile::from_document(engine.document());
-    let bytes = format::encode(&file)?;
-    let text = String::from_utf8_lossy(&bytes);
+    let tree = format::encode_tree(&file)?;
+    let text: String = tree
+        .iter()
+        .filter_map(|(_, b)| match b {
+            format::files::FileBytes::Text(s) => Some(String::from_utf8_lossy(s)),
+            _ => None,
+        })
+        .collect();
     assert!(
         text.contains("\"not_populated\"") && text.contains("\"population\""),
         "typed, not a value"
     );
     assert!(!text.contains("DNP"));
-    let reopened = format::decode(&bytes)?;
+    let reopened = format::decode_tree(&tree, format::LoadMode::Full)?;
     assert_eq!(reopened.project.variants, engine.project().variants);
     assert_eq!(
         reopened.project.instance(b.r1).map(|i| i.population),
@@ -810,8 +816,7 @@ fn a_substitute_is_resolved_only_after_review_and_within_its_requirements() -> R
     assert!(unresolved_r1(engine)?.is_empty());
 
     // The review is saved with the variant, and one undo takes it back.
-    let bytes = format::encode(&format::EditorFile::from_document(engine.document()))?;
-    let reopened = format::decode(&bytes)?;
+    let reopened = format::roundtrip_tree(&format::EditorFile::from_document(engine.document()))?;
     assert_eq!(reopened.project.variants, engine.project().variants);
     engine.undo()?;
     assert_eq!(unresolved_r1(engine)?, [unmet]);
@@ -939,8 +944,7 @@ fn a_substitute_review_stands_only_while_what_it_decided_on_is_unchanged() -> Re
         "the earlier decision is kept, not erased"
     );
     // Opening the saved design must keep the changed requirement unresolved.
-    let bytes = format::encode(&b.engine.to_file())?;
-    let mut reopened = Engine::from_file(format::decode(&bytes)?)?;
+    let mut reopened = Engine::from_file(format::roundtrip_tree(&b.engine.to_file())?)?;
     assert_eq!(unresolved_r1(&reopened)?, [unmet, unreviewed]);
     variant(
         &mut reopened,
@@ -1010,7 +1014,7 @@ fn a_substitute_review_stands_only_while_what_it_decided_on_is_unchanged() -> Re
         "{messages:?}"
     );
     assert_eq!(unresolved_r1(&b.engine)?, [unmet, unreviewed]);
-    let reopened = Engine::from_file(format::decode(&format::encode(&b.engine.to_file())?)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&b.engine.to_file())?)?;
     assert_eq!(unresolved_r1(&reopened)?, [unmet, unreviewed]);
 
     // The substitute's rated value differs from the one reviewed.
@@ -1189,8 +1193,7 @@ fn purchasing_population_and_placement_are_separate_answers() -> Result<()> {
     )?;
     assert_eq!(decide(&engine, b.r2)?, (true, false, false));
     // The flags survive saving and a copy keeps them.
-    let bytes = format::encode(&format::EditorFile::from_document(engine.document()))?;
-    let reopened = format::decode(&bytes)?;
+    let reopened = format::roundtrip_tree(&format::EditorFile::from_document(engine.document()))?;
     assert!(
         reopened
             .project

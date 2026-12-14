@@ -473,10 +473,10 @@ fn board_edge_anchored_corners_follow_outline_edits_automatically() -> crate::Re
         }
     }
 
-    // Resize via layout.set_board_size to 80 x 50 mm.
+    // Resize via board.set_rectangle to 80 x 50 mm.
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetBoardSize { size: [80.0, 50.0] }),
+        Operation::Board(crate::layout::outline::BoardCommand::SetRectangle { size: [80.0, 50.0] }),
     )?;
     {
         let project = engine.project();

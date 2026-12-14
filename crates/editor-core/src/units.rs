@@ -65,6 +65,14 @@ impl Nm {
         }
     }
 
+    /// `nm` as a constant, clamped to [`Self::ZERO`] if out of range.
+    pub const fn const_new(nm: i64) -> Self {
+        match Self::try_new(nm) {
+            Some(v) => v,
+            None => Self::ZERO,
+        }
+    }
+
     pub fn new(nm: i64) -> Result<Self> {
         Self::try_new(nm).ok_or_else(|| out_of_bounds(nm))
     }
@@ -94,6 +102,11 @@ impl Nm {
         self.0 as f64 / NM_PER_MM as f64
     }
 
+    /// Micrometre value for computation.
+    pub fn to_um_f64(self) -> f64 {
+        self.0 as f64 / NM_PER_UM as f64
+    }
+
     /// The one crossing from computed millimetres into stored geometry:
     /// finite, within bounds, rounded half away from zero. Exact for every
     /// value with at most six decimals.
@@ -106,6 +119,18 @@ impl Nm {
             return Err(out_of_bounds(nm));
         }
         // Integral and within ±2e9: the conversion is exact.
+        Ok(Self(nm as i64))
+    }
+
+    /// Micrometre crossing into stored nanometres, rounded half away from zero.
+    pub fn from_um_f64_rounded(um: f64) -> Result<Self> {
+        if !um.is_finite() {
+            return Err(Error::Invalid(format!("length {um} µm is not finite")));
+        }
+        let nm = (um * NM_PER_UM as f64).round();
+        if nm.abs() > MAX_COORD_NM as f64 {
+            return Err(out_of_bounds(nm));
+        }
         Ok(Self(nm as i64))
     }
 }
@@ -327,6 +352,68 @@ impl ArcNm {
                 "an arc's start and end radii differ by more than {ARC_RADIUS_TOLERANCE_NM} nm"
             )))
         }
+    }
+
+    /// Convert a bulge arc (`start` → `end`, `bulge = tan(sweep / 4)`) in mm
+    /// into an exact integer [`ArcNm`].
+    pub fn from_bulge_mm(start: [f64; 2], end: [f64; 2], bulge: f64) -> Result<Self> {
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let chord = dx.hypot(dy);
+        if !(bulge.is_finite() && bulge != 0.0 && chord.is_finite() && chord > 1e-12) {
+            return Err(Error::Invalid(
+                "cannot build an arc from a degenerate bulge segment".into(),
+            ));
+        }
+        let sweep = 4.0 * bulge.atan();
+        let half = sweep / 2.0;
+        let k = (chord / 2.0) / half.tan();
+        let n = [-dy / chord, dx / chord];
+        let centre_mm = [
+            (start[0] + end[0]) / 2.0 + n[0] * k,
+            (start[1] + end[1]) / 2.0 + n[1] * k,
+        ];
+        let start_nm = PointNm::from_mm_f64_rounded(start)?;
+        let end_nm = PointNm::from_mm_f64_rounded(end)?;
+        let centre = PointNm::from_mm_f64_rounded(centre_mm)?;
+        let direction = if bulge > 0.0 {
+            ArcDirection::CounterClockwise
+        } else {
+            ArcDirection::Clockwise
+        };
+        let arc = Self {
+            end: end_nm,
+            centre,
+            direction,
+        };
+        arc.check(start_nm)?;
+        Ok(arc)
+    }
+
+    /// Signed sweep angle in radians (positive counter-clockwise) from `start`.
+    pub fn sweep_rad(&self, start: PointNm) -> f64 {
+        let c = self.centre.to_mm_f64();
+        let s = start.to_mm_f64();
+        let e = self.end.to_mm_f64();
+        let a0 = (s[1] - c[1]).atan2(s[0] - c[0]);
+        if start == self.end {
+            return match self.direction {
+                ArcDirection::CounterClockwise => std::f64::consts::TAU,
+                ArcDirection::Clockwise => -std::f64::consts::TAU,
+            };
+        }
+        let a1 = (e[1] - c[1]).atan2(e[0] - c[0]);
+        let delta = a1 - a0;
+        match self.direction {
+            ArcDirection::CounterClockwise => delta.rem_euclid(std::f64::consts::TAU),
+            ArcDirection::Clockwise => -((-delta).rem_euclid(std::f64::consts::TAU)),
+        }
+    }
+
+    /// Bulge `tan(sweep / 4)` of this arc from `start`, for algorithms that
+    /// compute on bulge arcs.
+    pub fn to_bulge(&self, start: PointNm) -> f64 {
+        (self.sweep_rad(start) / 4.0).tan()
     }
 }
 

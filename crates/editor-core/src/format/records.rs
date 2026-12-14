@@ -89,7 +89,7 @@ macro_rules! records {
 
 pub const INSTANCES: Collection = Collection {
     name: "instances",
-    path: "circuit/instances.jsonl",
+    path: "boards/main/circuit/instances.jsonl",
     header: &[],
     type_field: None,
     sort: &["id"],
@@ -100,6 +100,7 @@ pub const INSTANCES: Collection = Collection {
         "representation",
         "physical",
         "part",
+        "alternates",
         "properties",
         "unused_units",
         "no_connect",
@@ -114,12 +115,12 @@ pub const INSTANCES: Collection = Collection {
         "ties",
         "companion_of",
     ]),
-    numbers: Numbers::FloatsAllowed,
+    numbers: Numbers::IntegersOnly,
 };
 
 pub const NETS: Collection = Collection {
     name: "nets",
-    path: "circuit/nets.jsonl",
+    path: "boards/main/circuit/nets.jsonl",
     header: &[],
     type_field: None,
     sort: &["id"],
@@ -131,7 +132,7 @@ pub const NETS: Collection = Collection {
 /// not repeat it.
 pub const SHEET: Collection = Collection {
     name: "sheet",
-    path: "schematic/sheet-{sheet}.jsonl",
+    path: "boards/main/schematic/sheet-{sheet}.jsonl",
     header: &["sheet"],
     type_field: Some("type"),
     sort: &["type", "id"],
@@ -180,7 +181,7 @@ pub const SHEET: Collection = Collection {
 /// places.
 pub const PLACEMENTS: Collection = Collection {
     name: "placements",
-    path: "board/placements.jsonl",
+    path: "boards/main/placements.jsonl",
     header: &[],
     type_field: None,
     sort: &["instance"],
@@ -188,36 +189,47 @@ pub const PLACEMENTS: Collection = Collection {
         "instance",
         "layer",
         "position",
-        "rotation_deg",
+        "rotation_mdeg",
         "locked",
         "fill_override",
         "pad_fill_overrides",
     ]),
-    numbers: Numbers::FloatsAllowed,
+    numbers: Numbers::IntegersOnly,
 };
 
 /// Sorted by net, then id: a net's copper is one block of lines.
 pub const TRACKS: Collection = Collection {
     name: "tracks",
-    path: "board/tracks.jsonl",
+    path: "boards/main/tracks.jsonl",
     header: &[],
     type_field: None,
     sort: &["net", "id"],
-    records: records!(&["id", "net", "layer", "width", "start", "end", "locked"]),
-    numbers: Numbers::FloatsAllowed,
+    records: records!(&[
+        "id", "net", "layer", "width_nm", "start", "end", "teardrop", "locked",
+    ]),
+    numbers: Numbers::IntegersOnly,
 };
 
 /// Sorted by net, then id, as tracks are.
 pub const VIAS: Collection = Collection {
     name: "vias",
-    path: "board/vias.jsonl",
+    path: "boards/main/vias.jsonl",
     header: &[],
     type_field: None,
     sort: &["net", "id"],
     records: records!(&[
-        "id", "net", "span", "drill", "diameter", "position", "tented", "fill", "locked",
+        "id",
+        "net",
+        "span",
+        "drill_nm",
+        "diameter_nm",
+        "position",
+        "tenting",
+        "fill",
+        "backdrill",
+        "locked",
     ]),
-    numbers: Numbers::FloatsAllowed,
+    numbers: Numbers::IntegersOnly,
 };
 
 /// Fill definitions only: the computed copper is derived data and is not
@@ -225,29 +237,29 @@ pub const VIAS: Collection = Collection {
 /// it to a cache).
 pub const FILLS: Collection = Collection {
     name: "fills",
-    path: "board/fills.jsonl",
+    path: "boards/main/fills.jsonl",
     header: &[],
     type_field: None,
     sort: &["id"],
     records: records!(&[
         "id", "net", "layer", "name", "region", "priority", "settings", "outline", "locked",
     ]),
-    numbers: Numbers::FloatsAllowed,
+    numbers: Numbers::IntegersOnly,
 };
 
 pub const KEEPOUTS: Collection = Collection {
     name: "keepouts",
-    path: "board/keepouts.jsonl",
+    path: "boards/main/keepouts.jsonl",
     header: &[],
     type_field: None,
     sort: &["id"],
     records: records!(&["id", "name", "layers", "forbid", "outline"]),
-    numbers: Numbers::FloatsAllowed,
+    numbers: Numbers::IntegersOnly,
 };
 
 pub const BLOCKS: Collection = Collection {
     name: "blocks",
-    path: "board/blocks.jsonl",
+    path: "boards/main/blocks.jsonl",
     header: &[],
     type_field: None,
     sort: &["id"],
@@ -268,19 +280,19 @@ pub const BLOCKS: Collection = Collection {
 
 pub const DIMENSIONS: Collection = Collection {
     name: "dimensions",
-    path: "board/dimensions.jsonl",
+    path: "boards/main/dimensions.jsonl",
     header: &[],
     type_field: None,
     sort: &["id"],
     records: records!(&["id", "kind", "refs", "value", "reference"]),
-    numbers: Numbers::FloatsAllowed,
+    numbers: Numbers::IntegersOnly,
 };
 
 /// Sorted by the waiver's key, which identifies it. What it accepted are a
 /// check's numbers as measured, of any unit: floats, never rounded.
 pub const WAIVERS: Collection = Collection {
     name: "waivers",
-    path: "rules/waivers.jsonl",
+    path: "boards/main/rules/waivers.jsonl",
     header: &[],
     type_field: None,
     sort: &["key"],
@@ -291,13 +303,14 @@ pub const WAIVERS: Collection = Collection {
 /// Per-occurrence physical overrides for repeated schematic sheets.
 pub const OCCURRENCE_PARTS: Collection = Collection {
     name: "occurrence_parts",
-    path: "circuit/occurrence-parts.jsonl",
+    path: "boards/main/circuit/occurrence-parts.jsonl",
     header: &[],
     type_field: None,
     sort: &["id"],
     records: records!(&[
         "id",
         "designator",
+        "alternates",
         "marking",
         "text_placements",
         "population",
@@ -306,13 +319,13 @@ pub const OCCURRENCE_PARTS: Collection = Collection {
         "ties",
         "companion_of",
     ]),
-    numbers: Numbers::FloatsAllowed,
+    numbers: Numbers::IntegersOnly,
 };
 
 /// Repeated-sheet bindings (sheet path -> child sheet definition & part map).
 pub const SHEET_USES: Collection = Collection {
     name: "sheet_uses",
-    path: "schematic/uses.jsonl",
+    path: "boards/main/schematic/uses.jsonl",
     header: &[],
     type_field: None,
     sort: &["path"],
@@ -323,18 +336,18 @@ pub const SHEET_USES: Collection = Collection {
 /// Drawing-local component instances whose original physical occurrence has gone.
 pub const SHEET_LOCALS: Collection = Collection {
     name: "sheet_locals",
-    path: "schematic/locals.jsonl",
+    path: "boards/main/schematic/locals.jsonl",
     header: &[],
     type_field: None,
     sort: &["id"],
     records: INSTANCES.records,
-    numbers: Numbers::FloatsAllowed,
+    numbers: Numbers::IntegersOnly,
 };
 
 /// Named schematic harness definitions.
 pub const HARNESSES: Collection = Collection {
     name: "harnesses",
-    path: "schematic/harnesses.jsonl",
+    path: "boards/main/schematic/harnesses.jsonl",
     header: &[],
     type_field: None,
     sort: &["name"],
@@ -345,7 +358,7 @@ pub const HARNESSES: Collection = Collection {
 /// Free silkscreen text on the board.
 pub const BOARD_TEXTS: Collection = Collection {
     name: "board_texts",
-    path: "board/board-texts.jsonl",
+    path: "boards/main/board-texts.jsonl",
     header: &[],
     type_field: None,
     sort: &["id"],
@@ -356,25 +369,53 @@ pub const BOARD_TEXTS: Collection = Collection {
 /// 3D model traces referenced by part dimensions, in dimension-reference order.
 pub const MODEL_TRACES: Collection = Collection {
     name: "model_traces",
-    path: "board/model-traces.jsonl",
+    path: "boards/main/model-traces.jsonl",
     header: &[],
     type_field: None,
     sort: &["index"],
     records: records!(&[
         "index", "feature", "package", "design", "status", "geometry", "note",
     ]),
-    numbers: Numbers::FloatsAllowed,
+    numbers: Numbers::IntegersOnly,
 };
 
 /// Published board interface datums in append-only slot order.
 pub const INTERFACE_DATUMS: Collection = Collection {
     name: "interface",
-    path: "board/interface.jsonl",
+    path: "boards/main/interface.jsonl",
     header: &[],
     type_field: None,
     sort: &["slot"],
     records: records!(&["slot", "id", "key", "source", "feature", "name"]),
-    numbers: Numbers::FloatsAllowed,
+    numbers: Numbers::IntegersOnly,
+};
+
+/// Mechanical assembly links (sorted by link id).
+pub const ASSEMBLY_LINKS: Collection = Collection {
+    name: "assembly_links",
+    path: "boards/main/assembly-links.jsonl",
+    header: &[],
+    type_field: None,
+    sort: &["id"],
+    records: records!(&[
+        "id",
+        "label",
+        "assembly_hint",
+        "design_hint",
+        "component",
+        "file_sha256",
+        "board_revision",
+        "board_sha256",
+        "next_ref",
+        "references",
+        "bindings",
+        "consumers",
+        "unexported",
+        "cycles",
+        "agreed",
+        "clearance",
+    ]),
+    numbers: Numbers::IntegersOnly,
 };
 
 /// Library revision import/promote origin records.
@@ -441,6 +482,7 @@ pub const COLLECTIONS: &[Collection] = &[
     BOARD_TEXTS,
     MODEL_TRACES,
     INTERFACE_DATUMS,
+    ASSEMBLY_LINKS,
     LIBRARY_ORIGINS,
     LIBRARY_ASSETS,
     LIBRARY_GENERATED,
@@ -451,9 +493,18 @@ pub const COLLECTIONS: &[Collection] = &[
 pub const PROJECT_MANIFEST: DocumentLayout = DocumentLayout {
     name: "project",
     path: "sparksmith-project.json",
-    fields: &["name", "project_id", "material_table", "next"],
-    tables: &[],
-    numbers: Numbers::IntegersOnly,
+    fields: &[
+        "kind",
+        "name",
+        "project_id",
+        "material_table",
+        "boards",
+        "format_pending",
+        "metadata",
+        "next",
+    ],
+    tables: &["boards"],
+    numbers: Numbers::FloatsAllowed,
 };
 
 pub const PROPERTIES: DocumentLayout = DocumentLayout {
@@ -468,7 +519,7 @@ pub const PROPERTIES: DocumentLayout = DocumentLayout {
 /// one document, not a sorted collection.
 pub const SHEETS: DocumentLayout = DocumentLayout {
     name: "sheets",
-    path: "schematic/sheets.json",
+    path: "boards/main/schematic/sheets.json",
     fields: &["sheets", "definitions"],
     tables: &["sheets"],
     numbers: Numbers::IntegersOnly,
@@ -476,7 +527,7 @@ pub const SHEETS: DocumentLayout = DocumentLayout {
 
 pub const BOARD: DocumentLayout = DocumentLayout {
     name: "board",
-    path: "board/board.json",
+    path: "boards/main/board.json",
     fields: &["size", "shape", "stackup", "fabrication", "dimension_order"],
     tables: &[],
     numbers: Numbers::FloatsAllowed,
@@ -486,7 +537,7 @@ pub const BOARD: DocumentLayout = DocumentLayout {
 /// rough positions, proposals and decisions (integers only).
 pub const FLOORPLAN: DocumentLayout = DocumentLayout {
     name: "floorplan",
-    path: "board/floorplan.json",
+    path: "boards/main/floorplan.json",
     fields: &[
         "layers",
         "power",
@@ -506,10 +557,10 @@ pub const FLOORPLAN: DocumentLayout = DocumentLayout {
     numbers: Numbers::IntegersOnly,
 };
 
-/// Board interface slot table metadata (datums live in `board/interface.jsonl`).
+/// Board interface slot table metadata (datums live in `boards/main/interface.jsonl`).
 pub const INTERFACE_META: DocumentLayout = DocumentLayout {
     name: "interface_meta",
-    path: "board/interface.json",
+    path: "boards/main/interface.json",
     fields: &[
         "source_id",
         "next_slot",
@@ -522,41 +573,10 @@ pub const INTERFACE_META: DocumentLayout = DocumentLayout {
     numbers: Numbers::IntegersOnly,
 };
 
-/// Assembly link and snapshot to a linked mechanical design.
-pub const ASSEMBLY_LINK: DocumentLayout = DocumentLayout {
-    name: "link",
-    path: "board/link.json",
-    fields: &[
-        "assembly_hint",
-        "design_hint",
-        "component",
-        "file_sha256",
-        "board_revision",
-        "board_sha256",
-        "next_ref",
-        "references",
-        "bindings",
-        "consumers",
-        "unexported",
-        "cycles",
-        "agreed",
-        "clearance",
-    ],
-    tables: &[
-        "references",
-        "bindings",
-        "consumers",
-        "unexported",
-        "cycles",
-        "agreed",
-    ],
-    numbers: Numbers::FloatsAllowed,
-};
-
 /// Manufacturing panelization specification (integers only).
 pub const PANEL: DocumentLayout = DocumentLayout {
     name: "panel",
-    path: "board/panel.json",
+    path: "boards/main/panel.json",
     fields: &[
         "layout",
         "depanel",
@@ -575,7 +595,7 @@ pub const PANEL: DocumentLayout = DocumentLayout {
 /// Assembly variants in user-kept order.
 pub const VARIANTS: DocumentLayout = DocumentLayout {
     name: "variants",
-    path: "board/variants.json",
+    path: "boards/main/variants.json",
     fields: &["active", "list"],
     tables: &["list"],
     numbers: Numbers::IntegersOnly,
@@ -584,7 +604,7 @@ pub const VARIANTS: DocumentLayout = DocumentLayout {
 /// Unresolved import review findings (net disagreements and refused tracks).
 pub const IMPORT_REVIEW: DocumentLayout = DocumentLayout {
     name: "import_review",
-    path: "board/import-review.json",
+    path: "boards/main/import-review.json",
     fields: &["net_disagreements", "refused_import_tracks"],
     tables: &["net_disagreements", "refused_import_tracks"],
     numbers: Numbers::IntegersOnly,
@@ -593,7 +613,7 @@ pub const IMPORT_REVIEW: DocumentLayout = DocumentLayout {
 /// Design rule overrides, net classes, diff pairs, length groups and profiles.
 pub const RULES: DocumentLayout = DocumentLayout {
     name: "rules",
-    path: "rules/rules.json",
+    path: "boards/main/rules/rules.json",
     fields: &[
         "current",
         "source",
@@ -625,7 +645,7 @@ pub const RULES: DocumentLayout = DocumentLayout {
 /// Embedded fab profile snapshot.
 pub const RULE_PROFILE: DocumentLayout = DocumentLayout {
     name: "profile",
-    path: "rules/profile.json",
+    path: "boards/main/rules/profile.json",
     fields: &[
         "id",
         "name",
@@ -660,7 +680,7 @@ pub const DRAFTS_SETTINGS: DocumentLayout = DocumentLayout {
     path: "drafts/drafts.json",
     fields: &["grid", "symbols", "order"],
     tables: &[],
-    numbers: Numbers::FloatsAllowed,
+    numbers: Numbers::IntegersOnly,
 };
 
 /// One unfinished draft definition inside `drafts/<kind>/<id>.json`.
@@ -689,7 +709,6 @@ pub const DOCUMENTS: &[DocumentLayout] = &[
     BOARD,
     FLOORPLAN,
     INTERFACE_META,
-    ASSEMBLY_LINK,
     PANEL,
     VARIANTS,
     IMPORT_REVIEW,

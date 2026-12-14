@@ -17,28 +17,40 @@ use crate::model::{BoardShape, Placement, Project};
 /// bottom) mirror.
 pub fn part_transform(placement: &Placement) -> Transform2 {
     Transform2 {
-        translate: placement.position,
-        rotation_deg: placement.rotation_deg,
+        translate: placement.position_mm(),
+        rotation_deg: placement.rotation_deg(),
         mirror: placement.layer == Layer::Bottom,
     }
 }
 
 /// `g` moved by `t`; a mirror turns an arc the other way.
 pub fn transformed(g: FeatureGeometry, t: &Transform2) -> FeatureGeometry {
+    use crate::units::{ArcDirection, ArcNm, PointNm};
+    let xform = |p: PointNm| PointNm::from_mm_f64_rounded(t.apply(p.to_mm_f64())).unwrap_or(p);
     match g {
-        FeatureGeometry::Point { at } => FeatureGeometry::Point { at: t.apply(at) },
+        FeatureGeometry::Point { at } => FeatureGeometry::Point { at: xform(at) },
         FeatureGeometry::Line { a, b } => FeatureGeometry::Line {
-            a: t.apply(a),
-            b: t.apply(b),
+            a: xform(a),
+            b: xform(b),
         },
-        FeatureGeometry::Arc { a, b, bulge } => FeatureGeometry::Arc {
-            a: t.apply(a),
-            b: t.apply(b),
-            bulge: if t.mirror { -bulge } else { bulge },
+        FeatureGeometry::Arc { start, arc } => FeatureGeometry::Arc {
+            start: xform(start),
+            arc: ArcNm {
+                end: xform(arc.end),
+                centre: xform(arc.centre),
+                direction: if t.mirror {
+                    match arc.direction {
+                        ArcDirection::CounterClockwise => ArcDirection::Clockwise,
+                        ArcDirection::Clockwise => ArcDirection::CounterClockwise,
+                    }
+                } else {
+                    arc.direction
+                },
+            },
         },
-        FeatureGeometry::Circle { center, radius } => FeatureGeometry::Circle {
-            center: t.apply(center),
-            radius,
+        FeatureGeometry::Circle { center, radius_nm } => FeatureGeometry::Circle {
+            center: xform(center),
+            radius_nm,
         },
     }
 }
@@ -60,8 +72,7 @@ fn segment(outline: &Outline, index: usize) -> Option<FeatureGeometry> {
     };
     Some(match *outline.segments.get(index)? {
         Segment::Line { to } => FeatureGeometry::Line { a, b: to },
-        Segment::Arc { to, bulge: 0.0 } => FeatureGeometry::Line { a, b: to },
-        Segment::Arc { to, bulge } => FeatureGeometry::Arc { a, b: to, bulge },
+        Segment::Arc(arc) => FeatureGeometry::Arc { start: a, arc },
     })
 }
 
@@ -89,17 +100,12 @@ fn board_pieces(
         if let Some(board) = evaluator.and_then(|ev| board_sketch(project, ev).ok()) {
             for edge in &solved.edges {
                 if let Some(named) = board.edges.iter().find(|e| e.name == edge.name) {
-                    let g = if edge.bulge == 0.0 {
-                        FeatureGeometry::Line {
+                    let g = match edge.arc {
+                        None => FeatureGeometry::Line {
                             a: edge.a,
                             b: edge.b,
-                        }
-                    } else {
-                        FeatureGeometry::Arc {
-                            a: edge.a,
-                            b: edge.b,
-                            bulge: edge.bulge,
-                        }
+                        },
+                        Some(arc) => FeatureGeometry::Arc { start: edge.a, arc },
                     };
                     out.push((named.curve.clone(), g));
                 }
@@ -140,7 +146,7 @@ pub fn board_hole_centres(project: &Project) -> Vec<(SketchPointId, Point)> {
         .iter()
         .filter_map(|role| {
             let hole = solved.holes.iter().find(|h| h.id == role.id)?;
-            Some((role.center.clone(), hole.at))
+            Some((role.center.clone(), hole.at_mm()))
         })
         .collect()
 }
@@ -158,8 +164,9 @@ pub fn board_hole_at(project: &Project, at: Point, reach: f64) -> Option<(Sketch
         .iter()
         .filter_map(|role| {
             let hole = solved.holes.iter().find(|h| h.id == role.id)?;
-            let d = (hole.at[0] - at[0]).hypot(hole.at[1] - at[1]);
-            (d <= reach.max(hole.drill / 2.0)).then(|| (d, role.center.clone(), hole.at))
+            let hole_at = hole.at_mm();
+            let d = (hole_at[0] - at[0]).hypot(hole_at[1] - at[1]);
+            (d <= reach.max(hole.drill_mm() / 2.0)).then(|| (d, role.center.clone(), hole_at))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, p, c)| (p, c))
@@ -183,11 +190,14 @@ pub fn reference_geometry(
         BoardRef::Board(SketchRef::Point(point)) => board_hole_centres(project)
             .into_iter()
             .find(|(p, _)| p == point)
-            .map(|(_, at)| FeatureGeometry::Point { at })?,
+            .and_then(|(_, at)| {
+                Some(FeatureGeometry::Point {
+                    at: crate::units::PointNm::from_mm_f64_rounded(at).ok()?,
+                })
+            })?,
         BoardRef::Board(_) => return None,
-        BoardRef::FollowedFace(id) => project
-            .assembly_link
-            .as_deref()?
+        BoardRef::FollowedFace { link, id } => project
+            .assembly_link(*link)?
             .references
             .iter()
             .find(|f| f.id == *id)
@@ -228,31 +238,18 @@ fn unit(v: Point) -> Option<Point> {
     (len.is_finite() && len > 1e-12).then(|| [v[0] / len, v[1] / len])
 }
 
-/// An arc's centre and radius, from its ends and bulge.
-fn arc_circle(a: Point, b: Point, bulge: f64) -> Option<(Point, f64)> {
-    let chord = sub(b, a);
-    let half = chord[0].hypot(chord[1]) / 2.0;
-    if half.is_nan() || half <= 1e-12 || bulge == 0.0 || !bulge.is_finite() {
-        return None;
-    }
-    // Sagitta over half chord is the bulge; the radius follows.
-    let radius = half * (1.0 + bulge * bulge) / (2.0 * bulge.abs());
-    let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
-    let n = [-chord[1] / (2.0 * half), chord[0] / (2.0 * half)];
-    // The centre lies on the left of a → b for a counter-clockwise arc
-    // under half a turn.
-    let off = (radius * radius - half * half).max(0.0).sqrt() * bulge.signum();
-    let off = if bulge.abs() > 1.0 { -off } else { off };
-    Some(([mid[0] + n[0] * off, mid[1] + n[1] * off], radius))
-}
-
 /// The point of a reference a distance is measured from: a point itself,
 /// a circle's centre, a line's middle.
 fn anchor(g: &FeatureGeometry) -> Point {
     match *g {
-        FeatureGeometry::Point { at } => at,
-        FeatureGeometry::Circle { center, .. } => center,
-        FeatureGeometry::Line { a, b } | FeatureGeometry::Arc { a, b, .. } => {
+        FeatureGeometry::Point { at } => at.to_mm_f64(),
+        FeatureGeometry::Circle { center, .. } => center.to_mm_f64(),
+        FeatureGeometry::Line { a, b } => {
+            let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
+            [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]
+        }
+        FeatureGeometry::Arc { start, arc } => {
+            let (a, b) = (start.to_mm_f64(), arc.end.to_mm_f64());
             [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]
         }
     }
@@ -262,18 +259,20 @@ fn anchor(g: &FeatureGeometry) -> Point {
 /// `p`, and the direction from `p` to it when they meet.
 fn foot(g: &FeatureGeometry, p: Point) -> Option<(Point, Option<Point>)> {
     match *g {
-        FeatureGeometry::Point { at } => Some((at, None)),
+        FeatureGeometry::Point { at } => Some((at.to_mm_f64(), None)),
         FeatureGeometry::Line { a, b } => {
+            let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
             let u = unit(sub(b, a))?;
             let s = dot(sub(p, a), u);
             Some(([a[0] + u[0] * s, a[1] + u[1] * s], Some([-u[1], u[0]])))
         }
-        FeatureGeometry::Arc { a, b, bulge } => {
-            let (c, r) = arc_circle(a, b, bulge)?;
+        FeatureGeometry::Arc { start, arc } => {
+            let geom = crate::model::board::arc_nm_geometry(start, &arc)?;
+            let (c, r) = (geom.center, geom.radius);
             let d = unit(sub(p, c))?;
             Some(([c[0] + d[0] * r, c[1] + d[1] * r], Some(d)))
         }
-        FeatureGeometry::Circle { center, .. } => Some((center, None)),
+        FeatureGeometry::Circle { center, .. } => Some((center.to_mm_f64(), None)),
     }
 }
 
@@ -283,6 +282,7 @@ fn distance_to(g: &FeatureGeometry, p: Point) -> Option<f64> {
     let d = |q: Point| (p[0] - q[0]).hypot(p[1] - q[1]);
     match *g {
         FeatureGeometry::Line { a, b } => {
+            let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
             let v = sub(b, a);
             let len2 = dot(v, v);
             let t = if len2 > 0.0 {
@@ -292,13 +292,13 @@ fn distance_to(g: &FeatureGeometry, p: Point) -> Option<f64> {
             };
             Some(d([a[0] + v[0] * t, a[1] + v[1] * t]))
         }
-        FeatureGeometry::Arc { a, b, bulge } => {
+        FeatureGeometry::Arc { start, arc } => {
             // Off its circle: close enough for picking a board's arc edge.
-            let (c, r) = arc_circle(a, b, bulge)?;
-            Some((d(c) - r).abs())
+            let geom = crate::model::board::arc_nm_geometry(start, &arc)?;
+            Some((d(geom.center) - geom.radius).abs())
         }
-        FeatureGeometry::Point { at } => Some(d(at)),
-        FeatureGeometry::Circle { center, .. } => Some(d(center)),
+        FeatureGeometry::Point { at } => Some(d(at.to_mm_f64())),
+        FeatureGeometry::Circle { center, .. } => Some(d(center.to_mm_f64())),
     }
 }
 
@@ -337,16 +337,21 @@ pub fn shown(first: &FeatureGeometry, second: &FeatureGeometry) -> Option<Shown>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::units::{ArcNm, PointNm};
+
+    fn pt(p: [f64; 2]) -> PointNm {
+        PointNm::from_mm_f64_rounded(p).unwrap_or(PointNm::ORIGIN)
+    }
 
     #[test]
     fn a_line_and_a_parallel_edge_are_measured_square_to_the_edge() {
         let face = FeatureGeometry::Line {
-            a: [16.0, 1.0],
-            b: [24.0, 1.0],
+            a: pt([16.0, 1.0]),
+            b: pt([24.0, 1.0]),
         };
         let edge = FeatureGeometry::Line {
-            a: [0.0, 0.0],
-            b: [40.0, 0.0],
+            a: pt([0.0, 0.0]),
+            b: pt([40.0, 0.0]),
         };
         let s = shown(&face, &edge).unwrap_or(Shown {
             from: [0.0; 2],
@@ -359,26 +364,27 @@ mod tests {
         assert_eq!(s.to, [20.0, 0.0]);
         // Flush: no length, measured along the edge's normal.
         let flush = FeatureGeometry::Line {
-            a: [16.0, 0.0],
-            b: [24.0, 0.0],
+            a: pt([16.0, 0.0]),
+            b: pt([24.0, 0.0]),
         };
         let s = shown(&flush, &edge);
         assert!(s.is_some_and(|s| s.value == 0.0 && s.along[0] == 0.0));
     }
 
     #[test]
-    fn a_point_to_an_arc_is_measured_along_the_radius() {
+    fn a_point_to_an_arc_is_measured_along_the_radius() -> crate::diagnostics::Result<()> {
         // A quarter arc of radius 10 about the origin, from (10, 0).
         let bulge = (std::f64::consts::FRAC_PI_2 / 4.0).tan();
+        let arc_nm = ArcNm::from_bulge_mm([10.0, 0.0], [0.0, 10.0], bulge)?;
         let arc = FeatureGeometry::Arc {
-            a: [10.0, 0.0],
-            b: [0.0, 10.0],
-            bulge,
+            start: pt([10.0, 0.0]),
+            arc: arc_nm,
         };
-        let p = FeatureGeometry::Point { at: [3.0, 4.0] };
+        let p = FeatureGeometry::Point { at: pt([3.0, 4.0]) };
         let s = shown(&p, &arc);
         assert!(s.is_some_and(|s| (s.value - 5.0).abs() < 1e-9), "{s:?}");
         let s = shown(&arc, &p);
         assert!(s.is_some_and(|s| (s.value - 5.0).abs() < 1e-9), "{s:?}");
+        Ok(())
     }
 }

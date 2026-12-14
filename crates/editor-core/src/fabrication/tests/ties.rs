@@ -269,8 +269,8 @@ fn a_bridge_is_plotted_where_the_design_has_it() -> Fallible<()> {
             .iter_mut()
             .find(|p| p.instance == nt)
             .ok_or("NT1 on the board")?;
-        placement.position = [30.0, 20.0];
-        placement.rotation_deg = 25.0;
+        placement.position = pt([30.0, 20.0]);
+        placement.rotation_mdeg = mdeg(25.0);
         placement.layer = side;
         let set = fabrication::generate(
             &ProductionSnapshot::resolve(&project, None)?,
@@ -341,8 +341,8 @@ fn a_bridge_keeps_its_clearance_from_holes_and_fills() -> Fallible<()> {
         .iter_mut()
         .find(|p| p.instance == nt)
         .ok_or("NT1 on the board")?;
-    placement.position = [30.0, 20.0];
-    placement.rotation_deg = 0.0;
+    placement.position = pt([30.0, 20.0]);
+    placement.rotation_mdeg = mdeg(0.0);
     for b in [CopperObject::NpthHole, CopperObject::Fill] {
         project.rules.overrides.push(RuleOverride {
             key: RuleKey::Clearance {
@@ -350,7 +350,7 @@ fn a_bridge_keeps_its_clearance_from_holes_and_fills() -> Fallible<()> {
                 b,
             }
             .normalized(),
-            value: RuleValue::Length(0.3),
+            value: RuleValue::Length(nm(0.3)),
         });
     }
     // The bridge runs from (28.5, 19.9) to (30, 20.1): a 1 mm hole `gap`
@@ -361,10 +361,10 @@ fn a_bridge_keeps_its_clearance_from_holes_and_fills() -> Fallible<()> {
         let mut solved = SolvedBoard::rectangle(p.board_size);
         solved.holes.push(SolvedMountingHole {
             id: BoardFeatureId(3),
-            at: [29.25, 20.1 + gap + 0.5],
-            drill: 1.0,
+            at: pt([29.25, 20.1 + gap + 0.5]),
+            drill_nm: nm(1.0),
             plated: false,
-            pad_diameter: None,
+            pad_diameter_nm: None,
         });
         p.board_shape = super::proof::sketch(solved);
         let hole = ObjectRef::BoardFeature { feature: 3 };
@@ -375,7 +375,12 @@ fn a_bridge_keeps_its_clearance_from_holes_and_fills() -> Fallible<()> {
         assert_eq!(holes, usize::from(found), "hole {gap} mm off");
         let id = p.allocate()?;
         let (top, bottom) = (19.9 - gap, 18.0);
-        let region = vec![[29.0, bottom], [29.5, bottom], [29.5, top], [29.0, top]];
+        let region = vec![
+            pt([29.0, bottom]),
+            pt([29.5, bottom]),
+            pt([29.5, top]),
+            pt([29.0, top]),
+        ];
         p.fills.push(Fill {
             id,
             name: "Pour".into(),

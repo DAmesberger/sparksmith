@@ -217,25 +217,30 @@ fn a_sheet_is_one_mixed_collection() -> Fallible {
 /// are sorted by net, then id.
 #[test]
 fn tracks_are_written_id_first_and_sorted_by_net() -> Fallible {
-    let track = |id: u64, net: u64, x: f64| -> Result<Track> {
+    let track = |id: u64, net: u64, x_nm: i64| -> Result<Track> {
         Ok(serde_json::from_value(json!({
-            "id": id, "net": net, "start": [x, 7.355], "end": [x, 8.6],
-            "width": 0.3, "layer": "Top", "locked": false
+            "id": id,
+            "net": net,
+            "start": {"x_nm": x_nm, "y_nm": 7_355_000},
+            "end": {"x_nm": x_nm, "y_nm": 8_600_000},
+            "width_nm": 300_000,
+            "layer": "Top",
+            "locked": false
         }))?)
     };
     let tracks = [
-        track(396, 6, 20.75)?,
-        track(12, 9, 1.0)?,
-        track(394, 6, 19.75)?,
+        track(396, 6, 20_750_000)?,
+        track(12, 9, 1_000_000)?,
+        track(394, 6, 19_750_000)?,
     ];
     let bytes = write_collection(&records::TRACKS, FILE_VERSION, &no_header(), &tracks)?;
     assert_eq!(
         String::from_utf8(bytes).map_err(|e| e.to_string())?,
         format!(
             "{{\"format\":\"sparksmith/tracks\",\"version\":{FILE_VERSION}}}\n\
-             {{\"id\":394,\"net\":6,\"layer\":\"Top\",\"width\":0.3,\"start\":[19.75,7.355],\"end\":[19.75,8.6],\"locked\":false}}\n\
-             {{\"id\":396,\"net\":6,\"layer\":\"Top\",\"width\":0.3,\"start\":[20.75,7.355],\"end\":[20.75,8.6],\"locked\":false}}\n\
-             {{\"id\":12,\"net\":9,\"layer\":\"Top\",\"width\":0.3,\"start\":[1.0,7.355],\"end\":[1.0,8.6],\"locked\":false}}\n"
+             {{\"id\":394,\"net\":6,\"layer\":\"Top\",\"width_nm\":300000,\"start\":{{\"x_nm\":19750000,\"y_nm\":7355000}},\"end\":{{\"x_nm\":19750000,\"y_nm\":8600000}},\"locked\":false}}\n\
+             {{\"id\":396,\"net\":6,\"layer\":\"Top\",\"width_nm\":300000,\"start\":{{\"x_nm\":20750000,\"y_nm\":7355000}},\"end\":{{\"x_nm\":20750000,\"y_nm\":8600000}},\"locked\":false}}\n\
+             {{\"id\":12,\"net\":9,\"layer\":\"Top\",\"width_nm\":300000,\"start\":{{\"x_nm\":1000000,\"y_nm\":7355000}},\"end\":{{\"x_nm\":1000000,\"y_nm\":8600000}},\"locked\":false}}\n"
         )
     );
     Ok(())
@@ -250,13 +255,24 @@ fn the_declared_orders_are_pinned() {
         (
             &records::TRACKS,
             None,
-            &["id", "net", "layer", "width", "start", "end", "locked"],
+            &[
+                "id", "net", "layer", "width_nm", "start", "end", "teardrop", "locked",
+            ],
         ),
         (
             &records::VIAS,
             None,
             &[
-                "id", "net", "span", "drill", "diameter", "position", "tented", "fill", "locked",
+                "id",
+                "net",
+                "span",
+                "drill_nm",
+                "diameter_nm",
+                "position",
+                "tenting",
+                "fill",
+                "backdrill",
+                "locked",
             ],
         ),
         (
@@ -266,7 +282,7 @@ fn the_declared_orders_are_pinned() {
                 "instance",
                 "layer",
                 "position",
-                "rotation_deg",
+                "rotation_mdeg",
                 "locked",
                 "fill_override",
                 "pad_fill_overrides",
@@ -330,6 +346,7 @@ fn the_declared_orders_are_pinned() {
             ("board_texts", &["id"]),
             ("model_traces", &["index"]),
             ("interface", &["slot"]),
+            ("assembly_links", &["id"]),
             ("origins", &["local", "origin"]),
             ("assets", &["hash"]),
             ("generated", &["root"]),
@@ -405,6 +422,7 @@ fn declarations_cover_every_stored_field() -> Fallible {
     check::<crate::model::sheet::SheetUse>(&records::SHEET_USES, None, &[])?;
     check::<ComponentInstance>(&records::SHEET_LOCALS, None, &[])?;
     check::<crate::model::interface::InterfaceDatum>(&records::INTERFACE_DATUMS, None, &[])?;
+    check::<crate::model::assembly_link::AssemblyLink>(&records::ASSEMBLY_LINKS, None, &[])?;
     check::<crate::library::generated::GeneratedPart>(&records::LIBRARY_GENERATED, None, &[])?;
     check::<crate::library::pinout::PublishedReview>(&records::LIBRARY_REVIEWS, None, &[])?;
     // Paths and format names are unique, and every path follows the
@@ -429,14 +447,19 @@ fn declarations_cover_every_stored_field() -> Fallible {
 fn track_file() -> Result<Vec<u8>> {
     Ok(format!(
         "{{\"format\":\"sparksmith/tracks\",\"version\":{FILE_VERSION}}}\n\
-         {{\"id\":4,\"net\":6,\"layer\":\"Top\",\"width\":0.3,\"start\":[0.0,0.0],\"end\":[1.0,0.0],\"locked\":false}}\n\
-         {{\"id\":5,\"net\":6,\"layer\":\"Top\",\"width\":0.3,\"start\":[1.0,0.0],\"end\":[2.0,0.0],\"locked\":false}}\n"
+         {{\"id\":4,\"net\":6,\"layer\":\"Top\",\"width_nm\":300000,\"start\":{{\"x_nm\":0,\"y_nm\":0}},\"end\":{{\"x_nm\":1000000,\"y_nm\":0}},\"locked\":false}}\n\
+         {{\"id\":5,\"net\":6,\"layer\":\"Top\",\"width_nm\":300000,\"start\":{{\"x_nm\":1000000,\"y_nm\":0}},\"end\":{{\"x_nm\":2000000,\"y_nm\":0}},\"locked\":false}}\n"
     )
     .into_bytes())
 }
 
 fn refusal(bytes: &[u8]) -> String {
-    match read_collection::<Track>("board/tracks.jsonl", bytes, &records::TRACKS, FILE_VERSION) {
+    match read_collection::<Track>(
+        "boards/main/tracks.jsonl",
+        bytes,
+        &records::TRACKS,
+        FILE_VERSION,
+    ) {
         Ok(_) => "accepted".into(),
         Err(error) => error.to_string(),
     }
@@ -495,23 +518,23 @@ fn malformed_lines_are_refused_with_their_number() -> Fallible {
             "line 3: repeats id 4 of line 2",
         ),
         (
-            "\"width\":0.3,\"start\":[1.0",
-            "\"width\":null,\"start\":[1.0",
-            "line 3: /width is null",
+            "\"width_nm\":300000,\"start\":{\"x_nm\":1000000",
+            "\"width_nm\":null,\"start\":{\"x_nm\":1000000",
+            "line 3: /width_nm is null",
         ),
         (
-            "\"width\":0.3,\"start\":[1.0",
-            "\"width\":0.30,\"start\":[1.0",
+            "\"width_nm\":300000,\"start\":{\"x_nm\":1000000",
+            "\"width_nm\":300000.0,\"start\":{\"x_nm\":1000000",
+            "line 3: /width_nm is 300000.0, not a whole number",
+        ),
+        (
+            "\"width_nm\":300000,\"start\":{\"x_nm\":1000000",
+            "\"width_nm\": 300000,\"start\":{\"x_nm\":1000000",
             "line 3: is not in the form this build writes",
         ),
         (
-            "\"width\":0.3,\"start\":[1.0",
-            "\"width\": 0.3,\"start\":[1.0",
-            "line 3: is not in the form this build writes",
-        ),
-        (
-            "\"width\":0.3,\"start\":[1.0",
-            "\"width\":\"wide\",\"start\":[1.0",
+            "\"width_nm\":300000,\"start\":{\"x_nm\":1000000",
+            "\"width_nm\":\"wide\",\"start\":{\"x_nm\":1000000",
             "line 3: does not describe a record",
         ),
         (
@@ -533,7 +556,7 @@ fn malformed_lines_are_refused_with_their_number() -> Fallible {
     for (from, to, expected) in cases {
         let message = edited(from, to)?;
         assert!(
-            message.starts_with("board/tracks.jsonl, line "),
+            message.starts_with("boards/main/tracks.jsonl, line "),
             "{message}"
         );
         assert!(message.contains(expected), "{to:?}: {message}");
@@ -587,8 +610,8 @@ fn values_follow_the_value_rules() -> Fallible {
         )
     );
     // Two records with one id are refused, even on different nets.
-    let a = json!({"id": 1, "net": 1, "layer": "Top", "width": 0.1, "start": [0, 0], "end": [1, 0], "locked": false});
-    let b = json!({"id": 1, "net": 2, "layer": "Top", "width": 0.1, "start": [0, 0], "end": [1, 0], "locked": false});
+    let a = json!({"id": 1, "net": 1, "layer": "Top", "width_nm": 100_000, "start": {"x_nm": 0, "y_nm": 0}, "end": {"x_nm": 1_000_000, "y_nm": 0}, "locked": false});
+    let b = json!({"id": 1, "net": 2, "layer": "Top", "width_nm": 100_000, "start": {"x_nm": 0, "y_nm": 0}, "end": {"x_nm": 1_000_000, "y_nm": 0}, "locked": false});
     let refused = write_collection(&records::TRACKS, FILE_VERSION, &no_header(), &[a, b]);
     assert!(refused.is_err_and(|e| e.to_string().contains("two records have id 1")));
     Ok(())
@@ -628,7 +651,7 @@ fn documents_are_laid_out_one_member_per_line() -> Fallible {
         )
     );
     let read: Value = read_document(
-        "schematic/sheets.json",
+        "boards/main/schematic/sheets.json",
         &bytes,
         &records::SHEETS,
         FILE_VERSION,
@@ -694,11 +717,16 @@ fn generated_tracks_round_trip_in_any_order() -> Fallible {
     };
     let mut tracks = Vec::new();
     for id in 1..=500_u64 {
-        let x = next(100_000) as f64 / 1000.0;
+        let x_nm = (next(100_000) * 1_000) as i64;
         let layer = if next(2) == 0 { "Top" } else { "Bottom" };
         tracks.push(serde_json::from_value::<Track>(json!({
-            "id": id * 7, "net": next(12) + 1, "start": [x, 1.25], "end": [x + 0.5, 1.25],
-            "width": 0.15 + next(5) as f64 / 20.0, "layer": layer, "locked": next(3) == 0
+            "id": id * 7,
+            "net": next(12) + 1,
+            "start": {"x_nm": x_nm, "y_nm": 1_250_000},
+            "end": {"x_nm": x_nm + 500_000, "y_nm": 1_250_000},
+            "width_nm": 150_000 + next(5) as i64 * 50_000,
+            "layer": layer,
+            "locked": next(3) == 0
         }))?);
     }
     let bytes = round_trip(&records::TRACKS, &no_header(), &tracks)?;
@@ -712,8 +740,12 @@ fn generated_tracks_round_trip_in_any_order() -> Fallible {
             bytes
         );
     }
-    let read: CollectionFile<Track> =
-        read_collection("board/tracks.jsonl", &bytes, &records::TRACKS, FILE_VERSION)?;
+    let read: CollectionFile<Track> = read_collection(
+        "boards/main/tracks.jsonl",
+        &bytes,
+        &records::TRACKS,
+        FILE_VERSION,
+    )?;
     let keys: Vec<(u64, u64)> = read.records.iter().map(|t| (t.net, t.id)).collect();
     let mut sorted = keys.clone();
     sorted.sort_unstable();

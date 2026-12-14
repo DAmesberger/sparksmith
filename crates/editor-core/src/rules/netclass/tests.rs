@@ -1,5 +1,10 @@
 use super::*;
 use crate::rules::{self, RuleValue};
+use crate::units::Nm;
+
+fn nm(mm: f64) -> Nm {
+    Nm::from_mm_f64_rounded(mm).unwrap_or_default()
+}
 
 fn spec(name: &str) -> NetClassSpec {
     NetClassSpec {
@@ -17,8 +22,8 @@ fn add(rules: &mut ProjectRules, class: NetClassSpec) -> Result<NetClassId> {
 fn class_values_are_checked_against_each_other() -> Result<()> {
     let mut rules = ProjectRules::default();
     let narrow = NetClassSpec {
-        track_width: Some(0.2),
-        track_width_min: Some(0.3),
+        track_width_nm: Some(nm(0.2)),
+        track_width_min_nm: Some(nm(0.3)),
         ..spec("Power")
     };
     assert!(
@@ -29,8 +34,8 @@ fn class_values_are_checked_against_each_other() -> Result<()> {
         .is_err()
     );
     let via = NetClassSpec {
-        via_drill: Some(0.4),
-        via_diameter: Some(0.4),
+        via_drill_nm: Some(nm(0.4)),
+        via_diameter_nm: Some(nm(0.4)),
         ..spec("Power")
     };
     assert!(rules::apply(&mut rules.clone(), RulesCommand::AddNetClass { class: via }).is_err());
@@ -59,8 +64,8 @@ fn class_values_are_checked_against_each_other() -> Result<()> {
 fn narrow_message() -> String {
     let mut rules = ProjectRules::default();
     let class = NetClassSpec {
-        track_width: Some(0.2),
-        track_width_min: Some(0.3),
+        track_width_nm: Some(nm(0.2)),
+        track_width_min_nm: Some(nm(0.3)),
         ..spec("Power")
     };
     rules::apply(&mut rules, RulesCommand::AddNetClass { class })
@@ -89,15 +94,15 @@ fn minimum_width_is_the_larger_of_rule_and_class() -> Result<()> {
     let power = add(
         &mut rules,
         NetClassSpec {
-            track_width: Some(0.5),
-            track_width_min: Some(0.2),
+            track_width_nm: Some(nm(0.5)),
+            track_width_min_nm: Some(nm(0.2)),
             ..spec("Power")
         },
     )?;
     let thin = add(
         &mut rules,
         NetClassSpec {
-            track_width_min: Some(0.01),
+            track_width_min_nm: Some(nm(0.01)),
             ..spec("Thin")
         },
     )?;
@@ -111,7 +116,7 @@ fn minimum_width_is_the_larger_of_rule_and_class() -> Result<()> {
         &mut rules,
         RulesCommand::SetOverride {
             key: RuleKey::TrackWidthMin,
-            value: RuleValue::Length(0.25),
+            value: RuleValue::Length(nm(0.25)),
         },
     )?;
     let raised = rules.track_width_min(Some(power));

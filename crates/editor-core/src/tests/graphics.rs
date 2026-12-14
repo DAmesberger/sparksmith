@@ -519,7 +519,7 @@ fn set_grid_is_undoable_saved_and_never_moves_geometry() -> Result<()> {
     );
     assert_eq!(body(&engine, f.symbol)?, before);
     assert_eq!(engine.drafts().grid.symbol_mm(), 2.0);
-    let reopened = Engine::from_file(format::decode(&format::encode(&engine.to_file())?)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopened.drafts().grid.symbol_mm(), 2.0);
     engine.undo()?;
     assert_eq!(engine.drafts().grid, Grid::default());
@@ -1322,10 +1322,10 @@ fn encoded_symbol_sizes_fit_the_file_budget() -> Result<()> {
         )
         .is_ok()
     );
-    let full_bytes = format::encode_bounded(&full)?.len();
+    let full_bytes = serde_json::to_vec_pretty(&full)?.len();
     // The same limits with on-grid coordinates, as an author would draw them.
     let gridded = full_limit_symbol(|i| (i % 160) as f64 * 1.25 - 100.0);
-    let gridded_bytes = format::encode_bounded(&gridded)?.len();
+    let gridded_bytes = serde_json::to_vec_pretty(&gridded)?.len();
 
     let refs = SampleRefs {
         component: DefinitionId(1),
@@ -1342,7 +1342,7 @@ fn encoded_symbol_sizes_fit_the_file_budget() -> Result<()> {
         })
         .ok_or_else(|| Error::NotFound("sample symbol".into()))?;
     let hundred = vec![typical; 100];
-    let typical_bytes = format::encode_bounded(&hundred)?.len();
+    let typical_bytes = serde_json::to_vec_pretty(&hundred)?.len();
     eprintln!(
         "encoded size (pretty JSON): full-limit symbol {full_bytes} B (on-grid coordinates {gridded_bytes} B); 100 typical symbols {typical_bytes} B; budget {} B",
         format::MAX_FILE_BYTES

@@ -21,9 +21,10 @@ use crate::model::board::{
     SolvedMountingHole,
 };
 use crate::model::fill::{FilledCopper, FilledRegion};
-use crate::model::{CopperLayer, Fill, Layer, Project, Track, Via, ViaSpan};
+use crate::model::{CopperLayer, Fill, Layer, Project, Track, Via, ViaSpan, ViaTenting};
 use crate::rules::{CopperObject, RuleKey, RuleOverride, RuleValue};
 use crate::tests::support::{mdeg, nm, pt};
+use crate::units::{ArcDirection, ArcNm, Nm, PointNm};
 use crate::{Engine, Operation};
 use sparksmith_fabcheck::spacing::{self, Against, Spacing};
 use sparksmith_fabcheck::{drills, outline};
@@ -34,11 +35,11 @@ pub(super) const SPACING_SLACK_MM: f64 = 0.002;
 
 pub(super) fn lines(points: &[Point]) -> Outline {
     Outline {
-        start: points[0],
+        start: pt(points[0]),
         segments: points[1..]
             .iter()
             .chain(&points[..1])
-            .map(|p| Segment::Line { to: *p })
+            .map(|p| Segment::Line { to: pt(*p) })
             .collect(),
     }
 }
@@ -104,22 +105,24 @@ fn slot_outline(a: Point, b: Point, width: f64) -> Outline {
     let l = d[0].hypot(d[1]);
     let n = [-d[1] / l * width / 2.0, d[0] / l * width / 2.0];
     Outline {
-        start: [a[0] - n[0], a[1] - n[1]],
+        start: pt([a[0] - n[0], a[1] - n[1]]),
         segments: vec![
             Segment::Line {
-                to: [b[0] - n[0], b[1] - n[1]],
+                to: pt([b[0] - n[0], b[1] - n[1]]),
             },
-            Segment::Arc {
-                to: [b[0] + n[0], b[1] + n[1]],
-                bulge: 1.0,
-            },
+            Segment::Arc(ArcNm {
+                end: pt([b[0] + n[0], b[1] + n[1]]),
+                centre: pt(b),
+                direction: ArcDirection::CounterClockwise,
+            }),
             Segment::Line {
-                to: [a[0] + n[0], a[1] + n[1]],
+                to: pt([a[0] + n[0], a[1] + n[1]]),
             },
-            Segment::Arc {
-                to: [a[0] - n[0], a[1] - n[1]],
-                bulge: 1.0,
-            },
+            Segment::Arc(ArcNm {
+                end: pt([a[0] - n[0], a[1] - n[1]]),
+                centre: pt(a),
+                direction: ArcDirection::CounterClockwise,
+            }),
         ],
     }
 }
@@ -128,20 +131,24 @@ fn slot_outline(a: Point, b: Point, width: f64) -> Outline {
 /// 4 mm, the material it removes ending at x = 4 mm.
 fn concave(x: f64, y: f64) -> Outline {
     Outline {
-        start: [x, y - 1.0],
+        start: pt([x, y - 1.0]),
         segments: vec![
             Segment::Line {
-                to: [x + 4.0, y - 1.0],
+                to: pt([x + 4.0, y - 1.0]),
             },
-            Segment::Arc {
-                to: [x + 4.0, y + 1.0],
-                bulge: -1.0,
+            Segment::Arc(ArcNm {
+                end: pt([x + 4.0, y + 1.0]),
+                centre: pt([x + 4.0, y]),
+                direction: ArcDirection::Clockwise,
+            }),
+            Segment::Line {
+                to: pt([x, y + 1.0]),
             },
-            Segment::Line { to: [x, y + 1.0] },
-            Segment::Arc {
-                to: [x, y - 1.0],
-                bulge: -1.0,
-            },
+            Segment::Arc(ArcNm {
+                end: pt([x, y - 1.0]),
+                centre: pt([x, y]),
+                direction: ArcDirection::Clockwise,
+            }),
         ],
     }
 }
@@ -182,7 +189,7 @@ pub(super) fn sketch(solved: SolvedBoard) -> BoardShape {
         },
         solved,
         current: true,
-        outline_fit: 0.01,
+        outline_fit_nm: nm(0.01),
         fault: None,
         idle: Vec::new(),
     }))
@@ -236,7 +243,7 @@ fn rules(project: &mut Project) {
         project.rules.overrides.retain(|o| o.key != key);
         project.rules.overrides.push(RuleOverride {
             key,
-            value: RuleValue::Length(mm),
+            value: RuleValue::Length(nm(mm)),
         });
     }
 }
@@ -391,36 +398,44 @@ pub(super) fn board() -> Fallible<Project> {
         ([15.0, 15.0], 0.0, Layer::Top),
         ([42.0, 20.0], 37.0, Layer::Bottom),
     ]) {
-        placement.position = position;
-        placement.rotation_deg = rotation;
+        placement.position = pt(position);
+        placement.rotation_mdeg = mdeg(rotation);
         placement.layer = layer;
     }
-    let mut solved = SolvedBoard::rectangle([60.0, 40.0]);
-    let round = (std::f64::consts::PI / 8.0).tan();
+    let mut solved = SolvedBoard::rectangle(pt([60.0, 40.0]));
     solved.outer = Outline {
-        start: [2.0, 0.0],
+        start: pt([2.0, 0.0]),
         segments: vec![
-            Segment::Line { to: [60.0, 0.0] },
-            Segment::Line { to: [60.0, 40.0] },
-            Segment::Line { to: [0.0, 40.0] },
-            Segment::Line { to: [0.0, 2.0] },
-            Segment::Arc {
-                to: [2.0, 0.0],
-                bulge: round,
+            Segment::Line {
+                to: pt([60.0, 0.0]),
             },
+            Segment::Line {
+                to: pt([60.0, 40.0]),
+            },
+            Segment::Line {
+                to: pt([0.0, 40.0]),
+            },
+            Segment::Line { to: pt([0.0, 2.0]) },
+            Segment::Arc(ArcNm {
+                end: pt([2.0, 0.0]),
+                centre: pt([2.0, 2.0]),
+                direction: ArcDirection::CounterClockwise,
+            }),
         ],
     };
     let circle = Outline {
-        start: [32.0, 32.0],
+        start: pt([32.0, 32.0]),
         segments: vec![
-            Segment::Arc {
-                to: [28.0, 32.0],
-                bulge: 1.0,
-            },
-            Segment::Arc {
-                to: [32.0, 32.0],
-                bulge: 1.0,
-            },
+            Segment::Arc(ArcNm {
+                end: pt([28.0, 32.0]),
+                centre: pt([30.0, 32.0]),
+                direction: ArcDirection::CounterClockwise,
+            }),
+            Segment::Arc(ArcNm {
+                end: pt([32.0, 32.0]),
+                centre: pt([30.0, 32.0]),
+                direction: ArcDirection::CounterClockwise,
+            }),
         ],
     };
     solved.cutouts = vec![
@@ -442,17 +457,17 @@ pub(super) fn board() -> Fallible<Project> {
     solved.holes = vec![
         SolvedMountingHole {
             id: BoardFeatureId(6),
-            at: [55.0, 5.0],
-            drill: 2.2,
+            at: pt([55.0, 5.0]),
+            drill_nm: nm(2.2),
             plated: true,
-            pad_diameter: Some(4.0),
+            pad_diameter_nm: Some(nm(4.0)),
         },
         SolvedMountingHole {
             id: BoardFeatureId(7),
-            at: [5.0, 5.0],
-            drill: 1.6,
+            at: pt([5.0, 5.0]),
+            drill_nm: nm(1.6),
             plated: false,
-            pad_diameter: None,
+            pad_diameter_nm: None,
         },
     ];
     p.board_shape = sketch(solved);
@@ -471,12 +486,17 @@ pub(super) fn board() -> Fallible<Project> {
         p.vias.push(Via {
             id,
             net,
-            position: at,
-            drill: 0.3,
-            diameter: 0.6,
+            position: pt(at),
+            drill_nm: nm(0.3),
+            diameter_nm: nm(0.6),
             span: ViaSpan::Through,
-            tented,
+            tenting: if tented {
+                ViaTenting::Both
+            } else {
+                ViaTenting::None
+            },
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
     }
@@ -491,10 +511,11 @@ pub(super) fn board() -> Fallible<Project> {
         p.tracks.push(Track {
             id,
             net,
-            start,
-            end,
-            width: 0.25,
+            start: pt(start),
+            end: pt(end),
+            width_nm: nm(0.25),
             layer,
+            teardrop: None,
             locked: false,
         });
     }
@@ -720,7 +741,7 @@ fn check_changed(project: &Project, files: &Files, passed: &Files) -> Fallible<V
             .board()
             .holes
             .iter()
-            .filter(|h| h.plated && h.pad_diameter.is_some())
+            .filter(|h| h.plated && h.pad_diameter_nm.is_some())
             .count();
         for (what, written, design) in [
             (
@@ -929,20 +950,22 @@ fn pours_lie_where_the_rules_let_them_and_nowhere_else() -> Fallible<()> {
             }
         }
         for t in project.tracks.iter().filter(|t| t.layer == layer) {
-            let d = [t.end[0] - t.start[0], t.end[1] - t.start[1]];
+            let (start, end, width) = (t.start_mm(), t.end_mm(), t.width_mm());
+            let d = [end[0] - start[0], end[1] - start[1]];
             keep.push((
-                still(oracle::Area::capsule([0.0; 2], d, t.width / 2.0), t.start),
+                still(oracle::Area::capsule([0.0; 2], d, width / 2.0), start),
                 if t.net == net { -1.0 } else { 0.21 },
             ));
         }
         for v in &project.vias {
             let own = v.net == net;
+            let pos = v.position_mm();
             keep.push((
-                still(oracle::Area::disc([0.0; 2], v.diameter / 2.0), v.position),
+                still(oracle::Area::disc([0.0; 2], v.diameter_mm() / 2.0), pos),
                 if own { -1.0 } else { 0.22 },
             ));
             keep.push((
-                still(oracle::Area::disc([0.0; 2], v.drill / 2.0), v.position),
+                still(oracle::Area::disc([0.0; 2], v.drill_mm() / 2.0), pos),
                 if own { -1.0 } else { 0.45 },
             ));
         }
@@ -954,8 +977,8 @@ fn pours_lie_where_the_rules_let_them_and_nowhere_else() -> Fallible<()> {
             ));
         }
         for h in project.board().holes.iter().filter(|h| h.plated) {
-            let r = h.pad_diameter.unwrap_or(h.drill) / 2.0;
-            keep.push((still(oracle::Area::disc([0.0; 2], r), h.at), 0.23));
+            let r = h.pad_diameter_mm().unwrap_or(h.drill_mm()) / 2.0;
+            keep.push((still(oracle::Area::disc([0.0; 2], r), h.at_mm()), 0.23));
         }
         let objects = oracle::copper_but_fills(&project, layer);
         let (mut there, mut away) = (0, 0);
@@ -1075,12 +1098,13 @@ fn a_mask_opening_that_closes_round_a_cavity_keeps_the_mask_in_it() -> Fallible<
     project.vias.push(Via {
         id,
         net,
-        position: [20.0, 11.0],
-        drill: 0.1,
-        diameter: 0.2,
+        position: pt([20.0, 11.0]),
+        drill_nm: nm(0.1),
+        diameter_nm: nm(0.2),
         span: ViaSpan::Through,
-        tented: false,
+        tenting: ViaTenting::None,
         fill: Default::default(),
+        backdrill: None,
         locked: false,
     });
     let files = written(&project)?;
@@ -1118,9 +1142,29 @@ fn only_a_true_slot_or_circle_is_a_slot_or_circle() {
         stadium(&tilted)
     );
     assert_eq!(stadium(&concave(0.0, 0.0)), None);
-    let outline = |start, segments: Vec<Segment>| Outline { start, segments };
-    let line = |to| Segment::Line { to };
-    let arc = |to, bulge| Segment::Arc { to, bulge };
+    let outline = |start: Point, segs: Vec<(Point, Option<f64>)>| -> Outline {
+        let mut from = start;
+        let segments = segs
+            .into_iter()
+            .map(|(to, bulge)| {
+                let seg = match bulge {
+                    Some(b) => match ArcNm::from_bulge_mm(from, to, b) {
+                        Ok(arc) => Segment::Arc(arc),
+                        Err(_) => Segment::Line { to: pt(to) },
+                    },
+                    None => Segment::Line { to: pt(to) },
+                };
+                from = to;
+                seg
+            })
+            .collect();
+        Outline {
+            start: pt(start),
+            segments,
+        }
+    };
+    let line = |to: Point| (to, None);
+    let arc = |to: Point, bulge: f64| (to, Some(bulge));
     let bad = [
         // One end bulges inwards.
         (
@@ -1264,8 +1308,8 @@ fn a_plated_slot_that_cannot_be_routed_is_never_written() -> Fallible<()> {
     // which a counting classifier drills as a slot); a plain 2 by 1 mm
     // rectangle (the audit's other probe).
     let mut one_inwards = concave(26.0, 20.0);
-    if let Some(Segment::Arc { bulge, .. }) = one_inwards.segments.get_mut(3) {
-        *bulge = 1.0;
+    if let Some(Segment::Arc(arc)) = one_inwards.segments.get_mut(3) {
+        arc.direction = ArcDirection::CounterClockwise;
     }
     for outline in [
         concave(26.0, 20.0),
@@ -1427,7 +1471,7 @@ fn the_showcases_stale_fills_cannot_be_waived() -> Fallible<()> {
                 b: CopperObject::ViaHole,
             }
             .normalized(),
-            value: RuleValue::Length(1.0),
+            value: RuleValue::Length(nm(1.0)),
         }),
     )?;
     let stale: Vec<String> = blocking(&engine)?
@@ -1514,7 +1558,7 @@ fn retained_copper_keeps_the_fills_own_and_a_pads_own_clearance() -> Fallible<()
     assert!(found(&project).is_empty(), "{:?}", found(&project));
     let clean = project.clone();
     if let Some(f) = project.fills.iter_mut().find(|f| f.id == id) {
-        f.settings.clearance = Some(0.6);
+        f.settings.clearance_nm = Some(nm(0.6));
     }
     keep(&mut project)?;
     let own = found(&project);
@@ -1598,7 +1642,7 @@ fn retained_copper_keeps_one_pads_and_the_rules_fill_clearance() -> Fallible<()>
         .retain(|o| o.key != RuleKey::FillClearance);
     project.rules.overrides.push(RuleOverride {
         key: RuleKey::FillClearance,
-        value: RuleValue::Length(0.5),
+        value: RuleValue::Length(nm(0.5)),
     });
     let own = found(&mut project)?;
     assert!(own.iter().any(|(o, _)| *o == d_shape), "{own:?}");
@@ -1625,7 +1669,9 @@ fn retained_copper_keeps_one_pads_and_the_rules_fill_clearance() -> Fallible<()>
             .filter_map(|f| f.computed.as_mut())
         {
             c.regions = vec![FilledRegion {
-                outer: vec![[18.0, 20.9], [19.0, 20.9], [19.0, 21.1], [18.0, 21.1]],
+                outer: [[18.0, 20.9], [19.0, 20.9], [19.0, 21.1], [18.0, 21.1]]
+                    .map(pt)
+                    .to_vec(),
                 holes: Vec::new(),
             }];
         }
@@ -1657,7 +1703,7 @@ fn accepting_a_gap_never_accepts_a_later_short() -> Fallible<()> {
                 b: CopperObject::ViaHole,
             }
             .normalized(),
-            value: RuleValue::Length(1.0),
+            value: RuleValue::Length(nm(1.0)),
         }),
     )?;
     // 2. Held by the document, whatever the command accepts: each pour's
@@ -1724,9 +1770,9 @@ fn accepting_a_gap_never_accepts_a_later_short() -> Fallible<()> {
         };
         let mut solid = Vec::new();
         for region in fill.computed.iter().flat_map(|c| &c.regions) {
-            let mut area = oracle::Area::of_ring(&region.outer);
-            for hole in &region.holes {
-                area.edges.extend(oracle::Area::of_ring(hole).edges);
+            let mut area = oracle::Area::of_ring(&region.outer_mm());
+            for hole in region.holes_mm() {
+                area.edges.extend(oracle::Area::of_ring(&hole).edges);
             }
             solid.push(area.filed());
         }
@@ -1749,7 +1795,7 @@ fn accepting_a_gap_never_accepts_a_later_short() -> Fallible<()> {
                 if p[0] > bounds.max[0] || p[1] > bounds.max[1] {
                     break;
                 }
-                if poured(p) && free(p, via.position) {
+                if poured(p) && free(p, via.position_mm()) {
                     target = Some((fill.id, via.id, p));
                     break 'search;
                 }
@@ -1760,7 +1806,7 @@ fn accepting_a_gap_never_accepts_a_later_short() -> Fallible<()> {
     // In the file: `layout.via_move` would take the via's tracks along.
     let mut file = engine.to_file();
     for v in file.project.vias.iter_mut().filter(|v| v.id == via) {
-        v.position = position;
+        v.position = pt(position);
     }
     let engine = Engine::from_file(file)?;
     // 4. and 5. The files would short the two nets; the export must not be
@@ -1842,7 +1888,7 @@ fn a_via_drill_closer_to_a_pour_than_its_rule_blocks() -> Fallible<()> {
     }
     .normalized();
     for o in project.rules.overrides.iter_mut().filter(|o| o.key == key) {
-        o.value = RuleValue::Length(1.0);
+        o.value = RuleValue::Length(nm(1.0));
     }
     // Stale: its refill makes the gap, so only overlap is listed.
     assert!(names(&project).is_empty(), "{:?}", names(&project));
@@ -1864,7 +1910,7 @@ fn a_via_drill_closer_to_a_pour_than_its_rule_blocks() -> Fallible<()> {
     let files = written(&project)?;
     let top = reader::parse(file(&files, "copper-l1-top.gbr")?)?;
     let plated = excellon_reader::parse(file(&files, "plated.drl")?)?;
-    let at = project.via(via).ok_or("the via")?.position;
+    let at = project.via(via).ok_or("the via")?.position_mm();
     let gap = spacing::fill_spacings(&[&top], &[(&plated, true)], 1.5)?
         .into_iter()
         .find(|s| s.against == Against::ViaHole && s.at == at)
@@ -1881,7 +1927,9 @@ fn overlapping_pours_erase_nothing_of_each_other() -> Fallible<()> {
     let mut project = board()?;
     let b = project.nets.get(1).ok_or("a net")?.id;
     fill(&mut project, b, CopperLayer::Top)?;
-    let ring = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let ring = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(pt).to_vec()
+    };
     let mut regions = [
         // The larger: 20 by 10 mm, solid.
         FilledRegion {
@@ -1921,7 +1969,9 @@ fn overlapping_pours_erase_nothing_of_each_other() -> Fallible<()> {
 #[test]
 fn a_fills_own_overlapping_regions_erase_nothing() -> Fallible<()> {
     use crate::layout::fill::{FillCommand, inputs_key};
-    let ring = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let ring = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(pt).to_vec()
+    };
     let region = |outer, holes| FilledRegion { outer, holes };
     let overlapping = vec![
         region(ring(20.0, 20.0, 30.0, 30.0), Vec::new()),
@@ -2038,21 +2088,58 @@ fn a_fills_own_overlapping_regions_erase_nothing() -> Fallible<()> {
 /// An arc shorter than the format's step would be read as a full circle.
 #[test]
 fn an_arc_shorter_than_the_format_draws_no_circle() -> Fallible<()> {
-    let mut project = board()?;
-    let mut solved = SolvedBoard::rectangle([60.0, 40.0]);
-    // A corner blended by a 0.2 nm arc of 5 mm radius.
+    // A 0.2 nm arc of 5 mm radius quantized onto its start point must be
+    // omitted rather than emitted as a 360° circle.
+    let mut writer = fabrication::gerber::Writer::new(&[]);
+    let d = writer.aperture(fabrication::gerber::Aperture::circle(0.15)?, None);
     let tiny = 2e-7;
-    solved.outer = Outline {
-        start: [0.0, 0.0],
-        segments: vec![
-            Segment::Line { to: [60.0, 0.0] },
-            Segment::Arc {
+    writer.stroke(
+        d,
+        [0.0, 0.0],
+        &[
+            fabrication::gerber::Seg::Line([60.0, 0.0]),
+            fabrication::gerber::Seg::Arc {
                 to: [60.0, tiny],
-                bulge: tiny / 20.0,
+                center: [55.0, 0.0],
+                ccw: true,
+                full: false,
             },
-            Segment::Line { to: [60.0, 40.0] },
-            Segment::Line { to: [0.0, 40.0] },
-            Segment::Line { to: [0.0, 0.0] },
+            fabrication::gerber::Seg::Line([60.0, 40.0]),
+            fabrication::gerber::Seg::Line([0.0, 40.0]),
+            fabrication::gerber::Seg::Line([0.0, 0.0]),
+        ],
+    )?;
+    let parsed = reader::parse(&String::from_utf8(writer.finish()?)?)?;
+    assert!(
+        !parsed
+            .objects
+            .iter()
+            .any(|o| matches!(o.kind, reader::Kind::Arc { .. })),
+        "{:?}",
+        parsed.objects
+    );
+    // And a 1 nm arc (the smallest non-full step in PointNm) writes as a
+    // tiny open arc, never a full circle.
+    let mut project = board()?;
+    let mut solved = SolvedBoard::rectangle(pt([60.0, 40.0]));
+    solved.outer = Outline {
+        start: pt([0.0, 0.0]),
+        segments: vec![
+            Segment::Line {
+                to: pt([60.0, 0.0]),
+            },
+            Segment::Arc(ArcNm {
+                end: PointNm::new(nm(60.0), Nm::const_new(1)),
+                centre: pt([55.0, 0.0]),
+                direction: ArcDirection::CounterClockwise,
+            }),
+            Segment::Line {
+                to: pt([60.0, 40.0]),
+            },
+            Segment::Line {
+                to: pt([0.0, 40.0]),
+            },
+            Segment::Line { to: pt([0.0, 0.0]) },
         ],
     };
     project.board_shape = sketch(solved);
@@ -2062,7 +2149,7 @@ fn an_arc_shorter_than_the_format_draws_no_circle() -> Fallible<()> {
         !parsed
             .objects
             .iter()
-            .any(|o| matches!(o.kind, reader::Kind::Arc { .. })),
+            .any(|o| matches!(o.kind, reader::Kind::Arc { from, to, .. } if near(from, to))),
         "{:?}",
         parsed.objects
     );
@@ -2594,8 +2681,8 @@ fn every_seeded_fault_is_reported() -> Fallible<()> {
     // is what was stored, and its spacing is short of every rule.
     let mut loose = project.clone();
     for o in &mut loose.rules.overrides {
-        if let (RuleKey::Clearance { .. }, RuleValue::Length(mm)) = (o.key, &mut o.value) {
-            *mm *= 0.8;
+        if let (RuleKey::Clearance { .. }, RuleValue::Length(len)) = (o.key, &mut o.value) {
+            *len = nm(len.to_mm_f64() * 0.8);
         }
     }
     refill(&mut loose)?;

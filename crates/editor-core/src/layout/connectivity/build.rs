@@ -282,12 +282,16 @@ fn track_land(track: Geo<'_>, land: Geo<'_>) -> Vec<(f64, f64)> {
 
 /// The copper of a track: its centre line grown by its half-width.
 pub(crate) fn track_copper(track: &Track) -> CopperRing {
-    CopperRing::capsule(track.start, track.end, track.width / 2.0)
+    CopperRing::capsule(track.start_mm(), track.end_mm(), track.width_mm() / 2.0)
 }
 
 /// The copper of one via land: a disc of the via's diameter.
 pub(crate) fn via_copper(via: &Via) -> CopperRing {
-    CopperRing::capsule(via.position, via.position, via.diameter / 2.0)
+    CopperRing::capsule(
+        via.position_mm(),
+        via.position_mm(),
+        via.diameter_mm() / 2.0,
+    )
 }
 
 /// The islands of an indexed fill that `ring` joins: the one joining rule
@@ -350,12 +354,12 @@ fn islands_meeting(index: &RegionIndex, region: &FilledRegion) -> BTreeSet<u32> 
     let mut out: BTreeSet<u32> = region
         .outer
         .first()
-        .and_then(|p| index.region_at(*p))
+        .and_then(|p| index.region_at(p.to_mm_f64()))
         .into_iter()
         .collect();
     for (p, q) in std::iter::once(&region.outer)
         .chain(&region.holes)
-        .flat_map(|ring| ring_edges(ring))
+        .flat_map(|ring| ring_edges_nm(ring))
     {
         let lo = [p[0].min(q[0]) - reach, p[1].min(q[1]) - reach];
         let hi = [p[0].max(q[0]) + reach, p[1].max(q[1]) + reach];
@@ -372,6 +376,12 @@ fn ring_edges(ring: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
     ring.iter()
         .zip(ring.iter().cycle().skip(1))
         .map(|(a, b)| (*a, *b))
+}
+
+fn ring_edges_nm(ring: &[crate::units::PointNm]) -> impl Iterator<Item = (Point, Point)> + '_ {
+    ring.iter()
+        .zip(ring.iter().cycle().skip(1))
+        .map(|(a, b)| (a.to_mm_f64(), b.to_mm_f64()))
 }
 
 /// The islands of two fills of one net and layer that join: (of `mine`,
@@ -401,7 +411,7 @@ fn pour_joints(
             region
                 .outer
                 .first()
-                .and_then(|p| theirs.region_at(*p))
+                .and_then(|p| theirs.region_at(p.to_mm_f64()))
                 .map(|r| (island, r)),
         );
     }
@@ -436,7 +446,13 @@ pub(crate) fn pours_reaching(pours: &[Pour<'_>]) -> Vec<Vec<bool>> {
     let mut dsu = Dsu::new(count);
     let bounds: Vec<Option<Bounds>> = pours
         .iter()
-        .map(|p| Bounds::of(p.islands.iter().flat_map(|r| r.outer.iter().copied())))
+        .map(|p| {
+            Bounds::of(
+                p.islands
+                    .iter()
+                    .flat_map(|r| r.outer.iter().map(|pt| pt.to_mm_f64())),
+            )
+        })
         .collect();
     for (i, (p, at)) in pours.iter().zip(&first).enumerate() {
         let mut index = None;
@@ -718,15 +734,17 @@ impl CopperGraph {
         Some(match element.kind {
             ElementKind::Track { index } => {
                 let t = self.tracks.get(index)?;
+                let start = t.start_mm();
+                let end = t.end_mm();
                 Geo::Track {
-                    start: t.start,
-                    end: t.end,
-                    radius: t.width / 2.0,
-                    length: (t.end[0] - t.start[0]).hypot(t.end[1] - t.start[1]),
+                    start,
+                    end,
+                    radius: t.width_mm() / 2.0,
+                    length: (end[0] - start[0]).hypot(end[1] - start[1]),
                 }
             }
             ElementKind::Via { index } => Geo::Land {
-                centre: self.vias.get(index)?.position,
+                centre: self.vias.get(index)?.position_mm(),
                 ring,
             },
             ElementKind::Pad { index } => Geo::Land {
@@ -901,7 +919,7 @@ impl CopperGraph {
                 f.copper
                     .regions
                     .iter()
-                    .flat_map(|r| r.outer.iter().copied()),
+                    .flat_map(|r| r.outer.iter().map(|pt| pt.to_mm_f64())),
             )
         };
         for (k, f) in fills.iter().enumerate() {
@@ -954,14 +972,18 @@ impl CopperGraph {
                 };
                 for island in islands_joined(&index, ring) {
                     let stations = match track {
-                        Some(t) => fill_stations(
-                            &index,
-                            island,
-                            t.start,
-                            t.end,
-                            t.width / 2.0,
-                            (t.end[0] - t.start[0]).hypot(t.end[1] - t.start[1]),
-                        ),
+                        Some(t) => {
+                            let start = t.start_mm();
+                            let end = t.end_mm();
+                            fill_stations(
+                                &index,
+                                island,
+                                start,
+                                end,
+                                t.width_mm() / 2.0,
+                                (end[0] - start[0]).hypot(end[1] - start[1]),
+                            )
+                        }
                         None => vec![0.0],
                     };
                     let b = fill_at + island as usize;
@@ -985,7 +1007,9 @@ impl CopperGraph {
             if let ElementKind::Track { index } = e.kind
                 && let Some(t) = self.tracks.get(index)
             {
-                let length = (t.end[0] - t.start[0]).hypot(t.end[1] - t.start[1]);
+                let start = t.start_mm();
+                let end = t.end_mm();
+                let length = (end[0] - start[0]).hypot(end[1] - start[1]);
                 stations.insert(i, vec![0.0, length]);
             }
         }

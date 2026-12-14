@@ -236,7 +236,7 @@ fn current_uses_the_supplied_profile_and_the_placed_neck() -> Result<()> {
         figure: "A".into(),
         rows: vec![CurrentPoint {
             rise_c: 7.,
-            area_mm2: 0.0001,
+            area_um2: 100,
             amperes: 1.25,
         }],
     });
@@ -249,7 +249,7 @@ fn current_uses_the_supplied_profile_and_the_placed_neck() -> Result<()> {
         .current
         .area_mm2
         .ok_or_else(|| crate::Error::NotFound("missing area".into()))?;
-    let expected = 0.2 * project.stackup.copper[0].thickness_um / 1000.;
+    let expected = 0.2 * project.stackup.copper[0].thickness_um() / 1000.;
     assert!(
         (area - expected).abs() < 0.00001,
         "area {area} expected {expected}"
@@ -318,9 +318,10 @@ fn kelvin_contact_allows_the_land_and_reports_a_track_at_the_same_land() -> Resu
         id: project.allocate()?,
         net: sense_net,
         layer: land.layer.into(),
-        start: [land.position[0], land.position[1] - 2.],
-        end: land.position,
-        width: 0.1,
+        start: pt([land.position[0], land.position[1] - 2.]),
+        end: pt(land.position),
+        width_nm: nm(0.1),
+        teardrop: None,
         locked: false,
     };
     project.tracks.push(track);
@@ -339,9 +340,10 @@ fn kelvin_contact_allows_the_land_and_reports_a_track_at_the_same_land() -> Resu
         id: project.allocate()?,
         net: land.net,
         layer: land.layer.into(),
-        start: land.position,
-        end: [land.position[0], land.position[1] + 2.],
-        width: 0.1,
+        start: pt(land.position),
+        end: pt([land.position[0], land.position[1] + 2.]),
+        width_nm: nm(0.1),
+        teardrop: None,
         locked: false,
     };
     let offending = power_track.id;
@@ -367,7 +369,7 @@ fn kelvin_contact_allows_the_land_and_reports_a_track_at_the_same_land() -> Resu
 fn a_bridge_protruding_past_the_board_edge_names_its_instance() -> Result<()> {
     let mut engine = Engine::profiled()?;
     let fixture = copper_draft(&mut engine)?;
-    let extension = engine.project().board_size[0] * 2.0;
+    let extension = engine.project().board_size_mm()[0] * 2.0;
     add_bridge(&mut engine, fixture, extension)?;
     publish(&mut engine, fixture.all())?;
     let (id, _) = place(&mut engine, &fixture, "NT1", 1, [45.0, 20.0])?;

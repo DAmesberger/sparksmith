@@ -956,7 +956,8 @@ pub fn build_l4_floorplan_graph(project: &Project) -> FloorplanGraphFeatures {
         .rules
         .effective()
         .copper
-        .track_width_default
+        .track_width_default_nm
+        .to_mm_f64()
         .max(0.1)
         + 0.2;
 
@@ -991,8 +992,7 @@ pub fn build_l4_floorplan_graph(project: &Project) -> FloorplanGraphFeatures {
                 }
                 crate::model::floorplan::CornerPosition::BoardEdge { edge, along_ppm } => {
                     let frac = f64::from(*along_ppm) / 1_000_000.0;
-                    let w = project.board_size[0];
-                    let h = project.board_size[1];
+                    let [w, h] = project.board_size_mm();
                     let pt = match edge.as_str() {
                         "bottom" => [w * frac, 0.0],
                         "right" => [w, h * frac],
@@ -1141,7 +1141,10 @@ pub fn build_l4_floorplan_graph(project: &Project) -> FloorplanGraphFeatures {
         metas.push(NodeMeta {
             idx,
             layer: None,
-            center: [0.5 * project.board_size[0], 0.5 * project.board_size[1]],
+            center: [
+                0.5 * project.board_size_mm()[0],
+                0.5 * project.board_size_mm()[1],
+            ],
             radius: 0.0,
             edge_ids: BTreeSet::new(),
             nets,

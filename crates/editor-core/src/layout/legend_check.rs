@@ -84,7 +84,7 @@ pub fn silk_over_pads(project: &Project) -> SilkOverPads {
     let rules = project.rules.effective();
     let mut openings: Vec<MaskOpening> = Vec::new();
     for pad in placed_pads(project) {
-        let Some(by) = pad.mask_expansion(rules.mask.expansion) else {
+        let Some(by) = pad.mask_expansion(rules.mask.expansion_nm.to_mm_f64()) else {
             continue;
         };
         let owner = (pad.instance, pad.pad.id);
@@ -226,7 +226,7 @@ pub struct LegendOffBoard {
 /// per text on the printed sides, its worst stroke.
 pub fn legend_off_board(project: &Project) -> Vec<LegendOffBoard> {
     let silk = project.rules.effective().silkscreen;
-    let limit = silk.edge_clearance;
+    let limit = silk.edge_clearance_nm.to_mm_f64();
     let edges = BoardEdges::of(project);
     let mut out = Vec::new();
     for graphic in placed_graphics(project) {
@@ -248,13 +248,21 @@ pub fn legend_off_board(project: &Project) -> Vec<LegendOffBoard> {
                 .map(|w| [w[0], w[1]])
                 .chain(single.filter(|_| points.len() == 1));
             for [start, end] in pairs {
+                let (Ok(start), Ok(end), Ok(width_nm)) = (
+                    crate::units::PointNm::from_mm_f64_rounded(start),
+                    crate::units::PointNm::from_mm_f64_rounded(end),
+                    crate::units::Nm::from_mm_f64_rounded(strokes.width),
+                ) else {
+                    continue;
+                };
                 let ink = CopperRing::of_track(&Track {
                     id: Id::default(),
                     net: Id::default(),
                     start,
                     end,
-                    width: strokes.width,
+                    width_nm,
                     layer: CopperLayer::from(side),
+                    teardrop: None,
                     locked: false,
                 });
                 let fault = match edges.verdict(&ink, limit) {
@@ -340,7 +348,12 @@ pub fn findings(project: &Project) -> Vec<Finding> {
             ));
         }
     }
-    let limit = project.rules.effective().silkscreen.edge_clearance;
+    let limit = project
+        .rules
+        .effective()
+        .silkscreen
+        .edge_clearance_nm
+        .to_mm_f64();
     for off in legend_off_board(project) {
         let (name, objects) = match off.owner {
             GraphicOwner::BoardText { id } => (

@@ -326,13 +326,13 @@ pub fn commit_exact_blueprints(
         let mut existing_vias: BTreeMap<(Id, QuantPt), Id> = work
             .vias
             .iter()
-            .map(|v| ((v.net, quantize_50um(v.position)), v.id))
+            .map(|v| ((v.net, quantize_50um(v.position_mm())), v.id))
             .collect();
         let mut existing_tracks: BTreeMap<TrackSegKey, Id> = work
             .tracks
             .iter()
             .map(|t| {
-                let (l, qa, qb) = seg_key(t.layer, t.start, t.end);
+                let (l, qa, qb) = seg_key(t.layer, t.start_mm(), t.end_mm());
                 ((t.net, l, qa, qb), t.id)
             })
             .collect();
@@ -361,15 +361,25 @@ pub fn commit_exact_blueprints(
             let Ok(vid) = trial.allocate() else {
                 continue;
             };
+            let Ok(pos_nm) = crate::units::PointNm::from_mm_f64_rounded(via.position) else {
+                continue;
+            };
+            let Ok(drill_nm) = crate::units::Nm::from_mm_f64_rounded(via.drill_mm) else {
+                continue;
+            };
+            let Ok(diameter_nm) = crate::units::Nm::from_mm_f64_rounded(via.diameter_mm) else {
+                continue;
+            };
             trial.vias.push(Via {
                 id: vid,
                 net: via.net,
-                position: via.position,
-                drill: via.drill_mm,
-                diameter: via.diameter_mm,
+                position: pos_nm,
+                drill_nm,
+                diameter_nm,
                 span: ViaSpan::Through,
-                tented: false,
+                tenting: crate::model::ViaTenting::None,
                 fill: ViaFill::None,
+                backdrill: None,
                 locked: false,
             });
             if !adds_drc_defect(&drc, &trial) {
@@ -477,13 +487,22 @@ pub fn commit_exact_blueprints(
                     alloc_ok = false;
                     break;
                 };
+                let (Ok(start_nm), Ok(end_nm), Ok(width_nm)) = (
+                    crate::units::PointNm::from_mm_f64_rounded(a),
+                    crate::units::PointNm::from_mm_f64_rounded(b),
+                    crate::units::Nm::from_mm_f64_rounded(route.width_mm),
+                ) else {
+                    alloc_ok = false;
+                    break;
+                };
                 trial.tracks.push(Track {
                     id: tid,
                     net,
-                    start: a,
-                    end: b,
-                    width: route.width_mm,
+                    start: start_nm,
+                    end: end_nm,
+                    width_nm,
                     layer: route.layer,
+                    teardrop: None,
                     locked: false,
                 });
                 new_ids.push((tid, seg_key(route.layer, a, b)));
@@ -564,7 +583,7 @@ fn measure_polyline_deviation_mm(project: &Project, net: Id, polyline: &[Point])
             let sample = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
             let nearest = net_tracks
                 .iter()
-                .map(|tr| segment_distance(sample, tr.start, tr.end))
+                .map(|tr| segment_distance(sample, tr.start_mm(), tr.end_mm()))
                 .fold(f64::INFINITY, f64::min);
             if nearest.is_finite() {
                 max_dev = max_dev.max(nearest);
@@ -665,20 +684,22 @@ mod tests {
         let r2 = engine.project().instances[1].id;
         run(
             &mut engine,
-            Operation::Layout(LayoutCommand::Move {
-                instance: r1,
-                position: [12.0, 15.0],
-                rotation_deg: 0.0,
-                layer: Layer::Top,
-            }),
-        )?;
-        run(
-            &mut engine,
-            Operation::Layout(LayoutCommand::Move {
-                instance: r2,
-                position: [20.0, 15.0],
-                rotation_deg: 0.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![
+                    crate::layout::arrange::PartMove {
+                        instance: r1,
+                        position: [12.0, 15.0],
+                        rotation_deg: 0.0,
+                        layer: Layer::Top,
+                    },
+                    crate::layout::arrange::PartMove {
+                        instance: r2,
+                        position: [20.0, 15.0],
+                        rotation_deg: 0.0,
+                        layer: Layer::Top,
+                    },
+                ],
+                copper: None,
             }),
         )?;
         let rev = engine.revision();
@@ -933,10 +954,11 @@ mod tests {
         proj.tracks.push(Track {
             id: obs_id,
             net: foreign_net,
-            start: [16.0, 16.6],
-            end: [16.0, 17.6],
-            width: 0.4,
+            start: PointNm::from_mm_f64_rounded([16.0, 16.6])?,
+            end: PointNm::from_mm_f64_rounded([16.0, 17.6])?,
+            width_nm: crate::units::Nm::from_mm_f64_rounded(0.4)?,
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: true,
         });
 

@@ -85,7 +85,19 @@ fn project_checks(p: &Project, schematic: bool) -> Result<()> {
     crate::model::import_review::check(&p.net_disagreements)?;
     crate::model::import_review::check_refused(&p.refused_import_tracks)?;
     crate::interface::check_table(&p.interface)?;
-    if let Some(link) = p.assembly_link.as_deref() {
+    if p.assembly_links.len() > crate::model::assembly_link::MAX_ASSEMBLY_LINKS {
+        return Err(Error::Limit(format!(
+            "assembly.limit: at most {} assembly links",
+            crate::model::assembly_link::MAX_ASSEMBLY_LINKS
+        )));
+    }
+    let mut link_ids = BTreeSet::new();
+    for link in p.assembly_links.iter() {
+        if link.id.0 == 0 || link.id.0 >= p.next_assembly_link || !link_ids.insert(link.id) {
+            return Err(Error::Invalid(
+                "assembly.link: assembly link ids must be unique and allocated".into(),
+            ));
+        }
         crate::interface::assembly_link::check_link(link)?;
     }
     instances::variants::check(p)?;

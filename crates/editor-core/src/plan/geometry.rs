@@ -5,7 +5,7 @@
 //! `board.set_rectangle`, `board.edit`) automatically move anchored corners.
 use crate::geometry::{Point, polygon_contains, segment_distance};
 use crate::model::Project;
-use crate::model::board::{EdgeName, SolvedBoard, SolvedEdge, arc_geometry, flatten};
+use crate::model::board::{EdgeName, SolvedBoard, SolvedEdge, flatten};
 use crate::model::floorplan::{
     ALONG_PPM_MAX, CornerPosition, LayerMap, OrientedEdge, PlanArea, PlanEdge,
 };
@@ -43,20 +43,19 @@ pub fn resolve_corner_on_board(board: &SolvedBoard, pos: &CornerPosition) -> Opt
 
 /// Point at fraction `t` (`0.0..=1.0`) along `edge`.
 fn point_on_solved_edge(edge: &SolvedEdge, t: f64) -> Option<Point> {
-    if edge.bulge != 0.0 {
-        let arc = arc_geometry(edge.a, edge.b, edge.bulge)?;
+    if let Some(arc) = edge.arc_geometry() {
         return Some(arc.at(arc.start + t * arc.sweep));
     }
-    Some([
-        edge.a[0] + t * (edge.b[0] - edge.a[0]),
-        edge.a[1] + t * (edge.b[1] - edge.a[1]),
-    ])
+    let a = edge.a_mm();
+    let b = edge.b_mm();
+    Some([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])])
 }
 
 /// Project `p` (mm) onto `edge`, returning `(distance_mm, along_fraction)`.
 fn project_onto_solved_edge(edge: &SolvedEdge, p: Point) -> Option<(f64, f64)> {
-    if edge.bulge != 0.0 {
-        let arc = arc_geometry(edge.a, edge.b, edge.bulge)?;
+    let a = edge.a_mm();
+    let b = edge.b_mm();
+    if let Some(arc) = edge.arc_geometry() {
         let ang = (p[1] - arc.center[1]).atan2(p[0] - arc.center[0]);
         let sweep_abs = arc.sweep.abs();
         let along = if arc.sweep > 0.0 {
@@ -67,21 +66,21 @@ fn project_onto_solved_edge(edge: &SolvedEdge, p: Point) -> Option<(f64, f64)> {
         let t = if along <= sweep_abs {
             along / sweep_abs
         } else {
-            let da = (p[0] - edge.a[0]).hypot(p[1] - edge.a[1]);
-            let db = (p[0] - edge.b[0]).hypot(p[1] - edge.b[1]);
+            let da = (p[0] - a[0]).hypot(p[1] - a[1]);
+            let db = (p[0] - b[0]).hypot(p[1] - b[1]);
             if da <= db { 0.0 } else { 1.0 }
         };
         let q = arc.at(arc.start + t * arc.sweep);
         return Some(((p[0] - q[0]).hypot(p[1] - q[1]), t));
     }
-    let dx = edge.b[0] - edge.a[0];
-    let dy = edge.b[1] - edge.a[1];
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
     let len2 = dx * dx + dy * dy;
     if len2 <= 1e-18 {
         return None;
     }
-    let t = (((p[0] - edge.a[0]) * dx + (p[1] - edge.a[1]) * dy) / len2).clamp(0.0, 1.0);
-    let q = [edge.a[0] + t * dx, edge.a[1] + t * dy];
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+    let q = [a[0] + t * dx, a[1] + t * dy];
     Some(((p[0] - q[0]).hypot(p[1] - q[1]), t))
 }
 

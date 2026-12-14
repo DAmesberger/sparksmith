@@ -157,8 +157,11 @@ pub enum Foils {
 /// follows the board's solder mask colour, and the outer foils follow the
 /// profile's copper weight ([`Foils::Follow`]) or must already be the ones
 /// it orders ([`Foils::Keep`], refused with `stackup.outer_copper`).
-/// Returns the before and after top foil (µm) when they changed.
-pub fn reconcile_rules(project: &mut Project, foils: Foils) -> Result<Option<(f64, f64)>> {
+/// Returns the before and after top foil (nm) when they changed.
+pub fn reconcile_rules(
+    project: &mut Project,
+    foils: Foils,
+) -> Result<Option<(crate::units::Nm, crate::units::Nm)>> {
     super::mask_colour::follow(&mut project.rules, project.fabrication.mask_colour)?;
     match foils {
         Foils::Follow => follow_outer_copper(project),
@@ -170,27 +173,29 @@ pub fn reconcile_rules(project: &mut Project, foils: Foils) -> Result<Option<(f6
 }
 
 /// The stackup's outer foils follow the fab profile's copper weight
-/// (`FabChoice::outer_copper_um`) after a rules change; the before and
-/// after top foil in µm when they changed. A stackup edit cannot depart
+/// (`FabChoice::outer_copper_nm`) after a rules change; the before and
+/// after top foil in nm when they changed. A stackup edit cannot depart
 /// from the choice (`stackup.outer_copper`).
-fn follow_outer_copper(project: &mut Project) -> Result<Option<(f64, f64)>> {
-    let Some(um) = project
+fn follow_outer_copper(
+    project: &mut Project,
+) -> Result<Option<(crate::units::Nm, crate::units::Nm)>> {
+    let Some(nm) = project
         .rules
         .profile
         .as_ref()
-        .and_then(|p| p.outer_copper_um())
+        .and_then(|p| p.outer_copper_nm())
     else {
         return Ok(None);
     };
-    if project.stackup.outer_copper_is(um) {
+    if project.stackup.outer_copper_is_nm(nm) {
         return Ok(None);
     }
     let from = project
         .stackup
-        .outer_copper_um()
-        .map_or(0.0, |(top, _)| top);
-    project.stackup = project.stackup.with_outer_copper(um)?;
-    Ok(Some((from, um)))
+        .outer_copper_nm()
+        .map_or(crate::units::Nm::ZERO, |(top, _)| top);
+    project.stackup = project.stackup.with_outer_copper_nm(nm)?;
+    Ok(Some((from, nm)))
 }
 
 /// The outer foils stay those the fab profile's copper weight orders
@@ -323,12 +328,12 @@ impl StackupDraft {
     /// stackup edit may not leave it).
     pub fn preset(&self, presets: &StackupPresets, count: usize) -> Result<Stackup> {
         let mut preset = presets.preset(count)?;
-        if let Some((top, bottom)) = self.stackup.outer_copper_um() {
+        if let Some((top, bottom)) = self.stackup.outer_copper_nm() {
             if let Some(foil) = preset.copper.first_mut() {
-                foil.thickness_um = top;
+                foil.thickness_nm = top;
             }
             if let Some(foil) = preset.copper.last_mut() {
-                foil.thickness_um = bottom;
+                foil.thickness_nm = bottom;
             }
         }
         Ok(preset)
@@ -356,7 +361,7 @@ impl StackupDraft {
             barrel_plating: self.stackup.barrel_plating.clone(),
             mask_top: self.stackup.mask_top,
             mask_bottom: self.stackup.mask_bottom,
-            mask_um: self.stackup.mask_um,
+            mask_nm: self.stackup.mask_nm,
             mask_laminate_nm: self.stackup.mask_laminate_nm,
             silkscreen_top: self.stackup.silkscreen_top,
             silkscreen_bottom: self.stackup.silkscreen_bottom,

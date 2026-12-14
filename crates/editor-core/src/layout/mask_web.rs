@@ -45,7 +45,7 @@ pub fn findings(project: &Project) -> Vec<Finding> {
     if min <= 0.0 {
         return Vec::new();
     }
-    let board = project.rules.effective().mask.expansion;
+    let board = project.rules.effective().mask.expansion_nm.to_mm_f64();
     let pads = placed_pads(project);
     // Each placed part's footprint defaults: the footprint lint's view of
     // its own webs.

@@ -1158,8 +1158,7 @@ fn place_from_a_folder_then_update_only_r1_and_reopen_offline() -> Result<()> {
 
     // Delete the folder and reopen offline: nothing resolves through it.
     drop(folder);
-    let bytes = format::encode(&design.to_file())?;
-    let reopened = Engine::from_file(format::decode(&bytes)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&design.to_file())?)?;
     assert_eq!(reopened.project(), design.project());
     assert_eq!(pinned(&reopened, r1), Some(target));
     assert_eq!(pinned(&reopened, r2), Some(copy));
@@ -1982,8 +1981,10 @@ fn a_reused_component_keeps_its_unreviewed_pins_through_a_library_and_a_fresh_pr
 
     // Save and reopen: the review is still there, and a draft of the copy
     // warns about the same pin.
-    let bytes = format::encode(&format::EditorFile::from_document(design.document()))?;
-    let mut reopened = Engine::with_document(format::decode(&bytes)?.into_document());
+    let mut reopened = Engine::with_document(
+        format::roundtrip_tree(&format::EditorFile::from_document(design.document()))?
+            .into_document(),
+    );
     assert_eq!(review(&reopened), Some([pin].into()));
     draft_from(&mut reopened, copy.erased())?;
     assert_eq!(

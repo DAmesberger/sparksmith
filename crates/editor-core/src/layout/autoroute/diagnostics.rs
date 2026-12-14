@@ -383,7 +383,7 @@ pub fn build_diagnostics(
     let mut track_len_by_layer: BTreeMap<CopperLayer, f64> = BTreeMap::new();
     for t in &project.tracks {
         *track_count_by_layer.entry(t.layer).or_default() += 1;
-        *track_len_by_layer.entry(t.layer).or_default() += distance(t.start, t.end);
+        *track_len_by_layer.entry(t.layer).or_default() += distance(t.start_mm(), t.end_mm());
     }
     let mut layer_saturation: Vec<LayerSaturation> = Vec::with_capacity(space.layers.len());
     for ls in &space.layers {
@@ -503,9 +503,16 @@ fn collect_return_path_breaks(project: &Project) -> Vec<ReturnPathBreak> {
         let thresh = if strict {
             0.60
         } else {
-            0.60_f64.max(track.width * 3.0)
+            0.60_f64.max(track.width_mm() * 3.0)
         };
-        match ref_index.check_segment(track.layer, track.start, track.end, 0.35, 0.35, thresh) {
+        match ref_index.check_segment(
+            track.layer,
+            track.start_mm(),
+            track.end_mm(),
+            0.35,
+            0.35,
+            thresh,
+        ) {
             ReturnPathStatus::Split {
                 ref_layer,
                 crossing,
@@ -607,11 +614,11 @@ fn analyze_bottleneck_parts(
         // Evaluate 0 / 90 / 180 / 270 degree rotations of `inst_id` for airwire
         // crossing count and HPWL wirelength!
         let (cur_crossings, cur_hpwl) =
-            eval_part_rotation_metrics(all_pads, placement, placement.rotation_deg);
+            eval_part_rotation_metrics(all_pads, placement, placement.rotation_deg());
         let mut best_rot: Option<(f64, usize, f64)> = None;
         if !placement.locked {
             for &deg in &[0.0_f64, 90.0, 180.0, 270.0] {
-                if angle_diff_deg(deg, placement.rotation_deg) < 1.0 {
+                if angle_diff_deg(deg, placement.rotation_deg()) < 1.0 {
                     continue;
                 }
                 let (cr, hpwl) = eval_part_rotation_metrics(all_pads, placement, deg);
@@ -636,12 +643,13 @@ fn analyze_bottleneck_parts(
         }
 
         // Compute deterministic repulsion shift away from cut midpoints.
+        let pos = placement.position_mm();
         let suggested_shift_mm = if !placement.locked && !cut_pts.is_empty() {
             let mut vx = 0.0_f64;
             let mut vy = 0.0_f64;
             for pt in &cut_pts {
-                let dx = placement.position[0] - pt[0];
-                let dy = placement.position[1] - pt[1];
+                let dx = pos[0] - pt[0];
+                let dy = pos[1] - pt[1];
                 let d = dx.hypot(dy).max(0.25);
                 vx += dx / d;
                 vy += dy / d;
@@ -681,8 +689,8 @@ fn analyze_bottleneck_parts(
         out.push(BottleneckPart {
             instance: inst_id,
             designator: inst.designator.clone(),
-            position: placement.position,
-            rotation_deg: placement.rotation_deg,
+            position: pos,
+            rotation_deg: placement.rotation_deg(),
             cut_hits,
             affected_nets: affected_set.into_iter().collect(),
             suggested_shift_mm,
@@ -710,9 +718,9 @@ fn eval_part_rotation_metrics(
     placement: &crate::model::Placement,
     test_rot_deg: f64,
 ) -> (usize, f64) {
-    let delta_rad = (test_rot_deg - placement.rotation_deg).to_radians();
+    let delta_rad = (test_rot_deg - placement.rotation_deg()).to_radians();
     let (s, c) = delta_rad.sin_cos();
-    let origin = placement.position;
+    let origin = placement.position_mm();
     let rotated = |pt: Point| -> Point {
         let dx = pt[0] - origin[0];
         let dy = pt[1] - origin[1];
@@ -892,13 +900,10 @@ fn synthesize_repair_options(
         if let Some(shift) = bp.suggested_shift_mm
             && bp.cut_hits > 0
         {
+            let board_size = project.board_size_mm();
             let target = [
-                round3(
-                    (bp.position[0] + shift[0]).clamp(2.0, (project.board_size[0] - 2.0).max(2.0)),
-                ),
-                round3(
-                    (bp.position[1] + shift[1]).clamp(2.0, (project.board_size[1] - 2.0).max(2.0)),
-                ),
+                round3((bp.position[0] + shift[0]).clamp(2.0, (board_size[0] - 2.0).max(2.0))),
+                round3((bp.position[1] + shift[1]).clamp(2.0, (board_size[1] - 2.0).max(2.0))),
             ];
             options.push(RepairOption::MovePart {
                 instance: bp.instance,

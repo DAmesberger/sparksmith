@@ -3,7 +3,7 @@ use crate::Engine;
 use crate::format::as_saved;
 use crate::ids::Endpoint;
 use crate::library::bundle::{AssetBytes, PackedAsset, asset_hash};
-use crate::library::footprint_source::{DimKind, DimValue, SketchPointId, SketchRef};
+use crate::library::footprint_source::{DimKind, SketchPointId, SketchRef};
 use crate::model::block::{
     BlockBlueprint, BlockTemplateLink, BlueprintCompute, BlueprintParam, BlueprintPlacement,
     BlueprintProximity, BlueprintRoute, BlueprintRouteKind, BlueprintRule, BlueprintSlot,
@@ -38,20 +38,20 @@ fn demo_and_showcase_round_trip_byte_for_byte() -> Fallible {
         let tree = round_trip(&file)?;
         assert!(tree.get(MANIFEST_PATH).is_some());
         assert!(tree.get("properties.json").is_some());
-        assert!(tree.get("circuit/instances.jsonl").is_some());
-        assert!(tree.get("circuit/nets.jsonl").is_some());
-        assert!(tree.get("schematic/sheets.json").is_some());
-        assert!(tree.get("schematic/sheet-1.jsonl").is_some());
-        assert!(tree.get("board/board.json").is_some());
-        assert!(tree.get("board/placements.jsonl").is_some());
-        assert!(tree.get("board/tracks.jsonl").is_some());
-        assert!(tree.get("board/vias.jsonl").is_some());
-        assert!(tree.get("board/fills.jsonl").is_some());
-        assert!(tree.get("board/keepouts.jsonl").is_some());
-        assert!(tree.get("board/blocks.jsonl").is_some());
+        assert!(tree.get("boards/main/circuit/instances.jsonl").is_some());
+        assert!(tree.get("boards/main/circuit/nets.jsonl").is_some());
+        assert!(tree.get("boards/main/schematic/sheets.json").is_some());
+        assert!(tree.get("boards/main/schematic/sheet-1.jsonl").is_some());
+        assert!(tree.get("boards/main/board.json").is_some());
+        assert!(tree.get("boards/main/placements.jsonl").is_some());
+        assert!(tree.get("boards/main/tracks.jsonl").is_some());
+        assert!(tree.get("boards/main/vias.jsonl").is_some());
+        assert!(tree.get("boards/main/fills.jsonl").is_some());
+        assert!(tree.get("boards/main/keepouts.jsonl").is_some());
+        assert!(tree.get("boards/main/blocks.jsonl").is_some());
         // No computed fill copper in fills.jsonl
         let fills = std::str::from_utf8(
-            tree.get("board/fills.jsonl")
+            tree.get("boards/main/fills.jsonl")
                 .ok_or("missing fills.jsonl")?
                 .as_slice(),
         )?;
@@ -336,16 +336,16 @@ fn floorplan_and_generic_blocks_with_outline_blueprint_and_template_round_trip()
 
     let tree = round_trip(&file)?;
     let fp_text = std::str::from_utf8(
-        tree.get("board/floorplan.json")
-            .ok_or("missing board/floorplan.json")?
+        tree.get("boards/main/floorplan.json")
+            .ok_or("missing boards/main/floorplan.json")?
             .as_slice(),
     )?;
     assert!(fp_text.contains("\"format\":\"sparksmith/floorplan\""));
     assert!(fp_text.contains("\"PSU\""));
 
     let blocks_text = std::str::from_utf8(
-        tree.get("board/blocks.jsonl")
-            .ok_or("missing board/blocks.jsonl")?
+        tree.get("boards/main/blocks.jsonl")
+            .ok_or("missing boards/main/blocks.jsonl")?
             .as_slice(),
     )?;
     assert!(blocks_text.contains("\"sheet_region\""));
@@ -372,7 +372,7 @@ fn part_dimensions_preserve_non_id_order_via_board_json() -> Fallible {
                 target: ConstraintTarget::Placement(inst),
             }),
         ],
-        value: Some(DimValue::Fixed(12.5)),
+        value: None,
         reference: true,
     });
     file.project.part_dimensions.push(PartDimension {
@@ -384,20 +384,20 @@ fn part_dimensions_preserve_non_id_order_via_board_json() -> Fallible {
                 target: ConstraintTarget::Placement(inst),
             }),
         ],
-        value: Some(DimValue::Fixed(8.0)),
+        value: None,
         reference: true,
     });
 
     let tree = round_trip(&file)?;
     let board_text = std::str::from_utf8(
-        tree.get("board/board.json")
+        tree.get("boards/main/board.json")
             .ok_or("missing board.json")?
             .as_slice(),
     )?;
     assert!(board_text.contains(&format!("\"dimension_order\":[{d_high},{d_low}]")));
-    // board/dimensions.jsonl itself is sorted ascending by id.
+    // boards/main/dimensions.jsonl itself is sorted ascending by id.
     let dims_text = std::str::from_utf8(
-        tree.get("board/dimensions.jsonl")
+        tree.get("boards/main/dimensions.jsonl")
             .ok_or("missing dimensions.jsonl")?
             .as_slice(),
     )?;
@@ -480,8 +480,8 @@ fn rules_with_unchecked_ratio_and_empty_document_round_trip_without_null() -> Fa
     });
     let tree = round_trip(&file)?;
     let rules_text = std::str::from_utf8(
-        tree.get("rules/rules.json")
-            .ok_or("missing rules/rules.json")?
+        tree.get("boards/main/rules/rules.json")
+            .ok_or("missing boards/main/rules/rules.json")?
             .as_slice(),
     )?;
     assert!(!rules_text.contains("null"), "{rules_text}");
@@ -528,9 +528,13 @@ fn legacy_project_json_unknown_files_and_mixed_versions_are_refused() -> Fallibl
 
     // Mixed version in a single file -> merge explanation.
     let mut mixed = tree.clone();
-    let tracks = std::str::from_utf8(tree.get("board/tracks.jsonl").ok_or("tracks")?.as_slice())?
-        .replace(&format!("\"version\":{FILE_VERSION}"), "\"version\":2");
-    mixed.insert_text("board/tracks.jsonl", tracks.into_bytes())?;
+    let tracks = std::str::from_utf8(
+        tree.get("boards/main/tracks.jsonl")
+            .ok_or("tracks")?
+            .as_slice(),
+    )?
+    .replace(&format!("\"version\":{FILE_VERSION}"), "\"version\":2");
+    mixed.insert_text("boards/main/tracks.jsonl", tracks.into_bytes())?;
     let msg = decode_tree(&mixed, LoadMode::Full)
         .err()
         .map(|e| e.to_string())
@@ -577,26 +581,33 @@ fn import_review_and_board_texts_round_trip() -> Fallible {
         ],
     });
     let tree = round_trip(&file)?;
-    assert!(tree.get("board/board-texts.jsonl").is_some());
-    assert!(tree.get("board/import-review.json").is_some());
+    assert!(tree.get("boards/main/board-texts.jsonl").is_some());
+    assert!(tree.get("boards/main/import-review.json").is_some());
     Ok(())
 }
 
 #[test]
 fn companion_of_round_trip() -> Fallible {
     let mut file = Engine::demo()?.to_file();
-    file.project.instances[0].companion_of = Some("U1:VDD".into());
+    let target = crate::model::CompanionTarget {
+        instance: file.project.instances[1].id,
+        terminal: Some(crate::ids::TerminalId(1)),
+    };
+    file.project.instances[0].companion_of = Some(target);
     let tree = round_trip(&file)?;
     let raw = std::str::from_utf8(
-        tree.get("circuit/instances.jsonl")
-            .ok_or("circuit/instances.jsonl")?
+        tree.get("boards/main/circuit/instances.jsonl")
+            .ok_or("boards/main/circuit/instances.jsonl")?
             .as_slice(),
     )?;
-    assert!(raw.contains("\"companion_of\":\"U1:VDD\""), "{raw}");
-    let decoded = decode_tree(&tree, LoadMode::Full)?;
-    assert_eq!(
-        decoded.project.instances[0].companion_of.as_deref(),
-        Some("U1:VDD")
+    assert!(
+        raw.contains(&format!(
+            "\"companion_of\":{{\"instance\":{},\"terminal\":1}}",
+            target.instance
+        )),
+        "{raw}"
     );
+    let decoded = decode_tree(&tree, LoadMode::Full)?;
+    assert_eq!(decoded.project.instances[0].companion_of, Some(target));
     Ok(())
 }

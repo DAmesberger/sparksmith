@@ -295,14 +295,14 @@ fn run(
             let previous = last.and_then(|l| l.get(half));
             match previous {
                 Some(t)
-                    if distance(t.end, from) < 1e-9
-                        && distance(t.start, start) >= MIN_SEGMENT_MM
-                        && unit(t.start, t.end)
-                            .zip(unit(t.start, start))
+                    if distance(t.end_mm(), from) < 2e-6
+                        && distance(t.start_mm(), start) >= MIN_SEGMENT_MM
+                        && unit(t.start_mm(), t.end_mm())
+                            .zip(unit(t.start_mm(), start))
                             .is_some_and(|(a, c)| dot(a, c) > 0.999_999) =>
                 {
                     b.edits.replace.push(Track {
-                        end: start,
+                        end: crate::units::PointNm::from_mm_f64_rounded(start).unwrap_or(t.end),
                         ..t.clone()
                     });
                 }
@@ -562,8 +562,13 @@ fn through(
         b.edits.vias.push(ViaRequest {
             drill: vias.drill,
             diameter: vias.diameter,
-            tented: vias.tented,
+            tenting: if vias.tented {
+                crate::model::ViaTenting::Both
+            } else {
+                crate::model::ViaTenting::None
+            },
             fill: vias.fill,
+            backdrill: None,
             net: *net,
             position,
             span: crate::model::ViaSpan::Through,
@@ -795,7 +800,7 @@ pub fn route(project: &Project, request: &PairRouteRequest) -> Result<RouteEditS
                 at: head.center,
                 drill,
                 diameter,
-                tented: project.rules.effective().mask.tent_vias,
+                tented: !project.rules.effective().mask.via_tenting.is_none(),
                 fill: crate::model::ViaFill::None,
                 pitch: via_pitch(project, nets, drill, diameter, s).max(via_pitch(
                     project,
@@ -822,13 +827,12 @@ pub fn route(project: &Project, request: &PairRouteRequest) -> Result<RouteEditS
         });
         // Continuations extend tracks this edit set adds: patch them.
         for replaced in &step.edits.replace {
-            if let Some(added) = edits
-                .add
-                .iter_mut()
-                .rev()
-                .find(|a| a.net == replaced.net && distance(a.start, replaced.start) < 1e-12)
+            if let Some(added) =
+                edits.add.iter_mut().rev().find(|a| {
+                    a.net == replaced.net && distance(a.start, replaced.start_mm()) < 2e-6
+                })
             {
-                added.end = replaced.end;
+                added.end = replaced.end_mm();
             }
         }
         let new_tracks: Vec<RouteRequest> = step.edits.add.clone();
@@ -845,10 +849,13 @@ pub fn route(project: &Project, request: &PairRouteRequest) -> Result<RouteEditS
                     .map(|t| Track {
                         id: 0,
                         net,
-                        start: t.start,
-                        end: t.end,
-                        width: t.width,
+                        start: crate::units::PointNm::from_mm_f64_rounded(t.start)
+                            .unwrap_or_default(),
+                        end: crate::units::PointNm::from_mm_f64_rounded(t.end).unwrap_or_default(),
+                        width_nm: crate::units::Nm::from_mm_f64_rounded(t.width)
+                            .unwrap_or_default(),
                         layer: t.layer,
+                        teardrop: None,
                         locked: false,
                     })
             };

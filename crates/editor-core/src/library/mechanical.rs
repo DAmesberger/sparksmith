@@ -880,6 +880,7 @@ fn component_definition(
         marking: None,
         review: None,
         value_template: None,
-        generic: None,
+        sim_models: Vec::new(),
+        thermal: None,
     })
 }

@@ -177,14 +177,7 @@ pub fn body_faces(
     })?;
     let (model, _, frame) = source.model?;
     let mut faces = evaluator.model_faces(&FacesRequest { model, frame })?;
-    faces.retain(|f| {
-        f.trace.valid()
-            && f.at
-                .iter()
-                .chain(&f.z)
-                .chain(&f.face.pick)
-                .all(|v| v.is_finite())
-    });
+    faces.retain(|f| f.trace.valid() && f.at.iter().chain(&f.z).all(|v| v.is_finite()));
     Ok(BodyFaces {
         package: source.package,
         faces,
@@ -207,14 +200,11 @@ pub fn board_point(project: &Project, placement: &Placement, at: [f64; 3]) -> [f
             .map_or(0.0, |s| s.0)
     };
     let p = [at[0], if top { at[1] } else { -at[1] }];
-    let (c, s) = cos_sin(placement.rotation_deg);
+    let (c, s) = cos_sin(placement.rotation_deg());
     let d = [c * p[0] - s * p[1], s * p[0] + c * p[1]];
     let z = if top { seat + at[2] } else { seat - at[2] };
-    [
-        placement.position[0] + d[0],
-        placement.position[1] + d[1],
-        z,
-    ]
+    let pos = placement.position_mm();
+    [pos[0] + d[0], pos[1] + d[1], z]
 }
 
 /// The part frame of a point on the board (board mm, z = 0 the bottom of
@@ -233,8 +223,9 @@ pub fn part_point(project: &Project, placement: &Placement, at: [f64; 3]) -> [f6
             .copper_span(CopperLayer::Bottom)
             .map_or(0.0, |s| s.0)
     };
-    let d = [at[0] - placement.position[0], at[1] - placement.position[1]];
-    let (c, s) = cos_sin(-placement.rotation_deg);
+    let pos = placement.position_mm();
+    let d = [at[0] - pos[0], at[1] - pos[1]];
+    let (c, s) = cos_sin(-placement.rotation_deg());
     let mut p = [c * d[0] - s * d[1], s * d[0] + c * d[1]];
     if !top {
         p[1] = -p[1];
@@ -464,7 +455,7 @@ pub fn feature_term_on(
             hi[k] = hi[k].max(c[k]);
         }
     }
-    let p = frame.apply(pick);
+    let p = frame.apply(pick.map(|v| v.to_mm_f64()));
     if !lo.iter().chain(&hi).chain(&p).all(|v| v.is_finite()) {
         return None;
     }
@@ -495,8 +486,14 @@ pub fn feature_term_on(
         None => format!("{what} edge"),
     };
     let edge_term = || match geometry {
-        Some(FeatureGeometry::Line { a, b }) => edge(side(across(a, b), mid(a, b))),
-        Some(FeatureGeometry::Point { at }) => format!("{}-{} edge", side(1, at), side(0, at)),
+        Some(FeatureGeometry::Line { a, b }) => {
+            let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
+            edge(side(across(a, b), mid(a, b)))
+        }
+        Some(FeatureGeometry::Point { at }) => {
+            let at = at.to_mm_f64();
+            format!("{}-{} edge", side(1, at), side(0, at))
+        }
         Some(FeatureGeometry::Arc { .. } | FeatureGeometry::Circle { .. }) => edge("round"),
         // Not traced (a sloped or upright edge, refused): by the corner
         // of the part it is picked at.
@@ -516,6 +513,7 @@ pub fn feature_term_on(
         FeatureRef::Face { .. } => match geometry {
             // Its outward normal is on the right of the trace.
             Some(FeatureGeometry::Line { a, b }) if !outer => {
+                let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
                 let axis = across(a, b);
                 let normal = [b[1] - a[1], a[0] - b[0]];
                 let facing = match (axis, normal[axis] < 0.0) {
@@ -527,6 +525,7 @@ pub fn feature_term_on(
                 format!("inner face facing {facing}")
             }
             Some(FeatureGeometry::Line { a, b }) => {
+                let (a, b) = (a.to_mm_f64(), b.to_mm_f64());
                 let axis = across(a, b);
                 let end = if size[axis] >= 1.5 * size[1 - axis] {
                     " end"

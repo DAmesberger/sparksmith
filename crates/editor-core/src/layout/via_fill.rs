@@ -132,15 +132,14 @@ pub fn given_for(
     if unclear.is_none() && code != NOT_STATED {
         return None;
     }
-    let nm = |mm: f64| (mm * 1e6).round() as i64;
     let vias: BTreeSet<GivenVia> = project
         .vias
         .iter()
         .filter(concerned)
         .map(|v| GivenVia {
             fill: v.fill,
-            drill_nm: nm(v.drill),
-            diameter_nm: nm(v.diameter),
+            drill_nm: v.drill_nm.get(),
+            diameter_nm: v.diameter_nm.get(),
         })
         .collect();
     if unclear.is_none() && vias.is_empty() {
@@ -188,7 +187,7 @@ fn sizes(project: &Project, vias: &[&Via], out: &mut Vec<Finding>) {
                 format!(
                     "A filled via on {} has a {} mm hole; {why}",
                     project.net_name(via.net),
-                    limits::mm_against(via.drill, limit)
+                    limits::mm_against(via.drill_mm(), limit)
                 ),
                 vec![ObjectRef::Via { id: via.id }],
             )
@@ -197,20 +196,25 @@ fn sizes(project: &Project, vias: &[&Via], out: &mut Vec<Finding>) {
     };
     for via in vias {
         let holes = &effective.holes;
+        let drill = via.drill_mm();
         if holes
-            .capped_drill_min
-            .is_some_and(|min| via.drill < min - EPS)
+            .capped_drill_min_nm
+            .is_some_and(|min| drill < min.to_mm_f64() - EPS)
         {
             let need = limits::need(rules, &effective, RuleKey::CappedDrillMin);
-            tell(via, need.mm, need.text(), need.at_most(via.drill));
+            tell(via, need.mm, need.text(), need.at_most(drill));
         }
-        if let Some(max) = holes.capped_drill_max.filter(|max| via.drill > max + EPS) {
+        if let Some(max) = holes
+            .capped_drill_max_nm
+            .map(|m| m.to_mm_f64())
+            .filter(|max| drill > max + EPS)
+        {
             let cite = limits::cite(rules, RuleKey::CappedDrillMax);
             tell(
                 via,
                 max,
                 format!("needs at most {} mm ({cite})", mm(max)),
-                limits::at_least(rules, RuleKey::CappedDrillMax, via.drill),
+                limits::at_least(rules, RuleKey::CappedDrillMax, drill),
             );
         }
     }
@@ -223,11 +227,11 @@ fn in_pad(project: &Project, out: &mut Vec<Finding>) {
     if open.is_empty() {
         return;
     }
-    let reduction = project.rules.effective().paste.reduction;
-    let reach = |via: &Via| via.drill / 2.0;
+    let reduction = project.rules.effective().paste.reduction_nm.to_mm_f64();
+    let reach = |via: &Via| via.drill_mm() / 2.0;
     let grid = BoundsGrid::new(
         open.iter().map(|via| {
-            let (r, [x, y]) = (reach(via), via.position);
+            let (r, [x, y]) = (reach(via), via.position_mm());
             Some(Bounds {
                 min: [x - r, y - r],
                 max: [x + r, y + r],
@@ -287,7 +291,7 @@ fn in_pad(project: &Project, out: &mut Vec<Finding>) {
             }
             if !openings
                 .iter()
-                .any(|s| s.distance(via.position, true) < reach(via) - EPS)
+                .any(|s| s.distance(via.position_mm(), true) < reach(via) - EPS)
             {
                 continue;
             }
@@ -329,7 +333,7 @@ fn told(project: &Project, out: &mut Vec<Finding>) {
     };
     let mut sizes: BTreeMap<i64, (Vec<&Via>, usize)> = BTreeMap::new();
     for via in &project.vias {
-        let (filled, open) = sizes.entry(um(via.drill)).or_default();
+        let (filled, open) = sizes.entry(um(via.drill_mm())).or_default();
         if via.fill.is_none() {
             *open += 1;
         } else {
@@ -348,7 +352,7 @@ fn told(project: &Project, out: &mut Vec<Finding>) {
                 FindingCode::BoardViaFillTold,
                 format!(
                     "Filled and open vias share {} mm; {} is told by hole size",
-                    mm(first.drill),
+                    mm(first.drill_mm()),
                     fab.name
                 ),
                 objects(&filled),

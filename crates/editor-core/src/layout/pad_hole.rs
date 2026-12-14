@@ -680,15 +680,15 @@ fn rings(
     }
     for mount in project.board().holes.iter().filter(|h| h.plated) {
         let ring = mount
-            .pad_diameter
-            .map_or(0.0, |d| ((d - mount.drill) / 2.0).max(0.0));
+            .pad_diameter_mm()
+            .map_or(0.0, |d| ((d - mount.drill_mm()) / 2.0).max(0.0));
         if ring < need.mm - EPS {
             issues.push(
                 Finding::new(
                     FindingCode::BoardPthAnnularRing,
                     format!(
                         "{}: {}",
-                        capitalised(&physical::mounting_hole_name(true, mount.at)),
+                        capitalised(&physical::mounting_hole_name(true, mount.at_mm())),
                         text(ring)
                     ),
                     vec![ObjectRef::BoardFeature {

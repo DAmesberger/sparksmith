@@ -30,7 +30,8 @@ fn every_placed_part_has_one_row_at_its_placement_origin() -> Fallible<()> {
             .iter()
             .find(|r| r.instance == placement.instance)
             .ok_or("missing row")?;
-        assert!(close(r.x, placement.position[0]) && close(r.y, placement.position[1]));
+        let pos = placement.position_mm();
+        assert!(close(r.x, pos[0]) && close(r.y, pos[1]));
         assert_eq!(r.side, placement.layer);
         assert!(!r.package.is_empty(), "{r:?}");
         // No value is set and no Part chosen: every part reads nothing,
@@ -53,7 +54,7 @@ fn bottom_rotation_follows_the_convention() -> Fallible<()> {
     let r3 = p.instance_by_designator("R3").map(|i| i.id).ok_or("R3")?;
     for placement in &mut p.placements {
         if placement.instance == r3 {
-            placement.rotation_deg = 30.0;
+            placement.rotation_mdeg = crate::units::Angle::from_degrees_f64_rounded(30.0)?;
         }
     }
     let top_view = rows(&p, &PlacementConvention::default())?;

@@ -74,6 +74,10 @@ pub enum FileKind {
     Document,
     /// `assets/sha256/<hash>`.
     Asset,
+    /// Linked mechanical design under `mechanical/*.sc`.
+    Mechanical,
+    /// Disposable cache file under `cache/*` (excluded from `FileSet::digest`).
+    Cache,
 }
 
 impl FileKind {
@@ -81,7 +85,8 @@ impl FileKind {
         match self {
             Self::Collection => MAX_COLLECTION_BYTES as u64,
             Self::Document => MAX_DOCUMENT_BYTES as u64,
-            Self::Asset => super::CONTAINER_MAX_ASSET_BYTES,
+            Self::Asset | Self::Mechanical => super::CONTAINER_MAX_ASSET_BYTES,
+            Self::Cache => MAX_DOCUMENT_BYTES as u64,
         }
     }
 }
@@ -128,12 +133,20 @@ pub fn file_kind(path: &str) -> Result<FileKind> {
         }
         return refuse("is in the asset folder but is not named by a 64-digit SHA-256");
     }
+    if path.starts_with("cache/") {
+        return Ok(FileKind::Cache);
+    }
+    if path.starts_with("mechanical/") && path.ends_with(".sc") {
+        return Ok(FileKind::Mechanical);
+    }
     if path.ends_with(".jsonl") {
         Ok(FileKind::Collection)
     } else if path.ends_with(".json") {
         Ok(FileKind::Document)
     } else {
-        refuse("is neither a .jsonl collection, a .json document nor an asset")
+        refuse(
+            "is neither a .jsonl collection, a .json document, a mechanical .sc file, a cache entry nor an asset",
+        )
     }
 }
 
@@ -246,11 +259,15 @@ impl FileSet {
 
     /// The tree digest (docs/file-format.md, "Hashes"): the SHA-256, as 64
     /// lower-case hex digits, of one line `<sha256 of the file> <path>\n`
-    /// per file in path order, the hash in lower-case hex and one space
-    /// between. Computed, never stored in the tree.
+    /// per non-cache file in path order, the hash in lower-case hex and one
+    /// space between. Computed, never stored in the tree. Disposable `cache/*`
+    /// files are excluded so thumbnails never perturb content digests.
     pub fn digest(&self) -> String {
         let mut listing = Vec::new();
         for (path, bytes) in &self.files {
+            if path.starts_with("cache/") {
+                continue;
+            }
             listing.extend_from_slice(bytes.sha256_hex().as_bytes());
             listing.push(b' ');
             listing.extend_from_slice(path.as_bytes());

@@ -172,7 +172,9 @@ pub(crate) struct PhysicalPart {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub placement_excluded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub companion_of: Option<String>,
+    pub companion_of: Option<super::CompanionTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternates: Vec<crate::ids::PartRef>,
 }
 
 /// The project's sheets in page order and the next sheet identity.

@@ -13,7 +13,7 @@ use super::{CopperRing, copper};
 use crate::diagnostics::ObjectRef;
 use crate::geometry::Point;
 use crate::ids::Id;
-use crate::model::{CopperLayer, Project, Track};
+use crate::model::{CopperLayer, Project};
 use crate::rules::CopperObject;
 
 /// What an obstacle is, for messages and for a shove strategy.
@@ -134,7 +134,7 @@ impl Obstacles {
         for track in project
             .tracks
             .iter()
-            .filter(|t| kept(t.start, t.end, t.width / 2.0))
+            .filter(|t| kept(t.start_mm(), t.end_mm(), t.width_mm() / 2.0))
         {
             items.push(Obstacle {
                 net: Some(track.net),
@@ -149,7 +149,7 @@ impl Obstacles {
         for via in project
             .vias
             .iter()
-            .filter(|v| kept(v.position, v.position, v.diameter / 2.0))
+            .filter(|v| kept(v.position_mm(), v.position_mm(), v.diameter_mm() / 2.0))
         {
             items.push(Obstacle {
                 net: Some(via.net),
@@ -259,16 +259,7 @@ impl Obstacles {
         b: Point,
         width: f64,
     ) -> Vec<usize> {
-        let track = Track {
-            id: 0,
-            net,
-            start: a,
-            end: b,
-            width,
-            layer,
-            locked: false,
-        };
-        let ring = CopperRing::of_track(&track);
+        let ring = CopperRing::of_stadium(a, b, width);
         let Some(bounds) = ring.bounds else {
             return Vec::new();
         };

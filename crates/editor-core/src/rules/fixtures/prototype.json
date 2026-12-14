@@ -17,226 +17,226 @@
         "value": null
       },
       "board_outline_fit": {
-        "value": 0.01
+        "value": 10000
       },
       "chip_gap_min": {
-        "value": 0.2
+        "value": 200000
       },
       "clearance_board_edge_board_edge": {
-        "value": 0.3
+        "value": 300000
       },
       "clearance_board_edge_npth_hole": {
-        "value": 0.3
+        "value": 300000
       },
       "clearance_board_edge_pth_hole": {
-        "value": 0.3
+        "value": 300000
       },
       "clearance_board_edge_via_hole": {
-        "value": 0.3
+        "value": 300000
       },
       "clearance_fill_board_edge": {
-        "value": 0.3
+        "value": 300000
       },
       "clearance_fill_fill": {
-        "value": 0.2
+        "value": 200000
       },
       "clearance_fill_npth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_fill_pth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_fill_via_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_npth_hole_npth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_pad_board_edge": {
-        "value": 0.3
+        "value": 300000
       },
       "clearance_pad_fill": {
-        "value": 0.2
+        "value": 200000
       },
       "clearance_pad_npth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_pad_pad": {
-        "value": 0.2
+        "value": 200000
       },
       "clearance_pad_pth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_pad_via": {
-        "value": 0.2
+        "value": 200000
       },
       "clearance_pad_via_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_pth_hole_npth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_pth_hole_pth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_track_board_edge": {
-        "value": 0.3
+        "value": 300000
       },
       "clearance_track_fill": {
-        "value": 0.2
+        "value": 200000
       },
       "clearance_track_npth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_track_pad": {
-        "value": 0.2
+        "value": 200000
       },
       "clearance_track_pth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_track_track": {
-        "value": 0.2
+        "value": 200000
       },
       "clearance_track_via": {
-        "value": 0.2
+        "value": 200000
       },
       "clearance_track_via_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_via_board_edge": {
-        "value": 0.3
+        "value": 300000
       },
       "clearance_via_fill": {
-        "value": 0.2
+        "value": 200000
       },
       "clearance_via_hole_npth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_via_hole_pth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_via_hole_via_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_via_npth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_via_pth_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "clearance_via_via": {
-        "value": 0.2
+        "value": 200000
       },
       "clearance_via_via_hole": {
-        "value": 0.25
+        "value": 250000
       },
       "copper_angle_min": {
-        "value": 0.0
+        "value": 0
       },
       "courtyard_clearance": {
-        "value": 0.0
+        "value": 0
       },
       "drill_min": {
-        "value": 0.1
+        "value": 100000
       },
       "exposed_pad_clearance": {
-        "value": 0.2
+        "value": 200000
       },
       "fill_clearance": {
-        "value": 0.2
+        "value": 200000
       },
       "fill_connection": {
         "value": "thermal"
       },
       "fill_width_min": {
-        "value": 0.2
+        "value": 200000
       },
       "gull_wing_toe_shift": {
-        "value": 0.1
+        "value": 100000
       },
       "gull_wing_width_extra": {
-        "value": 0.2
+        "value": 200000
       },
       "island_area_min": {
-        "value": 0.0
+        "value": 0
       },
       "mask_expansion": {
-        "value": 0.05
+        "value": 50000
       },
       "mask_web_min": {
-        "value": 0.1
+        "value": 100000
       },
       "npth_annular_ring_min": {
-        "value": 0.0
+        "value": 0
       },
       "pair_gap_tolerance": {
-        "value": 0.02
+        "value": 20000
       },
       "pair_gap_tolerance_share": {
         "value": 0.1
       },
       "paste_reduction": {
-        "value": 0.0
+        "value": 0
       },
       "pth_annular_ring_min": {
-        "value": 0.1
+        "value": 100000
       },
       "silk_edge_clearance": {
-        "value": 0.0
+        "value": 0
       },
       "silk_line_width_min": {
-        "value": 0.1
+        "value": 100000
       },
       "silk_pad_clearance": {
-        "value": 0.0
+        "value": 0
       },
       "silk_text_height_min": {
-        "value": 0.6
+        "value": 600000
       },
       "silk_text_stroke_share": {
         "formula": "1.0 / 7.0"
       },
       "sliver_width_min": {
-        "value": 0.0
-      },
-      "tent_vias": {
-        "value": true
+        "value": 0
       },
       "thermal_angle": {
-        "value": 45.0
+        "value": 45000
       },
       "thermal_gap": {
-        "value": 0.25
+        "value": 250000
       },
       "thermal_spoke_count": {
         "value": 4
       },
       "thermal_spoke_width": {
-        "value": 0.3
+        "value": 300000
       },
       "tht_drill_clearance": {
-        "value": 0.3
+        "value": 300000
       },
       "tht_land_extra": {
-        "value": 0.6
+        "value": 600000
       },
       "tht_land_gap": {
-        "value": 0.25
+        "value": 250000
       },
       "track_width_default": {
-        "value": 0.3
+        "value": 300000
       },
       "track_width_min": {
-        "value": 0.05
+        "value": 50000
       },
       "via_annular_ring_min": {
-        "value": 0.1
+        "value": 100000
       },
       "via_diameter_default": {
-        "value": 0.6
+        "value": 600000
       },
       "via_drill_default": {
-        "value": 0.3
+        "value": 300000
+      },
+      "via_tenting": {
+        "value": "both"
       }
     }
   }

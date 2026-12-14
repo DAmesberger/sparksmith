@@ -119,10 +119,7 @@ fn mixed() -> FabStackup {
 
 fn four_layers() -> Fallible<Engine> {
     let mut engine = Engine::demo()?;
-    engine.apply(
-        engine.revision(),
-        Operation::Layout(LayoutCommand::SetStackup(Stackup::preset(4)?)),
-    )?;
+    set(&mut engine, Stackup::preset(4)?)?;
     Ok(engine)
 }
 
@@ -138,12 +135,12 @@ fn a_board_takes_the_listed_layers() -> Fallible<()> {
     let fab = plain();
     fab.check()?;
     let taken = fab.stackup(&Stackup::preset(4)?)?;
-    let um: Vec<f64> = taken.copper.iter().map(|c| c.thickness_um).collect();
+    let um: Vec<f64> = taken.copper.iter().map(|c| c.thickness_um()).collect();
     assert_eq!(um, [35.0, 15.2, 15.2, 35.0]);
     let rows: Vec<_> = taken
         .dielectrics
         .iter()
-        .map(|d| (d.kind, d.thickness_mm, d.glass, d.dk))
+        .map(|d| (d.kind, d.thickness_mm(), d.glass, d.dk))
         .collect();
     assert_eq!(
         rows,
@@ -183,7 +180,7 @@ fn sheets_of_several_dk_give_their_average_and_are_shown() -> Fallible<()> {
     fab.check()?;
     let taken = fab.stackup(&Stackup::preset(4)?)?;
     let first = &taken.dielectrics[0];
-    assert!((first.thickness_mm - 0.3).abs() < 1e-9);
+    assert!((first.thickness_mm() - 0.3).abs() < 1e-9);
     assert_eq!(first.glass, GlassStyle::Unspecified);
     assert_eq!(first.dk, Some(4.1));
     assert_eq!(taken.permittivity(first), Some(4.1));
@@ -239,7 +236,13 @@ fn sheets_of_several_dk_give_their_average_and_are_shown() -> Fallible<()> {
 fn set(engine: &mut Engine, stackup: Stackup) -> crate::diagnostics::Result<crate::Outcome> {
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetStackup(stackup)),
+        Operation::Layout(LayoutCommand::EditStackup(
+            crate::layout::restack::StackupEdit {
+                stackup,
+                moves: Vec::new(),
+                removed: Vec::new(),
+            },
+        )),
     )
 }
 
@@ -257,7 +260,7 @@ fn a_calculated_dk_is_calculated_only_while_its_sheets_give_it() -> Fallible<()>
     );
     let edits: [fn(&mut Stackup); 2] = [
         |s| s.dielectrics[0].dk = Some(4.0),
-        |s| s.dielectrics[0].thickness_mm = 0.31,
+        |s| s.dielectrics[0].thickness_nm = crate::units::Nm::const_new(310_000),
     ];
     for edit in edits {
         let mut next = taken.clone();
@@ -310,7 +313,7 @@ fn a_picked_name_stays_exactly_as_long_as_its_layers() -> Fallible<()> {
     assert!(listed.stackups[0].picked && listed.stackups[0].board);
     let keeps: [fn(&mut Stackup); 3] = [
         |s| s.copper[1].plane = !s.copper[1].plane,
-        |s| s.mask_um += 1.0,
+        |s| s.mask_nm = crate::units::Nm::const_new(s.mask_nm.get() + 1_000),
         |s| s.picked = None,
     ];
     for edit in keeps {
@@ -323,8 +326,11 @@ fn a_picked_name_stays_exactly_as_long_as_its_layers() -> Fallible<()> {
     let read: Stackup = serde_json::from_str(&saved)?;
     assert_eq!(read.picked().map(|p| p.id.clone()), Some(plain().id));
     let drops: [fn(&mut Stackup); 6] = [
-        |s| s.copper[1].thickness_um = 35.0,
-        |s| s.dielectrics[0].thickness_mm += 0.01,
+        |s| s.copper[1].thickness_nm = crate::units::Nm::const_new(35_000),
+        |s| {
+            s.dielectrics[0].thickness_nm =
+                crate::units::Nm::const_new(s.dielectrics[0].thickness_nm.get() + 10_000)
+        },
         |s| s.dielectrics[1].dk = Some(4.5),
         |s| s.dielectrics[1].dk = None,
         |s| s.dielectrics[0].glass = GlassStyle::Style1080,
@@ -371,7 +377,7 @@ fn a_board_takes_pressed_thicknesses() -> Fallible<()> {
     fab.layers_sum_after_lamination_mm = Some(fab.layers_sum_mm - 0.04);
     fab.check()?;
     let taken = fab.stackup(&Stackup::preset(4)?)?;
-    assert_eq!(taken.dielectrics[0].thickness_mm, 0.18);
+    assert_eq!(taken.dielectrics[0].thickness_mm(), 0.18);
     let engine = four_layers()?;
     let pick = pick(engine.project(), &fab, &PickOptions::default())?;
     assert!(
@@ -475,10 +481,7 @@ fn taking_one_is_one_step_that_names_every_change_and_keeps_the_planes() -> Fall
     let mut engine = four_layers()?;
     let mut marked = engine.project().stackup.clone();
     marked.copper[1].plane = true;
-    engine.apply(
-        engine.revision(),
-        Operation::Layout(LayoutCommand::SetStackup(marked)),
-    )?;
+    set(&mut engine, marked)?;
     let before = engine.project().clone();
     let pick = pick(engine.project(), &plain(), &PickOptions::default())?;
     assert_eq!(pick.refused, None);
@@ -517,10 +520,7 @@ fn taking_one_is_one_step_that_names_every_change_and_keeps_the_planes() -> Fall
 fn copper_on_a_lost_layer_refuses_until_it_has_a_place() -> Fallible<()> {
     let mut engine = Engine::demo()?;
     let net = engine.project().nets[0].id;
-    engine.apply(
-        engine.revision(),
-        Operation::Layout(LayoutCommand::SetStackup(Stackup::preset(8)?)),
-    )?;
+    set(&mut engine, Stackup::preset(8)?)?;
     engine.apply(
         engine.revision(),
         Operation::Layout(LayoutCommand::Route {

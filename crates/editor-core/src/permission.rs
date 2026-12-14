@@ -22,91 +22,91 @@ pub use sparksmith_generator_abi::surface::{
 pub const MODULES: &[ModuleDecl] = &[
     module_at(
         "project",
-        (17, 0),
+        (1, 0),
         "Project",
         "The open design: inspect, properties, undo, redo, turns, bill of materials, assembly variants.",
     ),
     module_at(
         "files",
-        (7, 0),
+        (1, 0),
         "Files",
         "New, open and save a project file.",
     ),
     module_at(
         "schematic",
-        (7, 0),
+        (1, 0),
         "Schematic",
         "Sheets, symbols, wires, labels, placed components and their pins.",
     ),
     module_at(
         "layout",
-        (9, 0),
+        (1, 0),
         "Layout",
         "Place parts, route copper, vias, fills, keepouts, pairs and the board shape.",
     ),
     module_at(
         "rules",
-        (8, 0),
+        (1, 0),
         "Rules",
         "Design rules, fab profiles, net classes and impedance.",
     ),
     module_at(
         "library",
-        (12, 0),
+        (1, 0),
         "Library",
         "Component definitions, drafts, publishing, folders, updates and pinout import.",
     ),
     module_at(
         "generators",
-        (10, 0),
+        (1, 0),
         "Generators",
         "Generator modules and the parts they make.",
     ),
     module_at(
         "checks",
-        (7, 0),
+        (1, 0),
         "Checks",
         "Issues, the production check and its waivers.",
     ),
     module_at(
         "fab",
-        (8, 0),
+        (1, 0),
         "Fabrication",
         "Fabrication output, the schematic PDF and firmware pin configuration.",
     ),
     module_at(
         "model3d",
-        (9, 0),
+        (1, 0),
         "3D model",
         "The exact 3D export, the board interface, the assembly link and part files.",
     ),
     module_at(
         "assist",
-        (2, 6),
+        (1, 0),
         "Assistant",
         "Documents attached to an assistant run, its working pinout documents, its workflows and their cards in the chat, and its questions to the person.",
     ),
     module_at(
         "help",
-        (1, 2),
+        (1, 0),
         "Help",
         "Offline help for entries, findings, settings, commands and workflows.",
     ),
     module_at(
         "view",
-        (3, 2),
+        (1, 0),
         "View",
         "What the window shows: workspace, sheet, Layout, Floorplan or 3D, and the selection.",
     ),
     module_at(
         "kicad",
-        (1, 4),
+        (1, 0),
         "KiCad",
         "A KiCad project a host attached: read into tables, compared and built, for a plugin's import.",
     ),
     module_at(
         "plan",
-        (6, 0),
+        (1, 0),
         "Plan",
         "Floorplan areas, shared edges, corridors, power rails, placement intents, notes, placement and proposals.",
     ),
@@ -375,7 +375,6 @@ mod tests {
         let schema = serde_json::to_value(schemars::schema_for!(Operation))?;
         let mut wire = BTreeSet::new();
         tags(&schema, "command", &mut wire);
-        wire.insert("update".to_owned());
         let listed: BTreeSet<String> = Operation::entries()
             .map(|entry| entry.name.to_owned())
             .collect();
@@ -443,7 +442,7 @@ mod tests {
         assert_eq!((issues.time, issues.result), (Time::Long, ResultSize::Link));
         assert!(entry("layout.add_via")?.reach.is_empty());
         assert!(!entry("library.publish")?.reach.contains(Reach::Files));
-        assert_eq!(entry("update")?.person, super::Person::Review);
+        assert_eq!(entry("library.pinout_apply")?.person, super::Person::Review);
         Ok(())
     }
 

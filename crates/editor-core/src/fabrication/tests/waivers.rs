@@ -5,6 +5,7 @@ use crate::diagnostics::{Measured, Sense, Unit};
 use crate::fabrication::{FabricationCommand, PreflightItem, preflight};
 use crate::model::production::{Waiver, accepted_words};
 use crate::rules::{RuleKey, RuleValue, RulesCommand};
+use crate::units::Nm;
 use crate::{Engine, Id, Operation};
 
 const CODE: &str = "board.track_width";
@@ -12,7 +13,7 @@ const CODE: &str = "board.track_width";
 fn set(engine: &mut Engine, key: RuleKey, mm: f64) -> Fallible<()> {
     let command = RulesCommand::SetOverride {
         key,
-        value: RuleValue::Length(mm),
+        value: RuleValue::Length(Nm::from_mm_f64_rounded(mm)?),
     };
     engine.apply(engine.revision(), Operation::Rules(command))?;
     Ok(())
@@ -33,7 +34,7 @@ fn narrow() -> Fallible<(Engine, Id, String)> {
         .project()
         .tracks
         .iter()
-        .find(|t| (t.width - 0.2).abs() < 1e-9)
+        .find(|t| (t.width_mm() - 0.2).abs() < 1e-9)
         .ok_or("a 0.2 mm track")?
         .id;
     let key = preflight::key(CODE, &[crate::diagnostics::ObjectRef::Track { id }]);
@@ -75,7 +76,7 @@ fn waive(engine: &mut Engine, key: &str) -> Fallible<()> {
 fn widened(engine: &Engine, id: Id, mm: f64) -> Fallible<Engine> {
     let mut file = engine.to_file();
     for t in file.project.tracks.iter_mut().filter(|t| t.id == id) {
-        t.width = mm;
+        t.width_nm = Nm::from_mm_f64_rounded(mm)?;
     }
     Ok(Engine::from_file(file)?)
 }
@@ -153,18 +154,19 @@ fn a_stricter_limit_ends_a_waiver_and_a_looser_one_does_not() -> Fallible<()> {
 #[test]
 fn undo_save_and_reopen_keep_what_was_accepted() -> Fallible<()> {
     let (mut engine, id, key) = narrow()?;
-    // A width no short decimal is.
-    engine = widened(&engine, id, 0.1 + 0.1 / 3.0)?;
+    // A width no short decimal is (stored as whole nanometres).
+    let expected_width = Nm::from_mm_f64_rounded(0.1 + 0.1 / 3.0)?.to_mm_f64();
+    engine = widened(&engine, id, expected_width)?;
     let before = engine.project().production.clone();
     waive(&mut engine, &key)?;
     let after = engine.project().production.clone();
-    assert_eq!(after.waivers[0].accepted[0].value, 0.1 + 0.1 / 3.0);
+    assert_eq!(after.waivers[0].accepted[0].value, expected_width);
     engine.undo()?;
     assert_eq!(engine.project().production, before);
     assert!(item(&engine, &key)?.blocks());
     engine.redo()?;
     assert_eq!(engine.project().production, after);
-    let reread = crate::format::decode(&crate::format::encode(&engine.to_file())?)?;
+    let reread = crate::format::roundtrip_tree(&engine.to_file())?;
     let engine = Engine::from_file(reread)?;
     assert_eq!(engine.project().production, after);
     assert!(!item(&engine, &key)?.blocks());

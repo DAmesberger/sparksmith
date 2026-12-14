@@ -280,29 +280,33 @@ impl PadShape {
 impl Outline {
     /// Whether the last segment ends at `start`.
     pub fn closed(&self) -> bool {
-        self.segments
-            .last()
-            .is_some_and(|s| distance(s.to(), self.start) <= 1e-9)
+        self.segments.last().is_some_and(|s| s.to() == self.start)
     }
 
     /// The outline as a ring within `tol` mm, without repeating `start`.
     pub fn flatten(&self, tol: f64) -> Vec<Point> {
-        let mut out = vec![self.start];
+        let mut out = vec![self.start.to_mm_f64()];
         let mut from = self.start;
         for segment in &self.segments {
             let to = segment.to();
-            if let Segment::Arc { bulge, .. } = *segment
-                && let Some(arc) = bulge_arc(from, to, bulge)
-            {
-                for p in arc.flatten(tol).into_iter().skip(1) {
+            let to_mm = to.to_mm_f64();
+            if let Segment::Arc(arc) = *segment {
+                let shape = crate::library::graphics::ShapeNm::Arc {
+                    start: from,
+                    end: arc.end,
+                    centre: arc.centre,
+                    direction: arc.direction,
+                }
+                .to_mm();
+                for p in shape.flatten(tol).into_iter().skip(1) {
                     push(&mut out, p);
                 }
                 // Land exactly on the stored end point.
                 if let Some(last) = out.last_mut() {
-                    *last = to;
+                    *last = to_mm;
                 }
             } else {
-                push(&mut out, to);
+                push(&mut out, to_mm);
             }
             from = to;
         }
@@ -369,7 +373,7 @@ impl PadKind {
         match self {
             Self::Smd | Self::PlatedThrough => TerminalRule::Required,
             Self::NonPlatedHole | Self::Fiducial => TerminalRule::Forbidden,
-            Self::Mechanical => TerminalRule::Optional,
+            Self::Mechanical | Self::ExposedThermal => TerminalRule::Optional,
         }
     }
 }
@@ -440,7 +444,9 @@ impl Pad {
         };
         match &self.paste {
             PasteRule::Inherit => match self.kind {
-                PadKind::Smd | PadKind::Mechanical if self.hole.is_none() => {
+                PadKind::Smd | PadKind::Mechanical | PadKind::ExposedThermal
+                    if self.hole.is_none() =>
+                {
                     shrink(defaults.paste_reduction_mm())
                 }
                 _ => Vec::new(),
@@ -578,35 +584,37 @@ mod tests {
                 },
                 2.0 - (4.0 - PI) * 0.01 / 2.0,
             ),
-            // A half disc: a line, then a bulge-1 arc back to the start.
+            // A half disc: a line, then a half-turn arc back to the start.
             (
                 PadShape::Custom {
                     outline: Outline {
-                        start: [-1.0, 0.0],
+                        start: pt([-1.0, 0.0]),
                         segments: vec![
-                            Segment::Line { to: [1.0, 0.0] },
-                            Segment::Arc {
-                                to: [-1.0, 0.0],
-                                bulge: 1.0,
-                            },
+                            Segment::Line { to: pt([1.0, 0.0]) },
+                            Segment::Arc(crate::units::ArcNm {
+                                end: pt([-1.0, 0.0]),
+                                centre: pt([0.0, 0.0]),
+                                direction: crate::units::ArcDirection::CounterClockwise,
+                            }),
                         ],
                     },
                 },
                 PI / 2.0,
             ),
-            // A quarter-turn arc (bulge tan 22.5°) closing a 1 mm square's
-            // corner outward: square plus a circular segment.
+            // A quarter-turn arc closing a 1 mm square's corner outward:
+            // radius 1 about the origin (a quarter disc).
             (
                 PadShape::Custom {
                     outline: Outline {
-                        start: [0.0, 0.0],
+                        start: pt([0.0, 0.0]),
                         segments: vec![
-                            Segment::Line { to: [1.0, 0.0] },
-                            Segment::Arc {
-                                to: [0.0, 1.0],
-                                bulge: (PI / 8.0).tan(),
-                            },
-                            Segment::Line { to: [0.0, 0.0] },
+                            Segment::Line { to: pt([1.0, 0.0]) },
+                            Segment::Arc(crate::units::ArcNm {
+                                end: pt([0.0, 1.0]),
+                                centre: pt([0.0, 0.0]),
+                                direction: crate::units::ArcDirection::CounterClockwise,
+                            }),
+                            Segment::Line { to: pt([0.0, 0.0]) },
                         ],
                     },
                 },
@@ -679,11 +687,11 @@ mod tests {
         // A custom triangle: the same area rule, its vertices round.
         let triangle = PadShape::Custom {
             outline: Outline {
-                start: [0.0, 0.0],
+                start: pt([0.0, 0.0]),
                 segments: vec![
-                    Segment::Line { to: [2.0, 0.0] },
-                    Segment::Line { to: [0.0, 1.0] },
-                    Segment::Line { to: [0.0, 0.0] },
+                    Segment::Line { to: pt([2.0, 0.0]) },
+                    Segment::Line { to: pt([0.0, 1.0]) },
+                    Segment::Line { to: pt([0.0, 0.0]) },
                 ],
             },
         };

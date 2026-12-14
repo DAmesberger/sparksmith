@@ -1,7 +1,8 @@
 //! The board's layer stackup: copper foils and the dielectrics between them,
-//! top to bottom, plus which sides carry soldermask and silkscreen. The
-//! stackup sets the native board's thickness and copper heights; its rules
-//! (`Stackup::check`) are pure data validation.
+//! top to bottom, plus which sides carry soldermask and silkscreen, and
+//! optional rigid-flex zone / bend-line definitions. The stackup sets the
+//! native board's thickness and copper heights; its rules (`Stackup::check`)
+//! are pure data validation.
 //!
 //! What a new stackup is built of (foil, mask, dielectric thicknesses,
 //! glass and its Dk estimates) is shipped data, a [`StackupPresets`]
@@ -9,7 +10,7 @@
 //! holds only the build logic and the input bounds.
 use super::Layer;
 use crate::diagnostics::{Error, Result};
-use crate::units::Nm;
+use crate::units::{Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -17,7 +18,7 @@ use std::collections::BTreeMap;
 /// Copper foil thickness of one ounce per square foot, in µm: a unit
 /// conversion (IPC-4562 nominal 34.8 µm, rounded as fabricators quote it),
 /// used to show foils in ounces. Which foil a new stackup gets is shipped
-/// data ([`StackupPresets::copper_um`]).
+/// data ([`StackupPresets::copper_nm`]).
 pub const OUNCE_UM: f64 = 35.0;
 /// Fewest copper layers of a stackup: a double-sided board.
 pub const MIN_COPPER_LAYERS: usize = 2;
@@ -28,13 +29,18 @@ pub const MIN_COPPER_LAYERS: usize = 2;
 pub const MAX_COPPER_LAYERS: usize = 64;
 /// Finished copper foil thicknesses a stackup accepts, in µm.
 pub const COPPER_UM_RANGE: std::ops::RangeInclusive<f64> = 5.0..=210.0;
+/// Finished copper foil thicknesses a stackup accepts, in nm.
+pub const COPPER_NM_RANGE: std::ops::RangeInclusive<i64> = 5_000..=210_000;
 /// Dielectric thicknesses a stackup accepts, in mm.
 pub const DIELECTRIC_MM_RANGE: std::ops::RangeInclusive<f64> = 0.025..=3.2;
-/// Soldermask thicknesses (over copper or laminate) a stackup accepts, in
-/// µm. An input
-/// bound, not a fabrication limit: from below the thinnest LPI coat to
-/// above dry-film masks.
+/// Dielectric thicknesses a stackup accepts, in nm.
+pub const DIELECTRIC_NM_RANGE: std::ops::RangeInclusive<i64> = 25_000..=3_200_000;
+/// Soldermask thicknesses (over copper or laminate) a stackup accepts, in µm.
 pub const MASK_UM_RANGE: std::ops::RangeInclusive<f64> = 5.0..=100.0;
+/// Soldermask thicknesses (over copper or laminate) a stackup accepts, in nm.
+pub const MASK_NM_RANGE: std::ops::RangeInclusive<i64> = 5_000..=100_000;
+/// Dielectric loss tangent (Df) values [`Dielectric::df`] accepts.
+pub const DF_RANGE: std::ops::RangeInclusive<f64> = 0.0..=1.0;
 
 /// A named copper layer of the board, top to bottom. Its identity is its
 /// name: `Inner(1)` is the first inner layer below the top, whatever the
@@ -96,11 +102,11 @@ impl PartialEq<Layer> for CopperLayer {
 }
 
 /// One copper foil, as plated (outer) or laminated (inner).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CopperFoil {
-    /// Finished copper thickness in µm (35 µm is 1 oz).
-    pub thickness_um: f64,
+    /// Finished copper thickness in nanometres (35,000 nm = 35 µm is 1 oz).
+    pub thickness_nm: Nm,
     /// A reference plane (ground or power) for controlled impedance. When
     /// no foil of a stackup is marked, the impedance model takes the
     /// copper layers next to a signal layer as its references
@@ -110,21 +116,43 @@ pub struct CopperFoil {
 }
 
 impl CopperFoil {
-    /// A foil `thickness_um` thick, not a plane.
-    pub fn of_um(thickness_um: f64) -> Self {
+    /// A foil `thickness_nm` thick, not a plane.
+    pub const fn of_nm(thickness_nm: Nm) -> Self {
         Self {
-            thickness_um,
+            thickness_nm,
             plane: false,
         }
     }
+
+    /// A foil `thickness_um` µm thick, not a plane.
+    pub fn of_um(thickness_um: f64) -> Self {
+        Self {
+            thickness_nm: Nm::from_um_f64_rounded(thickness_um).unwrap_or(Nm::ZERO),
+            plane: false,
+        }
+    }
+
+    /// Finished copper thickness in µm.
+    pub fn thickness_um(&self) -> f64 {
+        self.thickness_nm.to_um_f64()
+    }
+
+    /// Finished copper thickness in mm.
+    pub fn thickness_mm(&self) -> f64 {
+        self.thickness_nm.to_mm_f64()
+    }
 }
 
-/// How a dielectric is built: a cured core laminate or prepreg bonding plies.
+/// How a dielectric is built: rigid core/prepreg or flex/rigid-flex layers.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DielectricKind {
     Core,
     Prepreg,
+    FlexCore,
+    Coverlay,
+    Adhesive,
+    Stiffener,
 }
 
 /// E-glass fabric style (IPC-4412 designations), which sets the weave pitch
@@ -204,13 +232,16 @@ impl DielectricSheet {
 #[serde(deny_unknown_fields)]
 pub struct Dielectric {
     pub kind: DielectricKind,
-    pub thickness_mm: f64,
+    pub thickness_nm: Nm,
     pub glass: GlassStyle,
     /// Relative permittivity (Dk) of this layer: the one the fabricator
     /// quotes, or calculated from `sheets`. When absent,
     /// [`Stackup::permittivity`] estimates it from the glass style.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dk: Option<f64>,
+    /// Dielectric dissipation factor / loss tangent (Df, dimensionless).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub df: Option<f64>,
     /// The sheets `dk` is calculated from, when they have several Dk. An
     /// edit they no longer give drops them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -250,6 +281,11 @@ const SAME: f64 = 1e-6;
 pub const DK_RANGE: std::ops::RangeInclusive<f64> = 1.0..=20.0;
 
 impl Dielectric {
+    /// Thickness in millimetres.
+    pub fn thickness_mm(&self) -> f64 {
+        self.thickness_nm.to_mm_f64()
+    }
+
     /// Whether [`Stackup::permittivity`] is an estimate: no Dk was entered.
     pub fn permittivity_estimated(&self) -> bool {
         self.dk.is_none()
@@ -258,11 +294,11 @@ impl Dielectric {
     /// The sheets the Dk is calculated from; none when it was entered, and
     /// none once the sheets no longer give this thickness and Dk.
     pub fn calculated_from(&self) -> Option<&[DielectricSheet]> {
-        let mm: f64 = self.sheets.iter().map(|s| s.thickness_nm.to_mm_f64()).sum();
+        let total_nm: i64 = self.sheets.iter().map(|s| s.thickness_nm.get()).sum();
         let gives = sheets_dk(&self.sheets)
             .zip(self.dk)
             .is_some_and(|(sheets, dk)| (sheets - dk).abs() < SAME);
-        (gives && (mm - self.thickness_mm).abs() < SAME).then_some(self.sheets.as_slice())
+        (gives && (total_nm - self.thickness_nm.get()).abs() <= 1).then_some(self.sheets.as_slice())
     }
 
     /// "Calculated by thickness from 0.1 mm 2116 of Dk 3.9 and 0.2 mm 7628
@@ -282,16 +318,64 @@ impl Dielectric {
         ))
     }
 
-    /// The same material, thickness, glass and Dk.
+    /// The same material, thickness, glass, Dk and Df.
     fn same_layer(&self, other: &Self) -> bool {
-        let dk = match (self.dk, other.dk) {
-            (Some(a), Some(b)) => (a - b).abs() < SAME,
-            (a, b) => a == b,
+        let opt_eq = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) => (x - y).abs() < SAME,
+            (x, y) => x == y,
         };
-        dk && self.kind == other.kind
+        opt_eq(self.dk, other.dk)
+            && opt_eq(self.df, other.df)
+            && self.kind == other.kind
             && self.glass == other.glass
-            && (self.thickness_mm - other.thickness_mm).abs() < SAME
+            && self.thickness_nm == other.thickness_nm
     }
+}
+
+/// Project-local identity of a rigid-flex [`StackupZone`].
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+)]
+#[serde(transparent)]
+pub struct StackupZoneId(pub u32);
+
+/// A regional stackup sub-zone on a rigid-flex board (subsets of copper and
+/// dielectric layers within `outline`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StackupZone {
+    pub id: StackupZoneId,
+    pub name: String,
+    pub outline: Vec<PointNm>,
+    pub copper_indices: Vec<u8>,
+    pub dielectric_indices: Vec<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flexible: bool,
+}
+
+/// A flex bend line inside a flexible [`StackupZone`].
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BendLine {
+    pub id: u32,
+    pub zone: StackupZoneId,
+    pub start: PointNm,
+    pub end: PointNm,
+    pub width_nm: Nm,
+    pub radius_nm: Nm,
+    pub angle_mdeg: i32,
+    pub k_factor_permille: u16,
 }
 
 /// The fabricator's stackup a board's layers were picked from. It names
@@ -372,16 +456,22 @@ pub struct Stackup {
     pub barrel_plating: Option<BarrelPlating>,
     pub mask_top: bool,
     pub mask_bottom: bool,
-    /// Soldermask thickness over copper in µm, on every side with mask;
+    /// Soldermask thickness over copper in nanometres, on every side with mask;
     /// 0 or left out keeps the board's.
     #[serde(default)]
-    pub mask_um: f64,
-    /// Soldermask thickness over bare laminate, on every side with mask;
-    /// 0 or left out keeps the board's.
+    pub mask_nm: Nm,
+    /// Soldermask thickness over bare laminate in nanometres, on every side
+    /// with mask; 0 or left out keeps the board's.
     #[serde(default)]
     pub mask_laminate_nm: Nm,
     pub silkscreen_top: bool,
     pub silkscreen_bottom: bool,
+    /// Optional rigid-flex regional stackup zones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<StackupZone>,
+    /// Optional flex bend lines belonging to flexible stackup zones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bend_lines: Vec<BendLine>,
     /// The Dk estimates by glass style for dielectrics without an entered
     /// Dk: the shipped data the stackup was made or opened with
     /// ([`StackupPresets::glass_dk`]). Never saved and never part of the
@@ -396,20 +486,20 @@ pub struct Stackup {
     pub picked: Option<PickedStackup>,
 }
 
-/// The glass a preset dielectric gets: the first step whose `from_mm` its
+/// The glass a preset dielectric gets: the first step whose `from_nm` its
 /// thickness reaches (else the last step).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GlassStep {
-    pub from_mm: f64,
+    pub from_nm: Nm,
     pub glass: GlassStyle,
 }
 
 /// One dielectric a preset or an added layer uses.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PresetDielectric {
-    pub thickness_mm: f64,
+    pub thickness_nm: Nm,
     pub glass: GlassStyle,
 }
 
@@ -417,32 +507,24 @@ pub struct PresetDielectric {
 /// any layer count and an added layer read. It is shipped data
 /// (`library/stackups/`, loaded by `sparksmith-io`); this type holds the
 /// build logic only.
-///
-/// Every preset's finished thickness, copper foils included, is [`Self::board_mm`] up to [`Self::board_mm_up_to_layers`]
-/// layers and [`Self::board_mm_per_layer_above`] a layer above that. A
-/// two-layer preset is one core of what its two foils leave. A preset of
-/// more layers is a symmetric foil build: prepreg outside and between the
-/// cores, which carry the inner layers in pairs; its prepregs are [`Self::prepreg_mm`] up to
-/// [`Self::prepreg_mm_up_to_layers`] layers and [`Self::prepreg_mm_above`]
-/// above; the cores share the rest, rounded to µm.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct StackupPresets {
     pub id: String,
     pub name: String,
-    /// Copper foil of every preset layer and added layer, µm.
-    pub copper_um: f64,
+    /// Copper foil of every preset layer and added layer, nm.
+    pub copper_nm: Nm,
     pub barrel_plating: BarrelPlating,
-    /// Soldermask over copper, µm.
-    pub mask_um: f64,
-    /// Soldermask over bare laminate, µm.
-    pub mask_laminate_um: f64,
-    pub board_mm: f64,
-    pub board_mm_up_to_layers: usize,
-    pub board_mm_per_layer_above: f64,
-    pub prepreg_mm: f64,
-    pub prepreg_mm_up_to_layers: usize,
-    pub prepreg_mm_above: f64,
+    /// Soldermask over copper, nm.
+    pub mask_nm: Nm,
+    /// Soldermask over bare laminate, nm.
+    pub mask_laminate_nm: Nm,
+    pub board_nm: Nm,
+    pub board_nm_up_to_layers: usize,
+    pub board_nm_per_layer_above: Nm,
+    pub prepreg_nm: Nm,
+    pub prepreg_nm_up_to_layers: usize,
+    pub prepreg_nm_above: Nm,
     /// Glass of a preset prepreg by thickness, thickest step first.
     pub prepreg_glass: Vec<GlassStep>,
     /// Glass of a preset core by thickness, thickest step first.
@@ -462,20 +544,20 @@ impl StackupPresets {
     /// glass steps given and every Dk estimate within [`DK_RANGE`].
     pub fn check(&self) -> Result<()> {
         self.barrel_plating.check()?;
-        let mm = |v: f64| v.is_finite() && v > 0.0 && v <= *DIELECTRIC_MM_RANGE.end();
-        let ok = COPPER_UM_RANGE.contains(&self.copper_um)
-            && MASK_UM_RANGE.contains(&self.mask_um)
-            && MASK_UM_RANGE.contains(&self.mask_laminate_um)
+        let pos_diel = |v: Nm| v.get() > 0 && v.get() <= *DIELECTRIC_NM_RANGE.end();
+        let ok = COPPER_NM_RANGE.contains(&self.copper_nm.get())
+            && MASK_NM_RANGE.contains(&self.mask_nm.get())
+            && MASK_NM_RANGE.contains(&self.mask_laminate_nm.get())
             && [
-                self.prepreg_mm,
-                self.prepreg_mm_above,
-                self.added_prepreg.thickness_mm,
-                self.added_core.thickness_mm,
-                self.board_mm,
-                self.board_mm_per_layer_above,
+                self.prepreg_nm,
+                self.prepreg_nm_above,
+                self.added_prepreg.thickness_nm,
+                self.added_core.thickness_nm,
+                self.board_nm,
+                self.board_nm_per_layer_above,
             ]
             .into_iter()
-            .all(mm)
+            .all(pos_diel)
             && !self.prepreg_glass.is_empty()
             && !self.core_glass.is_empty()
             && self
@@ -496,9 +578,10 @@ impl StackupPresets {
     fn dielectric(kind: DielectricKind, layer: PresetDielectric) -> Dielectric {
         Dielectric {
             kind,
-            thickness_mm: layer.thickness_mm,
+            thickness_nm: layer.thickness_nm,
             glass: layer.glass,
             dk: None,
+            df: None,
             sheets: Vec::new(),
         }
     }
@@ -506,20 +589,24 @@ impl StackupPresets {
     /// The dielectric of `kind` an added layer gets.
     pub fn added(&self, kind: DielectricKind) -> Dielectric {
         match kind {
-            DielectricKind::Prepreg => Self::dielectric(kind, self.added_prepreg),
-            DielectricKind::Core => Self::dielectric(kind, self.added_core),
+            DielectricKind::Prepreg | DielectricKind::Adhesive | DielectricKind::Coverlay => {
+                Self::dielectric(kind, self.added_prepreg)
+            }
+            DielectricKind::Core | DielectricKind::FlexCore | DielectricKind::Stiffener => {
+                Self::dielectric(kind, self.added_core)
+            }
         }
     }
 
     /// One foil of the family's copper.
     pub fn foil(&self) -> CopperFoil {
-        CopperFoil::of_um(self.copper_um)
+        CopperFoil::of_nm(self.copper_nm)
     }
 
-    fn glass(steps: &[GlassStep], mm: f64) -> Result<GlassStyle> {
+    fn glass(steps: &[GlassStep], thickness_nm: Nm) -> Result<GlassStyle> {
         steps
             .iter()
-            .find(|step| mm >= step.from_mm)
+            .find(|step| thickness_nm >= step.from_nm)
             .or(steps.last())
             .map(|step| step.glass)
             .ok_or_else(|| Error::Invalid("the stackup presets list no glass".into()))
@@ -530,45 +617,54 @@ impl StackupPresets {
     /// this family's Dk estimates.
     pub fn preset(&self, count: usize) -> Result<Stackup> {
         check_count(count)?;
-        let lossy = |v: usize| f64::from(u32::try_from(v).unwrap_or(u32::MAX));
-        let board = if count <= self.board_mm_up_to_layers {
-            self.board_mm
+        let count_i64 = i64::try_from(count).unwrap_or(i64::MAX);
+        let board_nm = if count <= self.board_nm_up_to_layers {
+            self.board_nm.get()
         } else {
-            self.board_mm_per_layer_above * lossy(count)
+            self.board_nm_per_layer_above.get() * count_i64
         };
         // The foils are part of the finished thickness.
-        let total = board - self.copper_um / 1000.0 * lossy(count);
+        let total_nm = board_nm - self.copper_nm.get() * count_i64;
+        // Round core thickness to whole µm (1000 nm), matching fabricator specs.
+        let round_um = |nm: i64| -> Result<Nm> {
+            let rounded = ((nm as f64 / 1_000.0).round() as i64) * 1_000;
+            Nm::new(rounded)
+        };
         let dielectrics = if count == MIN_COPPER_LAYERS {
-            let core_mm = (total * 1000.0).round() / 1000.0;
+            let core_nm = round_um(total_nm)?;
             vec![Dielectric {
                 kind: DielectricKind::Core,
-                thickness_mm: core_mm,
-                glass: Self::glass(&self.core_glass, core_mm)?,
+                thickness_nm: core_nm,
+                glass: Self::glass(&self.core_glass, core_nm)?,
                 dk: None,
+                df: None,
                 sheets: Vec::new(),
             }]
         } else {
-            let prepregs = count / 2;
+            let prepregs = i64::try_from(count / 2).unwrap_or(1);
             let cores = prepregs - 1;
-            let prepreg_mm = if count <= self.prepreg_mm_up_to_layers {
-                self.prepreg_mm
+            let prepreg_nm = if count <= self.prepreg_nm_up_to_layers {
+                self.prepreg_nm
             } else {
-                self.prepreg_mm_above
+                self.prepreg_nm_above
             };
-            let core_mm =
-                ((total - prepreg_mm * lossy(prepregs)) / lossy(cores) * 1000.0).round() / 1000.0;
+            let core_nm = round_um(
+                ((total_nm - prepreg_nm.get() * prepregs) as f64 / cores as f64).round() as i64,
+            )?;
             let prepreg = Dielectric {
                 kind: DielectricKind::Prepreg,
-                thickness_mm: prepreg_mm,
-                glass: Self::glass(&self.prepreg_glass, prepreg_mm)?,
+                thickness_nm: prepreg_nm,
+                glass: Self::glass(&self.prepreg_glass, prepreg_nm)?,
                 dk: None,
+                df: None,
                 sheets: Vec::new(),
             };
             let core = Dielectric {
                 kind: DielectricKind::Core,
-                thickness_mm: core_mm,
-                glass: Self::glass(&self.core_glass, core_mm)?,
+                thickness_nm: core_nm,
+                glass: Self::glass(&self.core_glass, core_nm)?,
                 dk: None,
+                df: None,
                 sheets: Vec::new(),
             };
             (0..count - 1)
@@ -582,10 +678,12 @@ impl StackupPresets {
             barrel_plating: Some(self.barrel_plating.clone()),
             mask_top: true,
             mask_bottom: true,
-            mask_um: self.mask_um,
-            mask_laminate_nm: Nm::from_mm_f64_rounded(self.mask_laminate_um / 1000.0)?,
+            mask_nm: self.mask_nm,
+            mask_laminate_nm: self.mask_laminate_nm,
             silkscreen_top: true,
             silkscreen_bottom: true,
+            zones: Vec::new(),
+            bend_lines: Vec::new(),
             dk_estimates: Unsaved(self.glass_dk.clone()),
             picked: None,
         };
@@ -595,9 +693,6 @@ impl StackupPresets {
 
     /// A test fixture, never in the product: the original test family
     /// `model/fixtures/stackup-presets.json`, not shipped and not offered.
-    /// Its values equal the shipped family's, so the tests measured
-    /// against a 1.6 mm two-layer board still are (a `sparksmith-io` test
-    /// holds the two equal).
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn fixture() -> Result<Self> {
         let presets: Self = serde_json::from_str(include_str!("fixtures/stackup-presets.json"))
@@ -619,10 +714,12 @@ impl Default for Stackup {
             barrel_plating: None,
             mask_top: false,
             mask_bottom: false,
-            mask_um: 0.0,
+            mask_nm: Nm::ZERO,
             mask_laminate_nm: Nm::ZERO,
             silkscreen_top: false,
             silkscreen_bottom: false,
+            zones: Vec::new(),
+            bend_lines: Vec::new(),
             dk_estimates: Unsaved::default(),
             picked: None,
         })
@@ -647,8 +744,8 @@ impl Stackup {
     /// This stackup with solder mask `over_copper_um` over copper and
     /// `over_laminate_um` over bare laminate.
     pub fn with_mask(mut self, over_copper_um: f64, over_laminate_um: f64) -> Result<Self> {
-        self.mask_um = over_copper_um;
-        self.mask_laminate_nm = Nm::from_mm_f64_rounded(over_laminate_um / 1000.0)?;
+        self.mask_nm = Nm::from_um_f64_rounded(over_copper_um)?;
+        self.mask_laminate_nm = Nm::from_um_f64_rounded(over_laminate_um)?;
         Ok(self)
     }
 
@@ -658,8 +755,8 @@ impl Stackup {
         if self.barrel_plating.is_none() {
             self.barrel_plating.clone_from(&current.barrel_plating);
         }
-        if self.mask_um == 0.0 {
-            self.mask_um = current.mask_um;
+        if self.mask_nm == Nm::ZERO {
+            self.mask_nm = current.mask_nm;
         }
         if self.mask_laminate_nm == Nm::ZERO {
             self.mask_laminate_nm = current.mask_laminate_nm;
@@ -679,8 +776,8 @@ impl Stackup {
     }
 
     /// Whether the foils and dielectrics are `other`'s: thicknesses,
-    /// materials, glass and Dk. Plane marks, mask, legend and hole wall are
-    /// not layers.
+    /// materials, glass, Dk and Df. Plane marks, mask, legend and hole wall
+    /// are not layers.
     pub fn same_layers(&self, other: &Self) -> bool {
         self.copper.len() == other.copper.len()
             && self.dielectrics.len() == other.dielectrics.len()
@@ -688,7 +785,7 @@ impl Stackup {
                 .copper
                 .iter()
                 .zip(&other.copper)
-                .all(|(a, b)| (a.thickness_um - b.thickness_um).abs() / 1000.0 < SAME)
+                .all(|(a, b)| a.thickness_nm == b.thickness_nm)
             && self
                 .dielectrics
                 .iter()
@@ -700,15 +797,19 @@ impl Stackup {
     /// nanometre.
     pub fn layers_digest(&self) -> String {
         let fine = |v: f64| (v / SAME).round() as i64;
-        let copper: Vec<i64> = self
-            .copper
-            .iter()
-            .map(|c| fine(c.thickness_um / 1000.0))
-            .collect();
+        let copper: Vec<i64> = self.copper.iter().map(|c| c.thickness_nm.get()).collect();
         let dielectrics: Vec<_> = self
             .dielectrics
             .iter()
-            .map(|d| (d.kind, fine(d.thickness_mm), d.glass, d.dk.map(fine)))
+            .map(|d| {
+                (
+                    d.kind,
+                    d.thickness_nm.get(),
+                    d.glass,
+                    d.dk.map(fine),
+                    d.df.map(fine),
+                )
+            })
             .collect();
         let bytes = serde_json::to_vec(&(copper, dielectrics)).unwrap_or_default();
         format!("{:016x}", crate::library::footprint_source::fnv(&bytes))
@@ -787,14 +888,22 @@ impl Stackup {
     /// Total dielectric thickness in mm, foils excluded. The laminate's
     /// height adds the inner foils ([`Self::laminate_mm`]).
     pub fn dielectric_mm(&self) -> f64 {
-        self.dielectrics.iter().map(|d| d.thickness_mm).sum()
+        self.dielectrics.iter().map(Dielectric::thickness_mm).sum()
     }
 
     /// The top and bottom foils' thicknesses in µm (`None` without foils).
     pub fn outer_copper_um(&self) -> Option<(f64, f64)> {
         Some((
-            self.copper.first()?.thickness_um,
-            self.copper.last()?.thickness_um,
+            self.copper.first()?.thickness_um(),
+            self.copper.last()?.thickness_um(),
+        ))
+    }
+
+    /// The top and bottom foils' thicknesses in nm (`None` without foils).
+    pub fn outer_copper_nm(&self) -> Option<(Nm, Nm)> {
+        Some((
+            self.copper.first()?.thickness_nm,
+            self.copper.last()?.thickness_nm,
         ))
     }
 
@@ -804,14 +913,24 @@ impl Stackup {
             .is_some_and(|(top, bottom)| (top - um).abs() < 1e-6 && (bottom - um).abs() < 1e-6)
     }
 
+    /// Whether both outer foils are `nm` thick.
+    pub fn outer_copper_is_nm(&self, nm: Nm) -> bool {
+        self.outer_copper_nm() == Some((nm, nm))
+    }
+
     /// This stackup with both outer foils `um` thick (inner foils and
     /// plane marks unchanged), checked.
     pub fn with_outer_copper(&self, um: f64) -> Result<Stackup> {
+        self.with_outer_copper_nm(Nm::from_um_f64_rounded(um)?)
+    }
+
+    /// This stackup with both outer foils `thickness_nm` thick, checked.
+    pub fn with_outer_copper_nm(&self, thickness_nm: Nm) -> Result<Stackup> {
         let mut next = self.clone();
         let count = next.copper.len();
         for (i, foil) in next.copper.iter_mut().enumerate() {
             if i == 0 || i + 1 == count {
-                foil.thickness_um = um;
+                foil.thickness_nm = thickness_nm;
             }
         }
         let next = next.settled();
@@ -825,7 +944,7 @@ impl Stackup {
             + self
                 .copper
                 .iter()
-                .map(|c| c.thickness_um / 1000.0)
+                .map(CopperFoil::thickness_mm)
                 .sum::<f64>()
     }
 
@@ -840,7 +959,7 @@ impl Stackup {
             super::ViaSpan::Microvia { .. } => {
                 let (lo, hi) = span.layer_indices(&layers)?;
                 if hi == lo + 1 {
-                    self.dielectrics.get(lo).map(|d| d.thickness_mm)
+                    self.dielectrics.get(lo).map(Dielectric::thickness_mm)
                 } else {
                     let (a_lo, a_hi) = self.copper_span(layers[lo])?;
                     let (b_lo, b_hi) = self.copper_span(layers[hi])?;
@@ -865,14 +984,14 @@ impl Stackup {
             .dielectrics
             .iter()
             .skip(index + 1)
-            .map(|d| d.thickness_mm)
+            .map(Dielectric::thickness_mm)
             .sum();
         let foils: f64 = self
             .copper
             .iter()
             .enumerate()
             .filter(|(k, _)| *k > index && k + 1 < n)
-            .map(|(_, c)| c.thickness_um / 1000.0)
+            .map(|(_, c)| c.thickness_mm())
             .sum();
         below + foils
     }
@@ -885,12 +1004,10 @@ impl Stackup {
     }
 
     /// A copper layer's z range in mm, with z = 0 at the bottom face of the
-    /// lowest dielectric. Every foil takes its own height, as a fabricator's
-    /// stackup lists it: an inner foil lies on the dielectric below it,
-    /// the bottom foil under z = 0 and the top foil on the laminate.
+    /// lowest dielectric.
     pub fn copper_span(&self, layer: CopperLayer) -> Option<(f64, f64)> {
         let index = self.index(layer)?;
-        let foil = self.copper.get(index)?.thickness_um / 1000.0;
+        let foil = self.copper.get(index)?.thickness_mm();
         if layer == CopperLayer::Bottom {
             return Some((-foil, 0.0));
         }
@@ -903,7 +1020,7 @@ impl Stackup {
     pub fn dielectric_span(&self, index: usize) -> Option<(f64, f64)> {
         let dielectric = self.dielectrics.get(index)?;
         let base = self.dielectric_base(index);
-        Some((base, base + dielectric.thickness_mm))
+        Some((base, base + dielectric.thickness_mm()))
     }
 
     /// The nominal physical wall saved on the board, independent of the
@@ -941,9 +1058,9 @@ impl Stackup {
 
     /// The stackup rules: an even number of copper layers from
     /// [`MIN_COPPER_LAYERS`] to [`MAX_COPPER_LAYERS`], exactly one
-    /// dielectric between neighbouring foils, finite thicknesses within
-    /// fabrication ranges, Dk within [`DK_RANGE`] and the mask thickness
-    /// within [`MASK_UM_RANGE`].
+    /// dielectric between neighbouring foils, thicknesses within
+    /// fabrication ranges, Dk within [`DK_RANGE`], Df within [`DF_RANGE`],
+    /// and the mask thickness within [`MASK_NM_RANGE`].
     pub fn check(&self) -> Result<()> {
         check_count(self.copper.len())?;
         self.plating()?;
@@ -956,14 +1073,14 @@ impl Stackup {
         if !self
             .copper
             .iter()
-            .all(|c| c.thickness_um.is_finite() && COPPER_UM_RANGE.contains(&c.thickness_um))
+            .all(|c| COPPER_NM_RANGE.contains(&c.thickness_nm.get()))
         {
             return Err(Error::Invalid("copper thickness must be 5–210 µm".into()));
         }
         if !self
             .dielectrics
             .iter()
-            .all(|d| d.thickness_mm.is_finite() && DIELECTRIC_MM_RANGE.contains(&d.thickness_mm))
+            .all(|d| DIELECTRIC_NM_RANGE.contains(&d.thickness_nm.get()))
         {
             return Err(Error::Invalid(
                 "dielectric thickness must be 0.025–3.2 mm".into(),
@@ -977,9 +1094,17 @@ impl Stackup {
         {
             return Err(Error::Invalid("dielectric Dk must be 1–20".into()));
         }
-        if ![self.mask_um, self.mask_laminate_nm.to_mm_f64() * 1000.0]
+        if !self
+            .dielectrics
             .iter()
-            .all(|um| um.is_finite() && MASK_UM_RANGE.contains(um))
+            .filter_map(|d| d.df)
+            .all(|df| df.is_finite() && DF_RANGE.contains(&df))
+        {
+            return Err(Error::Invalid("dielectric Df must be 0–1".into()));
+        }
+        if ![self.mask_nm, self.mask_laminate_nm]
+            .iter()
+            .all(|nm| MASK_NM_RANGE.contains(&nm.get()))
         {
             return Err(Error::Invalid(
                 "soldermask thickness must be 5–100 µm".into(),
@@ -989,10 +1114,7 @@ impl Stackup {
     }
 }
 
-/// The copper count rules. Odd counts are refused: fabricators laminate
-/// copper in pairs (double-sided cores and foil), so an odd board is the
-/// next even build with one layer etched away, priced as that build and
-/// prone to warp from the unbalanced copper.
+/// The copper count rules. Odd counts are refused.
 fn check_count(count: usize) -> Result<()> {
     if count < MIN_COPPER_LAYERS {
         return Err(Error::Invalid(format!(

@@ -111,8 +111,7 @@ fn compatible_geometry_preview_is_read_only_preserves_copper_and_survives_offlin
     assert_eq!(engine.project(), &before);
     engine.redo()?;
     assert_eq!(engine.project(), &after);
-    let bytes = crate::format::encode(&engine.to_file())?;
-    let reopened = Engine::from_file(crate::format::decode(&bytes)?)?;
+    let reopened = Engine::from_file(crate::format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopened.project(), &after);
     Ok(())
 }
@@ -303,8 +302,11 @@ fn locked_affected_tracks_and_placements_block_even_with_removal_opt_in() -> Res
     })?;
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetTrackLock {
-            id: shared,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                tracks: vec![shared],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -323,15 +325,21 @@ fn locked_affected_tracks_and_placements_block_even_with_removal_opt_in() -> Res
     assert_eq!(engine.project(), &before);
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetTrackLock {
-            id: shared,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                tracks: vec![shared],
+                ..Default::default()
+            },
             locked: false,
         }),
     )?;
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetPlacementLock {
-            instance: r1,
+        Operation::Layout(LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                parts: vec![r1],
+                ..Default::default()
+            },
             locked: true,
         }),
     )?;
@@ -1328,8 +1336,8 @@ fn the_impact_plan_reads_net_class_clearances() -> Result<()> {
         .find(|p| p.instance == r1)
         .cloned()
         .ok_or_else(|| invalid("placement"))?;
-    assert_eq!(placement.rotation_deg, 0.0);
-    let above = track.start[1] - placement.position[1] + track.width / 2.0 + 0.3;
+    assert_eq!(placement.rotation_deg(), 0.0);
+    let above = track.start_mm()[1] - placement.position_mm()[1] + track.width_mm() / 2.0 + 0.3;
     let target = cascade(&mut engine, &f, |e| {
         with(e, f.footprint, footprint_body, |fp| {
             let pad = &mut fp.pads[0];
@@ -1351,7 +1359,7 @@ fn the_impact_plan_reads_net_class_clearances() -> Result<()> {
         Operation::Rules(RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: "Wide".into(),
-                clearance: Some(0.4),
+                clearance_nm: Some(crate::units::Nm::from_mm_f64_rounded(0.4)?),
                 ..NetClassSpec::default()
             },
         }),
@@ -1433,10 +1441,13 @@ fn a_staged_part_s_edge_clearance_is_not_a_new_finding() -> Result<()> {
     let mut before = project.clone();
     before.placements.retain(|p| p.instance != holed);
     let mut next = project.clone();
-    let outline_right = next.board_size[0];
+    let outline_right = next.board_size.x_nm.to_mm_f64();
     for p in &mut next.placements {
         if p.instance == holed {
-            p.position = [outline_right + 0.5, p.position[1]];
+            p.position = crate::units::PointNm::from_mm_f64_rounded([
+                outline_right + 0.5,
+                p.position_mm()[1],
+            ])?;
         }
     }
     let names_it = |f: &Finding| {

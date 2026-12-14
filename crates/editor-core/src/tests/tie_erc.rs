@@ -114,8 +114,7 @@ fn closed_jumper_drives_only_its_group_and_opening_it_is_undoable() -> Result<()
     )?;
     assert_eq!(undriven(&engine), [ep(fed, 1), ep(isolated, 1)]);
     assert_eq!(engine.project().nets, nets);
-    let bytes = crate::format::encode(&engine.to_file())?;
-    let reopened = Engine::from_file(crate::format::decode(&bytes)?)?;
+    let reopened = Engine::from_file(crate::format::roundtrip_tree(&engine.to_file())?)?;
     let crate::QueryResult::Ties(reports) = reopened.query(crate::Query::Ties {})? else {
         return Err(Error::Invalid("expected the typed tie query".into()));
     };
@@ -234,15 +233,18 @@ fn foreign_pad_on_first_bridge_reports_the_contact_and_undo_restores_both_groups
         .project()
         .placement_of(foreign)
         .ok_or_else(|| Error::NotFound("foreign contact".into()))?;
-    let position =
-        std::array::from_fn(|i| placement.position[i] + (a[i] + b[i]) / 2. - original[i]);
+    let pos = placement.position_mm();
+    let position = std::array::from_fn(|i| pos[i] + (a[i] + b[i]) / 2. - original[i]);
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::Move {
-            instance: foreign,
-            position,
-            rotation_deg: 0.,
-            layer: Layer::Top,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![crate::layout::arrange::PartMove {
+                instance: foreign,
+                position,
+                rotation_deg: 0.,
+                layer: Layer::Top,
+            }],
+            copper: None,
         }),
     )?;
     let offending = ObjectRef::Pad {

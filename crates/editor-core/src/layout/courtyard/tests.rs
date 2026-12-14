@@ -34,11 +34,14 @@ fn board(gap: f64, layers: [Layer; 2]) -> Result<(Project, Id, Id)> {
     for (instance, x, layer) in [(r1, 10.0, layers[0]), (r2, 10.0 + gap, layers[1])] {
         apply(
             &mut project,
-            LayoutCommand::Move {
-                instance,
-                position: [x, 10.0],
-                rotation_deg: 0.0,
-                layer,
+            LayoutCommand::MoveParts {
+                moves: vec![crate::layout::arrange::PartMove {
+                    instance,
+                    position: [x, 10.0],
+                    rotation_deg: 0.0,
+                    layer,
+                }],
+                copper: None,
             },
         )?;
     }
@@ -145,14 +148,17 @@ fn clear_spot_moves_an_overlapping_part_to_the_nearest_clear_spot() -> Result<()
     let before = project
         .placement_of(r2)
         .ok_or_else(|| Error::NotFound("R2 placed".into()))?
-        .position;
+        .position_mm();
     apply(
         &mut project,
-        LayoutCommand::Move {
-            instance: r2,
-            position: spot,
-            rotation_deg: 0.0,
-            layer: Layer::Top,
+        LayoutCommand::MoveParts {
+            moves: vec![crate::layout::arrange::PartMove {
+                instance: r2,
+                position: spot,
+                rotation_deg: 0.0,
+                layer: Layer::Top,
+            }],
+            copper: None,
         },
     )?;
     assert!(

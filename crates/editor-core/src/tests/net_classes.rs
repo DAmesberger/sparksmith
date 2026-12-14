@@ -33,10 +33,10 @@ fn assign(engine: &mut Engine, nets: Vec<crate::Id>, class: Option<NetClassId>) 
 fn power() -> NetClassSpec {
     NetClassSpec {
         name: "Power".into(),
-        track_width: Some(0.5),
-        track_width_min: Some(0.4),
-        via_drill: Some(0.4),
-        via_diameter: Some(0.8),
+        track_width_nm: Some(nm(0.5)),
+        track_width_min_nm: Some(nm(0.4)),
+        via_drill_nm: Some(nm(0.4)),
+        via_diameter_nm: Some(nm(0.8)),
         ..Default::default()
     }
 }
@@ -75,7 +75,10 @@ fn routing_takes_and_enforces_the_class_width() -> Result<()> {
     assert_eq!(width.value, 0.5);
     assert_eq!(width.source.describe(), "net class Power");
     let via = layout::class_via(engine.project(), shared, [1.0, 1.0]);
-    assert_eq!((via.drill, via.diameter, via.tented), (0.4, 0.8, true));
+    assert_eq!(
+        (via.drill, via.diameter, via.tenting),
+        (0.4, 0.8, crate::model::ViaTenting::Both)
+    );
 
     let kept = Snapshot::of(&engine);
     let refused = engine.apply(engine.revision(), route(shared, 0.3));
@@ -98,6 +101,7 @@ fn routing_takes_and_enforces_the_class_width() -> Result<()> {
             id: track,
             width: Some(0.35),
             layer: None,
+            teardrop: None,
         }),
     );
     assert!(narrow.is_err());
@@ -109,6 +113,7 @@ fn routing_takes_and_enforces_the_class_width() -> Result<()> {
             id: track,
             width: Some(0.35),
             layer: None,
+            teardrop: None,
         }),
     )?;
     Ok(())
@@ -222,7 +227,7 @@ fn refused_class_commands_leave_the_document_unchanged() -> Result<()> {
         RulesCommand::SetClassClearance {
             a: class,
             b: NetClassId(77),
-            mm: Some(0.3),
+            nm: Some(nm(0.3)),
             isolation: false,
         },
         RulesCommand::DeleteNetClass {
@@ -248,7 +253,7 @@ fn net_class_queries_are_served() {
     for name in [
         "net_class.list",
         "net_class.preview_patterns",
-        "track_width_min",
+        "track_width_min_nm",
     ] {
         assert!(text.contains(name), "{name}");
     }
@@ -275,7 +280,7 @@ fn class_clearance_spares_pads_of_one_footprint() -> Result<()> {
         &mut engine,
         NetClassSpec {
             name: "Power".into(),
-            clearance: Some(0.3),
+            clearance_nm: Some(nm(0.3)),
             ..Default::default()
         },
     )?;
@@ -304,7 +309,7 @@ fn class_clearance_spares_pads_of_one_footprint() -> Result<()> {
         .find(|c| c.class.id == class)
         .ok_or_else(|| Error::Invalid("class".into()))?
         .class;
-    wide.clearance = Some(1.0);
+    wide.clearance_nm = Some(nm(1.0));
     apply(
         &mut engine,
         Operation::Rules(RulesCommand::EditNetClass { class: wide }),
@@ -361,7 +366,7 @@ fn an_isolation_clearance_holds_inside_a_footprint_and_fab_spacing_does_not() ->
             Operation::Rules(RulesCommand::SetClassClearance {
                 a: supply,
                 b: ground,
-                mm: Some(1.0),
+                nm: Some(nm(1.0)),
                 isolation,
             }),
         )
@@ -395,8 +400,7 @@ fn an_isolation_clearance_holds_inside_a_footprint_and_fab_spacing_does_not() ->
     }
     // The isolation flag is saved with the pair.
     let file = crate::format::EditorFile::from_document(engine.document());
-    let bytes = crate::format::encode(&file)?;
-    let reopened = crate::format::decode(&bytes)?;
+    let reopened = crate::format::roundtrip_tree(&file)?;
     assert!(reopened.project.rules.class_clearances[0].isolation);
     Ok(())
 }
@@ -418,7 +422,7 @@ fn fill_clearance_applies_to_fills_only() -> Result<()> {
         &mut engine,
         NetClassSpec {
             name: "USB".into(),
-            fill_clearance: Some(0.35),
+            fill_clearance_nm: Some(nm(0.35)),
             ..Default::default()
         },
     )?;
@@ -426,7 +430,7 @@ fn fill_clearance_applies_to_fills_only() -> Result<()> {
         &mut engine,
         NetClassSpec {
             name: "Wide".into(),
-            clearance: Some(0.5),
+            clearance_nm: Some(nm(0.5)),
             ..Default::default()
         },
     )?;
@@ -434,8 +438,8 @@ fn fill_clearance_applies_to_fills_only() -> Result<()> {
         &mut engine,
         NetClassSpec {
             name: "Near".into(),
-            clearance: Some(0.5),
-            fill_clearance: Some(0.25),
+            clearance_nm: Some(nm(0.5)),
+            fill_clearance_nm: Some(nm(0.25)),
             ..Default::default()
         },
     )?;
@@ -443,7 +447,7 @@ fn fill_clearance_applies_to_fills_only() -> Result<()> {
         &mut engine,
         NetClassSpec {
             name: "Low".into(),
-            fill_clearance: Some(0.05),
+            fill_clearance_nm: Some(nm(0.05)),
             ..Default::default()
         },
     )?;
@@ -482,7 +486,7 @@ fn fill_clearance_applies_to_fills_only() -> Result<()> {
         .ok_or_else(|| Error::Invalid("no row".into()))?;
     assert_eq!(row.clearance.value, 0.2);
     assert_eq!(row.fill_clearance.value, 0.35);
-    assert_eq!(row.class.fill_clearance, Some(0.35));
+    assert_eq!(row.class.fill_clearance_nm, Some(nm(0.35)));
     Ok(())
 }
 
@@ -511,7 +515,7 @@ fn a_fill_clearance_leaves_a_tight_route_routable() -> Result<()> {
         (
             NetClassSpec {
                 name: "Fill only".into(),
-                fill_clearance: Some(0.35),
+                fill_clearance_nm: Some(nm(0.35)),
                 ..Default::default()
             },
             true,
@@ -519,7 +523,7 @@ fn a_fill_clearance_leaves_a_tight_route_routable() -> Result<()> {
         (
             NetClassSpec {
                 name: "All".into(),
-                clearance: Some(0.35),
+                clearance_nm: Some(nm(0.35)),
                 ..Default::default()
             },
             false,
@@ -550,16 +554,16 @@ fn a_fill_clearance_leaves_a_tight_route_routable() -> Result<()> {
 fn a_bad_fill_clearance_is_refused_and_an_unset_one_stays_off_the_wire() -> Result<()> {
     let mut engine = Engine::demo()?;
     let revision = engine.revision();
-    for bad in [-0.1, f64::NAN, f64::INFINITY, 1.0e9] {
+    for bad in [nm(-0.1), nm(30.0)] {
         let refused = add_class(
             &mut engine,
             NetClassSpec {
                 name: "Bad".into(),
-                fill_clearance: Some(bad),
+                fill_clearance_nm: Some(bad),
                 ..Default::default()
             },
         );
-        assert!(refused.is_err(), "{bad}");
+        assert!(refused.is_err(), "{bad:?}");
         assert_eq!(engine.revision(), revision);
     }
     // Set, edit, undo through the public commands.
@@ -578,8 +582,8 @@ fn a_bad_fill_clearance_is_refused_and_an_unset_one_stays_off_the_wire() -> Resu
         .ok_or_else(|| Error::Invalid("no class".into()))?;
     // Existing files and fill keys are unchanged while it is unset.
     let unset = serde_json::to_value(&class).map_err(|e| Error::Invalid(e.to_string()))?;
-    assert!(unset.get("fill_clearance").is_none());
-    class.fill_clearance = Some(0.4);
+    assert!(unset.get("fill_clearance_nm").is_none());
+    class.fill_clearance_nm = Some(nm(0.4));
     apply(
         &mut engine,
         Operation::Rules(RulesCommand::EditNetClass {
@@ -591,8 +595,8 @@ fn a_bad_fill_clearance_is_refused_and_an_unset_one_stays_off_the_wire() -> Resu
             .project()
             .rules
             .class(id)
-            .and_then(|c| c.fill_clearance),
-        Some(0.4)
+            .and_then(|c| c.fill_clearance_nm),
+        Some(nm(0.4))
     );
     engine.undo()?;
     assert_eq!(
@@ -600,7 +604,7 @@ fn a_bad_fill_clearance_is_refused_and_an_unset_one_stays_off_the_wire() -> Resu
             .project()
             .rules
             .class(id)
-            .and_then(|c| c.fill_clearance),
+            .and_then(|c| c.fill_clearance_nm),
         None
     );
     Ok(())
@@ -624,7 +628,7 @@ fn a_class_allows_its_nets_so_many_vias() -> Result<()> {
     };
     let class = add_class(&mut engine, row(1))?;
     assign(&mut engine, vec![net], Some(class))?;
-    let [w, h] = engine.project().board_size;
+    let [w, h] = engine.project().board_size_mm();
     let via = |k: f64| layout::ViaRequest::fixture(net, [w - 1.0 - 3.0 * k, h - 1.0]);
     let add = |via| Operation::Layout(LayoutCommand::AddVia { via });
     apply(&mut engine, add(via(0.0)))?;
@@ -682,7 +686,7 @@ fn a_class_keeps_its_nets_on_its_layers() -> Result<()> {
     };
     let class = add_class(&mut engine, row(Some(vec![ClassLayer::Top])))?;
     assign(&mut engine, vec![net], Some(class))?;
-    let [w, h] = engine.project().board_size;
+    let [w, h] = engine.project().board_size_mm();
     let route = |layer| {
         Operation::Layout(LayoutCommand::ApplyRoute {
             edits: layout::RouteEditSet {
@@ -734,7 +738,11 @@ fn a_class_that_names_a_moved_or_lost_layer_keeps_it_and_is_told() -> Result<()>
     let four = crate::model::Stackup::preset(4)?;
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetStackup(four.clone())),
+        Operation::Layout(LayoutCommand::EditStackup(StackupEdit {
+            stackup: four.clone(),
+            moves: Vec::new(),
+            removed: Vec::new(),
+        })),
     )?;
     let net = engine.project().nets.first().map(|n| n.id);
     let net = net.ok_or_else(|| Error::NotFound("a net".into()))?;
@@ -779,7 +787,7 @@ fn a_class_that_names_a_moved_or_lost_layer_keeps_it_and_is_told() -> Result<()>
     apply(
         &mut engine,
         edit(NetClass {
-            track_width: Some(0.3),
+            track_width_nm: Some(nm(0.3)),
             ..moved.clone()
         }),
     )?;
@@ -798,7 +806,11 @@ fn a_class_that_names_a_moved_or_lost_layer_keeps_it_and_is_told() -> Result<()>
     let two_layers = crate::model::Stackup::preset(2)?;
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetStackup(two_layers)),
+        Operation::Layout(LayoutCommand::EditStackup(StackupEdit {
+            stackup: two_layers,
+            moves: Vec::new(),
+            removed: Vec::new(),
+        })),
     )?;
     assert_eq!(layers(&engine), named);
     assert_eq!(
@@ -850,7 +862,7 @@ fn a3_diff_pair_held_to_top_is_flagged_when_drawn_through_a_via_by_hand() -> Res
 
     // Draw one half of the pair by hand through a via from Top to Bottom while
     // `layers` and `vias` are unset.
-    let [w, h] = engine.project().board_size;
+    let [w, h] = engine.project().board_size_mm();
     let via_pos = [w - 4.0, h - 2.0];
     let Outcome::ViaAdded { via: via_id } = apply(
         &mut engine,
@@ -1047,7 +1059,7 @@ fn a3_forbidden_via_span_flags_through_via_as_error() -> Result<()> {
     )?;
     assign(&mut engine, vec![net], Some(class))?;
 
-    let [w, h] = engine.project().board_size;
+    let [w, h] = engine.project().board_size_mm();
     let Outcome::ViaAdded { via: via_id } = apply(
         &mut engine,
         Operation::Layout(LayoutCommand::AddVia {

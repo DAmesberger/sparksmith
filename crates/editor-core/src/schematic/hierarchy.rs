@@ -187,6 +187,7 @@ pub(crate) fn share(target: &mut ComponentInstance, source: &ComponentInstance) 
         bom_excluded: _,
         placement_excluded: _,
         companion_of: _,
+        alternates: _,
     } = source;
     target.component = *component;
     target.representation = *representation;
@@ -220,6 +221,7 @@ fn shared_equal(a: &ComponentInstance, b: &ComponentInstance) -> bool {
         bom_excluded: _,
         placement_excluded: _,
         companion_of: _,
+        alternates: _,
     } = a;
     *component == b.component
         && *representation == b.representation

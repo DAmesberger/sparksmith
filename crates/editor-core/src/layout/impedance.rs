@@ -301,7 +301,7 @@ pub fn structure(stackup: &Stackup, layer: CopperLayer) -> Result<LayerLine> {
         return Err(Error::Invalid(format!(
             "the stackup has no Dk for its {} mm dielectric and no estimate for its glass: \
              enter the fabricator's Dk",
-            d.thickness_mm
+            d.thickness_mm()
         )));
     }
     // Dielectrics between foil `a` and foil `b` (a < b): thickness-weighted Dk.
@@ -310,7 +310,7 @@ pub fn structure(stackup: &Stackup, layer: CopperLayer) -> Result<LayerLine> {
         let dk = weighted_dk(
             parts
                 .iter()
-                .map(|d| (d.thickness_mm, stackup.permittivity(d))),
+                .map(|d| (d.thickness_mm(), stackup.permittivity(d))),
         );
         let estimated = parts.iter().any(|d| d.permittivity_estimated());
         (dk.unwrap_or(f64::NAN), estimated)
@@ -590,7 +590,7 @@ pub fn pair_gap_min(project: &Project) -> f64 {
         b: CopperObject::Track,
     };
     match key.get(&project.rules.effective()) {
-        crate::rules::RuleValue::Length(mm) => mm,
+        crate::rules::RuleValue::Length(nm) => nm.to_mm_f64(),
         _ => 0.0,
     }
 }
@@ -685,8 +685,9 @@ fn derive_with(
     }
     if let Some(target) = signal.diff_impedance {
         let gap_min = pair_gap_min(project);
-        let set_width = class_def.and_then(|c| c.diff_pair_width);
-        let set_gap = class_def.and_then(|c| c.diff_pair_gap);
+        let set_width =
+            class_def.and_then(|c| c.diff_pair_width_nm.map(crate::units::Nm::to_mm_f64));
+        let set_gap = class_def.and_then(|c| c.diff_pair_gap_nm.map(crate::units::Nm::to_mm_f64));
         let (w, g) = match (set_width, set_gap) {
             (Some(w), Some(g)) => (w, g),
             (None, Some(g)) => {
@@ -811,10 +812,10 @@ pub fn pair_width_gap(project: &Project, positive: Id, layer: CopperLayer) -> (f
     }
     let def = class.and_then(|c| project.rules.class(c));
     let width = def
-        .and_then(|c| c.diff_pair_width)
+        .and_then(|c| c.diff_pair_width_nm.map(crate::units::Nm::to_mm_f64))
         .unwrap_or_else(|| super::route_width(project, positive).value);
     let gap = def
-        .and_then(|c| c.diff_pair_gap)
+        .and_then(|c| c.diff_pair_gap_nm.map(crate::units::Nm::to_mm_f64))
         .unwrap_or_else(|| pair_gap_min(project));
     (width, gap.max(pair_gap_min(project)))
 }

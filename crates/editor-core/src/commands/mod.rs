@@ -252,6 +252,15 @@ pub enum Outcome {
     BodyReplaced {
         report: Box<body::BodyReplaced>,
     },
+    /// `library.compact`: how many unreferenced revisions and packed assets
+    /// were removed.
+    LibraryCompacted {
+        report: crate::library::CompactReport,
+    },
+    /// `assembly.record_link`: the new mechanical assembly link's id.
+    AssemblyLinkAdded {
+        link: crate::model::AssemblyLinkId,
+    },
 }
 
 /// A symbol draft's pin, by its terminal, that lies off the authoring grid.

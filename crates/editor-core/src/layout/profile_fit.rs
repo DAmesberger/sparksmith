@@ -99,7 +99,7 @@ pub fn findings(project: &Project) -> Vec<Finding> {
         let Some(requires) = &choice.requires else {
             continue;
         };
-        if let Some(max) = requires.board_thickness_max_mm
+        if let Some(max) = requires.board_thickness_max_nm.map(|v| v.to_mm_f64())
             && thickness > max + 1e-9
         {
             thickest.push(

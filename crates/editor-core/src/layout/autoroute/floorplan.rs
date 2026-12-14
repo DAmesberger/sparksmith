@@ -16,7 +16,7 @@ use crate::geometry::{
 use crate::ids::Id;
 use crate::layout;
 use crate::layout::route_space::RouteSpace;
-use crate::model::board::{EdgeName, SolvedBoard, SolvedEdge, arc_geometry};
+use crate::model::board::{EdgeName, SolvedBoard, SolvedEdge};
 use crate::model::floorplan::{
     ALONG_PPM_MAX, AreaUse, CornerPosition, CorridorNetGroup, CrossingPolicy, LayerMap,
     OrientedEdge, PlanArea, PlanCorridor, PlanEdge, PowerCarrier,
@@ -567,7 +567,7 @@ impl FloorplanGuidance {
             if let Some(inst) = project.instances.iter().find(|i| i.designator == trimmed)
                 && let Some(pose) = project.placement_of(inst.id)
             {
-                return Some(pose.position);
+                return Some(pose.position_mm());
             }
             area_info_by_name.get(trimmed).and_then(|(_, c, _)| *c)
         };
@@ -1046,10 +1046,9 @@ pub fn nets_leaving_floorplan_corridors(project: &Project) -> BTreeSet<Id> {
         let Some(net_corridors) = corridors_by_net.get(&track.net) else {
             continue;
         };
-        let mid = [
-            0.5 * (track.start[0] + track.end[0]),
-            0.5 * (track.start[1] + track.end[1]),
-        ];
+        let t_start = track.start_mm();
+        let t_end = track.end_mm();
+        let mid = [0.5 * (t_start[0] + t_end[0]), 0.5 * (t_start[1] + t_end[1])];
         let has_fast_lane = net_corridors.iter().any(|c| c.fast_lane);
         let inside = if has_fast_lane {
             net_corridors.iter().any(|c| {
@@ -1157,7 +1156,8 @@ pub fn tracks_outside_corridor_mm(project: &Project, own_nets: &[Id]) -> f64 {
     let mut penalty = 0.0;
     for tr in &*project.tracks {
         if let Some(net_corridors) = corridors.get(&tr.net) {
-            penalty += track_corridor_outside_cost(tr.layer, tr.start, tr.end, net_corridors);
+            penalty +=
+                track_corridor_outside_cost(tr.layer, tr.start_mm(), tr.end_mm(), net_corridors);
         }
     }
     penalty
@@ -1253,14 +1253,12 @@ pub fn resolve_corner_mm(board: &SolvedBoard, pos: &CornerPosition) -> Option<Po
 }
 
 fn point_on_solved_edge(edge: &SolvedEdge, t: f64) -> Option<Point> {
-    if edge.bulge != 0.0 {
-        let arc = arc_geometry(edge.a, edge.b, edge.bulge)?;
+    if let Some(arc) = edge.arc_geometry() {
         return Some(arc.at(arc.start + t * arc.sweep));
     }
-    Some([
-        edge.a[0] + t * (edge.b[0] - edge.a[0]),
-        edge.a[1] + t * (edge.b[1] - edge.a[1]),
-    ])
+    let a = edge.a_mm();
+    let b = edge.b_mm();
+    Some([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])])
 }
 
 /// Resolve one `PlanEdge` into its polyline `[start, ...bends, end]` in mm.
@@ -1574,12 +1572,12 @@ mod tests {
             name: format!("k{id}"),
             layers: KeepoutLayers::All,
             outline: Outline {
-                start: [x0, y0],
+                start: pt_nm(x0, y0),
                 segments: vec![
-                    Segment::Line { to: [x1, y0] },
-                    Segment::Line { to: [x1, y1] },
-                    Segment::Line { to: [x0, y1] },
-                    Segment::Line { to: [x0, y0] },
+                    Segment::Line { to: pt_nm(x1, y0) },
+                    Segment::Line { to: pt_nm(x1, y1) },
+                    Segment::Line { to: pt_nm(x0, y1) },
+                    Segment::Line { to: pt_nm(x0, y0) },
                 ],
             },
             forbid: KeepoutRules {
@@ -2037,7 +2035,7 @@ mod tests {
                 0.0,
                 42.0,
                 18.0,
-                proj.board_size[0],
+                proj.board_size_mm()[0],
                 vec![area_use],
                 AreaMembers::default(),
                 None,
@@ -2106,7 +2104,7 @@ mod tests {
                     0.0,
                     42.0,
                     18.0,
-                    blocked_proj.board_size[0],
+                    blocked_proj.board_size_mm()[0],
                     vec![area_use],
                     AreaMembers::default(),
                     None,
@@ -2152,10 +2150,11 @@ mod tests {
         inside_proj.tracks.push(Track {
             id: 7001,
             net: 2,
-            start: [10.8, 20.0],
-            end: [49.2, 20.0],
-            width: 0.25,
+            start: pt_nm(10.8, 20.0),
+            end: pt_nm(49.2, 20.0),
+            width_nm: nm_mm(0.25),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         let rep_in = route_report(&inside_proj, &BTreeMap::new(), &BTreeSet::new());
@@ -2171,19 +2170,21 @@ mod tests {
             Track {
                 id: 7002,
                 net: 2,
-                start: [10.8, 20.0],
-                end: [30.0, 32.0],
-                width: 0.25,
+                start: pt_nm(10.8, 20.0),
+                end: pt_nm(30.0, 32.0),
+                width_nm: nm_mm(0.25),
                 layer: CopperLayer::Top,
+                teardrop: None,
                 locked: false,
             },
             Track {
                 id: 7003,
                 net: 2,
-                start: [30.0, 32.0],
-                end: [49.2, 20.0],
-                width: 0.25,
+                start: pt_nm(30.0, 32.0),
+                end: pt_nm(49.2, 20.0),
+                width_nm: nm_mm(0.25),
                 layer: CopperLayer::Top,
+                teardrop: None,
                 locked: false,
             },
         ]);
@@ -2204,10 +2205,11 @@ mod tests {
         fast_proj.tracks.push(Track {
             id: 7004,
             net: 2,
-            start: [10.8, 20.0],
-            end: [49.2, 20.0],
-            width: 0.25,
+            start: pt_nm(10.8, 20.0),
+            end: pt_nm(49.2, 20.0),
+            width_nm: nm_mm(0.25),
             layer: CopperLayer::Bottom,
+            teardrop: None,
             locked: false,
         });
         let rep_fast = route_report(&fast_proj, &BTreeMap::new(), &BTreeSet::new());
@@ -2268,8 +2270,8 @@ mod tests {
                     name: "MATCH_GRP".into(),
                     nets: vec![net_b],
                     pairs: vec![pair_id],
-                    target: None,
-                    tolerance: 0.5,
+                    target_nm: None,
+                    tolerance_nm: nm_mm(0.5),
                 },
             }),
         );
@@ -2336,7 +2338,7 @@ mod tests {
             5.0,
             55.0,
             35.0,
-            proj.board_size[0],
+            proj.board_size_mm()[0],
             vec![AreaUse::Pour],
             AreaMembers {
                 parts: vec![r1],
@@ -2606,7 +2608,7 @@ mod tests {
             4.0,
             48.0,
             14.0,
-            proj.board_size[0],
+            proj.board_size_mm()[0],
             vec![AreaUse::Routing],
             AreaMembers::default(),
             None,

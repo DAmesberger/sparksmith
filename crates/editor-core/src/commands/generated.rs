@@ -365,7 +365,7 @@ pub(super) fn prepare(
     // creating a new part. A module with only explicit openings is usable.
     let rules = &document.project.rules;
     if rules.profile.is_some() && !wire.params.contains_key(v1::BOARD_MASK_EXPANSION) {
-        let expansion = crate::units::Nm::from_mm_f64_rounded(rules.effective().mask.expansion)?;
+        let expansion = rules.effective().mask.expansion_nm;
         if expansion != crate::library::MASK_EXPANSION_NM {
             let output = runtime
                 .generate(&bytes, &wire)

@@ -36,7 +36,7 @@ fn every_even_count_up_to_the_bound_has_a_symmetric_preset_that_passes_the_rules
     // The common presets keep their builds.
     assert_eq!(Stackup::preset(2)?, Stackup::default());
     let four = Stackup::preset(4)?;
-    let thick: Vec<f64> = four.dielectrics.iter().map(|d| d.thickness_mm).collect();
+    let thick: Vec<f64> = four.dielectrics.iter().map(|d| d.thickness_mm()).collect();
     // 1.6 mm less four 35 µm foils and two 0.2 mm prepregs: a 1.06 mm core.
     assert_eq!(thick, vec![0.2, 1.06, 0.2]);
     assert!((four.thickness_mm() - 1.6).abs() < 1e-9);
@@ -66,13 +66,13 @@ fn the_rules_bound_the_count_require_pairs_and_one_dielectric_between_foils() ->
     gap.dielectrics.pop();
     assert!(matches!(gap.check(), Err(Error::Invalid(m)) if m.contains("one dielectric")));
     let mut thin = Stackup::preset(8)?;
-    thin.dielectrics[3].thickness_mm = 0.01;
+    thin.dielectrics[3].thickness_nm = Nm::from_mm_f64_rounded(0.01)?;
     assert!(thin.check().is_err());
     let mut dk = Stackup::preset(8)?;
     dk.dielectrics[3].dk = Some(f64::NAN);
     assert!(dk.check().is_err());
     let mut heavy = Stackup::preset(8)?;
-    heavy.copper[5].thickness_um = 400.0;
+    heavy.copper[5].thickness_nm = Nm::from_um_f64_rounded(400.0)?;
     assert!(heavy.check().is_err());
     Ok(())
 }

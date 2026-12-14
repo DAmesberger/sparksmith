@@ -50,14 +50,16 @@ fn incoming(ctx: &Ctx<'_>, request: &RouteStepRequest) -> Option<Incoming> {
         .enumerate()
         .filter(|(_, t)| t.net == request.net && t.layer == request.layer && !t.locked)
         .find_map(|(index, t)| {
-            let (end, from) = if keeps_joint(&[t.end], request.head) {
-                (TrackEnd::End, t.start)
-            } else if keeps_joint(&[t.start], request.head) {
-                (TrackEnd::Start, t.end)
+            let t_start = t.start_mm();
+            let t_end = t.end_mm();
+            let (end, from) = if keeps_joint(&[t_end], request.head) {
+                (TrackEnd::End, t_start)
+            } else if keeps_joint(&[t_start], request.head) {
+                (TrackEnd::Start, t_end)
             } else {
                 return None;
             };
-            let length = distance(t.start, t.end);
+            let length = distance(t_start, t_end);
             if length < 2.0 * MIN_SEGMENT_MM {
                 return None;
             }
@@ -171,9 +173,10 @@ pub(super) fn recompute(ctx: &Ctx<'_>, request: &RouteStepRequest, plan: RoutePl
             continue;
         }
         let mut shortened = incoming.track.clone();
+        let corner_nm = crate::units::PointNm::from_mm_f64_rounded(corner).unwrap_or_default();
         match incoming.end {
-            TrackEnd::End => shortened.end = corner,
-            TrackEnd::Start => shortened.start = corner,
+            TrackEnd::End => shortened.end = corner_nm,
+            TrackEnd::Start => shortened.start = corner_nm,
         }
         candidate.edits.replace.insert(0, shortened);
         candidate.undo.replace.insert(0, incoming.track.clone());

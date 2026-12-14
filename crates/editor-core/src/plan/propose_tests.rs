@@ -296,8 +296,11 @@ mod tests {
         let r1 = engine.project().instances[0].id;
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::SetPlacementLock {
-                instance: r1,
+            Operation::Layout(LayoutCommand::LockObjects {
+                objects: crate::layout::several::Objects {
+                    parts: vec![r1],
+                    ..Default::default()
+                },
                 locked: true,
             }),
         )?;
@@ -475,8 +478,8 @@ mod tests {
         assert_eq!(out1.outcome, DecisionOutcome::Accepted);
         assert_eq!(out1.layout_commands.len(), 1);
         assert!(matches!(
-            out1.layout_commands[0],
-            LayoutCommand::Move { instance, .. } if instance == r1
+            &out1.layout_commands[0],
+            LayoutCommand::MoveParts { moves, .. } if moves.iter().any(|m| m.instance == r1)
         ));
         assert_eq!(out1.plan_commands_applied, 5);
 
@@ -517,9 +520,9 @@ mod tests {
         assert_eq!(p1.floorplan.rough_positions[0].position, pnm(45.0, 25.0)?);
 
         let placed_r1 = p1.placement_of(r1).ok_or_else(|| missing("R1 placement"))?;
-        assert!((placed_r1.position[0] - 12.0).abs() < 1e-6);
-        assert!((placed_r1.position[1] - 14.0).abs() < 1e-6);
-        assert!((placed_r1.rotation_deg - 90.0).abs() < 1e-6);
+        assert!((placed_r1.position_mm()[0] - 12.0).abs() < 1e-6);
+        assert!((placed_r1.position_mm()[1] - 14.0).abs() < 1e-6);
+        assert!((placed_r1.rotation_deg() - 90.0).abs() < 1e-6);
 
         assert_eq!(p1.floorplan.proposals[0].status, ProposalStatus::Accepted);
         assert_eq!(p1.floorplan.decisions.len(), 1);
@@ -703,7 +706,7 @@ mod tests {
             &[RoughPosition {
                 instance: unplaced,
                 side: Layer::Top,
-                position: pnm(r1_pos[0], r1_pos[1])?,
+                position: r1_pos,
                 rotation: Angle::ZERO,
             }],
         )?;
@@ -899,11 +902,14 @@ mod tests {
         // 2. Hand-move placed part R1 via Engine::apply -> finalize -> plan::follow!
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::Move {
-                instance: r1,
-                position: [12.0, 18.0],
-                rotation_deg: 0.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![crate::layout::arrange::PartMove {
+                    instance: r1,
+                    position: [12.0, 18.0],
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             }),
         )?;
 

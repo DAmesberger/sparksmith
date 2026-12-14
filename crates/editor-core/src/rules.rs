@@ -22,6 +22,8 @@
 //! shipped profiles are files in the shipped library that `sparksmith-io`
 //! reads (`rule_profiles::shipped_profiles`).
 use crate::diagnostics::{Error, Result};
+use crate::model::ViaTenting;
+use crate::units::{Angle, Nm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -39,7 +41,7 @@ pub use fabricator::{FABRICATOR_FILE_FORMAT, Fabricator, FabricatorFile};
 pub use profile::{
     BoardSetting, ChoiceRequires, DrillFiles, FabChoice, FabOption, PROFILE_FILE_FORMAT,
     PanelProfileLimits, ProfileBoards, ProfileFile, ProfileSource, RuleCase, RuleEntry,
-    RuleProfile, Setting,
+    RuleProfile, Setting, UnclearData,
 };
 
 pub use netclass::{
@@ -88,12 +90,18 @@ impl ProfileChoice {
 
 /// Largest length rule, in mm.
 pub const MAX_RULE_MM: f64 = 25.0;
+/// Largest length rule, in nm.
+pub const MAX_RULE_NM: Nm = Nm::const_new(25_000_000);
+/// Largest area rule, in µm² (10⁶ mm² = 10¹² µm²).
+pub const MAX_AREA_UM2: u64 = 1_000_000_000_000;
 /// Bound of the least fiducial count a profile may ask for (an input
 /// bound, not an assembler's limit).
 pub const MAX_FIDUCIAL_COUNT: u32 = 64;
 /// The range `board.outline_fit` takes, mm: finer fits need more arcs than
 /// an outline holds, coarser ones would move the board edge visibly.
 pub const OUTLINE_FIT_RANGE_MM: std::ops::RangeInclusive<f64> = 0.001..=1.0;
+/// The range `board.outline_fit` takes, nm (1 µm to 1 mm).
+pub const OUTLINE_FIT_RANGE_NM: std::ops::RangeInclusive<i64> = 1_000..=1_000_000;
 /// Most overrides one project holds (one per [`RuleKey`] at most).
 pub const MAX_OVERRIDES: usize = 256;
 /// Bytes of a profile's name, id or one provenance text.
@@ -169,64 +177,83 @@ impl CopperObject {
     }
 }
 
-/// One clearance of the object-pair matrix, in mm; the pair is unordered
+/// One clearance of the object-pair matrix, in nm; the pair is unordered
 /// and stored with `a <= b`.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PairClearance {
     pub a: CopperObject,
     pub b: CopperObject,
-    pub mm: f64,
+    pub nm: Nm,
 }
 
 /// Least gap between copper of different nets (and holes and edges), by
 /// object pair. Every unordered pair of [`CopperObject`] has exactly one
 /// entry (36 entries), in [`CopperObject::ALL`] order.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ClearanceMatrix {
     pub pairs: Vec<PairClearance>,
 }
 
 impl ClearanceMatrix {
-    /// Every pair at `copper` mm, with the hole and edge pairs given (every
+    /// Every pair at `copper` nm, with the hole and edge pairs given (every
     /// hole kind alike).
-    pub fn uniform(copper: f64, hole_to_copper: f64, hole_to_hole: f64, edge: f64) -> Self {
+    pub fn uniform_nm(copper: Nm, hole_to_copper: Nm, hole_to_hole: Nm, edge: Nm) -> Self {
         let mut pairs = Vec::new();
         for (i, a) in CopperObject::ALL.iter().enumerate() {
             for b in &CopperObject::ALL[i..] {
-                let mm = match (a, b) {
+                let nm = match (a, b) {
                     (_, CopperObject::BoardEdge) | (CopperObject::BoardEdge, _) => edge,
                     (a, b) if a.is_hole() && b.is_hole() => hole_to_hole,
                     (a, b) if a.is_hole() || b.is_hole() => hole_to_copper,
                     _ => copper,
                 };
-                pairs.push(PairClearance { a: *a, b: *b, mm });
+                pairs.push(PairClearance { a: *a, b: *b, nm });
             }
         }
         Self { pairs }
+    }
+
+    /// Every pair at `copper` mm, with the hole and edge pairs given.
+    pub fn uniform(copper: f64, hole_to_copper: f64, hole_to_hole: f64, edge: f64) -> Self {
+        let to_nm = |v: f64| Nm::from_mm_f64_rounded(v).unwrap_or(Nm::ZERO);
+        Self::uniform_nm(
+            to_nm(copper),
+            to_nm(hole_to_copper),
+            to_nm(hole_to_hole),
+            to_nm(edge),
+        )
     }
 
     fn ordered(a: CopperObject, b: CopperObject) -> (CopperObject, CopperObject) {
         if a <= b { (a, b) } else { (b, a) }
     }
 
-    /// The clearance of an unordered pair (0 if the matrix lacks it, which
-    /// [`DesignRules::validate`] refuses).
-    pub fn get(&self, a: CopperObject, b: CopperObject) -> f64 {
+    /// The clearance of an unordered pair, in nm.
+    pub fn get_nm(&self, a: CopperObject, b: CopperObject) -> Nm {
         let (a, b) = Self::ordered(a, b);
         self.pairs
             .iter()
             .find(|p| p.a == a && p.b == b)
-            .map_or(0.0, |p| p.mm)
+            .map_or(Nm::ZERO, |p| p.nm)
+    }
+
+    /// The clearance of an unordered pair, in mm.
+    pub fn get(&self, a: CopperObject, b: CopperObject) -> f64 {
+        self.get_nm(a, b).to_mm_f64()
+    }
+
+    pub fn set_nm(&mut self, a: CopperObject, b: CopperObject, nm: Nm) {
+        let (a, b) = Self::ordered(a, b);
+        match self.pairs.iter_mut().find(|p| p.a == a && p.b == b) {
+            Some(p) => p.nm = nm,
+            None => self.pairs.push(PairClearance { a, b, nm }),
+        }
     }
 
     pub fn set(&mut self, a: CopperObject, b: CopperObject, mm: f64) {
-        let (a, b) = Self::ordered(a, b);
-        match self.pairs.iter_mut().find(|p| p.a == a && p.b == b) {
-            Some(p) => p.mm = mm,
-            None => self.pairs.push(PairClearance { a, b, mm }),
-        }
+        self.set_nm(a, b, Nm::from_mm_f64_rounded(mm).unwrap_or(Nm::ZERO));
     }
 
     fn complete(&self) -> bool {
@@ -253,26 +280,40 @@ pub enum PadConnection {
 }
 
 /// Thermal relief geometry.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ThermalRelief {
-    /// Spoke width, mm.
-    pub spoke_width: f64,
+    /// Spoke width, nm.
+    pub spoke_width_nm: Nm,
     /// Spokes per pad, 1–8.
     pub spoke_count: u32,
-    /// Relief gap between pad and fill, mm.
-    pub gap: f64,
-    /// First spoke's angle in the pad frame, degrees.
-    pub angle_deg: f64,
+    /// Relief gap between pad and fill, nm.
+    pub gap_nm: Nm,
+    /// First spoke's angle in the pad frame, millidegrees.
+    pub angle_mdeg: Angle,
+}
+
+impl ThermalRelief {
+    pub fn spoke_width_mm(&self) -> f64 {
+        self.spoke_width_nm.to_mm_f64()
+    }
+
+    pub fn gap_mm(&self) -> f64 {
+        self.gap_nm.to_mm_f64()
+    }
+
+    pub fn angle_deg(&self) -> f64 {
+        self.angle_mdeg.to_degrees_f64()
+    }
 }
 
 /// Copper routing limits.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CopperRules {
-    pub track_width_min: f64,
+    pub track_width_min_nm: Nm,
     /// What the Route tool starts with when no net class says otherwise.
-    pub track_width_default: f64,
+    pub track_width_default_nm: Nm,
     pub clearance: ClearanceMatrix,
 }
 
@@ -282,54 +323,52 @@ pub struct CopperRules {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct HoleRules {
-    pub drill_min: f64,
-    pub via_annular_ring_min: f64,
-    pub pth_annular_ring_min: f64,
-    /// Copper kept round an unplated hole in a pad with copper (0: not
-    /// checked).
-    pub npth_annular_ring_min: f64,
+    pub drill_min_nm: Nm,
+    pub via_annular_ring_min_nm: Nm,
+    pub pth_annular_ring_min_nm: Nm,
+    /// Copper kept round an unplated hole in a pad with copper (0: not checked).
+    pub npth_annular_ring_min_nm: Nm,
     /// Board thickness over drill diameter; `None` is not checked.
     pub aspect_ratio_max: Option<f64>,
-    pub via_drill_default: f64,
-    pub via_diameter_default: f64,
-    /// Smallest finished hole of a via that is filled and capped; unset
-    /// where the fabricator states none.
+    pub via_drill_default_nm: Nm,
+    pub via_diameter_default_nm: Nm,
+    /// Smallest finished hole of a via that is filled and capped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capped_drill_min: Option<f64>,
+    pub capped_drill_min_nm: Option<Nm>,
     /// Largest one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capped_drill_max: Option<f64>,
+    pub capped_drill_max_nm: Option<Nm>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MaskRules {
-    /// Pad mask opening growth on every side, mm.
-    pub expansion: f64,
-    pub web_min: f64,
-    /// Whether a new via is tented.
-    pub tent_vias: bool,
+    /// Pad mask opening growth on every side, nm.
+    pub expansion_nm: Nm,
+    pub web_min_nm: Nm,
+    /// Default soldermask tenting for new vias.
+    #[serde(default)]
+    pub via_tenting: ViaTenting,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SilkscreenRules {
-    pub line_width_min: f64,
-    pub text_height_min: f64,
-    /// Least gap from silkscreen to an exposed (mask-open) pad, mm.
-    pub pad_clearance: f64,
-    /// Least gap from silkscreen to the board edge and cutouts, mm (0: not
-    /// checked).
-    pub edge_clearance: f64,
+    pub line_width_min_nm: Nm,
+    pub text_height_min_nm: Nm,
+    /// Least gap from silkscreen to an exposed (mask-open) pad, nm.
+    pub pad_clearance_nm: Nm,
+    /// Least gap from silkscreen to the board edge and cutouts, nm (0: not checked).
+    pub edge_clearance_nm: Nm,
     /// Legend text stroke width as a share of its height; the stroke is
-    /// never thinner than `line_width_min`.
+    /// never thinner than `line_width_min_nm`.
     pub text_stroke_share: f64,
 }
 
 impl SilkscreenRules {
-    /// The pen width legend text of `height` mm prints with.
+    /// The pen width legend text of `height` mm prints with (mm).
     pub fn text_stroke(&self, height: f64) -> f64 {
-        (self.text_stroke_share * height).max(self.line_width_min)
+        (self.text_stroke_share * height).max(self.line_width_min_nm.to_mm_f64())
     }
 }
 
@@ -340,61 +379,54 @@ pub struct PairRules {
     /// How far a coupled stretch's edge gap may stray from the pair gap
     /// and still count as coupled, as a share of the gap…
     pub gap_tolerance_share: f64,
-    /// …and at least this, mm.
-    pub gap_tolerance: f64,
+    /// …and at least this, nm.
+    pub gap_tolerance_nm: Nm,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PasteRules {
-    /// Paste opening shrink on every side, mm.
-    pub reduction: f64,
+    /// Paste opening shrink on every side, nm.
+    pub reduction_nm: Nm,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CourtyardRules {
-    /// Least gap between two placed courtyards, mm (0: may abut).
-    pub clearance: f64,
+    /// Least gap between two placed courtyards, nm (0: may abut).
+    pub clearance_nm: Nm,
 }
 
 /// Defaults every copper fill starts from (a fill may override each).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FillRules {
     /// Extra gap from fill copper to other-net copper, taken as the larger
     /// with the `fill` pairs of the clearance matrix.
-    pub clearance: f64,
-    /// Narrowest fill neck kept, mm (thinner copper is eroded away).
-    pub width_min: f64,
+    pub clearance_nm: Nm,
+    /// Narrowest fill neck kept, nm (thinner copper is eroded away).
+    pub width_min_nm: Nm,
     pub thermal: ThermalRelief,
     pub connection: PadConnection,
-    /// Islands smaller than this many mm² are removed (0: keep all).
-    pub island_area_min: f64,
-    /// First spoke's angle, degrees, for round pads and vias, where
-    /// `thermal.angle_deg` then applies to every other pad shape; none:
-    /// `thermal.angle_deg` for every pad. A fill's own thermal setting
-    /// states one angle for all its pads.
+    /// Islands smaller than this many µm² are removed (0: keep all).
+    pub island_area_min_um2: u64,
+    /// First spoke's angle, millidegrees, for round pads and vias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thermal_angle_round: Option<f64>,
+    pub thermal_angle_round_mdeg: Option<Angle>,
 }
 
-/// Etch-hazard checks (`board.acute_copper`, `board.copper_sliver`). No
-/// published standard or fabricator note gives a citable number for either,
-/// so both start unset: 0 means not checked. Enter the fabricator's value to
-/// check them.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+/// Etch-hazard checks (`board.acute_copper`, `board.copper_sliver`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EtchRules {
-    /// Least angle, degrees, of a wedge between joined copper edges on one
-    /// layer (track to track, track to pad, track to fill); 0: not checked.
+    /// Least angle, millidegrees, of a wedge between joined copper edges on
+    /// one layer; 0: not checked.
     #[serde(default)]
-    pub copper_angle_min: f64,
-    /// Least width, mm, of a bare gap between copper of other nets (or
-    /// copper and the board edge) inside a fill that did not flow into it;
-    /// 0: not checked.
+    pub copper_angle_min_mdeg: Angle,
+    /// Least width, nm, of a bare gap between copper of other nets inside a
+    /// fill that did not flow into it; 0: not checked.
     #[serde(default)]
-    pub sliver_width_min: f64,
+    pub sliver_width_min_nm: Nm,
 }
 
 impl EtchRules {
@@ -430,29 +462,25 @@ impl AssemblyRules {
 }
 
 /// High-density interconnect (HDI) via rules: blind, buried, and laser-drilled
-/// microvias. Optional in a profile and unset by default so legacy profiles and
-/// projects serialize identically.
+/// microvias. Optional in a profile and unset by default.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct HdiRules {
-    /// Permit blind and buried via spans (`ViaSpan::Blind`, `ViaSpan::Buried`,
-    /// `ViaSpan::Between`).
+    /// Permit blind and buried via spans (`ViaSpan::Blind`, `ViaSpan::Buried`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_blind_buried_vias: bool,
     /// Permit laser-drilled microvias (`ViaSpan::Microvia`, single adjacent
     /// dielectric gap).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_microvias: bool,
-    /// Smallest finished laser-drilled microvia hole, mm (`None`: falls back to
-    /// `holes.drill_min`).
+    /// Smallest finished laser-drilled microvia hole, nm (`None`: falls back to
+    /// `holes.drill_min_nm`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub microvia_drill_min: Option<f64>,
-    /// Smallest microvia capture/target pad diameter, mm (`None`: falls back to
-    /// `microvia_drill_min + 2 * holes.via_annular_ring_min`).
+    pub microvia_drill_min_nm: Option<Nm>,
+    /// Smallest microvia capture/target pad diameter, nm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub microvia_diameter_min: Option<f64>,
-    /// Maximum consecutive stacked coaxial microvia levels (default 2 when
-    /// unset).
+    pub microvia_diameter_min_nm: Option<Nm>,
+    /// Maximum consecutive stacked coaxial microvia levels (default 2 when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub microvia_max_stacked_levels: Option<u32>,
     /// Maximum drill aspect ratio (depth / drill diameter) for blind, buried,
@@ -481,24 +509,24 @@ impl HdiRules {
 /// Land-pattern estimator margins (original rules of thumb, not a
 /// land-pattern standard), which the generators read as project settings
 /// (`project.land.*`).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LandRules {
-    /// Gull-wing land width over lead width, mm.
-    pub gull_wing_width_extra: f64,
-    /// Least gap between the two lands of a chip, mm.
-    pub chip_gap_min: f64,
-    /// Exposed pad to signal land gap, mm.
-    pub exposed_pad_clearance: f64,
+    /// Gull-wing land width over lead width, nm.
+    pub gull_wing_width_extra_nm: Nm,
+    /// Least gap between the two lands of a chip, nm.
+    pub chip_gap_min_nm: Nm,
+    /// Exposed pad to signal land gap, nm.
+    pub exposed_pad_clearance_nm: Nm,
     /// Outward shift of a gull-wing or molded land's centre from its
-    /// foot's centre (toe-heavy lands), mm.
-    pub gull_wing_toe_shift: f64,
-    /// Through-hole drill over the lead's largest cross-section, mm.
-    pub tht_drill_clearance: f64,
-    /// Through-hole land diameter over its drill (both sides), mm.
-    pub tht_land_extra: f64,
-    /// Copper kept between neighbouring through-hole lands, mm.
-    pub tht_land_gap: f64,
+    /// foot's centre (toe-heavy lands), nm.
+    pub gull_wing_toe_shift_nm: Nm,
+    /// Through-hole drill over the lead's largest cross-section, nm.
+    pub tht_drill_clearance_nm: Nm,
+    /// Through-hole land diameter over its drill (both sides), nm.
+    pub tht_land_extra_nm: Nm,
+    /// Copper kept between neighbouring through-hole lands, nm.
+    pub tht_land_gap_nm: Nm,
 }
 
 /// One complete set of design rules.
@@ -524,13 +552,12 @@ pub struct DesignRules {
 }
 
 /// The board shape's rules.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BoardRules {
-    /// How far, mm, the lines and arcs that stand for a free-form board
-    /// curve (spline, ellipse, conic) may stray from it: what fills,
-    /// checks, fabrication output and the 3D laminate read.
-    pub outline_fit: f64,
+    /// How far, nm, the lines and arcs that stand for a free-form board
+    /// curve (spline, ellipse, conic) may stray from it.
+    pub outline_fit_nm: Nm,
 }
 
 impl DesignRules {
@@ -540,135 +567,145 @@ impl DesignRules {
     pub fn unset() -> Self {
         Self {
             copper: CopperRules {
-                track_width_min: 0.0,
-                track_width_default: 0.0,
-                clearance: ClearanceMatrix::uniform(0.0, 0.0, 0.0, 0.0),
+                track_width_min_nm: Nm::ZERO,
+                track_width_default_nm: Nm::ZERO,
+                clearance: ClearanceMatrix::uniform_nm(Nm::ZERO, Nm::ZERO, Nm::ZERO, Nm::ZERO),
             },
             holes: HoleRules {
-                drill_min: 0.0,
-                via_annular_ring_min: 0.0,
-                pth_annular_ring_min: 0.0,
-                npth_annular_ring_min: 0.0,
+                drill_min_nm: Nm::ZERO,
+                via_annular_ring_min_nm: Nm::ZERO,
+                pth_annular_ring_min_nm: Nm::ZERO,
+                npth_annular_ring_min_nm: Nm::ZERO,
                 aspect_ratio_max: None,
-                via_drill_default: 0.0,
-                via_diameter_default: 0.0,
-                capped_drill_min: None,
-                capped_drill_max: None,
+                via_drill_default_nm: Nm::ZERO,
+                via_diameter_default_nm: Nm::ZERO,
+                capped_drill_min_nm: None,
+                capped_drill_max_nm: None,
             },
             mask: MaskRules {
-                expansion: 0.0,
-                web_min: 0.0,
-                tent_vias: false,
+                expansion_nm: Nm::ZERO,
+                web_min_nm: Nm::ZERO,
+                via_tenting: ViaTenting::None,
             },
             silkscreen: SilkscreenRules {
-                line_width_min: 0.0,
-                text_height_min: 0.0,
-                pad_clearance: 0.0,
-                edge_clearance: 0.0,
+                line_width_min_nm: Nm::ZERO,
+                text_height_min_nm: Nm::ZERO,
+                pad_clearance_nm: Nm::ZERO,
+                edge_clearance_nm: Nm::ZERO,
                 text_stroke_share: 0.0,
             },
-            paste: PasteRules { reduction: 0.0 },
-            courtyard: CourtyardRules { clearance: 0.0 },
+            paste: PasteRules {
+                reduction_nm: Nm::ZERO,
+            },
+            courtyard: CourtyardRules {
+                clearance_nm: Nm::ZERO,
+            },
             fill: FillRules {
-                clearance: 0.0,
-                width_min: 0.0,
+                clearance_nm: Nm::ZERO,
+                width_min_nm: Nm::ZERO,
                 thermal: ThermalRelief {
-                    spoke_width: 0.0,
+                    spoke_width_nm: Nm::ZERO,
                     spoke_count: 0,
-                    gap: 0.0,
-                    angle_deg: 0.0,
+                    gap_nm: Nm::ZERO,
+                    angle_mdeg: Angle::ZERO,
                 },
                 connection: PadConnection::Thermal,
-                island_area_min: 0.0,
-                thermal_angle_round: None,
+                island_area_min_um2: 0,
+                thermal_angle_round_mdeg: None,
             },
             land: LandRules {
-                gull_wing_width_extra: 0.0,
-                chip_gap_min: 0.0,
-                exposed_pad_clearance: 0.0,
-                gull_wing_toe_shift: 0.0,
-                tht_drill_clearance: 0.0,
-                tht_land_extra: 0.0,
-                tht_land_gap: 0.0,
+                gull_wing_width_extra_nm: Nm::ZERO,
+                chip_gap_min_nm: Nm::ZERO,
+                exposed_pad_clearance_nm: Nm::ZERO,
+                gull_wing_toe_shift_nm: Nm::ZERO,
+                tht_drill_clearance_nm: Nm::ZERO,
+                tht_land_extra_nm: Nm::ZERO,
+                tht_land_gap_nm: Nm::ZERO,
             },
             pair: PairRules {
                 gap_tolerance_share: 0.0,
-                gap_tolerance: 0.0,
+                gap_tolerance_nm: Nm::ZERO,
             },
             etch: EtchRules::default(),
-            board: BoardRules { outline_fit: 0.0 },
+            board: BoardRules {
+                outline_fit_nm: Nm::ZERO,
+            },
             assembly: AssemblyRules::default(),
             hdi: HdiRules::default(),
         }
     }
 }
 
-/// A test fixture, never in the product: the values Sparksmith's checks
-/// and land estimators used before rules were profile files (estimated,
-/// not a fabricator's qualification), kept so the tests measured against
-/// them still are. Production rules come from a profile file.
+/// A test fixture, never in the product.
 #[cfg(any(test, feature = "test-fixtures"))]
 impl Default for DesignRules {
     fn default() -> Self {
+        let nm = |um: i64| Nm::const_new(um * 1_000);
         Self {
             copper: CopperRules {
-                track_width_min: 0.05,
-                track_width_default: 0.3,
-                clearance: ClearanceMatrix::uniform(0.2, 0.25, 0.25, 0.3),
+                track_width_min_nm: nm(50),
+                track_width_default_nm: nm(300),
+                clearance: ClearanceMatrix::uniform_nm(nm(200), nm(250), nm(250), nm(300)),
             },
             holes: HoleRules {
-                drill_min: 0.1,
-                via_annular_ring_min: 0.1,
-                pth_annular_ring_min: 0.1,
-                npth_annular_ring_min: 0.0,
+                drill_min_nm: nm(100),
+                via_annular_ring_min_nm: nm(100),
+                pth_annular_ring_min_nm: nm(100),
+                npth_annular_ring_min_nm: Nm::ZERO,
                 aspect_ratio_max: None,
-                via_drill_default: 0.3,
-                via_diameter_default: 0.6,
-                capped_drill_min: None,
-                capped_drill_max: None,
+                via_drill_default_nm: nm(300),
+                via_diameter_default_nm: nm(600),
+                capped_drill_min_nm: None,
+                capped_drill_max_nm: None,
             },
             mask: MaskRules {
-                expansion: 0.05,
-                web_min: 0.1,
-                tent_vias: true,
+                expansion_nm: nm(50),
+                web_min_nm: nm(100),
+                via_tenting: ViaTenting::Both,
             },
             silkscreen: SilkscreenRules {
-                line_width_min: 0.1,
-                text_height_min: 0.6,
-                pad_clearance: 0.0,
-                edge_clearance: 0.0,
+                line_width_min_nm: nm(100),
+                text_height_min_nm: nm(600),
+                pad_clearance_nm: Nm::ZERO,
+                edge_clearance_nm: Nm::ZERO,
                 text_stroke_share: 1.0 / 7.0,
             },
-            paste: PasteRules { reduction: 0.0 },
-            courtyard: CourtyardRules { clearance: 0.0 },
+            paste: PasteRules {
+                reduction_nm: Nm::ZERO,
+            },
+            courtyard: CourtyardRules {
+                clearance_nm: Nm::ZERO,
+            },
             fill: FillRules {
-                clearance: 0.2,
-                width_min: 0.2,
+                clearance_nm: nm(200),
+                width_min_nm: nm(200),
                 thermal: ThermalRelief {
-                    spoke_width: 0.3,
+                    spoke_width_nm: nm(300),
                     spoke_count: 4,
-                    gap: 0.25,
-                    angle_deg: 45.0,
+                    gap_nm: nm(250),
+                    angle_mdeg: Angle::normalized(45_000),
                 },
                 connection: PadConnection::Thermal,
-                island_area_min: 0.0,
-                thermal_angle_round: None,
+                island_area_min_um2: 0,
+                thermal_angle_round_mdeg: None,
             },
             land: LandRules {
-                gull_wing_width_extra: 0.2,
-                chip_gap_min: 0.2,
-                exposed_pad_clearance: 0.2,
-                gull_wing_toe_shift: 0.1,
-                tht_drill_clearance: 0.3,
-                tht_land_extra: 0.6,
-                tht_land_gap: 0.25,
+                gull_wing_width_extra_nm: nm(200),
+                chip_gap_min_nm: nm(200),
+                exposed_pad_clearance_nm: nm(200),
+                gull_wing_toe_shift_nm: nm(100),
+                tht_drill_clearance_nm: nm(300),
+                tht_land_extra_nm: nm(600),
+                tht_land_gap_nm: nm(250),
             },
             pair: PairRules {
                 gap_tolerance_share: 0.1,
-                gap_tolerance: 0.02,
+                gap_tolerance_nm: nm(20),
             },
             etch: EtchRules::default(),
-            board: BoardRules { outline_fit: 0.01 },
+            board: BoardRules {
+                outline_fit_nm: nm(10),
+            },
             assembly: AssemblyRules::default(),
             hdi: HdiRules::default(),
         }
@@ -712,7 +749,7 @@ pub enum RuleKey {
     ViaDiameterDefault,
     MaskExpansion,
     MaskWebMin,
-    TentVias,
+    ViaTenting,
     SilkLineWidthMin,
     SilkTextHeightMin,
     SilkPadClearance,
@@ -759,12 +796,12 @@ pub enum RuleKey {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "value")]
 pub enum RuleValue {
-    /// Millimetres.
-    Length(f64),
-    /// Square millimetres.
-    Area(f64),
-    /// Degrees.
-    Angle(f64),
+    /// Nanometres.
+    Length(Nm),
+    /// Square micrometres (1 mm² = 1_000_000 µm²).
+    Area(u64),
+    /// Millidegrees (0–359,999).
+    Angle(Angle),
     /// A share, 0–1.
     Fraction(f64),
     /// A dimensionless ratio; `None` is not checked.
@@ -772,6 +809,7 @@ pub enum RuleValue {
     Count(u32),
     Flag(bool),
     Connection(PadConnection),
+    ViaTenting(ViaTenting),
 }
 
 impl RuleKey {
@@ -793,7 +831,7 @@ impl RuleKey {
             Self::ViaDiameterDefault,
             Self::MaskExpansion,
             Self::MaskWebMin,
-            Self::TentVias,
+            Self::ViaTenting,
             Self::SilkLineWidthMin,
             Self::SilkTextHeightMin,
             Self::SilkPadClearance,
@@ -901,15 +939,15 @@ impl RuleKey {
     /// unset.
     pub fn is_set(self, rules: &DesignRules) -> bool {
         match self {
-            Self::ThermalAngleRound => rules.fill.thermal_angle_round.is_some(),
+            Self::ThermalAngleRound => rules.fill.thermal_angle_round_mdeg.is_some(),
             Self::FiducialCountMin => rules.assembly.fiducial_count_min.is_some(),
             Self::FiducialsAsymmetric => rules.assembly.fiducials_asymmetric.is_some(),
-            Self::CappedDrillMin => rules.holes.capped_drill_min.is_some(),
-            Self::CappedDrillMax => rules.holes.capped_drill_max.is_some(),
+            Self::CappedDrillMin => rules.holes.capped_drill_min_nm.is_some(),
+            Self::CappedDrillMax => rules.holes.capped_drill_max_nm.is_some(),
             Self::AllowBlindBuriedVias => rules.hdi.allow_blind_buried_vias,
             Self::AllowMicrovias => rules.hdi.allow_microvias,
-            Self::MicroviaDrillMin => rules.hdi.microvia_drill_min.is_some(),
-            Self::MicroviaDiameterMin => rules.hdi.microvia_diameter_min.is_some(),
+            Self::MicroviaDrillMin => rules.hdi.microvia_drill_min_nm.is_some(),
+            Self::MicroviaDiameterMin => rules.hdi.microvia_diameter_min_nm.is_some(),
             Self::MicroviaMaxStackedLevels => rules.hdi.microvia_max_stacked_levels.is_some(),
             Self::ViaMaxAspectRatio => rules.hdi.via_max_aspect_ratio.is_some(),
             _ => true,
@@ -957,7 +995,7 @@ impl RuleKey {
             | Self::MicroviaDiameterMin
             | Self::MicroviaMaxStackedLevels
             | Self::ViaMaxAspectRatio => RuleGroup::HolesAndVias,
-            Self::MaskExpansion | Self::MaskWebMin | Self::TentVias => RuleGroup::Mask,
+            Self::MaskExpansion | Self::MaskWebMin | Self::ViaTenting => RuleGroup::Mask,
             Self::SilkLineWidthMin
             | Self::SilkTextHeightMin
             | Self::SilkPadClearance
@@ -1012,7 +1050,7 @@ impl RuleKey {
                 Self::ViaMaxAspectRatio => "max HDI via aspect ratio",
                 Self::MaskExpansion => "mask expansion",
                 Self::MaskWebMin => "min mask web",
-                Self::TentVias => "tent vias",
+                Self::ViaTenting => "via tenting",
                 Self::SilkLineWidthMin => "min silkscreen width",
                 Self::SilkTextHeightMin => "min silkscreen text height",
                 Self::SilkPadClearance => "silkscreen to pad clearance",
@@ -1053,60 +1091,62 @@ impl RuleKey {
     pub fn get(self, rules: &DesignRules) -> RuleValue {
         use RuleValue::*;
         match self {
-            Self::TrackWidthMin => Length(rules.copper.track_width_min),
-            Self::TrackWidthDefault => Length(rules.copper.track_width_default),
-            Self::Clearance { a, b } => Length(rules.copper.clearance.get(a, b)),
-            Self::DrillMin => Length(rules.holes.drill_min),
-            Self::ViaAnnularRingMin => Length(rules.holes.via_annular_ring_min),
-            Self::PthAnnularRingMin => Length(rules.holes.pth_annular_ring_min),
-            Self::NpthAnnularRingMin => Length(rules.holes.npth_annular_ring_min),
+            Self::TrackWidthMin => Length(rules.copper.track_width_min_nm),
+            Self::TrackWidthDefault => Length(rules.copper.track_width_default_nm),
+            Self::Clearance { a, b } => Length(rules.copper.clearance.get_nm(a, b)),
+            Self::DrillMin => Length(rules.holes.drill_min_nm),
+            Self::ViaAnnularRingMin => Length(rules.holes.via_annular_ring_min_nm),
+            Self::PthAnnularRingMin => Length(rules.holes.pth_annular_ring_min_nm),
+            Self::NpthAnnularRingMin => Length(rules.holes.npth_annular_ring_min_nm),
             Self::AspectRatioMax => Ratio(rules.holes.aspect_ratio_max),
-            Self::ViaDrillDefault => Length(rules.holes.via_drill_default),
-            Self::ViaDiameterDefault => Length(rules.holes.via_diameter_default),
-            Self::MaskExpansion => Length(rules.mask.expansion),
-            Self::MaskWebMin => Length(rules.mask.web_min),
-            Self::TentVias => Flag(rules.mask.tent_vias),
-            Self::SilkLineWidthMin => Length(rules.silkscreen.line_width_min),
-            Self::SilkTextHeightMin => Length(rules.silkscreen.text_height_min),
-            Self::SilkPadClearance => Length(rules.silkscreen.pad_clearance),
-            Self::PasteReduction => Length(rules.paste.reduction),
-            Self::CourtyardClearance => Length(rules.courtyard.clearance),
-            Self::FillClearance => Length(rules.fill.clearance),
-            Self::FillWidthMin => Length(rules.fill.width_min),
-            Self::ThermalSpokeWidth => Length(rules.fill.thermal.spoke_width),
+            Self::ViaDrillDefault => Length(rules.holes.via_drill_default_nm),
+            Self::ViaDiameterDefault => Length(rules.holes.via_diameter_default_nm),
+            Self::MaskExpansion => Length(rules.mask.expansion_nm),
+            Self::MaskWebMin => Length(rules.mask.web_min_nm),
+            Self::ViaTenting => RuleValue::ViaTenting(rules.mask.via_tenting),
+            Self::SilkLineWidthMin => Length(rules.silkscreen.line_width_min_nm),
+            Self::SilkTextHeightMin => Length(rules.silkscreen.text_height_min_nm),
+            Self::SilkPadClearance => Length(rules.silkscreen.pad_clearance_nm),
+            Self::PasteReduction => Length(rules.paste.reduction_nm),
+            Self::CourtyardClearance => Length(rules.courtyard.clearance_nm),
+            Self::FillClearance => Length(rules.fill.clearance_nm),
+            Self::FillWidthMin => Length(rules.fill.width_min_nm),
+            Self::ThermalSpokeWidth => Length(rules.fill.thermal.spoke_width_nm),
             Self::ThermalSpokeCount => Count(rules.fill.thermal.spoke_count),
-            Self::ThermalGap => Length(rules.fill.thermal.gap),
-            Self::ThermalAngle => Angle(rules.fill.thermal.angle_deg),
+            Self::ThermalGap => Length(rules.fill.thermal.gap_nm),
+            Self::ThermalAngle => Angle(rules.fill.thermal.angle_mdeg),
             Self::ThermalAngleRound => Angle(
                 rules
                     .fill
-                    .thermal_angle_round
-                    .unwrap_or(rules.fill.thermal.angle_deg),
+                    .thermal_angle_round_mdeg
+                    .unwrap_or(rules.fill.thermal.angle_mdeg),
             ),
             Self::FillConnection => Connection(rules.fill.connection),
-            Self::IslandAreaMin => Area(rules.fill.island_area_min),
-            Self::GullWingWidthExtra => Length(rules.land.gull_wing_width_extra),
-            Self::ChipGapMin => Length(rules.land.chip_gap_min),
-            Self::ExposedPadClearance => Length(rules.land.exposed_pad_clearance),
-            Self::SilkEdgeClearance => Length(rules.silkscreen.edge_clearance),
-            Self::GullWingToeShift => Length(rules.land.gull_wing_toe_shift),
-            Self::ThtDrillClearance => Length(rules.land.tht_drill_clearance),
-            Self::ThtLandExtra => Length(rules.land.tht_land_extra),
-            Self::ThtLandGap => Length(rules.land.tht_land_gap),
-            Self::CopperAngleMin => Angle(rules.etch.copper_angle_min),
-            Self::SliverWidthMin => Length(rules.etch.sliver_width_min),
-            Self::BoardOutlineFit => Length(rules.board.outline_fit),
+            Self::IslandAreaMin => Area(rules.fill.island_area_min_um2),
+            Self::GullWingWidthExtra => Length(rules.land.gull_wing_width_extra_nm),
+            Self::ChipGapMin => Length(rules.land.chip_gap_min_nm),
+            Self::ExposedPadClearance => Length(rules.land.exposed_pad_clearance_nm),
+            Self::SilkEdgeClearance => Length(rules.silkscreen.edge_clearance_nm),
+            Self::GullWingToeShift => Length(rules.land.gull_wing_toe_shift_nm),
+            Self::ThtDrillClearance => Length(rules.land.tht_drill_clearance_nm),
+            Self::ThtLandExtra => Length(rules.land.tht_land_extra_nm),
+            Self::ThtLandGap => Length(rules.land.tht_land_gap_nm),
+            Self::CopperAngleMin => Angle(rules.etch.copper_angle_min_mdeg),
+            Self::SliverWidthMin => Length(rules.etch.sliver_width_min_nm),
+            Self::BoardOutlineFit => Length(rules.board.outline_fit_nm),
             Self::SilkTextStrokeShare => Fraction(rules.silkscreen.text_stroke_share),
-            Self::PairGapTolerance => Length(rules.pair.gap_tolerance),
+            Self::PairGapTolerance => Length(rules.pair.gap_tolerance_nm),
             Self::PairGapToleranceShare => Fraction(rules.pair.gap_tolerance_share),
             Self::FiducialCountMin => Count(rules.assembly.fiducial_count_min.unwrap_or(0)),
             Self::FiducialsAsymmetric => Flag(rules.assembly.fiducials_asymmetric.unwrap_or(false)),
-            Self::CappedDrillMin => Length(rules.holes.capped_drill_min.unwrap_or(0.0)),
-            Self::CappedDrillMax => Length(rules.holes.capped_drill_max.unwrap_or(0.0)),
+            Self::CappedDrillMin => Length(rules.holes.capped_drill_min_nm.unwrap_or(Nm::ZERO)),
+            Self::CappedDrillMax => Length(rules.holes.capped_drill_max_nm.unwrap_or(Nm::ZERO)),
             Self::AllowBlindBuriedVias => Flag(rules.hdi.allow_blind_buried_vias),
             Self::AllowMicrovias => Flag(rules.hdi.allow_microvias),
-            Self::MicroviaDrillMin => Length(rules.hdi.microvia_drill_min.unwrap_or(0.0)),
-            Self::MicroviaDiameterMin => Length(rules.hdi.microvia_diameter_min.unwrap_or(0.0)),
+            Self::MicroviaDrillMin => Length(rules.hdi.microvia_drill_min_nm.unwrap_or(Nm::ZERO)),
+            Self::MicroviaDiameterMin => {
+                Length(rules.hdi.microvia_diameter_min_nm.unwrap_or(Nm::ZERO))
+            }
             Self::MicroviaMaxStackedLevels => Count(rules.hdi.max_stacked_levels()),
             Self::ViaMaxAspectRatio => Ratio(rules.hdi.via_max_aspect_ratio),
         }
@@ -1122,59 +1162,61 @@ impl RuleKey {
             )))
         };
         let length = |v: RuleValue| match v {
-            Length(mm) => Some(mm),
+            Length(nm) => Some(nm),
             _ => None,
         };
-        let slot: &mut f64 = match self {
-            Self::TrackWidthMin => &mut rules.copper.track_width_min,
-            Self::TrackWidthDefault => &mut rules.copper.track_width_default,
+        let slot: &mut Nm = match self {
+            Self::TrackWidthMin => &mut rules.copper.track_width_min_nm,
+            Self::TrackWidthDefault => &mut rules.copper.track_width_default_nm,
             Self::Clearance { a, b } => {
-                let Some(mm) = length(value) else {
+                let Some(nm) = length(value) else {
                     return wrong();
                 };
-                rules.copper.clearance.set(a, b, mm);
+                rules.copper.clearance.set_nm(a, b, nm);
                 return Ok(());
             }
-            Self::DrillMin => &mut rules.holes.drill_min,
-            Self::ViaAnnularRingMin => &mut rules.holes.via_annular_ring_min,
-            Self::PthAnnularRingMin => &mut rules.holes.pth_annular_ring_min,
-            Self::NpthAnnularRingMin => &mut rules.holes.npth_annular_ring_min,
+            Self::DrillMin => &mut rules.holes.drill_min_nm,
+            Self::ViaAnnularRingMin => &mut rules.holes.via_annular_ring_min_nm,
+            Self::PthAnnularRingMin => &mut rules.holes.pth_annular_ring_min_nm,
+            Self::NpthAnnularRingMin => &mut rules.holes.npth_annular_ring_min_nm,
             Self::AspectRatioMax => {
                 let Ratio(r) = value else { return wrong() };
                 rules.holes.aspect_ratio_max = r;
                 return Ok(());
             }
-            Self::ViaDrillDefault => &mut rules.holes.via_drill_default,
-            Self::ViaDiameterDefault => &mut rules.holes.via_diameter_default,
-            Self::MaskExpansion => &mut rules.mask.expansion,
-            Self::MaskWebMin => &mut rules.mask.web_min,
-            Self::TentVias => {
-                let Flag(f) = value else { return wrong() };
-                rules.mask.tent_vias = f;
+            Self::ViaDrillDefault => &mut rules.holes.via_drill_default_nm,
+            Self::ViaDiameterDefault => &mut rules.holes.via_diameter_default_nm,
+            Self::MaskExpansion => &mut rules.mask.expansion_nm,
+            Self::MaskWebMin => &mut rules.mask.web_min_nm,
+            Self::ViaTenting => {
+                let RuleValue::ViaTenting(t) = value else {
+                    return wrong();
+                };
+                rules.mask.via_tenting = t;
                 return Ok(());
             }
-            Self::SilkLineWidthMin => &mut rules.silkscreen.line_width_min,
-            Self::SilkTextHeightMin => &mut rules.silkscreen.text_height_min,
-            Self::SilkPadClearance => &mut rules.silkscreen.pad_clearance,
-            Self::PasteReduction => &mut rules.paste.reduction,
-            Self::CourtyardClearance => &mut rules.courtyard.clearance,
-            Self::FillClearance => &mut rules.fill.clearance,
-            Self::FillWidthMin => &mut rules.fill.width_min,
-            Self::ThermalSpokeWidth => &mut rules.fill.thermal.spoke_width,
+            Self::SilkLineWidthMin => &mut rules.silkscreen.line_width_min_nm,
+            Self::SilkTextHeightMin => &mut rules.silkscreen.text_height_min_nm,
+            Self::SilkPadClearance => &mut rules.silkscreen.pad_clearance_nm,
+            Self::PasteReduction => &mut rules.paste.reduction_nm,
+            Self::CourtyardClearance => &mut rules.courtyard.clearance_nm,
+            Self::FillClearance => &mut rules.fill.clearance_nm,
+            Self::FillWidthMin => &mut rules.fill.width_min_nm,
+            Self::ThermalSpokeWidth => &mut rules.fill.thermal.spoke_width_nm,
             Self::ThermalSpokeCount => {
                 let Count(n) = value else { return wrong() };
                 rules.fill.thermal.spoke_count = n;
                 return Ok(());
             }
-            Self::ThermalGap => &mut rules.fill.thermal.gap,
+            Self::ThermalGap => &mut rules.fill.thermal.gap_nm,
             Self::ThermalAngle => {
-                let Angle(deg) = value else { return wrong() };
-                rules.fill.thermal.angle_deg = deg;
+                let Angle(a) = value else { return wrong() };
+                rules.fill.thermal.angle_mdeg = a;
                 return Ok(());
             }
             Self::ThermalAngleRound => {
-                let Angle(deg) = value else { return wrong() };
-                rules.fill.thermal_angle_round = Some(deg);
+                let Angle(a) = value else { return wrong() };
+                rules.fill.thermal_angle_round_mdeg = Some(a);
                 return Ok(());
             }
             Self::FillConnection => {
@@ -1184,30 +1226,30 @@ impl RuleKey {
             }
             Self::IslandAreaMin => {
                 let Area(a) = value else { return wrong() };
-                rules.fill.island_area_min = a;
+                rules.fill.island_area_min_um2 = a;
                 return Ok(());
             }
-            Self::GullWingWidthExtra => &mut rules.land.gull_wing_width_extra,
-            Self::ChipGapMin => &mut rules.land.chip_gap_min,
-            Self::ExposedPadClearance => &mut rules.land.exposed_pad_clearance,
-            Self::SilkEdgeClearance => &mut rules.silkscreen.edge_clearance,
-            Self::GullWingToeShift => &mut rules.land.gull_wing_toe_shift,
-            Self::ThtDrillClearance => &mut rules.land.tht_drill_clearance,
-            Self::ThtLandExtra => &mut rules.land.tht_land_extra,
-            Self::ThtLandGap => &mut rules.land.tht_land_gap,
+            Self::GullWingWidthExtra => &mut rules.land.gull_wing_width_extra_nm,
+            Self::ChipGapMin => &mut rules.land.chip_gap_min_nm,
+            Self::ExposedPadClearance => &mut rules.land.exposed_pad_clearance_nm,
+            Self::SilkEdgeClearance => &mut rules.silkscreen.edge_clearance_nm,
+            Self::GullWingToeShift => &mut rules.land.gull_wing_toe_shift_nm,
+            Self::ThtDrillClearance => &mut rules.land.tht_drill_clearance_nm,
+            Self::ThtLandExtra => &mut rules.land.tht_land_extra_nm,
+            Self::ThtLandGap => &mut rules.land.tht_land_gap_nm,
             Self::CopperAngleMin => {
-                let Angle(deg) = value else { return wrong() };
-                rules.etch.copper_angle_min = deg;
+                let Angle(a) = value else { return wrong() };
+                rules.etch.copper_angle_min_mdeg = a;
                 return Ok(());
             }
-            Self::SliverWidthMin => &mut rules.etch.sliver_width_min,
-            Self::BoardOutlineFit => &mut rules.board.outline_fit,
+            Self::SliverWidthMin => &mut rules.etch.sliver_width_min_nm,
+            Self::BoardOutlineFit => &mut rules.board.outline_fit_nm,
             Self::SilkTextStrokeShare => {
                 let Fraction(f) = value else { return wrong() };
                 rules.silkscreen.text_stroke_share = f;
                 return Ok(());
             }
-            Self::PairGapTolerance => &mut rules.pair.gap_tolerance,
+            Self::PairGapTolerance => &mut rules.pair.gap_tolerance_nm,
             Self::PairGapToleranceShare => {
                 let Fraction(f) = value else { return wrong() };
                 rules.pair.gap_tolerance_share = f;
@@ -1223,8 +1265,8 @@ impl RuleKey {
                 rules.assembly.fiducials_asymmetric = Some(f);
                 return Ok(());
             }
-            Self::CappedDrillMin => rules.holes.capped_drill_min.insert(0.0),
-            Self::CappedDrillMax => rules.holes.capped_drill_max.insert(0.0),
+            Self::CappedDrillMin => rules.holes.capped_drill_min_nm.insert(Nm::ZERO),
+            Self::CappedDrillMax => rules.holes.capped_drill_max_nm.insert(Nm::ZERO),
             Self::AllowBlindBuriedVias => {
                 let Flag(f) = value else { return wrong() };
                 rules.hdi.allow_blind_buried_vias = f;
@@ -1235,8 +1277,8 @@ impl RuleKey {
                 rules.hdi.allow_microvias = f;
                 return Ok(());
             }
-            Self::MicroviaDrillMin => rules.hdi.microvia_drill_min.insert(0.0),
-            Self::MicroviaDiameterMin => rules.hdi.microvia_diameter_min.insert(0.0),
+            Self::MicroviaDrillMin => rules.hdi.microvia_drill_min_nm.insert(Nm::ZERO),
+            Self::MicroviaDiameterMin => rules.hdi.microvia_diameter_min_nm.insert(Nm::ZERO),
             Self::MicroviaMaxStackedLevels => {
                 let Count(n) = value else { return wrong() };
                 rules.hdi.microvia_max_stacked_levels = Some(n);
@@ -1248,46 +1290,38 @@ impl RuleKey {
                 return Ok(());
             }
         };
-        let Some(mm) = length(value) else {
+        let Some(nm) = length(value) else {
             return wrong();
         };
-        *slot = mm;
+        *slot = nm;
         Ok(())
     }
 }
 
-fn length_ok(mm: f64) -> bool {
-    mm.is_finite() && (0.0..=MAX_RULE_MM).contains(&mm)
+fn length_ok_nm(nm: Nm) -> bool {
+    nm >= Nm::ZERO && nm <= MAX_RULE_NM
 }
 
 impl DesignRules {
     /// Bounds of every value and the cross-field relations a fabricator
-    /// could not build otherwise. Lengths 0–25 mm; areas 0–10⁶ mm²;
-    /// angles ±360° (the copper angle 0–180°); track, fill, spoke and silkscreen widths, silkscreen
-    /// text height, drills and the default via positive; the default track
-    /// width at least the minimum; the default via drill at least the
-    /// minimum drill and its diameter covering the drill plus two minimum
-    /// rings; spokes 1–8; aspect ratio 1–50 or unchecked; mask expansion
-    /// −1 mm to 25 mm (negative shrinks the opening); the board outline fit
-    /// 0.001–1 mm ([`OUTLINE_FIT_RANGE_MM`]). The error names the
-    /// rule (`rules.bounds: min drill is out of range`).
+    /// could not build otherwise.
     pub fn validate(&self) -> Result<()> {
         let bad = |what: &str| Err(Error::Invalid(format!("rules.bounds: {what}")));
         for key in RuleKey::all() {
             let ok = match key.get(self) {
-                RuleValue::Length(mm) if key == RuleKey::MaskExpansion => {
-                    mm.is_finite() && (-1.0..=MAX_RULE_MM).contains(&mm)
+                RuleValue::Length(nm) if key == RuleKey::MaskExpansion => {
+                    (-1_000_000..=MAX_RULE_NM.get()).contains(&nm.get())
                 }
-                RuleValue::Length(mm) if key == RuleKey::BoardOutlineFit => {
-                    OUTLINE_FIT_RANGE_MM.contains(&mm)
+                RuleValue::Length(nm) if key == RuleKey::BoardOutlineFit => {
+                    OUTLINE_FIT_RANGE_NM.contains(&nm.get())
                 }
-                RuleValue::Length(mm) => length_ok(mm),
-                RuleValue::Area(a) => a.is_finite() && (0.0..=1.0e6).contains(&a),
+                RuleValue::Length(nm) => length_ok_nm(nm),
+                RuleValue::Area(um2) => um2 <= MAX_AREA_UM2,
                 RuleValue::Fraction(f) => f.is_finite() && (0.0..=1.0).contains(&f),
-                RuleValue::Angle(d) if key == RuleKey::CopperAngleMin => {
-                    d.is_finite() && (0.0..=180.0).contains(&d)
+                RuleValue::Angle(a) if key == RuleKey::CopperAngleMin => {
+                    (0..=180_000).contains(&a.millidegrees())
                 }
-                RuleValue::Angle(d) => d.is_finite() && (-360.0..=360.0).contains(&d),
+                RuleValue::Angle(_) => true,
                 RuleValue::Ratio(r) if key == RuleKey::ViaMaxAspectRatio => {
                     r.is_none_or(|r| r.is_finite() && (0.25..=50.0).contains(&r))
                 }
@@ -1297,7 +1331,7 @@ impl DesignRules {
                     (1..=8).contains(&n)
                 }
                 RuleValue::Count(n) => key != RuleKey::ThermalSpokeCount || (1..=8).contains(&n),
-                RuleValue::Flag(_) | RuleValue::Connection(_) => true,
+                RuleValue::Flag(_) | RuleValue::Connection(_) | RuleValue::ViaTenting(_) => true,
             };
             if !ok {
                 return bad(&format!("{} is out of range", key.label()));
@@ -1309,24 +1343,29 @@ impl DesignRules {
         let c = &self.copper;
         let h = &self.holes;
         let positive = [
-            (RuleKey::TrackWidthMin, c.track_width_min),
-            (RuleKey::DrillMin, h.drill_min),
-            (RuleKey::ViaDrillDefault, h.via_drill_default),
-            (RuleKey::FillWidthMin, self.fill.width_min),
-            (RuleKey::ThermalSpokeWidth, self.fill.thermal.spoke_width),
-            (RuleKey::SilkLineWidthMin, self.silkscreen.line_width_min),
-            (RuleKey::SilkTextHeightMin, self.silkscreen.text_height_min),
+            (RuleKey::TrackWidthMin, c.track_width_min_nm),
+            (RuleKey::DrillMin, h.drill_min_nm),
+            (RuleKey::ViaDrillDefault, h.via_drill_default_nm),
+            (RuleKey::FillWidthMin, self.fill.width_min_nm),
+            (RuleKey::ThermalSpokeWidth, self.fill.thermal.spoke_width_nm),
+            (RuleKey::SilkLineWidthMin, self.silkscreen.line_width_min_nm),
+            (
+                RuleKey::SilkTextHeightMin,
+                self.silkscreen.text_height_min_nm,
+            ),
         ];
-        if let Some((key, _)) = positive.iter().find(|(_, v)| *v <= 0.0) {
+        if let Some((key, _)) = positive.iter().find(|(_, v)| *v <= Nm::ZERO) {
             return bad(&format!("{} must be positive", key.label()));
         }
-        if c.track_width_default < c.track_width_min {
+        if c.track_width_default_nm < c.track_width_min_nm {
             return bad("the default track width is below the minimum");
         }
-        if h.via_drill_default < h.drill_min {
+        if h.via_drill_default_nm < h.drill_min_nm {
             return bad("the default via drill is below the minimum drill");
         }
-        if h.via_diameter_default + 1e-9 < h.via_drill_default + 2.0 * h.via_annular_ring_min {
+        if h.via_diameter_default_nm.get()
+            < h.via_drill_default_nm.get() + 2 * h.via_annular_ring_min_nm.get()
+        {
             return bad("the default via diameter leaves less than the minimum annular ring");
         }
         Ok(())
@@ -1515,8 +1554,8 @@ impl ProjectRules {
             // each keeps its source, so the result is the same whatever the
             // checks were set to.
             for (key, zero) in [
-                (RuleKey::CopperAngleMin, RuleValue::Angle(0.0)),
-                (RuleKey::SliverWidthMin, RuleValue::Length(0.0)),
+                (RuleKey::CopperAngleMin, RuleValue::Angle(Angle::ZERO)),
+                (RuleKey::SliverWidthMin, RuleValue::Length(Nm::ZERO)),
             ] {
                 let source = p.active(key).map(|(_, s)| s.to_owned()).unwrap_or_default();
                 let _ = p.set(key, RuleEntry::value(zero, &source));
@@ -1613,9 +1652,9 @@ impl ProjectRules {
             && copper(b.object)
             && let (Some(ca), Some(cb)) = (a.class, b.class)
             && let Some(pair) = self.class_clearances.iter().find(|p| p.is(ca, cb))
-            && pair.mm > best
+            && pair.mm() > best
         {
-            best = pair.mm;
+            best = pair.mm();
         }
         best
     }
@@ -1655,11 +1694,11 @@ impl ProjectRules {
             && copper(b.object)
             && let (Some(ca), Some(cb)) = (a.class, b.class)
             && let Some(pair) = self.class_clearances.iter().find(|p| p.is(ca, cb))
-            && pair.mm > best.value
+            && pair.mm() > best.value
         {
             let name = |c| self.class(c).map_or_else(String::new, |c| c.name.clone());
             best = Resolved {
-                value: pair.mm,
+                value: pair.mm(),
                 source: RuleSource::ClassPair {
                     a: name(ca),
                     b: name(cb),
@@ -1669,34 +1708,34 @@ impl ProjectRules {
         best
     }
 
-    /// The Route tool's width for a net of `class`.
+    /// The Route tool's width for a net of `class`, in mm.
     pub fn track_width(&self, class: Option<NetClassId>) -> Resolved<f64> {
         match class.and_then(|c| self.class(c)) {
-            Some(c) if c.track_width.is_some() => Resolved {
-                value: c.track_width.unwrap_or_default(),
+            Some(c) if c.track_width_nm.is_some() => Resolved {
+                value: c.track_width_nm.unwrap_or(Nm::ZERO).to_mm_f64(),
                 source: RuleSource::NetClass {
                     class: c.name.clone(),
                 },
             },
             _ => Resolved {
-                value: self.effective().copper.track_width_default,
+                value: self.effective().copper.track_width_default_nm.to_mm_f64(),
                 source: self.source_of(RuleKey::TrackWidthDefault),
             },
         }
     }
 
-    /// The default via (drill, diameter) for a net of `class`.
+    /// The default via (drill, diameter) in mm for a net of `class`.
     pub fn via_size(&self, class: Option<NetClassId>) -> Resolved<(f64, f64)> {
         let rules = self.effective();
         let base = (
-            rules.holes.via_drill_default,
-            rules.holes.via_diameter_default,
+            rules.holes.via_drill_default_nm.to_mm_f64(),
+            rules.holes.via_diameter_default_nm.to_mm_f64(),
         );
         match class.and_then(|c| self.class(c)) {
-            Some(c) if c.via_drill.is_some() || c.via_diameter.is_some() => Resolved {
+            Some(c) if c.via_drill_nm.is_some() || c.via_diameter_nm.is_some() => Resolved {
                 value: (
-                    c.via_drill.unwrap_or(base.0),
-                    c.via_diameter.unwrap_or(base.1),
+                    c.via_drill_nm.map_or(base.0, Nm::to_mm_f64),
+                    c.via_diameter_nm.map_or(base.1, Nm::to_mm_f64),
                 ),
                 source: RuleSource::NetClass {
                     class: c.name.clone(),
@@ -1886,7 +1925,7 @@ pub enum RulesCommand {
     SetClassClearance {
         a: NetClassId,
         b: NetClassId,
-        mm: Option<f64>,
+        nm: Option<Nm>,
         #[serde(default)]
         isolation: bool,
     },
@@ -1933,7 +1972,7 @@ impl RulesCommand {
 
 // A new command chooses its permission class here.
 declare_entries!(RulesCommand in rules {
-    SetTieCurrent "rules.set_tie_current" Edit "Set the tie current rating" [since(2, 7)],
+    SetTieCurrent "rules.set_tie_current" Edit "Set the tie current rating",
     SetProfile "rules.set_fab_profile" Edit "Set the fab profile",
     SetOptions "rules.set_fab_options" Edit "Choose fab profile options",
     SetOverride "rules.set_override" Edit "Override a rule",
@@ -1945,13 +1984,13 @@ declare_entries!(RulesCommand in rules {
     AssignNets "net_class.assign" Edit "Assign nets to a class",
     SetPatterns "net_class.set_patterns" Edit "Set net class patterns",
     SetClassClearance "net_class.set_clearance" Edit "Set a class-to-class clearance",
-    AddDiffPair "diff_pair.add" Edit "Add a differential pair" [in layout, since(2, 9), returns(diff_pair_added)],
-    EditDiffPair "diff_pair.edit" Edit "Edit a differential pair" [in layout, since(2, 9)],
+    AddDiffPair "diff_pair.add" Edit "Add a differential pair" [in layout, returns(diff_pair_added)],
+    EditDiffPair "diff_pair.edit" Edit "Edit a differential pair" [in layout],
     DeleteDiffPair "diff_pair.delete" Edit "Delete a differential pair" [in layout],
     AddLengthGroup "length_group.add" Edit "Add a length group" [in layout, returns(length_group_added)],
     EditLengthGroup "length_group.edit" Edit "Edit a length group" [in layout],
     DeleteLengthGroup "length_group.delete" Edit "Delete a length group" [in layout],
-    SetNetProfile "rules.set_net_profile" Edit "Set a net's confirmed electrical profile" [since(4, 3)],
+    SetNetProfile "rules.set_net_profile" Edit "Set a net's confirmed electrical profile",
 });
 
 /// Apply one rules command. On failure `rules` is unchanged. Net
@@ -2343,10 +2382,10 @@ pub struct ProfileImpact {
     /// The choices the switch names (`options`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chosen_choices: Vec<ChoiceNote>,
-    /// The outer copper foil change the choices order (µm, top foil
+    /// The outer copper foil change the choices order (nm, top foil
     /// before → after): the stackup follows the copper weight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outer_copper_um: Option<(f64, f64)>,
+    pub outer_copper_nm: Option<(Nm, Nm)>,
     /// Why `rules.set_fab_profile` would refuse this switch; `None` when it
     /// would succeed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2450,7 +2489,7 @@ pub fn rule_changes(rules: &ProjectRules, candidate: &ProjectRules) -> ProfileIm
         kept_choices: Vec::new(),
         reset_choices: Vec::new(),
         chosen_choices: Vec::new(),
-        outer_copper_um: None,
+        outer_copper_nm: None,
         refusal: None,
     }
 }

@@ -6,7 +6,8 @@
 //! jumps back to earlier states (the paths that check again in full).
 use super::*;
 use crate::layout::CopperGraph;
-use crate::model::CopperLayer;
+use crate::model::{CopperLayer, ViaTenting};
+use crate::tests::support::{nm, pt};
 
 type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -38,7 +39,7 @@ impl Rng {
 /// One random edit of `project`, and whether it touched only tracks and
 /// vias.
 fn edit(rng: &mut Rng, project: &mut Project) -> bool {
-    let [w, h] = project.board_size;
+    let [w, h] = project.board_size_mm();
     let nets: Vec<crate::ids::Id> = project.nets.iter().map(|n| n.id).collect();
     let layers = project.stackup.layers();
     let net = |rng: &mut Rng| nets.get(rng.below(nets.len())).copied();
@@ -54,22 +55,27 @@ fn edit(rng: &mut Rng, project: &mut Project) -> bool {
         0 if vias > 0 => {
             let k = rng.below(vias);
             if let Some(v) = project.vias.get_mut(k) {
-                v.position = nudge(rng, v.position);
+                v.position = pt(nudge(rng, v.position_mm()));
             }
             true
         }
         1 if vias > 0 => {
             let k = rng.below(vias);
             if let Some(v) = project.vias.get_mut(k) {
-                v.tented = !v.tented;
+                v.tenting = if v.tenting.is_none() {
+                    ViaTenting::Both
+                } else {
+                    ViaTenting::None
+                };
             }
             true
         }
         2 if vias > 0 => {
             let k = rng.below(vias);
             if let Some(v) = project.vias.get_mut(k) {
-                v.drill = rng.range(0.1, 0.5);
-                v.diameter = v.drill + rng.range(0.05, 0.6);
+                let drill = rng.range(0.1, 0.5);
+                v.drill_nm = nm(drill);
+                v.diameter_nm = nm(drill + rng.range(0.05, 0.6));
             }
             true
         }
@@ -85,11 +91,13 @@ fn edit(rng: &mut Rng, project: &mut Project) -> bool {
             let k = rng.below(tracks);
             if let Some(t) = project.tracks.get_mut(k) {
                 if rng.below(2) == 0 {
-                    t.end = nudge(rng, t.end);
+                    t.end = pt(nudge(rng, t.end_mm()));
                 } else {
                     let d = [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)];
-                    t.start = nudge(rng, [t.start[0] + d[0], t.start[1] + d[1]]);
-                    t.end = nudge(rng, [t.end[0] + d[0], t.end[1] + d[1]]);
+                    let s = t.start_mm();
+                    let e = t.end_mm();
+                    t.start = pt(nudge(rng, [s[0] + d[0], s[1] + d[1]]));
+                    t.end = pt(nudge(rng, [e[0] + d[0], e[1] + d[1]]));
                 }
             }
             true
@@ -97,7 +105,7 @@ fn edit(rng: &mut Rng, project: &mut Project) -> bool {
         5 if tracks > 0 => {
             let k = rng.below(tracks);
             if let Some(t) = project.tracks.get_mut(k) {
-                t.width = rng.range(0.05, 1.2);
+                t.width_nm = nm(rng.range(0.05, 1.2));
             }
             true
         }
@@ -132,8 +140,8 @@ fn edit(rng: &mut Rng, project: &mut Project) -> bool {
             if let Some(mut t) = project.tracks.get(k).cloned() {
                 t.id = project.next_id;
                 project.next_id += 1;
-                t.start = nudge(rng, t.start);
-                t.end = nudge(rng, t.end);
+                t.start = pt(nudge(rng, t.start_mm()));
+                t.end = pt(nudge(rng, t.end_mm()));
                 project.tracks.push(t);
             }
             true
@@ -143,7 +151,7 @@ fn edit(rng: &mut Rng, project: &mut Project) -> bool {
             if let Some(mut v) = project.vias.get(k).cloned() {
                 v.id = project.next_id;
                 project.next_id += 1;
-                v.position = nudge(rng, v.position);
+                v.position = pt(nudge(rng, v.position_mm()));
                 project.vias.push(v);
             }
             true
@@ -151,7 +159,7 @@ fn edit(rng: &mut Rng, project: &mut Project) -> bool {
         12 if !project.placements.is_empty() => {
             let k = rng.below(project.placements.len());
             if let Some(p) = project.placements.get_mut(k) {
-                p.position = nudge(rng, p.position);
+                p.position = pt(nudge(rng, p.position_mm()));
             }
             false
         }
@@ -169,7 +177,7 @@ fn edit(rng: &mut Rng, project: &mut Project) -> bool {
             for _ in 0..4 {
                 let k = rng.below(project.tracks.len());
                 if let Some(t) = project.tracks.get_mut(k) {
-                    t.end = nudge(rng, t.end);
+                    t.end = pt(nudge(rng, t.end_mm()));
                     t.layer = CopperLayer::Bottom;
                 }
             }
@@ -285,15 +293,26 @@ fn the_engine_report_follows_commands_undo_redo_and_forks() -> Fallible {
     let vias: Vec<crate::ids::Id> = engine.project().vias.iter().map(|v| v.id).collect();
     for (k, id) in vias.iter().take(6).enumerate() {
         let via = engine.project().via(*id).cloned().ok_or("via")?;
+        let next_tenting = if via.tenting.is_none() {
+            ViaTenting::Both
+        } else {
+            ViaTenting::None
+        };
         let operation = if k % 2 == 0 {
-            LayoutCommand::SetViaTented {
-                id: *id,
-                tented: !via.tented,
+            LayoutCommand::ViaEdit {
+                ids: vec![*id],
+                drill_nm: None,
+                diameter_nm: None,
+                span: None,
+                tenting: Some(next_tenting),
+                fill: None,
+                backdrill: None,
             }
         } else {
+            let pos = via.position_mm();
             LayoutCommand::MoveVia {
                 id: *id,
-                position: [via.position[0] + 0.4, via.position[1] - 0.3],
+                position: [pos[0] + 0.4, pos[1] - 0.3],
             }
         };
         if engine
@@ -317,7 +336,12 @@ fn the_engine_report_follows_commands_undo_redo_and_forks() -> Fallible {
     let first = vias.first().copied().ok_or("no via")?;
     fork.apply(
         fork.revision(),
-        Operation::Layout(LayoutCommand::DeleteVia { id: first }),
+        Operation::Layout(LayoutCommand::DeleteObjects {
+            objects: crate::layout::several::Objects {
+                vias: vec![first],
+                ..Default::default()
+            },
+        }),
     )?;
     check(&fork)?;
     // The fork's report went into the shared slot; the engine's state is
@@ -359,7 +383,7 @@ fn a_pad_hole_is_checked_again_when_its_island_is_cut_far_away() -> Fallible {
     ] {
         project.rules.overrides.push(RuleOverride {
             key: RuleKey::Clearance { a, b },
-            value: RuleValue::Length(pad_radius - hole + 1.0),
+            value: RuleValue::Length(nm(pad_radius - hole + 1.0)),
         });
     }
     let at = |dx: f64, dy: f64| [centre[0] + dx, centre[1] + dy];
@@ -369,10 +393,11 @@ fn a_pad_hole_is_checked_again_when_its_island_is_cut_far_away() -> Fallible {
         project.tracks.push(crate::model::Track {
             id,
             net,
-            start,
-            end,
-            width: 0.25,
+            start: pt(start),
+            end: pt(end),
+            width_nm: nm(0.25),
             layer: CopperLayer::Top,
+            teardrop: None,
             locked: false,
         });
         id
@@ -442,11 +467,21 @@ fn a_report_is_made_again_in_another_context() -> Fallible {
     assert_eq!(*engine.issue_report()?, *with);
     engine.clear_context();
     let via = engine.project().vias.first().cloned().ok_or("no via")?;
+    let next_tenting = if via.tenting.is_none() {
+        ViaTenting::Both
+    } else {
+        ViaTenting::None
+    };
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetViaTented {
-            id: via.id,
-            tented: !via.tented,
+        Operation::Layout(LayoutCommand::ViaEdit {
+            ids: vec![via.id],
+            drill_nm: None,
+            diameter_nm: None,
+            span: None,
+            tenting: Some(next_tenting),
+            fill: None,
+            backdrill: None,
         }),
     )?;
     assert_eq!(*engine.issue_report()?, expected(&engine)?);
@@ -505,11 +540,21 @@ fn board_text_findings_survive_full_and_incremental_checks() -> Fallible {
     assert_eq!(**checked.report(), expected_before);
     // A copper-only edit exercises Physical incremental items.
     let via = engine.project().vias.first().cloned().ok_or("no via")?;
+    let next_tenting = if via.tenting.is_none() {
+        ViaTenting::Both
+    } else {
+        ViaTenting::None
+    };
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::SetViaTented {
-            id: via.id,
-            tented: !via.tented,
+        Operation::Layout(LayoutCommand::ViaEdit {
+            ids: vec![via.id],
+            drill_nm: None,
+            diameter_nm: None,
+            span: None,
+            tenting: Some(next_tenting),
+            fill: None,
+            backdrill: None,
         }),
     )?;
     let after = Arc::new(engine.project().clone());

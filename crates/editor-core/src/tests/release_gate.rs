@@ -17,9 +17,10 @@ use crate::model::Project;
 use crate::model::board::{BoardFeatureId, CutoutKind};
 use crate::model::board::{BoardShape, SolvedCutout, SolvedMountingHole};
 use crate::model::fill::{FillSpec, FilledCopper, FilledRegion};
-use crate::model::{CopperLayer, Track, Via, ViaSpan};
+use crate::model::{CopperLayer, Track, Via, ViaSpan, ViaTenting};
 use crate::rules::{CopperObject, RuleKey, RuleValue, RulesCommand};
 use crate::tests::support::{nm, pt};
+use crate::units::ArcNm;
 use crate::{Engine, Operation};
 
 fn all(engine: &Engine) -> Vec<Finding> {
@@ -43,6 +44,10 @@ fn report(engine: &Engine) -> Result<PreflightReport> {
 /// key: a well-formed region a defective worker could return.
 fn store(engine: &mut Engine, fill: Id, outer: Vec<[f64; 2]>) -> Result<()> {
     let key = inputs_key(engine.project(), fill)?;
+    let outer = outer
+        .into_iter()
+        .map(crate::units::PointNm::from_mm_f64_rounded)
+        .collect::<Result<Vec<_>>>()?;
     engine.apply(
         engine.revision(),
         Operation::Fill(FillCommand::Store {
@@ -66,7 +71,7 @@ fn set(engine: &mut Engine, key: RuleKey, mm: f64) -> Result<()> {
         engine.revision(),
         Operation::Rules(RulesCommand::SetOverride {
             key,
-            value: RuleValue::Length(mm),
+            value: RuleValue::Length(nm(mm)),
         }),
     )?;
     Ok(())
@@ -234,7 +239,10 @@ fn the_showcase_rejects_stored_copper_at_90_80() -> Result<()> {
         .clone()
         .ok_or_else(|| Error::NotFound("its copper".into()))?;
     copper.regions.push(FilledRegion {
-        outer: vec![[90.0, 80.0], [91.0, 80.0], [91.0, 81.0], [90.0, 81.0]],
+        outer: [[90.0, 80.0], [91.0, 80.0], [91.0, 81.0], [90.0, 81.0]]
+            .into_iter()
+            .map(crate::units::PointNm::from_mm_f64_rounded)
+            .collect::<Result<Vec<_>>>()?,
         holes: Vec::new(),
     });
     engine.apply(
@@ -343,10 +351,11 @@ fn the_fill_audit_counts_every_violation_beyond_its_rows() -> Result<()> {
         project.tracks.push(Track {
             id,
             net: gate.net_a,
-            start: [x, 32.0],
-            end: [x, 33.0],
-            width: 0.1,
+            start: pt([x, 32.0]),
+            end: pt([x, 33.0]),
+            width_nm: nm(0.1),
             layer: CopperLayer::Bottom,
+            teardrop: None,
             locked: false,
         });
     }
@@ -418,7 +427,7 @@ fn hole_rules(project: &mut Project) -> Result<()> {
                 &mut project.rules,
                 RulesCommand::SetOverride {
                     key: RuleKey::Clearance { a, b }.normalized(),
-                    value: RuleValue::Length(0.25),
+                    value: RuleValue::Length(nm(0.25)),
                 },
             )?;
         }
@@ -430,7 +439,7 @@ fn hole_rules(project: &mut Project) -> Result<()> {
                     b: CopperObject::BoardEdge,
                 }
                 .normalized(),
-                value: RuleValue::Length(0.3),
+                value: RuleValue::Length(nm(0.3)),
             },
         )?;
     }
@@ -466,10 +475,10 @@ fn holes_board(features: &[(Kind, [f64; 2])]) -> Result<(Project, Vec<ObjectRef>
                 let id = BoardFeatureId(feature);
                 sketch.solved.holes.push(SolvedMountingHole {
                     id,
-                    at: *at,
-                    drill: 1.0,
+                    at: pt(*at),
+                    drill_nm: nm(1.0),
                     plated,
-                    pad_diameter: None,
+                    pad_diameter_nm: None,
                 });
                 sketch.next_feature = feature + 1;
                 objects.push(ObjectRef::BoardFeature { feature: id.0 });
@@ -484,22 +493,24 @@ fn holes_board(features: &[(Kind, [f64; 2])]) -> Result<(Project, Vec<ObjectRef>
                     id: Some(id),
                     kind: CutoutKind::Slot { plated: true },
                     outline: Outline {
-                        start: [x - 0.5, y - 0.5],
+                        start: pt([x - 0.5, y - 0.5]),
                         segments: vec![
                             Segment::Line {
-                                to: [x + 0.5, y - 0.5],
+                                to: pt([x + 0.5, y - 0.5]),
                             },
-                            Segment::Arc {
-                                to: [x + 0.5, y + 0.5],
-                                bulge: 1.0,
-                            },
+                            Segment::Arc(ArcNm::from_bulge_mm(
+                                [x + 0.5, y - 0.5],
+                                [x + 0.5, y + 0.5],
+                                1.0,
+                            )?),
                             Segment::Line {
-                                to: [x - 0.5, y + 0.5],
+                                to: pt([x - 0.5, y + 0.5]),
                             },
-                            Segment::Arc {
-                                to: [x - 0.5, y - 0.5],
-                                bulge: 1.0,
-                            },
+                            Segment::Arc(ArcNm::from_bulge_mm(
+                                [x - 0.5, y + 0.5],
+                                [x - 0.5, y - 0.5],
+                                1.0,
+                            )?),
                         ],
                     },
                     curves: Vec::new(),
@@ -578,12 +589,13 @@ fn holes_board(features: &[(Kind, [f64; 2])]) -> Result<(Project, Vec<ObjectRef>
                 project.vias.push(Via {
                     id,
                     net: gate.net_a,
-                    position: *at,
-                    drill: 1.0,
-                    diameter: 1.6,
+                    position: pt(*at),
+                    drill_nm: nm(1.0),
+                    diameter_nm: nm(1.6),
                     span: ViaSpan::Through,
-                    tented: true,
+                    tenting: ViaTenting::Both,
                     fill: Default::default(),
+                    backdrill: None,
                     locked: false,
                 });
                 objects.push(ObjectRef::Via { id });
@@ -721,10 +733,10 @@ fn an_undersized_hole_is_never_waived_and_each_is_its_own_row() -> Result<()> {
     for (id, x) in [(1, 32.0), (2, 48.0)] {
         sketch.solved.holes.push(SolvedMountingHole {
             id: BoardFeatureId(id),
-            at: [x, 21.0],
-            drill: 0.08,
+            at: pt([x, 21.0]),
+            drill_nm: nm(0.08),
             plated: false,
-            pad_diameter: None,
+            pad_diameter_nm: None,
         });
     }
     sketch.next_feature = 3;
@@ -770,10 +782,10 @@ fn an_undersized_hole_is_never_waived_and_each_is_its_own_row() -> Result<()> {
     };
     sketch.solved.holes.push(SolvedMountingHole {
         id: BoardFeatureId(3),
-        at: [40.0, 30.0],
-        drill: 0.08,
+        at: pt([40.0, 30.0]),
+        drill_nm: nm(0.08),
         plated: false,
-        pad_diameter: None,
+        pad_diameter_nm: None,
     });
     sketch.next_feature = 4;
     let engine = Engine::from_file(file)?;

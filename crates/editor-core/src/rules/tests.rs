@@ -1,6 +1,14 @@
 use super::*;
 use crate::ids::Id;
 
+fn nm(mm: f64) -> Nm {
+    Nm::from_mm_f64_rounded(mm).unwrap_or_default()
+}
+
+fn mdeg(degrees: f64) -> Angle {
+    Angle::from_degrees_f64_rounded(degrees).unwrap_or_default()
+}
+
 fn proto() -> Result<ProjectRules> {
     fixtures::rules()
 }
@@ -15,8 +23,8 @@ fn every_key_round_trips_through_get_set_and_its_name() -> Result<()> {
     // The fixture leaves the optional round-pad angle out, which reads as
     // the plain spoke angle; set, it round-trips as every other key.
     assert!(!RuleKey::ThermalAngleRound.is_set(&base));
-    RuleKey::ThermalAngleRound.set(&mut base, RuleValue::Angle(30.0))?;
-    assert_eq!(base.fill.thermal_angle_round, Some(30.0));
+    RuleKey::ThermalAngleRound.set(&mut base, RuleValue::Angle(mdeg(30.0)))?;
+    assert_eq!(base.fill.thermal_angle_round_mdeg, Some(mdeg(30.0)));
     // So does the assembly rules', which the fixture leaves out: unset,
     // they read as 0 and false, not checked.
     assert!(!RuleKey::FiducialCountMin.is_set(&base));
@@ -31,16 +39,16 @@ fn every_key_round_trips_through_get_set_and_its_name() -> Result<()> {
         (RuleKey::CappedDrillMax, 0.5),
     ] {
         assert!(!key.is_set(&base));
-        assert_eq!(key.get(&base), RuleValue::Length(0.0));
-        key.set(&mut base, RuleValue::Length(mm))?;
+        assert_eq!(key.get(&base), RuleValue::Length(Nm::ZERO));
+        key.set(&mut base, RuleValue::Length(nm(mm)))?;
         assert!(key.is_set(&base));
     }
     // Optional HDI rules start unset and round-trip once set.
     assert!(!RuleKey::MicroviaDrillMin.is_set(&base));
     RuleKey::AllowBlindBuriedVias.set(&mut base, RuleValue::Flag(true))?;
     RuleKey::AllowMicrovias.set(&mut base, RuleValue::Flag(true))?;
-    RuleKey::MicroviaDrillMin.set(&mut base, RuleValue::Length(0.1))?;
-    RuleKey::MicroviaDiameterMin.set(&mut base, RuleValue::Length(0.2))?;
+    RuleKey::MicroviaDrillMin.set(&mut base, RuleValue::Length(nm(0.1)))?;
+    RuleKey::MicroviaDiameterMin.set(&mut base, RuleValue::Length(nm(0.2)))?;
     RuleKey::MicroviaMaxStackedLevels.set(&mut base, RuleValue::Count(2))?;
     RuleKey::ViaMaxAspectRatio.set(&mut base, RuleValue::Ratio(Some(1.0)))?;
     for key in RuleKey::all() {
@@ -94,7 +102,7 @@ fn a_profile_file_must_set_every_rule_with_a_source() -> Result<()> {
     both["fab_profile"]["rules"]["drill_min"] = serde_json::json!({"value": 0.1, "formula": "0.1"});
     assert!(parse(&both).is_err(), "a value or a formula, not both");
     let mut wrong_kind = value.clone();
-    wrong_kind["fab_profile"]["rules"]["tent_vias"] = serde_json::json!({"value": 1.0});
+    wrong_kind["fab_profile"]["rules"]["via_tenting"] = serde_json::json!({"value": 1.0});
     assert!(parse(&wrong_kind).is_err());
     let mut extra = value.clone();
     extra["fab_profile"]["basis"] = "estimated".into();
@@ -119,18 +127,18 @@ fn a_profile_may_leave_out_the_round_pad_spoke_angle() -> Result<()> {
     let parse = |v: &serde_json::Value| serde_json::from_value::<ProfileFile>(v.clone());
     let without = parse(&value).map_err(j)?.profile;
     assert!(without.entry(RuleKey::ThermalAngleRound).is_none());
-    assert_eq!(without.rules().fill.thermal_angle_round, None);
+    assert_eq!(without.rules().fill.thermal_angle_round_mdeg, None);
     let overridden = without.resolve_with(&[RuleOverride {
         key: RuleKey::ThermalAngleRound,
-        value: RuleValue::Angle(30.0),
+        value: RuleValue::Angle(mdeg(30.0)),
     }])?;
-    assert_eq!(overridden.fill.thermal_angle_round, Some(30.0));
+    assert_eq!(overridden.fill.thermal_angle_round_mdeg, Some(mdeg(30.0)));
     let mut with = value;
-    with["fab_profile"]["rules"]["thermal_angle"] = serde_json::json!({"value": 0.0});
-    with["fab_profile"]["rules"]["thermal_angle_round"] = serde_json::json!({"value": 45.0});
+    with["fab_profile"]["rules"]["thermal_angle"] = serde_json::json!({"value": 0});
+    with["fab_profile"]["rules"]["thermal_angle_round"] = serde_json::json!({"value": 45_000});
     let with = parse(&with).map_err(j)?.profile;
-    assert_eq!(with.rules().fill.thermal.angle_deg, 0.0);
-    assert_eq!(with.rules().fill.thermal_angle_round, Some(45.0));
+    assert_eq!(with.rules().fill.thermal.angle_mdeg, Angle::ZERO);
+    assert_eq!(with.rules().fill.thermal_angle_round_mdeg, Some(mdeg(45.0)));
     Ok(())
 }
 
@@ -149,7 +157,7 @@ fn a_profile_round_trips_byte_for_byte() -> Result<()> {
 fn formulas_follow_their_inputs_and_project_overrides() -> Result<()> {
     let fine = fixtures::fine()?;
     // via_diameter_default = via_drill_default + 2.0 * via_annular_ring_min
-    assert!((fine.rules().holes.via_diameter_default - 0.45).abs() < 1e-12);
+    assert_eq!(fine.rules().holes.via_diameter_default_nm, nm(0.45));
     let mut rules = ProjectRules {
         profile: Some(fine),
         ..ProjectRules::default()
@@ -158,10 +166,10 @@ fn formulas_follow_their_inputs_and_project_overrides() -> Result<()> {
         &mut rules,
         RulesCommand::SetOverride {
             key: RuleKey::ViaDrillDefault,
-            value: RuleValue::Length(0.3),
+            value: RuleValue::Length(nm(0.3)),
         },
     )?;
-    assert!((rules.effective().holes.via_diameter_default - 0.55).abs() < 1e-12);
+    assert_eq!(rules.effective().holes.via_diameter_default_nm, nm(0.55));
     let row = report(&rules)
         .rows
         .into_iter()
@@ -176,10 +184,10 @@ fn formulas_follow_their_inputs_and_project_overrides() -> Result<()> {
         &mut rules,
         RulesCommand::SetOverride {
             key: RuleKey::ViaDiameterDefault,
-            value: RuleValue::Length(0.7),
+            value: RuleValue::Length(nm(0.7)),
         },
     )?;
-    assert_eq!(rules.effective().holes.via_diameter_default, 0.7);
+    assert_eq!(rules.effective().holes.via_diameter_default_nm, nm(0.7));
     Ok(())
 }
 
@@ -214,7 +222,7 @@ fn a_bad_formula_is_refused_in_plain_words() -> Result<()> {
     };
     let text = refused(&mut p, RuleKey::DrillMin, "pin_diagonal + 0.1");
     assert!(text.contains("pin_diagonal is not a rule name"), "{text}");
-    let text = refused(&mut p, RuleKey::TentVias, "drill_min * 2.0");
+    let text = refused(&mut p, RuleKey::ViaTenting, "drill_min * 2.0");
     assert!(text.contains("another kind"), "{text}");
     let text = refused(&mut p, RuleKey::DrillMin, "loop { }");
     assert!(text.starts_with("rules.formula:"), "{text}");
@@ -230,7 +238,7 @@ fn a_bad_formula_is_refused_in_plain_words() -> Result<()> {
         RuleKey::FillWidthMin,
         RuleEntry::formula("max(track_width_min * 2.0, 0.1)", "derived"),
     )?;
-    assert_eq!(p.rules().fill.width_min, 0.1);
+    assert_eq!(p.rules().fill.width_min_nm, nm(0.1));
     Ok(())
 }
 
@@ -246,7 +254,7 @@ fn a_project_without_a_profile_has_no_rules_and_tools_refuse() -> Result<()> {
             &mut rules,
             RulesCommand::SetOverride {
                 key: RuleKey::MaskWebMin,
-                value: RuleValue::Length(0.1),
+                value: RuleValue::Length(nm(0.1)),
             },
         )
         .is_err(),
@@ -268,16 +276,16 @@ fn overrides_win_and_name_their_source() -> Result<()> {
         &mut rules,
         RulesCommand::SetOverride {
             key,
-            value: RuleValue::Length(0.3),
+            value: RuleValue::Length(nm(0.3)),
         },
     )?;
-    assert_eq!(rules.resolve(key).value, RuleValue::Length(0.3));
+    assert_eq!(rules.resolve(key).value, RuleValue::Length(nm(0.3)));
     assert_eq!(rules.source_of(key), RuleSource::Override);
     let wrong = apply(
         &mut rules.clone(),
         RulesCommand::SetOverride {
-            key: RuleKey::TentVias,
-            value: RuleValue::Length(1.0),
+            key: RuleKey::ViaTenting,
+            value: RuleValue::Length(nm(1.0)),
         },
     );
     assert!(wrong.is_err());
@@ -299,8 +307,8 @@ fn net_class_clearance_takes_the_largest_value() -> Result<()> {
         RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: "Power".into(),
-                clearance: Some(0.3),
-                track_width: Some(0.5),
+                clearance_nm: Some(nm(0.3)),
+                track_width_nm: Some(nm(0.5)),
                 ..Default::default()
             },
         },
@@ -321,7 +329,7 @@ fn net_class_clearance_takes_the_largest_value() -> Result<()> {
         RulesCommand::SetClassClearance {
             a: hv,
             b: power,
-            mm: Some(1.0),
+            nm: Some(nm(1.0)),
             isolation: false,
         },
     )?;
@@ -378,7 +386,7 @@ fn glob_patterns() {
 #[test]
 fn invalid_rules_are_refused() -> Result<()> {
     let mut rules = fixtures::prototype()?.rules().clone();
-    rules.holes.via_diameter_default = 0.4;
+    rules.holes.via_diameter_default_nm = nm(0.4);
     assert!(rules.validate().is_err());
     let mut rules = fixtures::prototype()?.rules().clone();
     rules.copper.clearance.pairs.pop();
@@ -418,7 +426,7 @@ fn profile_switch_keeps_or_drops_overrides() -> Result<()> {
         &mut rules,
         RulesCommand::SetOverride {
             key: RuleKey::MaskWebMin,
-            value: RuleValue::Length(0.12),
+            value: RuleValue::Length(nm(0.12)),
         },
     )?;
     let mut kept = rules.clone();
@@ -427,7 +435,7 @@ fn profile_switch_keeps_or_drops_overrides() -> Result<()> {
         kept.profile.as_ref().map(|p| p.id.as_str()),
         Some("test-fine")
     );
-    assert_eq!(kept.effective().mask.web_min, 0.12);
+    assert_eq!(kept.effective().mask.web_min_nm, nm(0.12));
     assert_eq!(kept.source_of(RuleKey::MaskWebMin), RuleSource::Override);
     assert_eq!(
         kept.source_of(RuleKey::DrillMin).describe(),
@@ -453,7 +461,7 @@ fn a_kept_override_that_breaks_the_new_profile_is_refused() -> Result<()> {
         &mut rules,
         RulesCommand::SetOverride {
             key: RuleKey::ViaDrillDefault,
-            value: RuleValue::Length(0.1),
+            value: RuleValue::Length(nm(0.1)),
         },
     )?;
     let before = rules.clone();
@@ -481,10 +489,10 @@ fn any_sourced_profile_is_accepted_and_an_invalid_one_refused_whole() -> Result<
     mine.name = "My fab 4/4".into();
     mine.set(
         RuleKey::DrillMin,
-        RuleEntry::value(RuleValue::Length(0.15), "Entered by hand"),
+        RuleEntry::value(RuleValue::Length(nm(0.15)), "Entered by hand"),
     )?;
     apply(&mut rules, set_profile_cmd(mine, false))?;
-    assert_eq!(rules.effective().holes.drill_min, 0.15);
+    assert_eq!(rules.effective().holes.drill_min_nm, nm(0.15));
     assert_eq!(
         rules.resolve(RuleKey::DrillMin).source.describe(),
         "My fab 4/4"
@@ -495,7 +503,7 @@ fn any_sourced_profile_is_accepted_and_an_invalid_one_refused_whole() -> Result<
         broken
             .set(
                 RuleKey::TrackWidthDefault,
-                RuleEntry::value(RuleValue::Length(0.01), "")
+                RuleEntry::value(RuleValue::Length(nm(0.01)), "")
             )
             .is_err()
     );
@@ -507,13 +515,13 @@ fn bounds_name_the_rule() -> Result<()> {
     let cases: [(RuleKey, RuleValue, &str); 7] = [
         (
             RuleKey::SilkLineWidthMin,
-            RuleValue::Length(0.0),
+            RuleValue::Length(Nm::ZERO),
             "min silkscreen width",
         ),
-        (RuleKey::DrillMin, RuleValue::Length(30.0), "min drill"),
+        (RuleKey::DrillMin, RuleValue::Length(nm(30.0)), "min drill"),
         (
             RuleKey::MaskExpansion,
-            RuleValue::Length(-2.0),
+            RuleValue::Length(nm(-2.0)),
             "mask expansion",
         ),
         (
@@ -528,7 +536,7 @@ fn bounds_name_the_rule() -> Result<()> {
         ),
         (
             RuleKey::IslandAreaMin,
-            RuleValue::Area(f64::NAN),
+            RuleValue::Area(MAX_AREA_UM2 + 1),
             "min island area",
         ),
         (
@@ -551,7 +559,7 @@ fn bounds_name_the_rule() -> Result<()> {
             &mut rules,
             RulesCommand::SetOverride {
                 key: RuleKey::MaskExpansion,
-                value: RuleValue::Length(-0.02),
+                value: RuleValue::Length(nm(-0.02)),
             },
         )
         .is_ok()
@@ -560,7 +568,7 @@ fn bounds_name_the_rule() -> Result<()> {
         apply(
             &mut rules,
             RulesCommand::ClearOverride {
-                key: RuleKey::TentVias
+                key: RuleKey::ViaTenting
             }
         )
         .is_err_and(|e| e.rule() == Some("rules.no_override"))
@@ -593,7 +601,7 @@ fn net_class_values_win_over_an_override_and_hole_pairs_ignore_classes() -> Resu
         &mut rules,
         RulesCommand::SetOverride {
             key: RuleKey::TrackWidthDefault,
-            value: RuleValue::Length(0.4),
+            value: RuleValue::Length(nm(0.4)),
         },
     )?;
     let power = apply(
@@ -601,9 +609,9 @@ fn net_class_values_win_over_an_override_and_hole_pairs_ignore_classes() -> Resu
         RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: "Power".into(),
-                clearance: Some(0.5),
-                track_width: Some(0.8),
-                via_drill: Some(0.4),
+                clearance_nm: Some(nm(0.5)),
+                track_width_nm: Some(nm(0.8)),
+                via_drill_nm: Some(nm(0.4)),
                 ..Default::default()
             },
         },
@@ -684,11 +692,11 @@ fn issue_diff_matches_by_identity_and_counts_repeats() -> Result<()> {
 #[test]
 fn documented_json_examples_parse_and_rules_round_trip() -> Result<()> {
     let set: RulesCommand = serde_json::from_str(
-        r#"{"command":"rules.set_override","params":{"key":{"rule":"clearance","a":"track","b":"via"},"value":{"kind":"length","value":0.15}}}"#,
+        r#"{"command":"rules.set_override","params":{"key":{"rule":"clearance","a":"track","b":"via"},"value":{"kind":"length","value":150000}}}"#,
     )
     .map_err(j)?;
     assert!(
-        matches!(set, RulesCommand::SetOverride { key: RuleKey::Clearance { .. }, value: RuleValue::Length(v) } if v == 0.15)
+        matches!(set, RulesCommand::SetOverride { key: RuleKey::Clearance { .. }, value: RuleValue::Length(v) } if v == nm(0.15))
     );
     let clear: RulesCommand = serde_json::from_str(
         r#"{"command":"rules.clear_override","params":{"key":{"rule":"mask_web_min"}}}"#,
@@ -724,7 +732,7 @@ fn engine_skips_no_op_rules_commands_and_previews_refusals() -> Result<()> {
         rev,
         Operation::Rules(RulesCommand::SetOverride {
             key: RuleKey::ViaDrillDefault,
-            value: RuleValue::Length(0.1),
+            value: RuleValue::Length(nm(0.1)),
         }),
     )?;
     let rev = engine.revision();
@@ -892,8 +900,8 @@ fn fab_options_choose_the_published_limits_and_default_to_the_base_values() -> R
     // drill: JLCPCB's preferred 0.2 mm via hole is the recommended value,
     // its 0.15 mm the absolute minimum.
     let mut base = jlcpcb_without_options()?.rules().clone();
-    assert_eq!(base.holes.drill_min, 0.15);
-    base.holes.drill_min = 0.2;
+    assert_eq!(base.holes.drill_min_nm, nm(0.15));
+    base.holes.drill_min_nm = nm(0.2);
     assert_eq!(p.rules(), &base);
     assert_eq!(
         p.chosen(),
@@ -908,36 +916,36 @@ fn fab_options_choose_the_published_limits_and_default_to_the_base_values() -> R
     let heavy = p.with_choices(&choices(&[("copper_weight", "2oz")]))?;
     assert_eq!(heavy.outer_copper_um(), Some(70.0));
     let r = heavy.rules();
-    assert_eq!(r.copper.track_width_min, 0.16);
+    assert_eq!(r.copper.track_width_min_nm, nm(0.16));
     assert_eq!(r.copper.clearance.get(Track, CopperObject::Track), 0.16);
     assert_eq!(r.copper.clearance.get(Track, CopperObject::Pad), 0.16);
     assert_eq!(
         r.copper.clearance.get(CopperObject::Pad, CopperObject::Pad),
         0.16
     );
-    assert_eq!(r.holes.pth_annular_ring_min, 0.254);
-    assert_eq!(r.mask.web_min, 0.2);
+    assert_eq!(r.holes.pth_annular_ring_min_nm, nm(0.254));
+    assert_eq!(r.mask.web_min_nm, nm(0.2));
     // 2 oz takes its own ring and mask bridge under either value set and
     // either mask colour.
     let heavy_min = heavy
         .with_choices(&choices(&[("limits", "minimum")]))?
         .with_board_setting(BoardSetting::MaskColour, "black")?;
-    assert_eq!(heavy_min.rules().holes.pth_annular_ring_min, 0.254);
-    assert_eq!(heavy_min.rules().mask.web_min, 0.2);
-    assert_eq!(heavy_min.rules().holes.drill_min, 0.15);
+    assert_eq!(heavy_min.rules().holes.pth_annular_ring_min_nm, nm(0.254));
+    assert_eq!(heavy_min.rules().mask.web_min_nm, nm(0.2));
+    assert_eq!(heavy_min.rules().holes.drill_min_nm, nm(0.15));
     let ring_and_pth = |p: &RuleProfile| {
         let r = p.rules();
         (
-            r.holes.pth_annular_ring_min,
-            r.copper.clearance.get(PthHole, Track),
+            r.holes.pth_annular_ring_min_nm,
+            r.copper.clearance.get_nm(PthHole, Track),
         )
     };
-    assert_eq!(ring_and_pth(&p), (0.25, 0.35));
+    assert_eq!(ring_and_pth(&p), (nm(0.25), nm(0.35)));
     let min = p.with_choices(&choices(&[("limits", "minimum")]))?;
-    assert_eq!(ring_and_pth(&min), (0.18, 0.28));
+    assert_eq!(ring_and_pth(&min), (nm(0.18), nm(0.28)));
     assert_eq!(
-        min.rules().mask.web_min,
-        p.rules().mask.web_min,
+        min.rules().mask.web_min_nm,
+        p.rules().mask.web_min_nm,
         "other rules stay"
     );
     let (_, source) = min
@@ -947,13 +955,13 @@ fn fab_options_choose_the_published_limits_and_default_to_the_base_values() -> R
     // The mask colour option follows the board's colour: black or white
     // mask takes the wider web, and no command chooses it directly.
     let black = p.with_board_setting(BoardSetting::MaskColour, "black")?;
-    assert_eq!(black.rules().mask.web_min, 0.13);
+    assert_eq!(black.rules().mask.web_min_nm, nm(0.13));
     assert_eq!(
         black.chosen().get("mask_colour").map(String::as_str),
         Some("black_white")
     );
     let red = black.with_board_setting(BoardSetting::MaskColour, "red")?;
-    assert_eq!(red.rules().mask.web_min, 0.1);
+    assert_eq!(red.rules().mask.web_min_nm, nm(0.1));
     let refused = p
         .with_choices(&choices(&[("mask_colour", "black_white")]))
         .map_err(|e| e.to_string());
@@ -964,8 +972,12 @@ fn fab_options_choose_the_published_limits_and_default_to_the_base_values() -> R
         "{refused:?}"
     );
     let fine = p.with_choices(&choices(&[("drill", "microvia")]))?;
-    assert_eq!(fine.rules().holes.drill_min, 0.1, "ordered microvias win");
-    assert_eq!(min.rules().holes.drill_min, 0.15);
+    assert_eq!(
+        fine.rules().holes.drill_min_nm,
+        nm(0.1),
+        "ordered microvias win"
+    );
+    assert_eq!(min.rules().holes.drill_min_nm, nm(0.15));
     assert_eq!(min.choice_name("limits"), "Absolute minimum");
     assert!(min.same_but_choices(&p));
     assert!(!min.same_but_choices(&fixtures::prototype()?));
@@ -1026,18 +1038,19 @@ fn fab_options_and_cases_are_checked() -> Result<()> {
             edit(&|p| {
                 if let Some(c) = p["options"][1]["choices"][1].as_object_mut() {
                     c.remove("outer_copper_um");
+                    c.remove("outer_copper_nm");
                 }
             })?,
             "sets the outer copper or none does",
         ),
         (
-            edit(&|p| p["options"][3]["choices"][0]["outer_copper_um"] = 70.0.into())?,
+            edit(&|p| p["options"][3]["choices"][0]["outer_copper_nm"] = 70_000.into())?,
             "or none does",
         ),
         (
             edit(&|p| {
                 for c in 0..2 {
-                    p["options"][3]["choices"][c]["outer_copper_um"] = 70.0.into();
+                    p["options"][3]["choices"][c]["outer_copper_nm"] = 70_000.into();
                 }
             })?,
             "most one option sets the outer copper",
@@ -1045,7 +1058,7 @@ fn fab_options_and_cases_are_checked() -> Result<()> {
         (
             edit(&|p| {
                 for c in 0..2 {
-                    p["options"][2]["choices"][c]["outer_copper_um"] = 70.0.into();
+                    p["options"][2]["choices"][c]["outer_copper_nm"] = 70_000.into();
                 }
             })?,
             "follows the board's colour, so it cannot set the outer copper",
@@ -1129,7 +1142,7 @@ fn the_engine_previews_and_applies_fab_options() -> Result<()> {
         engine.revision(),
         Operation::Rules(RulesCommand::SetOverride {
             key: RuleKey::TrackWidthDefault,
-            value: RuleValue::Length(0.3),
+            value: RuleValue::Length(nm(0.3)),
         }),
     )?;
     let rev = engine.revision();
@@ -1158,7 +1171,7 @@ fn the_engine_previews_and_applies_fab_options() -> Result<()> {
             "pth_annular_ring_min"
         ]
     );
-    assert_eq!(impact.outer_copper_um, None, "the copper weight stays");
+    assert_eq!(impact.outer_copper_nm, None, "the copper weight stays");
     assert!(impact.kept_choices.is_empty() && impact.reset_choices.is_empty());
     assert_eq!(engine.revision(), rev, "a preview changes nothing");
     let refused = engine.apply(
@@ -1174,7 +1187,7 @@ fn the_engine_previews_and_applies_fab_options() -> Result<()> {
         Operation::Rules(RulesCommand::SetOptions { options: minimum }),
     )?;
     let rules = &engine.project().rules;
-    assert_eq!(rules.effective().holes.pth_annular_ring_min, 0.18);
+    assert_eq!(rules.effective().holes.pth_annular_ring_min_nm, nm(0.18));
     assert_eq!(rules.overrides.len(), 1, "the override is kept");
     let QueryResult::Rules(report) = engine.query(Query::RulesEffective {})? else {
         return Err(Error::Invalid("not rules".into()));
@@ -1194,8 +1207,8 @@ fn the_engine_previews_and_applies_fab_options() -> Result<()> {
             .rules
             .effective()
             .holes
-            .pth_annular_ring_min,
-        0.25
+            .pth_annular_ring_min_nm,
+        nm(0.25)
     );
     Ok(())
 }
@@ -1223,7 +1236,10 @@ fn the_copper_weight_and_the_stackup_stay_together() -> Result<()> {
         return Err(Error::Invalid("not an impact".into()));
     };
     assert_eq!(impact.refusal, None);
-    assert_eq!(impact.outer_copper_um, Some((35.0, 70.0)));
+    assert_eq!(
+        impact.outer_copper_nm,
+        Some((Nm::const_new(35_000), Nm::const_new(70_000)))
+    );
     assert!(
         impact
             .changes
@@ -1237,13 +1253,22 @@ fn the_copper_weight_and_the_stackup_stay_together() -> Result<()> {
     )?;
     assert_eq!(outer(&engine), Some((70.0, 70.0)));
     assert_eq!(engine.project().stackup.copper.len(), inner_before);
-    assert_eq!(engine.project().rules.effective().mask.web_min, 0.2);
+    assert_eq!(engine.project().rules.effective().mask.web_min_nm, nm(0.2));
 
     // The stackup cannot leave the copper weight.
     let rev = engine.revision();
     let thin = engine.project().stackup.with_outer_copper(35.0)?;
     let refused = engine
-        .apply(rev, Operation::Layout(LayoutCommand::SetStackup(thin)))
+        .apply(
+            rev,
+            Operation::Layout(LayoutCommand::EditStackup(
+                crate::layout::restack::StackupEdit {
+                    stackup: thin,
+                    moves: Vec::new(),
+                    removed: Vec::new(),
+                },
+            )),
+        )
         .map_err(|e| e.to_string());
     assert!(
         refused.as_ref().is_err_and(
@@ -1255,11 +1280,17 @@ fn the_copper_weight_and_the_stackup_stay_together() -> Result<()> {
     // Edits that keep the outer foils go through.
     let mut thicker_core = engine.project().stackup.clone();
     if let Some(d) = thicker_core.dielectrics.first_mut() {
-        d.thickness_mm += 0.1;
+        d.thickness_nm = d.thickness_nm.checked_add(nm(0.1))?;
     }
     engine.apply(
         rev,
-        Operation::Layout(LayoutCommand::SetStackup(thicker_core)),
+        Operation::Layout(LayoutCommand::EditStackup(
+            crate::layout::restack::StackupEdit {
+                stackup: thicker_core,
+                moves: Vec::new(),
+                removed: Vec::new(),
+            },
+        )),
     )?;
 
     // Switching to a profile that offers the same option keeps 2 oz; one
@@ -1303,7 +1334,7 @@ fn the_copper_weight_and_the_stackup_stay_together() -> Result<()> {
         ["limits=minimum", "copper_weight=2oz", "drill=standard"]
     );
     assert!(impact.reset_choices.is_empty());
-    assert_eq!(impact.outer_copper_um, None, "2 oz is kept");
+    assert_eq!(impact.outer_copper_nm, None, "2 oz is kept");
     engine.apply(
         engine.revision(),
         Operation::Rules(set_profile_cmd(four, false)),

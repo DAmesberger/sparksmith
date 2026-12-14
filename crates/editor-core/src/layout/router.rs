@@ -70,7 +70,7 @@ pub(crate) fn check_committed(
         .tracks
         .iter()
         .filter(|t| tracks.contains(&t.id))
-        .map(|t| Piece::track(t.net, t.layer, t.start, t.end, t.width))
+        .map(|t| Piece::track(t.net, t.layer, t.start_mm(), t.end_mm(), t.width_mm()))
         .chain(
             project
                 .vias
@@ -295,12 +295,13 @@ fn via_of(request: &ViaRequest) -> Via {
     Via {
         id: 0,
         net: request.net,
-        position: request.position,
-        drill: request.drill,
-        diameter: request.diameter,
+        position: crate::units::PointNm::from_mm_f64_rounded(request.position).unwrap_or_default(),
+        drill_nm: crate::units::Nm::from_mm_f64_rounded(request.drill).unwrap_or_default(),
+        diameter_nm: crate::units::Nm::from_mm_f64_rounded(request.diameter).unwrap_or_default(),
         span: request.span,
-        tented: request.tented,
+        tenting: request.tenting,
         fill: request.fill,
+        backdrill: request.backdrill,
         locked: false,
     }
 }
@@ -691,10 +692,14 @@ fn shoved(ctx: &Ctx<'_>, state: &State) -> Shoved {
                     out.edits.replace.push(Track {
                         id: *id,
                         net: line.net,
-                        start: w[0],
-                        end: w[1],
-                        width: line.width,
+                        start: crate::units::PointNm::from_mm_f64_rounded(w[0])
+                            .unwrap_or(original.start),
+                        end: crate::units::PointNm::from_mm_f64_rounded(w[1])
+                            .unwrap_or(original.end),
+                        width_nm: crate::units::Nm::from_mm_f64_rounded(line.width)
+                            .unwrap_or(original.width_nm),
                         layer: line.layer,
+                        teardrop: original.teardrop,
                         locked: false,
                     });
                     out.undo.replace.push(original.clone());
@@ -715,12 +720,13 @@ fn shoved(ctx: &Ctx<'_>, state: &State) -> Shoved {
         out.tracks.extend(line.ids.iter().copied());
     }
     for moved in &state.vias {
-        if distance(moved.via.position, moved.original) < 1e-12 {
+        let pos = moved.via.position_mm();
+        if distance(pos, moved.original) < 1e-12 {
             continue;
         }
         out.edits.move_vias.push(ViaMove {
             id: moved.via.id,
-            position: moved.via.position,
+            position: pos,
         });
         out.undo.move_vias.push(ViaMove {
             id: moved.via.id,
@@ -820,9 +826,13 @@ fn pair_state(ctx: &Ctx<'_>, request: &PairStepRequest, step: &PairStep, move_vi
             .push(Piece::track(r.net, r.layer, r.start, r.end, r.width));
     }
     for t in &step.edits.replace {
-        state
-            .fixed
-            .push(Piece::track(t.net, t.layer, t.start, t.end, t.width));
+        state.fixed.push(Piece::track(
+            t.net,
+            t.layer,
+            t.start_mm(),
+            t.end_mm(),
+            t.width_mm(),
+        ));
         if let Some(k) = ctx.project.tracks.iter().position(|o| o.id == t.id) {
             state.hidden.insert(k);
         }

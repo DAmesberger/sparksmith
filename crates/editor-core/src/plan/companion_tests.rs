@@ -9,7 +9,8 @@ mod tests {
     use crate::library::{PadKind, PadShape, PadSide, Rotation, TerminalMap};
     use crate::model::floorplan::{AreaMembers, AreaUse, PlacementIntent};
     use crate::model::{
-        CopperLayer, Layer, Net, PhysicalChoice, Placement, Project, SymbolOccurrence,
+        CompanionTarget, CopperLayer, Layer, Net, PhysicalChoice, Placement, Project,
+        SymbolOccurrence,
     };
     use crate::plan::companion::{
         CompanionKind, EXPLICIT_COMPANION_MAX_NM, INFERRED_CRYSTAL_MAX_NM,
@@ -199,7 +200,7 @@ mod tests {
         designator: &str,
         sheet_pos_mm: Point,
         board_pos: Option<(Point, bool)>,
-        companion_of: Option<&str>,
+        companion_of: Option<CompanionTarget>,
     ) -> Result<Id> {
         let inst_id = proj.allocate()?;
         let occ_id = proj.allocate()?;
@@ -214,7 +215,7 @@ mod tests {
         inst.representation = tpl.representation;
         inst.physical = Some(tpl.physical);
         inst.properties.clear();
-        inst.companion_of = companion_of.map(str::to_owned);
+        inst.companion_of = companion_of;
         proj.instances.push(inst);
 
         proj.occurrences.push(SymbolOccurrence {
@@ -233,8 +234,8 @@ mod tests {
                 at,
                 Placement {
                     instance: inst_id,
-                    position: pos,
-                    rotation_deg: 0.0,
+                    position: PointNm::from_mm_f64_rounded(pos)?,
+                    rotation_mdeg: Angle::ZERO,
                     layer: Layer::Top,
                     locked,
                     fill_override: Default::default(),
@@ -313,7 +314,7 @@ mod tests {
                          des: &str,
                          sheet_pos: Point,
                          board_pos: Option<(Point, bool)>,
-                         companion_of: Option<&str>|
+                         companion_of: Option<CompanionTarget>|
          -> Result<Id> {
             let inst_id = proj.allocate()?;
             let occ_id = proj.allocate()?;
@@ -336,7 +337,8 @@ mod tests {
                 population: Default::default(),
                 bom_excluded: false,
                 placement_excluded: false,
-                companion_of: companion_of.map(str::to_owned),
+                companion_of,
+                alternates: Vec::new(),
             });
             proj.occurrences.push(SymbolOccurrence {
                 id: occ_id,
@@ -353,8 +355,8 @@ mod tests {
                     at,
                     Placement {
                         instance: inst_id,
-                        position: pos,
-                        rotation_deg: 0.0,
+                        position: PointNm::from_mm_f64_rounded(pos)?,
+                        rotation_mdeg: Angle::ZERO,
                         layer: Layer::Top,
                         locked,
                         fill_override: Default::default(),
@@ -405,14 +407,32 @@ mod tests {
             // Deliberately put all caps at [0, 0] so only explicit tags distinguish parents.
             [[0.0, 0.0]; 6]
         };
-        let cap_tags: [Option<&str>; 6] = if tag_caps {
+        let cap_tags: [Option<CompanionTarget>; 6] = if tag_caps {
             [
-                Some("U1:VDD"),
-                Some("U1"),
-                Some("U2:VDD"),
-                Some("U2"),
-                Some("U3:VDD"),
-                Some("U3"),
+                Some(CompanionTarget {
+                    instance: u1,
+                    terminal: Some(TerminalId(1)),
+                }),
+                Some(CompanionTarget {
+                    instance: u1,
+                    terminal: None,
+                }),
+                Some(CompanionTarget {
+                    instance: u2,
+                    terminal: Some(TerminalId(1)),
+                }),
+                Some(CompanionTarget {
+                    instance: u2,
+                    terminal: None,
+                }),
+                Some(CompanionTarget {
+                    instance: u3,
+                    terminal: Some(TerminalId(1)),
+                }),
+                Some(CompanionTarget {
+                    instance: u3,
+                    terminal: None,
+                }),
             ]
         } else {
             [None; 6]
@@ -483,7 +503,7 @@ mod tests {
                     .project
                     .placement_of(expected_ic)
                     .ok_or_else(|| Error::NotFound("ic placement".into()))?
-                    .position;
+                    .position_mm();
                 let cap_placed = opt
                     .plan
                     .placed
@@ -614,7 +634,7 @@ mod tests {
                     .project
                     .placement_of(expected_ic)
                     .ok_or_else(|| Error::NotFound("ic placement".into()))?
-                    .position;
+                    .position_mm();
                 let cap_placed = opt
                     .plan
                     .placed
@@ -640,7 +660,14 @@ mod tests {
         // Tag C1 explicitly; leave C3 untagged so we test BOTH tagged and inferred notes.
         let c1 = board.caps[0];
         let c3 = board.caps[2];
-        crate::instances::set_companion(&mut board.project, c1, Some("U1:VDD".into()))?;
+        crate::instances::set_companion(
+            &mut board.project,
+            c1,
+            Some(CompanionTarget {
+                instance: board.ics[0],
+                terminal: Some(TerminalId(1)),
+            }),
+        )?;
 
         // Place C1 far from U1 ([10, 10]) -> at [28, 10] (~16.5 mm from U1:VDD).
         // Place C3 far from U2 ([30, 30]) -> at [12, 30] (~19.5 mm from U2:VDD).
@@ -685,20 +712,22 @@ mod tests {
         // Move both caps tightly beside their parent ICs' VDD pins.
         crate::layout::apply(
             &mut board.project,
-            LayoutCommand::Move {
-                instance: c1,
-                position: [13.2, 10.8],
-                rotation_deg: 0.0,
-                layer: Layer::Top,
-            },
-        )?;
-        crate::layout::apply(
-            &mut board.project,
-            LayoutCommand::Move {
-                instance: c3,
-                position: [33.2, 30.8],
-                rotation_deg: 0.0,
-                layer: Layer::Top,
+            LayoutCommand::MoveParts {
+                moves: vec![
+                    crate::layout::arrange::PartMove {
+                        instance: c1,
+                        position: [13.2, 10.8],
+                        rotation_deg: 0.0,
+                        layer: Layer::Top,
+                    },
+                    crate::layout::arrange::PartMove {
+                        instance: c3,
+                        position: [33.2, 30.8],
+                        rotation_deg: 0.0,
+                        layer: Layer::Top,
+                    },
+                ],
+                copper: None,
             },
         )?;
 
@@ -799,7 +828,17 @@ mod tests {
         let d1 = add_part(&mut proj, &esd_tpl, "D1", [-36.0, 20.0], None, None)?;
         // C1 tagged U1, but we will add an explicit user PlacementIntent::Near -> U2
         // to verify explicit floorplan intents are NEVER overwritten!
-        let c1 = add_part(&mut proj, &cap_tpl, "C1", [-18.0, -4.0], None, Some("U1"))?;
+        let c1 = add_part(
+            &mut proj,
+            &cap_tpl,
+            "C1",
+            [-18.0, -4.0],
+            None,
+            Some(CompanionTarget {
+                instance: u1,
+                terminal: None,
+            }),
+        )?;
 
         connect_net(&mut proj, "XTAL_P", &[(u1, 3), (y1, 1)]);
         connect_net(&mut proj, "XTAL_N", &[(u1, 4), (y1, 2)]);
@@ -891,7 +930,7 @@ mod tests {
             "companion_of must be omitted from JSON when None"
         );
 
-        // Self-target and whitespace are refused without changing revision.
+        // Self-target and unknown terminal are refused without changing revision.
         let rev0 = engine.revision();
         assert!(
             engine
@@ -899,7 +938,10 @@ mod tests {
                     rev0,
                     Operation::Instance(InstanceCommand::SetCompanion {
                         instance: r1,
-                        target: Some("R1".into()),
+                        target: Some(CompanionTarget {
+                            instance: r1,
+                            terminal: None,
+                        }),
                     }),
                 )
                 .is_err()
@@ -910,41 +952,53 @@ mod tests {
                     rev0,
                     Operation::Instance(InstanceCommand::SetCompanion {
                         instance: r1,
-                        target: Some("R2 VDD".into()),
+                        target: Some(CompanionTarget {
+                            instance: r2,
+                            terminal: Some(TerminalId(9999)),
+                        }),
                     }),
                 )
                 .is_err()
         );
         assert_eq!(engine.revision(), rev0);
 
-        // Valid tag sets cleanly and serializes.
+        let r2_t1 = engine
+            .project()
+            .instance(r2)
+            .and_then(|i| engine.project().library.component(i.component))
+            .and_then(|c| c.definition.terminals.first())
+            .map(|t| t.id)
+            .ok_or_else(|| Error::NotFound("r2 terminal".into()))?;
+        let target = CompanionTarget {
+            instance: r2,
+            terminal: Some(r2_t1),
+        };
+
+        // Valid target sets cleanly and serializes.
         engine.apply(
             engine.revision(),
             Operation::Instance(InstanceCommand::SetCompanion {
                 instance: r1,
-                target: Some(" R2:1 ".into()),
+                target: Some(target),
             }),
         )?;
         assert_eq!(
-            engine
-                .project()
-                .instance(r1)
-                .and_then(|i| i.companion_of.as_deref()),
-            Some("R2:1")
+            engine.project().instance(r1).and_then(|i| i.companion_of),
+            Some(target)
         );
 
-        // Restating the same tag is a no-op (no undo step).
+        // Restating the same target is a no-op (no undo step).
         let rev_tagged = engine.revision();
         engine.apply(
             rev_tagged,
             Operation::Instance(InstanceCommand::SetCompanion {
                 instance: r1,
-                target: Some("R2:1".into()),
+                target: Some(target),
             }),
         )?;
         assert_eq!(engine.revision(), rev_tagged);
 
-        // Renaming R2 -> U9 updates R1's companion_of automatically!
+        // Renaming R2 -> U9 keeps R1's typed companion_of intact!
         engine.apply(
             engine.revision(),
             Operation::Instance(InstanceCommand::SetDesignator {
@@ -953,11 +1007,8 @@ mod tests {
             }),
         )?;
         assert_eq!(
-            engine
-                .project()
-                .instance(r1)
-                .and_then(|i| i.companion_of.as_deref()),
-            Some("U9:1")
+            engine.project().instance(r1).and_then(|i| i.companion_of),
+            Some(target)
         );
 
         // Clearing with None removes it again.
@@ -969,21 +1020,15 @@ mod tests {
             }),
         )?;
         assert_eq!(
-            engine
-                .project()
-                .instance(r1)
-                .and_then(|i| i.companion_of.as_deref()),
+            engine.project().instance(r1).and_then(|i| i.companion_of),
             None
         );
 
-        // Undo restores "U9:1".
+        // Undo restores target.
         engine.undo()?;
         assert_eq!(
-            engine
-                .project()
-                .instance(r1)
-                .and_then(|i| i.companion_of.as_deref()),
-            Some("U9:1")
+            engine.project().instance(r1).and_then(|i| i.companion_of),
+            Some(target)
         );
         Ok(())
     }

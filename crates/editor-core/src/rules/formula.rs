@@ -7,6 +7,8 @@
 //! others, is refused with the chain spelled out.
 use super::{DesignRules, RuleKey, RuleValue};
 use crate::diagnostics::{Error, Result};
+use crate::model::ViaTenting;
+use crate::units::{Angle, Nm};
 use rhai::{Dynamic, Engine, EvalAltResult, Scope};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,20 +82,20 @@ pub fn inputs<'a>(formulas: impl IntoIterator<Item = &'a str>) -> BTreeSet<RuleK
         .collect()
 }
 
-/// A rule value as a Rhai value: lengths, areas, angles, fractions and set
-/// ratios are floats, an unchecked ratio is `()`, counts are integers,
-/// flags booleans and pad connections their names.
+/// A rule value as a Rhai value: lengths (mm), areas (mm²), angles (deg),
+/// fractions and set ratios are floats, an unchecked ratio is `()`, counts are
+/// integers, flags booleans, and pad connections / via tenting their names.
 fn to_dynamic(value: RuleValue) -> Dynamic {
     match value {
-        RuleValue::Length(v)
-        | RuleValue::Area(v)
-        | RuleValue::Angle(v)
-        | RuleValue::Fraction(v)
-        | RuleValue::Ratio(Some(v)) => Dynamic::from_float(v),
+        RuleValue::Length(nm) => Dynamic::from_float(nm.to_mm_f64()),
+        RuleValue::Area(um2) => Dynamic::from_float(um2 as f64 / 1_000_000.0),
+        RuleValue::Angle(angle) => Dynamic::from_float(angle.to_degrees_f64()),
+        RuleValue::Fraction(v) | RuleValue::Ratio(Some(v)) => Dynamic::from_float(v),
         RuleValue::Ratio(None) => Dynamic::UNIT,
         RuleValue::Count(n) => Dynamic::from_int(i64::from(n)),
         RuleValue::Flag(f) => Dynamic::from_bool(f),
         RuleValue::Connection(c) => Dynamic::from(super::connection_name(c).to_string()),
+        RuleValue::ViaTenting(t) => Dynamic::from(t.id().to_string()),
     }
 }
 
@@ -106,9 +108,15 @@ fn from_dynamic(key: RuleKey, result: Dynamic) -> Option<RuleValue> {
             .or_else(|| result.as_int().ok().map(|n| n as f64))
     };
     Some(match key.kind() {
-        RuleValue::Length(_) => RuleValue::Length(number()?),
-        RuleValue::Area(_) => RuleValue::Area(number()?),
-        RuleValue::Angle(_) => RuleValue::Angle(number()?),
+        RuleValue::Length(_) => RuleValue::Length(Nm::from_mm_f64_rounded(number()?).ok()?),
+        RuleValue::Area(_) => {
+            let mm2 = number()?;
+            if !(mm2.is_finite() && (0.0..=1.0e6).contains(&mm2)) {
+                return None;
+            }
+            RuleValue::Area((mm2 * 1_000_000.0).round() as u64)
+        }
+        RuleValue::Angle(_) => RuleValue::Angle(Angle::from_degrees_f64_rounded(number()?).ok()?),
         RuleValue::Fraction(_) => RuleValue::Fraction(number()?),
         RuleValue::Ratio(_) if result.is_unit() => RuleValue::Ratio(None),
         RuleValue::Ratio(_) => RuleValue::Ratio(Some(number()?)),
@@ -117,6 +125,10 @@ fn from_dynamic(key: RuleKey, result: Dynamic) -> Option<RuleValue> {
         RuleValue::Connection(_) => {
             let name = result.into_immutable_string().ok()?;
             RuleValue::Connection(super::connection_from_name(&name)?)
+        }
+        RuleValue::ViaTenting(_) => {
+            let name = result.into_immutable_string().ok()?;
+            RuleValue::ViaTenting(ViaTenting::from_id(&name)?)
         }
     })
 }

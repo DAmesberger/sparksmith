@@ -16,13 +16,14 @@ fn apply(engine: &mut Engine, operation: Operation) -> crate::diagnostics::Resul
 }
 
 fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Outline {
+    use crate::tests::support::pt;
     Outline {
-        start: [x0, y0],
+        start: pt([x0, y0]),
         segments: vec![
-            Segment::Line { to: [x1, y0] },
-            Segment::Line { to: [x1, y1] },
-            Segment::Line { to: [x0, y1] },
-            Segment::Line { to: [x0, y0] },
+            Segment::Line { to: pt([x1, y0]) },
+            Segment::Line { to: pt([x1, y1]) },
+            Segment::Line { to: pt([x0, y1]) },
+            Segment::Line { to: pt([x0, y0]) },
         ],
     }
 }
@@ -34,7 +35,11 @@ fn eight_layers() -> Fallible<Engine> {
     let net = engine.project().nets[0].id;
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetStackup(Stackup::preset(8)?)),
+        Operation::Layout(LayoutCommand::EditStackup(StackupEdit {
+            stackup: Stackup::preset(8)?,
+            moves: Vec::new(),
+            removed: Vec::new(),
+        })),
     )?;
     for (layer, y) in [(CopperLayer::Inner(3), 20.0), (CopperLayer::Inner(5), 22.0)] {
         apply(
@@ -92,7 +97,11 @@ fn shrinking_past_copper_is_refused_naming_the_layer_and_changes_nothing() -> Fa
     let before = engine.project().clone();
     let refused = apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetStackup(Stackup::preset(6)?)),
+        Operation::Layout(LayoutCommand::EditStackup(StackupEdit {
+            stackup: Stackup::preset(6)?,
+            moves: Vec::new(),
+            removed: Vec::new(),
+        })),
     );
     assert!(
         matches!(&refused, Err(Error::Conflict(m)) if m == "Inner 5 still carries 1 track, 1 keepout; move or delete it first"),
@@ -107,7 +116,11 @@ fn shrinking_past_copper_is_refused_naming_the_layer_and_changes_nothing() -> Fa
     fill_only = Engine::from_file(file)?;
     let refused = apply(
         &mut fill_only,
-        Operation::Layout(LayoutCommand::SetStackup(Stackup::preset(6)?)),
+        Operation::Layout(LayoutCommand::EditStackup(StackupEdit {
+            stackup: Stackup::preset(6)?,
+            moves: Vec::new(),
+            removed: Vec::new(),
+        })),
     );
     assert!(
         matches!(&refused, Err(Error::Conflict(m)) if m.starts_with("Inner 6 still carries 1 fill")),

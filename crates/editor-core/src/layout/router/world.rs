@@ -217,9 +217,9 @@ impl Piece {
                 .filter(|l| via.on(*l, stack))
                 .collect(),
             core: Core {
-                a: via.position,
-                b: via.position,
-                half: via.diameter / 2.0,
+                a: via.position_mm(),
+                b: via.position_mm(),
+                half: via.diameter_mm() / 2.0,
             },
             ring: CopperRing::of_via(via),
             drill: Some(CopperRing::of_drill(via)),
@@ -370,7 +370,7 @@ impl<'a> Ctx<'a> {
     /// closer to an edge than the rules allow.
     fn edge_hit(&self, probe: &Piece) -> Option<Hit> {
         let edge = |target| Some(Hit { target, net: None });
-        if !probe.ring.inside(self.project.board_size) {
+        if !probe.ring.inside(self.project.board_size_mm()) {
             return edge(Target::Edge);
         }
         let limit = self.edge_limit(probe);
@@ -621,9 +621,9 @@ impl<'a> Ctx<'a> {
                 if let Some(t) = self.base_track(k) {
                     return segment(
                         Core {
-                            a: t.start,
-                            b: t.end,
-                            half: t.width / 2.0,
+                            a: t.start_mm(),
+                            b: t.end_mm(),
+                            half: t.width_mm() / 2.0,
                         },
                         CopperObject::Track,
                         Some(t.net),
@@ -633,9 +633,9 @@ impl<'a> Ctx<'a> {
                 if let Some(v) = self.base_via(k) {
                     return segment(
                         Core {
-                            a: v.position,
-                            b: v.position,
-                            half: v.diameter / 2.0,
+                            a: v.position_mm(),
+                            b: v.position_mm(),
+                            half: v.diameter_mm() / 2.0,
                         },
                         CopperObject::Via,
                         Some(v.net),

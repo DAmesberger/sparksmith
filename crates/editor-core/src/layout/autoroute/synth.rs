@@ -171,13 +171,13 @@ impl SynthBoardConfig {
 /// Build a complete, valid synthetic `RuleProfile` programmatically without
 /// embedding external library files (`no-builtin-data` compliant).
 pub fn synth_rule_profile(fine_pitch: bool) -> Result<RuleProfile> {
-    let clearance = if fine_pitch { 0.125 } else { 0.15 };
-    let track_default = if fine_pitch { 0.15 } else { 0.2 };
-    let track_min = if fine_pitch { 0.1 } else { 0.125 };
-    let via_drill = if fine_pitch { 0.2 } else { 0.3 };
-    let via_diam = if fine_pitch { 0.45 } else { 0.6 };
-    let edge_clear = 0.3;
-    let hole_clear = 0.22;
+    let clearance: f64 = if fine_pitch { 0.125 } else { 0.15 };
+    let track_default: f64 = if fine_pitch { 0.15 } else { 0.2 };
+    let track_min: f64 = if fine_pitch { 0.1 } else { 0.125 };
+    let via_drill: f64 = if fine_pitch { 0.2 } else { 0.3 };
+    let via_diam: f64 = if fine_pitch { 0.45 } else { 0.6 };
+    let edge_clear: f64 = 0.3;
+    let hole_clear: f64 = 0.22;
 
     let mut entries = BTreeMap::new();
     let v = |rv: RuleValue| RuleEntry::value(rv, "synthetic routing benchmark");
@@ -187,8 +187,8 @@ pub fn synth_rule_profile(fine_pitch: bool) -> Result<RuleProfile> {
             continue;
         }
         let val = match key {
-            RuleKey::TrackWidthMin => RuleValue::Length(track_min),
-            RuleKey::TrackWidthDefault => RuleValue::Length(track_default),
+            RuleKey::TrackWidthMin => RuleValue::Length(nm_mm(track_min)),
+            RuleKey::TrackWidthDefault => RuleValue::Length(nm_mm(track_default)),
             RuleKey::Clearance { a, b } => {
                 let d = if a == CopperObject::BoardEdge || b == CopperObject::BoardEdge {
                     edge_clear
@@ -203,44 +203,44 @@ pub fn synth_rule_profile(fine_pitch: bool) -> Result<RuleProfile> {
                 } else {
                     clearance
                 };
-                RuleValue::Length(d)
+                RuleValue::Length(nm_mm(d))
             }
-            RuleKey::DrillMin => RuleValue::Length(0.15),
-            RuleKey::ViaAnnularRingMin => RuleValue::Length(0.1),
-            RuleKey::PthAnnularRingMin => RuleValue::Length(0.1),
-            RuleKey::NpthAnnularRingMin => RuleValue::Length(0.0),
+            RuleKey::DrillMin => RuleValue::Length(nm_mm(0.15)),
+            RuleKey::ViaAnnularRingMin => RuleValue::Length(nm_mm(0.1)),
+            RuleKey::PthAnnularRingMin => RuleValue::Length(nm_mm(0.1)),
+            RuleKey::NpthAnnularRingMin => RuleValue::Length(nm_mm(0.0)),
             RuleKey::AspectRatioMax => RuleValue::Ratio(None),
-            RuleKey::ViaDrillDefault => RuleValue::Length(via_drill),
-            RuleKey::ViaDiameterDefault => RuleValue::Length(via_diam),
-            RuleKey::MaskExpansion => RuleValue::Length(0.05),
-            RuleKey::MaskWebMin => RuleValue::Length(0.1),
-            RuleKey::TentVias => RuleValue::Flag(true),
-            RuleKey::SilkLineWidthMin => RuleValue::Length(0.1),
-            RuleKey::SilkTextHeightMin => RuleValue::Length(0.6),
-            RuleKey::SilkPadClearance => RuleValue::Length(0.0),
-            RuleKey::SilkEdgeClearance => RuleValue::Length(0.0),
-            RuleKey::PasteReduction => RuleValue::Length(0.0),
-            RuleKey::CourtyardClearance => RuleValue::Length(0.0),
-            RuleKey::FillClearance => RuleValue::Length(clearance.max(0.18)),
-            RuleKey::FillWidthMin => RuleValue::Length(0.2),
-            RuleKey::ThermalSpokeWidth => RuleValue::Length(0.25),
+            RuleKey::ViaDrillDefault => RuleValue::Length(nm_mm(via_drill)),
+            RuleKey::ViaDiameterDefault => RuleValue::Length(nm_mm(via_diam)),
+            RuleKey::MaskExpansion => RuleValue::Length(nm_mm(0.05)),
+            RuleKey::MaskWebMin => RuleValue::Length(nm_mm(0.1)),
+            RuleKey::ViaTenting => RuleValue::ViaTenting(crate::model::ViaTenting::Both),
+            RuleKey::SilkLineWidthMin => RuleValue::Length(nm_mm(0.1)),
+            RuleKey::SilkTextHeightMin => RuleValue::Length(nm_mm(0.6)),
+            RuleKey::SilkPadClearance => RuleValue::Length(nm_mm(0.0)),
+            RuleKey::SilkEdgeClearance => RuleValue::Length(nm_mm(0.0)),
+            RuleKey::PasteReduction => RuleValue::Length(nm_mm(0.0)),
+            RuleKey::CourtyardClearance => RuleValue::Length(nm_mm(0.0)),
+            RuleKey::FillClearance => RuleValue::Length(nm_mm(clearance.max(0.18))),
+            RuleKey::FillWidthMin => RuleValue::Length(nm_mm(0.2)),
+            RuleKey::ThermalSpokeWidth => RuleValue::Length(nm_mm(0.25)),
             RuleKey::ThermalSpokeCount => RuleValue::Count(4),
-            RuleKey::ThermalGap => RuleValue::Length(0.2),
-            RuleKey::ThermalAngle => RuleValue::Angle(45.0),
+            RuleKey::ThermalGap => RuleValue::Length(nm_mm(0.2)),
+            RuleKey::ThermalAngle => RuleValue::Angle(Angle::normalized(45_000)),
             RuleKey::FillConnection => RuleValue::Connection(PadConnection::Thermal),
-            RuleKey::IslandAreaMin => RuleValue::Area(0.0),
-            RuleKey::GullWingWidthExtra => RuleValue::Length(0.15),
-            RuleKey::ChipGapMin => RuleValue::Length(0.15),
-            RuleKey::ExposedPadClearance => RuleValue::Length(0.15),
-            RuleKey::GullWingToeShift => RuleValue::Length(0.1),
-            RuleKey::ThtDrillClearance => RuleValue::Length(0.25),
-            RuleKey::ThtLandExtra => RuleValue::Length(0.5),
-            RuleKey::ThtLandGap => RuleValue::Length(0.2),
-            RuleKey::CopperAngleMin => RuleValue::Angle(0.0),
-            RuleKey::SliverWidthMin => RuleValue::Length(0.0),
-            RuleKey::BoardOutlineFit => RuleValue::Length(0.01),
+            RuleKey::IslandAreaMin => RuleValue::Area(0),
+            RuleKey::GullWingWidthExtra => RuleValue::Length(nm_mm(0.15)),
+            RuleKey::ChipGapMin => RuleValue::Length(nm_mm(0.15)),
+            RuleKey::ExposedPadClearance => RuleValue::Length(nm_mm(0.15)),
+            RuleKey::GullWingToeShift => RuleValue::Length(nm_mm(0.1)),
+            RuleKey::ThtDrillClearance => RuleValue::Length(nm_mm(0.25)),
+            RuleKey::ThtLandExtra => RuleValue::Length(nm_mm(0.5)),
+            RuleKey::ThtLandGap => RuleValue::Length(nm_mm(0.2)),
+            RuleKey::CopperAngleMin => RuleValue::Angle(Angle::ZERO),
+            RuleKey::SliverWidthMin => RuleValue::Length(nm_mm(0.0)),
+            RuleKey::BoardOutlineFit => RuleValue::Length(nm_mm(0.01)),
             RuleKey::SilkTextStrokeShare => RuleValue::Fraction(0.14),
-            RuleKey::PairGapTolerance => RuleValue::Length(0.02),
+            RuleKey::PairGapTolerance => RuleValue::Length(nm_mm(0.02)),
             RuleKey::PairGapToleranceShare => RuleValue::Fraction(0.1),
             _ => continue,
         };
@@ -791,7 +791,7 @@ pub fn apply_plan_to_clone(project: &Project, plan: &AutoroutePlan) -> Project {
     }
     for mv in &plan.edits.move_vias {
         if let Some(v) = routed.vias.iter_mut().find(|v| v.id == mv.id) {
-            v.position = mv.position;
+            v.position = point_nm(mv.position);
         }
     }
     for add_t in &plan.edits.add {
@@ -800,10 +800,11 @@ pub fn apply_plan_to_clone(project: &Project, plan: &AutoroutePlan) -> Project {
         routed.tracks.push(Track {
             id,
             net: add_t.net,
-            start: add_t.start,
-            end: add_t.end,
-            width: add_t.width,
+            start: point_nm(add_t.start),
+            end: point_nm(add_t.end),
+            width_nm: nm_mm(add_t.width),
             layer: add_t.layer,
+            teardrop: None,
             locked: false,
         });
     }
@@ -813,12 +814,13 @@ pub fn apply_plan_to_clone(project: &Project, plan: &AutoroutePlan) -> Project {
         routed.vias.push(Via {
             id,
             net: add_v.net,
-            position: add_v.position,
-            drill: add_v.drill,
-            diameter: add_v.diameter,
+            position: point_nm(add_v.position),
+            drill_nm: nm_mm(add_v.drill),
+            diameter_nm: nm_mm(add_v.diameter),
             span: add_v.span,
-            tented: add_v.tented,
+            tenting: add_v.tenting,
             fill: add_v.fill,
+            backdrill: add_v.backdrill,
             locked: false,
         });
     }
@@ -849,7 +851,7 @@ pub fn evaluate_craftsmanship(project: &Project, report: &AutorouteReport) -> Cr
         anchors_by_net
             .entry(via.net)
             .or_default()
-            .push(via.position);
+            .push(via.position_mm());
     }
     let near_anchor = |net: Id, pt: Point, tol: f64| -> bool {
         anchors_by_net.get(&net).is_some_and(|pts| {
@@ -863,8 +865,11 @@ pub fn evaluate_craftsmanship(project: &Project, report: &AutorouteReport) -> Cr
     let mut vertex_dirs: BTreeMap<VertexKey, Vec<[f64; 2]>> = BTreeMap::new();
     let mut micro_jog_count = 0usize;
     for t in &project.tracks {
-        let dx = t.end[0] - t.start[0];
-        let dy = t.end[1] - t.start[1];
+        let t_start = t.start_mm();
+        let t_end = t.end_mm();
+        let t_width = t.width_mm();
+        let dx = t_end[0] - t_start[0];
+        let dy = t_end[1] - t_start[1];
         let len = (dx * dx + dy * dy).sqrt();
         if len < 1e-9 {
             continue;
@@ -872,18 +877,18 @@ pub fn evaluate_craftsmanship(project: &Project, report: &AutorouteReport) -> Cr
         let ux = dx / len;
         let uy = dy / len;
         vertex_dirs
-            .entry((t.net, t.layer, snap(t.start)))
+            .entry((t.net, t.layer, snap(t_start)))
             .or_default()
             .push([ux, uy]);
         vertex_dirs
-            .entry((t.net, t.layer, snap(t.end)))
+            .entry((t.net, t.layer, snap(t_end)))
             .or_default()
             .push([-ux, -uy]);
 
-        let exit_tol = (t.width * 1.5).max(0.35);
-        if len < 2.0 * t.width
-            && !near_anchor(t.net, t.start, exit_tol)
-            && !near_anchor(t.net, t.end, exit_tol)
+        let exit_tol = (t_width * 1.5).max(0.35);
+        if len < 2.0 * t_width
+            && !near_anchor(t.net, t_start, exit_tol)
+            && !near_anchor(t.net, t_end, exit_tol)
         {
             micro_jog_count += 1;
         }
@@ -949,15 +954,17 @@ pub fn evaluate_craftsmanship(project: &Project, report: &AutorouteReport) -> Cr
     let max_samples = project.tracks.len().min(512);
     let step = (project.tracks.len() / max_samples.max(1)).max(1);
     for (idx, t) in project.tracks.iter().enumerate().step_by(step) {
-        let half_w = 0.5 * t.width;
+        let t_start = t.start_mm();
+        let t_end = t.end_mm();
+        let half_w = 0.5 * t.width_mm();
         let mut best_ratio = 1.0_f64;
         for (j, other) in project.tracks.iter().enumerate() {
             if idx == j || other.net == t.net || other.layer != t.layer {
                 continue;
             }
-            let dist = seg_to_seg_distance(t.start, t.end, other.start, other.end)
+            let dist = seg_to_seg_distance(t_start, t_end, other.start_mm(), other.end_mm())
                 - half_w
-                - 0.5 * other.width;
+                - 0.5 * other.width_mm();
             let req = rules
                 .clearance(
                     CopperObject::Track,
@@ -974,7 +981,7 @@ pub fn evaluate_craftsmanship(project: &Project, report: &AutorouteReport) -> Cr
                 continue;
             }
             let pad_r = 0.5 * (pad.size[0].max(pad.size[1]));
-            let dist = segment_distance(pad.position, t.start, t.end) - half_w - pad_r;
+            let dist = segment_distance(pad.position, t_start, t_end) - half_w - pad_r;
             let req = rules
                 .clearance(
                     CopperObject::Track,
@@ -1142,7 +1149,7 @@ pub fn extract_trace_record(
     }
 
     // 3. Extract L3a records.
-    let l3a_feats = extract_l3a_features(&global.tasks, &space, bare.board_size);
+    let l3a_feats = extract_l3a_features(&global.tasks, &space, bare.board_size_mm());
     let mut l3a_records = Vec::with_capacity(global.tasks.len());
     for (task, feat) in global.tasks.iter().zip(l3a_feats) {
         let row = row_by_net.get(&task.net);
@@ -1454,7 +1461,6 @@ impl BoardBuilder {
             marking: None,
             review: None,
             value_template: None,
-            generic: None,
             next_local: (2 * n + 2) as u32,
             designator_prefix: prefix.into(),
             terminals,
@@ -1463,6 +1469,8 @@ impl BoardBuilder {
             representations: vec![SymbolRef::new(sym_id, Revision::FIRST)],
             implementations: vec![BindingRef::new(bind_id, Revision::FIRST)],
             fields: Vec::new(),
+            sim_models: Vec::new(),
+            thermal: None,
         };
 
         let symbol = SymbolDefinition {
@@ -1608,6 +1616,7 @@ impl BoardBuilder {
             bom_excluded: false,
             placement_excluded: false,
             companion_of: None,
+            alternates: Vec::new(),
         });
 
         // Place each schematic symbol in its own non-overlapping grid cell.
@@ -1629,8 +1638,8 @@ impl BoardBuilder {
 
         self.project.placements.push(Placement {
             instance: inst_id,
-            position: board_pos,
-            rotation_deg,
+            position: PointNm::from_mm_f64_rounded(board_pos)?,
+            rotation_mdeg: Angle::from_degrees_f64_rounded(rotation_deg)?,
             layer,
             locked: false,
             fill_override: Default::default(),
@@ -1755,14 +1764,15 @@ impl BoardBuilder {
 
 fn build_stackup(kind: StackupKind) -> Stackup {
     let foil = |um: f64, plane: bool| CopperFoil {
-        thickness_um: um,
+        thickness_nm: Nm::from_um_f64_rounded(um).unwrap_or(Nm::ZERO),
         plane,
     };
     let diel = |dkind: DielectricKind, mm: f64| Dielectric {
         kind: dkind,
-        thickness_mm: mm,
+        thickness_nm: nm_mm(mm),
         glass: GlassStyle::Style2116,
         dk: Some(4.2),
+        df: None,
         sheets: Vec::new(),
     };
     let (copper, dielectrics) = match kind {
@@ -1832,10 +1842,12 @@ fn build_stackup(kind: StackupKind) -> Stackup {
         }),
         mask_top: true,
         mask_bottom: true,
-        mask_um: 20.0,
+        mask_nm: Nm::from_um_f64_rounded(20.0).unwrap_or(Nm::ZERO),
         mask_laminate_nm: nm_mm(0.025),
         silkscreen_top: true,
         silkscreen_bottom: true,
+        zones: Vec::new(),
+        bend_lines: Vec::new(),
         dk_estimates: Default::default(),
         picked: None,
     }
@@ -2136,12 +2148,20 @@ fn bga_grid_pads(side: usize, pitch: f64) -> Vec<Point> {
 
 fn rect_outline(x0: f64, y0: f64, x1: f64, y1: f64) -> Outline {
     Outline {
-        start: [x0, y0],
+        start: point_nm([x0, y0]),
         segments: vec![
-            Segment::Line { to: [x1, y0] },
-            Segment::Line { to: [x1, y1] },
-            Segment::Line { to: [x0, y1] },
-            Segment::Line { to: [x0, y0] },
+            Segment::Line {
+                to: point_nm([x1, y0]),
+            },
+            Segment::Line {
+                to: point_nm([x1, y1]),
+            },
+            Segment::Line {
+                to: point_nm([x0, y1]),
+            },
+            Segment::Line {
+                to: point_nm([x0, y0]),
+            },
         ],
     }
 }

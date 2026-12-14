@@ -37,7 +37,7 @@ use crate::layout::physical::LandOwner;
 use crate::layout::{self, PlacedPad};
 use crate::layout::{BoardDrawing, PlacedItem};
 use crate::library::{CHECK_CHORD_MM, OffsetPiece, Outline, PadKind, PadShape, PasteRule, Segment};
-use crate::model::board::{CutoutKind, arc_geometry};
+use crate::model::board::CutoutKind;
 use crate::model::fill::FilledRegion;
 use crate::model::{CopperLayer, Layer, Project};
 use std::borrow::Cow;
@@ -136,8 +136,8 @@ impl<'a> Board<'a> {
                 .iter()
                 .map(|i| (i.id, i.designator.clone()))
                 .collect(),
-            mask_expansion: rules.mask.expansion,
-            paste_reduction: rules.paste.reduction,
+            mask_expansion: rules.mask.expansion_nm.to_mm_f64(),
+            paste_reduction: rules.paste.reduction_nm.to_mm_f64(),
         }
     }
 
@@ -470,11 +470,15 @@ fn copper_mixed_panel(
         for fill in project.fills.iter().filter(|f| f.layer == layer) {
             if let Some(computed) = &fill.computed {
                 for region in &computed.regions {
-                    let outer: Vec<Point> = region.outer.iter().map(|p| st.apply(*p)).collect();
+                    let outer: Vec<Point> = region
+                        .outer
+                        .iter()
+                        .map(|p| st.apply(p.to_mm_f64()))
+                        .collect();
                     let holes: Vec<Vec<Point>> = region
                         .holes
                         .iter()
-                        .map(|h| h.iter().map(|p| st.apply(*p)).collect())
+                        .map(|h| h.iter().map(|p| st.apply(p.to_mm_f64())).collect())
                         .collect();
                     w.object(&[("N", board.net(fill.net))]);
                     w.polarity(true);
@@ -493,15 +497,19 @@ fn copper_mixed_panel(
             w.region(Some("EtchedComponent"), start, &segs)?;
         }
         for track in project.tracks.iter().filter(|t| t.layer == layer) {
-            let d = w.aperture(Aperture::circle(track.width)?, Some("Conductor"));
+            let d = w.aperture(Aperture::circle(track.width_mm())?, Some("Conductor"));
             w.object(&[("N", board.net(Some(track.net)))]);
-            w.stroke(d, st.apply(track.start), &[Seg::Line(st.apply(track.end))])?;
+            w.stroke(
+                d,
+                st.apply(track.start_mm()),
+                &[Seg::Line(st.apply(track.end_mm()))],
+            )?;
         }
         let stack = project.stackup.layers();
         for via in project.vias.iter().filter(|v| v.on(layer, &stack)) {
-            let d = w.aperture(Aperture::circle(via.diameter)?, Some("ViaPad"));
+            let d = w.aperture(Aperture::circle(via.diameter_mm())?, Some("ViaPad"));
             w.object(&[("N", board.net(Some(via.net)))]);
-            w.flash(d, st.apply(via.position))?;
+            w.flash(d, st.apply(via.position_mm()))?;
         }
         for l in lands.iter().filter(|l| l.on(layer)) {
             if let (LandOwner::Washer { .. }, Shape::Circle { center, radius }) =
@@ -579,19 +587,19 @@ fn mask_mixed_panel(
         for via in project
             .vias
             .iter()
-            .filter(|v| !v.tented && v.on(CopperLayer::from(side), &stack))
+            .filter(|v| !v.is_tented_on(side) && v.on(CopperLayer::from(side), &stack))
         {
             let d = w.aperture(Aperture::circle(via.mask_opening(e))?, None);
-            w.flash(d, st.apply(via.position))?;
+            w.flash(d, st.apply(via.position_mm()))?;
         }
         for hole in &project.board().holes {
             let size = if hole.plated {
-                hole.pad_diameter.unwrap_or(hole.drill)
+                hole.pad_diameter_mm().unwrap_or_else(|| hole.drill_mm())
             } else {
-                hole.drill
+                hole.drill_mm()
             };
             let d = w.aperture(Aperture::circle(size + 2.0 * e)?, None);
-            w.flash(d, st.apply(hole.at))?;
+            w.flash(d, st.apply(hole.at_mm()))?;
         }
         for pad in &board.pads {
             let on = match pad.pad.kind {
@@ -641,7 +649,9 @@ fn paste_mixed_panel(
             let shrink = |by: f64| pad.pad.shape.offset_pieces(-by, CHECK_CHORD_MM);
             let pieces: Vec<OffsetPiece> = match &pad.pad.paste {
                 PasteRule::Inherit => match pad.pad.kind {
-                    PadKind::Smd | PadKind::Mechanical if pad.pad.hole.is_none() => {
+                    PadKind::Smd | PadKind::ExposedThermal | PadKind::Mechanical
+                        if pad.pad.hole.is_none() =>
+                    {
                         shrink(board.paste_reduction)
                     }
                     _ => Vec::new(),
@@ -808,11 +818,15 @@ fn copper_panel(
         for fill in project.fills.iter().filter(|f| f.layer == layer) {
             if let Some(computed) = &fill.computed {
                 for region in &computed.regions {
-                    let outer: Vec<Point> = region.outer.iter().map(|p| st.apply(*p)).collect();
+                    let outer: Vec<Point> = region
+                        .outer
+                        .iter()
+                        .map(|p| st.apply(p.to_mm_f64()))
+                        .collect();
                     let holes: Vec<Vec<Point>> = region
                         .holes
                         .iter()
-                        .map(|h| h.iter().map(|p| st.apply(*p)).collect())
+                        .map(|h| h.iter().map(|p| st.apply(p.to_mm_f64())).collect())
                         .collect();
                     w.object(&[("N", board.net(fill.net))]);
                     w.polarity(true);
@@ -834,15 +848,19 @@ fn copper_panel(
             w.region(Some("EtchedComponent"), start, &segs)?;
         }
         for track in project.tracks.iter().filter(|t| t.layer == layer) {
-            let d = w.aperture(Aperture::circle(track.width)?, Some("Conductor"));
+            let d = w.aperture(Aperture::circle(track.width_mm())?, Some("Conductor"));
             w.object(&[("N", board.net(Some(track.net)))]);
-            w.stroke(d, st.apply(track.start), &[Seg::Line(st.apply(track.end))])?;
+            w.stroke(
+                d,
+                st.apply(track.start_mm()),
+                &[Seg::Line(st.apply(track.end_mm()))],
+            )?;
         }
         let stack = project.stackup.layers();
         for via in project.vias.iter().filter(|v| v.on(layer, &stack)) {
-            let d = w.aperture(Aperture::circle(via.diameter)?, Some("ViaPad"));
+            let d = w.aperture(Aperture::circle(via.diameter_mm())?, Some("ViaPad"));
             w.object(&[("N", board.net(Some(via.net)))]);
-            w.flash(d, st.apply(via.position))?;
+            w.flash(d, st.apply(via.position_mm()))?;
         }
         for l in lands.iter().filter(|l| l.on(layer)) {
             if let (LandOwner::Washer { .. }, Shape::Circle { center, radius }) =
@@ -918,19 +936,19 @@ fn mask_panel(
         for via in project
             .vias
             .iter()
-            .filter(|v| !v.tented && v.on(CopperLayer::from(side), &stack))
+            .filter(|v| !v.is_tented_on(side) && v.on(CopperLayer::from(side), &stack))
         {
             let d = w.aperture(Aperture::circle(via.mask_opening(e))?, None);
-            w.flash(d, st.apply(via.position))?;
+            w.flash(d, st.apply(via.position_mm()))?;
         }
         for hole in &project.board().holes {
             let size = if hole.plated {
-                hole.pad_diameter.unwrap_or(hole.drill)
+                hole.pad_diameter_mm().unwrap_or_else(|| hole.drill_mm())
             } else {
-                hole.drill
+                hole.drill_mm()
             };
             let d = w.aperture(Aperture::circle(size + 2.0 * e)?, None);
-            w.flash(d, st.apply(hole.at))?;
+            w.flash(d, st.apply(hole.at_mm()))?;
         }
         for pad in &board.pads {
             let on = match pad.pad.kind {
@@ -977,7 +995,9 @@ fn paste_panel(
             let shrink = |by: f64| pad.pad.shape.offset_pieces(-by, CHECK_CHORD_MM);
             let pieces: Vec<OffsetPiece> = match &pad.pad.paste {
                 PasteRule::Inherit => match pad.pad.kind {
-                    PadKind::Smd | PadKind::Mechanical if pad.pad.hole.is_none() => {
+                    PadKind::Smd | PadKind::ExposedThermal | PadKind::Mechanical
+                        if pad.pad.hole.is_none() =>
+                    {
                         shrink(board.paste_reduction)
                     }
                     _ => Vec::new(),
@@ -1130,7 +1150,7 @@ fn pad_function(pad: &PlacedPad) -> &'static str {
             Some(crate::library::FiducialRole::Global) => "FiducialPad,Global",
             _ => "FiducialPad,Local",
         },
-        PadKind::Smd | PadKind::Mechanical | PadKind::NonPlatedHole => {
+        PadKind::Smd | PadKind::ExposedThermal | PadKind::Mechanical | PadKind::NonPlatedHole => {
             if pad.pad.hole.is_some() {
                 "ComponentPad"
             } else {
@@ -1174,7 +1194,7 @@ fn copper(board: &Board<'_>, layer: CopperLayer, attributes: &[(&str, String)]) 
         .flat_map(|(net, regions)| {
             regions
                 .iter()
-                .map(move |region| (signed_area2(&region.outer).abs(), *net, region))
+                .map(move |region| (signed_area2(&region.outer_mm()).abs(), *net, region))
         })
         .collect();
     // Material nested inside a hole, including another net, is added last.
@@ -1183,11 +1203,11 @@ fn copper(board: &Board<'_>, layer: CopperLayer, attributes: &[(&str, String)]) 
         let net = *net;
         w.object(&[("N", board.net(net))]);
         w.polarity(true);
-        polygon_region(&mut w, Some("Conductor"), &region.outer)?;
+        polygon_region(&mut w, Some("Conductor"), &region.outer_mm())?;
         if !region.holes.is_empty() {
             w.polarity(false);
-            for hole in &region.holes {
-                polygon_region(&mut w, None, hole)?;
+            for hole in region.holes_mm() {
+                polygon_region(&mut w, None, &hole)?;
             }
             // Nets whose pours overlap (which the check never lets out) keep
             // their copper in each other's holes: what the holes just
@@ -1203,7 +1223,7 @@ fn copper(board: &Board<'_>, layer: CopperLayer, attributes: &[(&str, String)]) 
                     polygon_region(
                         &mut w,
                         Some("Conductor"),
-                        &cut_in(piece.outer, piece.holes)?,
+                        &cut_in(piece.outer_mm(), piece.holes_mm())?,
                     )?;
                 }
             }
@@ -1222,15 +1242,15 @@ fn copper(board: &Board<'_>, layer: CopperLayer, attributes: &[(&str, String)]) 
         w.region(Some("EtchedComponent"), start, &segments)?;
     }
     for track in project.tracks.iter().filter(|t| t.layer == layer) {
-        let d = w.aperture(Aperture::circle(track.width)?, Some("Conductor"));
+        let d = w.aperture(Aperture::circle(track.width_mm())?, Some("Conductor"));
         w.object(&[("N", board.net(Some(track.net)))]);
-        w.stroke(d, track.start, &[Seg::Line(track.end)])?;
+        w.stroke(d, track.start_mm(), &[Seg::Line(track.end_mm())])?;
     }
     let stack = project.stackup.layers();
     for via in project.vias.iter().filter(|v| v.on(layer, &stack)) {
-        let d = w.aperture(Aperture::circle(via.diameter)?, Some("ViaPad"));
+        let d = w.aperture(Aperture::circle(via.diameter_mm())?, Some("ViaPad"));
         w.object(&[("N", board.net(Some(via.net)))]);
-        w.flash(d, via.position)?;
+        w.flash(d, via.position_mm())?;
     }
     // Every land of the board's physical inventory on this layer: the
     // washers of plated mounting holes, then the pads with copper, with
@@ -1285,19 +1305,19 @@ fn mask(board: &Board<'_>, side: Layer, attributes: &[(&str, String)]) -> Result
     for via in project
         .vias
         .iter()
-        .filter(|v| !v.tented && v.on(CopperLayer::from(side), &stack))
+        .filter(|v| !v.is_tented_on(side) && v.on(CopperLayer::from(side), &stack))
     {
         let d = w.aperture(Aperture::circle(via.mask_opening(e))?, None);
-        w.flash(d, via.position)?;
+        w.flash(d, via.position_mm())?;
     }
     for hole in project.board().holes.iter() {
         let size = if hole.plated {
-            hole.pad_diameter.unwrap_or(hole.drill)
+            hole.pad_diameter_mm().unwrap_or_else(|| hole.drill_mm())
         } else {
-            hole.drill
+            hole.drill_mm()
         };
         let d = w.aperture(Aperture::circle(size + 2.0 * e)?, None);
-        w.flash(d, hole.at)?;
+        w.flash(d, hole.at_mm())?;
     }
     for pad in &board.pads {
         let on = match pad.pad.kind {
@@ -1408,7 +1428,9 @@ fn paste(board: &Board<'_>, side: Layer, attributes: &[(&str, String)]) -> Resul
         let shrink = |by: f64| pad.pad.shape.offset_pieces(-by, CHECK_CHORD_MM);
         let pieces: Vec<OffsetPiece> = match &pad.pad.paste {
             PasteRule::Inherit => match pad.pad.kind {
-                PadKind::Smd | PadKind::Mechanical if pad.pad.hole.is_none() => {
+                PadKind::Smd | PadKind::ExposedThermal | PadKind::Mechanical
+                    if pad.pad.hole.is_none() =>
+                {
                     shrink(board.paste_reduction)
                 }
                 _ => Vec::new(),
@@ -1526,30 +1548,38 @@ fn profile(project: &Project, attributes: &[(&str, String)]) -> Result<Vec<u8>> 
     w.finish()
 }
 
-/// An exact outline (lines and bulge arcs) through `t` as a path; a
-/// reflection reverses every arc.
+/// An exact outline (lines and arcs) through `t` as a path; a reflection
+/// reverses every arc.
 pub fn outline_path(outline: &Outline, t: &Transform2) -> (Point, Vec<Seg>) {
-    let start = t.apply(outline.start);
-    let mut from = start;
+    let start_nm = outline.start;
+    let start = t.apply(start_nm.to_mm_f64());
+    let mut from_nm = start_nm;
     let mut segs = Vec::with_capacity(outline.segments.len());
     for s in &outline.segments {
-        let to = t.apply(s.to());
+        let to_nm = s.to();
+        let to = t.apply(to_nm.to_mm_f64());
         match *s {
-            Segment::Arc { bulge, .. } if bulge.abs() > 1e-12 => {
-                let bulge = if t.mirror { -bulge } else { bulge };
-                match arc_geometry(from, to, bulge) {
-                    Some(arc) => segs.push(Seg::Arc {
+            Segment::Arc(arc_nm) => {
+                let full = from_nm == to_nm;
+                if full || arc_nm.to_bulge(from_nm).abs() > 1e-12 {
+                    let center = t.apply(arc_nm.centre.to_mm_f64());
+                    let ccw = matches!(
+                        arc_nm.direction,
+                        crate::units::ArcDirection::CounterClockwise
+                    ) ^ t.mirror;
+                    segs.push(Seg::Arc {
                         to,
-                        center: arc.center,
-                        ccw: arc.sweep > 0.0,
-                        full: false,
-                    }),
-                    None => segs.push(Seg::Line(to)),
+                        center,
+                        ccw,
+                        full,
+                    });
+                } else {
+                    segs.push(Seg::Line(to));
                 }
             }
-            _ => segs.push(Seg::Line(to)),
+            Segment::Line { .. } => segs.push(Seg::Line(to)),
         }
-        from = to;
+        from_nm = to_nm;
     }
     (start, segs)
 }

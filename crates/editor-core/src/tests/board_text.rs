@@ -39,7 +39,7 @@ fn add(engine: &mut Engine, spec: BoardTextSpec) -> Fallible<Id> {
 
 /// The middle of the showcase board.
 fn middle(engine: &Engine) -> [f64; 2] {
-    let [w, h] = engine.project().board_size;
+    let [w, h] = engine.project().board_size_mm();
     [w / 2.0, h / 2.0]
 }
 
@@ -208,7 +208,8 @@ fn small_board_text_and_text_past_the_edge_are_reported() -> Fallible {
         .rules
         .effective()
         .silkscreen
-        .text_height_min;
+        .text_height_min_nm
+        .to_mm_f64();
     assert!(min > 0.1, "the showcase's rules state a minimum: {min}");
     let at = middle(&engine);
     let id = add(&mut engine, spec("small", at, min - 0.1, Layer::Top)?)?;
@@ -284,7 +285,8 @@ fn a_file_with_board_texts_the_commands_refuse_is_refused_when_opened() -> Falli
     let decode = |texts: Vec<serde_json::Value>| -> Fallible<crate::Result<_>> {
         let mut file = value.clone();
         file["project"]["board_texts"] = serde_json::Value::Array(texts);
-        Ok(crate::format::decode(&serde_json::to_vec(&file)?))
+        let parsed: crate::format::EditorFile = serde_json::from_value(file)?;
+        Ok(parsed.validate().map(|()| parsed))
     };
     decode(texts.clone())??;
     let next_id = value["project"]["next_id"]
@@ -345,8 +347,16 @@ fn board_text_over_a_pad_or_off_the_board_is_a_live_board_finding() -> Fallible 
         .find(|p| {
             !p.pad.kind.through_hole()
                 && p.layer == Layer::Top
-                && p.mask_expansion(engine.project().rules.effective().mask.expansion)
-                    .is_some()
+                && p.mask_expansion(
+                    engine
+                        .project()
+                        .rules
+                        .effective()
+                        .mask
+                        .expansion_nm
+                        .to_mm_f64(),
+                )
+                .is_some()
         })
         .ok_or("the showcase has a top surface pad")?;
     let part = pad.instance;

@@ -62,7 +62,7 @@ fn a_reviewed_disconnect_keeps_the_class_on_both_halves_like_a_direct_one() -> R
         Operation::Rules(RulesCommand::AddNetClass {
             class: NetClassSpec {
                 name: "Isolated".into(),
-                clearance: Some(2.2),
+                clearance_nm: Some(nm(2.2)),
                 ..Default::default()
             },
         }),

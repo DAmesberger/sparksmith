@@ -239,7 +239,7 @@ fn off_board(ctx: &Ctx<'_>, piece: &Piece) -> bool {
 /// ([`off_board`]) or into a keepout and did not before: what could not be routed again and
 /// is kept (a stub, a second way round), or copper dragged there itself.
 pub(crate) fn refuse_off_board(before: &Project, project: &Project) -> Result<()> {
-    let of = |t: &Track| Piece::track(t.net, t.layer, t.start, t.end, t.width);
+    let of = |t: &Track| Piece::track(t.net, t.layer, t.start_mm(), t.end_mm(), t.width_mm());
     let old: BTreeMap<Id, &Track> = before.tracks.iter().map(|t| (t.id, t)).collect();
     let tracks: Vec<&Track> = project
         .tracks
@@ -302,7 +302,7 @@ fn offending(
         too_close(&ctx, piece)
             || (off_board(&ctx, piece) && !old.is_some_and(|old| off_board(was, &old)))
     };
-    let of = |t: &Track| Piece::track(t.net, t.layer, t.start, t.end, t.width);
+    let of = |t: &Track| Piece::track(t.net, t.layer, t.start_mm(), t.end_mm(), t.width_mm());
     let old_tracks: BTreeMap<Id, &Track> = before.0.tracks.iter().map(|t| (t.id, t)).collect();
     let had = pads_joined(before.0, before.1);
     let has = pads_joined(project, ctx.graph());
@@ -408,7 +408,7 @@ fn gaps(
                     _ => *q == place,
                 });
                 if !known {
-                    ends.push((place, j.at, t.layer, t.width));
+                    ends.push((place, j.at, t.layer, t.width_mm()));
                 }
             }
         }
@@ -655,7 +655,7 @@ pub(crate) fn dragged(
             .iter()
             .filter(|t| !t.locked && !given.contains(&t.id))
         {
-            let piece = Piece::track(t.net, t.layer, t.start, t.end, t.width);
+            let piece = Piece::track(t.net, t.layer, t.start_mm(), t.end_mm(), t.width_mm());
             if old.get(&t.id).is_some_and(|o| *o == t)
                 && too_close(&ctx, &piece)
                 && !too_close(&was, &piece)
@@ -725,7 +725,7 @@ pub(crate) fn dragged(
                     .tracks
                     .iter()
                     .filter(|t| c.0.contains(&t.id))
-                    .flat_map(|t| [t.start, t.end])
+                    .flat_map(|t| [t.start_mm(), t.end_mm()])
                     .collect()
             };
             let mine = ends(connection);

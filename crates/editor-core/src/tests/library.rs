@@ -415,12 +415,12 @@ fn decode_rejects_publish_blocking_revisions_and_reopens_advisory_ones() -> Resu
     );
     assert_eq!(report.findings[0].blocks, None);
     component(&mut engine, &two("Pair"))?;
-    let bytes = format::encode(&engine.to_file())?;
-    let reopened = Engine::from_file(format::decode(&bytes)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopened.project(), engine.project());
     let mut broken = serde_json::to_value(engine.to_file())?;
     broken["project"]["library"]["bindings"][0]["definition"]["mappings"] = json!([]);
-    let error = format::decode(&serde_json::to_vec(&broken)?).err();
+    let parsed: format::EditorFile = serde_json::from_value(broken)?;
+    let error = parsed.validate().err();
     assert!(error.is_some_and(
         |e| e.code() == "invalid_input" && e.to_string().contains("maps no package terminal")
     ),);
@@ -438,8 +438,7 @@ fn empty_and_contradictory_drafts_persist_but_nan_and_oversize_are_rejected() ->
             size: pt([-1.0, 0.0]),
         };
     })?;
-    let bytes = format::encode(&engine.to_file())?;
-    let reopened = Engine::from_file(format::decode(&bytes)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopened.drafts(), engine.drafts());
     assert_eq!(
         reopened.drafts().get(empty).map(|d| &d.definition),
@@ -447,13 +446,14 @@ fn empty_and_contradictory_drafts_persist_but_nan_and_oversize_are_rejected() ->
     );
     let before = engine.document().clone();
     let revision = engine.revision();
-    // The datum is whole nanometres; a keep-out outline is still f64.
+    // Geometry is whole nanometres; a round-rect corner ratio is still f64.
     let nan = with(&mut engine, f.footprint, footprint_body, |fp| {
-        fp.keepouts = vec![crate::library::FootprintKeepout::rect(
-            "NaN",
-            [f64::NAN, 0.0],
-            [1.0, 1.0],
-        )]
+        fp.pads[0].shape = crate::library::PadShape::RoundRect {
+            size: pt([1.0, 1.0]),
+            radius_ratio: f64::NAN,
+            max_radius_nm: None,
+            corners: crate::library::CornerMask::ALL,
+        };
     });
     assert_eq!(nan.err().map(|e| e.code()), Some("invalid_input"));
     let oversize = with(&mut engine, f.component, component_body, |c| {
@@ -542,11 +542,15 @@ fn new_library_commands_fail_atomically() -> Result<()> {
             meta: meta("NaN"),
             // The datum is whole nanometres; a keep-out outline is still f64.
             definition: Definition::Footprint(crate::library::FootprintDefinition {
-                keepouts: vec![crate::library::FootprintKeepout::rect(
-                    "NaN",
-                    [f64::NAN, 0.0],
-                    [1.0, 1.0],
-                )],
+                keepouts: vec![crate::library::FootprintKeepout {
+                    name: "x".repeat(512),
+                    outline: crate::library::Outline {
+                        start: crate::units::PointNm::ORIGIN,
+                        segments: vec![],
+                    },
+                    scope: crate::library::KeepoutScope::AllCopper,
+                    forbid_pads: false,
+                }],
                 ..Default::default()
             }),
         },
@@ -740,10 +744,10 @@ fn each_footprint_rule_blocks_publication() -> Result<()> {
         ("footprint.pad_shape", |fp| {
             fp.pads[0].shape = PadShape::Custom {
                 outline: Outline {
-                    start: [0.0, 0.0],
+                    start: pt([0.0, 0.0]),
                     segments: vec![
-                        Segment::Line { to: [1.0, 0.0] },
-                        Segment::Line { to: [1.0, 1.0] },
+                        Segment::Line { to: pt([1.0, 0.0]) },
+                        Segment::Line { to: pt([1.0, 1.0]) },
                     ],
                 },
             }
@@ -752,12 +756,12 @@ fn each_footprint_rule_blocks_publication() -> Result<()> {
             // A bow tie crosses itself.
             fp.pads[0].shape = PadShape::Custom {
                 outline: Outline {
-                    start: [0.0, 0.0],
+                    start: pt([0.0, 0.0]),
                     segments: vec![
-                        Segment::Line { to: [1.0, 1.0] },
-                        Segment::Line { to: [1.0, 0.0] },
-                        Segment::Line { to: [0.0, 1.0] },
-                        Segment::Line { to: [0.0, 0.0] },
+                        Segment::Line { to: pt([1.0, 1.0]) },
+                        Segment::Line { to: pt([1.0, 0.0]) },
+                        Segment::Line { to: pt([0.0, 1.0]) },
+                        Segment::Line { to: pt([0.0, 0.0]) },
                     ],
                 },
             }
@@ -1015,13 +1019,14 @@ fn consistent_pads_of_every_kind_and_shape_publish() -> Result<()> {
         tab.terminal = None;
         tab.shape = PadShape::Custom {
             outline: Outline {
-                start: [-1.0, 0.0],
+                start: pt([-1.0, 0.0]),
                 segments: vec![
-                    Segment::Line { to: [1.0, 0.0] },
-                    Segment::Arc {
-                        to: [-1.0, 0.0],
-                        bulge: 1.0,
-                    },
+                    Segment::Line { to: pt([1.0, 0.0]) },
+                    Segment::Arc(crate::units::ArcNm {
+                        end: pt([-1.0, 0.0]),
+                        centre: pt([0.0, 0.0]),
+                        direction: crate::units::ArcDirection::CounterClockwise,
+                    }),
                 ],
             },
         };
@@ -1326,13 +1331,17 @@ fn footprint_source_and_drawing_bounds_refuse_the_draft() -> Result<()> {
         ("oversized pad number", |fp| {
             fp.pads[0].number = "9".repeat(crate::library::MAX_LABEL + 1)
         }),
-        // Pad defaults are whole nanometres, never non-finite; the f64
-        // custom outline still is checked.
-        ("non-finite pad outline", |fp| {
+        // Pad defaults and outlines are whole nanometres; a degenerate arc
+        // (start on centre) is still refused.
+        ("degenerate pad outline arc", |fp| {
             fp.pads[0].shape = crate::library::PadShape::Custom {
                 outline: crate::library::Outline {
-                    start: [f64::INFINITY, 0.0],
-                    segments: Vec::new(),
+                    start: pt([0.0, 0.0]),
+                    segments: vec![crate::library::Segment::Arc(crate::units::ArcNm {
+                        end: pt([1.0, 0.0]),
+                        centre: pt([0.0, 0.0]),
+                        direction: crate::units::ArcDirection::CounterClockwise,
+                    })],
                 },
             }
         }),

@@ -25,7 +25,7 @@ use crate::layout::limits::{BoardRules, mm};
 use crate::layout::{CopperRing, LayoutCommand, board_placeable, placed_keepouts};
 use crate::library::graphics::{DrawingLayer, Item, Side};
 use crate::library::{PAD_ARC_TOLERANCE_MM, PadSide};
-use crate::model::board::{EdgeName, SolvedBoard, SolvedEdge, arc_geometry, flatten};
+use crate::model::board::{EdgeName, SolvedBoard, SolvedEdge, flatten};
 use crate::model::fill::KeepoutLayers;
 use crate::model::floorplan::{
     ALONG_PPM_MAX, AreaUse, CorridorNetGroup, MAX_ROUGH_POSITIONS, PlacementIntent, RoughPosition,
@@ -764,8 +764,9 @@ fn edge_point_and_inward_normal(
     t: f64,
 ) -> Option<(Point, Point)> {
     let t = t.clamp(0.0, 1.0);
-    let (pt, tangent) = if edge.bulge.abs() > 1e-12 {
-        let arc = arc_geometry(edge.a, edge.b, edge.bulge)?;
+    let a = edge.a_mm();
+    let b = edge.b_mm();
+    let (pt, tangent) = if let Some(arc) = edge.arc_geometry() {
         let theta = arc.start + t * arc.sweep;
         let pt = arc.at(theta);
         let sign = if arc.sweep >= 0.0 { 1.0 } else { -1.0 };
@@ -773,13 +774,13 @@ fn edge_point_and_inward_normal(
         let ty = sign * theta.cos();
         (pt, [tx, ty])
     } else {
-        let dx = edge.b[0] - edge.a[0];
-        let dy = edge.b[1] - edge.a[1];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
         let len = dx.hypot(dy);
         if len <= 1e-12 {
             return None;
         }
-        let pt = [edge.a[0] + t * dx, edge.a[1] + t * dy];
+        let pt = [a[0] + t * dx, a[1] + t * dy];
         (pt, [dx / len, dy / len])
     };
     // Counter-clockwise outer boundary has interior on the left: rotate tangent +90°.
@@ -804,18 +805,17 @@ fn edge_point_and_inward_normal(
 }
 
 fn edge_length_mm(edge: &SolvedEdge) -> f64 {
-    if edge.bulge.abs() > 1e-12
-        && let Some(arc) = arc_geometry(edge.a, edge.b, edge.bulge)
-    {
+    if let Some(arc) = edge.arc_geometry() {
         return arc.radius * arc.sweep.abs();
     }
-    distance(edge.a, edge.b)
+    distance(edge.a_mm(), edge.b_mm())
 }
 
 /// Exact distance from `p` (mm) to `edge`, plus the closest point on `edge`.
 fn project_point_to_solved_edge(edge: &SolvedEdge, p: Point) -> Option<(f64, Point)> {
-    if edge.bulge.abs() > 1e-12 {
-        let arc = arc_geometry(edge.a, edge.b, edge.bulge)?;
+    let a = edge.a_mm();
+    let b = edge.b_mm();
+    if let Some(arc) = edge.arc_geometry() {
         let ang = (p[1] - arc.center[1]).atan2(p[0] - arc.center[0]);
         let sweep_abs = arc.sweep.abs();
         let along = if arc.sweep > 0.0 {
@@ -825,7 +825,7 @@ fn project_point_to_solved_edge(edge: &SolvedEdge, p: Point) -> Option<(f64, Poi
         };
         let t = if along <= sweep_abs {
             along / sweep_abs
-        } else if distance(p, edge.a) <= distance(p, edge.b) {
+        } else if distance(p, a) <= distance(p, b) {
             0.0
         } else {
             1.0
@@ -833,14 +833,14 @@ fn project_point_to_solved_edge(edge: &SolvedEdge, p: Point) -> Option<(f64, Poi
         let q = arc.at(arc.start + t * arc.sweep);
         return Some((distance(p, q), q));
     }
-    let dx = edge.b[0] - edge.a[0];
-    let dy = edge.b[1] - edge.a[1];
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
     let len2 = dx * dx + dy * dy;
     if len2 <= 1e-18 {
         return None;
     }
-    let t = (((p[0] - edge.a[0]) * dx + (p[1] - edge.a[1]) * dy) / len2).clamp(0.0, 1.0);
-    let q = [edge.a[0] + t * dx, edge.a[1] + t * dy];
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+    let q = [a[0] + t * dx, a[1] + t * dy];
     Some((distance(p, q), q))
 }
 
@@ -1258,17 +1258,14 @@ pub(crate) struct Pose {
 pub(crate) fn existing_poses(project: &Project) -> BTreeMap<Id, Pose> {
     let mut poses = BTreeMap::new();
     for p in &project.placements {
-        if let Ok(pos) = PointNm::from_mm_f64_rounded(p.position) {
-            let rot = Angle::normalized((p.rotation_deg * 1000.0).round() as i64);
-            poses.insert(
-                p.instance,
-                Pose {
-                    position: pos,
-                    side: p.layer,
-                    rotation: rot,
-                },
-            );
-        }
+        poses.insert(
+            p.instance,
+            Pose {
+                position: p.position,
+                side: p.layer,
+                rotation: p.rotation_mdeg,
+            },
+        );
     }
     poses
 }
@@ -1906,9 +1903,10 @@ impl PlacedObstacles {
             .clearance(CopperObject::Pad, None, CopperObject::Pad, None)
             .max(0.0);
         for hole in &board.holes {
-            let drill_r = hole.drill * 0.5 + if hole.plated { pth_clear } else { npth_clear };
-            let washer_r = hole.pad_diameter.map_or(0.0, |d| d * 0.5 + pad_clear);
-            obs.mounting_holes.push((hole.at, drill_r.max(washer_r)));
+            let drill_r = hole.drill_mm() * 0.5 + if hole.plated { pth_clear } else { npth_clear };
+            let washer_r = hole.pad_diameter_mm().map_or(0.0, |d| d * 0.5 + pad_clear);
+            obs.mounting_holes
+                .push((hole.at_mm(), drill_r.max(washer_r)));
         }
 
         // 4. Surface-layer floorplan KeepClear / Isolation areas & PlanCorridors.
@@ -1997,12 +1995,11 @@ impl PlacedObstacles {
                 continue;
             }
             if let Some(fp) = LocalPartFootprint::of(project, placement.instance) {
-                let rot = Angle::normalized((placement.rotation_deg * 1000.0).round() as i64);
                 obs.add_part(
                     placement.instance,
                     &fp,
-                    placement.position,
-                    rot,
+                    placement.position_mm(),
+                    placement.rotation_mdeg,
                     placement.layer,
                 );
             }
@@ -2991,7 +2988,6 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
             && !intents.has_area_or_block(id)
             && !intents.has_near(id)
             && let Some(p) = project.placement_of(id)
-            && let Ok(pos) = PointNm::from_mm_f64_rounded(p.position)
         {
             let side = intents
                 .side_by_inst
@@ -3002,11 +2998,11 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
                 .orientation_by_inst
                 .get(&id)
                 .and_then(|v| v.first().copied())
-                .unwrap_or_else(|| Angle::normalized((p.rotation_deg * 1000.0).round() as i64));
+                .unwrap_or(p.rotation_mdeg);
             target_poses.insert(
                 id,
                 Pose {
-                    position: pos,
+                    position: p.position,
                     side,
                     rotation,
                 },
@@ -3279,12 +3275,12 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
         let anchor_mm = initial_anchors.get(&id).map_or(pos_mm, |p| p.to_mm_f64());
         let disp_mm = distance(anchor_mm, pos_mm);
 
-        // Emit LayoutCommand::Move only if a relocated part actually changed pose;
+        // Emit LayoutCommand::MoveParts only if a relocated part actually changed pose;
         // always emit LayoutCommand::Place for unplaced parts.
         let should_emit = if relocated {
             project.placement_of(id).is_none_or(|p| {
-                distance(p.position, pos_mm) > EPS_MM
-                    || (p.rotation_deg - rot_deg).abs() > 1e-4
+                distance(p.position_mm(), pos_mm) > EPS_MM
+                    || (p.rotation_deg() - rot_deg).abs() > 1e-4
                     || p.layer != side
             })
         } else {
@@ -3292,11 +3288,14 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
         };
         if should_emit {
             let cmd = if relocated {
-                LayoutCommand::Move {
-                    instance: id,
-                    position: pos_mm,
-                    rotation_deg: rot_deg,
-                    layer: side,
+                LayoutCommand::MoveParts {
+                    moves: vec![crate::layout::arrange::PartMove {
+                        instance: id,
+                        position: pos_mm,
+                        rotation_deg: rot_deg,
+                        layer: side,
+                    }],
+                    copper: None,
                 }
             } else {
                 LayoutCommand::Place {
@@ -4032,7 +4031,7 @@ pub(crate) fn edge_shortfall_mm(
         // Estimate inward normal at the projected point.
         let frac = {
             let len = edge_length_mm(solved).max(1e-6);
-            (distance(solved.a, closest_on_edge) / len).clamp(0.0, 1.0)
+            (distance(solved.a_mm(), closest_on_edge) / len).clamp(0.0, 1.0)
         };
         let n_in = edge_point_and_inward_normal(board, solved, frac).map_or([0.0, 1.0], |(_, n)| n);
         let expected_inset = fp.half_extent_against_normal(rot, side, n_in) + edge_clearance;

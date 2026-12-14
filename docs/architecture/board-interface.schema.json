@@ -1,6 +1,35 @@
 {
   "assembly_command": {
     "$defs": {
+      "ArcDirection": {
+        "description": "Which way an arc turns from its start to its end.",
+        "enum": [
+          "counter_clockwise",
+          "clockwise"
+        ],
+        "type": "string"
+      },
+      "ArcNm": {
+        "additionalProperties": false,
+        "description": "An arc from the previous point of its path to `end` around `centre`\n(the Gerber form). The radius is derived; [`ArcNm::check`] bounds how far\nthe two ends' radii may differ. `end` equal to the start is a full turn.",
+        "properties": {
+          "centre": {
+            "$ref": "#/$defs/PointNm"
+          },
+          "direction": {
+            "$ref": "#/$defs/ArcDirection"
+          },
+          "end": {
+            "$ref": "#/$defs/PointNm"
+          }
+        },
+        "required": [
+          "end",
+          "centre",
+          "direction"
+        ],
+        "type": "object"
+      },
       "AssemblyBinding": {
         "additionalProperties": false,
         "description": "A board parameter set from a linked design user parameter (§7.2). Units\nare checked; names are never matched automatically.",
@@ -23,6 +52,12 @@
           "value"
         ],
         "type": "object"
+      },
+      "AssemblyLinkId": {
+        "description": "Project-local identity of a linked mechanical assembly; never reused.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
       },
       "AssemblyRead": {
         "additionalProperties": false,
@@ -84,6 +119,10 @@
           },
           "file_sha256": {
             "$ref": "#/$defs/ContentHash"
+          },
+          "label": {
+            "description": "Optional human label for this link (e.g. `\"Main Case\"`, `\"Heatsink\"`).",
+            "type": "string"
           },
           "references": {
             "description": "One per followed face of the link (none for a new link).",
@@ -299,19 +338,13 @@
         "type": "string"
       },
       "FeatureGeometry": {
-        "description": "A feature's geometry in its target's frame (part frame, before the\nplacement mirrors and turns it), mm.",
+        "description": "A feature's geometry in its target's frame (part frame, before the\nplacement mirrors and turns it), in whole nanometres.",
         "oneOf": [
           {
             "additionalProperties": false,
             "properties": {
               "at": {
-                "items": {
-                  "format": "double",
-                  "type": "number"
-                },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
+                "$ref": "#/$defs/PointNm"
               },
               "shape": {
                 "const": "point",
@@ -328,22 +361,10 @@
             "additionalProperties": false,
             "properties": {
               "a": {
-                "items": {
-                  "format": "double",
-                  "type": "number"
-                },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
+                "$ref": "#/$defs/PointNm"
               },
               "b": {
-                "items": {
-                  "format": "double",
-                  "type": "number"
-                },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
+                "$ref": "#/$defs/PointNm"
               },
               "shape": {
                 "const": "line",
@@ -359,40 +380,23 @@
           },
           {
             "additionalProperties": false,
-            "description": "A bulge arc from `a` to `b` (as `library::Segment::Arc`).",
+            "description": "A circular arc from `start` described by `arc`.",
             "properties": {
-              "a": {
-                "items": {
-                  "format": "double",
-                  "type": "number"
-                },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
-              },
-              "b": {
-                "items": {
-                  "format": "double",
-                  "type": "number"
-                },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
-              },
-              "bulge": {
-                "format": "double",
-                "type": "number"
+              "arc": {
+                "$ref": "#/$defs/ArcNm"
               },
               "shape": {
                 "const": "arc",
                 "type": "string"
+              },
+              "start": {
+                "$ref": "#/$defs/PointNm"
               }
             },
             "required": [
               "shape",
-              "a",
-              "b",
-              "bulge"
+              "start",
+              "arc"
             ],
             "type": "object"
           },
@@ -400,17 +404,10 @@
             "additionalProperties": false,
             "properties": {
               "center": {
-                "items": {
-                  "format": "double",
-                  "type": "number"
-                },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
+                "$ref": "#/$defs/PointNm"
               },
-              "radius": {
-                "format": "double",
-                "type": "number"
+              "radius_nm": {
+                "$ref": "#/$defs/Nm"
               },
               "shape": {
                 "const": "circle",
@@ -420,14 +417,14 @@
             "required": [
               "shape",
               "center",
-              "radius"
+              "radius_nm"
             ],
             "type": "object"
           }
         ]
       },
       "FollowedFaceId": {
-        "description": "A followed face's identity in the project (slice S7).",
+        "description": "A followed face's identity within one assembly link.",
         "format": "uint32",
         "minimum": 0,
         "type": "integer"
@@ -553,7 +550,7 @@
         "type": "object"
       },
       "ReferenceStatus": {
-        "description": "How a reference resolves against its source (§5.5). Derived: a 3D\nmodel reference's status is the host's, kept in its [`ModelTrace`];\nevery other one is read from the document. `Lost` and `Inexact`\nreferences are reported (`board.reference_lost`,\n`board.reference_inexact`), stop driving and keep their last geometry.",
+        "description": "How a reference resolves against its source.",
         "oneOf": [
           {
             "enum": [
@@ -665,7 +662,7 @@
     "oneOf": [
       {
         "additionalProperties": false,
-        "description": "Link the linked design the host read (`assembly.link`). Refused when a\nlink exists: relink it instead.",
+        "description": "Link a mechanical design the host read (`assembly.link`). Allocates a\nnew [`AssemblyLinkId`] (`Outcome::AssemblyLinkAdded`).",
         "properties": {
           "command": {
             "const": "assembly.record_link",
@@ -692,7 +689,7 @@
       },
       {
         "additionalProperties": false,
-        "description": "Apply what the host read of the linked design.\n\nSent by `assembly.update` and `assembly.relink`: the references'\ntraces move the fixed geometry they own, bindings set their board\nparameters, and the snapshot becomes the read. Refused, changing\nnothing, when the board would not solve, or a bound parameter is\ngone. When both files changed since they last agreed, every item\nboth changed ([`conflicts`]) needs a [`Resolution`] in `resolve`,\nor the update is refused.",
+        "description": "Apply what the host read of the linked design `link`.\n\nSent by `assembly.update` and `assembly.relink`: the references'\ntraces move the fixed geometry they own, bindings set their board\nparameters, and the snapshot becomes the read. Refused, changing\nnothing, when the board would not solve, or a bound parameter is\ngone. When both files changed since they last agreed, every item\nboth changed ([`conflicts`]) needs a [`Resolution`] in `resolve`,\nor the update is refused.",
         "properties": {
           "command": {
             "const": "assembly.record_update",
@@ -701,6 +698,9 @@
           "params": {
             "additionalProperties": false,
             "properties": {
+              "link": {
+                "$ref": "#/$defs/AssemblyLinkId"
+              },
               "read": {
                 "$ref": "#/$defs/AssemblyRead"
               },
@@ -712,6 +712,7 @@
               }
             },
             "required": [
+              "link",
               "read"
             ],
             "type": "object"
@@ -725,7 +726,7 @@
       },
       {
         "additionalProperties": false,
-        "description": "Add a followed face the host traced (`assembly.add_reference`):\nits trace enters the board sketch as fixed geometry it owns.",
+        "description": "Add a followed face the host traced (`assembly.add_reference`) on\n`link`: its trace enters the board sketch as fixed geometry it owns.",
         "properties": {
           "command": {
             "const": "assembly.record_reference",
@@ -734,11 +735,15 @@
           "params": {
             "additionalProperties": false,
             "properties": {
+              "link": {
+                "$ref": "#/$defs/AssemblyLinkId"
+              },
               "reference": {
                 "$ref": "#/$defs/NewReference"
               }
             },
             "required": [
+              "link",
               "reference"
             ],
             "type": "object"
@@ -752,7 +757,7 @@
       },
       {
         "additionalProperties": false,
-        "description": "Remove a followed face and the geometry it owns, with every\nboard-sketch dimension to it.",
+        "description": "Remove a followed face from `link` and the geometry it owns, with every\nboard-sketch dimension to it.",
         "properties": {
           "command": {
             "const": "assembly.remove_reference",
@@ -763,9 +768,13 @@
             "properties": {
               "id": {
                 "$ref": "#/$defs/FollowedFaceId"
+              },
+              "link": {
+                "$ref": "#/$defs/AssemblyLinkId"
               }
             },
             "required": [
+              "link",
               "id"
             ],
             "type": "object"
@@ -779,7 +788,7 @@
       },
       {
         "additionalProperties": false,
-        "description": "Bind a board parameter to a linked design parameter the host read\n(`assembly.bind`), setting it to the value.",
+        "description": "Bind a board parameter to a linked design parameter the host read on\n`link` (`assembly.bind`), setting it to the value.",
         "properties": {
           "command": {
             "const": "assembly.record_binding",
@@ -790,9 +799,13 @@
             "properties": {
               "binding": {
                 "$ref": "#/$defs/AssemblyBinding"
+              },
+              "link": {
+                "$ref": "#/$defs/AssemblyLinkId"
               }
             },
             "required": [
+              "link",
               "binding"
             ],
             "type": "object"
@@ -806,7 +819,7 @@
       },
       {
         "additionalProperties": false,
-        "description": "Stop setting a board parameter from the linked design; it keeps its\nvalue.",
+        "description": "Stop setting a board parameter from `link`; it keeps its value.",
         "properties": {
           "command": {
             "const": "assembly.unbind",
@@ -817,9 +830,13 @@
             "properties": {
               "board_param": {
                 "$ref": "#/$defs/ParamName"
+              },
+              "link": {
+                "$ref": "#/$defs/AssemblyLinkId"
               }
             },
             "required": [
+              "link",
               "board_param"
             ],
             "type": "object"
@@ -833,15 +850,28 @@
       },
       {
         "additionalProperties": false,
-        "description": "Forget the link. The geometry the references owned stays in the\nboard sketch as plain fixed geometry; the board keeps its shape.",
+        "description": "Forget `link`. The geometry its references owned stays in the\nboard sketch as plain fixed geometry; the board keeps its shape.",
         "properties": {
           "command": {
             "const": "assembly.unlink",
             "type": "string"
+          },
+          "params": {
+            "additionalProperties": false,
+            "properties": {
+              "link": {
+                "$ref": "#/$defs/AssemblyLinkId"
+              }
+            },
+            "required": [
+              "link"
+            ],
+            "type": "object"
           }
         },
         "required": [
-          "command"
+          "command",
+          "params"
         ],
         "type": "object"
       }
@@ -850,6 +880,35 @@
   },
   "assembly_link": {
     "$defs": {
+      "ArcDirection": {
+        "description": "Which way an arc turns from its start to its end.",
+        "enum": [
+          "counter_clockwise",
+          "clockwise"
+        ],
+        "type": "string"
+      },
+      "ArcNm": {
+        "additionalProperties": false,
+        "description": "An arc from the previous point of its path to `end` around `centre`\n(the Gerber form). The radius is derived; [`ArcNm::check`] bounds how far\nthe two ends' radii may differ. `end` equal to the start is a full turn.",
+        "properties": {
+          "centre": {
+            "$ref": "#/$defs/PointNm"
+          },
+          "direction": {
+            "$ref": "#/$defs/ArcDirection"
+          },
+          "end": {
+            "$ref": "#/$defs/PointNm"
+          }
+        },
+        "required": [
+          "end",
+          "centre",
+          "direction"
+        ],
+        "type": "object"
+      },
       "AssemblyBinding": {
         "additionalProperties": false,
         "description": "A board parameter set from a linked design user parameter (§7.2). Units\nare checked; names are never matched automatically.",
@@ -897,6 +956,12 @@
           "feature"
         ],
         "type": "object"
+      },
+      "AssemblyLinkId": {
+        "description": "Project-local identity of a linked mechanical assembly; never reused.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
       },
       "BodyName": {
         "description": "A body of a model design, by its name there.",
@@ -1037,19 +1102,13 @@
         "type": "string"
       },
       "FeatureGeometry": {
-        "description": "A feature's geometry in its target's frame (part frame, before the\nplacement mirrors and turns it), mm.",
+        "description": "A feature's geometry in its target's frame (part frame, before the\nplacement mirrors and turns it), in whole nanometres.",
         "oneOf": [
           {
             "additionalProperties": false,
             "properties": {
               "at": {
-                "items": {
-                  "format": "double",
-                  "type": "number"
-                },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
+                "$ref": "#/$defs/PointNm"
               },
               "shape": {
                 "const": "point",
@@ -1066,22 +1125,10 @@
             "additionalProperties": false,
             "properties": {
               "a": {
-                "items": {
-                  "format": "double",
-                  "type": "number"
-                },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
+                "$ref": "#/$defs/PointNm"
               },
               "b": {
-                "items": {
-                  "format": "double",
-                  "type": "number"
-                },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
+                "$ref": "#/$defs/PointNm"
               },
               "shape": {
                 "const": "line",
@@ -1097,40 +1144,23 @@
           },
           {
             "additionalProperties": false,
-            "description": "A bulge arc from `a` to `b` (as `library::Segment::Arc`).",
+            "description": "A circular arc from `start` described by `arc`.",
             "properties": {
-              "a": {
-                "items": {
-                  "format": "double",
-                  "type": "number"
-                },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
-              },
-              "b": {
-                "items": {
-                  "format": "double",
-                  "type": "number"
-                },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
-              },
-              "bulge": {
-                "format": "double",
-                "type": "number"
+              "arc": {
+                "$ref": "#/$defs/ArcNm"
               },
               "shape": {
                 "const": "arc",
                 "type": "string"
+              },
+              "start": {
+                "$ref": "#/$defs/PointNm"
               }
             },
             "required": [
               "shape",
-              "a",
-              "b",
-              "bulge"
+              "start",
+              "arc"
             ],
             "type": "object"
           },
@@ -1138,17 +1168,10 @@
             "additionalProperties": false,
             "properties": {
               "center": {
-                "items": {
-                  "format": "double",
-                  "type": "number"
-                },
-                "maxItems": 2,
-                "minItems": 2,
-                "type": "array"
+                "$ref": "#/$defs/PointNm"
               },
-              "radius": {
-                "format": "double",
-                "type": "number"
+              "radius_nm": {
+                "$ref": "#/$defs/Nm"
               },
               "shape": {
                 "const": "circle",
@@ -1158,7 +1181,7 @@
             "required": [
               "shape",
               "center",
-              "radius"
+              "radius_nm"
             ],
             "type": "object"
           }
@@ -1228,7 +1251,7 @@
         "type": "object"
       },
       "FollowedFaceId": {
-        "description": "A followed face's identity in the project (slice S7).",
+        "description": "A followed face's identity within one assembly link.",
         "format": "uint32",
         "minimum": 0,
         "type": "integer"
@@ -1282,7 +1305,7 @@
         "type": "object"
       },
       "ReferenceStatus": {
-        "description": "How a reference resolves against its source (§5.5). Derived: a 3D\nmodel reference's status is the host's, kept in its [`ModelTrace`];\nevery other one is read from the document. `Lost` and `Inexact`\nreferences are reported (`board.reference_lost`,\n`board.reference_inexact`), stop driving and keep their last geometry.",
+        "description": "How a reference resolves against its source.",
         "oneOf": [
           {
             "enum": [
@@ -1412,7 +1435,7 @@
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
-    "description": "The project's link to a linked design.",
+    "description": "One link from this board to a linked mechanical design.",
     "properties": {
       "agreed": {
         "description": "The datums the link uses (its consumers' and what its followed\nfaces are built on), with the content hash each had in the publish\nthe linked design held when the two last agreed. A datum whose hash\ndiffers now is one the board changed since: where the linked\ndesign changed what depends on it too, the two conflict and an\nupdate asks which side wins (`assembly.record_update`'s `resolve`).",
@@ -1489,6 +1512,14 @@
         "$ref": "#/$defs/ContentHash",
         "description": "SHA-256 of the linked design file's bytes when the board last read it:\na different hash is \"the linked design changed\"."
       },
+      "id": {
+        "$ref": "#/$defs/AssemblyLinkId",
+        "description": "Stable project-local identity of this link; never reused."
+      },
+      "label": {
+        "description": "Human-readable label for this link (e.g. `\"Main Chassis\"`, `\"Top Lid\"`).",
+        "type": "string"
+      },
       "next_ref": {
         "description": "Next [`FollowedFaceId`]; ids are never reused.",
         "format": "uint32",
@@ -1511,6 +1542,7 @@
       }
     },
     "required": [
+      "id",
       "assembly_hint",
       "design_hint",
       "component",
@@ -1657,7 +1689,7 @@
         "type": "object"
       },
       "FollowedFaceId": {
-        "description": "A followed face's identity in the project (slice S7).",
+        "description": "A followed face's identity within one assembly link.",
         "format": "uint32",
         "minimum": 0,
         "type": "integer"
@@ -2244,7 +2276,7 @@
         "type": "object"
       },
       "ReferenceStatus": {
-        "description": "How a reference resolves against its source (§5.5). Derived: a 3D\nmodel reference's status is the host's, kept in its [`ModelTrace`];\nevery other one is read from the document. `Lost` and `Inexact`\nreferences are reported (`board.reference_lost`,\n`board.reference_inexact`), stop driving and keep their last geometry.",
+        "description": "How a reference resolves against its source.",
         "oneOf": [
           {
             "enum": [
@@ -2488,6 +2520,12 @@
   },
   "assembly_status": {
     "$defs": {
+      "AssemblyLinkId": {
+        "description": "Project-local identity of a linked mechanical assembly; never reused.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
       "ContentHash": {
         "description": "A SHA-256 digest, written as 64 lower-case hex digits. Names a revision\nrecord's canonical content (`library::bundle::content_hash`) or an\nasset's bytes (`library::bundle::asset_hash`).",
         "type": "string"
@@ -2613,6 +2651,33 @@
             "type": "string"
           }
         ]
+      },
+      "LinkStatusEntry": {
+        "description": "One linked design's summary entry inside [`AssemblyStatus::links`].",
+        "properties": {
+          "assembly_hint": {
+            "type": "string"
+          },
+          "design_hint": {
+            "type": "string"
+          },
+          "file_sha256": {
+            "$ref": "#/$defs/ContentHash"
+          },
+          "id": {
+            "$ref": "#/$defs/AssemblyLinkId"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "assembly_hint",
+          "design_hint",
+          "file_sha256"
+        ],
+        "type": "object"
       },
       "ObjectRef": {
         "description": "An object a finding refers to, by stable identity.",
@@ -3247,6 +3312,13 @@
         },
         "type": "array"
       },
+      "links": {
+        "description": "All mechanical links attached to this board.",
+        "items": {
+          "$ref": "#/$defs/LinkStatusEntry"
+        },
+        "type": "array"
+      },
       "state": {
         "$ref": "#/$defs/LinkState"
       },
@@ -3267,6 +3339,12 @@
       "AnchorName": {
         "description": "An anchor authored by name in a part's model design.",
         "type": "string"
+      },
+      "AssemblyLinkId": {
+        "description": "Project-local identity of a linked mechanical assembly; never reused.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
       },
       "AutoRule": {
         "description": "An automatic export rule. Every rule is on by default; each can be\nswitched off (`interface.auto`).",
@@ -3334,10 +3412,22 @@
           },
           {
             "additionalProperties": false,
-            "description": "A followed face (§7.2; slice S7).",
+            "description": "A followed face on a linked mechanical assembly.",
             "properties": {
               "followed_face": {
-                "$ref": "#/$defs/FollowedFaceId"
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/FollowedFaceId"
+                  },
+                  "link": {
+                    "$ref": "#/$defs/AssemblyLinkId"
+                  }
+                },
+                "required": [
+                  "link",
+                  "id"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -3708,7 +3798,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "A face of the part's part file, by body, persistent face name and a\npick point on it (model frame, mm), traced in the board plane by the\nhost ([`ModelTrace`]). A name the part does not have is refused with\nits faces square to the board, each by name with a point on it.",
+            "description": "A face of the part's part file, by body, persistent face name and a\npick point on it (model frame, nm), traced in the board plane by the\nhost ([`ModelTrace`]).",
             "properties": {
               "face": {
                 "$ref": "#/$defs/ModelFaceRef"
@@ -3785,7 +3875,7 @@
         ]
       },
       "FollowedFaceId": {
-        "description": "A followed face's identity in the project (slice S7).",
+        "description": "A followed face's identity within one assembly link.",
         "format": "uint32",
         "minimum": 0,
         "type": "integer"
@@ -3810,8 +3900,7 @@
           },
           "pick": {
             "items": {
-              "format": "double",
-              "type": "number"
+              "$ref": "#/$defs/Nm"
             },
             "maxItems": 3,
             "minItems": 3,
@@ -3827,7 +3916,7 @@
       },
       "ModelFaceRef": {
         "additionalProperties": false,
-        "description": "A face of the package's own 3D model, in the model's frame (§6.2):\nre-found by name, checked against `pick` (a point on it, mm).",
+        "description": "A face of the package's own 3D model, in the model's frame:\nre-found by name, checked against `pick` (a point on it, nm).",
         "properties": {
           "body": {
             "$ref": "#/$defs/BodyName"
@@ -3837,8 +3926,7 @@
           },
           "pick": {
             "items": {
-              "format": "double",
-              "type": "number"
+              "$ref": "#/$defs/Nm"
             },
             "maxItems": 3,
             "minItems": 3,
@@ -3851,6 +3939,12 @@
           "pick"
         ],
         "type": "object"
+      },
+      "Nm": {
+        "description": "A length in whole nanometres.",
+        "maximum": 2000000000,
+        "minimum": -2000000000,
+        "type": "integer"
       },
       "PadId": {
         "description": "A footprint pad (copper land).",
@@ -4238,6 +4332,35 @@
   },
   "list": {
     "$defs": {
+      "ArcDirection": {
+        "description": "Which way an arc turns from its start to its end.",
+        "enum": [
+          "counter_clockwise",
+          "clockwise"
+        ],
+        "type": "string"
+      },
+      "ArcNm": {
+        "additionalProperties": false,
+        "description": "An arc from the previous point of its path to `end` around `centre`\n(the Gerber form). The radius is derived; [`ArcNm::check`] bounds how far\nthe two ends' radii may differ. `end` equal to the start is a full turn.",
+        "properties": {
+          "centre": {
+            "$ref": "#/$defs/PointNm"
+          },
+          "direction": {
+            "$ref": "#/$defs/ArcDirection"
+          },
+          "end": {
+            "$ref": "#/$defs/PointNm"
+          }
+        },
+        "required": [
+          "end",
+          "centre",
+          "direction"
+        ],
+        "type": "object"
+      },
       "AutoRule": {
         "description": "An automatic export rule. Every rule is on by default; each can be\nswitched off (`interface.auto`).",
         "oneOf": [
@@ -4596,9 +4719,15 @@
         "description": "A board's permanent identity in its published interface\n(docs/architecture/board-interface.md): random, drawn once and kept\nacross every publish, so a linked design can tell an older revision of\nthe same board from a different board. A deliberate slot\ncompaction draws a new one (a new epoch).\n\nWritten as 32 lower-case hex digits. The core never generates one:\n`sparksmith-io` draws them from the operating system and passes them\nin as values.",
         "type": "string"
       },
+      "Nm": {
+        "description": "A length in whole nanometres.",
+        "maximum": 2000000000,
+        "minimum": -2000000000,
+        "type": "integer"
+      },
       "Outline": {
         "additionalProperties": false,
-        "description": "A closed exact outline in the pad frame: from `start`, each segment runs\nto its `to`; the last must end at `start`. At most\n[`MAX_OUTLINE_SEGMENTS`] segments. Flattening happens only for display\nand checks, at an explicit tolerance.",
+        "description": "A closed exact outline in whole nanometres: from `start`, each segment runs\nto its end point; the last must end at `start`. At most\n[`MAX_OUTLINE_SEGMENTS`] segments. Flattening happens only for display\nand checks, at an explicit tolerance.",
         "properties": {
           "segments": {
             "items": {
@@ -4607,18 +4736,29 @@
             "type": "array"
           },
           "start": {
-            "items": {
-              "format": "double",
-              "type": "number"
-            },
-            "maxItems": 2,
-            "minItems": 2,
-            "type": "array"
+            "$ref": "#/$defs/PointNm"
           }
         },
         "required": [
           "start",
           "segments"
+        ],
+        "type": "object"
+      },
+      "PointNm": {
+        "additionalProperties": false,
+        "description": "A stored position, y up.",
+        "properties": {
+          "x_nm": {
+            "$ref": "#/$defs/Nm"
+          },
+          "y_nm": {
+            "$ref": "#/$defs/Nm"
+          }
+        },
+        "required": [
+          "x_nm",
+          "y_nm"
         ],
         "type": "object"
       },
@@ -4647,13 +4787,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "to": {
-                    "items": {
-                      "format": "double",
-                      "type": "number"
-                    },
-                    "maxItems": 2,
-                    "minItems": 2,
-                    "type": "array"
+                    "$ref": "#/$defs/PointNm"
                   }
                 },
                 "required": [
@@ -4669,30 +4803,10 @@
           },
           {
             "additionalProperties": false,
-            "description": "A circular arc in bulge form: `bulge = tan(sweep / 4)`, positive\ncounter-clockwise; 0 is a straight line.",
+            "description": "A circular arc from the previous point to `end` around `centre`.",
             "properties": {
               "arc": {
-                "additionalProperties": false,
-                "properties": {
-                  "bulge": {
-                    "format": "double",
-                    "type": "number"
-                  },
-                  "to": {
-                    "items": {
-                      "format": "double",
-                      "type": "number"
-                    },
-                    "maxItems": 2,
-                    "minItems": 2,
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "to",
-                  "bulge"
-                ],
-                "type": "object"
+                "$ref": "#/$defs/ArcNm"
               }
             },
             "required": [
@@ -5291,6 +5405,35 @@
   },
   "sidecar": {
     "$defs": {
+      "ArcDirection": {
+        "description": "Which way an arc turns from its start to its end.",
+        "enum": [
+          "counter_clockwise",
+          "clockwise"
+        ],
+        "type": "string"
+      },
+      "ArcNm": {
+        "additionalProperties": false,
+        "description": "An arc from the previous point of its path to `end` around `centre`\n(the Gerber form). The radius is derived; [`ArcNm::check`] bounds how far\nthe two ends' radii may differ. `end` equal to the start is a full turn.",
+        "properties": {
+          "centre": {
+            "$ref": "#/$defs/PointNm"
+          },
+          "direction": {
+            "$ref": "#/$defs/ArcDirection"
+          },
+          "end": {
+            "$ref": "#/$defs/PointNm"
+          }
+        },
+        "required": [
+          "end",
+          "centre",
+          "direction"
+        ],
+        "type": "object"
+      },
       "BoardFeatureId": {
         "description": "Board-local cutout, slot or hole identity; never reused.",
         "format": "uint32",
@@ -5603,9 +5746,15 @@
         "description": "A board's permanent identity in its published interface\n(docs/architecture/board-interface.md): random, drawn once and kept\nacross every publish, so a linked design can tell an older revision of\nthe same board from a different board. A deliberate slot\ncompaction draws a new one (a new epoch).\n\nWritten as 32 lower-case hex digits. The core never generates one:\n`sparksmith-io` draws them from the operating system and passes them\nin as values.",
         "type": "string"
       },
+      "Nm": {
+        "description": "A length in whole nanometres.",
+        "maximum": 2000000000,
+        "minimum": -2000000000,
+        "type": "integer"
+      },
       "Outline": {
         "additionalProperties": false,
-        "description": "A closed exact outline in the pad frame: from `start`, each segment runs\nto its `to`; the last must end at `start`. At most\n[`MAX_OUTLINE_SEGMENTS`] segments. Flattening happens only for display\nand checks, at an explicit tolerance.",
+        "description": "A closed exact outline in whole nanometres: from `start`, each segment runs\nto its end point; the last must end at `start`. At most\n[`MAX_OUTLINE_SEGMENTS`] segments. Flattening happens only for display\nand checks, at an explicit tolerance.",
         "properties": {
           "segments": {
             "items": {
@@ -5614,13 +5763,7 @@
             "type": "array"
           },
           "start": {
-            "items": {
-              "format": "double",
-              "type": "number"
-            },
-            "maxItems": 2,
-            "minItems": 2,
-            "type": "array"
+            "$ref": "#/$defs/PointNm"
           }
         },
         "required": [
@@ -5654,6 +5797,23 @@
         ],
         "type": "object"
       },
+      "PointNm": {
+        "additionalProperties": false,
+        "description": "A stored position, y up.",
+        "properties": {
+          "x_nm": {
+            "$ref": "#/$defs/Nm"
+          },
+          "y_nm": {
+            "$ref": "#/$defs/Nm"
+          }
+        },
+        "required": [
+          "x_nm",
+          "y_nm"
+        ],
+        "type": "object"
+      },
       "Segment": {
         "oneOf": [
           {
@@ -5663,13 +5823,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "to": {
-                    "items": {
-                      "format": "double",
-                      "type": "number"
-                    },
-                    "maxItems": 2,
-                    "minItems": 2,
-                    "type": "array"
+                    "$ref": "#/$defs/PointNm"
                   }
                 },
                 "required": [
@@ -5685,30 +5839,10 @@
           },
           {
             "additionalProperties": false,
-            "description": "A circular arc in bulge form: `bulge = tan(sweep / 4)`, positive\ncounter-clockwise; 0 is a straight line.",
+            "description": "A circular arc from the previous point to `end` around `centre`.",
             "properties": {
               "arc": {
-                "additionalProperties": false,
-                "properties": {
-                  "bulge": {
-                    "format": "double",
-                    "type": "number"
-                  },
-                  "to": {
-                    "items": {
-                      "format": "double",
-                      "type": "number"
-                    },
-                    "maxItems": 2,
-                    "minItems": 2,
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "to",
-                  "bulge"
-                ],
-                "type": "object"
+                "$ref": "#/$defs/ArcNm"
               }
             },
             "required": [
@@ -5899,6 +6033,12 @@
         "description": "An anchor authored by name in a part's model design.",
         "type": "string"
       },
+      "AssemblyLinkId": {
+        "description": "Project-local identity of a linked mechanical assembly; never reused.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
       "AutoRule": {
         "description": "An automatic export rule. Every rule is on by default; each can be\nswitched off (`interface.auto`).",
         "oneOf": [
@@ -5971,10 +6111,22 @@
           },
           {
             "additionalProperties": false,
-            "description": "A followed face (§7.2; slice S7).",
+            "description": "A followed face on a linked mechanical assembly.",
             "properties": {
               "followed_face": {
-                "$ref": "#/$defs/FollowedFaceId"
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/FollowedFaceId"
+                  },
+                  "link": {
+                    "$ref": "#/$defs/AssemblyLinkId"
+                  }
+                },
+                "required": [
+                  "link",
+                  "id"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -6423,7 +6575,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "A face of the part's part file, by body, persistent face name and a\npick point on it (model frame, mm), traced in the board plane by the\nhost ([`ModelTrace`]). A name the part does not have is refused with\nits faces square to the board, each by name with a point on it.",
+            "description": "A face of the part's part file, by body, persistent face name and a\npick point on it (model frame, nm), traced in the board plane by the\nhost ([`ModelTrace`]).",
             "properties": {
               "face": {
                 "$ref": "#/$defs/ModelFaceRef"
@@ -6500,7 +6652,7 @@
         ]
       },
       "FollowedFaceId": {
-        "description": "A followed face's identity in the project (slice S7).",
+        "description": "A followed face's identity within one assembly link.",
         "format": "uint32",
         "minimum": 0,
         "type": "integer"
@@ -6568,8 +6720,7 @@
           },
           "pick": {
             "items": {
-              "format": "double",
-              "type": "number"
+              "$ref": "#/$defs/Nm"
             },
             "maxItems": 3,
             "minItems": 3,
@@ -6585,7 +6736,7 @@
       },
       "ModelFaceRef": {
         "additionalProperties": false,
-        "description": "A face of the package's own 3D model, in the model's frame (§6.2):\nre-found by name, checked against `pick` (a point on it, mm).",
+        "description": "A face of the package's own 3D model, in the model's frame:\nre-found by name, checked against `pick` (a point on it, nm).",
         "properties": {
           "body": {
             "$ref": "#/$defs/BodyName"
@@ -6595,8 +6746,7 @@
           },
           "pick": {
             "items": {
-              "format": "double",
-              "type": "number"
+              "$ref": "#/$defs/Nm"
             },
             "maxItems": 3,
             "minItems": 3,
@@ -6609,6 +6759,12 @@
           "pick"
         ],
         "type": "object"
+      },
+      "Nm": {
+        "description": "A length in whole nanometres.",
+        "maximum": 2000000000,
+        "minimum": -2000000000,
+        "type": "integer"
       },
       "PadId": {
         "description": "A footprint pad (copper land).",

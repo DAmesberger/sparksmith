@@ -1,40 +1,41 @@
 //! The `.sparksmith` document format: version check, validation and bounded
-//! encoding. This module is pure; reading and writing files belongs to
+//! tree encoding. This module is pure; reading and writing files belongs to
 //! `sparksmith-io`.
 //!
-//! Versions: until the first release the format is version 1
-//! ([`FILE_VERSION`]) and keeps no backward compatibility. A stored-type
-//! change edits version 1 in place, and a file of any other version is
-//! refused.
+//! Versions: the format is version 1 ([`FILE_VERSION`]). When `version == 1`
+//! and `format_pending` is empty, [`decode_tree`] enforces strict canonical
+//! validation; newer files can be opened with warnings via
+//! [`decode_tree_compat`].
 //!
-//! The project tree format (docs/file-format.md, slices F1–F4) is built from
-//! [`files`] (the tree in memory), [`layout`] (the two file layouts),
-//! [`records`] (declared field order and sort keys), [`tree`] (whole-document
-//! tree codec) and [`table`] (the table reply shape). Legacy `project.json`
-//! containers are refused.
+//! The project tree format is built from [`files`] (the tree in memory),
+//! [`layout`] (the two file layouts), [`records`] (declared field order and
+//! sort keys), [`tree`] (whole-document tree codec), [`newer`]
+//! (forward-compatibility loader) and [`table`] (the table reply shape).
+//! Legacy `project.json` containers are refused.
 pub mod files;
 pub mod layout;
+pub mod newer;
 pub mod order;
 pub mod records;
 pub mod room;
 pub mod table;
 pub mod tree;
 
-pub use tree::{LoadMode, MANIFEST_PATH, decode_tree, encode_tree};
+pub use newer::{DecodedTree, LoadWarnings, PreservedNewer, decode_tree_compat};
+pub use tree::{
+    BoardManifestEntry, LoadMode, MANIFEST_PATH, ProjectKind, decode_tree, encode_tree,
+};
 
 use crate::diagnostics::{Error, Result};
 use crate::library::Drafts;
-use crate::library::bundle::AssetBytes;
 use crate::model::{Document, Project, sheet::PhysicalPart};
 use crate::validate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::sync::Arc;
 
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
-/// The one format version this build reads and writes. Until the first
-/// release a stored-type change edits it in place.
+/// The format version this build writes and strictly validates.
 pub const FILE_VERSION: u32 = 1;
 pub const EXTENSION: &str = "sparksmith";
 
@@ -54,7 +55,7 @@ pub fn is_project_path(path: &std::path::Path) -> bool {
 }
 
 /// Legacy monolithic container document name: refused cleanly on open
-/// (F3 replaced it with the project tree rooted at [`MANIFEST_PATH`]).
+/// (replaced by the project tree rooted at [`MANIFEST_PATH`]).
 pub const CONTAINER_DOCUMENT: &str = "project.json";
 pub const CONTAINER_ASSET_PREFIX: &str = "assets/sha256/";
 /// The recovery metadata entry of a recovery snapshot.
@@ -72,50 +73,31 @@ pub const CONTAINER_MAX_DOCUMENT_BYTES: usize = crate::model::DOCUMENT_BYTES;
 const _: () = assert!(CONTAINER_MAX_DOCUMENT_BYTES as u64 <= CONTAINER_MAX_BYTES);
 const _: () = assert!(crate::library::bundle::MAX_ASSETS + 2 <= CONTAINER_MAX_ENTRIES);
 
-/// The bytes the document holds without its packed asset bytes, counted
-/// without keeping them, refused past `limit` (used by [`room`]).
-pub fn container_document_len(file: &EditorFile, limit: usize) -> Result<usize> {
-    struct Counted {
-        len: usize,
-        limit: usize,
-    }
-    impl Write for Counted {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.limit.saturating_sub(self.len) {
-                return Err(std::io::Error::other("document exceeds its limit"));
+/// Total text bytes of the encoded project tree (excluding packed binary
+/// assets), refused if it exceeds `limit`. Used by [`room`].
+pub fn tree_document_len(file: &EditorFile, limit: usize) -> Result<usize> {
+    let set = tree::encode_tree_unvalidated(file)?;
+    let mut total: usize = 0;
+    for (_, bytes) in set.iter() {
+        if let files::FileBytes::Text(slice) = bytes {
+            total = total.saturating_add(slice.len());
+            if total > limit {
+                return Err(Error::Limit(format!(
+                    "editor file exceeds {} MiB",
+                    limit / (1024 * 1024)
+                )));
             }
-            self.len += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
         }
     }
-    let mut counted = Counted { len: 0, limit };
-    serde_json::to_writer_pretty(&mut counted, &Stored::of(&without_asset_bytes(file)))
-        .map_err(|e| encoding_error(e, limit))?;
-    Ok(counted.len)
+    Ok(total)
 }
 
-/// `file` with every packed asset's bytes left out (they share, so this
-/// copies no asset).
-fn without_asset_bytes(file: &EditorFile) -> EditorFile {
-    let mut stripped = file.clone();
-    for asset in &mut stripped.project.library.assets {
-        asset.data = AssetBytes::default();
-    }
-    stripped
-}
-
-/// The saved form of an editor file, sorted by stable identity.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Stored<'a> {
-    version: u32,
-    project: Project,
-    drafts: std::borrow::Cow<'a, Drafts>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    occurrence_parts: Vec<PhysicalPart>,
+/// Round-trip an [`EditorFile`] through the canonical project tree codec
+/// (`encode_tree` + `decode_tree(LoadMode::Full)`). Test fixture helper.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn roundtrip_tree(file: &EditorFile) -> Result<EditorFile> {
+    let tree = encode_tree(file)?;
+    decode_tree(&tree, LoadMode::Full)
 }
 
 /// Extract derived physical instances of repeated schematic sheets so only
@@ -139,6 +121,7 @@ pub(super) fn extract_occurrence_parts(project: &mut Project) -> Vec<PhysicalPar
                 ties,
                 id,
                 designator,
+                alternates,
                 marking,
                 text_placements,
                 population,
@@ -160,13 +143,14 @@ pub(super) fn extract_occurrence_parts(project: &mut Project) -> Vec<PhysicalPar
             occurrence_parts.push(PhysicalPart {
                 id: *id,
                 designator: designator.clone(),
+                alternates: alternates.clone(),
                 ties: ties.clone(),
                 marking: marking.clone(),
                 text_placements: text_placements.clone(),
                 population: *population,
                 bom_excluded: *bom_excluded,
                 placement_excluded: *placement_excluded,
-                companion_of: companion_of.clone(),
+                companion_of: *companion_of,
             });
             false
         });
@@ -216,6 +200,7 @@ pub(super) fn unpack_occurrence_parts(
                 Error::Limit("The expanded sheet components exceed the document size.".into())
             })?;
         let mut i = source.duplicate(part.id, part.designator);
+        i.alternates = part.alternates;
         i.ties = part.ties;
         i.marking = part.marking;
         i.text_placements = part.text_placements;
@@ -226,29 +211,6 @@ pub(super) fn unpack_occurrence_parts(
         project.instances.push(i);
     }
     Ok(())
-}
-
-impl<'a> Stored<'a> {
-    fn of(file: &'a EditorFile) -> Self {
-        let mut project = file.project.clone();
-        order::sort(&mut project);
-        let occurrence_parts = extract_occurrence_parts(&mut project);
-        Self {
-            version: file.version,
-            project,
-            drafts: std::borrow::Cow::Borrowed(&file.drafts),
-            occurrence_parts,
-        }
-    }
-
-    fn unpack(mut self) -> Result<EditorFile> {
-        unpack_occurrence_parts(&mut self.project, self.occurrence_parts)?;
-        Ok(EditorFile {
-            version: self.version,
-            project: self.project,
-            drafts: self.drafts.into_owned(),
-        })
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -295,36 +257,6 @@ pub(crate) fn as_saved(mut file: EditorFile) -> EditorFile {
     file
 }
 
-/// Parse and validate a document of the current format version.
-pub fn decode(bytes: &[u8]) -> Result<EditorFile> {
-    let file = parse_versioned(bytes, MAX_FILE_BYTES)?;
-    file.validate()?;
-    Ok(file)
-}
-
-/// Parse a document of at most `limit` bytes of the current format
-/// version, unvalidated.
-fn parse_versioned(bytes: &[u8], limit: usize) -> Result<EditorFile> {
-    if bytes.len() > limit {
-        return Err(Error::Limit(format!(
-            "editor file exceeds {} MiB",
-            limit / (1024 * 1024)
-        )));
-    }
-    let value: serde_json::Value = serde_json::from_slice(bytes)?;
-    let version = value
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| Error::Invalid("editor file version is missing or invalid".into()))?;
-    check_version(version)?;
-    let mut file = serde_json::from_value::<Stored>(value)?.unpack()?;
-    validate::adopt_single_use_sheets(&mut file.project)?;
-    // A file this build wrote is in order already; one edited by hand is
-    // read as if it were, since the order of its collections means nothing.
-    order::sort(&mut file.project);
-    Ok(file)
-}
-
 /// Refuses every version but [`FILE_VERSION`].
 fn check_version(version: u64) -> Result<()> {
     if version != u64::from(FILE_VERSION) {
@@ -336,72 +268,32 @@ fn check_version(version: u64) -> Result<()> {
     Ok(())
 }
 
-/// Validate and serialize a document.
-pub fn encode(file: &EditorFile) -> Result<Vec<u8>> {
-    file.validate()?;
-    encode_bounded(&Stored::of(file))
-}
-
-/// Bound serialization itself rather than allocating an arbitrarily large
-/// buffer and checking it afterwards.
-pub fn encode_bounded(value: &impl Serialize) -> Result<Vec<u8>> {
-    encode_within(value, MAX_FILE_BYTES)
-}
-
-/// [`encode_bounded`] with its own `limit` in bytes.
-fn encode_within(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
-    struct Bounded(Vec<u8>, usize);
-    impl Write for Bounded {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.1.saturating_sub(self.0.len()) {
-                return Err(std::io::Error::other("file exceeds its limit"));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut buffer = Bounded(Vec::new(), limit);
-    serde_json::to_writer_pretty(&mut buffer, value).map_err(|e| encoding_error(e, limit))?;
-    Ok(buffer.0)
-}
-
-fn encoding_error(error: serde_json::Error, limit: usize) -> Error {
-    if error.is_io() {
-        Error::Limit(format!("editor file exceeds {} MiB", limit / (1024 * 1024)))
-    } else {
-        Error::Invalid(format!("the document cannot be written: {error}"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn saved() -> Result<serde_json::Value> {
-        let file = EditorFile::from_document(&Document::default());
-        Ok(serde_json::from_slice(&encode(&file)?)?)
-    }
-
-    fn refusal(value: &serde_json::Value) -> Result<String> {
-        match decode(&serde_json::to_vec(value)?) {
-            Ok(_) => Ok("accepted".into()),
-            Err(error) => Ok(error.to_string()),
-        }
-    }
 
     /// A file is written as the current version, and any other version is
     /// refused, naming both.
     #[test]
     fn another_version_is_refused() -> Result<()> {
-        let mut value = saved()?;
-        assert_eq!(value["version"], FILE_VERSION);
-        assert_eq!(refusal(&value)?, "accepted");
+        let file = EditorFile::from_document(&Document::default());
+        let tree = encode_tree(&file)?;
+        let manifest_bytes = tree
+            .get(MANIFEST_PATH)
+            .ok_or_else(|| Error::Invalid("missing manifest".into()))?
+            .as_slice();
+        let mut manifest: serde_json::Value = serde_json::from_slice(manifest_bytes)?;
+        assert_eq!(manifest["version"], FILE_VERSION);
+        assert!(decode_tree(&tree, LoadMode::Full).is_ok());
+
         for other in [0, FILE_VERSION + 1, 5] {
-            value["version"] = serde_json::json!(other);
-            let message = refusal(&value)?;
+            manifest["version"] = serde_json::json!(other);
+            let mut altered = tree.clone();
+            altered.insert_text(MANIFEST_PATH, serde_json::to_vec_pretty(&manifest)?)?;
+            let message = decode_tree(&altered, LoadMode::Full)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
             assert!(
                 message.contains(&format!("format version {other};")),
                 "{message}"
@@ -411,12 +303,73 @@ mod tests {
         Ok(())
     }
 
-    /// A stored field the format does not have is refused, never dropped.
+    /// A stored field the format does not have is refused by strict `decode_tree`.
     #[test]
     fn an_unknown_field_is_refused() -> Result<()> {
-        let mut value = saved()?;
-        value["features"] = serde_json::json!(["teleport_vias"]);
-        assert!(refusal(&value)?.contains("features"));
+        let file = EditorFile::from_document(&Document::default());
+        let mut tree = encode_tree(&file)?;
+        let manifest_bytes = tree
+            .get(MANIFEST_PATH)
+            .ok_or_else(|| Error::Invalid("missing manifest".into()))?
+            .as_slice();
+        let mut manifest: serde_json::Value = serde_json::from_slice(manifest_bytes)?;
+        manifest["features"] = serde_json::json!(["teleport_vias"]);
+        let mut bytes = serde_json::to_vec_pretty(&manifest)?;
+        bytes.push(b'\n');
+        tree.insert_text(MANIFEST_PATH, bytes)?;
+        let message = decode_tree(&tree, LoadMode::Full)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(message.contains("features"), "{message}");
+        Ok(())
+    }
+
+    /// Forward-compatibility: `decode_tree_compat` opens a newer tree with
+    /// unknown `format_pending`, unknown manifest fields, and unknown files,
+    /// preserving them and returning clear warnings.
+    #[test]
+    fn compat_loader_preserves_newer_files_and_fields() -> Result<()> {
+        let file = EditorFile::from_document(&Document::default());
+        let mut tree = encode_tree(&file)?;
+        let manifest_bytes = tree
+            .get(MANIFEST_PATH)
+            .ok_or_else(|| Error::Invalid("missing manifest".into()))?
+            .as_slice();
+        let mut manifest: serde_json::Value = serde_json::from_slice(manifest_bytes)?;
+        manifest["version"] = serde_json::json!(FILE_VERSION + 1);
+        manifest["format_pending"] = serde_json::json!(["rigid_flex_v2"]);
+        manifest["future_flag"] = serde_json::json!(true);
+        tree.insert_text(MANIFEST_PATH, serde_json::to_vec_pretty(&manifest)?)?;
+        tree.insert_text("future/section.json", b"{\"hello\":1}\n".to_vec())?;
+
+        // Strict decode refuses it.
+        assert!(decode_tree(&tree, LoadMode::Full).is_err());
+
+        // Forward-compatible decode loads the project and preserves unknown data.
+        let decoded = decode_tree_compat(&tree, LoadMode::Full)?;
+        assert_eq!(decoded.file, as_saved(file));
+        assert_eq!(decoded.warnings.file_version, FILE_VERSION + 1);
+        assert_eq!(decoded.warnings.unknown_pending, vec!["rigid_flex_v2"]);
+        assert_eq!(decoded.warnings.unknown_files, vec!["future/section.json"]);
+        assert!(
+            decoded
+                .warnings
+                .unknown_fields
+                .get(MANIFEST_PATH)
+                .is_some_and(|keys| keys.iter().any(|k| k == "future_flag"))
+        );
+        assert!(decoded.warnings.summary().is_some());
+        assert!(
+            decoded
+                .preserved
+                .extra_files
+                .contains_key("future/section.json")
+        );
+        assert_eq!(
+            decoded.preserved.extra_manifest_fields.get("future_flag"),
+            Some(&serde_json::json!(true))
+        );
         Ok(())
     }
 
@@ -437,23 +390,32 @@ mod tests {
             footprints: Vec::new(),
             given_for: None,
         }];
-        let bytes = encode(&file)?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        assert!(!String::from_utf8_lossy(&bytes).contains("\"computed\""));
+        let tree = encode_tree(&file)?;
+        let fills_text = std::str::from_utf8(
+            tree.get(records::FILLS.path)
+                .ok_or_else(|| Error::Invalid("missing fills".into()))?
+                .as_slice(),
+        )
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+        assert!(!fills_text.contains("\"computed\""));
+        let waivers_text = std::str::from_utf8(
+            tree.get(records::WAIVERS.path)
+                .ok_or_else(|| Error::Invalid("missing waivers".into()))?
+                .as_slice(),
+        )
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+        let waiver_line = waivers_text
+            .lines()
+            .nth(1)
+            .ok_or_else(|| Error::Invalid("missing waiver row".into()))?;
+        let waiver_val: serde_json::Value = serde_json::from_str(waiver_line)?;
         assert_eq!(
-            value["project"]["production"]["waivers"][0]["key"],
+            waiver_val["key"],
             serde_json::json!({"code": "board.clearance", "objects": [{"kind": "track", "id": 4}]})
         );
-        let ids: Vec<u64> = value["project"]["tracks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|t| t["id"].as_u64())
-            .collect();
-        assert!(ids.len() > 1 && ids.is_sorted());
-        let reread = decode(&bytes)?;
+        let reread = decode_tree(&tree, LoadMode::Full)?;
         assert_eq!(reread, as_saved(file));
-        assert_eq!(encode(&reread)?, bytes);
+        assert_eq!(encode_tree(&reread)?, tree);
         Ok(())
     }
 

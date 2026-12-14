@@ -87,23 +87,30 @@ fn usb(signal: SignalRules) -> Result<Usb> {
     }
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetBoardSize { size: [60.0, 40.0] }),
+        Operation::Board(layout::outline::BoardCommand::SetRectangle { size: [60.0, 40.0] }),
     )?;
     apply(&mut engine, Operation::Layout(LayoutCommand::Sync))?;
     for (instance, x) in [(r3, 10.0), (r4, 40.0)] {
         apply(
             &mut engine,
-            Operation::Layout(LayoutCommand::Move {
-                instance,
-                position: [x, 25.0],
-                rotation_deg: 90.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![layout::arrange::PartMove {
+                    instance,
+                    position: [x, 25.0],
+                    rotation_deg: 90.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             }),
         )?;
     }
     apply(
         &mut engine,
-        Operation::Layout(LayoutCommand::SetStackup(Stackup::preset(4)?)),
+        Operation::Layout(LayoutCommand::EditStackup(layout::restack::StackupEdit {
+            stackup: Stackup::preset(4)?,
+            moves: Vec::new(),
+            removed: Vec::new(),
+        })),
     )?;
     let Outcome::NetClassAdded { class } = apply(
         &mut engine,
@@ -160,8 +167,8 @@ const SETTINGS: CheckSettings = CheckSettings {
 fn usb90() -> SignalRules {
     SignalRules {
         diff_impedance: Some(90.0),
-        pair_max_skew: Some(0.1),
-        pair_max_uncoupled: Some(5.0),
+        pair_max_skew_nm: Some(nm(0.1)),
+        pair_max_uncoupled_nm: Some(nm(5.0)),
         ..Default::default()
     }
 }
@@ -234,7 +241,7 @@ fn a_routed_pair_runs_coupled_at_the_derived_gap() -> Result<()> {
     for (_, _, layer, w, edge) in &coupling.coupled_runs {
         assert_eq!(*layer, CopperLayer::Top);
         assert!(
-            (w - width).abs() < 1e-9 && (edge - gap).abs() < 1e-9,
+            (w - width).abs() < 1e-6 && (edge - gap).abs() < 2e-6,
             "{w} {edge}"
         );
     }
@@ -329,7 +336,7 @@ fn a_layer_change_spaces_its_via_pair_for_the_hole_clearance() -> Result<()> {
                 a: CopperObject::Track,
                 b: CopperObject::ViaHole,
             },
-            value: RuleValue::Length(HOLE_MM),
+            value: RuleValue::Length(nm(HOLE_MM)),
         }),
     )?;
     let a = mid(usb.start[0], usb.start[1]);
@@ -356,9 +363,9 @@ fn a_layer_change_spaces_its_via_pair_for_the_hole_clearance() -> Result<()> {
             .iter()
             .filter(|t| t.net != via.net)
             .map(|t| {
-                crate::geometry::segment_distance(via.position, t.start, t.end)
-                    - t.width / 2.0
-                    - via.drill / 2.0
+                crate::geometry::segment_distance(via.position_mm(), t.start_mm(), t.end_mm())
+                    - t.width_mm() / 2.0
+                    - via.drill_mm() / 2.0
             })
             .fold(f64::INFINITY, f64::min);
         assert!(
@@ -377,8 +384,8 @@ fn longest(engine: &Engine, net: Id) -> Result<Id> {
         .iter()
         .filter(|t| t.net == net)
         .max_by(|x, y| {
-            crate::geometry::distance(x.start, x.end)
-                .total_cmp(&crate::geometry::distance(y.start, y.end))
+            crate::geometry::distance(x.start_mm(), x.end_mm())
+                .total_cmp(&crate::geometry::distance(y.start_mm(), y.end_mm()))
         })
         .map(|t| t.id)
         .ok_or_else(|| Error::NotFound("track".into()))
@@ -427,8 +434,8 @@ fn skew_is_found_and_a_meander_removes_it() -> Result<()> {
         .iter()
         .filter(|t| t.net == short)
         .max_by(|x, y| {
-            crate::geometry::distance(x.start, x.end)
-                .total_cmp(&crate::geometry::distance(y.start, y.end))
+            crate::geometry::distance(x.start_mm(), x.end_mm())
+                .total_cmp(&crate::geometry::distance(y.start_mm(), y.end_mm()))
         })
         .map(|t| t.id)
         .ok_or_else(|| Error::NotFound("track".into()))?;
@@ -484,8 +491,8 @@ fn a_meander_adds_the_exact_length_and_keeps_clearance() -> Result<()> {
         .iter()
         .filter(|t| t.net == net)
         .max_by(|x, y| {
-            crate::geometry::distance(x.start, x.end)
-                .total_cmp(&crate::geometry::distance(y.start, y.end))
+            crate::geometry::distance(x.start_mm(), x.end_mm())
+                .total_cmp(&crate::geometry::distance(y.start_mm(), y.end_mm()))
         })
         .map(|t| t.id)
         .ok_or_else(|| Error::NotFound("track".into()))?;
@@ -574,8 +581,8 @@ fn length_groups_report_and_flag_mismatches() -> Result<()> {
                 name: "USB".into(),
                 nets: vec![],
                 pairs: vec![usb.pair],
-                target: Some(50.0),
-                tolerance: 0.5,
+                target_nm: Some(nm(50.0)),
+                tolerance_nm: nm(0.5),
             },
         }),
     )?
@@ -626,7 +633,8 @@ fn straight_pair_at_gap(usb: &Usb, width: f64, gap: f64) -> Result<Engine> {
         .iter_mut()
         .find(|p| p.instance == r4)
         .ok_or_else(|| Error::NotFound("R4 placement".into()))?;
-    placement.position[0] = 30.0;
+    let pos = placement.position_mm();
+    placement.position = pt([30.0, pos[1]]);
     let project = usb.engine.project();
     let instance = project
         .instance(r3)
@@ -687,7 +695,7 @@ fn suggested_target_is_reviewed_saved_and_checked_for_this_pair() -> Result<()> 
     )?;
     // Leave room to route the out-of-tolerance control above minimum width.
     let mut class = usb.engine.project().rules.net_classes[0].clone();
-    class.diff_pair_gap = Some(0.6);
+    class.diff_pair_gap_nm = Some(nm(0.6));
     apply(
         &mut usb.engine,
         Operation::Rules(RulesCommand::EditNetClass { class }),
@@ -738,8 +746,7 @@ fn suggested_target_is_reviewed_saved_and_checked_for_this_pair() -> Result<()> 
         usb.engine.project().rules.net_classes[0].signal,
         SignalRules::default()
     );
-    let bytes = crate::format::encode(&usb.engine.to_file())?;
-    usb.engine = Engine::from_file(crate::format::decode(&bytes)?)?;
+    usb.engine = Engine::from_file(crate::format::roundtrip_tree(&usb.engine.to_file())?)?;
     let pair = &usb.engine.project().rules.diff_pairs[0];
     let saved = serde_json::to_value(pair).map_err(|e| Error::Invalid(e.to_string()))?;
     assert_eq!(saved["target"], offered["target"]);
@@ -798,7 +805,7 @@ fn impedance_names_the_uncoupled_length_without_an_uncoupled_limit() -> Result<(
         ..Default::default()
     })?;
     let mut class = usb.engine.project().rules.net_classes[0].clone();
-    class.diff_pair_gap = Some(0.2);
+    class.diff_pair_gap_nm = Some(nm(0.2));
     apply(
         &mut usb.engine,
         Operation::Rules(RulesCommand::EditNetClass { class }),
@@ -881,7 +888,7 @@ fn a_narrow_pair_gap_and_an_off_target_width_are_found() -> Result<()> {
     // pair gap.
     let class = usb.engine.project().rules.net_classes.first().cloned();
     let mut class = class.ok_or_else(|| Error::NotFound("class".into()))?;
-    class.diff_pair_gap = Some(gap + 0.15);
+    class.diff_pair_gap_nm = Some(nm(gap + 0.15));
     class.signal.diff_impedance = None;
     apply(
         &mut usb.engine,
@@ -1000,8 +1007,7 @@ fn pairs_survive_the_file_round_trip_and_follow_undo() -> Result<()> {
     let mut usb = usb(usb90())?;
     let legs = straight(&usb);
     routed(&mut usb, legs)?;
-    let bytes = crate::format::encode(&usb.engine.to_file())?;
-    let reopened = Engine::from_file(crate::format::decode(&bytes)?)?;
+    let reopened = Engine::from_file(crate::format::roundtrip_tree(&usb.engine.to_file())?)?;
     assert_eq!(reopened.project().rules, usb.engine.project().rules);
     assert_eq!(reopened.project().tracks, usb.engine.project().tracks);
     assert_eq!(report(&reopened)?, report(&usb.engine)?);
@@ -1064,7 +1070,7 @@ fn the_queries_reach_the_calculator_suggestions_and_table() -> Result<()> {
     let operation: Operation = serde_json::from_value(serde_json::json!({
         "editor": "Rules",
         "operation": {"command": "length_group.add", "params": {"group": {
-            "name": "Bus", "nets": [usb.nets[0]], "tolerance": 0.2
+            "name": "Bus", "nets": [usb.nets[0]], "tolerance_nm": 200_000
         }}}
     }))?;
     let mut engine = usb.engine;
@@ -1099,10 +1105,10 @@ fn on_run(usb: &Usb, net: Id) -> Result<Point> {
         .iter()
         .filter(|t| t.net == net)
         .max_by(|a, b| {
-            crate::geometry::distance(a.start, a.end)
-                .total_cmp(&crate::geometry::distance(b.start, b.end))
+            crate::geometry::distance(a.start_mm(), a.end_mm())
+                .total_cmp(&crate::geometry::distance(b.start_mm(), b.end_mm()))
         })
-        .map(|t| mid(t.start, t.end))
+        .map(|t| mid(t.start_mm(), t.end_mm()))
         .ok_or_else(|| Error::NotFound("track".into()))
 }
 
@@ -1226,11 +1232,14 @@ fn a_pin_to_pin_branch_is_a_track_between_pins_and_raises_nothing() -> Result<()
     // Clear of the route until the pair is routed.
     apply(
         &mut usb.engine,
-        Operation::Layout(LayoutCommand::Move {
-            instance: r5,
-            position: [25.0, 5.0],
-            rotation_deg: 0.0,
-            layer: Layer::Top,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![layout::arrange::PartMove {
+                instance: r5,
+                position: [25.0, 5.0],
+                rotation_deg: 0.0,
+                layer: Layer::Top,
+            }],
+            copper: None,
         }),
     )?;
     let legs = straight(&usb);
@@ -1250,16 +1259,19 @@ fn a_pin_to_pin_branch_is_a_track_between_pins_and_raises_nothing() -> Result<()
         .placements
         .iter()
         .find(|p| p.instance == r5)
-        .map(|p| p.position)
+        .map(|p| p.position_mm())
         .ok_or_else(|| Error::NotFound("R5 placement".into()))?;
     let pad = pad_of(&usb.engine, r5, 1)?;
     apply(
         &mut usb.engine,
-        Operation::Layout(LayoutCommand::Move {
-            instance: r5,
-            position: [pin[0] - (pad[0] - origin[0]), pin[1] - (pad[1] - origin[1])],
-            rotation_deg: 0.0,
-            layer: Layer::Top,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![layout::arrange::PartMove {
+                instance: r5,
+                position: [pin[0] - (pad[0] - origin[0]), pin[1] - (pad[1] - origin[1])],
+                rotation_deg: 0.0,
+                layer: Layer::Top,
+            }],
+            copper: None,
         }),
     )?;
     let pad = pad_of(&usb.engine, r5, 1)?;
@@ -1354,7 +1366,7 @@ fn pair_endpoints_round_trip_and_stay_out_of_unset_files() -> Result<()> {
 #[test]
 fn skew_is_checked_only_against_a_class_limit() -> Result<()> {
     let limit = |mm| SignalRules {
-        pair_max_skew: Some(mm),
+        pair_max_skew_nm: Some(nm(mm)),
         ..SignalRules::default()
     };
     for (signal, added, findings, cites) in [
@@ -1410,7 +1422,7 @@ fn the_production_check_warns_on_open_pair_copper_and_skew() -> Result<()> {
         (SignalRules::default(), false),
         (
             SignalRules {
-                pair_max_skew: Some(2.0),
+                pair_max_skew_nm: Some(nm(2.0)),
                 ..SignalRules::default()
             },
             true,
@@ -1498,10 +1510,11 @@ fn shallow_diverging_tracks_couple_out_to_three_pair_gaps_in_either_direction() 
         project.tracks.push(crate::Track {
             id,
             net,
-            start,
-            end,
-            width,
+            start: pt(start),
+            end: pt(end),
+            width_nm: nm(width),
             layer,
+            teardrop: None,
             locked: false,
         });
     }

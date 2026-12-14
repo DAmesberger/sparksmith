@@ -10,9 +10,9 @@ use super::publish::{issue, object};
 use super::{Library, MAX_PADS};
 use crate::diagnostics::FindingCode;
 use crate::diagnostics::{Finding, ObjectRef, Result};
-use crate::geometry::{Bounds, Point, point_valid};
+use crate::geometry::{Bounds, Point};
 use crate::ids::{DefinitionId, PackageRef, PackageTerminalId, PadId};
-use crate::units::{Angle, Nm, PointNm};
+use crate::units::{Angle, ArcNm, Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -37,8 +37,6 @@ pub const MAX_OUTLINE_SEGMENTS: usize = 512;
 pub const MAX_PASTE_WINDOWS: usize = 64;
 /// Pad-owned vias on one pad.
 pub const MAX_PAD_VIAS: usize = 256;
-/// Largest |bulge| of an outline arc (a bulge of 1 is a half circle).
-pub const MAX_BULGE: f64 = 1e3;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -106,19 +104,21 @@ pub struct FootprintKeepout {
 impl FootprintKeepout {
     /// An axis-aligned rectangle keep-out on every copper layer.
     pub fn rect(name: &str, min: Point, max: Point) -> Self {
+        let p = |pt: Point| PointNm::from_mm_f64_rounded(pt).unwrap_or(PointNm::ORIGIN);
+        let start = p(min);
         Self {
             name: name.to_owned(),
             outline: Outline {
-                start: min,
+                start,
                 segments: vec![
                     Segment::Line {
-                        to: [max[0], min[1]],
+                        to: p([max[0], min[1]]),
                     },
-                    Segment::Line { to: max },
+                    Segment::Line { to: p(max) },
                     Segment::Line {
-                        to: [min[0], max[1]],
+                        to: p([min[0], max[1]]),
                     },
-                    Segment::Line { to: min },
+                    Segment::Line { to: start },
                 ],
             },
             scope: KeepoutScope::AllCopper,
@@ -278,6 +278,9 @@ pub enum PadKind {
     /// Copper with an explicit decision not to land a terminal (mounting
     /// tabs, shield legs).
     Mechanical,
+    /// Exposed thermal pad under a QFN/DFN/power package (surface copper on
+    /// one side, optional electrical terminal).
+    ExposedThermal,
 }
 
 impl PadKind {
@@ -289,6 +292,7 @@ impl PadKind {
             Self::NonPlatedHole => "non-plated hole",
             Self::Fiducial => "fiducial",
             Self::Mechanical => "mechanical",
+            Self::ExposedThermal => "exposed thermal",
         }
     }
     /// Whether this kind is drilled through the board (plated or bare).
@@ -304,7 +308,9 @@ impl PadKind {
         match self {
             Self::NonPlatedHole => PadCopper::None,
             Self::PlatedThrough => PadCopper::Through,
-            Self::Smd | Self::Fiducial | Self::Mechanical => PadCopper::OneSide,
+            Self::Smd | Self::Fiducial | Self::Mechanical | Self::ExposedThermal => {
+                PadCopper::OneSide
+            }
         }
     }
 }
@@ -470,55 +476,80 @@ impl PadShape {
     }
 }
 
-/// A closed exact outline in the pad frame: from `start`, each segment runs
-/// to its `to`; the last must end at `start`. At most
+/// A closed exact outline in whole nanometres: from `start`, each segment runs
+/// to its end point; the last must end at `start`. At most
 /// [`MAX_OUTLINE_SEGMENTS`] segments. Flattening happens only for display
 /// and checks, at an explicit tolerance.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Outline {
-    pub start: Point,
+    pub start: PointNm,
     pub segments: Vec<Segment>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Segment {
     Line {
-        to: Point,
+        to: PointNm,
     },
-    /// A circular arc in bulge form: `bulge = tan(sweep / 4)`, positive
-    /// counter-clockwise; 0 is a straight line.
-    Arc {
-        to: Point,
-        bulge: f64,
-    },
+    /// A circular arc from the previous point to `end` around `centre`.
+    Arc(ArcNm),
 }
 
 impl Segment {
-    pub fn to(&self) -> Point {
+    pub fn to(&self) -> PointNm {
         match self {
-            Self::Line { to } | Self::Arc { to, .. } => *to,
+            Self::Line { to } => *to,
+            Self::Arc(arc) => arc.end,
         }
+    }
+
+    pub fn to_mm(&self) -> Point {
+        self.to().to_mm_f64()
     }
 }
 
 impl Outline {
+    /// Build a closed polygonal outline from millimetre vertices.
+    pub fn from_polygon_mm(points: &[Point]) -> Result<Self> {
+        let Some(&first) = points.first() else {
+            return Ok(Self {
+                start: PointNm::ORIGIN,
+                segments: Vec::new(),
+            });
+        };
+        let start = PointNm::from_mm_f64_rounded(first)?;
+        let mut segments = Vec::with_capacity(points.len());
+        for &pt in &points[1..] {
+            segments.push(Segment::Line {
+                to: PointNm::from_mm_f64_rounded(pt)?,
+            });
+        }
+        segments.push(Segment::Line { to: start });
+        Ok(Self { start, segments })
+    }
+
     /// The box of the start and segment end points (arcs may bulge past it).
     pub fn vertex_bounds(&self) -> Bounds {
         self.segments
             .iter()
-            .fold(Bounds::point(self.start), |b, s| b.including(s.to()))
+            .fold(Bounds::point(self.start.to_mm_f64()), |b, s| {
+                b.including(s.to_mm())
+            })
     }
 
     pub(super) fn finite(&self) -> bool {
-        point_valid(self.start)
-            && self.segments.iter().all(|s| match s {
-                Segment::Line { to } => point_valid(*to),
-                Segment::Arc { to, bulge } => {
-                    point_valid(*to) && bulge.is_finite() && bulge.abs() <= MAX_BULGE
-                }
-            })
+        let mut from = self.start;
+        for s in &self.segments {
+            if let Segment::Arc(arc) = s
+                && arc.check(from).is_err()
+            {
+                return false;
+            }
+            from = s.to();
+        }
+        true
     }
 }
 

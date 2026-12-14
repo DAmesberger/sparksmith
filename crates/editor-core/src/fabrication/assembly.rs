@@ -221,9 +221,10 @@ pub fn rows(project: &Project, convention: &PlacementConvention) -> Result<Vec<P
             continue;
         };
         let value = instance_value(project, instance, &decision)?;
-        let mut x = placement.position[0] - origin[0];
-        let y = placement.position[1] - origin[1];
-        let mut rotation = placement.rotation_deg;
+        let pos = placement.position_mm();
+        let mut x = pos[0] - origin[0];
+        let y = pos[1] - origin[1];
+        let mut rotation = placement.rotation_deg();
         if placement.layer == Layer::Bottom {
             if convention.bottom == BottomRotation::ViewedFromBottom {
                 rotation = 180.0 - rotation;

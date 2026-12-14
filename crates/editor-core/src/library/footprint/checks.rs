@@ -45,18 +45,18 @@ impl LintLimits {
             )
         };
         Self {
-            mask_web: pick(RuleKey::MaskWebMin, effective.mask.web_min),
+            mask_web: pick(RuleKey::MaskWebMin, effective.mask.web_min_nm.to_mm_f64()),
             silk_width: pick(
                 RuleKey::SilkLineWidthMin,
-                effective.silkscreen.line_width_min,
+                effective.silkscreen.line_width_min_nm.to_mm_f64(),
             ),
             text_height: pick(
                 RuleKey::SilkTextHeightMin,
-                effective.silkscreen.text_height_min,
+                effective.silkscreen.text_height_min_nm.to_mm_f64(),
             ),
             silk_pad: pick(
                 RuleKey::SilkPadClearance,
-                effective.silkscreen.pad_clearance,
+                effective.silkscreen.pad_clearance_nm.to_mm_f64(),
             ),
         }
     }
@@ -184,7 +184,7 @@ fn kind_findings(id: DefinitionId, pad: &Pad, out: &mut Vec<Finding>) {
         (PadKind::PlatedThrough, None) => Some("a plated hole"),
         (PadKind::NonPlatedHole, Some(h)) if h.plated => Some("an unplated hole"),
         (PadKind::NonPlatedHole, None) => Some("an unplated hole"),
-        (PadKind::Smd | PadKind::Fiducial, Some(_)) => Some("no hole"),
+        (PadKind::Smd | PadKind::Fiducial | PadKind::ExposedThermal, Some(_)) => Some("no hole"),
         _ => None,
     };
     if let Some(need) = hole {
@@ -992,7 +992,7 @@ mod rules_tests {
         let mut fine = default.clone();
         let base = crate::rules::fixtures::prototype()?;
         let mut values = base.rules().clone();
-        values.mask.web_min = 0.25;
+        values.mask.web_min_nm = nm(0.25);
         let profile = crate::rules::RuleProfile::from_values(
             "fine-test",
             "Fine Test",
@@ -1026,7 +1026,7 @@ mod rules_tests {
                 &mut strict,
                 RulesCommand::SetOverride {
                     key,
-                    value: RuleValue::Length(mm),
+                    value: RuleValue::Length(nm(mm)),
                 },
             )?;
         }

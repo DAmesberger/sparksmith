@@ -146,34 +146,31 @@ fn context_value(
     param: &v1::Param,
 ) -> Option<v1::ParamValue> {
     // Without a fab profile the board has no land margins.
-    let land = |pick: fn(&crate::rules::LandRules) -> f64| {
-        let mm = pick(&rules.land_estimators().ok()?.land);
-        crate::units::Nm::from_mm_f64_rounded(mm)
-            .ok()
-            .map(|nm| v1::ParamValue::Int(nm.get()))
+    let land = |pick: fn(&crate::rules::LandRules) -> crate::units::Nm| {
+        let nm = pick(&rules.land_estimators().ok()?.land);
+        Some(v1::ParamValue::Int(nm.get()))
     };
     match param.context.as_deref()? {
         "project.copper.pad_gap" => {
             let pad = crate::rules::CopperObject::Pad;
-            let gap = rules.land_estimators().ok()?.copper.clearance.get(pad, pad);
-            crate::units::Nm::from_mm_f64_rounded(gap)
-                .ok()
-                .map(|nm| v1::ParamValue::Int(nm.get()))
+            let gap = rules
+                .land_estimators()
+                .ok()?
+                .copper
+                .clearance
+                .get_nm(pad, pad);
+            Some(v1::ParamValue::Int(gap.get()))
         }
-        "project.land.chip_gap_min" => land(|l| l.chip_gap_min),
-        "project.land.gull_wing_width_extra" => land(|l| l.gull_wing_width_extra),
-        "project.land.exposed_pad_clearance" => land(|l| l.exposed_pad_clearance),
+        "project.land.chip_gap_min" => land(|l| l.chip_gap_min_nm),
+        "project.land.gull_wing_width_extra" => land(|l| l.gull_wing_width_extra_nm),
+        "project.land.exposed_pad_clearance" => land(|l| l.exposed_pad_clearance_nm),
         "project.mask.expansion" => {
             let rules = rules.land_estimators().ok()?;
-            crate::units::Nm::from_mm_f64_rounded(rules.mask.expansion)
-                .ok()
-                .map(|nm| v1::ParamValue::Int(nm.get()))
+            Some(v1::ParamValue::Int(rules.mask.expansion_nm.get()))
         }
         "project.mask.web_min" => {
             let rules = rules.land_estimators().ok()?;
-            crate::units::Nm::from_mm_f64_rounded(rules.mask.web_min)
-                .ok()
-                .map(|nm| v1::ParamValue::Int(nm.get()))
+            Some(v1::ParamValue::Int(rules.mask.web_min_nm.get()))
         }
         "project.symbols.resistor_style" => {
             let key = match drafts.symbols.resistor {

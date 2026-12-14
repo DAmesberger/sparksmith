@@ -82,7 +82,10 @@ fn a_45_degree_corner_drag_preserves_octilinear_angles_and_collapses_collinear()
         .collect();
     assert!(!net_a.is_empty());
     for t in &net_a {
-        assert!(is_octilinear(t.start, t.end), "non-octilinear track: {t:?}");
+        assert!(
+            is_octilinear(t.start_mm(), t.end_mm()),
+            "non-octilinear track: {t:?}"
+        );
     }
     // Because (34,26)->(35,25) is collinear with seg_c (35,25)->(40,20), it
     // collapses into 3 clean trapezoid segments instead of 4.
@@ -112,7 +115,9 @@ fn a_45_degree_corner_drag_preserves_octilinear_angles_and_collapses_collinear()
         .filter(|t| t.net == A && t.layer == Top)
         .collect();
     assert_eq!(q_tracks.len(), 1, "{q_tracks:?}");
-    assert!(close(q_tracks[0].start, [20.0, 25.0]) && close(q_tracks[0].end, [30.0, 25.0]));
+    assert!(
+        close(q_tracks[0].start_mm(), [20.0, 25.0]) && close(q_tracks[0].end_mm(), [30.0, 25.0])
+    );
 
     // 90° corner chamfered inward into a clean 45° miter.
     let mut r = board()?;
@@ -125,7 +130,10 @@ fn a_45_degree_corner_drag_preserves_octilinear_angles_and_collapses_collinear()
     assert!(plan.reached, "{:?}", plan.blocked);
     commit(&mut r, &plan)?;
     for t in r.tracks.iter().filter(|t| t.net == A && t.layer == Top) {
-        assert!(is_octilinear(t.start, t.end), "non-octilinear track: {t:?}");
+        assert!(
+            is_octilinear(t.start_mm(), t.end_mm()),
+            "non-octilinear track: {t:?}"
+        );
     }
     assert!(same_island(
         &r,
@@ -144,7 +152,10 @@ fn a_45_degree_corner_drag_preserves_octilinear_angles_and_collapses_collinear()
     assert!(plan.reached, "{:?}", plan.blocked);
     commit(&mut s, &plan)?;
     for t in s.tracks.iter().filter(|t| t.net == A && t.layer == Top) {
-        assert!(is_octilinear(t.start, t.end), "non-octilinear track: {t:?}");
+        assert!(
+            is_octilinear(t.start_mm(), t.end_mm()),
+            "non-octilinear track: {t:?}"
+        );
     }
     assert!(same_island(
         &s,
@@ -260,8 +271,11 @@ fn a_corner_drag_onto_immovable_foreign_pad_and_locked_track_respects_drc() -> F
     let wall = track(&mut q, C, [18.0, 27.0], [42.0, 27.0])?;
     apply(
         &mut q,
-        LayoutCommand::SetTrackLock {
-            id: wall,
+        LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                tracks: vec![wall],
+                ..Default::default()
+            },
             locked: true,
         },
     )?;
@@ -309,7 +323,7 @@ fn a_corner_drag_on_3_way_t_junctions_preserves_all_3_connections() -> Fallible 
     ));
     for t in p.tracks.iter().filter(|t| t.net == A && t.layer == Top) {
         assert!(
-            is_octilinear(t.start, t.end),
+            is_octilinear(t.start_mm(), t.end_mm()),
             "non-octilinear T track: {t:?}"
         );
     }
@@ -337,7 +351,7 @@ fn a_corner_drag_on_3_way_t_junctions_preserves_all_3_connections() -> Fallible 
     ));
     for t in q.tracks.iter().filter(|t| t.net == A && t.layer == Top) {
         assert!(
-            is_octilinear(t.start, t.end),
+            is_octilinear(t.start_mm(), t.end_mm()),
             "non-octilinear mid-span T track: {t:?}"
         );
     }
@@ -436,8 +450,11 @@ fn anchored_locked_or_free_endpoints_are_not_draggable_corners() -> Fallible {
     let q2 = track(&mut q, A, [25.0, 25.0], [30.0, 25.0])?;
     apply(
         &mut q,
-        LayoutCommand::SetTrackLock {
-            id: q2,
+        LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                tracks: vec![q2],
+                ..Default::default()
+            },
             locked: true,
         },
     )?;

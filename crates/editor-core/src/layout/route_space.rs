@@ -726,12 +726,15 @@ impl RouteSpace {
             let Some(ls) = self.layers.iter_mut().find(|l| l.layer == track.layer) else {
                 continue;
             };
-            let Some(tb) = Bounds::of([track.start, track.end]) else {
+            let t_start = track.start_mm();
+            let t_end = track.end_mm();
+            let t_width = track.width_mm();
+            let Some(tb) = Bounds::of([t_start, t_end]) else {
                 continue;
             };
-            let reach = track.width * 0.5 + default_clear + 0.25;
+            let reach = t_width * 0.5 + default_clear + 0.25;
             ls.portal_grid.near(&tb, reach, &mut near);
-            let occupied = track.width + default_clear;
+            let occupied = t_width + default_clear;
             for &pid in &near {
                 let Some(p) = ls.portals.get_mut(pid) else {
                     continue;
@@ -739,8 +742,8 @@ impl RouteSpace {
                 if p.is_constraint || p.clear_width_mm <= 0.0 {
                     continue;
                 }
-                let gap = crate::geometry::segments_gap(p.a, p.b, track.start, track.end);
-                if gap <= track.width * 0.5 + default_clear {
+                let gap = crate::geometry::segments_gap(p.a, p.b, t_start, t_end);
+                if gap <= t_width * 0.5 + default_clear {
                     p.clear_width_mm = (p.clear_width_mm - occupied).max(0.0);
                 }
             }
@@ -749,8 +752,8 @@ impl RouteSpace {
                 if site.max_diameter_mm <= 0.0 || !site.layers.contains(&track.layer) {
                     continue;
                 }
-                let d = segment_distance(site.position, track.start, track.end);
-                let avail_r = d - track.width * 0.5 - via_clear;
+                let d = segment_distance(site.position, t_start, t_end);
+                let avail_r = d - t_width * 0.5 - via_clear;
                 let max_d = (2.0 * avail_r).max(0.0);
                 if max_d < site.max_diameter_mm {
                     site.max_diameter_mm = if max_d + 1e-6 < default_via_diam {
@@ -764,13 +767,15 @@ impl RouteSpace {
 
         let stack = project.stackup.layers();
         for via in added_vias {
-            let via_r = via.diameter * 0.5;
+            let via_pos = via.position_mm();
+            let via_diam = via.diameter_mm();
+            let via_r = via_diam * 0.5;
             let vb = Bounds {
-                min: via.position,
-                max: via.position,
+                min: via_pos,
+                max: via_pos,
             };
             let reach = via_r + via_clear + 0.25;
-            let occupied = via.diameter + via_clear;
+            let occupied = via_diam + via_clear;
             for ls in &mut self.layers {
                 if !via_span_includes(via.span, ls.layer, &stack) {
                     continue;
@@ -783,7 +788,7 @@ impl RouteSpace {
                     if p.is_constraint || p.clear_width_mm <= 0.0 {
                         continue;
                     }
-                    let d = segment_distance(via.position, p.a, p.b);
+                    let d = segment_distance(via_pos, p.a, p.b);
                     if d <= via_r + via_clear {
                         p.clear_width_mm = (p.clear_width_mm - occupied).max(0.0);
                     }
@@ -800,7 +805,7 @@ impl RouteSpace {
                 if !shares_layer {
                     continue;
                 }
-                let d = euclid(site.position, via.position);
+                let d = euclid(site.position, via_pos);
                 let avail_r = d - via_r - via_clear;
                 let max_d = (2.0 * avail_r).max(0.0);
                 if max_d < site.max_diameter_mm {
@@ -1098,7 +1103,7 @@ impl BoardGeom {
         let edges = BoardEdges::of(project);
         match project.board_shape {
             BoardShape::Rectangle => {
-                let [w, h] = project.board_size;
+                let [w, h] = project.board_size_mm();
                 let outer = vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
                 let bounds = Bounds {
                     min: [0.0, 0.0],
@@ -1116,13 +1121,15 @@ impl BoardGeom {
                 let board = project.board();
                 let raw_outer = board.outer.flatten(CURVE_SLACK_MM);
                 let outer = simplify_closed_loop(&raw_outer, 1e-4);
-                let curved = board.outer.segments.iter().any(|s| {
-                    matches!(s, crate::library::Segment::Arc { bulge, .. } if bulge.abs() > 1e-12)
-                });
+                let curved = board
+                    .outer
+                    .segments
+                    .iter()
+                    .any(|s| matches!(s, crate::library::Segment::Arc(_)));
                 let outer_slack = if curved { CURVE_SLACK_MM } else { 0.0 };
                 let bounds = Bounds::of(outer.iter().copied()).unwrap_or(Bounds {
                     min: [0.0, 0.0],
-                    max: project.board_size,
+                    max: project.board_size_mm(),
                 });
                 let cutouts = board
                     .cutouts
@@ -1455,14 +1462,14 @@ fn build_layer(
                 object: Some(ObjectRef::Track { id: track.id }),
                 net: Some(track.net),
                 copper: CopperObject::Track,
-                ring: CopperRing::capsule(track.start, track.end, track.width * 0.5),
+                ring: CopperRing::capsule(track.start_mm(), track.end_mm(), track.width_mm() * 0.5),
                 drill: None,
                 is_keepout: false,
                 is_board_edge: false,
                 locked: track.locked,
             },
         );
-        insert_constraint_segment(&mut cdt, track.start, track.end, obs_id);
+        insert_constraint_segment(&mut cdt, track.start_mm(), track.end_mm(), obs_id);
     }
 
     // 6. Committed vias spanning this layer.
@@ -1473,7 +1480,9 @@ fn build_layer(
         {
             continue;
         }
-        let annular = ((via.diameter - via.drill) * 0.5).max(0.0);
+        let via_pos = via.position_mm();
+        let via_diam = via.diameter_mm();
+        let annular = ((via_diam - via.drill_mm()) * 0.5).max(0.0);
         let obs_id = push_obstacle(
             &mut obstacles,
             SpaceObstacle {
@@ -1483,14 +1492,14 @@ fn build_layer(
                 object: Some(ObjectRef::Via { id: via.id }),
                 net: Some(via.net),
                 copper: CopperObject::Via,
-                ring: CopperRing::capsule(via.position, via.position, via.diameter * 0.5),
+                ring: CopperRing::capsule(via_pos, via_pos, via_diam * 0.5),
                 drill: Some((CopperObject::ViaHole, annular)),
                 is_keepout: false,
                 is_board_edge: false,
                 locked: via.locked,
             },
         );
-        insert_point_vertex(&mut cdt, via.position, obs_id);
+        insert_point_vertex(&mut cdt, via_pos, obs_id);
     }
 
     // Extract in-board triangles (regions) in deterministic face index order.
@@ -1877,7 +1886,7 @@ fn compute_via_sites(
             continue;
         }
         owned_rings.push((
-            CopperRing::capsule(track.start, track.end, track.width * 0.5),
+            CopperRing::capsule(track.start_mm(), track.end_mm(), track.width_mm() * 0.5),
             CopperObject::Track,
             Some(track.net),
             mask_of_layer(track.layer),
@@ -1888,14 +1897,15 @@ fn compute_via_sites(
             continue;
         }
         let m = mask_of_span(via.span);
+        let via_pos = via.position_mm();
         owned_rings.push((
-            CopperRing::capsule(via.position, via.position, via.diameter * 0.5),
+            CopperRing::capsule(via_pos, via_pos, via.diameter_mm() * 0.5),
             CopperObject::Via,
             Some(via.net),
             m,
         ));
         owned_rings.push((
-            CopperRing::capsule(via.position, via.position, via.drill * 0.5),
+            CopperRing::capsule(via_pos, via_pos, via.drill_mm() * 0.5),
             CopperObject::ViaHole,
             Some(via.net),
             m,
@@ -2345,7 +2355,7 @@ fn outline_ring(outline: &crate::library::Outline) -> CopperRing {
     let curved = outline
         .segments
         .iter()
-        .any(|s| matches!(s, crate::library::Segment::Arc { bulge, .. } if bulge.abs() > 1e-12));
+        .any(|s| matches!(s, crate::library::Segment::Arc(_)));
     CopperRing {
         bounds: Bounds::of(ring.iter().copied()),
         ring,
@@ -2675,6 +2685,14 @@ mod tests {
     use crate::rules::{NetClass, NetClassAssignment, NetClassSpec};
     use crate::{Engine, Query, QueryResult};
 
+    fn nm(mm: f64) -> crate::units::Nm {
+        crate::units::Nm::from_mm_f64_rounded(mm).unwrap_or_default()
+    }
+
+    fn pt_nm(p: Point) -> crate::units::PointNm {
+        crate::units::PointNm::from_mm_f64_rounded(p).unwrap_or_default()
+    }
+
     /// Build a board with two obstacle vias (round) or two obstacle tracks
     /// (flat-sided) separated by `gap_mm` vertically around `y = 20.0`, plus
     /// test signal nets and explicit width/clearance overrides.
@@ -2686,7 +2704,7 @@ mod tests {
         clearance: f64,
     ) -> Project {
         let mut project = Project {
-            board_size: [40.0, 40.0],
+            board_size: pt_nm([40.0, 40.0]),
             rules: crate::rules::fixtures::rules().unwrap_or_default(),
             ..Default::default()
         };
@@ -2698,16 +2716,16 @@ mod tests {
         ] {
             project.rules.overrides.push(crate::rules::RuleOverride {
                 key: crate::rules::RuleKey::Clearance { a, b },
-                value: crate::rules::RuleValue::Length(clearance),
+                value: crate::rules::RuleValue::Length(nm(clearance)),
             });
         }
         project.rules.overrides.push(crate::rules::RuleOverride {
             key: crate::rules::RuleKey::TrackWidthDefault,
-            value: crate::rules::RuleValue::Length(track_width),
+            value: crate::rules::RuleValue::Length(nm(track_width)),
         });
         project.rules.overrides.push(crate::rules::RuleOverride {
             key: crate::rules::RuleKey::TrackWidthMin,
-            value: crate::rules::RuleValue::Length(track_width.min(0.1)),
+            value: crate::rules::RuleValue::Length(nm(track_width.min(0.1))),
         });
 
         for (net_id, name) in [(10u64, "OB0"), (11u64, "OB1")] {
@@ -2732,12 +2750,13 @@ mod tests {
                 project.vias.push(Via {
                     id: 500 + idx as u64,
                     net,
-                    position: [20.0, y],
-                    drill: (obs_size * 0.4).min(0.3),
-                    diameter: obs_size,
+                    position: pt_nm([20.0, y]),
+                    drill_nm: nm((obs_size * 0.4).min(0.3)),
+                    diameter_nm: nm(obs_size),
                     span: ViaSpan::Through,
-                    tented: true,
+                    tenting: crate::model::ViaTenting::Both,
                     fill: crate::model::ViaFill::None,
+                    backdrill: None,
                     locked: false,
                 });
             }
@@ -2746,10 +2765,11 @@ mod tests {
                 project.tracks.push(Track {
                     id: 500 + idx as u64,
                     net,
-                    start: [18.0, y],
-                    end: [22.0, y],
-                    width: obs_size,
+                    start: pt_nm([18.0, y]),
+                    end: pt_nm([22.0, y]),
+                    width_nm: nm(obs_size),
                     layer: CopperLayer::Top,
+                    teardrop: None,
                     locked: false,
                 });
             }
@@ -2818,10 +2838,11 @@ mod tests {
                                 project.tracks.push(Track {
                                     id: 1000 + i as u64,
                                     net: 200 + i as u64,
-                                    start: [5.0, y],
-                                    end: [35.0, y],
-                                    width,
+                                    start: pt_nm([5.0, y]),
+                                    end: pt_nm([35.0, y]),
+                                    width_nm: nm(width),
                                     layer: CopperLayer::Top,
+                                    teardrop: None,
                                     locked: false,
                                 });
                             }
@@ -2849,10 +2870,10 @@ mod tests {
             // Position R1 at (20, 15) and R2 at (20, 20): pads are 1.4 mm tall,
             // leaving a ~3.6 mm channel between their pads.
             if let Some(p1) = project.placements.get_mut(0) {
-                p1.position = [20.0, 15.0];
+                p1.position = pt_nm([20.0, 15.0]);
             }
             if let Some(p2) = project.placements.get_mut(1) {
-                p2.position = [20.0, 20.0];
+                p2.position = pt_nm([20.0, 20.0]);
             }
             let space = RouteSpace::of(&project);
             let Some(top) = space.layer(CopperLayer::Top) else {
@@ -2911,10 +2932,11 @@ mod tests {
                 project.tracks.push(Track {
                     id: 9000 + i as u64,
                     net: net_id,
-                    start: [10.0, y],
-                    end: [30.0, y],
-                    width: w,
+                    start: pt_nm([10.0, y]),
+                    end: pt_nm([30.0, y]),
+                    width_nm: nm(w),
                     layer: CopperLayer::Top,
+                    teardrop: None,
                     locked: false,
                 });
             }
@@ -2934,8 +2956,8 @@ mod tests {
             NetClassId(1),
             NetClassSpec {
                 name: "Power".into(),
-                track_width: Some(0.5),
-                clearance: Some(0.3),
+                track_width_nm: Some(nm(0.5)),
+                clearance_nm: Some(nm(0.3)),
                 ..Default::default()
             },
         ));
@@ -2975,12 +2997,13 @@ mod tests {
             candidate.vias.push(Via {
                 id: 9999,
                 net: 200,
-                position: site.position,
-                drill,
-                diameter: diam,
+                position: pt_nm(site.position),
+                drill_nm: nm(drill),
+                diameter_nm: nm(diam),
                 span: ViaSpan::Through,
-                tented: true,
+                tenting: crate::model::ViaTenting::Both,
                 fill: crate::model::ViaFill::None,
+                backdrill: None,
                 locked: false,
             });
             let copper = BoardCopper::of(&candidate);
@@ -3032,7 +3055,7 @@ mod tests {
     #[ignore]
     fn space_model_10000_vias_timing() {
         let mut project = Project {
-            board_size: [200.0, 200.0],
+            board_size: pt_nm([200.0, 200.0]),
             rules: crate::rules::fixtures::rules().unwrap_or_default(),
             ..Default::default()
         };
@@ -3047,12 +3070,13 @@ mod tests {
                 project.vias.push(Via {
                     id,
                     net: 1,
-                    position: [5.0 + ix as f64 * 1.9, 5.0 + iy as f64 * 1.9],
-                    drill: 0.3,
-                    diameter: 0.6,
+                    position: pt_nm([5.0 + ix as f64 * 1.9, 5.0 + iy as f64 * 1.9]),
+                    drill_nm: nm(0.3),
+                    diameter_nm: nm(0.6),
                     span: ViaSpan::Through,
-                    tented: true,
+                    tenting: crate::model::ViaTenting::Both,
                     fill: crate::model::ViaFill::None,
+                    backdrill: None,
                     locked: false,
                 });
             }

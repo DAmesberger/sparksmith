@@ -45,16 +45,16 @@ use crate::ids::{ContentHash, Id, printable};
 use crate::layout::outline::{BoardShapeEvaluator, FixedEdit};
 use crate::library::footprint_source::{Expr, FootprintParam, ParamName, ParamUnit};
 use crate::model::assembly_link::{
-    AssemblyBinding, AssemblyCycle, AssemblyLink, ClearanceEnvelope, Consumer, FollowedFace,
-    MAX_ASSEMBLY_BINDINGS, MAX_ASSEMBLY_NAME, MAX_ASSEMBLY_PATH, MAX_BUILT_ON, MAX_CONSUMERS,
-    MAX_FOLLOWED_FACES, UnexportedUse, UseKind,
+    AssemblyBinding, AssemblyCycle, AssemblyLink, AssemblyLinkId, ClearanceEnvelope, Consumer,
+    FollowedFace, MAX_ASSEMBLY_BINDINGS, MAX_ASSEMBLY_LINKS, MAX_ASSEMBLY_NAME, MAX_ASSEMBLY_PATH,
+    MAX_BUILT_ON, MAX_CONSUMERS, MAX_FOLLOWED_FACES, UnexportedUse, UseKind,
 };
 use crate::model::dimension::{
     BodyName, FaceName, FeatureGeometry, FollowedFaceId, ReferenceStatus,
 };
 use crate::model::interface::{DatumId, PublishedDatum};
 use crate::model::{BoardShape, Project};
-use crate::units::Nm;
+use crate::units::{Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -89,6 +89,9 @@ pub const SAME_MM: f64 = 1e-9;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AssemblyRead {
+    /// Optional human label for this link (e.g. `"Main Case"`, `"Heatsink"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
     /// The linked design's file as the request named it.
     pub assembly_hint: String,
     /// The board's published design as the request named it.
@@ -170,11 +173,11 @@ pub struct NewReference {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(tag = "command", content = "params", deny_unknown_fields)]
 pub enum AssemblyCommand {
-    /// Link the linked design the host read (`assembly.link`). Refused when a
-    /// link exists: relink it instead.
+    /// Link a mechanical design the host read (`assembly.link`). Allocates a
+    /// new [`AssemblyLinkId`] (`Outcome::AssemblyLinkAdded`).
     #[serde(rename = "assembly.record_link")]
     RecordLink { read: AssemblyRead },
-    /// Apply what the host read of the linked design.
+    /// Apply what the host read of the linked design `link`.
     ///
     /// Sent by `assembly.update` and `assembly.relink`: the references'
     /// traces move the fixed geometry they own, bindings set their board
@@ -185,35 +188,47 @@ pub enum AssemblyCommand {
     /// or the update is refused.
     #[serde(rename = "assembly.record_update")]
     RecordUpdate {
+        link: AssemblyLinkId,
         read: AssemblyRead,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         resolve: Vec<Resolution>,
     },
-    /// Add a followed face the host traced (`assembly.add_reference`):
-    /// its trace enters the board sketch as fixed geometry it owns.
+    /// Add a followed face the host traced (`assembly.add_reference`) on
+    /// `link`: its trace enters the board sketch as fixed geometry it owns.
     #[serde(rename = "assembly.record_reference")]
-    RecordReference { reference: NewReference },
-    /// Remove a followed face and the geometry it owns, with every
+    RecordReference {
+        link: AssemblyLinkId,
+        reference: NewReference,
+    },
+    /// Remove a followed face from `link` and the geometry it owns, with every
     /// board-sketch dimension to it.
     #[serde(rename = "assembly.remove_reference")]
-    RemoveReference { id: FollowedFaceId },
-    /// Bind a board parameter to a linked design parameter the host read
-    /// (`assembly.bind`), setting it to the value.
+    RemoveReference {
+        link: AssemblyLinkId,
+        id: FollowedFaceId,
+    },
+    /// Bind a board parameter to a linked design parameter the host read on
+    /// `link` (`assembly.bind`), setting it to the value.
     #[serde(rename = "assembly.record_binding")]
-    RecordBinding { binding: AssemblyBinding },
-    /// Stop setting a board parameter from the linked design; it keeps its
-    /// value.
+    RecordBinding {
+        link: AssemblyLinkId,
+        binding: AssemblyBinding,
+    },
+    /// Stop setting a board parameter from `link`; it keeps its value.
     #[serde(rename = "assembly.unbind")]
-    Unbind { board_param: ParamName },
-    /// Forget the link. The geometry the references owned stays in the
+    Unbind {
+        link: AssemblyLinkId,
+        board_param: ParamName,
+    },
+    /// Forget `link`. The geometry its references owned stays in the
     /// board sketch as plain fixed geometry; the board keeps its shape.
     #[serde(rename = "assembly.unlink")]
-    Unlink,
+    Unlink { link: AssemblyLinkId },
 }
 
 // A new command chooses its permission class here.
 declare_entries!(AssemblyCommand in model3d {
-    RecordLink "assembly.record_link" Edit "Link a linked design",
+    RecordLink "assembly.record_link" Edit "Link a linked design" [returns(assembly_link_added)],
     RecordUpdate "assembly.record_update" Edit "Update from the linked design",
     RecordReference "assembly.record_reference" Edit "Follow assembly geometry",
     RemoveReference "assembly.remove_reference" Edit "Stop following assembly geometry",
@@ -293,6 +308,9 @@ fn check_read(read: &AssemblyRead) -> Result<()> {
         return Err(bad(format!(
             "assembly.path: the linked design's path is 1–{MAX_ASSEMBLY_PATH} bytes of text"
         )));
+    }
+    if !read.label.is_empty() && !name_ok(&read.label) {
+        return Err(bad("assembly.read: the link label must be printable text"));
     }
     if !name_ok(&read.component) {
         return Err(bad(
@@ -390,11 +408,10 @@ fn evaluator(evaluator: Option<&dyn BoardShapeEvaluator>) -> Result<&dyn BoardSh
     })
 }
 
-fn link_mut(project: &mut Project) -> Result<&mut AssemblyLink> {
+fn link_mut(project: &mut Project, id: AssemblyLinkId) -> Result<&mut AssemblyLink> {
     project
-        .assembly_link
-        .as_deref_mut()
-        .ok_or_else(|| Error::Conflict("assembly.unlinked: no linked design is linked".into()))
+        .assembly_link_mut(id)
+        .ok_or_else(|| Error::Conflict(format!("assembly.unlinked: no linked design {}", id.0)))
 }
 
 /// Apply `edits` to the board sketch's fixed geometry and solve the board
@@ -429,7 +446,11 @@ fn same_shape(a: &FeatureGeometry, b: &FeatureGeometry) -> bool {
 }
 
 fn moved(a: &FeatureGeometry, b: &FeatureGeometry) -> bool {
-    let far = |p: Point, q: Point| (p[0] - q[0]).hypot(p[1] - q[1]) > SAME_MM;
+    let far = |p: PointNm, q: PointNm| {
+        let pm = p.to_mm_f64();
+        let qm = q.to_mm_f64();
+        (pm[0] - qm[0]).hypot(pm[1] - qm[1]) > SAME_MM
+    };
     match (a, b) {
         (FeatureGeometry::Point { at: p }, FeatureGeometry::Point { at: q }) => far(*p, *q),
         (FeatureGeometry::Line { a: p, b: q }, FeatureGeometry::Line { a: r, b: s }) => {
@@ -481,20 +502,19 @@ fn set_parameter(project: &mut Project, name: &ParamName, value_mm: f64) -> Resu
 
 /// Apply an assembly command to a candidate. The board solves again where a
 /// command moved fixed geometry or set a parameter; dimensioned parts
-/// follow in the engine's `layout::dimensions::follow`.
+/// follow in the engine's `layout::dimensions::follow`. Returns the newly
+/// allocated [`AssemblyLinkId`] for [`AssemblyCommand::RecordLink`].
 pub fn apply(
     project: &mut Project,
     command: AssemblyCommand,
     board: Option<&dyn BoardShapeEvaluator>,
-) -> Result<()> {
+) -> Result<Option<AssemblyLinkId>> {
     match command {
         AssemblyCommand::RecordLink { read } => {
-            if project.assembly_link.is_some() {
-                return Err(Error::Conflict(
-                    "assembly.linked: a linked design is linked already; relink it to change the \
-                     file"
-                        .into(),
-                ));
+            if project.assembly_links.len() >= MAX_ASSEMBLY_LINKS {
+                return Err(Error::Limit(format!(
+                    "assembly.limit: at most {MAX_ASSEMBLY_LINKS} linked designs"
+                )));
             }
             check_read(&read)?;
             if !read.references.is_empty() || !read.bindings.is_empty() {
@@ -502,7 +522,10 @@ pub fn apply(
                     "assembly.read: a new link has no references or bindings yet",
                 ));
             }
-            project.assembly_link = Some(Box::new(AssemblyLink {
+            let id = project.allocate_assembly_link()?;
+            project.assembly_links.push(AssemblyLink {
+                id,
+                label: read.label,
                 assembly_hint: read.assembly_hint,
                 design_hint: read.design_hint,
                 component: read.component,
@@ -517,14 +540,21 @@ pub fn apply(
                 agreed: Vec::new(),
                 clearance: read.clearance,
                 next_ref: 1,
-            }));
-            refresh_agreed(project);
-            Ok(())
+            });
+            refresh_agreed(project, id);
+            Ok(Some(id))
         }
-        AssemblyCommand::RecordUpdate { read, resolve } => update(project, read, resolve, board),
-        AssemblyCommand::RecordReference { reference } => {
-            let link = link_mut(project)?;
-            if link.references.len() >= MAX_FOLLOWED_FACES {
+        AssemblyCommand::RecordUpdate {
+            link,
+            read,
+            resolve,
+        } => {
+            update(project, link, read, resolve, board)?;
+            Ok(None)
+        }
+        AssemblyCommand::RecordReference { link, reference } => {
+            let target = link_mut(project, link)?;
+            if target.references.len() >= MAX_FOLLOWED_FACES {
                 return Err(Error::Limit(format!(
                     "assembly.limit: at most {MAX_FOLLOWED_FACES} references"
                 )));
@@ -541,7 +571,7 @@ pub fn apply(
             }
             check_built_on(&reference.built_on)?;
             let pick = nm3(reference.pick)?;
-            if link
+            if target
                 .references
                 .iter()
                 .any(|r| r.body == reference.body && r.face == reference.face)
@@ -551,8 +581,8 @@ pub fn apply(
                     reference.name
                 )));
             }
-            let id = FollowedFaceId(link.next_ref);
-            link.next_ref = link
+            let id = FollowedFaceId(target.next_ref);
+            target.next_ref = target
                 .next_ref
                 .checked_add(1)
                 .ok_or_else(|| Error::Limit("assembly.limit: reference ids exhausted".into()))?;
@@ -569,7 +599,7 @@ pub fn apply(
                 .into_iter()
                 .next()
                 .ok_or_else(|| bad("assembly.reference: the evaluator made no geometry"))?;
-            link_mut(project)?.references.push(FollowedFace {
+            link_mut(project, link)?.references.push(FollowedFace {
                 id,
                 body: reference.body,
                 face: reference.face,
@@ -581,19 +611,19 @@ pub fn apply(
                 sketch,
                 built_on: sorted(reference.built_on),
             });
-            refresh_agreed(project);
-            Ok(())
+            refresh_agreed(project, link);
+            Ok(None)
         }
-        AssemblyCommand::RemoveReference { id } => {
-            let link = link_mut(project)?;
-            let index = link
+        AssemblyCommand::RemoveReference { link, id } => {
+            let target = link_mut(project, link)?;
+            let index = target
                 .references
                 .iter()
                 .position(|r| r.id == id)
                 .ok_or_else(|| {
                     Error::NotFound(format!("assembly.reference: no followed face {}", id.0))
                 })?;
-            let gone = link.references.remove(index);
+            let gone = target.references.remove(index);
             let evaluator = evaluator(board)?;
             edit_fixed(
                 project,
@@ -607,13 +637,13 @@ pub fn apply(
             // poses cleanly without leaving lost references behind.
             project.part_dimensions.retain(|d| {
                 !d.refs.iter().any(|r| {
-                    *r == crate::model::dimension::BoardRef::FollowedFace(id)
+                    *r == crate::model::dimension::BoardRef::FollowedFace { link, id }
                         || *r == crate::model::dimension::BoardRef::Board(gone.sketch.clone())
                 })
             });
-            Ok(())
+            Ok(None)
         }
-        AssemblyCommand::RecordBinding { binding } => {
+        AssemblyCommand::RecordBinding { link, binding } => {
             if !binding.board_param.valid() || !name_ok(&binding.assembly_param) {
                 return Err(bad(
                     "assembly.bind: a board parameter and a linked design parameter",
@@ -622,60 +652,66 @@ pub fn apply(
             if binding.value.abs().get() > MAX_VALUE_NM {
                 return Err(bad("assembly.bind: the value is out of range"));
             }
-            let link = link_mut(project)?;
-            if link
-                .bindings
-                .iter()
-                .any(|b| b.board_param == binding.board_param)
-            {
+            if project.assembly_links.iter().any(|l| {
+                l.bindings
+                    .iter()
+                    .any(|b| b.board_param == binding.board_param)
+            }) {
                 return Err(Error::Conflict(format!(
                     "assembly.bind: `{}` is bound already",
                     binding.board_param.0
                 )));
             }
-            if link.bindings.len() >= MAX_ASSEMBLY_BINDINGS {
+            let target = link_mut(project, link)?;
+            if target.bindings.len() >= MAX_ASSEMBLY_BINDINGS {
                 return Err(Error::Limit(format!(
                     "assembly.limit: at most {MAX_ASSEMBLY_BINDINGS} bindings"
                 )));
             }
-            link.bindings.push(binding.clone());
+            target.bindings.push(binding.clone());
             set_parameter(project, &binding.board_param, binding.value.to_mm_f64())?;
             resolve_board(project, board)?;
-            Ok(())
+            Ok(None)
         }
-        AssemblyCommand::Unbind { board_param } => {
-            let link = link_mut(project)?;
-            let before = link.bindings.len();
-            link.bindings.retain(|b| b.board_param != board_param);
-            if link.bindings.len() == before {
+        AssemblyCommand::Unbind { link, board_param } => {
+            let target = link_mut(project, link)?;
+            let before = target.bindings.len();
+            target.bindings.retain(|b| b.board_param != board_param);
+            if target.bindings.len() == before {
                 return Err(Error::NotFound(format!(
                     "assembly.bind: `{}` is not bound",
                     board_param.0
                 )));
             }
-            Ok(())
+            Ok(None)
         }
-        AssemblyCommand::Unlink => {
-            let Some(link) = project.assembly_link.take() else {
-                return Err(Error::Conflict(
-                    "assembly.unlinked: no linked design is linked".into(),
-                ));
+        AssemblyCommand::Unlink { link } => {
+            let Some(pos) = project.assembly_links.iter().position(|l| l.id == link) else {
+                return Err(Error::Conflict(format!(
+                    "assembly.unlinked: no linked design {}",
+                    link.0
+                )));
             };
+            let removed = project.assembly_links.remove(pos);
             // Freeze direct part-to-followed-face dimensions onto the plain
             // fixed board-sketch geometry each followed face owned, so parts
             // keep their solved poses and constraints stay valid after unlink.
-            if !link.references.is_empty() && !project.part_dimensions.is_empty() {
+            if !removed.references.is_empty() && !project.part_dimensions.is_empty() {
                 for dim in project.part_dimensions.iter_mut() {
                     for r in &mut dim.refs {
-                        if let crate::model::dimension::BoardRef::FollowedFace(id) = r
-                            && let Some(face) = link.references.iter().find(|f| f.id == *id)
+                        if let crate::model::dimension::BoardRef::FollowedFace {
+                            link: ref_link,
+                            id,
+                        } = r
+                            && *ref_link == link
+                            && let Some(face) = removed.references.iter().find(|f| f.id == *id)
                         {
                             *r = crate::model::dimension::BoardRef::Board(face.sketch.clone());
                         }
                     }
                 }
             }
-            Ok(())
+            Ok(None)
         }
     }
 }
@@ -709,8 +745,8 @@ fn used(link: &AssemblyLink) -> BTreeSet<DatumId> {
 /// linked design holds that publish (or nothing says it does not): the
 /// point both last agreed on. While the linked design holds an older
 /// board, the earlier point stays.
-fn refresh_agreed(project: &mut Project) {
-    let Some(link) = project.assembly_link.as_deref() else {
+fn refresh_agreed(project: &mut Project, link_id: AssemblyLinkId) {
+    let Some(link) = project.assembly_link(link_id) else {
         return;
     };
     if matches!(
@@ -732,7 +768,7 @@ fn refresh_agreed(project: &mut Project) {
                 .collect()
         })
         .unwrap_or_default();
-    if let Some(link) = project.assembly_link.as_deref_mut() {
+    if let Some(link) = project.assembly_link_mut(link_id) {
         link.agreed = agreed;
     }
 }
@@ -762,10 +798,9 @@ fn board_changed(project: &Project, link: &AssemblyLink) -> BTreeSet<DatumId> {
 
 /// Whether `read` comes from a linked design that changed while it holds an
 /// older board than the last publish: both changed since they last agreed.
-pub fn both_changed(project: &Project, read: &AssemblyRead) -> bool {
+pub fn both_changed(project: &Project, link_id: AssemblyLinkId, read: &AssemblyRead) -> bool {
     project
-        .assembly_link
-        .as_deref()
+        .assembly_link(link_id)
         .is_some_and(|link| read.file_sha256 != link.file_sha256)
         && matches!(
             agreement(project, read.board_sha256),
@@ -775,8 +810,8 @@ pub fn both_changed(project: &Project, read: &AssemblyRead) -> bool {
 
 /// What the board changed since it and the linked design last agreed, in
 /// the user's words: each datum the link uses whose content changed.
-pub fn board_changes(project: &Project) -> Vec<String> {
-    let Some(link) = project.assembly_link.as_deref() else {
+pub fn board_changes(project: &Project, link_id: AssemblyLinkId) -> Vec<String> {
+    let Some(link) = project.assembly_link(link_id) else {
         return Vec::new();
     };
     let changed = board_changed(project, link);
@@ -808,7 +843,7 @@ fn reference_change(name: &str, before: &FeatureGeometry, r: &ReferenceRead) -> 
             let d = match (before, g) {
                 (FeatureGeometry::Point { at: p }, FeatureGeometry::Point { at: q })
                 | (FeatureGeometry::Line { a: p, .. }, FeatureGeometry::Line { a: q, .. }) => {
-                    sub(*q, *p)
+                    sub(q.to_mm_f64(), p.to_mm_f64())
                 }
                 _ => [0.0, 0.0],
             };
@@ -823,11 +858,11 @@ fn reference_change(name: &str, before: &FeatureGeometry, r: &ReferenceRead) -> 
 /// face conflicts when the linked design moved it (or lost it) and it is
 /// built on a datum the board changed; a binding when the linked design's
 /// value changed and the board set its parameter to another value.
-pub fn conflicts(project: &Project, read: &AssemblyRead) -> Vec<Conflict> {
-    let Some(link) = project.assembly_link.as_deref() else {
+pub fn conflicts(project: &Project, link_id: AssemblyLinkId, read: &AssemblyRead) -> Vec<Conflict> {
+    let Some(link) = project.assembly_link(link_id) else {
         return Vec::new();
     };
-    if !both_changed(project, read) {
+    if !both_changed(project, link_id, read) {
         return Vec::new();
     }
     let changed = board_changed(project, link);
@@ -897,21 +932,21 @@ pub fn conflicts(project: &Project, read: &AssemblyRead) -> Vec<Conflict> {
 /// `assembly.record_update`.
 fn update(
     project: &mut Project,
+    link_id: AssemblyLinkId,
     read: AssemblyRead,
     resolve: Vec<Resolution>,
     board: Option<&dyn BoardShapeEvaluator>,
 ) -> Result<()> {
     check_read(&read)?;
-    let link =
-        project.assembly_link.as_deref().cloned().ok_or_else(|| {
-            Error::Conflict("assembly.unlinked: no linked design is linked".into())
-        })?;
+    let link = project.assembly_link(link_id).cloned().ok_or_else(|| {
+        Error::Conflict(format!("assembly.unlinked: no linked design {}", link_id.0))
+    })?;
     // Both changed since they last agreed: every item both changed says
     // which side wins.
     if resolve.len() > MAX_FOLLOWED_FACES + MAX_ASSEMBLY_BINDINGS {
         return Err(Error::Limit("assembly.limit: too many resolutions".into()));
     }
-    let conflicting = conflicts(project, &read);
+    let conflicting = conflicts(project, link_id, &read);
     let mut chosen: std::collections::BTreeMap<ConflictItem, Side> =
         std::collections::BTreeMap::new();
     for r in &resolve {
@@ -1017,6 +1052,9 @@ fn update(
         binding.value = Nm::from_mm_f64_rounded(value)?;
         set.push((binding.board_param.clone(), binding.value.to_mm_f64()));
     }
+    if !read.label.is_empty() {
+        next.label = read.label;
+    }
     next.assembly_hint = read.assembly_hint;
     next.design_hint = read.design_hint;
     next.component = read.component;
@@ -1040,8 +1078,10 @@ fn update(
     } else if reshaped {
         resolve_board(project, board)?;
     }
-    project.assembly_link = Some(Box::new(next));
-    refresh_agreed(project);
+    if let Some(slot) = project.assembly_link_mut(link_id) {
+        *slot = next;
+    }
+    refresh_agreed(project, link_id);
     Ok(())
 }
 
@@ -1078,14 +1118,20 @@ fn owner_words(project: &Project, token: &str) -> (String, Vec<ObjectRef>, bool)
 /// reused): the slot is retired or its datum lost, or the last publish no
 /// longer carries it.
 pub fn broken(project: &Project) -> Vec<&Consumer> {
-    let Some(link) = project.assembly_link.as_deref() else {
+    if project.assembly_links.is_empty() {
         return Vec::new();
-    };
+    }
     let Ok(table) = super::list::table(project) else {
-        return link.consumers.iter().collect();
+        return project
+            .assembly_links
+            .iter()
+            .flat_map(|l| l.consumers.iter())
+            .collect();
     };
-    link.consumers
+    project
+        .assembly_links
         .iter()
+        .flat_map(|l| l.consumers.iter())
         .filter(|c| {
             let live = table
                 .datums
@@ -1248,45 +1294,47 @@ fn cycle_objects(project: &Project, link: &AssemblyLink, cycle: &AssemblyCycle) 
 /// (warnings; a lost reference blocks publishing to the linked design), and
 /// the two-way check's.
 pub fn checks(project: &Project) -> Vec<Finding> {
-    let Some(link) = project.assembly_link.as_deref() else {
+    if project.assembly_links.is_empty() {
         return Vec::new();
-    };
+    }
     let mut out = Vec::new();
-    for r in &link.references {
-        let note = r.note.trim_end_matches('.');
-        match r.status {
-            ReferenceStatus::Resolved => {}
-            ReferenceStatus::Lost => out.push(Finding::new(
-                FindingCode::AssemblyReferenceLost,
-                if note.is_empty() {
-                    format!(
-                        "The board follows the linked design's {}, which is no longer there. Pick it \
-                         again, or stop following it",
-                        r.name
-                    )
-                } else {
-                    format!(
-                        "The board follows the linked design's {}, which is no longer there: {note}. \
-                         Pick it again, or stop following it",
-                        r.name
-                    )
-                },
-                vec![ObjectRef::Board],
-            )),
-            ReferenceStatus::Inexact => out.push(Finding::new(
-                FindingCode::AssemblyReferenceInexact,
-                format!(
-                    "The board follows the linked design's {}, which was found again only by its \
-                     shape{}. Check it, or pick it again",
-                    r.name,
+    for link in project.assembly_links.iter() {
+        for r in &link.references {
+            let note = r.note.trim_end_matches('.');
+            match r.status {
+                ReferenceStatus::Resolved => {}
+                ReferenceStatus::Lost => out.push(Finding::new(
+                    FindingCode::AssemblyReferenceLost,
                     if note.is_empty() {
-                        String::new()
+                        format!(
+                            "The board follows the linked design's {}, which is no longer there. Pick it \
+                             again, or stop following it",
+                            r.name
+                        )
                     } else {
-                        format!(": {note}")
-                    }
-                ),
-                vec![ObjectRef::Board],
-            )),
+                        format!(
+                            "The board follows the linked design's {}, which is no longer there: {note}. \
+                             Pick it again, or stop following it",
+                            r.name
+                        )
+                    },
+                    vec![ObjectRef::Board],
+                )),
+                ReferenceStatus::Inexact => out.push(Finding::new(
+                    FindingCode::AssemblyReferenceInexact,
+                    format!(
+                        "The board follows the linked design's {}, which was found again only by its \
+                         shape{}. Check it, or pick it again",
+                        r.name,
+                        if note.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {note}")
+                        }
+                    ),
+                    vec![ObjectRef::Board],
+                )),
+            }
         }
     }
     let mut seen = BTreeSet::new();
@@ -1317,7 +1365,9 @@ pub fn checks(project: &Project) -> Vec<Finding> {
             objects,
         ));
     }
-    out.extend(two_way(project, link));
+    for link in project.assembly_links.iter() {
+        out.extend(two_way(project, link));
+    }
     out
 }
 
@@ -1440,6 +1490,17 @@ pub enum FileCheck {
     Found(ContentHash),
 }
 
+/// One linked design's summary entry inside [`AssemblyStatus::links`].
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct LinkStatusEntry {
+    pub id: AssemblyLinkId,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    pub assembly_hint: String,
+    pub design_hint: String,
+    pub file_sha256: ContentHash,
+}
+
 /// `assembly.status`: the link's state and its findings.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct AssemblyStatus {
@@ -1453,18 +1514,22 @@ pub struct AssemblyStatus {
     /// the file has not changed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_sha256: Option<ContentHash>,
+    /// All mechanical links attached to this board.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LinkStatusEntry>,
     pub findings: Vec<Finding>,
 }
 
 /// The link's status, given what the host found of the linked design file.
 pub fn status(project: &Project, file: FileCheck) -> AssemblyStatus {
-    let Some(link) = project.assembly_link.as_deref() else {
+    let Some(link) = project.assembly_links.first() else {
         return AssemblyStatus {
             state: LinkState::Unlinked,
             words: LinkState::Unlinked.words().into(),
             assembly_hint: None,
             design_hint: None,
             file_sha256: None,
+            links: Vec::new(),
             findings: Vec::new(),
         };
     };
@@ -1473,11 +1538,14 @@ pub fn status(project: &Project, file: FileCheck) -> AssemblyStatus {
         f.code == findings::ASSEMBLY_REFERENCE_LOST
             || f.code == findings::ASSEMBLY_REFERENCE_INEXACT
     });
-    let cycle = link.cycles.iter().any(|c| c.via != UseKind::Extent);
-    let older = matches!(
-        agreement(project, link.board_sha256),
-        Agreement::Older { .. }
-    );
+    let cycle = project
+        .assembly_links
+        .iter()
+        .any(|l| l.cycles.iter().any(|c| c.via != UseKind::Extent));
+    let older = project
+        .assembly_links
+        .iter()
+        .any(|l| matches!(agreement(project, l.board_sha256), Agreement::Older { .. }));
     let changed = matches!(file, FileCheck::Found(hash) if hash != link.file_sha256);
     let state = match file {
         _ if broken => LinkState::BrokenReference,
@@ -1499,12 +1567,24 @@ pub fn status(project: &Project, file: FileCheck) -> AssemblyStatus {
         _ if changed => findings.push(findings::assembly_stale()),
         _ => {}
     }
+    let links = project
+        .assembly_links
+        .iter()
+        .map(|l| LinkStatusEntry {
+            id: l.id,
+            label: l.label.clone(),
+            assembly_hint: l.assembly_hint.clone(),
+            design_hint: l.design_hint.clone(),
+            file_sha256: l.file_sha256,
+        })
+        .collect();
     AssemblyStatus {
         state,
         words: state.words().into(),
         assembly_hint: Some(link.assembly_hint.clone()),
         design_hint: Some(link.design_hint.clone()),
         file_sha256: Some(link.file_sha256),
+        links,
         findings,
     }
 }
@@ -1638,6 +1718,7 @@ fn motion(a: (Point, Point, f64), b: (Point, Point, f64)) -> Option<Motion> {
 pub fn diff(
     before: &Project,
     after: &Project,
+    link_id: AssemblyLinkId,
     document_revision: u64,
     expect_hash: ContentHash,
 ) -> AssemblyPreview {
@@ -1652,8 +1733,8 @@ pub fn diff(
                 continue;
             };
             if let Some(m) = motion(
-                (edge.a, edge.b, edge.bulge),
-                (other.a, other.b, other.bulge),
+                (edge.a_mm(), edge.b_mm(), edge.bulge()),
+                (other.a_mm(), other.b_mm(), other.bulge()),
             ) {
                 let label = format!("Board edge {}", edge.name.0);
                 let summary = match &m {
@@ -1673,7 +1754,7 @@ pub fn diff(
             let Some(other) = b.holes.iter().find(|h| h.id == hole.id) else {
                 continue;
             };
-            let d = sub(other.at, hole.at);
+            let d = sub(other.at_mm(), hole.at_mm());
             if far(d) {
                 let label = format!("Mounting hole H{}", hole.id.0);
                 objects.push(ObjectChange {
@@ -1693,8 +1774,8 @@ pub fn diff(
         let Some(next) = after.placement_of(placement.instance) else {
             continue;
         };
-        let d = sub(next.position, placement.position);
-        let turn = next.rotation_deg - placement.rotation_deg;
+        let d = sub(next.position_mm(), placement.position_mm());
+        let turn = next.rotation_deg() - placement.rotation_deg();
         if !far(d) && turn.abs() <= SAME_MM {
             continue;
         }
@@ -1740,10 +1821,7 @@ pub fn diff(
     let mut references = Vec::new();
     let mut consumers = Vec::new();
     let mut changed = false;
-    if let (Some(a), Some(b)) = (
-        before.assembly_link.as_deref(),
-        after.assembly_link.as_deref(),
-    ) {
+    if let (Some(a), Some(b)) = (before.assembly_link(link_id), after.assembly_link(link_id)) {
         changed = a.file_sha256 != expect_hash || (a.clearance.is_none() && b.clearance.is_some());
         for r in &a.references {
             let Some(s) = b.references.iter().find(|s| s.id == r.id) else {
@@ -1752,7 +1830,7 @@ pub fn diff(
             let offset = match (&r.geometry, &s.geometry) {
                 (FeatureGeometry::Point { at: p }, FeatureGeometry::Point { at: q })
                 | (FeatureGeometry::Line { a: p, .. }, FeatureGeometry::Line { a: q, .. }) => {
-                    Some(sub(*q, *p)).filter(|d| far(*d))
+                    Some(sub(q.to_mm_f64(), p.to_mm_f64())).filter(|d| far(*d))
                 }
                 _ => None,
             };
@@ -1783,8 +1861,7 @@ pub fn diff(
         }
     }
     let mut findings = after
-        .assembly_link
-        .as_deref()
+        .assembly_link(link_id)
         .map(|link| two_way(after, link))
         .unwrap_or_default();
     // The rows above compare the last valid shapes.
@@ -1808,6 +1885,7 @@ pub fn diff(
 /// A preview of an update the board refuses: nothing would change.
 pub fn refused(
     project: &Project,
+    link_id: AssemblyLinkId,
     document_revision: u64,
     expect_hash: ContentHash,
     error: &Error,
@@ -1816,8 +1894,7 @@ pub fn refused(
         document_revision,
         expect_hash,
         changed: project
-            .assembly_link
-            .as_deref()
+            .assembly_link(link_id)
             .is_some_and(|l| l.file_sha256 != expect_hash),
         references: Vec::new(),
         objects: Vec::new(),
@@ -1847,12 +1924,13 @@ pub fn linked_design_wins(conflicts: &[Conflict]) -> Vec<Resolution> {
 /// both-changed finding in place of the older-board one.
 pub fn with_both_sides(
     project: &Project,
+    link_id: AssemblyLinkId,
     read: &AssemblyRead,
     conflicts: Vec<Conflict>,
     mut preview: AssemblyPreview,
 ) -> AssemblyPreview {
-    if both_changed(project, read) {
-        preview.board_changes = board_changes(project);
+    if both_changed(project, link_id, read) {
+        preview.board_changes = board_changes(project, link_id);
         preview.conflicts = conflicts;
         preview
             .findings
@@ -1867,6 +1945,7 @@ pub fn with_both_sides(
 /// Validate a stored link (document decode and every edit).
 pub fn check_link(link: &AssemblyLink) -> Result<()> {
     let read = AssemblyRead {
+        label: link.label.clone(),
         assembly_hint: link.assembly_hint.clone(),
         design_hint: link.design_hint.clone(),
         component: link.component.clone(),
@@ -1929,12 +2008,18 @@ const PROBE_MM: f64 = 1e-3;
 const PROBE_NOISE_MM: f64 = 1e-7;
 
 fn nudged(g: &FeatureGeometry) -> FeatureGeometry {
+    let shift = |p: PointNm, d: [f64; 2]| -> PointNm {
+        let pm = p.to_mm_f64();
+        PointNm::from_mm_f64_rounded([pm[0] + d[0], pm[1] + d[1]]).unwrap_or(p)
+    };
     match *g {
         FeatureGeometry::Point { at } => FeatureGeometry::Point {
-            at: [at[0] + PROBE_MM, at[1] + PROBE_MM * 0.613],
+            at: shift(at, [PROBE_MM, PROBE_MM * 0.613]),
         },
         FeatureGeometry::Line { a, b } => {
-            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let am = a.to_mm_f64();
+            let bm = b.to_mm_f64();
+            let (dx, dy) = (bm[0] - am[0], bm[1] - am[1]);
             let len = dx.hypot(dy);
             let (ux, uy) = if len > SAME_MM {
                 (dx / len, dy / len)
@@ -1944,8 +2029,8 @@ fn nudged(g: &FeatureGeometry) -> FeatureGeometry {
             // Across the line, and a little along it.
             let d = [(-uy + 0.37 * ux) * PROBE_MM, (ux + 0.37 * uy) * PROBE_MM];
             FeatureGeometry::Line {
-                a: [a[0] + d[0], a[1] + d[1]],
-                b: [b[0] + d[0], b[1] + d[1]],
+                a: shift(a, d),
+                b: shift(b, d),
             }
         }
         other => other,
@@ -1989,6 +2074,7 @@ fn datum_geometry(
 /// does not solve.
 fn followers(
     project: &Project,
+    link_id: AssemblyLinkId,
     reference: &FollowedFace,
     evaluator: &dyn BoardShapeEvaluator,
     before: &std::collections::BTreeMap<crate::model::interface::DatumId, serde_json::Value>,
@@ -2007,7 +2093,7 @@ fn followers(
     {
         return Ok(None);
     }
-    if let Some(link) = probe.assembly_link.as_deref_mut()
+    if let Some(link) = probe.assembly_link_mut(link_id)
         && let Some(r) = link.references.iter_mut().find(|r| r.id == reference.id)
     {
         r.geometry = geometry;
@@ -2025,84 +2111,87 @@ fn followers(
     ))
 }
 
-/// Derive the link's loops after an edit (slice B5, the cycle graph): a
-/// followed face whose linked design geometry is built on a board datum
-/// (a sketch projecting it, a joint placing the board by it) is a loop
-/// when that datum follows the reference on the board. Only references
-/// built on a datum are probed, and only when the board, its parts, its
-/// datums or the link changed; without the host's sketch evaluator, or
-/// while the outline is invalid (no part follows it then), the last loops
-/// of the references there are are kept.
+/// Derive every link's loops after an edit (slice B5, the cycle graph).
 pub fn follow_cycles(
     before: &Project,
     project: &mut Project,
     board: Option<&dyn BoardShapeEvaluator>,
 ) -> Result<()> {
-    let Some(link) = project.assembly_link.as_deref() else {
-        return Ok(());
-    };
-    let probed: Vec<&FollowedFace> = link
-        .references
-        .iter()
-        .filter(|r| r.status != ReferenceStatus::Lost && !r.built_on.is_empty())
-        .collect();
-    if probed.is_empty() {
-        if !link.cycles.is_empty()
-            && let Some(link) = project.assembly_link.as_deref_mut()
-        {
-            link.cycles.clear();
-        }
+    if project.assembly_links.is_empty() {
         return Ok(());
     }
-    let unchanged = before.board_shape == project.board_shape
-        && before.placements == project.placements
-        && before.part_dimensions == project.part_dimensions
-        && before.interface == project.interface
-        && before
-            .assembly_link
-            .as_deref()
-            .map(|l| (&l.references, &l.consumers))
-            == Some((&link.references, &link.consumers));
-    let Some(evaluator) = board else {
-        return Ok(());
-    };
-    if unchanged {
-        return Ok(());
-    }
-    if project.board_shape.invalid().is_some() {
-        if let Some(link) = project.assembly_link.as_deref_mut() {
-            let references = &link.references;
-            link.cycles
-                .retain(|c| references.iter().any(|r| r.id == c.reference));
-        }
-        return Ok(());
-    }
-    let geometry = datum_geometry(project)?;
-    let mut cycles = Vec::new();
-    for reference in probed {
-        let Some(moved) = followers(project, reference, evaluator, &geometry)? else {
+    let link_ids: Vec<AssemblyLinkId> = project.assembly_links.iter().map(|l| l.id).collect();
+    let mut geometry_cache = None;
+    for link_id in link_ids {
+        let Some(link) = project.assembly_link(link_id) else {
             continue;
         };
-        for used in &reference.built_on {
-            if moved.contains(&used.datum) {
-                cycles.push(AssemblyCycle {
-                    reference: reference.id,
-                    datum: used.datum,
-                    feature: used.feature.clone(),
-                    via: used.via,
-                });
+        let probed: Vec<FollowedFace> = link
+            .references
+            .iter()
+            .filter(|r| r.status != ReferenceStatus::Lost && !r.built_on.is_empty())
+            .cloned()
+            .collect();
+        if probed.is_empty() {
+            if !link.cycles.is_empty()
+                && let Some(link) = project.assembly_link_mut(link_id)
+            {
+                link.cycles.clear();
+            }
+            continue;
+        }
+        let unchanged = before.board_shape == project.board_shape
+            && before.placements == project.placements
+            && before.part_dimensions == project.part_dimensions
+            && before.interface == project.interface
+            && before
+                .assembly_link(link_id)
+                .map(|l| (&l.references, &l.consumers))
+                == Some((&link.references, &link.consumers));
+        let Some(evaluator) = board else {
+            continue;
+        };
+        if unchanged {
+            continue;
+        }
+        if project.board_shape.invalid().is_some() {
+            if let Some(link) = project.assembly_link_mut(link_id) {
+                let references = &link.references;
+                link.cycles
+                    .retain(|c| references.iter().any(|r| r.id == c.reference));
+            }
+            continue;
+        }
+        let geometry = match &geometry_cache {
+            Some(g) => g,
+            None => geometry_cache.insert(datum_geometry(project)?),
+        };
+        let mut cycles = Vec::new();
+        for reference in &probed {
+            let Some(moved) = followers(project, link_id, reference, evaluator, geometry)? else {
+                continue;
+            };
+            for used in &reference.built_on {
+                if moved.contains(&used.datum) {
+                    cycles.push(AssemblyCycle {
+                        reference: reference.id,
+                        datum: used.datum,
+                        feature: used.feature.clone(),
+                        via: used.via,
+                    });
+                }
             }
         }
-    }
-    let mut cycles = sorted(cycles);
-    cycles.truncate(MAX_BUILT_ON);
-    if let Some(link) = project.assembly_link.as_deref_mut() {
-        link.cycles = cycles;
+        let mut cycles = sorted(cycles);
+        cycles.truncate(MAX_BUILT_ON);
+        if let Some(link) = project.assembly_link_mut(link_id) {
+            link.cycles = cycles;
+        }
     }
     Ok(())
 }
 
-/// Refuse a board edit that moved or removed the geometry an assembly
+/// Refuse a board edit that moved or removed the geometry any assembly
 /// reference owns: the linked design drives it (`assembly.driven_edge`). Only
 /// the assembly link's own commands move it. Without the host's sketch
 /// evaluator there is nothing to read it with.
@@ -2111,10 +2200,11 @@ pub fn guard_driven(
     project: &Project,
     board: Option<&dyn BoardShapeEvaluator>,
 ) -> Result<()> {
-    let Some(link) = project.assembly_link.as_deref() else {
-        return Ok(());
-    };
-    if link.references.is_empty() || before.board_shape == project.board_shape {
+    let any_refs = project
+        .assembly_links
+        .iter()
+        .any(|l| !l.references.is_empty());
+    if !any_refs || before.board_shape == project.board_shape {
         return Ok(());
     }
     let BoardShape::Sketch(sketch) = &project.board_shape else {
@@ -2123,18 +2213,21 @@ pub fn guard_driven(
     let Some(evaluator) = board else {
         return Ok(());
     };
-    for r in &link.references {
-        match evaluator.fixed_geometry_of(&sketch.sketch, &r.sketch) {
-            Ok(Some((now, _))) if same_shape(&now, &r.geometry) && !moved(&r.geometry, &now) => {}
-            Ok(_) => return Err(findings::driven_edge()),
-            Err(Error::Unsupported(_)) => return Ok(()),
-            Err(error) => return Err(error),
+    for link in project.assembly_links.iter() {
+        for r in &link.references {
+            match evaluator.fixed_geometry_of(&sketch.sketch, &r.sketch) {
+                Ok(Some((now, _)))
+                    if same_shape(&now, &r.geometry) && !moved(&r.geometry, &now) => {}
+                Ok(_) => return Err(findings::driven_edge()),
+                Err(Error::Unsupported(_)) => return Ok(()),
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())
 }
 
-/// Refuse, before it runs, a board edit that names geometry an assembly
+/// Refuse, before it runs, a board edit that names geometry any assembly
 /// reference owns to move or delete it (`assembly.driven_edge`), so the user
 /// reads why in the linked design's terms rather than the sketch's.
 pub fn guard_edits(
@@ -2143,13 +2236,14 @@ pub fn guard_edits(
     board: Option<&dyn BoardShapeEvaluator>,
 ) -> Result<()> {
     use crate::library::footprint_source::{SketchEdit, SketchRef};
-    let Some(link) = project.assembly_link.as_deref() else {
-        return Ok(());
-    };
     let (BoardShape::Sketch(sketch), Some(evaluator)) = (&project.board_shape, board) else {
         return Ok(());
     };
-    if link.references.is_empty() {
+    if !project
+        .assembly_links
+        .iter()
+        .any(|l| !l.references.is_empty())
+    {
         return Ok(());
     }
     let mut named: Vec<SketchRef> = Vec::new();
@@ -2167,15 +2261,17 @@ pub fn guard_edits(
     if named.is_empty() {
         return Ok(());
     }
-    for r in &link.references {
-        let holders = match evaluator.fixed_geometry_of(&sketch.sketch, &r.sketch) {
-            Ok(Some((_, holders))) => holders,
-            Ok(None) => continue,
-            Err(Error::Unsupported(_)) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        if named.iter().any(|n| holders.contains(n)) {
-            return Err(findings::driven_edge());
+    for link in project.assembly_links.iter() {
+        for r in &link.references {
+            let holders = match evaluator.fixed_geometry_of(&sketch.sketch, &r.sketch) {
+                Ok(Some((_, holders))) => holders,
+                Ok(None) => continue,
+                Err(Error::Unsupported(_)) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if named.iter().any(|n| holders.contains(n)) {
+                return Err(findings::driven_edge());
+            }
         }
     }
     Ok(())
@@ -2195,6 +2291,8 @@ pub fn guard_edits(
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FollowParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<AssemblyLinkId>,
     pub path: crate::permission::FilePath,
     pub design: crate::permission::FilePath,
     #[serde(default)]
@@ -2216,6 +2314,8 @@ pub struct FollowParams {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<AssemblyLinkId>,
     pub path: crate::permission::FilePath,
     pub design: crate::permission::FilePath,
 }
@@ -2227,6 +2327,10 @@ pub struct PreviewParams {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<AssemblyLinkId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub path: crate::permission::FilePath,
     pub design: crate::permission::FilePath,
     #[serde(default)]

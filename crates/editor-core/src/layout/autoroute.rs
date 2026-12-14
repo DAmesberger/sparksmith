@@ -81,6 +81,7 @@ mod tests {
     use crate::layout::copper::BoardCopper;
     use crate::layout::{LayoutCommand, RouteRequest, ViaRequest};
     use crate::model::CopperLayer;
+    use crate::tests::support::{mdeg, nm, pt};
     use crate::{Engine, Operation};
 
     #[test]
@@ -228,8 +229,11 @@ mod tests {
             engine
                 .apply(
                     engine.revision(),
-                    Operation::Layout(LayoutCommand::SetViaLock {
-                        id: via_id,
+                    Operation::Layout(LayoutCommand::LockObjects {
+                        objects: crate::layout::several::Objects {
+                            vias: vec![via_id],
+                            ..Default::default()
+                        },
                         locked: true,
                     }),
                 )
@@ -279,12 +283,20 @@ mod tests {
             name: "wall".into(),
             layers: crate::model::fill::KeepoutLayers::All,
             outline: crate::library::Outline {
-                start: [11.5, 0.0],
+                start: pt([11.5, 0.0]),
                 segments: vec![
-                    crate::library::Segment::Line { to: [12.5, 0.0] },
-                    crate::library::Segment::Line { to: [12.5, 40.0] },
-                    crate::library::Segment::Line { to: [11.5, 40.0] },
-                    crate::library::Segment::Line { to: [11.5, 0.0] },
+                    crate::library::Segment::Line {
+                        to: pt([12.5, 0.0]),
+                    },
+                    crate::library::Segment::Line {
+                        to: pt([12.5, 40.0]),
+                    },
+                    crate::library::Segment::Line {
+                        to: pt([11.5, 40.0]),
+                    },
+                    crate::library::Segment::Line {
+                        to: pt([11.5, 0.0]),
+                    },
                 ],
             },
             forbid: crate::model::fill::KeepoutRules {
@@ -364,12 +376,20 @@ mod tests {
             name: "wall".into(),
             layers: crate::model::fill::KeepoutLayers::All,
             outline: crate::library::Outline {
-                start: [11.5, 0.0],
+                start: pt([11.5, 0.0]),
                 segments: vec![
-                    crate::library::Segment::Line { to: [12.5, 0.0] },
-                    crate::library::Segment::Line { to: [12.5, 40.0] },
-                    crate::library::Segment::Line { to: [11.5, 40.0] },
-                    crate::library::Segment::Line { to: [11.5, 0.0] },
+                    crate::library::Segment::Line {
+                        to: pt([12.5, 0.0]),
+                    },
+                    crate::library::Segment::Line {
+                        to: pt([12.5, 40.0]),
+                    },
+                    crate::library::Segment::Line {
+                        to: pt([11.5, 40.0]),
+                    },
+                    crate::library::Segment::Line {
+                        to: pt([11.5, 0.0]),
+                    },
                 ],
             },
             forbid: crate::model::fill::KeepoutRules {
@@ -423,7 +443,7 @@ mod tests {
         project.vias.clear();
         project.fills.clear();
         project.keepouts.clear();
-        project.board_size = [55.0, 40.0];
+        project.board_size = pt([55.0, 40.0]);
         project.stackup = Stackup::preset(4)?;
         project.rules = crate::rules::ProjectRules {
             profile: Some(crate::rules::fixtures::jlcpcb_example()?),
@@ -647,8 +667,8 @@ mod tests {
         ];
         let make_place = |inst: u64, pos: [f64; 2], rot: f64| Placement {
             instance: inst,
-            position: pos,
-            rotation_deg: rot,
+            position: pt(pos),
+            rotation_mdeg: mdeg(rot),
             layer: Layer::Top,
             locked: true,
             fill_override: Default::default(),
@@ -781,12 +801,18 @@ mod tests {
             layer: CopperLayer::Inner(1),
             region: FillRegion::Board,
             outline: crate::library::Outline {
-                start: [0.5, 0.5],
+                start: pt([0.5, 0.5]),
                 segments: vec![
-                    crate::library::Segment::Line { to: [54.5, 0.5] },
-                    crate::library::Segment::Line { to: [54.5, 39.5] },
-                    crate::library::Segment::Line { to: [0.5, 39.5] },
-                    crate::library::Segment::Line { to: [0.5, 0.5] },
+                    crate::library::Segment::Line {
+                        to: pt([54.5, 0.5]),
+                    },
+                    crate::library::Segment::Line {
+                        to: pt([54.5, 39.5]),
+                    },
+                    crate::library::Segment::Line {
+                        to: pt([0.5, 39.5]),
+                    },
+                    crate::library::Segment::Line { to: pt([0.5, 0.5]) },
                 ],
             },
             priority: 0,
@@ -801,11 +827,11 @@ mod tests {
             NetClassId(0),
             NetClassSpec {
                 name: "Power".into(),
-                track_width: Some(0.65),
-                track_width_min: Some(0.20),
-                clearance: Some(0.20),
-                via_drill: Some(0.30),
-                via_diameter: Some(0.70),
+                track_width_nm: Some(nm(0.65)),
+                track_width_min_nm: Some(nm(0.20)),
+                clearance_nm: Some(nm(0.20)),
+                via_drill_nm: Some(nm(0.30)),
+                via_diameter_nm: Some(nm(0.70)),
                 ..Default::default()
             },
         );
@@ -813,13 +839,13 @@ mod tests {
             NetClassId(1),
             NetClassSpec {
                 name: "USB".into(),
-                track_width: Some(0.20),
-                track_width_min: Some(0.09),
-                clearance: Some(0.127),
-                diff_pair_width: Some(0.20),
-                diff_pair_gap: Some(0.09),
-                via_drill: Some(0.30),
-                via_diameter: Some(0.60),
+                track_width_nm: Some(nm(0.20)),
+                track_width_min_nm: Some(nm(0.09)),
+                clearance_nm: Some(nm(0.127)),
+                diff_pair_width_nm: Some(nm(0.20)),
+                diff_pair_gap_nm: Some(nm(0.09)),
+                via_drill_nm: Some(nm(0.30)),
+                via_diameter_nm: Some(nm(0.60)),
                 signal: SignalRules {
                     diff_impedance: Some(90.0),
                     impedance_tolerance: Some(10.0),
@@ -833,11 +859,11 @@ mod tests {
             NetClassId(2),
             NetClassSpec {
                 name: "Signal".into(),
-                track_width: Some(0.15),
-                track_width_min: Some(0.09),
-                clearance: Some(0.127),
-                via_drill: Some(0.30),
-                via_diameter: Some(0.60),
+                track_width_nm: Some(nm(0.15)),
+                track_width_min_nm: Some(nm(0.09)),
+                clearance_nm: Some(nm(0.127)),
+                via_drill_nm: Some(nm(0.30)),
+                via_diameter_nm: Some(nm(0.60)),
                 ..Default::default()
             },
         );
@@ -939,12 +965,12 @@ mod tests {
         assert!(!vbus_tracks.is_empty(), "expected routed VBUS tracks");
         for t in &vbus_tracks {
             assert!(
-                t.width + 1e-6 >= 0.20,
+                t.width_mm() + 1e-6 >= 0.20,
                 "VBUS track violated Power class track_width_min (0.20 mm): {t:?}"
             );
         }
         assert!(
-            vbus_tracks.iter().any(|t| t.width >= 0.64),
+            vbus_tracks.iter().any(|t| t.width_mm() >= 0.64),
             "expected VBUS to widen back to full 0.65 mm trunk width outside the pin field: {vbus_tracks:?}"
         );
         Ok(())
@@ -962,12 +988,12 @@ mod tests {
         use crate::{PackageTerminalId, PadId, TerminalId};
 
         let rect_outline = |x0: f64, y0: f64, x1: f64, y1: f64| Outline {
-            start: [x0, y0],
+            start: pt([x0, y0]),
             segments: vec![
-                Segment::Line { to: [x1, y0] },
-                Segment::Line { to: [x1, y1] },
-                Segment::Line { to: [x0, y1] },
-                Segment::Line { to: [x0, y0] },
+                Segment::Line { to: pt([x1, y0]) },
+                Segment::Line { to: pt([x1, y1]) },
+                Segment::Line { to: pt([x0, y1]) },
+                Segment::Line { to: pt([x0, y0]) },
             ],
         };
 
@@ -977,7 +1003,7 @@ mod tests {
         project.vias.clear();
         project.fills.clear();
         project.keepouts.clear();
-        project.board_size = [55.0, 40.0];
+        project.board_size = pt([55.0, 40.0]);
         project.stackup = Stackup::preset(4)?;
         // Mirror JLCPCB 4-layer stackups where `copper[i].plane` is false on all layers.
         for foil in &mut project.stackup.copper {
@@ -1064,8 +1090,8 @@ mod tests {
         };
         let make_place = |instance: u64, x: f64, y: f64| Placement {
             instance,
-            position: [x, y],
-            rotation_deg: 0.0,
+            position: pt([x, y]),
+            rotation_mdeg: mdeg(0.0),
             layer: Layer::Top,
             locked: true,
             fill_override: Default::default(),
@@ -1310,21 +1336,21 @@ mod tests {
         assert!(dgnd_vias.len() >= 2, "expected >= 2 DGND vias");
         for v in &agnd_vias {
             assert!(
-                fill_covers_point(&split, &agnd_fill, v.position),
+                fill_covers_point(&split, &agnd_fill, v.position_mm()),
                 "AGND stitching via landed outside AGND zone: {v:?}"
             );
             assert!(
-                !fill_covers_point(&split, &dgnd_fill, v.position),
+                !fill_covers_point(&split, &dgnd_fill, v.position_mm()),
                 "AGND stitching via crossed into DGND zone: {v:?}"
             );
         }
         for v in &dgnd_vias {
             assert!(
-                fill_covers_point(&split, &dgnd_fill, v.position),
+                fill_covers_point(&split, &dgnd_fill, v.position_mm()),
                 "DGND stitching via landed outside DGND zone: {v:?}"
             );
             assert!(
-                !fill_covers_point(&split, &agnd_fill, v.position),
+                !fill_covers_point(&split, &agnd_fill, v.position_mm()),
                 "DGND stitching via crossed into AGND zone: {v:?}"
             );
         }
@@ -1351,7 +1377,7 @@ mod tests {
         project.vias.clear();
         project.fills.clear();
         project.keepouts.clear();
-        project.board_size = [55.0, 40.0];
+        project.board_size = pt([55.0, 40.0]);
         project.stackup = Stackup::preset(4)?;
         project.rules = crate::rules::ProjectRules {
             profile: Some(crate::rules::fixtures::jlcpcb_example()?),
@@ -1437,8 +1463,8 @@ mod tests {
         };
         let make_place = |instance: u64, x: f64, y: f64| Placement {
             instance,
-            position: [x, y],
-            rotation_deg: 0.0,
+            position: pt([x, y]),
+            rotation_mdeg: mdeg(0.0),
             layer: Layer::Top,
             locked: true,
             fill_override: Default::default(),
@@ -1495,12 +1521,18 @@ mod tests {
             layer: CopperLayer::Inner(1),
             region: FillRegion::Drawn,
             outline: Outline {
-                start: [1.0, 1.0],
+                start: pt([1.0, 1.0]),
                 segments: vec![
-                    Segment::Line { to: [54.0, 1.0] },
-                    Segment::Line { to: [54.0, 39.0] },
-                    Segment::Line { to: [1.0, 39.0] },
-                    Segment::Line { to: [1.0, 1.0] },
+                    Segment::Line {
+                        to: pt([54.0, 1.0]),
+                    },
+                    Segment::Line {
+                        to: pt([54.0, 39.0]),
+                    },
+                    Segment::Line {
+                        to: pt([1.0, 39.0]),
+                    },
+                    Segment::Line { to: pt([1.0, 1.0]) },
                 ],
             },
             priority: 0,
@@ -1513,18 +1545,18 @@ mod tests {
             NetClassId(0),
             NetClassSpec {
                 name: "USB".into(),
-                track_width: Some(0.20),
-                track_width_min: Some(0.10),
-                clearance: Some(0.127),
-                diff_pair_width: Some(0.20),
-                diff_pair_gap: Some(0.12),
-                via_drill: Some(0.30),
-                via_diameter: Some(0.60),
+                track_width_nm: Some(nm(0.20)),
+                track_width_min_nm: Some(nm(0.10)),
+                clearance_nm: Some(nm(0.127)),
+                diff_pair_width_nm: Some(nm(0.20)),
+                diff_pair_gap_nm: Some(nm(0.12)),
+                via_drill_nm: Some(nm(0.30)),
+                via_diameter_nm: Some(nm(0.60)),
                 signal: SignalRules {
                     diff_impedance: Some(90.0),
                     impedance_tolerance: Some(10.0),
-                    pair_max_uncoupled: Some(3.0),
-                    pair_max_skew: Some(0.2),
+                    pair_max_uncoupled_nm: Some(nm(3.0)),
+                    pair_max_skew_nm: Some(nm(0.2)),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1603,19 +1635,21 @@ mod tests {
             Track {
                 id: 9001,
                 net: dp_net,
-                start: [12.0, 19.5],
-                end: [38.0, 19.5],
-                width: 0.20,
+                start: pt([12.0, 19.5]),
+                end: pt([38.0, 19.5]),
+                width_nm: nm(0.20),
                 layer: CopperLayer::Inner(1),
+                teardrop: None,
                 locked: false,
             },
             Track {
                 id: 9002,
                 net: dn_net,
-                start: [12.0, 20.5],
-                end: [38.0, 20.5],
-                width: 0.20,
+                start: pt([12.0, 20.5]),
+                end: pt([38.0, 20.5]),
+                width_nm: nm(0.20),
                 layer: CopperLayer::Top,
+                teardrop: None,
                 locked: false,
             },
         ];
@@ -1633,55 +1667,61 @@ mod tests {
             Track {
                 id: 9010,
                 net: dp_net,
-                start: [12.0, 19.5],
-                end: [13.0, 20.0 - 0.5 * pitch],
-                width: pw,
+                start: pt([12.0, 19.5]),
+                end: pt([13.0, 20.0 - 0.5 * pitch]),
+                width_nm: nm(pw),
                 layer: CopperLayer::Top,
+                teardrop: None,
                 locked: false,
             },
             Track {
                 id: 9011,
                 net: dp_net,
-                start: [13.0, 20.0 - 0.5 * pitch],
-                end: [37.0, 20.0 - 0.5 * pitch],
-                width: pw,
+                start: pt([13.0, 20.0 - 0.5 * pitch]),
+                end: pt([37.0, 20.0 - 0.5 * pitch]),
+                width_nm: nm(pw),
                 layer: CopperLayer::Top,
+                teardrop: None,
                 locked: false,
             },
             Track {
                 id: 9012,
                 net: dp_net,
-                start: [37.0, 20.0 - 0.5 * pitch],
-                end: [38.0, 19.5],
-                width: pw,
+                start: pt([37.0, 20.0 - 0.5 * pitch]),
+                end: pt([38.0, 19.5]),
+                width_nm: nm(pw),
                 layer: CopperLayer::Top,
+                teardrop: None,
                 locked: false,
             },
             Track {
                 id: 9013,
                 net: dn_net,
-                start: [12.0, 20.5],
-                end: [13.0, 20.0 + 0.5 * pitch],
-                width: pw,
+                start: pt([12.0, 20.5]),
+                end: pt([13.0, 20.0 + 0.5 * pitch]),
+                width_nm: nm(pw),
                 layer: CopperLayer::Top,
+                teardrop: None,
                 locked: false,
             },
             Track {
                 id: 9014,
                 net: dn_net,
-                start: [13.0, 20.0 + 0.5 * pitch],
-                end: [37.0, 20.0 + 0.5 * pitch],
-                width: pw,
+                start: pt([13.0, 20.0 + 0.5 * pitch]),
+                end: pt([37.0, 20.0 + 0.5 * pitch]),
+                width_nm: nm(pw),
                 layer: CopperLayer::Top,
+                teardrop: None,
                 locked: false,
             },
             Track {
                 id: 9015,
                 net: dn_net,
-                start: [37.0, 20.0 + 0.5 * pitch],
-                end: [38.0, 20.5],
-                width: pw,
+                start: pt([37.0, 20.0 + 0.5 * pitch]),
+                end: pt([38.0, 20.5]),
+                width_nm: nm(pw),
                 layer: CopperLayer::Top,
+                teardrop: None,
                 locked: false,
             },
         ];
@@ -1704,19 +1744,21 @@ mod tests {
             Track {
                 id: 9100,
                 net: blocker_net,
-                start: [25.0, 0.5],
-                end: [25.0, 19.525],
-                width: 0.40,
+                start: pt([25.0, 0.5]),
+                end: pt([25.0, 19.525]),
+                width_nm: nm(0.40),
                 layer: CopperLayer::Top,
+                teardrop: None,
                 locked: true,
             },
             Track {
                 id: 9101,
                 net: blocker_net,
-                start: [25.0, 20.475],
-                end: [25.0, 39.5],
-                width: 0.40,
+                start: pt([25.0, 20.475]),
+                end: pt([25.0, 39.5]),
+                width_nm: nm(0.40),
                 layer: CopperLayer::Top,
+                teardrop: None,
                 locked: true,
             },
         ];

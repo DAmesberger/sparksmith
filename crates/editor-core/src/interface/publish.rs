@@ -24,6 +24,7 @@ use crate::model::Project;
 use crate::model::interface::{
     DatumOwner, DatumRole, InterfaceDatum, PublishedDatum, PublishedRecord, Slot, Tier,
 };
+use crate::units::PointNm;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -242,13 +243,19 @@ fn turn(from: Vec3, to: Vec3, axis: Vec3) -> f64 {
 }
 
 /// `b` as `a` shifted by `d` in the loop's plane: `Some(d)` when every
-/// point moved alike and every arc kept its bulge.
+/// point moved alike and every arc kept its centre shift and direction.
 fn loop_shift(a: &Outline, b: &Outline) -> Option<[f64; 2]> {
     if a.segments.len() != b.segments.len() {
         return None;
     }
-    let d = [b.start[0] - a.start[0], b.start[1] - a.start[1]];
-    let moved = |p: [f64; 2], q: [f64; 2]| same(q[0] - p[0], d[0]) && same(q[1] - p[1], d[1]);
+    let a_start = a.start.to_mm_f64();
+    let b_start = b.start.to_mm_f64();
+    let d = [b_start[0] - a_start[0], b_start[1] - a_start[1]];
+    let moved = |p: PointNm, q: PointNm| {
+        let p = p.to_mm_f64();
+        let q = q.to_mm_f64();
+        same(q[0] - p[0], d[0]) && same(q[1] - p[1], d[1])
+    };
     a.segments
         .iter()
         .zip(b.segments.iter())
@@ -256,7 +263,9 @@ fn loop_shift(a: &Outline, b: &Outline) -> Option<[f64; 2]> {
             moved(s.to(), t.to())
                 && match (s, t) {
                     (Segment::Line { .. }, Segment::Line { .. }) => true,
-                    (Segment::Arc { bulge: p, .. }, Segment::Arc { bulge: q, .. }) => same(*p, *q),
+                    (Segment::Arc(p), Segment::Arc(q)) => {
+                        p.direction == q.direction && moved(p.centre, q.centre)
+                    }
                     _ => false,
                 }
         })

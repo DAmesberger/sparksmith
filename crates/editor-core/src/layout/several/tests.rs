@@ -12,11 +12,14 @@ fn stub() -> Fallible<(Engine, Vec<Id>)> {
     let r1 = by_designator(&engine, "R1")?;
     engine.apply(
         engine.revision(),
-        Operation::Layout(LayoutCommand::Move {
-            instance: r1,
-            position: [10.0, 10.0],
-            rotation_deg: 0.0,
-            layer: Layer::Top,
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![crate::layout::arrange::PartMove {
+                instance: r1,
+                position: [10.0, 10.0],
+                rotation_deg: 0.0,
+                layer: Layer::Top,
+            }],
+            copper: None,
         }),
     )?;
     let net = engine

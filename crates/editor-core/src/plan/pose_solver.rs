@@ -161,16 +161,19 @@ pub fn optimize_poses(
         let pos_mm = pose.position.to_mm_f64();
         let rot_deg = pose.rotation.to_degrees_f64();
         let changed = project.placement_of(id).is_none_or(|p| {
-            distance(p.position, pos_mm) > 1e-6
-                || (p.rotation_deg - rot_deg).abs() > 1e-4
+            distance(p.position_mm(), pos_mm) > 1e-6
+                || (p.rotation_deg() - rot_deg).abs() > 1e-4
                 || p.layer != pose.side
         });
         if changed {
-            operations.push(LayoutCommand::Move {
-                instance: id,
-                position: pos_mm,
-                rotation_deg: rot_deg,
-                layer: pose.side,
+            operations.push(LayoutCommand::MoveParts {
+                moves: vec![crate::layout::arrange::PartMove {
+                    instance: id,
+                    position: pos_mm,
+                    rotation_deg: rot_deg,
+                    layer: pose.side,
+                }],
+                copper: None,
             });
         }
     }
@@ -1917,8 +1920,8 @@ mod tests {
             at,
             crate::model::Placement {
                 instance: inst_id,
-                position: pos,
-                rotation_deg,
+                position: PointNm::from_mm_f64_rounded(pos)?,
+                rotation_mdeg: Angle::from_degrees_f64_rounded(rotation_deg)?,
                 layer: Layer::Top,
                 locked,
                 fill_override: Default::default(),
@@ -1948,8 +1951,8 @@ mod tests {
             at,
             crate::model::Placement {
                 instance: inst_id,
-                position: pos,
-                rotation_deg,
+                position: PointNm::from_mm_f64_rounded(pos)?,
+                rotation_mdeg: Angle::from_degrees_f64_rounded(rotation_deg)?,
                 layer: Layer::Top,
                 locked: false,
                 fill_override: Default::default(),
@@ -2038,7 +2041,7 @@ mod tests {
         }
         let u2_rot = proj
             .placement_of(u_mid)
-            .map(|p| p.rotation_deg.rem_euclid(360.0))
+            .map(|p| p.rotation_deg().rem_euclid(360.0))
             .unwrap_or(-1.0);
         assert!(
             u2_rot.abs() < 1e-3,
@@ -2129,14 +2132,14 @@ mod tests {
             .placement_of(d1)
             .ok_or_else(|| crate::Error::NotFound("D1".into()))?;
         assert!(
-            d1_pl.rotation_deg.rem_euclid(360.0).abs() < 1e-3,
+            d1_pl.rotation_deg().rem_euclid(360.0).abs() < 1e-3,
             "expected D1 to rotate to 0° untwisted along USB_D corridor, got {}°",
-            d1_pl.rotation_deg
+            d1_pl.rotation_deg()
         );
         assert!(
-            (d1_pl.position[1] - 20.0).abs() <= 1.0,
+            (d1_pl.position_mm()[1] - 20.0).abs() <= 1.0,
             "expected D1 to stay inline on y=20 USB_D corridor, got {:?}",
-            d1_pl.position
+            d1_pl.position_mm()
         );
         Ok(())
     }

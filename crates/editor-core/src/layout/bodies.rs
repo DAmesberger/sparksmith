@@ -234,7 +234,7 @@ pub fn placed_body(
         designator: designator.to_owned(),
         model: package.model.describe(),
         layer: placement.layer,
-        rotation_deg: placement.rotation_deg,
+        rotation_deg: placement.rotation_deg(),
         off_pads: leads
             .iter()
             .filter(|l| l.miss_mm.is_some_and(|m| m > MISS_EPSILON_MM))
@@ -729,7 +729,7 @@ mod tests {
             .iter_mut()
             .find(|p| p.instance == r1)
             .ok_or_else(|| missing("R1 placement"))?;
-        placement.rotation_deg = rotation_deg;
+        placement.rotation_mdeg = crate::units::Angle::from_degrees_f64_rounded(rotation_deg)?;
         placement.layer = layer;
         Ok(())
     }

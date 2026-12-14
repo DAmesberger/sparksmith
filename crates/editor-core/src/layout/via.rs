@@ -21,8 +21,9 @@ use crate::geometry::{Bounds, Point, point_valid};
 use crate::ids::Id;
 use crate::library::names::capitalised;
 use crate::model::board::BoardFeatureId;
-use crate::model::{CopperLayer, Project, Via, ViaFill, ViaSpan};
+use crate::model::{CopperLayer, Project, Via, ViaBackdrill, ViaFill, ViaSpan, ViaTenting};
 use crate::rules::{CopperObject, RuleKey};
+use crate::units::{Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -42,29 +43,34 @@ pub struct ViaRequest {
     pub diameter: f64,
     #[serde(default)]
     pub span: ViaSpan,
-    pub tented: bool,
+    #[serde(default)]
+    pub tenting: ViaTenting,
     /// What closes its hole.
     #[serde(default, skip_serializing_if = "ViaFill::is_none")]
     pub fill: ViaFill,
+    /// Optional controlled-depth backdrill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrill: Option<ViaBackdrill>,
 }
 
 impl ViaRequest {
     /// A through via on `net` at `position` of the rules' default via
-    /// drill and pad, tented as `tent vias` says.
+    /// drill and pad, tented as `via_tenting` says.
     pub fn through(rules: &crate::rules::DesignRules, net: Id, position: Point) -> Self {
         Self {
             net,
             position,
-            drill: rules.holes.via_drill_default,
-            diameter: rules.holes.via_diameter_default,
+            drill: rules.holes.via_drill_default_nm.to_mm_f64(),
+            diameter: rules.holes.via_diameter_default_nm.to_mm_f64(),
             span: ViaSpan::Through,
-            tented: rules.mask.tent_vias,
+            tenting: rules.mask.via_tenting,
             fill: ViaFill::None,
+            backdrill: None,
         }
     }
 
     /// A test fixture, never in the product: the test prototype profile's
-    /// default via (0.3 mm drill, 0.6 mm pad, tented).
+    /// default via (0.3 mm drill, 0.6 mm pad, tented on both sides).
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn fixture(net: Id, position: Point) -> Self {
         Self {
@@ -73,9 +79,32 @@ impl ViaRequest {
             drill: 0.3,
             diameter: 0.6,
             span: ViaSpan::Through,
-            tented: true,
+            tenting: ViaTenting::Both,
             fill: ViaFill::None,
+            backdrill: None,
         }
+    }
+}
+
+/// Patch applied by `layout.via_edit`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ViaPatch {
+    pub drill_nm: Option<Nm>,
+    pub diameter_nm: Option<Nm>,
+    pub span: Option<ViaSpan>,
+    pub tenting: Option<ViaTenting>,
+    pub fill: Option<ViaFill>,
+    pub backdrill: Option<Option<ViaBackdrill>>,
+}
+
+impl ViaPatch {
+    fn is_empty(&self) -> bool {
+        self.drill_nm.is_none()
+            && self.diameter_nm.is_none()
+            && self.span.is_none()
+            && self.tenting.is_none()
+            && self.fill.is_none()
+            && self.backdrill.is_none()
     }
 }
 
@@ -96,6 +125,7 @@ pub(super) fn add(project: &mut Project, request: ViaRequest) -> Result<Id> {
     let id = insert(project, request)?;
     if let Some(via) = project.via(id) {
         check_span(project, via)?;
+        check_backdrill(project, via)?;
         check_inside(project, via)?;
     }
     super::via_class::check_vias(project, request.net, before)?;
@@ -204,46 +234,40 @@ fn span_problem(project: &Project, span: ViaSpan) -> Option<SpanProblem> {
             }
             None
         }
-        ViaSpan::Between { .. } => {
-            if !hdi.allow_blind_buried_vias {
-                return Some(SpanProblem::Unsupported(
-                    "blind and buried vias are disabled in the board's HDI design rules (set allow_blind_buried_vias)".into(),
-                ));
-            }
-            if lo == 0 && hi == last {
-                return Some(SpanProblem::Invalid(
-                    "use ViaSpan::Through for a via spanning all copper layers".into(),
-                ));
-            }
-            None
-        }
     }
 }
 
 pub(super) fn insert(project: &mut Project, request: ViaRequest) -> Result<Id> {
     let id = project.allocate()?;
-    project.vias.push(via_of(id, request));
+    let via = via_of(id, request)?;
+    project.vias.push(via);
     Ok(id)
 }
 
-fn via_of(id: Id, request: ViaRequest) -> Via {
-    Via {
+fn via_of(id: Id, request: ViaRequest) -> Result<Via> {
+    if !point_valid(request.position) || !request.drill.is_finite() || !request.diameter.is_finite()
+    {
+        return invalid("via coordinates, drill and diameter must be finite");
+    }
+    Ok(Via {
         id,
         net: request.net,
-        position: request.position,
-        drill: request.drill,
-        diameter: request.diameter,
+        position: PointNm::from_mm_f64_rounded(request.position)?,
+        drill_nm: Nm::from_mm_f64_rounded(request.drill)?,
+        diameter_nm: Nm::from_mm_f64_rounded(request.diameter)?,
         span: request.span,
-        tented: request.tented,
+        tenting: request.tenting,
         fill: request.fill,
+        backdrill: request.backdrill,
         locked: false,
-    }
+    })
 }
 
 /// Whether the document can hold the via `request` asks for, whatever the
 /// rules say of it.
 pub(super) fn check_held(request: &ViaRequest, nets: &BTreeSet<Id>) -> Result<()> {
-    check_shape(&via_of(0, *request), nets)
+    let via = via_of(0, *request)?;
+    check_shape(&via, nets)
 }
 
 fn unlocked(project: &mut Project, id: Id) -> Result<&mut Via> {
@@ -273,11 +297,15 @@ pub(super) fn move_to(project: &mut Project, id: Id, position: Point) -> Result<
     let graph = CopperGraph::of(project);
     let index = project.vias.iter().position(|v| v.id == id);
     let via = unlocked_at(project, index)?;
-    let (net, by) = (
+    let pos_nm = PointNm::from_mm_f64_rounded(position)?;
+    let (net, by_nm) = (
         via.net,
-        [position[0] - via.position[0], position[1] - via.position[1]],
+        PointNm::new(
+            pos_nm.x_nm.checked_sub(via.position.x_nm)?,
+            pos_nm.y_nm.checked_sub(via.position.y_nm)?,
+        ),
     );
-    via.position = position;
+    via.position = pos_nm;
     if let Some(via) = project.via(id) {
         check_inside(project, via)?;
     }
@@ -299,7 +327,10 @@ pub(super) fn move_to(project: &mut Project, id: Id, position: Point) -> Result<
                 TrackEnd::Start => &mut track.start,
                 TrackEnd::End => &mut track.end,
             };
-            *at = [at[0] + by[0], at[1] + by[1]];
+            *at = PointNm::new(
+                at.x_nm.checked_add(by_nm.x_nm)?,
+                at.y_nm.checked_add(by_nm.y_nm)?,
+            );
             followed.insert(track.id);
         }
     }
@@ -366,17 +397,7 @@ pub(super) fn route_layer_change(project: &mut Project, request: LayerChangeRequ
         }
     }
     let layers = project.stackup.layers();
-    let probe = Via {
-        id: 0,
-        net: via.net,
-        position: via.position,
-        drill: via.drill,
-        diameter: via.diameter,
-        span: via.span,
-        tented: via.tented,
-        fill: via.fill,
-        locked: false,
-    };
+    let probe = via_of(0, via)?;
     if !probe.on(first.layer, &layers) || !probe.on(to_layer, &layers) {
         return invalid("the via must join both routed layers");
     }
@@ -471,7 +492,7 @@ fn clearance_of(project: &Project, id: Id, every: bool) -> Result<()> {
     for track in project
         .tracks
         .iter()
-        .filter(|t| t.net != via.net && near(t.start, t.end, t.width / 2.0))
+        .filter(|t| t.net != via.net && near(t.start_mm(), t.end_mm(), t.width_mm() / 2.0))
     {
         let need = limits.clearance(me.0, me.1, CopperObject::Track, Some(track.net));
         if via.on(track.layer, &layers) && ring.closer_than(&CopperRing::of_track(track), need) {
@@ -502,11 +523,9 @@ fn clearance_of(project: &Project, id: Id, every: bool) -> Result<()> {
             )));
         }
     }
-    for other in project
-        .vias
-        .iter()
-        .filter(|v| v.net != via.net && near(v.position, v.position, v.diameter / 2.0))
-    {
+    for other in project.vias.iter().filter(|v| {
+        v.net != via.net && near(v.position_mm(), v.position_mm(), v.diameter_mm() / 2.0)
+    }) {
         let need = limits.clearance(me.0, me.1, CopperObject::Via, Some(other.net));
         if layers
             .iter()
@@ -859,29 +878,33 @@ impl<'a> ViaCx<'a> {
             ));
         }
         // Microvia minimum pad diameter and effective annular ring check.
+        let via_drill_mm = via.drill_mm();
+        let via_diameter_mm = via.diameter_mm();
+        let via_pos_mm = via.position_mm();
         if via.span.is_microvia() {
-            if let Some(min_diam) = hdi.microvia_diameter_min
-                && min_diam > 0.0
-                && via.diameter < min_diam - EPS
-            {
-                let need = limits.need(RuleKey::MicroviaDiameterMin);
-                issues.push(
-                    Finding::new(
-                        FindingCode::BoardViaAnnularRing,
-                        format!(
-                            "A microvia on {name}: pad diameter {:.3} mm is under the minimum; {}",
-                            via.diameter,
-                            need.text()
-                        ),
-                        vec![me],
-                    )
-                    .requiring(need.at_most(via.diameter))
-                    .measuring([need.measured(via.diameter)]),
-                );
+            if let Some(min_diam_nm) = hdi.microvia_diameter_min_nm {
+                let min_diam = min_diam_nm.to_mm_f64();
+                if min_diam > 0.0 && via_diameter_mm < min_diam - EPS {
+                    let need = limits.need(RuleKey::MicroviaDiameterMin);
+                    issues.push(
+                        Finding::new(
+                            FindingCode::BoardViaAnnularRing,
+                            format!(
+                                "A microvia on {name}: pad diameter {:.3} mm is under the minimum; {}",
+                                via_diameter_mm,
+                                need.text()
+                            ),
+                            vec![me],
+                        )
+                        .requiring(need.at_most(via_diameter_mm))
+                        .measuring([need.measured(via_diameter_mm)]),
+                    );
+                }
             }
-            let effective_ring_min = match (hdi.microvia_diameter_min, hdi.microvia_drill_min) {
+            let effective_ring_min = match (hdi.microvia_diameter_min_nm, hdi.microvia_drill_min_nm)
+            {
                 (Some(d_min), Some(h_min)) if d_min > h_min => {
-                    ((d_min - h_min) / 2.0).min(ring_min.mm)
+                    ((d_min.to_mm_f64() - h_min.to_mm_f64()) / 2.0).min(ring_min.mm)
                 }
                 _ => ring_min.mm,
             };
@@ -913,8 +936,8 @@ impl<'a> ViaCx<'a> {
                         FindingCode::BoardMicroviaStack,
                         format!(
                             "Stacked microvias on {name} at ({}, {}) mm: {stack_depth} stacked levels exceed the maximum of {max_stack}",
-                            mm(via.position[0]),
-                            mm(via.position[1]),
+                            mm(via_pos_mm[0]),
+                            mm(via_pos_mm[1]),
                         ),
                         vec![me],
                     )
@@ -942,17 +965,17 @@ impl<'a> ViaCx<'a> {
             );
         }
         if let Some(max) = aspect_max
-            && via.drill > 0.0
-            && thickness / via.drill > max + 1e-9
+            && via_drill_mm > 0.0
+            && thickness / via_drill_mm > max + 1e-9
         {
             issues.push(Finding::new(
                 FindingCode::BoardViaAspectRatio,
                 format!(
                     "A via on {name}: aspect ratio {:.1}:1 ({} mm {}, {} mm drill) is over the maximum; needs at most {}:1 ({})",
-                    thickness / via.drill,
+                    thickness / via_drill_mm,
                     mm(thickness),
                     if via.span.is_through() { "board" } else { "span" },
-                    mm(via.drill),
+                    mm(via_drill_mm),
                     mm(max),
                     super::limits::cite(limits.project(), aspect_key)
                 ),
@@ -961,10 +984,10 @@ impl<'a> ViaCx<'a> {
             .requiring(super::limits::at_least(
                 limits.project(),
                 aspect_key,
-                thickness / via.drill,
+                thickness / via_drill_mm,
             ))
             .measuring([Measured::at_most(
-                thickness / via.drill,
+                thickness / via_drill_mm,
                 max,
                 Unit::Ratio,
                 1e-9,
@@ -1074,8 +1097,8 @@ impl<'a> ViaCx<'a> {
             if other.net != via.net || !other.span.is_microvia() {
                 continue;
             }
-            let tol = via.diameter.min(other.diameter) * 0.5 + EPS;
-            if distance(via.position, other.position) > tol {
+            let tol = via.diameter_mm().min(other.diameter_mm()) * 0.5 + EPS;
+            if distance(via.position_mm(), other.position_mm()) > tol {
                 continue;
             }
             if let Some((olo, ohi)) = other.span.layer_indices(&self.layers)
@@ -1288,22 +1311,15 @@ pub(super) fn edge_text(
     }
 }
 
-pub(super) fn delete(project: &mut Project, id: Id) -> Result<()> {
-    unlocked(project, id)?;
-    project.vias.retain(|v| v.id != id);
-    Ok(())
-}
-
-pub(super) fn set_tented(project: &mut Project, id: Id, tented: bool) -> Result<()> {
-    unlocked(project, id)?.tented = tented;
-    Ok(())
-}
-
-/// Set the fill of `ids`, refused whole when one is unknown, locked or
-/// named twice.
-pub(super) fn set_fill(project: &mut Project, ids: &[Id], fill: ViaFill) -> Result<()> {
+/// Apply `patch` to `ids`, refused whole when `ids` is empty, `patch` sets no
+/// field, or any via is unknown, locked, named twice, or fails geometry /
+/// span / backdrill / clearance validation.
+pub(super) fn edit(project: &mut Project, ids: &[Id], patch: ViaPatch) -> Result<()> {
     if ids.is_empty() {
-        return invalid("name the vias to change");
+        return invalid("name the vias to edit");
+    }
+    if patch.is_empty() {
+        return invalid("layout.via_edit needs at least one property to change");
     }
     let mut named = BTreeSet::new();
     for id in ids {
@@ -1312,24 +1328,74 @@ pub(super) fn set_fill(project: &mut Project, ids: &[Id], fill: ViaFill) -> Resu
         }
         unlocked(project, *id)?;
     }
+    let nets: BTreeSet<Id> = project.nets.iter().map(|n| n.id).collect();
+    let geometry_changed =
+        patch.drill_nm.is_some() || patch.diameter_nm.is_some() || patch.span.is_some();
     for via in project.vias.iter_mut().filter(|v| named.contains(&v.id)) {
-        via.fill = fill;
+        if let Some(drill_nm) = patch.drill_nm {
+            via.drill_nm = drill_nm;
+        }
+        if let Some(diameter_nm) = patch.diameter_nm {
+            via.diameter_nm = diameter_nm;
+        }
+        if let Some(span) = patch.span {
+            via.span = span;
+        }
+        if let Some(tenting) = patch.tenting {
+            via.tenting = tenting;
+        }
+        if let Some(fill) = patch.fill {
+            via.fill = fill;
+        }
+        if let Some(backdrill) = patch.backdrill {
+            via.backdrill = backdrill;
+        }
+        check_shape(via, &nets)?;
+    }
+    for id in &named {
+        if let Some(via) = project.via(*id) {
+            check_span(project, via)?;
+            check_backdrill(project, via)?;
+            if geometry_changed {
+                check_inside(project, via)?;
+            }
+        }
+        if geometry_changed {
+            check_clearance(project, *id)?;
+        }
     }
     Ok(())
 }
 
-pub(super) fn set_lock(project: &mut Project, id: Id, locked: bool) -> Result<()> {
-    project
-        .vias
-        .iter_mut()
-        .find(|v| v.id == id)
-        .ok_or_else(|| Error::NotFound("unknown via".into()))?
-        .locked = locked;
+/// Validates a via's optional [`ViaBackdrill`] against its span, drill and stackup.
+pub(super) fn check_backdrill(project: &Project, via: &Via) -> Result<()> {
+    let Some(bd) = via.backdrill else {
+        return Ok(());
+    };
+    if !via.span.is_through() {
+        return invalid("backdrill is only supported on through-hole vias");
+    }
+    if bd.drill_nm <= via.drill_nm || bd.drill_nm.to_mm_f64() > MAX_DIAMETER_MM {
+        return invalid(&format!(
+            "backdrill diameter must exceed via drill and be at most {MAX_DIAMETER_MM} mm"
+        ));
+    }
+    if let Some(stub) = bd.max_stub_nm
+        && stub.get() <= 0
+    {
+        return invalid("backdrill max_stub_nm must be positive");
+    }
+    if !project.stackup.has(bd.stop_layer) {
+        return invalid(&format!(
+            "backdrill stop layer {} is not in the stackup",
+            bd.stop_layer.name()
+        ));
+    }
     Ok(())
 }
 
 /// Document rules over vias: unique identities, known nets,
-/// sane geometry inside the board, through vias only for now.
+/// sane geometry inside the board, valid backdrill.
 pub(super) fn validate(project: &Project, nets: &BTreeSet<Id>) -> Result<()> {
     let mut ids = BTreeSet::new();
     for via in &project.vias {
@@ -1337,15 +1403,16 @@ pub(super) fn validate(project: &Project, nets: &BTreeSet<Id>) -> Result<()> {
             return invalid("invalid or duplicate via identity");
         }
         check_shape(via, nets)?;
+        check_backdrill(project, via)?;
     }
     Ok(())
 }
 
 /// Whether a via's pad lies wholly on a board of `size`.
 pub(super) fn within(via: &Via, size: Point) -> bool {
-    let r = via.diameter / 2.0;
+    let r = via.diameter_mm() / 2.0;
     let [w, h] = size;
-    let [x, y] = via.position;
+    let [x, y] = via.position_mm();
     x - r >= -EPS && y - r >= -EPS && x + r <= w + EPS && y + r <= h + EPS
 }
 
@@ -1369,24 +1436,36 @@ fn check_shape(via: &Via, nets: &BTreeSet<Id>) -> Result<()> {
     if !nets.contains(&via.net) {
         return invalid("via references an unknown net");
     }
-    if !point_valid(via.position)
-        || !via.drill.is_finite()
-        || !via.diameter.is_finite()
-        || via.drill <= 0.0
-        || via.diameter > MAX_DIAMETER_MM
-        || via.diameter <= via.drill + EPS
-    {
+    let pos = via.position_mm();
+    let drill = via.drill_mm();
+    let diameter = via.diameter_mm();
+    if !point_valid(pos) || drill <= 0.0 || diameter > MAX_DIAMETER_MM || diameter <= drill + EPS {
         return invalid(&format!(
             "via drill must be positive and smaller than its pad, at most {MAX_DIAMETER_MM} mm"
         ));
     }
-    if !super::in_working_area(via.position) {
+    if !super::in_working_area(pos) {
         return invalid("via copper must lie inside the working area");
     }
     if let Some((a, b)) = via.span.endpoints()
         && a == b
     {
         return invalid("via span start and end layers must be different");
+    }
+    if let Some(bd) = via.backdrill {
+        if !via.span.is_through() {
+            return invalid("backdrill is only supported on through-hole vias");
+        }
+        if bd.drill_nm <= via.drill_nm || bd.drill_nm.to_mm_f64() > MAX_DIAMETER_MM {
+            return invalid(&format!(
+                "backdrill diameter must exceed via drill and be at most {MAX_DIAMETER_MM} mm"
+            ));
+        }
+        if let Some(stub) = bd.max_stub_nm
+            && stub.get() <= 0
+        {
+            return invalid("backdrill max_stub_nm must be positive");
+        }
     }
     Ok(())
 }

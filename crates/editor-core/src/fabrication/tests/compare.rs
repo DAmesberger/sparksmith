@@ -19,7 +19,9 @@ use crate::model::board::{
     BoardFeatureId, BoardShape, BoardSketch, CutoutKind, SolvedBoard, SolvedCutout,
     SolvedMountingHole,
 };
-use crate::model::{CopperLayer, Layer, Project};
+use crate::model::{CopperLayer, Layer, Project, ViaTenting};
+use crate::tests::support::{nm, pt};
+use crate::units::{ArcDirection, ArcNm};
 use std::time::Instant;
 
 /// Pixel size of the comparisons, mm.
@@ -254,10 +256,10 @@ fn overlapping_pours_keep_each_others_positive_copper() -> Fallible<()> {
         ("small", [37.0, 21.5], [42.0, 26.5], 1.00),
     ] {
         let outline = Outline {
-            start: min,
+            start: pt(min),
             segments: [[max[0], min[1]], max, [min[0], max[1]], min]
                 .into_iter()
-                .map(|to| Segment::Line { to })
+                .map(|to| Segment::Line { to: pt(to) })
                 .collect(),
         };
         engine.apply(
@@ -271,7 +273,7 @@ fn overlapping_pours_keep_each_others_positive_copper() -> Fallible<()> {
                     outline,
                     priority: 0,
                     settings: FillSettings {
-                        clearance: Some(clearance),
+                        clearance_nm: Some(nm(clearance)),
                         islands: IslandRemoval::Never,
                         ..Default::default()
                     },
@@ -309,52 +311,55 @@ fn overlapping_pours_keep_each_others_positive_copper() -> Fallible<()> {
     Ok(())
 }
 
-fn bulge_quarter() -> f64 {
-    (std::f64::consts::PI / 8.0).tan()
-}
-
 /// A rectangle `w` × `h` with every corner rounded by `r`, counter-clockwise.
 fn rounded(w: f64, h: f64, r: f64) -> Outline {
-    let b = bulge_quarter();
     Outline {
-        start: [r, 0.0],
+        start: pt([r, 0.0]),
         segments: vec![
-            Segment::Line { to: [w - r, 0.0] },
-            Segment::Arc {
-                to: [w, r],
-                bulge: b,
+            Segment::Line {
+                to: pt([w - r, 0.0]),
             },
-            Segment::Line { to: [w, h - r] },
-            Segment::Arc {
-                to: [w - r, h],
-                bulge: b,
-            },
-            Segment::Line { to: [r, h] },
-            Segment::Arc {
-                to: [0.0, h - r],
-                bulge: b,
-            },
-            Segment::Line { to: [0.0, r] },
-            Segment::Arc {
-                to: [r, 0.0],
-                bulge: b,
-            },
+            Segment::Arc(ArcNm {
+                end: pt([w, r]),
+                centre: pt([w - r, r]),
+                direction: ArcDirection::CounterClockwise,
+            }),
+            Segment::Line { to: pt([w, h - r]) },
+            Segment::Arc(ArcNm {
+                end: pt([w - r, h]),
+                centre: pt([w - r, h - r]),
+                direction: ArcDirection::CounterClockwise,
+            }),
+            Segment::Line { to: pt([r, h]) },
+            Segment::Arc(ArcNm {
+                end: pt([0.0, h - r]),
+                centre: pt([r, h - r]),
+                direction: ArcDirection::CounterClockwise,
+            }),
+            Segment::Line { to: pt([0.0, r]) },
+            Segment::Arc(ArcNm {
+                end: pt([r, 0.0]),
+                centre: pt([r, r]),
+                direction: ArcDirection::CounterClockwise,
+            }),
         ],
     }
 }
 
 fn circle(c: [f64; 2], radius: f64) -> Outline {
     Outline {
-        start: [c[0] + radius, c[1]],
+        start: pt([c[0] + radius, c[1]]),
         segments: vec![
-            Segment::Arc {
-                to: [c[0] - radius, c[1]],
-                bulge: 1.0,
-            },
-            Segment::Arc {
-                to: [c[0] + radius, c[1]],
-                bulge: 1.0,
-            },
+            Segment::Arc(ArcNm {
+                end: pt([c[0] - radius, c[1]]),
+                centre: pt(c),
+                direction: ArcDirection::CounterClockwise,
+            }),
+            Segment::Arc(ArcNm {
+                end: pt([c[0] + radius, c[1]]),
+                centre: pt(c),
+                direction: ArcDirection::CounterClockwise,
+            }),
         ],
     }
 }
@@ -363,22 +368,24 @@ fn circle(c: [f64; 2], radius: f64) -> Outline {
 fn slot(a: [f64; 2], b: [f64; 2], width: f64) -> Outline {
     let h = width / 2.0;
     Outline {
-        start: [a[0], a[1] - h],
+        start: pt([a[0], a[1] - h]),
         segments: vec![
             Segment::Line {
-                to: [b[0], b[1] - h],
+                to: pt([b[0], b[1] - h]),
             },
-            Segment::Arc {
-                to: [b[0], b[1] + h],
-                bulge: 1.0,
-            },
+            Segment::Arc(ArcNm {
+                end: pt([b[0], b[1] + h]),
+                centre: pt(b),
+                direction: ArcDirection::CounterClockwise,
+            }),
             Segment::Line {
-                to: [a[0], a[1] + h],
+                to: pt([a[0], a[1] + h]),
             },
-            Segment::Arc {
-                to: [a[0], a[1] - h],
-                bulge: 1.0,
-            },
+            Segment::Arc(ArcNm {
+                end: pt([a[0], a[1] - h]),
+                centre: pt(a),
+                direction: ArcDirection::CounterClockwise,
+            }),
         ],
     }
 }
@@ -388,7 +395,7 @@ fn slot(a: [f64; 2], b: [f64; 2], width: f64) -> Outline {
 /// ring and a bare one, with its fills computed over that shape.
 fn sketched() -> Fallible<Project> {
     let mut p = showcase()?;
-    let [w, h] = p.board_size;
+    let [w, h] = p.board_size_mm();
     let mut solved = SolvedBoard::rectangle(p.board_size);
     solved.outer = rounded(w, h, 2.0);
     solved.cutouts = vec![
@@ -414,17 +421,17 @@ fn sketched() -> Fallible<Project> {
     solved.holes = vec![
         SolvedMountingHole {
             id: BoardFeatureId(4),
-            at: [41.0, 3.0],
-            drill: 2.2,
+            at: pt([41.0, 3.0]),
+            drill_nm: nm(2.2),
             plated: true,
-            pad_diameter: Some(4.0),
+            pad_diameter_nm: Some(nm(4.0)),
         },
         SolvedMountingHole {
             id: BoardFeatureId(5),
-            at: [3.0, 3.0],
-            drill: 1.6,
+            at: pt([3.0, 3.0]),
+            drill_nm: nm(1.6),
             plated: false,
-            pad_diameter: None,
+            pad_diameter_nm: None,
         },
     ];
     let evaluator = EvaluatorRef {
@@ -447,7 +454,7 @@ fn sketched() -> Fallible<Project> {
         },
         solved,
         current: true,
-        outline_fit: 0.01,
+        outline_fit_nm: nm(0.01),
         fault: None,
         idle: Vec::new(),
     }));
@@ -819,7 +826,7 @@ fn a_ten_thousand_via_board_is_written_in_seconds() -> Fallible<()> {
             .ok_or(name.to_string())?)
     };
     let (gnd, vcc) = (id(&project, "GND")?, id(&project, "VCC")?);
-    project.board_size = [200.0, 200.0];
+    project.board_size = pt([200.0, 200.0]);
     project.placements.clear();
     project.tracks.clear();
     project.vias.clear();
@@ -830,12 +837,17 @@ fn a_ten_thousand_via_board_is_written_in_seconds() -> Fallible<()> {
             project.vias.push(crate::model::Via {
                 id,
                 net: if (i + j) % 2 == 0 { gnd } else { vcc },
-                position: [1.0 + 1.98 * f64::from(i), 1.0 + 1.98 * f64::from(j)],
-                drill: 0.3,
-                diameter: 0.6,
+                position: pt([1.0 + 1.98 * f64::from(i), 1.0 + 1.98 * f64::from(j)]),
+                drill_nm: nm(0.3),
+                diameter_nm: nm(0.6),
                 span: crate::model::ViaSpan::Through,
-                tented: (i + j) % 3 != 0,
+                tenting: if (i + j) % 3 != 0 {
+                    ViaTenting::Both
+                } else {
+                    ViaTenting::None
+                },
                 fill: Default::default(),
+                backdrill: None,
                 locked: false,
             });
         }
@@ -849,12 +861,18 @@ fn a_ten_thousand_via_board_is_written_in_seconds() -> Fallible<()> {
             net: Some(gnd),
             layer: CopperLayer::Bottom,
             outline: Outline {
-                start: [0.0, 0.0],
+                start: pt([0.0, 0.0]),
                 segments: vec![
-                    Segment::Line { to: [200.0, 0.0] },
-                    Segment::Line { to: [200.0, 200.0] },
-                    Segment::Line { to: [0.0, 200.0] },
-                    Segment::Line { to: [0.0, 0.0] },
+                    Segment::Line {
+                        to: pt([200.0, 0.0]),
+                    },
+                    Segment::Line {
+                        to: pt([200.0, 200.0]),
+                    },
+                    Segment::Line {
+                        to: pt([0.0, 200.0]),
+                    },
+                    Segment::Line { to: pt([0.0, 0.0]) },
                 ],
             },
             priority: 0,

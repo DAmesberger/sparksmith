@@ -1,26 +1,26 @@
 {
   "id": "test-fixture",
   "name": "Test fixture stackups",
-  "copper_um": 35.0,
+  "copper_nm": 35000,
   "barrel_plating": {"wall_nm": 25000, "source": "Assumed nominal wall from the IPC-6012 Class 3 minimum average hole-wall copper. Confirm the nominal wall with the fabricator.", "assumed": true},
-  "mask_um": 12.0,
-  "mask_laminate_um": 20.0,
-  "board_mm": 1.6,
-  "board_mm_up_to_layers": 10,
-  "board_mm_per_layer_above": 0.16,
-  "prepreg_mm": 0.2,
-  "prepreg_mm_up_to_layers": 6,
-  "prepreg_mm_above": 0.1,
+  "mask_nm": 12000,
+  "mask_laminate_nm": 20000,
+  "board_nm": 1600000,
+  "board_nm_up_to_layers": 10,
+  "board_nm_per_layer_above": 160000,
+  "prepreg_nm": 200000,
+  "prepreg_nm_up_to_layers": 6,
+  "prepreg_nm_above": 100000,
   "prepreg_glass": [
-    { "from_mm": 0.2, "glass": "style2116" },
-    { "from_mm": 0.0, "glass": "style1080" }
+    { "from_nm": 200000, "glass": "style2116" },
+    { "from_nm": 0, "glass": "style1080" }
   ],
   "core_glass": [
-    { "from_mm": 0.3, "glass": "style7628" },
-    { "from_mm": 0.0, "glass": "style2116" }
+    { "from_nm": 300000, "glass": "style7628" },
+    { "from_nm": 0, "glass": "style2116" }
   ],
-  "added_prepreg": { "thickness_mm": 0.2, "glass": "style2116" },
-  "added_core": { "thickness_mm": 0.4, "glass": "style7628" },
+  "added_prepreg": { "thickness_nm": 200000, "glass": "style2116" },
+  "added_core": { "thickness_nm": 400000, "glass": "style7628" },
   "glass_dk": {
     "style106": 3.8,
     "style1080": 4.0,

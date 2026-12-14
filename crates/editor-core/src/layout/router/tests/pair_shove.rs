@@ -120,7 +120,7 @@ fn a_track_between_the_halves_pushes_the_pair_whole() -> Fallible {
             .tracks
             .iter()
             .filter(|t| t.net == net)
-            .map(|t| t.start[1].min(t.end[1]))
+            .map(|t| t.start_mm()[1].min(t.end_mm()[1]))
             .fold(f64::INFINITY, f64::min);
         assert!(lowest < 19.9, "net {net} went round the tip: {lowest}");
     }
@@ -258,7 +258,7 @@ fn sloped(deg: f64, skew: Option<f64>) -> Fallible<(Project, DiffPair)> {
                 class: crate::rules::NetClassSpec {
                     name: "USB".into(),
                     signal: crate::rules::signal::SignalRules {
-                        pair_max_skew: Some(mm),
+                        pair_max_skew_nm: Some(crate::units::Nm::from_mm_f64_rounded(mm)?),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -293,7 +293,7 @@ fn half_lengths(p: &Project) -> (f64, f64) {
         p.tracks
             .iter()
             .filter(|t| t.net == n)
-            .map(|t| distance(t.start, t.end))
+            .map(|t| distance(t.start_mm(), t.end_mm()))
             .sum::<f64>()
     };
     (of(A), of(B))
@@ -360,17 +360,20 @@ fn pad_at(at: Point) -> Fallible<Project> {
         .into_iter()
         .find(|q| q.instance == r2 && q.net == C)
         .ok_or("pad")?;
-    let part = p.placement_of(r2).ok_or("r2")?.position;
+    let part = p.placement_of(r2).ok_or("r2")?.position_mm();
     apply(
         &mut p,
-        LayoutCommand::Move {
-            instance: r2,
-            position: [
-                part[0] + at[0] - pad.position[0],
-                part[1] + at[1] - pad.position[1],
-            ],
-            rotation_deg: 0.0,
-            layer: crate::model::Layer::Top,
+        LayoutCommand::MoveParts {
+            moves: vec![layout::arrange::PartMove {
+                instance: r2,
+                position: [
+                    part[0] + at[0] - pad.position[0],
+                    part[1] + at[1] - pad.position[1],
+                ],
+                rotation_deg: 0.0,
+                layer: crate::model::Layer::Top,
+            }],
+            copper: None,
         },
     )?;
     Ok(p)

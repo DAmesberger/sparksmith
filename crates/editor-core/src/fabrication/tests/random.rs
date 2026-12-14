@@ -121,8 +121,8 @@ fn step(engine: &mut Engine, edit: &Edit, look: Look, tally: &mut Tally) -> Fall
             }
         }
         Edit::Reopen => {
-            let bytes = format::encode(&engine.to_file())?;
-            *engine = Engine::from_file(format::decode(&bytes)?)?;
+            let tree = format::encode_tree(&engine.to_file())?;
+            *engine = Engine::from_file(format::decode_tree(&tree, format::LoadMode::Full)?)?;
         }
         _ => {
             let Some(operation) = edits::operation(engine, edit)? else {
@@ -181,8 +181,8 @@ fn looked(engine: &Engine, seen: &Seen, look: Look) -> Fallible<Vec<Broken>> {
     let mut out = invariants::all(seen, PIXEL)?;
     out.extend(invariants::cached(&Kept::of(engine)?, engine, seen)?);
     if look == Look::Files {
-        let bytes = format::encode(&engine.to_file())?;
-        out.extend(invariants::reopened(seen, engine, &bytes)?);
+        let tree = format::encode_tree(&engine.to_file())?;
+        out.extend(invariants::reopened(seen, engine, &tree)?);
     }
     Ok(out)
 }
@@ -489,7 +489,7 @@ fn a_seed_is_the_same_board_each_time() -> Fallible {
         let made = || -> Fallible<_> {
             let (engine, _) = play(&Case::of(seed), false, &mut Tally::default())?;
             let files = Seen::files(engine.project())?.files;
-            Ok((format::encode(&engine.to_file())?, files))
+            Ok((format::encode_tree(&engine.to_file())?, files))
         };
         // The second run's hash maps have another order.
         assert!(made()? == made()?, "seed {seed}");

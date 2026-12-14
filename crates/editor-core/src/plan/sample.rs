@@ -951,9 +951,10 @@ fn build_flow_problem(
     for (fi, &id) in fixed_ids.iter().enumerate() {
         if let Some(pl) = project.placement_of(id) {
             let (hw, hh) = footprint_half_extents(project, id);
+            let pos = pl.position_mm();
             fixed.push(FlowFixedPart {
                 instance: id,
-                position_mm: [pl.position[0] as f32, pl.position[1] as f32],
+                position_mm: [pos[0] as f32, pos[1] as f32],
                 half_w_mm: hw,
                 half_h_mm: hh,
             });
@@ -1197,13 +1198,9 @@ fn footprint_half_extents(project: &Project, instance: Id) -> (f32, f32) {
 
 fn outline_bounds(outline: &crate::library::Outline) -> Option<Bounds> {
     let mut pts = Vec::with_capacity(outline.segments.len() + 1);
-    pts.push(outline.start);
+    pts.push(outline.start.to_mm_f64());
     for seg in &outline.segments {
-        match *seg {
-            crate::library::Segment::Line { to } | crate::library::Segment::Arc { to, .. } => {
-                pts.push(to);
-            }
-        }
+        pts.push(seg.to().to_mm_f64());
     }
     Bounds::of(pts)
 }
@@ -1563,9 +1560,7 @@ fn legalize_and_score(
         }
         let existing_pl = project.placement_of(id);
         let side = existing_pl.map_or(Layer::Top, |p| p.layer);
-        let rotation = existing_pl.map_or(Angle::ZERO, |p| {
-            Angle::normalized((p.rotation_deg * 1000.0).round() as i64)
-        });
+        let rotation = existing_pl.map_or(Angle::ZERO, |p| p.rotation_mdeg);
         let pos_nm = PointNm::from_mm_f64_rounded([f64::from(xy[0]), f64::from(xy[1])])
             .unwrap_or(PointNm::ORIGIN);
         fp.rough_positions.push(RoughPosition {
@@ -1588,9 +1583,10 @@ fn legalize_and_score(
     plan.placed
         .retain(|p| !is_placement_locked(project, p.instance));
     plan.operations.retain(|op| match op {
-        LayoutCommand::Move { instance, .. } | LayoutCommand::Place { instance, .. } => {
-            !is_placement_locked(project, *instance)
-        }
+        LayoutCommand::Place { instance, .. } => !is_placement_locked(project, *instance),
+        LayoutCommand::MoveParts { moves, .. } => moves
+            .iter()
+            .all(|m| !is_placement_locked(project, m.instance)),
         _ => true,
     });
 
@@ -1608,14 +1604,14 @@ fn legalize_and_score(
             .iter_mut()
             .find(|p| p.instance == placed.instance)
         {
-            existing.position = pt;
-            existing.rotation_deg = placed.rotation.to_degrees_f64();
+            existing.position = placed.position;
+            existing.rotation_mdeg = placed.rotation;
             existing.layer = placed.side;
         } else {
             scratch.placements.push(Placement {
                 instance: placed.instance,
-                position: pt,
-                rotation_deg: placed.rotation.to_degrees_f64(),
+                position: placed.position,
+                rotation_mdeg: placed.rotation,
                 layer: placed.side,
                 locked: false,
                 fill_override: Default::default(),
@@ -1718,7 +1714,11 @@ fn score_candidate_project(
     // Area utilization & mean nearest-neighbor spacing across placed components.
     let bb = candidate.board().bounds();
     let board_area = ((bb.max[0] - bb.min[0]).max(1.0) * (bb.max[1] - bb.min[1]).max(1.0)).max(1.0);
-    let placed_pts: Vec<Point> = candidate.placements.iter().map(|p| p.position).collect();
+    let placed_pts: Vec<Point> = candidate
+        .placements
+        .iter()
+        .map(|p| p.position_mm())
+        .collect();
     let area_utilization = if let Some(pb) = Bounds::of(placed_pts.iter().copied()) {
         let used = (pb.max[0] - pb.min[0]).max(1.0) * (pb.max[1] - pb.min[1]).max(1.0);
         (used / board_area).clamp(0.0, 1.0)
@@ -1908,8 +1908,7 @@ fn count_surface_floorplan_encroachments(project: &Project) -> usize {
         let Some(fp) = LocalPartFootprint::of(project, pl.instance) else {
             continue;
         };
-        let rot = Angle::normalized((pl.rotation_deg * 1000.0).round() as i64);
-        let tr = LocalPartFootprint::pose_transform(pl.position, rot, pl.layer);
+        let tr = LocalPartFootprint::pose_transform(pl.position_mm(), pl.rotation_mdeg, pl.layer);
         let mut rings = Vec::new();
         for (_, local) in &fp.courtyards {
             let ring: Vec<Point> = local.iter().map(|&p| tr.apply(p)).collect();
@@ -2264,19 +2263,21 @@ mod tests {
             .first()
             .ok_or_else(|| Error::Invalid("demo has no placements".into()))?
             .instance;
-        let orig_pos = engine
+        let orig_nm = engine
             .project()
             .placement_of(locked_id)
             .ok_or_else(|| Error::Invalid("missing placement".into()))?
             .position;
-        let orig_nm = PointNm::from_mm_f64_rounded(orig_pos)?;
 
         // Lock the first placed component via the engine command.
         let rev = engine.revision();
         engine.apply(
             rev,
-            Operation::Layout(LayoutCommand::SetPlacementLock {
-                instance: locked_id,
+            Operation::Layout(LayoutCommand::LockObjects {
+                objects: crate::layout::several::Objects {
+                    parts: vec![locked_id],
+                    ..Default::default()
+                },
                 locked: true,
             }),
         )?;
@@ -2307,12 +2308,11 @@ mod tests {
                 .collect();
             let trev = trial.revision();
             trial.apply_all_hosted(trev, ops, crate::Evaluators::default())?;
-            let after_pos = trial
+            let after_nm = trial
                 .project()
                 .placement_of(locked_id)
                 .ok_or_else(|| Error::Invalid("locked placement disappeared".into()))?
                 .position;
-            let after_nm = PointNm::from_mm_f64_rounded(after_pos)?;
             assert_eq!(
                 after_nm, orig_nm,
                 "locked component moved! expected 0 nm delta"

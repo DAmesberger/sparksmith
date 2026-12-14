@@ -225,8 +225,8 @@ fn check_new(project: &Project, d: &PartDimension) -> Result<()> {
     let ids = board_ids(project);
     for r in &d.refs {
         match r {
-            BoardRef::FollowedFace(id) => {
-                let face = followed_face(project, *id).ok_or_else(|| {
+            BoardRef::FollowedFace { link, id } => {
+                let face = followed_face(project, *link, *id).ok_or_else(|| {
                     Error::NotFound(format!(
                         "layout.dimension_reference: no followed face {}",
                         id.0
@@ -311,23 +311,26 @@ pub fn board_ids(project: &Project) -> Option<BTreeSet<SketchRef>> {
     )
 }
 
-fn followed_face(project: &Project, id: FollowedFaceId) -> Option<&FollowedFace> {
+fn followed_face(
+    project: &Project,
+    link: crate::model::AssemblyLinkId,
+    id: FollowedFaceId,
+) -> Option<&FollowedFace> {
     project
-        .assembly_link
-        .as_deref()?
+        .assembly_link(link)?
         .references
         .iter()
         .find(|r| r.id == id)
 }
 
-/// Replace each `BoardRef::FollowedFace(id)` with the board-sketch entity
-/// (`BoardRef::Board(face.sketch)`) that holds its fixed trace, so the sketch
-/// solver constrains parts directly against that fixed geometry.
+/// Replace each `BoardRef::FollowedFace { link, id }` with the board-sketch
+/// entity (`BoardRef::Board(face.sketch)`) that holds its fixed trace, so the
+/// sketch solver constrains parts directly against that fixed geometry.
 fn resolve_followed_faces(project: &Project, d: &PartDimension) -> PartDimension {
     let mut out = d.clone();
     for r in &mut out.refs {
-        if let BoardRef::FollowedFace(id) = r
-            && let Some(face) = followed_face(project, *id)
+        if let BoardRef::FollowedFace { link, id } = r
+            && let Some(face) = followed_face(project, *link, *id)
         {
             *r = BoardRef::Board(face.sketch.clone());
         }
@@ -351,7 +354,7 @@ pub fn reference_status(
                 ReferenceStatus::Lost
             }
         }
-        BoardRef::FollowedFace(id) => match followed_face(project, *id) {
+        BoardRef::FollowedFace { link, id } => match followed_face(project, *link, *id) {
             Some(face) if ids.is_none_or(|ids| ids.contains(&face.sketch)) => face.status,
             _ => ReferenceStatus::Lost,
         },
@@ -421,8 +424,8 @@ pub fn checks(project: &Project) -> Vec<Finding> {
             // or Inexact) is already reported by `interface::assembly_link::checks`
             // as `assembly.reference_lost` / `assembly.reference_inexact` (which
             // blocks publishing rather than fabrication output).
-            if let BoardRef::FollowedFace(id) = r
-                && followed_face(project, *id).is_some()
+            if let BoardRef::FollowedFace { link, id } = r
+                && followed_face(project, *link, *id).is_some()
             {
                 continue;
             }
@@ -439,7 +442,7 @@ pub fn checks(project: &Project) -> Vec<Finding> {
                 BoardRef::Board(_) => {
                     format!("{who} is dimensioned to board geometry that was deleted")
                 }
-                BoardRef::FollowedFace(_) => {
+                BoardRef::FollowedFace { .. } => {
                     format!("{who} is dimensioned to a missing followed face")
                 }
                 BoardRef::Part(f) if !features::target_exists(project, f.target()) => {
@@ -642,14 +645,18 @@ fn pose_of(project: &Project, target: ConstraintTarget) -> Option<(PartPose, boo
         ConstraintTarget::Placement(id) => project.placement_of(id).map(|p| {
             (
                 PartPose {
-                    position: p.position,
-                    rotation_deg: p.rotation_deg,
+                    position: p.position_mm(),
+                    rotation_deg: p.rotation_deg(),
                 },
                 p.layer == crate::model::Layer::Bottom,
             )
         }),
-        ConstraintTarget::Fill(id) => project.fill(id).map(|f| (at(f.outline.start), false)),
-        ConstraintTarget::Keepout(id) => project.keepout(id).map(|k| (at(k.outline.start), false)),
+        ConstraintTarget::Fill(id) => project
+            .fill(id)
+            .map(|f| (at(f.outline.start.to_mm_f64()), false)),
+        ConstraintTarget::Keepout(id) => project
+            .keepout(id)
+            .map(|k| (at(k.outline.start.to_mm_f64()), false)),
     }
 }
 
@@ -691,7 +698,7 @@ fn untouched(before: &Project, after: &Project) -> bool {
     let (a, b) = (&before.library, &after.library);
     before.board_size == after.board_size
         && before.board_shape == after.board_shape
-        && before.assembly_link == after.assembly_link
+        && same(&*before.assembly_links, &*after.assembly_links)
         && same(&*before.part_dimensions, &*after.part_dimensions)
         && same(&*before.placements, &*after.placements)
         && same(&*before.instances, &*after.instances)
@@ -713,7 +720,7 @@ pub fn board_sketch<'a>(
     Ok(match &project.board_shape {
         BoardShape::Sketch(s) => Cow::Borrowed(&**s),
         BoardShape::Rectangle => Cow::Owned(evaluator.rectangle(
-            project.board_size,
+            project.board_size_mm(),
             *crate::rules::OUTLINE_FIT_RANGE_MM.start(),
         )?),
     })
@@ -943,7 +950,7 @@ pub fn put_over_edge(
         .filter(|p| {
             asked
                 .placement_of(p.instance)
-                .is_some_and(|a| !same_position(a.position, p.position))
+                .is_some_and(|a| !same_position(a.position_mm(), p.position_mm()))
         })
         .map(|p| p.instance)
         .collect();
@@ -1007,7 +1014,7 @@ fn put_by(
     found: &[(Option<PartDimension>, Vec<Id>)],
 ) -> Option<PartDimension> {
     let target = ConstraintTarget::Placement(id);
-    let at = asked.placement_of(id)?.position;
+    let at = asked.placement_of(id)?.position_mm();
     let c = component_of(asked, target)?;
     let known = found.iter().filter_map(|(d, _)| d.as_ref());
     known
@@ -1042,8 +1049,8 @@ pub fn flipped(
     let here = project.placement_of(instance)?;
     [0.0, 180.0].into_iter().find_map(|turn| {
         let to = PartPose {
-            position: here.position,
-            rotation_deg: (here.rotation_deg + turn).rem_euclid(360.0),
+            position: here.position_mm(),
+            rotation_deg: (here.rotation_deg() + turn).rem_euclid(360.0),
         };
         let mut moved = project.clone();
         let p = moved
@@ -1054,7 +1061,7 @@ pub fn flipped(
             crate::model::Layer::Top => crate::model::Layer::Bottom,
             crate::model::Layer::Bottom => crate::model::Layer::Top,
         };
-        p.rotation_deg = to.rotation_deg;
+        p.rotation_mdeg = crate::units::Angle::from_degrees_f64_rounded(to.rotation_deg).ok()?;
         let solved = solve_component(project, &moved, &c, &board, evaluator).ok()?;
         let pose = solved.solution.poses.iter().find(|(t, _)| *t == target)?.1;
         same_pose(&pose, &to).then_some(to)
@@ -1070,26 +1077,26 @@ fn place(project: &mut Project, target: ConstraintTarget, pose: &PartPose) -> Re
     }
     match target {
         ConstraintTarget::Placement(id) => {
-            let changed = project.placement_of(id).is_some_and(|p| {
-                p.position != pose.position || p.rotation_deg != pose.rotation_deg
-            });
+            let pos = crate::units::PointNm::from_mm_f64_rounded(pose.position)?;
+            let rot = crate::units::Angle::from_degrees_f64_rounded(pose.rotation_deg)?;
+            let changed = project
+                .placement_of(id)
+                .is_some_and(|p| p.position != pos || p.rotation_mdeg != rot);
             if changed && let Some(p) = project.placements.iter_mut().find(|p| p.instance == id) {
-                p.position = pose.position;
-                p.rotation_deg = pose.rotation_deg;
+                p.position = pos;
+                p.rotation_mdeg = rot;
             }
         }
         ConstraintTarget::Fill(id) => {
-            let changed = project
-                .fill(id)
-                .is_some_and(|f| f.outline.start != pose.position);
+            let pos = crate::units::PointNm::from_mm_f64_rounded(pose.position)?;
+            let changed = project.fill(id).is_some_and(|f| f.outline.start != pos);
             if changed && let Some(f) = project.fills.iter_mut().find(|f| f.id == id) {
                 translate(&mut f.outline, pose.position)?;
             }
         }
         ConstraintTarget::Keepout(id) => {
-            let changed = project
-                .keepout(id)
-                .is_some_and(|k| k.outline.start != pose.position);
+            let pos = crate::units::PointNm::from_mm_f64_rounded(pose.position)?;
+            let changed = project.keepout(id).is_some_and(|k| k.outline.start != pos);
             if changed && let Some(k) = project.keepouts.iter_mut().find(|k| k.id == id) {
                 translate(&mut k.outline, pose.position)?;
             }
@@ -1100,21 +1107,29 @@ fn place(project: &mut Project, target: ConstraintTarget, pose: &PartPose) -> Re
 
 /// Move an outline so it starts at `to`.
 fn translate(outline: &mut Outline, to: Point) -> Result<()> {
-    let d = [to[0] - outline.start[0], to[1] - outline.start[1]];
-    let shift = |p: Point| [p[0] + d[0], p[1] + d[1]];
-    outline.start = to;
+    let start_mm = outline.start.to_mm_f64();
+    let d = [to[0] - start_mm[0], to[1] - start_mm[1]];
+    let shift = |p: crate::units::PointNm| -> Result<crate::units::PointNm> {
+        let pm = p.to_mm_f64();
+        let next = [pm[0] + d[0], pm[1] + d[1]];
+        if !point_valid(next) {
+            return Err(Error::Invalid(
+                "layout.dimension: the dimensions put an outline out of range".into(),
+            ));
+        }
+        crate::units::PointNm::from_mm_f64_rounded(next)
+    };
+    outline.start = crate::units::PointNm::from_mm_f64_rounded(to)?;
     for s in &mut outline.segments {
         match s {
-            Segment::Line { to } | Segment::Arc { to, .. } => *to = shift(*to),
+            Segment::Line { to } => *to = shift(*to)?,
+            Segment::Arc(arc) => {
+                arc.end = shift(arc.end)?;
+                arc.centre = shift(arc.centre)?;
+            }
         }
     }
-    if outline.segments.iter().all(|s| point_valid(s.to())) {
-        Ok(())
-    } else {
-        Err(Error::Invalid(
-            "layout.dimension: the dimensions put an outline out of range".into(),
-        ))
-    }
+    Ok(())
 }
 
 /// The component holding `target`, if a live dimension names it.
@@ -1162,8 +1177,18 @@ pub fn landing(
     let c = component_of(project, target)?;
     let mut moved = project.clone();
     if let Some(p) = moved.placements.iter_mut().find(|p| p.instance == instance) {
-        p.position = to.position;
-        p.rotation_deg = to.rotation_deg;
+        let Ok(pos) = crate::units::PointNm::from_mm_f64_rounded(to.position) else {
+            return Some(Err(Error::Invalid(
+                "layout.dimension: the target position is out of range".into(),
+            )));
+        };
+        let Ok(rot) = crate::units::Angle::from_degrees_f64_rounded(to.rotation_deg) else {
+            return Some(Err(Error::Invalid(
+                "layout.dimension: the target rotation is out of range".into(),
+            )));
+        };
+        p.position = pos;
+        p.rotation_mdeg = rot;
     }
     let solve = || -> Result<PartPose> {
         let board = board_sketch(project, evaluator)?;
@@ -1232,8 +1257,8 @@ pub fn dimensioned_to(project: &Project, any: &[SketchRef]) -> usize {
     held_count(project, |d| {
         d.refs.iter().any(|r| match r {
             BoardRef::Board(k) => any.contains(k),
-            BoardRef::FollowedFace(id) => {
-                followed_face(project, *id).is_some_and(|f| any.contains(&f.sketch))
+            BoardRef::FollowedFace { link, id } => {
+                followed_face(project, *link, *id).is_some_and(|f| any.contains(&f.sketch))
             }
             BoardRef::Part(_) => false,
         })
@@ -1287,9 +1312,8 @@ pub fn held_at(
         }
         let Some(edge) = d.refs.iter().find_map(|r| match r {
             BoardRef::Board(SketchRef::Curve(c)) => edge_name(board, c).map(edge_words),
-            BoardRef::FollowedFace(id) => {
-                followed_face(project, *id).map(|f| format!("the linked design's {}", f.name))
-            }
+            BoardRef::FollowedFace { link, id } => followed_face(project, *link, *id)
+                .map(|f| format!("the linked design's {}", f.name)),
             _ => None,
         }) else {
             continue;
@@ -1346,7 +1370,7 @@ fn reference_words(project: &Project, board: &BoardSketch, r: &BoardRef) -> Stri
             "a mounting hole".into()
         }
         BoardRef::Board(_) => "a board point".into(),
-        BoardRef::FollowedFace(id) => followed_face(project, *id)
+        BoardRef::FollowedFace { link, id } => followed_face(project, *link, *id)
             .map_or_else(|| "the linked design".into(), |f| f.name.clone()),
         BoardRef::Part(f) => {
             let name = target_words(project, f.target());
@@ -1498,7 +1522,9 @@ fn well_formed(d: &PartDimension) -> bool {
         Some(DimValue::Expr(expr)) => expr.valid(),
     };
     let kind = match d.kind {
-        PartRelation::PointAlong { at } => at.is_finite() && (0.0..=1.0).contains(&at),
+        PartRelation::PointAlong { at_ppm } => {
+            at_ppm <= crate::model::dimension::POINT_ALONG_PPM_SCALE
+        }
         PartRelation::Dim(_) | PartRelation::Geom(_) => true,
     };
     value
@@ -1508,9 +1534,8 @@ fn well_formed(d: &PartDimension) -> bool {
 }
 
 fn reference_well_formed(r: &BoardRef) -> bool {
-    let pick = |p: &[f64; 3]| p.iter().all(|v| v.is_finite());
     match r {
-        BoardRef::Board(_) | BoardRef::FollowedFace(_) => true,
+        BoardRef::Board(_) | BoardRef::FollowedFace { .. } => true,
         BoardRef::Part(f) => match f {
             FeatureRef::Origin { .. }
             | FeatureRef::Axis { .. }
@@ -1518,11 +1543,9 @@ fn reference_well_formed(r: &BoardRef) -> bool {
             | FeatureRef::Courtyard { .. } => true,
             FeatureRef::Anchor { name, .. } => name.valid(),
             FeatureRef::Datum { name, .. } => name.as_ref().is_none_or(|n| n.valid()),
-            FeatureRef::Face { face, .. } => {
-                face.body.valid() && face.face.valid() && pick(&face.pick)
-            }
+            FeatureRef::Face { face, .. } => face.body.valid() && face.face.valid(),
             FeatureRef::Edge { edge, .. } | FeatureRef::Vertex { edge, .. } => {
-                edge.body.valid() && edge.edge.valid() && pick(&edge.pick)
+                edge.body.valid() && edge.edge.valid()
             }
         },
     }

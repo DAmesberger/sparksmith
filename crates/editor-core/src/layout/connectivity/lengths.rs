@@ -181,7 +181,7 @@ impl CopperGraph {
         let mut out: BTreeMap<Id, NetLength> = BTreeMap::new();
         for t in &self.tracks {
             let entry = out.entry(t.net).or_default();
-            entry.tracks += distance(t.start, t.end);
+            entry.tracks += distance(t.start_mm(), t.end_mm());
             entry.segments += 1;
         }
         for (index, via) in self.vias.iter().enumerate() {
@@ -348,7 +348,7 @@ impl CopperGraph {
     /// enter it: see the module note.
     fn enter_land(&self, element: usize, local: &HashMap<usize, usize>, view: &mut NetPaths) {
         let centre = match self.element_kind(element) {
-            Some(ElementKind::Via { index }) => self.vias.get(index).map(|v| v.position),
+            Some(ElementKind::Via { index }) => self.vias.get(index).map(|v| v.position_mm()),
             Some(ElementKind::Pad { index }) => self
                 .elements
                 .get(element)
@@ -383,8 +383,10 @@ impl CopperGraph {
                     return None;
                 };
                 let t = self.tracks.get(index)?;
-                let s = station_of(centre, t.start, t.end);
-                let at = point_at(t.start, t.end, s);
+                let start = t.start_mm();
+                let end = t.end_mm();
+                let s = station_of(centre, start, end);
+                let at = point_at(start, end, s);
                 Some((e, s, at, distance(at, centre)))
             })
             .collect();
@@ -396,12 +398,12 @@ impl CopperGraph {
             let Some(t) = track(e) else {
                 continue;
             };
-            let reach = t.width / 2.0 + JOIN_TOLERANCE_MM;
+            let reach = t.width_mm() / 2.0 + JOIN_TOLERANCE_MM;
             let carried_on = entries.iter().any(|&(o, _, _, other)| {
                 o != e
                     && other < nearness - JOIN_TOLERANCE_MM
                     && track(o).is_some_and(|o| {
-                        distance(o.start, at) <= reach || distance(o.end, at) <= reach
+                        distance(o.start_mm(), at) <= reach || distance(o.end_mm(), at) <= reach
                     })
             });
             if carried_on {

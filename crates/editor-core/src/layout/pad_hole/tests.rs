@@ -65,10 +65,11 @@ fn add_track(project: &mut Project, net: Id, start: Point, end: Point) -> Result
     project.tracks.push(Track {
         id,
         net,
-        start,
-        end,
-        width: 0.2,
+        start: pt(start),
+        end: pt(end),
+        width_nm: nm(0.2),
         layer: CopperLayer::Top,
+        teardrop: None,
         locked: false,
     });
     Ok(id)
@@ -79,12 +80,13 @@ fn add_via(project: &mut Project, net: Id, position: Point) -> Result<Id> {
     project.vias.push(Via {
         id,
         net,
-        position,
-        drill: 0.3,
-        diameter: 0.6,
+        position: pt(position),
+        drill_nm: nm(0.3),
+        diameter_nm: nm(0.6),
         span: ViaSpan::Through,
-        tented: true,
+        tenting: crate::model::ViaTenting::Both,
         fill: Default::default(),
+        backdrill: None,
         locked: false,
     });
     Ok(id)
@@ -309,7 +311,7 @@ fn a_pad_hole_keeps_its_spacing_to_other_holes() -> Result<()> {
             a: CopperObject::ViaHole,
             b: CopperObject::NpthHole,
         },
-        value: RuleValue::Length(0.25),
+        value: RuleValue::Length(nm(0.25)),
     });
     assert!(found(&project, "board.pad_hole_spacing").is_empty());
     Ok(())
@@ -435,10 +437,11 @@ fn unplated_pad_hole_reports_same_net_copper_crossing_it() -> Result<()> {
     project.tracks.push(Track {
         id: track_id,
         net,
-        start: centre,
-        end: [centre[0] + 4.0, centre[1]],
-        width: 0.25,
+        start: pt(centre),
+        end: pt([centre[0] + 4.0, centre[1]]),
+        width_nm: nm(0.25),
         layer: CopperLayer::Top,
+        teardrop: None,
         locked: false,
     });
     let findings = found(&project, "board.pad_hole_clearance");

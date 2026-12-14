@@ -789,13 +789,15 @@ pub fn check_resolved(
 pub(super) fn collect_unit_copper_boxes(project: &Project) -> Vec<Bounds> {
     let mut out = Vec::new();
     for t in &project.tracks {
-        let r = t.width * 0.5;
-        let b = Bounds::point(t.start).including(t.end).inflated(r);
+        let r = t.width_mm() * 0.5;
+        let b = Bounds::point(t.start_mm())
+            .including(t.end_mm())
+            .inflated(r);
         out.push(b);
     }
     for v in &project.vias {
-        let r = v.diameter * 0.5;
-        out.push(Bounds::point(v.position).inflated(r));
+        let r = v.diameter_mm() * 0.5;
+        out.push(Bounds::point(v.position_mm()).inflated(r));
     }
     for pad in layout::placed_pads(project) {
         if let Some(shape) = pad.pad.shape.grown(0.0, crate::library::CHECK_CHORD_MM) {
@@ -810,7 +812,7 @@ pub(super) fn collect_unit_copper_boxes(project: &Project) -> Vec<Bounds> {
     for fill in &project.fills {
         if let Some(computed) = &fill.computed {
             for region in &computed.regions {
-                if let Some(b) = Bounds::of(region.outer.iter().copied()) {
+                if let Some(b) = Bounds::of(region.outer.iter().map(|p| p.to_mm_f64())) {
                     out.push(b);
                 }
             }

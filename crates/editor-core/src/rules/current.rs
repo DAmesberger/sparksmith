@@ -16,7 +16,8 @@ pub struct CurrentTable {
 #[serde(deny_unknown_fields)]
 pub struct CurrentPoint {
     pub rise_c: f64,
-    pub area_mm2: f64,
+    /// Cross-sectional copper area in square micrometres (1 mm² = 1_000_000 µm²).
+    pub area_um2: u64,
     pub amperes: f64,
 }
 
@@ -44,6 +45,7 @@ impl CurrentRule {
         self.table.as_ref()?.capacity(self.rise_c?, area_mm2)
     }
 }
+
 impl CurrentTable {
     pub fn validate(&self) -> Result<()> {
         let positive = |v: f64| v.is_finite() && v > 0.0;
@@ -61,7 +63,7 @@ impl CurrentTable {
             ));
         }
         for p in &self.rows {
-            if ![p.rise_c, p.area_mm2, p.amperes].into_iter().all(positive) {
+            if !positive(p.rise_c) || p.area_um2 == 0 || !positive(p.amperes) {
                 return Err(Error::Invalid(
                     "A current table needs positive finite values.".into(),
                 ));
@@ -71,11 +73,11 @@ impl CurrentTable {
         sorted.sort_by(|a, b| {
             a.rise_c
                 .total_cmp(&b.rise_c)
-                .then(a.area_mm2.total_cmp(&b.area_mm2))
+                .then(a.area_um2.cmp(&b.area_um2))
         });
         if sorted.windows(2).any(|w| {
             w[0].rise_c == w[1].rise_c
-                && (w[0].area_mm2 == w[1].area_mm2 || w[0].amperes > w[1].amperes)
+                && (w[0].area_um2 == w[1].area_um2 || w[0].amperes > w[1].amperes)
         }) {
             return Err(Error::Invalid("At each temperature rise, areas must be distinct and current must increase or stay constant.".into()));
         }
@@ -85,10 +87,14 @@ impl CurrentTable {
     /// Use the highest tabulated cross section no larger than the bridge
     /// at the chosen rise. Never interpolate or extrapolate a current.
     pub fn capacity(&self, rise: f64, area_mm2: f64) -> Option<f64> {
+        if !area_mm2.is_finite() || area_mm2 < 0.0 {
+            return None;
+        }
+        let area_um2 = (area_mm2 * 1_000_000.0).floor() as u64;
         self.rows
             .iter()
-            .filter(|p| p.rise_c == rise && p.area_mm2 <= area_mm2)
-            .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
+            .filter(|p| p.rise_c == rise && p.area_um2 <= area_um2)
+            .max_by_key(|p| p.area_um2)
             .map(|p| p.amperes)
     }
 }
@@ -110,12 +116,12 @@ mod tests {
             rows: vec![
                 CurrentPoint {
                     rise_c: 7.0,
-                    area_mm2: 0.1,
+                    area_um2: 100_000,
                     amperes: 0.5,
                 },
                 CurrentPoint {
                     rise_c: 7.0,
-                    area_mm2: 0.2,
+                    area_um2: 200_000,
                     amperes: 0.8,
                 },
             ],

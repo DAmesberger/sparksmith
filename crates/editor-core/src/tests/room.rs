@@ -3,7 +3,7 @@
 //! and history as they were, and every state the engine accepts measures
 //! within the limit as its first save writes it.
 use crate::format::room::{Room, check_saveable};
-use crate::format::{EditorFile, container_document_len};
+use crate::format::{EditorFile, tree_document_len};
 use crate::model::SheetItem;
 use crate::schematic::SchematicCommand;
 use crate::{Engine, Evaluators, Operation, Result};
@@ -27,7 +27,7 @@ fn note(text: &str) -> Result<Operation> {
 fn saved_len(engine: &Engine) -> Result<usize> {
     let mut file = engine.to_file();
     file.project.production.project_id = Some("00000000-0000-4000-8000-000000000000".into());
-    container_document_len(&file, usize::MAX)
+    tree_document_len(&file, usize::MAX)
 }
 
 /// An engine whose room ends `spare` bytes past its document.

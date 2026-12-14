@@ -131,7 +131,7 @@ fn a_shove_does_not_move_a_via_a_track_runs_through() -> Fallible {
     let plan = run(&p, &push);
     assert!(plan.moved_vias.is_empty(), "{plan:?}");
     commit(&mut p, &plan)?;
-    assert_eq!(p.via(v).map(|v| v.position), Some(at));
+    assert_eq!(p.via(v).map(|v| v.position_mm()), Some(at));
     assert!(one_island(&p, &[ending, through], &[v]), "nothing detached");
     Ok(())
 }

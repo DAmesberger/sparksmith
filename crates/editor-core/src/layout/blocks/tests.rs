@@ -42,11 +42,14 @@ fn refused(engine: &mut Engine, command: impl Into<Operation>) -> Fallible<Strin
 }
 
 fn mv(instance: Id, position: Point) -> L {
-    L::Move {
-        instance,
-        position,
-        rotation_deg: 0.0,
-        layer: Layer::Top,
+    L::MoveParts {
+        moves: vec![PartMove {
+            instance,
+            position,
+            rotation_deg: 0.0,
+            layer: Layer::Top,
+        }],
+        copper: None,
     }
 }
 
@@ -120,7 +123,7 @@ fn move_block(id: Id, by: Point, turn_deg: f64, flip: bool) -> B {
 }
 
 fn near(a: Point, b: Point) -> bool {
-    (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9
+    (a[0] - b[0]).abs() < 2e-6 && (a[1] - b[1]).abs() < 2e-6
 }
 
 fn at(engine: &Engine, id: Id) -> Fallible<Placement> {
@@ -245,7 +248,14 @@ fn a_block_is_made_named_changed_and_deleted_in_one_step_each() -> Fallible {
 #[test]
 fn blocks_are_saved_and_reopened() -> Fallible {
     let (mut engine, r1, r2) = pair()?;
-    assert!(!String::from_utf8_lossy(&format::encode(&engine.to_file())?).contains("\"blocks\""));
+    let empty_tree = format::encode_tree(&engine.to_file())?;
+    let empty_blocks = std::str::from_utf8(
+        empty_tree
+            .get("boards/main/blocks.jsonl")
+            .ok_or("missing blocks.jsonl")?
+            .as_slice(),
+    )?;
+    assert_eq!(empty_blocks.lines().count(), 1, "{empty_blocks}");
     let first = block(&mut engine, &[r1], None)?;
     block(&mut engine, &[r2], None)?;
     run(&mut engine, B::Delete { ids: vec![first] })?;
@@ -265,10 +275,10 @@ fn blocks_are_saved_and_reopened() -> Fallible {
             locked: true,
         },
     )?;
-    let bytes = format::encode(&engine.to_file())?;
-    let opened = Engine::from_file(format::decode(&bytes)?)?;
+    let tree = format::encode_tree(&engine.to_file())?;
+    let opened = Engine::from_file(format::decode_tree(&tree, format::LoadMode::Full)?)?;
     assert_eq!(opened.project().blocks, engine.project().blocks);
-    assert_eq!(format::encode(&opened.to_file())?, bytes);
+    assert_eq!(format::encode_tree(&opened.to_file())?, tree);
     Ok(())
 }
 
@@ -355,10 +365,10 @@ fn a_block_moves_turns_and_flips_as_one() -> Fallible {
     let id = block(&mut engine, &[r1, r2], None)?;
     let before = engine.project().clone();
     run(&mut engine, move_block(id, [2.0, 3.0], 0.0, false))?;
-    assert!(near(at(&engine, r1)?.position, [12.0, 13.0]));
-    assert!(near(at(&engine, r2)?.position, [27.0, 13.0]));
+    assert!(near(at(&engine, r1)?.position_mm(), [12.0, 13.0]));
+    assert!(near(at(&engine, r2)?.position_mm(), [27.0, 13.0]));
     let track = engine.project().tracks.first().ok_or("no track")?;
-    assert!(near(track.start, [13.2, 13.0]) && near(track.end, [25.8, 13.0]));
+    assert!(near(track.start_mm(), [13.2, 13.0]) && near(track.end_mm(), [25.8, 13.0]));
     assert!(engine.rerouted().is_empty());
     engine.undo()?;
     assert_eq!(engine.project(), &before, "one undo step");
@@ -366,25 +376,25 @@ fn a_block_moves_turns_and_flips_as_one() -> Fallible {
     // A quarter turn takes the track between the parts round with them.
     run(&mut engine, move_block(id, [0.0, 0.0], 90.0, false))?;
     let (a, b) = (at(&engine, r1)?, at(&engine, r2)?);
-    assert!(near(a.position, [17.5, 2.5]) && near(b.position, [17.5, 17.5]));
-    assert_eq!((a.rotation_deg, b.rotation_deg), (90.0, 90.0));
+    assert!(near(a.position_mm(), [17.5, 2.5]) && near(b.position_mm(), [17.5, 17.5]));
+    assert_eq!((a.rotation_deg(), b.rotation_deg()), (90.0, 90.0));
     let track = engine.project().tracks.first().ok_or("no track")?;
     assert!(
-        near(track.start, [17.5, 3.7]) && near(track.end, [17.5, 16.3]),
+        near(track.start_mm(), [17.5, 3.7]) && near(track.end_mm(), [17.5, 16.3]),
         "{track:?}"
     );
     assert!(engine.rerouted().is_empty(), "{:?}", engine.rerouted());
     for _ in 0..3 {
         run(&mut engine, move_block(id, [0.0, 0.0], 90.0, false))?;
     }
-    assert!(near(at(&engine, r1)?.position, [10.0, 10.0]));
-    assert_eq!(at(&engine, r1)?.rotation_deg, 0.0);
+    assert!(near(at(&engine, r1)?.position_mm(), [10.0, 10.0]));
+    assert_eq!(at(&engine, r1)?.rotation_deg(), 0.0);
 
     // Over to the other side, left to right: the connection whose track
     // stays on the top is named.
     run(&mut engine, move_block(id, [0.0, 0.0], 0.0, true))?;
     let (a, b) = (at(&engine, r1)?, at(&engine, r2)?);
-    assert!(near(a.position, [25.0, 10.0]) && near(b.position, [10.0, 10.0]));
+    assert!(near(a.position_mm(), [25.0, 10.0]) && near(b.position_mm(), [10.0, 10.0]));
     assert_eq!((a.layer, b.layer), (Layer::Bottom, Layer::Bottom));
     assert_eq!(
         engine.rerouted().unrouted.len(),
@@ -394,8 +404,8 @@ fn a_block_moves_turns_and_flips_as_one() -> Fallible {
     );
     run(&mut engine, move_block(id, [0.0, 0.0], 0.0, true))?;
     let a = at(&engine, r1)?;
-    assert!(near(a.position, [10.0, 10.0]) && a.layer == Layer::Top);
-    assert_eq!(a.rotation_deg, 0.0);
+    assert!(near(a.position_mm(), [10.0, 10.0]) && a.layer == Layer::Top);
+    assert_eq!(a.rotation_deg(), 0.0);
     Ok(())
 }
 
@@ -406,11 +416,14 @@ fn a_flipped_block_is_its_mirror_image() -> Fallible {
     let (mut engine, r1, r2) = pair()?;
     run(
         &mut engine,
-        L::Move {
-            instance: r2,
-            position: [25.0, 14.0],
-            rotation_deg: 30.0,
-            layer: Layer::Bottom,
+        L::MoveParts {
+            moves: vec![PartMove {
+                instance: r2,
+                position: [25.0, 14.0],
+                rotation_deg: 30.0,
+                layer: Layer::Bottom,
+            }],
+            copper: None,
         },
     )?;
     let id = block(&mut engine, &[r1, r2], None)?;
@@ -515,8 +528,11 @@ fn locks_refuse_and_are_named() -> Fallible {
     )?;
     run(
         &mut engine,
-        L::SetPlacementLock {
-            instance: r2,
+        L::LockObjects {
+            objects: crate::layout::several::Objects {
+                parts: vec![r2],
+                ..Default::default()
+            },
             locked: true,
         },
     )?;
@@ -567,7 +583,7 @@ fn a_part_not_on_the_board_stays_where_it_is() -> Fallible {
     let r3 = third(&mut engine)?;
     let id = block(&mut engine, &[r1, r3], None)?;
     run(&mut engine, move_block(id, [1.0, 0.0], 0.0, false))?;
-    assert!(near(at(&engine, r1)?.position, [11.0, 10.0]));
+    assert!(near(at(&engine, r1)?.position_mm(), [11.0, 10.0]));
     assert!(engine.project().placement_of(r3).is_none());
     run(
         &mut engine,
@@ -771,8 +787,7 @@ fn complex_outline_round_trips_and_transforms_under_board_move() -> Fallible {
     assert!((brd[0].1[3][1] - 18.0).abs() < 1e-6);
 
     // Round-trip through file format preserves exact integer-nm vertices.
-    let bytes = format::encode(&engine.to_file())?;
-    let reopened = Engine::from_file(format::decode(&bytes)?)?;
+    let reopened = Engine::from_file(format::roundtrip_tree(&engine.to_file())?)?;
     assert_eq!(reopened.project().blocks, engine.project().blocks);
 
     // `block.board_move` translates & rotates 90° CCW & flips the L-shaped outline!
@@ -937,8 +952,9 @@ fn capture_blueprint_captures_internal_copper_and_excludes_external_tracks() -> 
                 drill: 0.3,
                 diameter: 0.6,
                 span: crate::model::ViaSpan::Through,
-                tented: false,
+                tenting: crate::model::ViaTenting::None,
                 fill: crate::model::ViaFill::None,
+                backdrill: None,
             },
         }),
     )?;
@@ -1135,8 +1151,9 @@ fn instance_schematic_and_auto_sync_copies_internal_copper_to_rotated_flipped_in
                 drill: 0.3,
                 diameter: 0.6,
                 span: crate::model::ViaSpan::Through,
-                tented: false,
+                tenting: crate::model::ViaTenting::None,
                 fill: crate::model::ViaFill::None,
+                backdrill: None,
             },
         }),
     )?;
@@ -1168,17 +1185,10 @@ fn instance_schematic_and_auto_sync_copies_internal_copper_to_rotated_flipped_in
     // In Instance 1, r2 was at (+6, 0) from r1. Rotated 90° CCW around r1_copy=(36, 24)
     // and mirrored along Y (Bottom): local (+6, 0) -> mirror (+6, 0) -> rot90 (0, +6) -> (36, 30)!
     let r2_pl = at(&engine, r2_copy)?;
+    let r2_pos = r2_pl.position_mm();
     assert_eq!(r2_pl.layer, Layer::Bottom);
-    assert!(
-        (r2_pl.position[0] - 36.0).abs() < 0.05,
-        "x={}",
-        r2_pl.position[0]
-    );
-    assert!(
-        (r2_pl.position[1] - 30.0).abs() < 0.05,
-        "y={}",
-        r2_pl.position[1]
-    );
+    assert!((r2_pos[0] - 36.0).abs() < 0.05, "x={}", r2_pos[0]);
+    assert!((r2_pos[1] - 30.0).abs() < 0.05, "y={}", r2_pos[1]);
 
     // Verify Instance 2 got its internal track remapped to `net2` on `CopperLayer::Bottom`
     // (mirrored!) and its internal via on `net2`, with NO copy of the exiting track!
@@ -1194,7 +1204,7 @@ fn instance_schematic_and_auto_sync_copies_internal_copper_to_rotated_flipped_in
         "expected 1 internal track on net2: {inst2_tracks:?}"
     );
     assert_eq!(inst2_tracks[0].layer, CopperLayer::Bottom);
-    assert!((inst2_tracks[0].width - 0.4).abs() < 1e-4);
+    assert!((inst2_tracks[0].width_mm() - 0.4).abs() < 1e-4);
 
     let inst2_vias: Vec<_> = engine
         .project()
@@ -1268,9 +1278,9 @@ fn block_arrange_packs_members_tightly_without_overlap() -> Fallible {
     let ops: Vec<Operation> = plan.operations.into_iter().map(Operation::Layout).collect();
     engine.apply_all_hosted(rev, ops, crate::Evaluators::default())?;
 
-    let p1 = at(&engine, r1)?.position;
-    let p2 = at(&engine, r2)?.position;
-    let p3 = at(&engine, r3)?.position;
+    let p1 = at(&engine, r1)?.position_mm();
+    let p2 = at(&engine, r2)?.position_mm();
+    let p3 = at(&engine, r3)?.position_mm();
     assert!(
         crate::geometry::distance(p1, p2) < 8.0,
         "prox-constrained member should be packed tightly near anchor: p1={p1:?}, p2={p2:?}"
@@ -1641,7 +1651,7 @@ fn capture_blueprint_without_outline_captures_wide_pours_and_stitching_vias() ->
                     name: name.into(),
                     net: Some(net),
                     layer: CopperLayer::Top,
-                    outline,
+                    outline: outline?,
                     region: FillRegion::Drawn,
                     settings: FillSettings::default(),
                     priority: 0,
@@ -1670,8 +1680,9 @@ fn capture_blueprint_without_outline_captures_wide_pours_and_stitching_vias() ->
                     drill: 0.3,
                     diameter: 0.6,
                     span: crate::model::ViaSpan::Through,
-                    tented: false,
+                    tenting: crate::model::ViaTenting::None,
                     fill: crate::model::ViaFill::None,
+                    backdrill: None,
                 },
             }),
         )?;
@@ -1718,11 +1729,14 @@ fn capture_blueprint_without_outline_captures_wide_pours_and_stitching_vias() ->
 
 fn place(engine: &mut Engine, instance: Id, position: Point, rot: f64, layer: Layer) -> Fallible {
     let command = if engine.project().placement_of(instance).is_some() {
-        L::Move {
-            instance,
-            position,
-            rotation_deg: rot,
-            layer,
+        L::MoveParts {
+            moves: vec![PartMove {
+                instance,
+                position,
+                rotation_deg: rot,
+                layer,
+            }],
+            copper: None,
         }
     } else {
         L::Place {
@@ -1738,17 +1752,17 @@ fn place(engine: &mut Engine, instance: Id, position: Point, rot: f64, layer: La
 
 fn assert_pose(engine: &Engine, id: Id, position: Point, rot: f64, layer: Layer) -> Fallible {
     let p = at(engine, id)?;
+    let pos = p.position_mm();
     assert!(
-        (p.position[0] - position[0]).abs() < 1e-6 && (p.position[1] - position[1]).abs() < 1e-6,
-        "{} at {:?}, expected {position:?}",
+        (pos[0] - position[0]).abs() < 1e-6 && (pos[1] - position[1]).abs() < 1e-6,
+        "{} at {pos:?}, expected {position:?}",
         outline::part_name(engine.project(), id),
-        p.position
     );
     assert!(
-        (p.rotation_deg.rem_euclid(360.0) - rot).abs() < 1e-6,
+        (p.rotation_deg().rem_euclid(360.0) - rot).abs() < 1e-6,
         "{} turned {}, expected {rot}",
         outline::part_name(engine.project(), id),
-        p.rotation_deg
+        p.rotation_deg()
     );
     assert_eq!(
         p.layer,
@@ -1824,9 +1838,9 @@ fn linked_instance(engine: &mut Engine) -> Fallible<Linked> {
         .ok_or("no anchor")?;
     let anchor = *t.slot_bindings.get(&anchor_slot).ok_or("anchor slot")?;
     let others: Vec<Id> = [r1, r2, r3].into_iter().filter(|&r| r != anchor).collect();
-    let a = at(engine, anchor)?.position;
+    let a = at(engine, anchor)?.position_mm();
     let offset = |engine: &Engine, r: Id| -> Fallible<Point> {
-        let p = at(engine, r)?.position;
+        let p = at(engine, r)?.position_mm();
         Ok([p[0] - a[0], p[1] - a[1]])
     };
     let offsets = [offset(engine, others[0])?, offset(engine, others[1])?];
@@ -1900,7 +1914,7 @@ fn apply_blueprint_on_a_linked_instance_keeps_its_side_and_turn() -> Fallible {
         &mut engine,
         move_block(l.instance, [3.0, -4.0], 90.0, false),
     )?;
-    let a2 = at(&engine, l.anchor)?.position;
+    let a2 = at(&engine, l.anchor)?.position_mm();
     assert_pose(&engine, l.anchor, a2, 180.0, Layer::Bottom)?;
     let turned = |o: Point| [a2[0] - o[1], a2[1] + o[0]];
     let (b2, c2) = (turned(ob), turned(oc));
@@ -1955,9 +1969,27 @@ fn apply_blueprint_on_a_flipped_linked_instance_keeps_it_flipped() -> Fallible {
             apply_routes: true,
         },
     )?;
-    assert_pose(&engine, l.anchor, pa.position, pa.rotation_deg, Layer::Top)?;
-    assert_pose(&engine, b, pb.position, pb.rotation_deg, Layer::Bottom)?;
-    assert_pose(&engine, c, pc.position, pc.rotation_deg, Layer::Bottom)?;
+    assert_pose(
+        &engine,
+        l.anchor,
+        pa.position_mm(),
+        pa.rotation_deg(),
+        Layer::Top,
+    )?;
+    assert_pose(
+        &engine,
+        b,
+        pb.position_mm(),
+        pb.rotation_deg(),
+        Layer::Bottom,
+    )?;
+    assert_pose(
+        &engine,
+        c,
+        pc.position_mm(),
+        pc.rotation_deg(),
+        Layer::Bottom,
+    )?;
     Ok(())
 }
 

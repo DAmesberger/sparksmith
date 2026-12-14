@@ -2,10 +2,19 @@ use super::*;
 use crate::layout::CopperGraph;
 use crate::layout::LayoutCommand;
 use crate::model::{Stackup, Track};
+use crate::tests::support::{nm, pt};
 use crate::{Engine, Operation, Outcome};
 
 fn layout(engine: &mut Engine, command: LayoutCommand) -> Result<Outcome> {
     engine.apply(engine.revision(), Operation::Layout(command))
+}
+
+fn set_stackup(stackup: Stackup) -> LayoutCommand {
+    LayoutCommand::EditStackup(crate::layout::restack::StackupEdit {
+        stackup,
+        moves: Vec::new(),
+        removed: Vec::new(),
+    })
 }
 
 #[test]
@@ -21,7 +30,10 @@ fn a_via_is_added_moved_tented_and_deleted_as_a_document_object() -> Result<()> 
     else {
         return Err(Error::Invalid("no via outcome".into()));
     };
-    assert_eq!(engine.project().via(via).map(|v| v.tented), Some(true));
+    assert_eq!(
+        engine.project().via(via).map(|v| v.tenting),
+        Some(ViaTenting::Both)
+    );
     layout(
         &mut engine,
         LayoutCommand::MoveVia {
@@ -31,17 +43,30 @@ fn a_via_is_added_moved_tented_and_deleted_as_a_document_object() -> Result<()> 
     )?;
     layout(
         &mut engine,
-        LayoutCommand::SetViaTented {
-            id: via,
-            tented: false,
+        LayoutCommand::ViaEdit {
+            ids: vec![via],
+            drill_nm: None,
+            diameter_nm: None,
+            span: None,
+            tenting: Some(ViaTenting::None),
+            fill: None,
+            backdrill: None,
         },
     )?;
     let moved = engine.project().via(via).cloned();
     assert_eq!(
-        moved.map(|v| (v.position, v.tented)),
-        Some(([21.0, 20.0], false))
+        moved.map(|v| (v.position_mm(), v.tenting)),
+        Some(([21.0, 20.0], ViaTenting::None))
     );
-    layout(&mut engine, LayoutCommand::DeleteVia { id: via })?;
+    layout(
+        &mut engine,
+        LayoutCommand::DeleteObjects {
+            objects: crate::layout::several::Objects {
+                vias: vec![via],
+                ..Default::default()
+            },
+        },
+    )?;
     assert!(engine.project().vias.is_empty());
     Ok(())
 }
@@ -55,9 +80,9 @@ fn invalid_vias_leave_the_document_unchanged() -> Result<()> {
     let mut drill = ViaRequest::fixture(net, [20.0, 20.0]);
     drill.drill = drill.diameter;
     let mut blind = ViaRequest::fixture(net, [20.0, 20.0]);
-    blind.span = ViaSpan::Between {
-        from: CopperLayer::Top,
-        to: CopperLayer::Inner(1),
+    blind.span = ViaSpan::Blind {
+        start_layer: CopperLayer::Top,
+        end_layer: CopperLayer::Inner(1),
     };
     for via in [
         outside,
@@ -85,11 +110,11 @@ fn the_stackup_is_set_and_checked_and_names_its_layers() -> Result<()> {
             CopperLayer::Bottom
         ]
     );
-    layout(&mut engine, LayoutCommand::SetStackup(four.clone()))?;
+    layout(&mut engine, set_stackup(four.clone()))?;
     assert_eq!(engine.project().stackup, four);
     let mut three = four.clone();
     three.copper.pop();
-    assert!(layout(&mut engine, LayoutCommand::SetStackup(three)).is_err());
+    assert!(layout(&mut engine, set_stackup(three)).is_err());
     assert_eq!(engine.project().stackup, four);
     Ok(())
 }
@@ -329,7 +354,7 @@ fn via_checks_report_ring_drill_and_hole_spacing() -> Result<()> {
 fn a_stackup_change_cannot_drop_a_used_layer() -> Result<()> {
     let mut engine = Engine::demo()?;
     let net = shared(&engine)?;
-    layout(&mut engine, LayoutCommand::SetStackup(Stackup::preset(4)?))?;
+    layout(&mut engine, set_stackup(Stackup::preset(4)?))?;
     layout(
         &mut engine,
         LayoutCommand::Route {
@@ -343,15 +368,23 @@ fn a_stackup_change_cannot_drop_a_used_layer() -> Result<()> {
         },
     )?;
     let before = engine.project().clone();
-    let refused = layout(&mut engine, LayoutCommand::SetStackup(Stackup::default()));
+    let refused = layout(&mut engine, set_stackup(Stackup::default()));
     assert!(
         matches!(&refused, Err(Error::Conflict(m)) if m.contains("Inner 2")),
         "{refused:?}"
     );
     assert_eq!(engine.project(), &before);
     let track = before.tracks[0].id;
-    layout(&mut engine, LayoutCommand::DeleteTrack { id: track })?;
-    layout(&mut engine, LayoutCommand::SetStackup(Stackup::default()))?;
+    layout(
+        &mut engine,
+        LayoutCommand::DeleteObjects {
+            objects: crate::layout::several::Objects {
+                tracks: vec![track],
+                ..Default::default()
+            },
+        },
+    )?;
+    layout(&mut engine, set_stackup(Stackup::default()))?;
     assert_eq!(engine.project().stackup, Stackup::default());
     Ok(())
 }
@@ -368,18 +401,21 @@ fn the_board_cannot_shrink_past_a_via() -> Result<()> {
     )?;
     let before = engine.project().clone();
     assert!(
-        layout(
-            &mut engine,
-            LayoutCommand::SetBoardSize { size: [40.0, 40.0] }
-        )
-        .is_err()
+        engine
+            .apply(
+                engine.revision(),
+                Operation::Board(crate::layout::outline::BoardCommand::SetRectangle {
+                    size: [40.0, 40.0],
+                }),
+            )
+            .is_err()
     );
     assert_eq!(engine.project(), &before);
-    layout(
-        &mut engine,
-        LayoutCommand::SetBoardSize { size: [55.0, 35.0] },
+    engine.apply(
+        engine.revision(),
+        Operation::Board(crate::layout::outline::BoardCommand::SetRectangle { size: [55.0, 35.0] }),
     )?;
-    assert_eq!(engine.project().board_size, [55.0, 35.0]);
+    assert_eq!(engine.project().board_size_mm(), [55.0, 35.0]);
     Ok(())
 }
 
@@ -497,11 +533,11 @@ pub(crate) fn via_board(count: usize, tracks: usize) -> Result<Project> {
     let nets = [project.nets[0].id, project.nets[1].id];
     let columns = 100usize;
     let rows = count.div_ceil(columns);
-    let [width, depth] = project.board_size;
-    project.board_size = [
+    let [width, depth] = project.board_size_mm();
+    project.board_size = pt([
         width.max(columns as f64 * 1.27 + 6.0),
         depth + rows as f64 * 1.27 + 4.0,
-    ];
+    ]);
     let mut wanted = tracks.saturating_sub(project.tracks.len());
     for k in 0..count {
         let position = [
@@ -513,12 +549,17 @@ pub(crate) fn via_board(count: usize, tracks: usize) -> Result<Project> {
         project.vias.push(Via {
             id,
             net,
-            position,
-            drill: 0.3,
-            diameter: 0.6,
+            position: pt(position),
+            drill_nm: nm(0.3),
+            diameter_nm: nm(0.6),
             span: ViaSpan::Through,
-            tented: k % 2 == 0,
+            tenting: if k % 2 == 0 {
+                ViaTenting::Both
+            } else {
+                ViaTenting::None
+            },
             fill: Default::default(),
+            backdrill: None,
             locked: false,
         });
         if wanted > 0 && k % 2 == 0 {
@@ -527,10 +568,11 @@ pub(crate) fn via_board(count: usize, tracks: usize) -> Result<Project> {
             project.tracks.push(Track {
                 id,
                 net,
-                start: position,
-                end: [position[0] + 1.27, position[1]],
-                width: 0.15,
+                start: pt(position),
+                end: pt([position[0] + 1.27, position[1]]),
+                width_nm: nm(0.15),
                 layer: CopperLayer::Inner(1 + u8::from(k % 4 == 0)),
+                teardrop: None,
                 locked: false,
             });
         }
@@ -612,7 +654,8 @@ fn ten_thousand_vias_are_all_checked_within_a_budget() -> Result<()> {
     if let Some([a, b]) = project.vias.get_mut(n - 2..) {
         a.net = nets[0];
         b.net = nets[1];
-        b.position = [a.position[0] + 0.5, a.position[1]];
+        let [ax, ay] = a.position_mm();
+        b.position = pt([ax + 0.5, ay]);
     }
     let (first, last) = (project.vias[n - 2].id, project.vias[n - 1].id);
     let engine = engine_for(project)?;
@@ -696,7 +739,7 @@ fn ten_thousand_vias_are_all_checked_within_a_budget() -> Result<()> {
     // The board's own vias come after the showcase's.
     let base = engine.project().vias.len() - 10_000;
     let vias = &engine.project().vias;
-    let (via, onto) = (vias[base].id, vias[base + 2].position);
+    let (via, onto) = (vias[base].id, vias[base + 2].position_mm());
     let start = Instant::now();
     layout(
         &mut engine,
@@ -704,6 +747,7 @@ fn ten_thousand_vias_are_all_checked_within_a_budget() -> Result<()> {
             id: track,
             width: Some(0.2),
             layer: None,
+            teardrop: None,
         },
     )?;
     let refused = layout(
@@ -942,12 +986,12 @@ fn a_moved_via_is_refused_as_against_every_object() -> Result<()> {
         .first()
         .map(|v| v.id)
         .ok_or(Error::NotFound("via".into()))?;
-    let [w, h] = project.board_size;
+    let [w, h] = project.board_size_mm();
     let (mut refused, mut clear) = (0, 0);
     for k in 0..300u32 {
         let (x, y) = (f64::from(k % 20) / 20.0, f64::from(k / 20) / 15.0);
         if let Some(via) = project.vias.iter_mut().find(|v| v.id == id) {
-            via.position = [1.0 + x * (w - 2.0), 1.0 + y * (h - 2.0)];
+            via.position = pt([1.0 + x * (w - 2.0), 1.0 + y * (h - 2.0)]);
             via.net = nets[k as usize % nets.len()];
         }
         let near = clearance_of(&project, id, false).map_err(|e| e.to_string());
@@ -1005,13 +1049,21 @@ fn a_moved_via_takes_its_tracks_or_is_refused() -> Result<()> {
             position: to,
         },
     )?;
-    let ends: Vec<Point> = engine.project().tracks.iter().map(|t| t.start).collect();
+    let ends: Vec<Point> = engine
+        .project()
+        .tracks
+        .iter()
+        .map(Track::start_mm)
+        .collect();
     assert_eq!(ends, [to, to], "both tracks followed");
     let track = engine.project().tracks[0].id;
     layout(
         &mut engine,
-        LayoutCommand::SetTrackLock {
-            id: track,
+        LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                tracks: vec![track],
+                ..Default::default()
+            },
             locked: true,
         },
     )?;
@@ -1117,7 +1169,7 @@ fn route_layer_change_enforces_max_vias_and_board_bounds() -> Result<()> {
             class: None,
         }),
     )?;
-    let off_board = [engine.project().board_size[0] + 5.0, 15.0];
+    let off_board = [engine.project().board_size_mm()[0] + 5.0, 15.0];
     let refused = layout(
         &mut engine,
         LayoutCommand::RouteLayerChange {
@@ -1144,28 +1196,28 @@ fn route_layer_change_enforces_max_vias_and_board_bounds() -> Result<()> {
 
 #[test]
 fn via_span_serde_backwards_compatibility_and_hdi_variants() -> Result<()> {
-    // 1. Legacy JSON without `span` deserializes to `ViaSpan::Through`.
+    // 1. JSON without `span` deserializes to `ViaSpan::Through`.
     let legacy_no_span = r#"{
         "id": 7,
         "net": 1,
-        "position": [10.0, 20.0],
-        "drill": 0.3,
-        "diameter": 0.6,
-        "tented": true,
+        "position": {"x_nm": 10000000, "y_nm": 20000000},
+        "drill_nm": 300000,
+        "diameter_nm": 600000,
+        "tenting": "both",
         "locked": false
     }"#;
     let v: Via = serde_json::from_str(legacy_no_span).map_err(|e| Error::Invalid(e.to_string()))?;
     assert_eq!(v.span, ViaSpan::Through);
 
-    // 2. Legacy JSON with `"span": "through"` stays byte-compatible on round-trip.
+    // 2. JSON with `"span": "through"` stays byte-compatible on round-trip.
     let legacy_through = r#"{
         "id": 7,
         "net": 1,
-        "position": [10.0, 20.0],
-        "drill": 0.3,
-        "diameter": 0.6,
+        "position": {"x_nm": 10000000, "y_nm": 20000000},
+        "drill_nm": 300000,
+        "diameter_nm": 600000,
         "span": "through",
-        "tented": true,
+        "tenting": "both",
         "locked": false
     }"#;
     let v2: Via =
@@ -1186,10 +1238,6 @@ fn via_span_serde_backwards_compatibility_and_hdi_variants() -> Result<()> {
         ViaSpan::Microvia {
             start_layer: CopperLayer::Top,
             end_layer: CopperLayer::Inner(1),
-        },
-        ViaSpan::Between {
-            from: CopperLayer::Top,
-            to: CopperLayer::Inner(1),
         },
     ] {
         let mut via = v.clone();
@@ -1214,7 +1262,7 @@ fn via_span_serde_backwards_compatibility_and_hdi_variants() -> Result<()> {
 #[test]
 fn hdi_layer_selective_clearance_and_stacked_microvia_drc() -> Result<()> {
     let mut engine = Engine::demo()?;
-    layout(&mut engine, LayoutCommand::SetStackup(Stackup::preset(6)?))?;
+    layout(&mut engine, set_stackup(Stackup::preset(6)?))?;
     // Enable HDI rules on the 6-layer board.
     let mut rules = engine.project().rules.clone();
     rules.overrides.push(crate::rules::RuleOverride {
@@ -1227,11 +1275,11 @@ fn hdi_layer_selective_clearance_and_stacked_microvia_drc() -> Result<()> {
     });
     rules.overrides.push(crate::rules::RuleOverride {
         key: RuleKey::MicroviaDrillMin,
-        value: crate::rules::RuleValue::Length(0.10),
+        value: crate::rules::RuleValue::Length(nm(0.10)),
     });
     rules.overrides.push(crate::rules::RuleOverride {
         key: RuleKey::MicroviaDiameterMin,
-        value: crate::rules::RuleValue::Length(0.20),
+        value: crate::rules::RuleValue::Length(nm(0.20)),
     });
     let mut file = engine.to_file();
     file.project.rules = rules;
@@ -1254,8 +1302,9 @@ fn hdi_layer_selective_clearance_and_stacked_microvia_drc() -> Result<()> {
                     start_layer: CopperLayer::Top,
                     end_layer: CopperLayer::Inner(1),
                 },
-                tented: true,
+                tenting: ViaTenting::Both,
                 fill: ViaFill::None,
+                backdrill: None,
             },
         },
     )?;
@@ -1287,8 +1336,9 @@ fn hdi_layer_selective_clearance_and_stacked_microvia_drc() -> Result<()> {
                     start_layer: CopperLayer::Inner(4),
                     end_layer: CopperLayer::Bottom,
                 },
-                tented: true,
+                tenting: ViaTenting::Both,
                 fill: ViaFill::None,
+                backdrill: None,
             },
         },
     )?;
@@ -1326,8 +1376,9 @@ fn hdi_layer_selective_clearance_and_stacked_microvia_drc() -> Result<()> {
                     start_layer: CopperLayer::Inner(1),
                     end_layer: CopperLayer::Inner(2),
                 },
-                tented: true,
+                tenting: ViaTenting::Both,
                 fill: ViaFill::None,
+                backdrill: None,
             },
         },
     )?;
@@ -1358,8 +1409,9 @@ fn hdi_layer_selective_clearance_and_stacked_microvia_drc() -> Result<()> {
                     start_layer: CopperLayer::Top,
                     end_layer: CopperLayer::Inner(2),
                 },
-                tented: true,
+                tenting: ViaTenting::Both,
                 fill: ViaFill::None,
+                backdrill: None,
             },
         },
     );
@@ -1386,8 +1438,9 @@ fn hdi_layer_selective_clearance_and_stacked_microvia_drc() -> Result<()> {
                         start_layer: s,
                         end_layer: e,
                     },
-                    tented: true,
+                    tenting: ViaTenting::Both,
                     fill: ViaFill::None,
+                    backdrill: None,
                 },
             },
         )?;
@@ -1422,7 +1475,7 @@ fn hdi_layer_selective_clearance_and_stacked_microvia_drc() -> Result<()> {
 #[test]
 fn multi_span_excellon_and_odb_export_and_readback_parity() -> Result<()> {
     let mut engine = Engine::demo()?;
-    layout(&mut engine, LayoutCommand::SetStackup(Stackup::preset(6)?))?;
+    layout(&mut engine, set_stackup(Stackup::preset(6)?))?;
     let mut file = engine.to_file();
     file.project
         .rules
@@ -1443,14 +1496,14 @@ fn multi_span_excellon_and_odb_export_and_readback_parity() -> Result<()> {
         .overrides
         .push(crate::rules::RuleOverride {
             key: RuleKey::MicroviaDrillMin,
-            value: crate::rules::RuleValue::Length(0.10),
+            value: crate::rules::RuleValue::Length(nm(0.10)),
         });
     file.project
         .rules
         .overrides
         .push(crate::rules::RuleOverride {
             key: RuleKey::MicroviaDiameterMin,
-            value: crate::rules::RuleValue::Length(0.20),
+            value: crate::rules::RuleValue::Length(nm(0.20)),
         });
     let mut engine = Engine::from_file(file)?;
     let net = engine.project().nets[0].id;
@@ -1463,8 +1516,9 @@ fn multi_span_excellon_and_odb_export_and_readback_parity() -> Result<()> {
             drill: 0.30,
             diameter: 0.60,
             span: ViaSpan::Through,
-            tented: true,
+            tenting: ViaTenting::Both,
             fill: ViaFill::None,
+            backdrill: None,
         },
         ViaRequest {
             net,
@@ -1475,8 +1529,9 @@ fn multi_span_excellon_and_odb_export_and_readback_parity() -> Result<()> {
                 start_layer: CopperLayer::Top,
                 end_layer: CopperLayer::Inner(1),
             },
-            tented: true,
+            tenting: ViaTenting::Both,
             fill: ViaFill::None,
+            backdrill: None,
         },
         ViaRequest {
             net,
@@ -1487,8 +1542,9 @@ fn multi_span_excellon_and_odb_export_and_readback_parity() -> Result<()> {
                 start_layer: CopperLayer::Inner(1),
                 end_layer: CopperLayer::Inner(2),
             },
-            tented: true,
+            tenting: ViaTenting::Both,
             fill: ViaFill::None,
+            backdrill: None,
         },
         ViaRequest {
             net,
@@ -1499,8 +1555,9 @@ fn multi_span_excellon_and_odb_export_and_readback_parity() -> Result<()> {
                 start_layer: CopperLayer::Inner(2),
                 end_layer: CopperLayer::Inner(4),
             },
-            tented: true,
+            tenting: ViaTenting::Both,
             fill: ViaFill::None,
+            backdrill: None,
         },
     ] {
         layout(&mut engine, LayoutCommand::AddVia { via: req })?;

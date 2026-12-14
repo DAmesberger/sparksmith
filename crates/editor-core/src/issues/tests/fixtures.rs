@@ -374,11 +374,14 @@ fn clearance_between_two_placements_is_one_issue() -> Fallible<()> {
     for (instance, y) in [(r1, 0.0), (r2, 1.5)] {
         apply(
             &mut engine,
-            Operation::Layout(LayoutCommand::Move {
-                instance,
-                position: [0.0, y],
-                rotation_deg: 0.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![crate::layout::arrange::PartMove {
+                    instance,
+                    position: [0.0, y],
+                    rotation_deg: 0.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             }),
         )?;
     }

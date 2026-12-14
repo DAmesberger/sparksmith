@@ -32,13 +32,15 @@ mod tests {
     }
 
     fn rect_outline(x0: f64, y0: f64, x1: f64, y1: f64) -> Outline {
+        let pt = |x: f64, y: f64| PointNm::from_mm_f64_rounded([x, y]).unwrap_or_default();
+        let start = pt(x0, y0);
         Outline {
-            start: [x0, y0],
+            start,
             segments: vec![
-                Segment::Line { to: [x1, y0] },
-                Segment::Line { to: [x1, y1] },
-                Segment::Line { to: [x0, y1] },
-                Segment::Line { to: [x0, y0] },
+                Segment::Line { to: pt(x1, y0) },
+                Segment::Line { to: pt(x1, y1) },
+                Segment::Line { to: pt(x0, y1) },
+                Segment::Line { to: start },
             ],
         }
     }
@@ -395,8 +397,11 @@ mod tests {
         // Lock R1 at [8.0, 8.0].
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::SetPlacementLock {
-                instance: locked_r1,
+            Operation::Layout(LayoutCommand::LockObjects {
+                objects: crate::layout::several::Objects {
+                    parts: vec![locked_r1],
+                    ..Default::default()
+                },
                 locked: true,
             }),
         )?;
@@ -493,7 +498,7 @@ mod tests {
             .project()
             .placement_of(locked_r1)
             .ok_or_else(|| missing("R1 placement"))?;
-        assert_eq!(r1_after.position, [8.0, 8.0]);
+        assert_eq!(r1_after.position_mm(), [8.0, 8.0]);
 
         // Zero courtyard overlap findings across the entire board!
         let cy_findings = courtyard::findings(engine.project());
@@ -521,7 +526,7 @@ mod tests {
             .project()
             .placement_of(u3)
             .ok_or_else(|| missing("u3 placement"))?
-            .position;
+            .position_mm();
         let inside_keepout =
             u3_pos[0] > 20.0 && u3_pos[0] < 35.0 && u3_pos[1] > 15.0 && u3_pos[1] < 30.0;
         assert!(
@@ -811,8 +816,11 @@ mod tests {
         let r2 = engine.project().instances[1].id;
         engine.apply(
             engine.revision(),
-            Operation::Layout(LayoutCommand::SetPlacementLock {
-                instance: r1,
+            Operation::Layout(LayoutCommand::LockObjects {
+                objects: crate::layout::several::Objects {
+                    parts: vec![r1],
+                    ..Default::default()
+                },
                 locked: true,
             }),
         )?;
@@ -865,7 +873,7 @@ mod tests {
                 .project()
                 .placement_of(r1)
                 .ok_or_else(|| missing("r1"))?
-                .position,
+                .position_mm(),
             [8.0, 8.0]
         );
         Ok(())
@@ -941,7 +949,7 @@ mod tests {
             .project()
             .placement_of(u1)
             .ok_or_else(|| missing("u1 placement"))?
-            .position;
+            .position_mm();
 
         // Strip EVERY authored Courtyard graphic from every footprint in the project!
         let mut proj = engine.project().clone();
@@ -1053,10 +1061,10 @@ mod tests {
         let u1 = proj.placements[1].instance;
         for pl in &mut proj.placements {
             if pl.instance == j1 {
-                pl.position = [8.0, 20.0];
+                pl.position = pnm(8.0, 20.0)?;
                 pl.locked = true;
             } else if pl.instance == u1 {
-                pl.position = [44.0, 20.0];
+                pl.position = pnm(44.0, 20.0)?;
                 pl.locked = true;
             }
         }

@@ -155,7 +155,7 @@ fn chain(p: &Project, plan: &RoutePlan, net: Id) -> Vec<Point> {
         .replace
         .iter()
         .filter(|t| t.net == net)
-        .map(|t| (t.start, t.end))
+        .map(|t| (t.start_mm(), t.end_mm()))
         .chain(
             plan.edits
                 .add
@@ -167,7 +167,7 @@ fn chain(p: &Project, plan: &RoutePlan, net: Id) -> Vec<Point> {
     // Untouched tracks of the net join the chain too.
     for t in p.tracks.iter().filter(|t| t.net == net) {
         if !plan.shoved.contains(&t.id) {
-            segs.push((t.start, t.end));
+            segs.push((t.start_mm(), t.end_mm()));
         }
     }
     let Some(first) = segs.first().copied() else {
@@ -269,13 +269,22 @@ fn walkaround_respects_keepouts_and_the_board_edge() -> Fallible {
     use crate::library::{Outline, Segment};
     use crate::model::fill::{KeepoutLayers, KeepoutRules, KeepoutSpec};
     let mut p = board()?;
+    let pt = |q: Point| crate::units::PointNm::from_mm_f64_rounded(q);
     let square = Outline {
-        start: [29.0, 19.0],
+        start: pt([29.0, 19.0])?,
         segments: vec![
-            Segment::Line { to: [31.0, 19.0] },
-            Segment::Line { to: [31.0, 21.0] },
-            Segment::Line { to: [29.0, 21.0] },
-            Segment::Line { to: [29.0, 19.0] },
+            Segment::Line {
+                to: pt([31.0, 19.0])?,
+            },
+            Segment::Line {
+                to: pt([31.0, 21.0])?,
+            },
+            Segment::Line {
+                to: pt([29.0, 21.0])?,
+            },
+            Segment::Line {
+                to: pt([29.0, 19.0])?,
+            },
         ],
     };
     layout::fill::apply(
@@ -359,7 +368,7 @@ fn shove_pushes_a_chain_of_three_tracks() -> Fallible {
     }
     commit(&mut p, &plan)?;
     for t in &p.tracks {
-        assert!(angles_ok(&[t.start, t.end]), "{t:?}");
+        assert!(angles_ok(&[t.start_mm(), t.end_mm()]), "{t:?}");
     }
     Ok(())
 }
@@ -385,11 +394,11 @@ fn shove_moves_a_via_and_its_track_follows() -> Fallible {
     );
     assert!(moved.position[1] >= 19.6 + 0.15 + CLEARANCE + 0.3 - 1e-6);
     commit(&mut p, &plan)?;
-    let at = p.via(v).ok_or("via")?.position;
+    let at = p.via(v).ok_or("via")?.position_mm();
     assert!(
         p.tracks
             .iter()
-            .any(|x| x.net == A && (close(x.start, at) || close(x.end, at)))
+            .any(|x| x.net == A && (close(x.start_mm(), at) || close(x.end_mm(), at)))
     );
     // Not allowed to move: the via stays and the head walks round.
     let mut q = board()?;
@@ -402,7 +411,7 @@ fn shove_moves_a_via_and_its_track_follows() -> Fallible {
     assert!(plan.moved_vias.is_empty() && plan.edits.move_vias.is_empty());
     assert!(plan.reached && plan.shoved.is_empty(), "{plan:?}");
     commit(&mut q, &plan)?;
-    assert_eq!(q.via(v).map(|v| v.position), Some([30.0, 20.2]));
+    assert_eq!(q.via(v).map(|v| v.position_mm()), Some([30.0, 20.2]));
     Ok(())
 }
 
@@ -413,7 +422,16 @@ fn shove_moves_a_via_and_its_track_follows() -> Fallible {
 fn immovable_copper_makes_the_shove_fall_back() -> Fallible {
     let mut p = board()?;
     let id = track(&mut p, A, [30.0, 17.0], [30.0, 23.0])?;
-    apply(&mut p, LayoutCommand::SetTrackLock { id, locked: true })?;
+    apply(
+        &mut p,
+        LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                tracks: vec![id],
+                ..Default::default()
+            },
+            locked: true,
+        },
+    )?;
     let plan = run(
         &p,
         &request(B, [25.0, 20.0], [35.0, 20.0], RouteMode::Shove),
@@ -431,8 +449,11 @@ fn immovable_copper_makes_the_shove_fall_back() -> Fallible {
     let wall = track(&mut q, A, [30.0, 0.2], [30.0, 39.8])?;
     apply(
         &mut q,
-        LayoutCommand::SetTrackLock {
-            id: wall,
+        LayoutCommand::LockObjects {
+            objects: crate::layout::several::Objects {
+                tracks: vec![wall],
+                ..Default::default()
+            },
             locked: true,
         },
     )?;
@@ -929,7 +950,16 @@ fn a_shove_that_falls_back_to_walking_is_bound_too() -> Fallible {
     let wall = |p: &mut Project| -> Fallible {
         for y in [16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0] {
             let id = via(p, C, [30.0, y])?;
-            apply(p, LayoutCommand::SetViaLock { id, locked: true })?;
+            apply(
+                p,
+                LayoutCommand::LockObjects {
+                    objects: crate::layout::several::Objects {
+                        vias: vec![id],
+                        ..Default::default()
+                    },
+                    locked: true,
+                },
+            )?;
         }
         Ok(())
     };
