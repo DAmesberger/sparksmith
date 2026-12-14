@@ -18,7 +18,7 @@ use crate::models::named;
 use sparksmith_core::Engine;
 use sparksmith_core::Operation;
 use sparksmith_core::format::EditorFile;
-use sparksmith_core::ids::{ComponentRef, DefinitionId, Id, ModelRef, Revision};
+use sparksmith_core::ids::{ComponentRef, Id, ModelRef, Revision};
 use sparksmith_core::layout::dimensions::{DimensionCommand, REFERENCE_INEXACT, checks};
 use sparksmith_core::library::bundle::{AssetBytes, PackedAsset};
 use sparksmith_core::library::footprint_source::{DimKind, DimValue, SketchRef};
@@ -190,7 +190,7 @@ fn with_library_model(format: ModelFormat, bytes: &[u8]) -> Fallible<(Engine, Mo
     definition.leads[0].contact_nm =
         crate::test_units::nm3(crate::models::imported::lead_contacts(&definition, bytes)?[0]);
     definition.provenance.record.licence = Some("CC0-1.0".into());
-    let id = DefinitionId(project.allocate()?);
+    let id = project.allocate_definition()?;
     let reference = ModelRef::new(id, Revision(1));
     project.library.assets.push(PackedAsset {
         hash: definition.asset.hash,

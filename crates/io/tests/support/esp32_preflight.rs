@@ -7,7 +7,7 @@ use sparksmith_core::issues::Severity;
 /// JLC04161H-7628 stackup.
 pub(super) const USB_UNCOUPLED_MM: f64 = 7.932_388;
 
-/// J1's (instance 106) two locating holes against the GND land beside each,
+/// J1's (instance 7) two locating holes against the GND land beside each,
 /// as GCT draws them: hole pad 17 by A1B12 (pad 1), hole pad 18 by B1A12
 /// (pad 12).
 const J1_HOLES: [(u32, u32, &str); 2] = [(17, 1, "A1B12"), (18, 12, "B1A12")];
@@ -45,11 +45,11 @@ pub(super) fn assert_usb_preflight(report: &PreflightReport, uncoupled_mm: f64) 
             i.objects
                 == [
                     ObjectRef::Pad {
-                        instance: 106,
+                        instance: 7,
                         pad: sparksmith_core::ids::PadId(hole),
                     },
                     ObjectRef::Pad {
-                        instance: 106,
+                        instance: 7,
                         pad: sparksmith_core::ids::PadId(land),
                     },
                 ]

@@ -430,9 +430,11 @@ mod tests {
             sparksmith_assist::engine::SessionWorkflowDriver::new(),
         )));
 
+        let rev = session.engine().revision();
         let started = session.dispatch(json!({
             "command": "assist.workflow_start",
             "params": {
+                "expected_revision": rev,
                 "workflow": "part-design",
                 "inputs": {
                     "part": "TLV75733PDBVR",
@@ -455,9 +457,11 @@ mod tests {
         assert_eq!(status["result"]["status"], "needs_model");
 
         // Invalid schema answer is rejected cleanly by assist.workflow_submit.
+        let rev = session.engine().revision();
         let invalid = session.dispatch(json!({
             "command": "assist.workflow_submit",
             "params": {
+                "expected_revision": rev,
                 "run_id": run_id,
                 "answer": { "unexpected_field": 123 }
             }

@@ -814,7 +814,7 @@ declare_requests! {
     InterfacePublish "interface.publish" Ask "Publish the board interface" [in model3d, returns(none)],
     AssemblyFollow "assembly.follow" Ask "Follow assembly geometry" [in model3d, returns(none)],
     AssemblyPreview "assembly.preview" Read "Preview a linked design update" [in model3d],
-    AssemblyUpdate "assembly.update" Ask "Update from the linked design" [in model3d, returns(none)],
+    AssemblyUpdate "assembly.update" Ask "Update from the linked design" [in model3d, returns(none, assembly_link_added)],
     KicadRead "kicad.read" Read "Read an attached KiCad project" [in kicad, long, link, effect(World)],
     MatchGenerators "library.match_generators" Read "Match a package to generator presets" [in generators, link],
     CompareLands "library.compare_lands" Read "Compare lands with land-pattern values" [in library],

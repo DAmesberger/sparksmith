@@ -32,6 +32,9 @@ const EMPTY_SECTION_SLACK: usize = 48;
 /// Bytes one published revision or draft file header adds beyond its compact
 /// JSON payload.
 const ITEM_FILE_SLACK: usize = 96;
+/// Bytes one JSONL record line can add beyond its raw struct compact JSON
+/// (enum tag wrapper such as `{"kind":"drawing",...}` plus newline).
+const RECORD_LINE_SLACK: usize = 32;
 /// Fixed tree overhead for manifest, properties, board, rules, and sheet
 /// headers beyond the skeleton's compact JSON.
 const TREE_HEADER_SLACK: usize = 512;
@@ -127,9 +130,31 @@ impl Count {
         let overhead = if per_item_file {
             items.saturating_mul(ITEM_FILE_SLACK)
         } else {
-            0
+            items.saturating_mul(RECORD_LINE_SLACK)
         };
         self.bytes.saturating_add(overhead).saturating_add(slack)
+    }
+}
+
+trait SectionItems {
+    fn item_count(&self) -> usize;
+}
+
+impl<T> SectionItems for Vec<T> {
+    fn item_count(&self) -> usize {
+        self.len()
+    }
+}
+
+impl SectionItems for crate::model::interface::InterfaceTable {
+    fn item_count(&self) -> usize {
+        self.datums.len()
+    }
+}
+
+impl SectionItems for crate::model::floorplan::Floorplan {
+    fn item_count(&self) -> usize {
+        1
     }
 }
 
@@ -269,7 +294,7 @@ impl Room {
                     *slot = if unchanged {
                         kept
                     } else {
-                        Count::of(&new.$($field).+)?.section(0, false)
+                        Count::of(&new.$($field).+)?.section((&*new.$($field).+).item_count(), false)
                     };
                     skeleton.$($field).+ = Default::default();
             };

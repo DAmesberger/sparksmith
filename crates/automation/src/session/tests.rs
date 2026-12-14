@@ -366,8 +366,9 @@ fn catalog_matches_the_request_type() -> TestResult {
     // layout.autoroute and layout.route_report; then plan.get and plan.diff;
     // then rules.net_profiles, plan.notes, plan.place and plan.suggest; then
     // layout.tune_pairs, layout.fanout, plan.sample_placements, bom.supply_sync,
-    // plan.apply_option and block.arrange; then block.instantiate_from_library.
-    assert_eq!(catalog.len(), 105);
+    // plan.apply_option and block.arrange; then block.instantiate_from_library;
+    // then assist.workflow_start, assist.workflow_submit and assist.workflow_status.
+    assert_eq!(catalog.len(), 108);
     let schema = serde_json::to_string(&schemas())?;
     for command in &catalog {
         assert!(

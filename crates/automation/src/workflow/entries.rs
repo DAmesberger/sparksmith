@@ -157,6 +157,8 @@ pub struct WorkflowRefusal {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowStartParams {
+    /// Expected document revision (matches `Class::Edit` contract).
+    pub expected_revision: u64,
     /// Workflow id (for example `part-design` or `kicad-import`).
     pub workflow: String,
     /// Workflow inputs by name; `files` inputs take paths as a list of strings.
@@ -175,6 +177,8 @@ pub struct WorkflowStartParams {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowSubmitParams {
+    /// Expected document revision (matches `Class::Edit` contract).
+    pub expected_revision: u64,
     /// Run id returned by `assist.workflow_start`.
     pub run_id: String,
     /// Single JSON answer for a `needs_model` yield (`samples == 1`, or with `broadcast: true`).

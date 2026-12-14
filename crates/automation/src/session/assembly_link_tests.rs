@@ -458,7 +458,7 @@ fn b4_the_board_follows_the_linked_design_wall() -> TestResult {
         .to_owned();
     let traced = &reference["geometry"];
     for end in ["a", "b"] {
-        let y = traced[end][1].as_f64().ok_or("a line")?;
+        let y = traced[end]["y_nm"].as_f64().ok_or("a line")? / 1_000_000.0;
         assert!((y - FAR_WALL_Y).abs() <= 1e-9, "{traced}");
     }
 

@@ -124,7 +124,7 @@ fn the_interface_slots_survive_undo_redo_save_and_reopen() -> TestResult {
             "h1",
             "h2",
             "h3",
-            "i106.opening",
+            "i7.opening",
             "side.bottom",
             "side.top",
         ]

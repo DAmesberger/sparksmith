@@ -2153,7 +2153,7 @@ pub(super) fn library_demo() -> Result<Project> {
     use sparksmith_core::library::bundle::{AssetBytes, PackedAsset};
     use sparksmith_core::library::model3d::{LeadTag, ModelFormat};
     use sparksmith_core::library::{DefinitionMeta, Published};
-    use sparksmith_core::{DefinitionId, ModelRef, Revision};
+    use sparksmith_core::{ModelRef, Revision};
     let bytes = fixture_glb();
     let seen = crate::models::inspect::inspect(&bytes, ModelFormat::Gltf)?;
     let mut definition = model(ModelFormat::Gltf, &bytes, &seen);
@@ -2169,11 +2169,9 @@ pub(super) fn library_demo() -> Result<Project> {
         .map_err(|error| Error::Verification(error.to_string()))?
         .project()
         .clone();
-    let id = DefinitionId(
-        project
-            .allocate()
-            .map_err(|error| Error::Verification(error.to_string()))?,
-    );
+    let id = project
+        .allocate_definition()
+        .map_err(|error| Error::Verification(error.to_string()))?;
     let reference = ModelRef::new(id, Revision(1));
     project.library.assets.push(PackedAsset {
         hash: definition.asset.hash,
@@ -2904,8 +2902,7 @@ fn the_active_variant_decides_which_bodies_are_placed() -> Result<()> {
     );
     let mut new_id = || -> Result<DefinitionId> {
         project
-            .allocate()
-            .map(DefinitionId)
+            .allocate_definition()
             .map_err(|e| fail(&e.to_string()))
     };
     let ids = [new_id()?, new_id()?, new_id()?, new_id()?, new_id()?];
@@ -3328,8 +3325,7 @@ fn exact_and_live_builds_agree_on_active_variant_and_dnp() -> Result<()> {
     );
     let mut new_id = || -> Result<DefinitionId> {
         project
-            .allocate()
-            .map(DefinitionId)
+            .allocate_definition()
             .map_err(|e| fail(&e.to_string()))
     };
     let [pkg, fp, bd, part] = [new_id()?, new_id()?, new_id()?, new_id()?];

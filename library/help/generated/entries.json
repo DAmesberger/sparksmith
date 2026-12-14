@@ -303,7 +303,7 @@
       "module": "assist",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "9b33ee336b487e68",
+      "schema_digest": "709e40c07d1557f4",
       "examples": []
     }
   },
@@ -331,7 +331,7 @@
       "module": "assist",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "8d436bb54a6f3386",
+      "schema_digest": "fcb4974532b51a7c",
       "examples": []
     }
   },

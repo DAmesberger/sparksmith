@@ -464,6 +464,13 @@ impl Session {
     /// `assist.workflow_start`: start a workflow run on this session and
     /// advance until the first yield or completion.
     pub(super) fn workflow_start(&mut self, params: WorkflowStartParams) -> Result<Value> {
+        let current = self.engine.revision();
+        if params.expected_revision != current {
+            return Err(Error::Document(sparksmith_core::Error::Stale {
+                expected: params.expected_revision,
+                actual: current,
+            }));
+        }
         let Some(mut driver) = self.assist.workflow_driver.take() else {
             return Err(refused(
                 "assist.no_workflow_driver",
@@ -483,6 +490,13 @@ impl Session {
     /// `assist.workflow_submit`: submit an answer for a yielded step of an
     /// active workflow run and advance to the next yield or completion.
     pub(super) fn workflow_submit(&mut self, params: WorkflowSubmitParams) -> Result<Value> {
+        let current = self.engine.revision();
+        if params.expected_revision != current {
+            return Err(Error::Document(sparksmith_core::Error::Stale {
+                expected: params.expected_revision,
+                actual: current,
+            }));
+        }
         let Some(mut driver) = self.assist.workflow_driver.take() else {
             return Err(refused(
                 "assist.no_workflow_driver",

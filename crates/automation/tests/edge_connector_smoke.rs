@@ -82,6 +82,9 @@ fn near(a: [f64; 2], b: [f64; 2]) -> bool {
 }
 
 fn point(value: &Value) -> Fallible<[f64; 2]> {
+    if let (Some(x), Some(y)) = (value["x_nm"].as_f64(), value["y_nm"].as_f64()) {
+        return Ok([x / 1_000_000.0, y / 1_000_000.0]);
+    }
     match (value[0].as_f64(), value[1].as_f64()) {
         (Some(x), Some(y)) => Ok([x, y]),
         _ => Err(format!("not a point: {value}").into()),
@@ -251,7 +254,11 @@ impl Board {
             .ok_or("not placed")?;
         Ok((
             point(&placement["position"])?,
-            placement["rotation_deg"].as_f64().ok_or("no rotation")?,
+            placement["rotation_mdeg"]
+                .as_f64()
+                .map(|m| m / 1_000.0)
+                .or_else(|| placement["rotation_deg"].as_f64())
+                .ok_or("no rotation")?,
         ))
     }
 
@@ -261,7 +268,7 @@ impl Board {
             "layout.add_via",
             json!({"via": {
                 "net": net, "position": at, "drill": VIA[0], "diameter": VIA[1],
-                "span": "through", "tented": true,
+                "span": "through", "tenting": "both",
             }}),
         );
         self.send(request)
@@ -310,23 +317,23 @@ fn start(board: &mut Board) -> Fallible {
         reply["findings"]["new"][0]["code"], "board.profile_layers",
         "{reply}"
     );
-    let foil = |um: f64, plane: bool| json!({"thickness_um": um, "plane": plane});
+    let foil = |um: f64, plane: bool| json!({"thickness_nm": (um * 1_000.0).round() as i64, "plane": plane});
     let reply = board.apply(
         "Layout",
-        "layout.set_stackup",
-        json!({
+        "layout.edit_stackup",
+        json!({"stackup": {
             "copper": [
                 foil(FOILS_UM[0], false), foil(FOILS_UM[1], true),
                 foil(FOILS_UM[2], true), foil(FOILS_UM[3], false),
             ],
             "dielectrics": [
-                {"kind": "prepreg", "thickness_mm": DIELECTRICS_MM[0], "glass": "style2116", "dk": 4.16},
-                {"kind": "core", "thickness_mm": DIELECTRICS_MM[1], "glass": "style7628", "dk": 4.6},
-                {"kind": "prepreg", "thickness_mm": DIELECTRICS_MM[2], "glass": "style2116", "dk": 4.16},
+                {"kind": "prepreg", "thickness_nm": (DIELECTRICS_MM[0] * 1_000_000.0).round() as i64, "glass": "style2116", "dk": 4.16},
+                {"kind": "core", "thickness_nm": (DIELECTRICS_MM[1] * 1_000_000.0).round() as i64, "glass": "style7628", "dk": 4.6},
+                {"kind": "prepreg", "thickness_nm": (DIELECTRICS_MM[2] * 1_000_000.0).round() as i64, "glass": "style2116", "dk": 4.16},
             ],
             "mask_top": true, "mask_bottom": true,
             "silkscreen_top": true, "silkscreen_bottom": true,
-        }),
+        }}),
     )?;
     assert_eq!(
         reply["findings"]["resolved"]["board.profile_layers"], 1,
@@ -767,7 +774,7 @@ const EDGE_RULE: &str = "needs 0.2 mm (JLCPCB 4-layer: pad to board edge clearan
 /// parameter.
 fn place(board: &mut Board, edges: &Edges, [j1, j2]: [u64; 2]) -> Fallible {
     let centre = WIDTH / 2.0;
-    let put = |at: [f64; 2], instance: u64, turn: f64| json!({"instance": instance, "position": at, "rotation_deg": turn, "layer": "Top"});
+    let put = |at: [f64; 2], instance: u64, turn: f64| json!({"instance": instance, "position": at, "rotation_deg": turn, "layer": "top"});
     // 0.1 mm too far out: every pad of both faces is 0.15 mm from the edge.
     board.apply(
         "Layout",
@@ -785,7 +792,11 @@ fn place(board: &mut Board, edges: &Edges, [j1, j2]: [u64; 2]) -> Fallible {
             "{close:?}"
         );
     }
-    board.apply("Layout", "layout.move", put([centre, HEIGHT], j2, 180.0))?;
+    board.apply(
+        "Layout",
+        "layout.move_parts",
+        json!({"moves": [put([centre, HEIGHT], j2, 180.0)]}),
+    )?;
     // 0.1 mm into the notch: the front row is 0.15 mm from the notch's
     // floor, which is board edge like any other.
     board.apply(
@@ -801,7 +812,11 @@ fn place(board: &mut Board, edges: &Edges, [j1, j2]: [u64; 2]) -> Fallible {
             .all(|i| i.message.starts_with("J1 pad B") && i.message.ends_with(EDGE_RULE)),
         "{close:?}"
     );
-    board.apply("Layout", "layout.move", put([centre, NOTCH_DRAWN], j1, 0.0))?;
+    board.apply(
+        "Layout",
+        "layout.move_parts",
+        json!({"moves": [put([centre, NOTCH_DRAWN], j1, 0.0)]}),
+    )?;
     assert_eq!(board.found("board.edge_clearance")?, vec![]);
     // Held by dimensions, not coordinates: the origin on the notch's floor
     // (or the top edge) and on the board's centre line.
@@ -839,7 +854,7 @@ fn place(board: &mut Board, edges: &Edges, [j1, j2]: [u64; 2]) -> Fallible {
                 let expected = pad_at(designator, row, i, NOTCH_DEPTH);
                 assert!(near(at, expected), "{designator}.{row}{i}: {at:?}");
                 let bottom = designator == "J2" && row == 'B';
-                assert_eq!(layer, if bottom { "Bottom" } else { "Top" });
+                assert_eq!(layer, if bottom { "bottom" } else { "top" });
             }
         }
     }
@@ -860,8 +875,10 @@ fn pair(board: &mut Board) -> Fallible<[u64; 2]> {
         "Rules",
         "net_class.add",
         json!({"class": {
-            "name": "Lane", "via_drill": VIA[0], "via_diameter": VIA[1],
-            "signal": {"diff_impedance": 85.0, "impedance_tolerance": 10.0, "pair_max_skew": 0.1},
+            "name": "Lane",
+            "via_drill_nm": (VIA[0] * 1_000_000.0).round() as i64,
+            "via_diameter_nm": (VIA[1] * 1_000_000.0).round() as i64,
+            "signal": {"diff_impedance": 85.0, "impedance_tolerance": 10.0, "pair_max_skew_nm": 100_000},
         }}),
     )?;
     let class = id(&reply["outcome"]["class"])?;
@@ -891,7 +908,7 @@ fn route(notch: f64) -> Value {
     let x = (start[0][0] + start[1][0]) / 2.0;
     json!({"request": {
         "pair": 0, "start": start, "end": end,
-        "legs": [{"layer": "Bottom", "points": [[x, start[0][1] + FAN], [x, end[0][1] - FAN]]}],
+        "legs": [{"layer": "bottom", "points": [[x, start[0][1] + FAN], [x, end[0][1] - FAN]]}],
     }})
 }
 
@@ -932,7 +949,7 @@ fn copper(board: &mut Board, lane: [u64; 2]) -> Fallible {
     board.apply(
         "Fill",
         "fill.add",
-        json!({"fill": {"name": "GND plane", "net": ground, "layer": {"Inner": 2}, "region": "board"}}),
+        json!({"fill": {"name": "GND plane", "net": ground, "layer": {"inner": 2}, "region": "board"}}),
     )?;
     let reply = board.apply("Fill", "fill.refill", json!({"target": {"fills": "all"}}))?;
     // The plane joins the eight ground pads through their vias. Before it,
@@ -994,13 +1011,14 @@ fn the_finished_board_passes_the_production_check() -> Fallible {
     let stackup = board.project()?["stackup"].take();
     let entered = rows(&stackup["dielectrics"])?
         .iter()
-        .filter_map(|d| d["thickness_mm"].as_f64())
+        .filter_map(|d| d["thickness_nm"].as_f64())
         .sum::<f64>()
+        / 1_000_000.0
         + rows(&stackup["copper"])?
             .iter()
-            .filter_map(|c| c["thickness_um"].as_f64())
+            .filter_map(|c| c["thickness_nm"].as_f64())
             .sum::<f64>()
-            / 1000.0;
+            / 1_000_000.0;
     assert!((entered - thickness()).abs() < 1e-9 && (thickness() - 0.805).abs() < 1e-9);
     // Each half of the pair changes layer once, in its pad, and the two
     // halves are the same length; only the fan-outs run uncoupled.
@@ -1678,8 +1696,8 @@ fn a_pair_layer_change_at_the_pads_spaces_its_vias_by_the_rules() -> Fallible {
         json!({"request": {
             "pair": 0, "start": start, "end": end,
             "legs": [
-                {"layer": "Top", "points": [centre]},
-                {"layer": "Bottom", "points": [centre, [centre[0], end[0][1] - FAN]]},
+                {"layer": "top", "points": [centre]},
+                {"layer": "bottom", "points": [centre, [centre[0], end[0][1] - FAN]]},
             ],
         }}),
     )?;
@@ -1724,8 +1742,11 @@ fn a_pair_layer_change_at_the_pads_spaces_its_vias_by_the_rules() -> Fallible {
             "{at:?} in its pad"
         );
         assert_eq!(
-            (&via["drill"], &via["diameter"]),
-            (&json!(VIA[0]), &json!(VIA[1]))
+            (&via["drill_nm"], &via["diameter_nm"]),
+            (
+                &json!((VIA[0] * 1_000_000.0).round() as i64),
+                &json!((VIA[1] * 1_000_000.0).round() as i64)
+            )
         );
     }
     let report = board.query("layout.length_report", json!({}))?;

@@ -727,9 +727,11 @@ fn session_workflow_driver_drives_through_front_door_entries() -> Fallible {
         bundle,
     ]))));
 
+    let rev = session.engine().revision();
     let started = session.dispatch(json!({
         "command": "assist.workflow_start",
         "params": {
+            "expected_revision": rev,
             "workflow": "step-fixture",
             "inputs": {
                 "part": "TLV75733PDBVR",
@@ -753,9 +755,11 @@ fn session_workflow_driver_drives_through_front_door_entries() -> Fallible {
     assert_eq!(status["ok"], true, "{status}");
     assert_eq!(status["result"]["status"], "needs_item");
 
+    let rev = session.engine().revision();
     let submitted = session.dispatch(json!({
         "command": "assist.workflow_submit",
         "params": {
+            "expected_revision": rev,
             "run_id": run_id,
             "accept_recommended": true
         }

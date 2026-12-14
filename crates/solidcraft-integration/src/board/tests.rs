@@ -961,7 +961,7 @@ fn a_board_following_fill_grows_with_the_board_width() -> Fallible<()> {
     let islands = serde_json::json!({"islands": {"remove": "never"}});
     let follows = add(
         &mut engine,
-        serde_json::json!({"name": "plane", "net": null, "layer": "Bottom",
+        serde_json::json!({"name": "plane", "net": null, "layer": "bottom",
                            "region": "board", "settings": islands}),
     )?;
     let drawn_outline = serde_json::json!({"start": [0, 0], "segments": [
@@ -969,7 +969,7 @@ fn a_board_following_fill_grows_with_the_board_width() -> Fallible<()> {
         {"line": {"to": [0, 40_000_000]}}, {"line": {"to": [0, 0]}}]});
     let drawn = add(
         &mut engine,
-        serde_json::json!({"name": "drawn", "net": null, "layer": "Top",
+        serde_json::json!({"name": "drawn", "net": null, "layer": "top",
                            "outline": drawn_outline, "settings": islands}),
     )?;
     let outer = |engine: &Engine| engine.project().board().outer.clone();
@@ -1275,7 +1275,7 @@ fn a_redundant_dimension_is_refused_and_names_what_sets_it() -> Fallible<()> {
 fn only_edits_that_move_the_solved_board_make_fills_stale() -> Fallible<()> {
     use sparksmith_core::layout::fill::{FillCommand, compute, is_stale};
     let mut engine = sketched()?;
-    let spec = serde_json::json!({"name": "plane", "net": null, "layer": "Bottom",
+    let spec = serde_json::json!({"name": "plane", "net": null, "layer": "bottom",
         "region": "board", "settings": {"islands": {"remove": "never"}}});
     let Outcome::FillAdded { fill } = apply(
         &mut engine,

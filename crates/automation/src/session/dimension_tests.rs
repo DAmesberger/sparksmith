@@ -128,7 +128,7 @@ fn a_face_the_part_lacks_is_refused_with_the_faces_it_has() -> TestResult {
         json!({"editor": "Dimension", "operation": {"command": "layout.dimension_add", "params": {
             "dimension": {"kind": {"dim": "distance"}, "value": {"fixed": 1.0}, "refs": [
                 {"part": {"feature": "face", "placement": id,
-                    "face": {"body": "Shell", "face": "F9:nowhere", "pick": [0.0, 0.0, 0.0]}}},
+                    "face": {"body": "Shell", "face": "F9:nowhere", "pick": [0, 0, 0]}}},
                 {"part": {"feature": "origin", "target": {"kind": "placement", "id": id}}}]}}}}),
     );
     assert_eq!(refused["ok"], false, "{refused}");

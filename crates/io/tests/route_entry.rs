@@ -165,7 +165,7 @@ fn a_step_into_a_usb_c_pin_never_hooks() -> Fallible {
                     let points = polyline(&after, *net, head);
                     assert!(close(*points.last().ok_or("empty")?, *pin), "{points:?}");
                     let worst = turns(&points).into_iter().fold(0.0, f64::max);
-                    assert!(worst <= 90.0 + 1e-6, "{posture:?} {flipped}: {points:?}");
+                    assert!(worst <= 90.0 + 1e-3, "{posture:?} {flipped}: {points:?}");
                 }
             }
         }

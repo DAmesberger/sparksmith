@@ -27,6 +27,10 @@
     {
       "change": 5674,
       "paid_by": "5d48a8fe: beta.1 smart library.search parametric/natural-language facets (+372 bytes in describe), new buses/harnesses/panel/fanout/tune_pairs/snapshot catalog entries in find, and build-board workflow (+657 visible reply bytes carried across 14 model requests)"
+    },
+    {
+      "change": 2220,
+      "paid_by": "v0.2.0-beta.1: assist.workflow_{start,submit,status} catalog entries and integer-nm schema fields (measured 423377 bytes, artifact verified)"
     }
   ],
   "estimated_prompt_tokens": [
@@ -57,6 +61,10 @@
     {
       "change": 1584,
       "paid_by": "5d48a8fe: beta.1 smart library.search parametric/natural-language facets, new buses/harnesses/panel/fanout/tune_pairs/snapshot catalog entries, and build-board workflow carried across 14 model requests"
+    },
+    {
+      "change": 445,
+      "paid_by": "v0.2.0-beta.1: assist.workflow_{start,submit,status} catalog entries and integer-nm schema fields (measured 122946 tokens, artifact verified)"
     }
   ],
   "visible_reply_bytes": [
@@ -103,6 +111,10 @@
     {
       "change": 528,
       "paid_by": "974c94a63, e84fbfee4, 8a5bec109 and 7e0f12795: Beta 2 companion_of metadata and instance.set_companion catalog entry, generator UX updates, and new feature help guides in find/describe/apply replies (model_request_bytes stayed 64 bytes under ceiling)"
+    },
+    {
+      "change": 1192,
+      "paid_by": "v0.2.0-beta.1: AISLER & OSH Park fab profiles in rules.fab_profiles, assist.workflow_{start,submit,status}, and integer-nm schema fields in find/describe/apply replies (measured 31658 bytes, artifact verified)"
     }
   ]
 }

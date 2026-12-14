@@ -528,7 +528,7 @@ fn every_ic_preset_lands_its_leads_at_every_quarter_turn() -> TestResult {
             for layer in ["top", "bottom"] {
                 for rotation in [0.0, 90.0, 180.0, 270.0] {
                     let placement = serde_json::from_value(json!({"instance": 1,
-                        "position": [20.0, 15.0], "rotation_deg": rotation, "layer": layer,
+                        "position": {"x_nm": 20_000_000, "y_nm": 15_000_000}, "rotation_mdeg": (rotation * 1_000.0_f64).round() as i32, "layer": layer,
                         "locked": false}))
                     .map_err(|e| format!("{preset} {params} {layer} {rotation}°: {e}"))?;
                     let body = placed_body(project, &placement, preset, package, footprint, None)
@@ -1044,7 +1044,7 @@ fn derived_dimensions_make_valid_parts_as_primary_values_change() -> TestResult 
             for layer in ["top", "bottom"] {
                 for rotation in [0.0, 90.0, 180.0, 270.0] {
                     let placement = serde_json::from_value(json!({"instance": 1,
-                        "position": [20.0, 15.0], "rotation_deg": rotation, "layer": layer,
+                        "position": {"x_nm": 20_000_000, "y_nm": 15_000_000}, "rotation_mdeg": (rotation * 1_000.0_f64).round() as i32, "layer": layer,
                         "locked": false}))
                     .map_err(|e| format!("{what} {layer} {rotation}°: {e}"))?;
                     let body = placed_body(project, &placement, preset, &package, &footprint, None)
