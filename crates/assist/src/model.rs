@@ -511,7 +511,7 @@ impl DesignPhase {
         {
             return Some(Self::Placement);
         }
-        if target == "layout.placement_lock"
+        if target == "layout.lock_objects"
             || target.starts_with("plan.")
             || target.starts_with("rules.")
             || target.starts_with("net_class.")

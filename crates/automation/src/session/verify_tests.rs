@@ -458,18 +458,26 @@ fn pin_rows_are_held_to_the_package_terminals_by_number() -> Fallible {
         "{words:?}"
     );
     // The working document is read when none is given.
-    let edit = call(
-        &mut session,
-        "assist.pinout_edit",
-        pinout(&wrong)
-            .as_object()
-            .map(|m| {
-                let mut m = m.clone();
-                m.insert("new".into(), json!(true));
-                Value::Object(m)
-            })
-            .ok_or("an object")?,
-    );
+    let doc = pinout(&wrong);
+    let mut header = serde_json::Map::new();
+    for key in ["format", "device", "variants", "peripherals"] {
+        if let Some(v) = doc.get(key)
+            && !v.is_null()
+        {
+            header.insert(key.into(), v.clone());
+        }
+    }
+    let mut params = json!({
+        "doc": {"new": true},
+        "header": header,
+        "pins": {"upsert": doc["pins"]},
+    });
+    if let Some(rules) = doc.get("rules")
+        && rules.is_array()
+    {
+        params["rules"] = json!({"upsert": rules});
+    }
+    let edit = call(&mut session, "assist.pinout_edit", params);
     assert_eq!(edit["ok"], true, "{edit}");
     let working = call(
         &mut session,

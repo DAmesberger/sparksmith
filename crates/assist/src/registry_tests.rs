@@ -41,7 +41,7 @@ fn fixture() -> std::result::Result<(Bundle, Shard), Box<dyn std::error::Error>>
         .references
         .first_mut()
         .ok_or("the synthetic Part has no reference")?;
-    reference.asset = Some(packed.hash.to_string());
+    reference.asset = Some(packed.hash);
     library.assets.push(packed);
     let part = library.parts.first().ok_or("no Part")?;
     let root = DefinitionRef {
@@ -403,6 +403,7 @@ impl Registry {
                                 uploaded_at: 1_765_200_000,
                                 eco: None,
                                 e2ee: None,
+                                e2ee_assets: None,
                                 public_fab_zip_sha256: None,
                             },
                             licence: sparksmith_hub_contract::publish::Spdx::parse("CC0-1.0"),
@@ -747,6 +748,7 @@ fn publishing_vectors(
         uploaded_at: 1_765_000_000,
         eco: None,
         e2ee: None,
+        e2ee_assets: None,
         public_fab_zip_sha256: None,
     };
     let latest = RevisionInfo {
@@ -756,6 +758,7 @@ fn publishing_vectors(
         uploaded_at: 1_765_200_000,
         eco: None,
         e2ee: None,
+        e2ee_assets: None,
         public_fab_zip_sha256: None,
     };
     let owned = |revision: &RevisionInfo| -> std::result::Result<OwnerRevision, String> {
@@ -786,9 +789,9 @@ fn publishing_vectors(
     let upload = ProjectUpload {
         parent: Some(first.sha256),
         machine: text("bench")?,
-        visibility: Visibility::Public,
+        visibility: Some(Visibility::Public),
         licence: licence.clone(),
-        download: true,
+        download: Some(true),
         file: sparksmith_hub_contract::hash::base64_encode(&file),
         previews: Previews {
             model: sparksmith_hub_contract::hash::base64_encode(b"glTF"),
@@ -799,6 +802,8 @@ fn publishing_vectors(
         remix_of: Some(remix_of.clone()),
         eco: None,
         e2ee: None,
+        e2ee_assets: None,
+        encrypted_bom_b64: None,
         fab_zip: None,
         public_fab_zip_sha256: None,
         compatible_fab_providers: Vec::new(),

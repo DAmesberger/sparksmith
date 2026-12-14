@@ -65,11 +65,14 @@ fn turn(engine: &Engine, designator: &str, by: f64) -> Fallible<Operation> {
         .project()
         .placement_of(instance)
         .ok_or("not placed")?;
-    Ok(Operation::Layout(LayoutCommand::Move {
-        instance,
-        position: placement.position,
-        rotation_deg: placement.rotation_deg + by,
-        layer: placement.layer,
+    Ok(Operation::Layout(LayoutCommand::MoveParts {
+        moves: vec![sparksmith_core::layout::arrange::PartMove {
+            instance,
+            position: placement.position_mm(),
+            rotation_deg: placement.rotation_deg() + by,
+            layer: placement.layer,
+        }],
+        copper: None,
     }))
 }
 
@@ -150,7 +153,7 @@ fn rerouted_by_hand() -> Fallible<Engine> {
         .project()
         .tracks
         .iter()
-        .filter(|t| pair.has(t.net) && t.start[1].min(t.end[1]) >= 13.55 - 1e-6)
+        .filter(|t| pair.has(t.net) && t.start_mm()[1].min(t.end_mm()[1]) >= 13.55 - 1e-6)
         .map(|t| t.id)
         .collect();
     engine.apply(

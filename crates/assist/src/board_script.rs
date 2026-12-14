@@ -248,7 +248,7 @@ pub(crate) fn steps() -> Vec<Step> {
         vec![apply(
             m,
             vec![
-                json!({"op": "layout.set_board_size", "params": {"size": [30.0, 20.0]}}),
+                json!({"op": "board.set_rectangle", "params": {"size": [30.0, 20.0]}}),
                 json!({"op": "layout.sync", "params": {}}),
             ],
         )]
@@ -257,7 +257,7 @@ pub(crate) fn steps() -> Vec<Step> {
     let l = learnt.clone();
     out.push(Box::new(move |m| {
         let ids = l.borrow()["instances"].clone();
-        let ops = [
+        let moves: Vec<Value> = [
             ([5.0, 10.0], 90.0),
             ([15.0, 6.0], 0.0),
             ([24.0, 10.0], 270.0),
@@ -265,11 +265,13 @@ pub(crate) fn steps() -> Vec<Step> {
         .iter()
         .enumerate()
         .map(|(k, (at, rotation))| {
-            json!({"op": "layout.move", "params": {
-                "instance": ids[k], "position": at, "rotation_deg": rotation, "layer": "Top"}})
+            json!({"instance": ids[k], "position": at, "rotation_deg": rotation, "layer": "top"})
         })
         .collect();
-        vec![apply(m, ops)]
+        vec![apply(
+            m,
+            vec![json!({"op": "layout.move_parts", "params": {"moves": moves}})],
+        )]
     }));
     // 11. Where the pads are.
     out.push(Box::new(|_| {
@@ -306,7 +308,7 @@ pub(crate) fn steps() -> Vec<Step> {
         for (net, path) in paths {
             for leg in path.windows(2) {
                 ops.push(json!({"op": "layout.route", "params": {"request": {
-                    "net": net, "start": leg[0], "end": leg[1], "width": 0.25, "layer": "Top"}}}));
+                    "net": net, "start": leg[0], "end": leg[1], "width": 0.25, "layer": "top"}}}));
             }
         }
         vec![apply(m, ops)]
@@ -333,7 +335,7 @@ pub(crate) fn steps() -> Vec<Step> {
         vec![apply(
             m,
             vec![
-                json!({"op": "fill.add", "params": {"fill": {"layer": "Bottom", "net": gnd, "region": "board", "name": "GND"}}}),
+                json!({"op": "fill.add", "params": {"fill": {"layer": "bottom", "net": gnd, "region": "board", "name": "GND"}}}),
                 json!({"op": "fill.refill", "params": {"target": {"fills": "all"}}}),
             ],
         )]
@@ -438,7 +440,7 @@ impl Scripted {
                     .map(|object| object["id"].clone());
                 vec![(
                     "apply",
-                    json!({"expected_revision":revision(m),"operations":[{"op":"layout.via_delete","params":{"id":id}}]}),
+                    json!({"expected_revision":revision(m),"operations":[{"op":"layout.delete_objects","params":{"objects":{"vias":[id]}}}]}),
                 )]
             }),
             Box::new(move |m| {
@@ -483,7 +485,7 @@ impl Scripted {
             Box::new(|_| {
                 vec![
                     ("describe", json!({"name":"layout.track_set"})),
-                    ("describe", json!({"name":"layout.set_board_size"})),
+                    ("describe", json!({"name":"board.set_rectangle"})),
                     (
                         "query",
                         json!({"name":"project.inspect","params":{"at":"/project/tracks"}}),
@@ -498,7 +500,7 @@ impl Scripted {
                     .flatten()
                     .map(|t| json!({"op":"layout.track_set","params":{"id":t["id"],"width":0.5}}))
                     .collect();
-                operations.push(json!({"op":"layout.set_board_size","params":{"size":[24,20]}}));
+                operations.push(json!({"op":"board.set_rectangle","params":{"size":[24,20]}}));
                 vec![(
                     "apply",
                     json!({"expected_revision":revision(messages),"operations":operations}),

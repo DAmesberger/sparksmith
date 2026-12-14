@@ -30,6 +30,10 @@ use solidcraft_control::Effect;
 use solidcraft_control::auth;
 pub use solidcraft_control::auth::{App, ClientToken, Listen};
 use solidcraft_control::server::{Hub, Protocol, Summary, Waits};
+pub use solidcraft_control::{
+    ControlRequest, DOCUMENT_WATCH, DocumentWatch, FeatureChanges, FeatureRef, KeptFeature,
+    Subscriber,
+};
 use sparksmith_core::Class;
 use std::ffi::OsString;
 use std::io::{BufReader, Read, Write};
@@ -40,15 +44,19 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-pub use solidcraft_control::ControlRequest;
-
 /// Run one call of the front door: a [`Call`] envelope.
 pub const CALL: &str = "surface.call";
 /// The project's revision now, and whether it can undo and redo.
 pub const REVISION: &str = "project.revision";
+/// Subscribe to live document change notifications (`control.subscribe`).
+pub const SUBSCRIBE: &str = "control.subscribe";
 /// The first port tried; the next free one of [`auth::PORT_TRIES`] when it
 /// is taken. Below the ephemeral ranges, apart from Solidcraft's 27878.
 pub const DEFAULT_PORT: u16 = 27979;
+/// SolidCraft's default loopback control port (Slice B7 live IPC).
+pub const SOLIDCRAFT_DEFAULT_PORT: u16 = 27878;
+/// SolidCraft's change event name on its loopback control channel.
+pub const SOLIDCRAFT_CHANGE_EVENT: &str = "design.changed";
 /// How a remote agent on the live channel is named to the gate.
 const CLIENT: &str = "live";
 /// Connections served at once.
@@ -93,8 +101,43 @@ fn control_env(name: &str) -> Option<OsString> {
     std::env::var_os(format!("SPARKSMITH_{name}"))
 }
 
+/// SolidCraft's control channel descriptor for Slice B7 discovery
+/// (`SOLIDCRAFT_CONTROL_DIR`, `SOLIDCRAFT_CONTROL_TOKEN`, default port 27878).
+pub const SOLIDCRAFT_APP: App = App {
+    name: "SolidCraft",
+    data_dir: solidcraft_data_dir,
+    env: solidcraft_control_env,
+    utc: seconds,
+    default_port: SOLIDCRAFT_DEFAULT_PORT,
+};
+
+fn solidcraft_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("SOLIDCRAFT_DATA_DIR")
+        .or_else(|| std::env::var_os("SOLIDCRAFT_CONFIG_DIR"))
+    {
+        return Some(PathBuf::from(dir));
+    }
+    config_dir().and_then(|dir| dir.parent().map(|parent| parent.join("solidcraft")))
+}
+
+fn solidcraft_control_env(name: &str) -> Option<OsString> {
+    std::env::var_os(format!("SOLIDCRAFT_{name}"))
+}
+
 fn seconds(secs: u64) -> String {
     format!("at {secs} s after the Unix epoch")
+}
+
+/// Stable document identifier reported by [`SUBSCRIBE`] and [`Endpoint::publish_live`].
+pub fn document_id(session: &Session) -> String {
+    if let Some(path) = session.path() {
+        return path.display().to_string();
+    }
+    let name = session.engine().project().name.trim();
+    if !name.is_empty() {
+        return format!("project:{name}");
+    }
+    "untitled".into()
 }
 
 /// What the live channel's requests are, for the control server's
@@ -120,7 +163,7 @@ impl Protocol for LiveProtocol {
             .map(|meta| meta.name.as_str());
         let effect = match (method, class) {
             // A show entry changes only the window, never the project.
-            (REVISION, _) | (_, Some(Class::Read | Class::Show)) => Effect::ReadsOnly,
+            (REVISION | SUBSCRIBE, _) | (_, Some(Class::Read | Class::Show)) => Effect::ReadsOnly,
             (_, Some(Class::Ask)) if names_path => Effect::WritesFile,
             _ => Effect::Changes,
         };
@@ -153,7 +196,20 @@ impl Protocol for LiveProtocol {
         DOCS
     }
     fn capabilities(&self) -> Value {
-        json!({"methods": [CALL, REVISION]})
+        json!({
+            "methods": [CALL, REVISION, SUBSCRIBE],
+            "subscribe": {"changes": true, "in_progress": true},
+        })
+    }
+    fn is_read_only(&self, method: &str, params: &Value) -> bool {
+        matches!(method, REVISION | SUBSCRIBE)
+            || (method == CALL
+                && serde_json::from_value::<Call>(params.clone())
+                    .ok()
+                    .and_then(|call| front::read(&call).ok())
+                    .is_some_and(|target| {
+                        matches!(target.request.effective_class(), Class::Read | Class::Show)
+                    }))
     }
 }
 
@@ -176,6 +232,7 @@ pub struct Endpoint {
     port: u16,
     token: String,
     app: App,
+    watch: &'static DocumentWatch,
     requests: Receiver<ControlRequest>,
     stop: Arc<AtomicBool>,
     open: Arc<Mutex<Open>>,
@@ -203,6 +260,17 @@ impl Endpoint {
         listen: Listen,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
+        Self::start_with_watch(app, listen, &DOCUMENT_WATCH, wake)
+    }
+
+    /// [`Endpoint::start`] backed by a specific [`DocumentWatch`] (useful for
+    /// isolated integration tests alongside the process-wide [`DOCUMENT_WATCH`]).
+    pub fn start_with_watch(
+        app: App,
+        listen: Listen,
+        watch: &'static DocumentWatch,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         let listener = match listen {
             Listen::Exact(port) => TcpListener::bind(("127.0.0.1", port))?,
             Listen::Default => auth::bind_with_fallback(app.default_port, auth::PORT_TRIES)?,
@@ -222,11 +290,13 @@ impl Endpoint {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let hub_wake = Arc::clone(&wake);
         let hub = Arc::new(
-            Hub::new(LiveProtocol, move || hub_wake(), MAX_LINE).with_waits(Waits {
-                short: WAIT,
-                long: WAIT,
-                token: TOKEN_WAIT,
-            }),
+            Hub::new(LiveProtocol, move || hub_wake(), MAX_LINE)
+                .with_watch(watch)
+                .with_waits(Waits {
+                    short: WAIT,
+                    long: WAIT,
+                    token: TOKEN_WAIT,
+                }),
         );
         let stop = Arc::new(AtomicBool::new(false));
         let open = Arc::new(Mutex::new(Open::default()));
@@ -293,6 +363,7 @@ impl Endpoint {
             port,
             token,
             app,
+            watch,
             requests,
             stop,
             open,
@@ -310,6 +381,49 @@ impl Endpoint {
     /// for tests. Never log it.
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    /// The [`DocumentWatch`] subscribed peers listen to on this endpoint.
+    pub fn watch(&self) -> &'static DocumentWatch {
+        self.watch
+    }
+
+    /// Whether at least one peer has an active `control.subscribe` stream.
+    pub fn subscribed(&self) -> bool {
+        self.watch.subscribed()
+    }
+
+    /// Whether a subscriber requested feature-level diffs and the watch does
+    /// not yet hold features for `(document_id, revision)`.
+    pub fn wants_features(&self, document_id: &str, revision: u64) -> bool {
+        self.watch.wants_features(document_id, revision)
+    }
+
+    /// Publish the current document state to subscribed peers via
+    /// [`DocumentWatch::publish_live`], including whether an interactive edit
+    /// (`in_progress`) is open.
+    pub fn publish_live(&self, document_id: &str, revision: u64, in_progress: bool) {
+        self.watch.publish_live(document_id, revision, in_progress);
+    }
+
+    /// Publish the current document state along with feature fingerprints so
+    /// `control.subscribe {"changes": true}` subscribers receive typed feature
+    /// diffs (`created`, `changed`, `deleted`).
+    pub fn publish_features_live(
+        &self,
+        document_id: &str,
+        revision: u64,
+        features: Vec<KeptFeature>,
+        in_progress: bool,
+    ) {
+        self.watch
+            .publish_features_live(document_id, revision, features, in_progress);
+    }
+
+    /// Post a one-off structured event (`{"event": event, "params": params}`)
+    /// to subscribed peers.
+    pub fn post_event(&self, event: &str, params: Value) {
+        self.watch.post(event, params);
     }
 
     /// Connections open now (one that has not shown the token yet closes
@@ -479,12 +593,19 @@ pub fn admit(
                 "can_redo": engine.can_redo(),
             }}));
         }
+        SUBSCRIBE => {
+            return Verdict::Reply(json!({"ok": true, "result": {
+                "document_id": document_id(session),
+                "revision": engine.revision(),
+                "in_progress": window.busy().is_some(),
+            }}));
+        }
         CALL => {}
         other => {
             let shown: String = other.chars().take(64).collect();
             return Verdict::Reply(json!({"ok": false, "error": {
                 "code": "live.unknown_method",
-                "message": format!("unknown method {shown}: use {CALL} or {REVISION}"),
+                "message": format!("unknown method {shown}: use {CALL}, {REVISION}, or {SUBSCRIBE}"),
             }}));
         }
     }
@@ -714,6 +835,338 @@ impl Client {
         self.connection = Some((reader, writer));
         Ok(reply)
     }
+}
+
+/// Snapshot reported in the reply to `control.subscribe`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SolidCraftDocument {
+    pub document_id: String,
+    pub revision: u64,
+    pub in_progress: bool,
+}
+
+/// Feature-level diff carried by `control.subscribe {"changes": true}` events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SolidCraftFeatureDiff {
+    pub since: u64,
+    pub features: FeatureChanges,
+}
+
+/// A live change event pushed by a linked SolidCraft (or Sparksmith) control
+/// channel after `control.subscribe`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SolidCraftChangeEvent {
+    pub event: String,
+    pub document_id: String,
+    pub revision: u64,
+    pub in_progress: bool,
+    pub changes: Option<SolidCraftFeatureDiff>,
+}
+
+/// Incoming live notifications delivered by [`SolidCraftWatch`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SolidCraftWatchEvent {
+    Changed(SolidCraftChangeEvent),
+    EventsDropped { count: u64 },
+    Custom { event: String, params: Value },
+    Disconnected { reason: String },
+}
+
+fn parse_feature_refs(value: Option<&Value>) -> Vec<FeatureRef> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(FeatureRef {
+                        id: item.get("id")?.as_u64()?,
+                        component: item.get("component")?.as_u64()?,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_feature_diff(value: &Value) -> Option<SolidCraftFeatureDiff> {
+    let since = value.get("since")?.as_u64()?;
+    let features_obj = value.get("features")?;
+    Some(SolidCraftFeatureDiff {
+        since,
+        features: FeatureChanges {
+            created: parse_feature_refs(features_obj.get("created")),
+            changed: parse_feature_refs(features_obj.get("changed")),
+            deleted: parse_feature_refs(features_obj.get("deleted")),
+        },
+    })
+}
+
+fn parse_watch_event(line: &Value) -> Option<SolidCraftWatchEvent> {
+    let event = line.get("event")?.as_str()?;
+    let params = line.get("params").cloned().unwrap_or(Value::Null);
+    if event == "events.dropped" {
+        let count = params.get("count").and_then(Value::as_u64).unwrap_or(0);
+        return Some(SolidCraftWatchEvent::EventsDropped { count });
+    }
+    if let (Some(document_id), Some(revision)) = (
+        params.get("document_id").and_then(Value::as_str),
+        params.get("revision").and_then(Value::as_u64),
+    ) {
+        let in_progress = params
+            .get("in_progress")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let changes = params.get("changes").and_then(parse_feature_diff);
+        return Some(SolidCraftWatchEvent::Changed(SolidCraftChangeEvent {
+            event: event.to_owned(),
+            document_id: document_id.to_owned(),
+            revision,
+            in_progress,
+            changes,
+        }));
+    }
+    Some(SolidCraftWatchEvent::Custom {
+        event: event.to_owned(),
+        params,
+    })
+}
+
+/// Live loopback subscriber to a running SolidCraft `v0.64.0` control server
+/// (Slice B7). Sends `control.subscribe {"changes": true}` on connect and
+/// streams pushed `design.changed` / `events.dropped` notifications into a
+/// non-blocking channel so the desktop UI can react without polling disk.
+pub struct SolidCraftWatch {
+    port: u16,
+    initial: SolidCraftDocument,
+    events: Receiver<SolidCraftWatchEvent>,
+    connected: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    stream: TcpStream,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for SolidCraftWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SolidCraftWatch")
+            .field("port", &self.port)
+            .field("initial", &self.initial)
+            .field("connected", &self.is_connected())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SolidCraftWatch {
+    /// Discover a running SolidCraft (or custom `app`) loopback server via its
+    /// discovery/token files or environment overrides and subscribe.
+    pub fn discover(
+        app: &App,
+        port: Option<u16>,
+        token: Option<&str>,
+        changes: bool,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let port = port.or_else(|| app.read_current_port()).ok_or_else(|| {
+            format!(
+                "no {} window has its control channel open (default port {})",
+                app.name, app.default_port
+            )
+        })?;
+        let token = app
+            .client_token(port, token)
+            .ok_or_else(|| format!("no control token found for {} on port {port}", app.name))?;
+        Self::connect(port, token, changes, wake)
+    }
+
+    /// Connect to a loopback control server on `127.0.0.1:port`, authenticate
+    /// with `token`, and issue `control.subscribe {"changes": changes}`.
+    pub fn connect(
+        port: u16,
+        token: ClientToken,
+        changes: bool,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let unreachable = |error: std::io::Error| {
+            format!(
+                "could not reach {} on 127.0.0.1:{port}: {error}",
+                token.app.name
+            )
+        };
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(unreachable)?;
+        let read_stream = stream.try_clone().map_err(unreachable)?;
+        read_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(unreachable)?;
+        let req = json!({
+            "id": 1,
+            "method": SUBSCRIBE,
+            "params": {"changes": changes},
+            "token": token.token,
+        });
+        let mut bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        stream.write_all(&bytes).map_err(unreachable)?;
+
+        let mut reader = BufReader::new(read_stream);
+        let reply_line = match crate::lines::next(&mut reader, MAX_REPLY) {
+            Ok(Some(crate::lines::Line::Text(text))) => text,
+            Ok(Some(_)) => return Err("unreadable control.subscribe reply".into()),
+            Ok(None) => return Err("control channel closed before control.subscribe reply".into()),
+            Err(error) => return Err(format!("control.subscribe read failed: {error}")),
+        };
+        let reply: Value = serde_json::from_str(&reply_line)
+            .map_err(|e| format!("invalid control.subscribe JSON reply: {e}"))?;
+        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+            if let Some(text) = reply.get("error").and_then(Value::as_str) {
+                if text.starts_with("unauthorized") {
+                    return Err(token.explain_error(text));
+                }
+                return Err(format!("control.subscribe refused: {text}"));
+            }
+            return Err(format!("control.subscribe refused: {reply}"));
+        }
+        let result = reply
+            .get("result")
+            .ok_or_else(|| format!("control.subscribe reply missing result: {reply}"))?;
+        let document_id = result
+            .get("document_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("control.subscribe reply missing document_id: {reply}"))?
+            .to_owned();
+        let revision = result
+            .get("revision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("control.subscribe reply missing revision: {reply}"))?;
+        let in_progress = result
+            .get("in_progress")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let initial = SolidCraftDocument {
+            document_id,
+            revision,
+            in_progress,
+        };
+
+        // Switch to short poll timeout on the background stream reader so
+        // `stop` is observed promptly even if the peer is quiet.
+        let _ = reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(200)));
+
+        let (tx, events) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let connected = Arc::new(AtomicBool::new(true));
+        let worker_stop = Arc::clone(&stop);
+        let worker_connected = Arc::clone(&connected);
+        let handle = std::thread::Builder::new()
+            .name("sparksmith-solidcraft-watch".into())
+            .spawn(move || {
+                let mut reason = String::from("closed");
+                while !worker_stop.load(Ordering::Acquire) {
+                    match crate::lines::next(&mut reader, MAX_REPLY) {
+                        Ok(Some(crate::lines::Line::Text(text))) => {
+                            if let Ok(value) = serde_json::from_str::<Value>(&text)
+                                && let Some(event) = parse_watch_event(&value)
+                            {
+                                if tx.send(event).is_err() {
+                                    break;
+                                }
+                                wake();
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            reason = "peer closed control stream".into();
+                            break;
+                        }
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(err) => {
+                            reason = err.to_string();
+                            break;
+                        }
+                    }
+                }
+                worker_connected.store(false, Ordering::Release);
+                if !worker_stop.load(Ordering::Acquire) {
+                    let _ = tx.send(SolidCraftWatchEvent::Disconnected { reason });
+                    wake();
+                }
+            })
+            .map_err(|e| format!("failed to spawn solidcraft watch thread: {e}"))?;
+
+        Ok(Self {
+            port,
+            initial,
+            events,
+            connected,
+            stop,
+            stream,
+            reader: Some(handle),
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Document snapshot returned when the subscription opened.
+    pub fn initial(&self) -> &SolidCraftDocument {
+        &self.initial
+    }
+
+    /// Whether the underlying loopback stream is still open.
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    /// Drain all queued live notifications without blocking (UI frame loop).
+    pub fn poll(&self) -> Vec<SolidCraftWatchEvent> {
+        let mut out = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            out.push(event);
+        }
+        out
+    }
+
+    /// Wait up to `timeout` for the next live notification.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<SolidCraftWatchEvent> {
+        self.events.recv_timeout(timeout).ok()
+    }
+
+    /// Close the subscription stream and join the background reader thread.
+    pub fn disconnect(mut self) {
+        self.shutdown_inner();
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn shutdown_inner(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.connected.store(false, Ordering::Release);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+impl Drop for SolidCraftWatch {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+/// Ask a running SolidCraft window over its loopback control channel to reload
+/// its linked components (`engine.execute component.update_links`) after a
+/// reviewed board publish (Slice B7).
+pub fn notify_solidcraft_update_links(port: u16, token: ClientToken) -> Result<Value, String> {
+    let mut client = Client::with_token(port, token);
+    client.call(
+        "engine.execute",
+        json!({"command": "component.update_links", "params": {}}),
+    )
 }
 
 #[cfg(test)]

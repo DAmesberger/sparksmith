@@ -73,7 +73,7 @@ fn batch(
 }
 
 fn bytes(session: &Session) -> Fallible<Vec<u8>> {
-    Ok(sparksmith_core::format::encode(
+    Ok(sparksmith_io::encode_container_bytes(
         &EditorFile::from_document(session.engine().document()),
     )?)
 }

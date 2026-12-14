@@ -33,7 +33,7 @@ fn apply(session: &mut Session, operation: Value) -> Value {
 fn j1(session: &Session) -> TestResult<(u64, [f64; 2])> {
     let project = session.engine().project();
     let id = project.instance_by_designator("J1").ok_or("J1")?.id;
-    let at = project.placement_of(id).ok_or("J1 placed")?.position;
+    let at = project.placement_of(id).ok_or("J1 placed")?.position_mm();
     Ok((id, at))
 }
 
@@ -165,8 +165,11 @@ fn pick_to_bottom(session: &Session, designator: &str, at: [f64; 3]) -> TestResu
     )?;
     let on_board = view::transformed(trace, &view::part_transform(placement));
     let bottom = FeatureGeometry::Line {
-        a: [0.0, 0.0],
-        b: [project.board_size[0], 0.0],
+        a: sparksmith_core::units::PointNm::default(),
+        b: sparksmith_core::units::PointNm::new(
+            project.board_size.x_nm,
+            sparksmith_core::units::Nm::ZERO,
+        ),
     };
     let shown = view::shown(&on_board, &bottom).ok_or("shown")?;
     Ok((
@@ -231,7 +234,7 @@ fn a_second_distance_that_only_a_turn_would_satisfy_is_refused() -> TestResult {
     assert_eq!(session.engine().to_file(), before);
     let project = session.engine().project();
     let id = project.instance_by_designator("J1").ok_or("J1")?.id;
-    assert_eq!(project.placement_of(id).ok_or("J1")?.rotation_deg, 0.0);
+    assert_eq!(project.placement_of(id).ok_or("J1")?.rotation_deg(), 0.0);
     Ok(())
 }
 
@@ -282,23 +285,25 @@ fn an_edge_dimension_moves_the_part_to_the_value_shown() -> TestResult {
     let via = project
         .vias
         .iter()
-        .find(|v| project.net_name(v.net) == "VBUS" && close(v.position, [22.4, 9.6]))
+        .find(|v| project.net_name(v.net) == "VBUS" && close(v.position_mm(), [22.4, 9.6]))
         .ok_or("VBUS transition")?
         .clone();
     let next = [22.4, 8.8];
+    let next_nm = sparksmith_core::units::PointNm::from_mm_f64_rounded(next)?;
     let replace: Vec<_> = project
         .tracks
         .iter()
         .filter(|t| {
-            t.net == via.net && (close(t.start, via.position) || close(t.end, via.position))
+            t.net == via.net
+                && (close(t.start_mm(), via.position_mm()) || close(t.end_mm(), via.position_mm()))
         })
         .map(|t| {
             let mut track = t.clone();
-            if close(track.start, via.position) {
-                track.start = next;
+            if close(track.start_mm(), via.position_mm()) {
+                track.start = next_nm;
             }
-            if close(track.end, via.position) {
-                track.end = next;
+            if close(track.end_mm(), via.position_mm()) {
+                track.end = next_nm;
             }
             track
         })
@@ -361,11 +366,11 @@ fn an_edge_dimension_moves_the_part_to_the_value_shown() -> TestResult {
     let r5 = project.instance_by_designator("R5").ok_or("R5")?.id;
     let placed = project.placement_of(r5).ok_or("R5")?;
     assert!(
-        close(placed.position, [24.0, 11.0]),
+        close(placed.position_mm(), [24.0, 11.0]),
         "{:?}",
         placed.position
     );
-    assert_eq!(placed.rotation_deg, 90.0);
+    assert_eq!(placed.rotation_deg(), 90.0);
     let (_, shown) = pick_to_bottom(&session, "R5", [24.385, 11.0, 0.2])?;
     assert!((shown - 11.0).abs() < 1e-9, "{shown}");
     connected(&session)?;

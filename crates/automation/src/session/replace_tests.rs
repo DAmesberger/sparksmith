@@ -501,8 +501,8 @@ fn a_locked_part_or_block_blocks_its_replacement() -> Fallible {
         let (lock, unlock, why) = if how == "part" {
             let lock = |on: bool| {
                 (
-                    "layout.placement_lock",
-                    json!({"instance": u1, "locked": on}),
+                    "layout.lock_objects",
+                    json!({"objects": {"parts": [u1]}, "locked": on}),
                 )
             };
             (
@@ -531,7 +531,7 @@ fn a_locked_part_or_block_blocks_its_replacement() -> Fallible {
             s.engine()
                 .project()
                 .placement_of(u1)
-                .map(|p| (p.position, p.rotation_deg))
+                .map(|p| (p.position, p.rotation_deg()))
         };
         let before = place(&session);
         let component = instance(&session, "U1")?.component;

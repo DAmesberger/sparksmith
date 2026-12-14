@@ -255,10 +255,10 @@ pub fn footprint_lands(engine: &Engine, footprint: FootprintRef) -> Result<Vec<M
         .collect()
 }
 
-/// `layout.place_part_file`.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+/// Source selection, parameter values, and licensing for `layout.place_part_file`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct PlacePartFileParams {
+pub struct PartFileSourceParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<sparksmith_core::permission::FilePath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +269,17 @@ pub struct PlacePartFileParams {
     #[serde(default, deserialize_with = "super::part_files::wire_values")]
     #[schemars(with = "super::part_files::WireValues")]
     pub values: PartValues,
+    /// A file's licence (SPDX), required for `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redistribution: Option<Redistribution>,
+}
+
+/// Board pose for `layout.place_part_file`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PartPlacementParams {
     /// Board position of the part origin, mm.
     pub position: Point,
     #[serde(default)]
@@ -276,20 +287,28 @@ pub struct PlacePartFileParams {
     /// `top` (default) or `bottom`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<Layer>,
+}
+
+/// Pad and land overrides for `layout.place_part_file`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PartFootprintParams {
     /// `mechanical` (default): pads land no terminal; `terminals`: each
     /// copper land its own terminal.
     #[serde(default)]
     pub pads: PadUse,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bom: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pick_and_place: Option<bool>,
     /// Explicit lands (footprint frame, mm); replaces a built-in's rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lands: Option<Vec<MechanicalLand>>,
     /// Copy the lands from this project footprint's pads instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lands_from: Option<FootprintRef>,
+}
+
+/// Naming and manufacturing flags for `layout.place_part_file`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PartIdentityParams {
     /// The part's name (the built-in's title or the file name otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -298,11 +317,26 @@ pub struct PlacePartFileParams {
     pub prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub designator: Option<String>,
-    /// A file's licence (SPDX), required for `path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub licence: Option<String>,
+    pub bom: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub redistribution: Option<Redistribution>,
+    pub pick_and_place: Option<bool>,
+}
+
+/// `layout.place_part_file`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlacePartFileParams {
+    /// Which part file, built-in, or library model to place, plus parameter values and licence.
+    pub source: PartFileSourceParams,
+    /// Board position, rotation, and side.
+    pub placement: PartPlacementParams,
+    /// Optional pad usage and explicit/copied lands.
+    #[serde(default)]
+    pub footprint: PartFootprintParams,
+    /// Optional name, prefix, designator, BOM, and pick-and-place flags.
+    #[serde(default)]
+    pub identity: PartIdentityParams,
     pub expected_revision: u64,
 }
 
@@ -315,34 +349,33 @@ impl PlacePartFileParams {
             PartFileSource::Model(m) => (None, None, Some(m)),
         };
         Self {
-            path,
-            builtin,
-            model,
-            values: PartValues::new(),
-            position,
-            rotation_deg: 0.0,
-            layer: None,
-            pads: PadUse::Mechanical,
-            bom: None,
-            pick_and_place: None,
-            lands: None,
-            lands_from: None,
-            name: None,
-            prefix: None,
-            designator: None,
-            licence: None,
-            redistribution: None,
+            source: PartFileSourceParams {
+                path,
+                builtin,
+                model,
+                values: PartValues::new(),
+                licence: None,
+                redistribution: None,
+            },
+            placement: PartPlacementParams {
+                position,
+                rotation_deg: 0.0,
+                layer: None,
+            },
+            footprint: PartFootprintParams::default(),
+            identity: PartIdentityParams::default(),
             expected_revision,
         }
     }
 
     pub fn source(&self) -> Result<PartFileSource> {
-        match (&self.path, &self.builtin, &self.model) {
+        match (&self.source.path, &self.source.builtin, &self.source.model) {
             (Some(p), None, None) => Ok(PartFileSource::Path(p.to_string())),
             (None, Some(b), None) => Ok(PartFileSource::Builtin(b.clone())),
             (None, None, Some(m)) => Ok(PartFileSource::Model(*m)),
             _ => Err(invalid(
-                "part_file.read: give exactly one of path, builtin and model".into(),
+                "part_file.read: give exactly one of source.path, source.builtin and source.model"
+                    .into(),
             )),
         }
     }
@@ -463,8 +496,8 @@ pub fn place_part_operation(
             bundle.root.revision.0,
         )));
     }
-    let part = checked(&read.bytes, &params.values)?;
-    let lands = match (&params.lands, params.lands_from) {
+    let part = checked(&read.bytes, &params.source.values)?;
+    let lands = match (&params.footprint.lands, params.footprint.lands_from) {
         (Some(_), Some(_)) => {
             return Err(invalid(
                 "part.lands: give lands or lands_from, not both".into(),
@@ -482,17 +515,19 @@ pub fn place_part_operation(
         engine,
         &read,
         hash,
-        params.licence.as_deref(),
-        params.redistribution,
+        params.source.licence.as_deref(),
+        params.source.redistribution,
         &part,
     )?;
     let spec = PartSpec {
         name: params
+            .identity
             .name
             .clone()
             .or_else(|| read.builtin.map(|b| b.title.clone()))
             .unwrap_or_else(|| read.file_name.trim_end_matches(".solidcraft").to_owned()),
         designator_prefix: params
+            .identity
             .prefix
             .clone()
             .or_else(|| read.builtin.map(|b| b.prefix.clone()))
@@ -502,19 +537,19 @@ pub fn place_part_operation(
             None => read.file_name.clone(),
         },
         model,
-        values: params.values.clone(),
+        values: params.source.values.clone(),
         derived: part_file::derived(&part)?,
         lands,
-        pads: params.pads,
-        bom: params.bom.unwrap_or(true),
-        pick_and_place: params.pick_and_place,
+        pads: params.footprint.pads,
+        bom: params.identity.bom.unwrap_or(true),
+        pick_and_place: params.identity.pick_and_place,
     };
     let operation = Operation::Layout(LayoutCommand::PlacePart {
         part: Box::new(spec),
-        position: params.position,
-        rotation_deg: params.rotation_deg,
-        layer: params.layer.unwrap_or(Layer::Top),
-        designator: params.designator.clone(),
+        position: params.placement.position,
+        rotation_deg: params.placement.rotation_deg,
+        layer: params.placement.layer.unwrap_or(Layer::Top),
+        designator: params.identity.designator.clone(),
     });
     Ok((operation, part.report()))
 }

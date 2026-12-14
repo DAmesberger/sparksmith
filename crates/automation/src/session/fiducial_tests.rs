@@ -76,16 +76,22 @@ fn place(session: &mut Session, instance: u64, at: [f64; 2], layer: &str) -> Tes
         .placements
         .iter()
         .any(|p| p.instance == instance);
-    apply(
-        session,
-        "Layout",
-        if placed {
-            "layout.move"
-        } else {
-            "layout.place"
-        },
-        json!({"instance": instance, "position": at, "rotation_deg": 0.0, "layer": layer}),
-    )?;
+    let layer = layer.to_ascii_lowercase();
+    if placed {
+        apply(
+            session,
+            "Layout",
+            "layout.move_parts",
+            json!({"moves": [{"instance": instance, "position": at, "rotation_deg": 0.0, "layer": layer}]}),
+        )?;
+    } else {
+        apply(
+            session,
+            "Layout",
+            "layout.place",
+            json!({"instance": instance, "position": at, "rotation_deg": 0.0, "layer": layer}),
+        )?;
+    }
     Ok(())
 }
 
@@ -345,10 +351,12 @@ fn a_track_across_a_fiducial_blocks_the_production_check() -> TestResult {
     project.tracks.push(Track {
         id: track,
         net,
-        start: [15.0, 20.0],
-        end: [25.0, 20.0],
-        width: 0.25,
+        start: sparksmith_core::units::PointNm::from_mm_f64_rounded([15.0, 20.0])?,
+        end: sparksmith_core::units::PointNm::from_mm_f64_rounded([25.0, 20.0])?,
+        width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.25)?,
         layer: CopperLayer::Top,
+        arc: None,
+        teardrop: None,
         locked: false,
     });
     let blocking = |project: &sparksmith_core::model::Project, code: &str| -> TestResult<usize> {

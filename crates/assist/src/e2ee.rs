@@ -19,8 +19,10 @@ use base64::engine::general_purpose::STANDARD as B64;
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use sparksmith_hub_contract::e2ee::{
-    AccountE2eeKeys, E2EE_ENVELOPE_VERSION, E2eeBlobKind, E2eeCipher, E2eeEnvelope,
-    ProjectE2eePolicy, RecipientKind, WrappedDek, WrappedDekList, aad,
+    AccountE2eeKeys, E2EE_ENVELOPE_VERSION, E2EE_REVISION_SCOPE as CONTRACT_REVISION_SCOPE,
+    E2eeBlobAsset, E2eeBlobKind, E2eeCipher, E2eeEnvelope, E2eeRevisionEnvelopes,
+    ProjectE2eePolicy, RecipientKind, WrappedDek, WrappedDekList, aad, revision_aad,
+    revision_aad_for_asset,
 };
 use sparksmith_hub_contract::project::{MilestoneList, MilestoneTag, ProjectRef};
 use sparksmith_hub_contract::route::Route;
@@ -28,10 +30,13 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use sparksmith_hub_contract::e2ee::{
-    AccountE2eeKeys as HubAccountE2eeKeys, E2eeBlobKind as HubE2eeBlobKind,
+    AccountE2eeKeys as HubAccountE2eeKeys, E2EE_ENVELOPE_HEADER as HUB_E2EE_ENVELOPE_HEADER,
+    E2eeBlobAsset as HubE2eeBlobAsset, E2eeBlobKind as HubE2eeBlobKind,
     E2eeCipher as HubE2eeCipher, E2eeEnvelope as HubE2eeEnvelope,
+    E2eeProjectInit as HubE2eeProjectInit, E2eeRevisionEnvelopes as HubE2eeRevisionEnvelopes,
     ProjectE2eePolicy as HubProjectE2eePolicy, RecipientKind as HubRecipientKind,
     WrappedDek as HubWrappedDek, WrappedDekList as HubWrappedDekList,
+    revision_aad as hub_revision_aad, revision_aad_for_asset as hub_revision_aad_for_asset,
 };
 pub use sparksmith_hub_contract::project::{MilestoneStage, MilestoneTag as HubMilestoneTag};
 
@@ -41,7 +46,7 @@ pub const E2EE_KEYCHAIN_SERVICE: &str = "sparksmith-e2ee";
 
 /// Canonical AAD scope identifier used when encrypting/decrypting project
 /// revision blobs (`E2eeBlobKind::Project`, previews, BOM).
-pub const E2EE_REVISION_SCOPE: &str = "revision";
+pub const E2EE_REVISION_SCOPE: &str = CONTRACT_REVISION_SCOPE;
 
 /// AES-256-GCM nonce length (96 bits / 12 bytes).
 pub const NONCE_LEN: usize = 12;
@@ -498,10 +503,124 @@ pub fn decrypt_blob(
         .map_err(|_| E2eeError::Decrypt)
 }
 
-/// Encrypted project artifact bundle ready for zero-knowledge Hub upload.
+/// Encrypt one board revision asset (`file`, `top`, `bottom`, `model`, or `bom`)
+/// using a fresh random 96-bit nonce and the canonical contract 1.14 AAD from
+/// [`sparksmith_hub_contract::e2ee::revision_aad`].
+pub fn encrypt_revision_asset(
+    dek: &ProjectDek,
+    publisher: &str,
+    project: &str,
+    asset: E2eeBlobAsset,
+    key_epoch: u32,
+    plaintext: &[u8],
+) -> Result<(E2eeEnvelope, Vec<u8>), E2eeError> {
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    fill_random(&mut nonce_bytes)?;
+    encrypt_revision_asset_with_nonce(
+        dek,
+        publisher,
+        project,
+        asset,
+        key_epoch,
+        &nonce_bytes,
+        plaintext,
+    )
+}
+
+fn encrypt_revision_asset_with_nonce(
+    dek: &ProjectDek,
+    publisher: &str,
+    project: &str,
+    asset: E2eeBlobAsset,
+    key_epoch: u32,
+    nonce_bytes: &[u8; NONCE_LEN],
+    plaintext: &[u8],
+) -> Result<(E2eeEnvelope, Vec<u8>), E2eeError> {
+    let kind = asset.blob_kind();
+    let cipher = Aes256Gcm::new_from_slice(dek.as_bytes())
+        .map_err(|_| E2eeError::InvalidKey("invalid AES-256 key length".into()))?;
+    let aad_str = revision_aad_for_asset(publisher, project, asset, key_epoch);
+    let nonce = Nonce::from_slice(nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: aad_str.as_bytes(),
+            },
+        )
+        .map_err(|_| E2eeError::Encrypt)?;
+    let envelope = E2eeEnvelope {
+        version: E2EE_ENVELOPE_VERSION,
+        cipher: E2eeCipher::Aes256Gcm,
+        key_epoch,
+        nonce_b64: B64.encode(nonce_bytes),
+        blob_kind: kind,
+    };
+    envelope
+        .check()
+        .map_err(|e| E2eeError::InvalidEnvelope(e.to_string()))?;
+    Ok((envelope, ciphertext))
+}
+
+/// Decrypt one board revision asset (`file`, `top`, `bottom`, `model`, or `bom`),
+/// strictly checking that `envelope.blob_kind` matches `asset.blob_kind()` and
+/// verifying the canonical contract 1.14 AAD from
+/// [`sparksmith_hub_contract::e2ee::revision_aad`].
+pub fn decrypt_revision_asset(
+    dek: &ProjectDek,
+    publisher: &str,
+    project: &str,
+    asset: E2eeBlobAsset,
+    envelope: &E2eeEnvelope,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, E2eeError> {
+    if envelope.blob_kind != asset.blob_kind() {
+        return Err(E2eeError::InvalidEnvelope(format!(
+            "asset '{}' expects blob_kind '{}', got '{}'",
+            asset.as_str(),
+            asset.blob_kind().as_str(),
+            envelope.blob_kind.as_str()
+        )));
+    }
+    envelope
+        .check()
+        .map_err(|e| E2eeError::InvalidEnvelope(e.to_string()))?;
+    match envelope.cipher {
+        E2eeCipher::Aes256Gcm => {}
+    }
+    let nonce_raw = B64
+        .decode(&envelope.nonce_b64)
+        .map_err(|_| E2eeError::InvalidEnvelope("nonce_b64 is not valid base64".into()))?;
+    if nonce_raw.len() != NONCE_LEN {
+        return Err(E2eeError::InvalidEnvelope(format!(
+            "AES-256-GCM nonce must be {NONCE_LEN} bytes, got {}",
+            nonce_raw.len()
+        )));
+    }
+    let cipher = Aes256Gcm::new_from_slice(dek.as_bytes())
+        .map_err(|_| E2eeError::InvalidKey("invalid AES-256 key length".into()))?;
+    let aad_str = revision_aad(publisher, project, envelope.blob_kind, envelope.key_epoch);
+    let nonce = Nonce::from_slice(&nonce_raw);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: aad_str.as_bytes(),
+            },
+        )
+        .map_err(|_| E2eeError::Decrypt)
+}
+
+/// Encrypted project artifact bundle ready for zero-knowledge Hub upload (1.14).
+///
+/// Every asset (`project`, `top`, `bottom`, `model`, `bom`) carries its own
+/// independent [`E2eeEnvelope`] with a unique random 96-bit nonce inside
+/// [`Self::envelopes`].
 #[derive(Clone, Debug)]
 pub struct EncryptedProjectBundle {
-    pub project_envelope: E2eeEnvelope,
+    pub envelopes: E2eeRevisionEnvelopes,
     pub project_ciphertext: Vec<u8>,
     pub model_glb_ciphertext: Vec<u8>,
     pub top_png_ciphertext: Vec<u8>,
@@ -509,9 +628,86 @@ pub struct EncryptedProjectBundle {
     pub bom_ciphertext: Vec<u8>,
 }
 
+impl EncryptedProjectBundle {
+    /// Convenience accessor for the `.sparksmith` file envelope (`envelopes.project`).
+    pub fn project_envelope(&self) -> &E2eeEnvelope {
+        &self.envelopes.project
+    }
+}
+
+/// Encrypt a `.sparksmith` file and its preview/BOM blobs locally with `dek`,
+/// authenticating every asset with canonical contract 1.14
+/// [`sparksmith_hub_contract::e2ee::revision_aad`] and independent 96-bit nonces.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_revision_bundle(
+    dek: &ProjectDek,
+    project: &ProjectRef,
+    key_epoch: u32,
+    project_bytes: &[u8],
+    model_glb: &[u8],
+    top_png: &[u8],
+    bottom_png: &[u8],
+    bom_json: &[u8],
+) -> Result<EncryptedProjectBundle, E2eeError> {
+    let publisher = project.publisher.as_str();
+    let proj = project.project.as_str();
+    let (project_envelope, project_ciphertext) = encrypt_revision_asset(
+        dek,
+        publisher,
+        proj,
+        E2eeBlobAsset::File,
+        key_epoch,
+        project_bytes,
+    )?;
+    let (top_envelope, top_png_ciphertext) =
+        encrypt_revision_asset(dek, publisher, proj, E2eeBlobAsset::Top, key_epoch, top_png)?;
+    let (bottom_envelope, bottom_png_ciphertext) = encrypt_revision_asset(
+        dek,
+        publisher,
+        proj,
+        E2eeBlobAsset::Bottom,
+        key_epoch,
+        bottom_png,
+    )?;
+    let (model_envelope, model_glb_ciphertext) = encrypt_revision_asset(
+        dek,
+        publisher,
+        proj,
+        E2eeBlobAsset::Model,
+        key_epoch,
+        model_glb,
+    )?;
+    let (bom_envelope, bom_ciphertext) = encrypt_revision_asset(
+        dek,
+        publisher,
+        proj,
+        E2eeBlobAsset::Bom,
+        key_epoch,
+        bom_json,
+    )?;
+    let envelopes = E2eeRevisionEnvelopes {
+        project: project_envelope,
+        top: Some(top_envelope),
+        bottom: Some(bottom_envelope),
+        model: Some(model_envelope),
+        bom: Some(bom_envelope),
+    };
+    envelopes
+        .check()
+        .map_err(|e| E2eeError::InvalidEnvelope(e.to_string()))?;
+    Ok(EncryptedProjectBundle {
+        envelopes,
+        project_ciphertext,
+        model_glb_ciphertext,
+        top_png_ciphertext,
+        bottom_png_ciphertext,
+        bom_ciphertext,
+    })
+}
+
 /// Encrypt a `.sparksmith` file and its preview/BOM blobs locally with `dek`.
-/// Each artifact is encrypted under its own [`E2eeBlobKind`] AAD slot so
-/// ciphertexts cannot be swapped across slots.
+/// Each artifact is encrypted under its own [`E2eeBlobKind`] AAD slot with a
+/// distinct random 96-bit nonce and recorded in `envelopes`.
 #[allow(clippy::too_many_arguments)]
 pub fn encrypt_project_bundle(
     dek: &ProjectDek,
@@ -532,7 +728,7 @@ pub fn encrypt_project_bundle(
         key_epoch,
         project_bytes,
     )?;
-    let (_, model_glb_ciphertext) = encrypt_blob(
+    let (model_envelope, model_glb_ciphertext) = encrypt_blob(
         dek,
         project_id,
         scope_id,
@@ -540,7 +736,7 @@ pub fn encrypt_project_bundle(
         key_epoch,
         model_glb,
     )?;
-    let (_, top_png_ciphertext) = encrypt_blob(
+    let (top_envelope, top_png_ciphertext) = encrypt_blob(
         dek,
         project_id,
         scope_id,
@@ -548,7 +744,7 @@ pub fn encrypt_project_bundle(
         key_epoch,
         top_png,
     )?;
-    let (_, bottom_png_ciphertext) = encrypt_blob(
+    let (bottom_envelope, bottom_png_ciphertext) = encrypt_blob(
         dek,
         project_id,
         scope_id,
@@ -556,7 +752,7 @@ pub fn encrypt_project_bundle(
         key_epoch,
         bottom_png,
     )?;
-    let (_, bom_ciphertext) = encrypt_blob(
+    let (bom_envelope, bom_ciphertext) = encrypt_blob(
         dek,
         project_id,
         scope_id,
@@ -564,8 +760,18 @@ pub fn encrypt_project_bundle(
         key_epoch,
         bom_json,
     )?;
+    let envelopes = E2eeRevisionEnvelopes {
+        project: project_envelope,
+        top: Some(top_envelope),
+        bottom: Some(bottom_envelope),
+        model: Some(model_envelope),
+        bom: Some(bom_envelope),
+    };
+    envelopes
+        .check()
+        .map_err(|e| E2eeError::InvalidEnvelope(e.to_string()))?;
     Ok(EncryptedProjectBundle {
-        project_envelope,
+        envelopes,
         project_ciphertext,
         model_glb_ciphertext,
         top_png_ciphertext,
@@ -716,6 +922,19 @@ pub fn wrap_dek_for_recipients(
     key_epoch: u32,
     recipients: &[DekRecipient],
 ) -> Result<WrappedDekList, E2eeError> {
+    wrap_dek_for_recipients_with_expected_epoch(dek, project_id, key_epoch, None, recipients)
+}
+
+/// Wrap `dek` for a list of recipients, attaching an optimistic concurrency
+/// `expected_epoch` guard (`0` for initial provisioning, or current active epoch
+/// on key rotation) so Hub refuses stale/raced writes with `409 e2ee.epoch_conflict`.
+pub fn wrap_dek_for_recipients_with_expected_epoch(
+    dek: &ProjectDek,
+    project_id: &str,
+    key_epoch: u32,
+    expected_epoch: Option<u32>,
+    recipients: &[DekRecipient],
+) -> Result<WrappedDekList, E2eeError> {
     let mut deks = Vec::with_capacity(recipients.len());
     for r in recipients {
         deks.push(wrap_dek(
@@ -727,23 +946,24 @@ pub fn wrap_dek_for_recipients(
             key_epoch,
         )?);
     }
-    let list = WrappedDekList { deks };
+    let list = WrappedDekList {
+        deks,
+        expected_epoch,
+    };
     list.check()
         .map_err(|e| E2eeError::InvalidEnvelope(e.to_string()))?;
     Ok(list)
 }
 
-/// Find and unwrap the project DEK for `key_epoch` from `list` using `keypair`.
+/// Find and unwrap the project DEK matching `key_epoch` (current or historical)
+/// from `list` via [`WrappedDekList::for_epoch`] using `keypair`.
 pub fn unwrap_project_dek(
     keypair: &AccountKeypair,
     list: &WrappedDekList,
     project_id: &str,
     key_epoch: u32,
 ) -> Result<ProjectDek, E2eeError> {
-    for wrapped in &list.deks {
-        if wrapped.key_epoch != key_epoch {
-            continue;
-        }
+    for wrapped in list.for_epoch(key_epoch) {
         if let Ok(dek) = unwrap_dek(keypair, wrapped, project_id) {
             return Ok(dek);
         }
@@ -881,15 +1101,28 @@ impl HubE2eeClient {
             .json(&Route::UpdateAccountE2eeKeys, Some(&body))
     }
 
-    /// `GET /v1/projects/{pub}/{proj}/e2ee/policy` — returns default disabled
-    /// policy if the server replies `404`.
-    pub fn get_project_policy(&self, project: &ProjectRef) -> Result<ProjectE2eePolicy, HubError> {
+    /// `GET /v1/projects/{pub}/{proj}/e2ee/policy` — strictly distinguishes
+    /// confirmed `404 Not Found` (`Ok(None)`) from transient/network/5xx errors
+    /// (`Err(...)`). Callers MUST abort sync on `Err` and never fall back to
+    /// default policy.
+    pub fn get_project_policy_confirmed(
+        &self,
+        project: &ProjectRef,
+    ) -> Result<Option<ProjectE2eePolicy>, HubError> {
         let route = Route::ProjectE2eePolicy(project.clone());
         match self.transport.json::<ProjectE2eePolicy>(&route, None) {
-            Ok(policy) => Ok(policy),
-            Err(HubError::Api { status: 404, .. }) => Ok(ProjectE2eePolicy::default()),
+            Ok(policy) => Ok(Some(policy)),
+            Err(HubError::Api { status: 404, .. }) => Ok(None),
             Err(err) => Err(err),
         }
+    }
+
+    /// `GET /v1/projects/{pub}/{proj}/e2ee/policy` — returns default disabled
+    /// policy only on confirmed `404`; propagates all transient/server errors.
+    pub fn get_project_policy(&self, project: &ProjectRef) -> Result<ProjectE2eePolicy, HubError> {
+        Ok(self
+            .get_project_policy_confirmed(project)?
+            .unwrap_or_default())
     }
 
     /// `PUT /v1/projects/{pub}/{proj}/e2ee/policy`
@@ -907,14 +1140,26 @@ impl HubE2eeClient {
         self.transport.json(&route, Some(&body))
     }
 
-    /// `GET /v1/projects/{pub}/{proj}/e2ee/deks`
-    pub fn get_project_deks(&self, project: &ProjectRef) -> Result<WrappedDekList, HubError> {
+    /// `GET /v1/projects/{pub}/{proj}/e2ee/deks` — strictly distinguishes
+    /// confirmed `404` (`Ok(None)`) from transient/network/5xx errors (`Err`).
+    pub fn get_project_deks_confirmed(
+        &self,
+        project: &ProjectRef,
+    ) -> Result<Option<WrappedDekList>, HubError> {
         let route = Route::ProjectWrappedDeks(project.clone());
         match self.transport.json::<WrappedDekList>(&route, None) {
-            Ok(list) => Ok(list),
-            Err(HubError::Api { status: 404, .. }) => Ok(WrappedDekList::default()),
+            Ok(list) => Ok(Some(list)),
+            Err(HubError::Api { status: 404, .. }) => Ok(None),
             Err(err) => Err(err),
         }
+    }
+
+    /// `GET /v1/projects/{pub}/{proj}/e2ee/deks` — returns empty list only on
+    /// confirmed `404`; propagates all transient/server errors.
+    pub fn get_project_deks(&self, project: &ProjectRef) -> Result<WrappedDekList, HubError> {
+        Ok(self
+            .get_project_deks_confirmed(project)?
+            .unwrap_or_default())
     }
 
     /// `PUT /v1/projects/{pub}/{proj}/e2ee/deks`
@@ -1130,6 +1375,7 @@ mod tests {
             allow_browser_preview: false,
             key_epoch: 1,
             org_escrow_pubkey_b64: None,
+            expected_epoch: None,
         })?;
         let expected_deks_json = serde_json::to_string(&WrappedDekList::default())?;
         let sha =
@@ -1206,6 +1452,7 @@ mod tests {
             allow_browser_preview: false,
             key_epoch: 1,
             org_escrow_pubkey_b64: None,
+            expected_epoch: Some(0),
         };
         assert!(client.put_project_policy(&pref, &policy)?.enabled);
         assert!(client.get_project_policy(&pref)?.enabled);
@@ -1220,6 +1467,231 @@ mod tests {
         assert_eq!(ms.milestones.len(), 1);
         assert_eq!(ms.milestones[0].name, "Rev A");
         let _ = server.join();
+        Ok(())
+    }
+
+    #[test]
+    fn per_asset_envelopes_match_contract_golden_vector_and_revision_aad()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let golden_json = include_str!("../../hub-contract/vectors/e2ee-revision-envelopes.json");
+        let golden: E2eeRevisionEnvelopes = serde_json::from_str(golden_json)?;
+        golden.check()?;
+
+        // Reproduce the exact golden nonces and verify every asset encrypts/decrypts
+        // under canonical `revision_aad("maker", "blinky", kind, 1)` and produces
+        // the exact golden `E2eeRevisionEnvelopes` JSON.
+        let dek = ProjectDek::from_bytes([0x42u8; KEY_LEN]);
+        let (proj_env, proj_ct) = encrypt_revision_asset_with_nonce(
+            &dek,
+            "maker",
+            "blinky",
+            E2eeBlobAsset::File,
+            1,
+            &[0x00; NONCE_LEN],
+            b"sparksmith-file-bytes",
+        )?;
+        let (top_env, top_ct) = encrypt_revision_asset_with_nonce(
+            &dek,
+            "maker",
+            "blinky",
+            E2eeBlobAsset::Top,
+            1,
+            &[0x01; NONCE_LEN],
+            b"top-png-bytes",
+        )?;
+        let (bot_env, bot_ct) = encrypt_revision_asset_with_nonce(
+            &dek,
+            "maker",
+            "blinky",
+            E2eeBlobAsset::Bottom,
+            1,
+            &[0x02; NONCE_LEN],
+            b"bottom-png-bytes",
+        )?;
+        let (model_env, model_ct) = encrypt_revision_asset_with_nonce(
+            &dek,
+            "maker",
+            "blinky",
+            E2eeBlobAsset::Model,
+            1,
+            &[0x03; NONCE_LEN],
+            b"glb-model-bytes",
+        )?;
+        let (bom_env, bom_ct) = encrypt_revision_asset_with_nonce(
+            &dek,
+            "maker",
+            "blinky",
+            E2eeBlobAsset::Bom,
+            1,
+            &[0x04; NONCE_LEN],
+            br#"{"format":1,"lines":[]}"#,
+        )?;
+
+        let built = E2eeRevisionEnvelopes {
+            project: proj_env,
+            top: Some(top_env),
+            bottom: Some(bot_env),
+            model: Some(model_env),
+            bom: Some(bom_env),
+        };
+        assert_eq!(built, golden);
+        assert_eq!(serde_json::to_string(&built)?, golden_json);
+        assert_eq!(
+            revision_aad("maker", "blinky", E2eeBlobKind::Project, 1),
+            "sparksmith-e2ee-v1|maker/blinky|revision|project|1"
+        );
+        assert_eq!(
+            revision_aad("maker", "blinky", E2eeBlobKind::PreviewPng, 1),
+            "sparksmith-e2ee-v1|maker/blinky|revision|preview_png|1"
+        );
+        assert_eq!(
+            revision_aad("maker", "blinky", E2eeBlobKind::PreviewGlb, 1),
+            "sparksmith-e2ee-v1|maker/blinky|revision|preview_glb|1"
+        );
+        assert_eq!(
+            revision_aad("maker", "blinky", E2eeBlobKind::Bom, 1),
+            "sparksmith-e2ee-v1|maker/blinky|revision|bom|1"
+        );
+
+        // Decrypt every asset independently using its own envelope.
+        assert_eq!(
+            decrypt_revision_asset(
+                &dek,
+                "maker",
+                "blinky",
+                E2eeBlobAsset::File,
+                &built.project,
+                &proj_ct
+            )?,
+            b"sparksmith-file-bytes"
+        );
+        assert_eq!(
+            decrypt_revision_asset(
+                &dek,
+                "maker",
+                "blinky",
+                E2eeBlobAsset::Top,
+                built.for_asset(E2eeBlobAsset::Top).ok_or("top")?,
+                &top_ct,
+            )?,
+            b"top-png-bytes"
+        );
+        assert_eq!(
+            decrypt_revision_asset(
+                &dek,
+                "maker",
+                "blinky",
+                E2eeBlobAsset::Bottom,
+                built.for_asset(E2eeBlobAsset::Bottom).ok_or("bottom")?,
+                &bot_ct,
+            )?,
+            b"bottom-png-bytes"
+        );
+        assert_eq!(
+            decrypt_revision_asset(
+                &dek,
+                "maker",
+                "blinky",
+                E2eeBlobAsset::Model,
+                built.for_asset(E2eeBlobAsset::Model).ok_or("model")?,
+                &model_ct,
+            )?,
+            b"glb-model-bytes"
+        );
+        assert_eq!(
+            decrypt_revision_asset(
+                &dek,
+                "maker",
+                "blinky",
+                E2eeBlobAsset::Bom,
+                built.for_asset(E2eeBlobAsset::Bom).ok_or("bom")?,
+                &bom_ct,
+            )?,
+            br#"{"format":1,"lines":[]}"#
+        );
+
+        // Cross-slot substitution (using project envelope to decrypt top PNG or BOM) MUST fail.
+        assert!(
+            decrypt_revision_asset(
+                &dek,
+                "maker",
+                "blinky",
+                E2eeBlobAsset::Top,
+                &built.project,
+                &top_ct
+            )
+            .is_err()
+        );
+        assert!(
+            decrypt_revision_asset(
+                &dek,
+                "maker",
+                "blinky",
+                E2eeBlobAsset::File,
+                &built.project,
+                &bom_ct
+            )
+            .is_err()
+        );
+
+        // Full `encrypt_revision_bundle` generates 5 distinct random nonces and passes check().
+        let pref = ProjectRef {
+            publisher: PublisherSlug::parse("maker").ok_or("pub")?,
+            project: EntryName::parse("blinky").ok_or("proj")?,
+        };
+        let bundle =
+            encrypt_revision_bundle(&dek, &pref, 2, b"proj", b"glb", b"top", b"bot", b"{}")?;
+        bundle.envelopes.check()?;
+        assert_eq!(
+            decrypt_revision_asset(
+                &dek,
+                "maker",
+                "blinky",
+                E2eeBlobAsset::Bom,
+                bundle
+                    .envelopes
+                    .for_asset(E2eeBlobAsset::Bom)
+                    .ok_or("bom")?,
+                &bundle.bom_ciphertext,
+            )?,
+            b"{}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn historical_epoch_dek_lookup_via_for_epoch_decrypts_older_revisions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let owner = AccountKeypair::generate()?;
+        let dek1 = ProjectDek::generate()?;
+        let dek2 = ProjectDek::generate()?;
+        let recipients = [DekRecipient {
+            kind: RecipientKind::Account,
+            id: "acme".into(),
+            x25519_pub_b64: owner.public_key_b64(),
+        }];
+        let mut combined = wrap_dek_for_recipients_with_expected_epoch(
+            &dek1,
+            "acme/ctrl",
+            1,
+            Some(0),
+            &recipients,
+        )?;
+        assert_eq!(combined.expected_epoch, Some(0));
+        let epoch2 = wrap_dek_for_recipients_with_expected_epoch(
+            &dek2,
+            "acme/ctrl",
+            2,
+            Some(1),
+            &recipients,
+        )?;
+        assert_eq!(epoch2.expected_epoch, Some(1));
+        combined.deks.extend(epoch2.deks);
+
+        let u1 = unwrap_project_dek(&owner, &combined, "acme/ctrl", 1)?;
+        let u2 = unwrap_project_dek(&owner, &combined, "acme/ctrl", 2)?;
+        assert_eq!(u1.as_bytes(), dek1.as_bytes());
+        assert_eq!(u2.as_bytes(), dek2.as_bytes());
         Ok(())
     }
 }

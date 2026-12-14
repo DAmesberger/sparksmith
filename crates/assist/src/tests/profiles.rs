@@ -56,7 +56,7 @@ fn a_call_that_succeeds_between_refusals_starts_the_count_again() -> Fallible {
     let edit = chat_call(
         "e",
         "query",
-        r#"{"name": "assist.pinout_edit", "params": {"format": 1}}"#,
+        r#"{"name": "assist.pinout_edit", "params": {"header": {"format": 1}}}"#,
     );
     let mut backend = openai(
         vec![apply(), edit, apply(), apply(), apply(), apply()],

@@ -37,7 +37,7 @@ fn run(session: &mut Session, who: Principal<'_>, call: Call) -> Result<Value, B
 fn add_via(session: &Session, x: f64) -> Value {
     let net = session.engine().project().nets.first().map_or(0, |n| n.id);
     json!({"via": {"net": net, "position": [x, 1.0], "drill": 0.3, "diameter": 0.6,
-        "span": "through", "tented": true}})
+        "span": "through", "tenting": "both"}})
 }
 
 /// The id of the via a reply added.
@@ -94,7 +94,7 @@ fn an_agents_stale_edit_goes_on_top_of_the_persons_unless_both_change_one_object
     let project = session.engine().project();
     let via = |id: u64| project.vias.iter().find(|v| v.id == id);
     assert!(via(theirs).is_some(), "the person's via stays");
-    assert_eq!(via(mine).map(|v| v.position), Some([2.0, 2.0]));
+    assert_eq!(via(mine).map(|v| v.position_mm()), Some([2.0, 2.0]));
     // The person moves their via; the agent, at the revision before that,
     // moves the same via: both change it, so it is refused, naming it,
     // and nothing changes.

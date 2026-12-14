@@ -158,7 +158,9 @@ fn a_waiver_states_the_value_it_accepts_and_lapses_when_it_gets_worse() -> Falli
                 "track_width_min" => sparksmith_core::rules::RuleKey::TrackWidthMin,
                 _ => sparksmith_core::rules::RuleKey::TrackWidthDefault,
             })?;
-            let value = serde_json::to_value(sparksmith_core::rules::RuleValue::Length(mm))?;
+            let value = serde_json::to_value(sparksmith_core::rules::RuleValue::Length(
+                sparksmith_core::units::Nm::from_mm_f64_rounded(mm)?,
+            ))?;
             apply(
                 session,
                 "Rules",
@@ -395,7 +397,9 @@ fn unwaived_errors_block_export_and_waivers_are_saved_and_undoable() -> Fallible
             engine.revision(),
             sparksmith_core::Operation::Rules(sparksmith_core::rules::RulesCommand::SetOverride {
                 key,
-                value: sparksmith_core::rules::RuleValue::Length(0.4),
+                value: sparksmith_core::rules::RuleValue::Length(
+                    sparksmith_core::units::Nm::from_mm_f64_rounded(0.4)?,
+                ),
             }),
         )?;
     }

@@ -525,7 +525,7 @@ fn every_ic_preset_lands_its_leads_at_every_quarter_turn() -> TestResult {
             let (package, footprint) =
                 landed(&session, generator, preset, params).map_err(|e| e.to_string())?;
             let (package, footprint) = (&package, &footprint);
-            for layer in ["Top", "Bottom"] {
+            for layer in ["top", "bottom"] {
                 for rotation in [0.0, 90.0, 180.0, 270.0] {
                     let placement = serde_json::from_value(json!({"instance": 1,
                         "position": [20.0, 15.0], "rotation_deg": rotation, "layer": layer,
@@ -883,7 +883,7 @@ fn tabbed_marking_pin1_dot_sits_over_pad_1_not_opposite_y_corner() -> TestResult
         let on_board = call(
             &mut session,
             "layout.place",
-            json!({"instance": inst_id, "position": [25.0, 20.0], "rotation_deg": 0.0, "layer": "Top"}),
+            json!({"instance": inst_id, "position": [25.0, 20.0], "rotation_deg": 0.0, "layer": "top"}),
         );
         assert_eq!(on_board["ok"], true, "{preset}: layout.place: {on_board}");
 
@@ -1041,7 +1041,7 @@ fn derived_dimensions_make_valid_parts_as_primary_values_change() -> TestResult 
             let project = session.engine().project();
             let (package, footprint) =
                 landed(&session, generator, preset, &params).map_err(|e| format!("{what}: {e}"))?;
-            for layer in ["Top", "Bottom"] {
+            for layer in ["top", "bottom"] {
                 for rotation in [0.0, 90.0, 180.0, 270.0] {
                     let placement = serde_json::from_value(json!({"instance": 1,
                         "position": [20.0, 15.0], "rotation_deg": rotation, "layer": layer,

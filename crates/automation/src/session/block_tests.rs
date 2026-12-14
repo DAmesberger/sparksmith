@@ -38,7 +38,10 @@ fn id(session: &Session, designator: &str) -> TestResult<Id> {
 
 fn at(session: &Session, part: Id) -> TestResult<Point> {
     let project = session.engine().project();
-    Ok(project.placement_of(part).ok_or("not placed")?.position)
+    Ok(project
+        .placement_of(part)
+        .ok_or("not placed")?
+        .position_mm())
 }
 
 fn rows(session: &mut Session) -> TestResult<Value> {

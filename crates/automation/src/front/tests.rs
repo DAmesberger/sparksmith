@@ -52,7 +52,7 @@ fn run(session: &mut Session, who: Principal<'_>, call: Call) -> Result<Value, B
 fn via_params(session: &Session) -> Value {
     let net = session.engine().project().nets.first().map_or(0, |n| n.id);
     json!({"via": {"net": net, "position": [1.0, 1.0], "drill": 0.3, "diameter": 0.6,
-        "span": "through", "tented": true}})
+        "span": "through", "tenting": "both"}})
 }
 
 /// `run`, `ask` or the refusal's code.
@@ -738,7 +738,7 @@ fn without_a_profile_what_needs_rules_is_refused_by_name() -> Fallible {
             serde_json::from_value(json!({"editor": "Layout", "operation": {
                 "command": "layout.route", "params": {"request": {
                     "net": net, "start": [20.0, y], "end": [30.0, y], "width": 0.3,
-                    "layer": "Top"}}}}))?,
+                    "layer": "top"}}}}))?,
         )?;
     }
     let mut file = engine.to_file();
@@ -755,8 +755,8 @@ fn without_a_profile_what_needs_rules_is_refused_by_name() -> Fallible {
         .diagnostic();
     assert_eq!(wanted.rule.as_deref(), Some("rules.no_fab_profile"));
     let (from, to) = ([20.0, 25.0], [30.0, 25.0]);
-    let route = json!({"net": net, "start": from, "end": to, "width": 0.0, "layer": "Top"});
-    let step = json!({"net": net, "head": from, "to": to, "width": 0.0, "layer": "Top"});
+    let route = json!({"net": net, "start": from, "end": to, "width": 0.0, "layer": "top"});
+    let step = json!({"net": net, "head": from, "to": to, "width": 0.0, "layer": "top"});
     let drag = json!({"track": track, "offset": 0.5});
     let before = session.engine().to_file();
     let revision = session.engine().revision();
@@ -772,7 +772,7 @@ fn without_a_profile_what_needs_rules_is_refused_by_name() -> Fallible {
         ("layout.track_drag", json!({"request": drag})),
         (
             "fill.add",
-            json!({"fill": {"net": net, "layer": "Bottom", "region": "board"}}),
+            json!({"fill": {"net": net, "layer": "bottom", "region": "board"}}),
         ),
         ("layout.route_preview", json!({"request": step})),
         ("layout.track_drag_preview", json!({"request": drag})),
@@ -796,7 +796,10 @@ fn without_a_profile_what_needs_rules_is_refused_by_name() -> Fallible {
         assert_eq!(session.engine().to_file(), before, "{entry}");
     }
     for (entry, params) in [
-        ("layout.track_delete", json!({"id": spare})),
+        (
+            "layout.delete_objects",
+            json!({"objects": {"tracks": [spare]}}),
+        ),
         (
             "layout.route_apply",
             json!({"edits": {"add": [], "replace": [], "remove": [track]}}),

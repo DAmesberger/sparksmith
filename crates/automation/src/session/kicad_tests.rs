@@ -162,8 +162,8 @@ fn a_build_without_choices_is_the_import_byte_for_byte() -> Fallible {
     let built = build(&mut session, &handle(&reply)?, Vec::new())?;
     assert!(built["revision"].as_u64().is_some());
     let imported = crate::kicad_import::import_in_fixture_pool(&path, None)?;
-    let ours = sparksmith_core::format::encode(&session.engine().to_file())?;
-    let theirs = sparksmith_core::format::encode(&imported.engine.to_file())?;
+    let ours = sparksmith_io::encode_container_bytes(&session.engine().to_file())?;
+    let theirs = sparksmith_io::encode_container_bytes(&imported.engine.to_file())?;
     assert!(ours == theirs, "the build is not the import");
     // The chips are a generator's parts, the odd part its own lands.
     let project = session.engine().project();
@@ -451,8 +451,8 @@ fn the_model_tests_boards_build_through_the_entries_as_imported() -> Fallible {
         }
         build(&mut session, &handle(&reply)?, Vec::new())?;
         let imported = crate::kicad_import::import_in_fixture_pool(&path, None)?;
-        let ours = sparksmith_core::format::encode(&session.engine().to_file())?;
-        let theirs = sparksmith_core::format::encode(&imported.engine.to_file())?;
+        let ours = sparksmith_io::encode_container_bytes(&session.engine().to_file())?;
+        let theirs = sparksmith_io::encode_container_bytes(&imported.engine.to_file())?;
         assert!(ours == theirs, "{name}: the build is not the import");
     }
     Ok(())

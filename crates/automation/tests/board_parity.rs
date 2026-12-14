@@ -350,7 +350,8 @@ fn example_boards_mesh_as_their_plan() {
         let mut edited = project.clone();
         let mut width_ms = None;
         if let Some(track) = edited.tracks.first_mut() {
-            track.width += 0.05;
+            track.width_nm = sparksmith_core::units::Nm::new(track.width_nm.get() + 50_000)
+                .unwrap_or(track.width_nm);
             let inner = usize::from(track.layer.side().is_none());
             let start = Instant::now();
             let plan = plan::of(&edited).unwrap();

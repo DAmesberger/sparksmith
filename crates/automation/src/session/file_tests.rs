@@ -412,7 +412,7 @@ fn a_first_save_names_an_untitled_project_as_the_desktop_does() -> Fallible {
     let mut reply = Value::Null;
     for call in [
         call(
-            "layout.set_board_size",
+            "board.set_rectangle",
             json!({"size": [41.0, 31.0]}),
             Some(at),
         ),
@@ -440,7 +440,7 @@ fn a_first_save_names_an_untitled_project_as_the_desktop_does() -> Fallible {
         json!({"command": "project.undo", "params": {"expected_revision": at + 1}}),
     )?;
     assert_eq!(session.engine().project().name, "usb-led-e2e");
-    assert_ne!(session.engine().project().board_size, [41.0, 31.0]);
+    assert_ne!(session.engine().project().board_size_mm(), [41.0, 31.0]);
     Ok(())
 }
 

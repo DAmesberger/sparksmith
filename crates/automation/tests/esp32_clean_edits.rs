@@ -152,7 +152,7 @@ fn j1_moved_up_by_its_dimension_and_back_stays_clean() -> Fallible {
 #[test]
 fn the_board_widened_and_back_stays_clean() -> Fallible {
     let mut engine = example()?;
-    assert_eq!(engine.project().board_size, [40.0, 64.0]);
+    assert_eq!(engine.project().board_size_mm(), [40.0, 64.0]);
     let start = clean_edit(
         &mut engine,
         "the board 50 mm wide",
@@ -163,7 +163,11 @@ fn the_board_widened_and_back_stays_clean() -> Fallible {
     )?;
     let moved = |designator: &str| -> Fallible<[f64; 2]> {
         let id = |p: &Project| p.instance_by_designator(designator).map(|i| i.id);
-        let at = |p: &Project| id(p).and_then(|i| p.placement_of(i)).map(|p| p.position);
+        let at = |p: &Project| {
+            id(p)
+                .and_then(|i| p.placement_of(i))
+                .map(|p| p.position_mm())
+        };
         let (was, now) = (
             at(&start.project).ok_or("placed")?,
             at(engine.project()).ok_or("placed")?,

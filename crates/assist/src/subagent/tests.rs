@@ -487,7 +487,7 @@ fn read_only_isolation_refuses_mutations_and_leaves_parent_engine_untouched() ->
                                         "drill": 0.3,
                                         "diameter": 0.6,
                                         "span": "through",
-                                        "tented": true
+                                        "tenting": "both"
                                     }
                                 }
                             }]
@@ -592,7 +592,7 @@ fn board_clone_candidates_compute_deterministic_scorecards_and_apply_in_one_undo
                             "drill": 0.3,
                             "diameter": 0.6,
                             "span": "through",
-                            "tented": true
+                            "tenting": "both"
                         }
                     }
                 })];
@@ -606,7 +606,7 @@ fn board_clone_candidates_compute_deterministic_scorecards_and_apply_in_one_undo
                                 "drill": 0.3,
                                 "diameter": 0.6,
                                 "span": "through",
-                                "tented": true
+                                "tenting": "both"
                             }
                         }
                     }));
@@ -914,9 +914,9 @@ fn workflow_runner_exposes_subagents_runs_parallel_fanout_applies_candidate_and_
         "summary": "Verify native parallel subagents in workflow::runner.",
         "intents": ["test subagents", "fan out specialists", "apply winning candidate"],
         "needs": [
-            {"module": "project", "major": 17, "minor": 0},
-            {"module": "layout", "major": 9, "minor": 0},
-            {"module": "assist", "major": 2, "minor": 6}
+            {"module": "project", "major": 1, "minor": 0},
+            {"module": "layout", "major": 1, "minor": 0},
+            {"module": "assist", "major": 1, "minor": 0}
         ],
         "reach": {
             "project": "edit",
@@ -1040,7 +1040,7 @@ fn workflow_runner_exposes_subagents_runs_parallel_fanout_applies_candidate_and_
                                         "drill": 0.3,
                                         "diameter": 0.6,
                                         "span": "through",
-                                        "tented": true
+                                        "tenting": "both"
                                     }
                                 }
                             }]

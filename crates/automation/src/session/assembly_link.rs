@@ -21,7 +21,7 @@ use sparksmith_core::interface::assembly_link::{
 use sparksmith_core::interface::{DryRun, Sidecar};
 use sparksmith_core::library::footprint_source::ParamName;
 use sparksmith_core::model::assembly_link::{
-    AssemblyBinding, AssemblyLink, Consumer, UnexportedUse,
+    AssemblyBinding, AssemblyLink, AssemblyLinkId, Consumer, UnexportedUse,
 };
 use sparksmith_core::model::dimension::{BodyName, FaceName, ReferenceStatus};
 use sparksmith_core::units::Nm;
@@ -109,6 +109,7 @@ impl Session {
         opened: &Opened,
         path: &str,
         design: &str,
+        label: Option<&str>,
         link: Option<&AssemblyLink>,
     ) -> AssemblyRead {
         let mut references = Vec::new();
@@ -172,6 +173,10 @@ impl Session {
             .ok()
             .map(|(env, _)| env);
         AssemblyRead {
+            label: label
+                .map(str::to_owned)
+                .or_else(|| link.map(|l| l.label.clone()))
+                .unwrap_or_default(),
             assembly_hint: path.to_owned(),
             design_hint: design.to_owned(),
             component: opened.board.name.clone(),
@@ -186,13 +191,48 @@ impl Session {
         }
     }
 
-    fn linked(&self) -> Result<AssemblyLink> {
-        self.engine
-            .project()
-            .assembly_link
-            .as_deref()
-            .cloned()
-            .ok_or_else(|| refused("assembly.unlinked: no linked design is linked".into()))
+    pub(super) fn resolve_assembly_link(
+        &self,
+        link: Option<AssemblyLinkId>,
+    ) -> Result<AssemblyLink> {
+        let links = &self.engine.project().assembly_links;
+        if let Some(id) = link {
+            return self
+                .engine
+                .project()
+                .assembly_link(id)
+                .cloned()
+                .ok_or_else(|| {
+                    refused(format!(
+                        "assembly.unlinked: no linked design with id {}",
+                        id.0
+                    ))
+                });
+        }
+        match links.as_slice() {
+            [] => Err(refused(
+                "assembly.unlinked: no linked design is linked".into(),
+            )),
+            [only] => Ok(only.clone()),
+            _ => Err(refused(
+                "assembly.ambiguous: multiple linked designs exist; pass link id".into(),
+            )),
+        }
+    }
+
+    pub(super) fn resolve_assembly_link_by_path(&self, path: &str) -> Result<AssemblyLink> {
+        let same = |a: &str, b: &str| {
+            let (a, b) = (self.assembly_path(a), self.assembly_path(b));
+            match (a.canonicalize(), b.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => a == b,
+            }
+        };
+        let links = &self.engine.project().assembly_links;
+        if let Some(found) = links.iter().find(|l| same(path, &l.assembly_hint)) {
+            return Ok(found.clone());
+        }
+        self.resolve_assembly_link(None)
     }
 
     /// Whether the files a request names are the link's: the linked design
@@ -241,14 +281,21 @@ impl Session {
             )
             .into());
         }
-        let read = self.assembly_read(&opened, &params.path, &params.design, None);
+        let read = self.assembly_read(
+            &opened,
+            &params.path,
+            &params.design,
+            params.label.as_deref(),
+            None,
+        );
         Ok(AssemblyCommand::RecordLink { read })
     }
 
     /// `assembly.follow`: a face (a followed face) or a parameter (a
     /// binding).
     pub(super) fn assembly_follow(&mut self, params: FollowParams) -> Result<Value> {
-        let link = self.linked()?;
+        let link = self.resolve_assembly_link(params.link)?;
+        let link_id = link.id;
         self.same_files(&link, Some(&params.path), &params.design)?;
         let opened = self.open_linked_design(&params.path, &params.design)?;
         if opened.copy.hash != link.file_sha256 {
@@ -275,6 +322,7 @@ impl Session {
                 let name = params.name.unwrap_or_else(|| format!("{body} · {face}"));
                 let built_on = built_on(&opened, &face);
                 AssemblyCommand::RecordReference {
+                    link: link_id,
                     reference: NewReference {
                         body: BodyName(body),
                         face: FaceName(face),
@@ -292,10 +340,11 @@ impl Session {
                     ))
                 })?;
                 AssemblyCommand::RecordBinding {
+                    link: link_id,
                     binding: AssemblyBinding {
                         board_param: ParamName(board_param),
                         assembly_param,
-                        value: Nm::from_mm_f64_rounded(value)?,
+                        value_nm: Nm::from_mm_f64_rounded(value)?,
                     },
                 }
             }
@@ -307,23 +356,30 @@ impl Session {
             }
         };
         let mut reply = self.apply(params.expected_revision, Operation::Assembly(command))?;
-        reply["assembly"] = serde_json::to_value(self.engine.project().assembly_link.as_deref())?;
+        reply["assembly"] = serde_json::to_value(self.engine.project().assembly_link(link_id))?;
         Ok(reply)
     }
 
     /// The read for an update from, or a relink to, the linked design at `path`.
-    fn update_read(&self, path: &str, design: &str) -> Result<AssemblyRead> {
-        let link = self.linked()?;
+    fn update_read(
+        &self,
+        link_id: Option<AssemblyLinkId>,
+        path: &str,
+        design: &str,
+        label: Option<&str>,
+    ) -> Result<(AssemblyLink, AssemblyRead)> {
+        let link = self.resolve_assembly_link(link_id)?;
         self.same_files(&link, None, design)?;
         let opened = self.open_linked_design(path, design)?;
-        Ok(self.assembly_read(&opened, path, design, Some(&link)))
+        let read = self.assembly_read(&opened, path, design, label, Some(&link));
+        Ok((link, read))
     }
 
     /// `assembly.preview`: an update when `path` is the linked file, else
     /// a relink.
     pub(super) fn assembly_preview(&mut self, params: PreviewParams) -> Result<Value> {
-        let read = self.update_read(&params.path, &params.design)?;
-        let preview = self.engine.assembly_preview(read, super::hosted());
+        let (link, read) = self.update_read(params.link, &params.path, &params.design, None)?;
+        let preview = self.engine.assembly_preview(link.id, read, super::hosted());
         Ok(serde_json::to_value(preview)?)
     }
 
@@ -331,8 +387,15 @@ impl Session {
     /// or another (a relink), applied at the hash its preview showed.
     pub(super) fn assembly_update(&mut self, params: UpdateParams) -> Result<Value> {
         let command = self.assembly_update_command(&params)?;
+        let target_id = match &command {
+            AssemblyCommand::RecordUpdate { link, .. } => Some(*link),
+            _ => None,
+        };
         let mut reply = self.apply(params.expected_revision, Operation::Assembly(command))?;
-        reply["assembly"] = serde_json::to_value(self.engine.project().assembly_link.as_deref())?;
+        let active = target_id
+            .and_then(|id| self.engine.project().assembly_link(id))
+            .or_else(|| self.engine.project().assembly_links.last());
+        reply["assembly"] = serde_json::to_value(active)?;
         Ok(reply)
     }
 
@@ -342,7 +405,7 @@ impl Session {
     /// reads it off the UI thread, on a session over a fork of the window's
     /// engine, and applies it on its own engine as one undo step.
     pub fn assembly_update_command(&self, params: &UpdateParams) -> Result<AssemblyCommand> {
-        if self.engine.project().assembly_link.is_none() {
+        if self.engine.project().assembly_links.is_empty() {
             return self.assembly_link(params);
         }
         let expect = params.expect_hash.as_deref().ok_or_else(|| {
@@ -352,7 +415,12 @@ impl Session {
                     .into(),
             )
         })?;
-        let read = self.update_read(&params.path, &params.design)?;
+        let (link, read) = self.update_read(
+            params.link,
+            &params.path,
+            &params.design,
+            params.label.as_deref(),
+        )?;
         if read.file_sha256 != assembly_link::expected_hash(expect)? {
             return Err(CoreError::Conflict(
                 "assembly.changed: the linked design changed since the preview; preview it again"
@@ -361,6 +429,7 @@ impl Session {
             .into());
         }
         Ok(AssemblyCommand::RecordUpdate {
+            link: link.id,
             read,
             resolve: params.resolve.clone(),
         })
@@ -371,12 +440,14 @@ impl Session {
     /// followed references, and returns [`AutoReloadResult::Apply`] when there
     /// are no two-way conflicts (never overwriting conflicting board edits).
     pub fn assembly_auto_reload(&self, path: &str, design: &str) -> Result<AutoReloadResult> {
-        let link = self.linked()?;
-        let read = self.update_read(path, design)?;
+        let link = self.resolve_assembly_link_by_path(path)?;
+        let (_, read) = self.update_read(Some(link.id), path, design, None)?;
         if read.file_sha256 == link.file_sha256 {
             return Ok(AutoReloadResult::Unchanged);
         }
-        let preview = self.engine.assembly_preview(read.clone(), super::hosted());
+        let preview = self
+            .engine
+            .assembly_preview(link.id, read.clone(), super::hosted());
         if let Some(why) = preview.refused {
             return Ok(AutoReloadResult::NeedsReview(why));
         }
@@ -389,6 +460,7 @@ impl Session {
         }
         Ok(AutoReloadResult::Apply(Box::new(
             AssemblyCommand::RecordUpdate {
+                link: link.id,
                 read,
                 resolve: Vec::new(),
             },
@@ -407,7 +479,7 @@ impl Session {
         candidate: Sidecar,
         expected: &sparksmith_io::interface::Baseline,
     ) -> Result<(Option<DryRun>, sparksmith_core::ids::ContentHash)> {
-        let link = self.linked()?;
+        let link = self.resolve_assembly_link_by_path(linked_design)?;
         self.same_files(&link, Some(linked_design), design)?;
         let mut opened = self.open_linked_design(linked_design, design)?;
         // Compare the exact pair actually held for this dry run, not a later

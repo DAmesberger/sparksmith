@@ -331,7 +331,7 @@ mod tests {
         // Calling layout.place_part_file on a shipped electrical component must refuse cleanly.
         let dummy = session.dispatch(json!({
             "command": "layout.place_part_file",
-            "params": {"expected_revision": session.engine().revision(), "builtin": "gct-usb4105", "position": [10.0, 10.0]}
+            "params": {"expected_revision": session.engine().revision(), "source": {"builtin": "gct-usb4105"}, "placement": {"position": [10.0, 10.0]}}
         }));
         assert_eq!(dummy["ok"], false, "{dummy}");
         let msg = dummy["error"]["message"].as_str().unwrap_or_default();

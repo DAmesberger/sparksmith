@@ -195,8 +195,9 @@ pub fn build_anonymized_reproducer(
         .map(|p| [mm_to_nm(p[0]), mm_to_nm(p[1])])
         .collect();
     if board_outline_nm.len() < 3 {
-        let w = mm_to_nm(project.board_size[0]).max(1_000_000);
-        let h = mm_to_nm(project.board_size[1]).max(1_000_000);
+        let size = project.board_size_mm();
+        let w = mm_to_nm(size[0]).max(1_000_000);
+        let h = mm_to_nm(size[1]).max(1_000_000);
         board_outline_nm = vec![[0, 0], [w, 0], [w, h], [0, h]];
     }
 
@@ -424,22 +425,22 @@ pub fn build_anonymized_reproducer(
         push_obs(AnonObstacle {
             layer_mask: if mask == 0 { 1 } else { mask },
             vertices_nm: vec![
-                [mm_to_nm(track.start[0]), mm_to_nm(track.start[1])],
-                [mm_to_nm(track.end[0]), mm_to_nm(track.end[1])],
+                [track.start.x_nm.get(), track.start.y_nm.get()],
+                [track.end.x_nm.get(), track.end.y_nm.get()],
             ],
-            width_nm: Some(mm_to_nm(track.width).max(0)),
+            width_nm: Some(track.width_nm.get().max(0)),
             net_index: net_id_to_idx.get(&track.net).copied(),
             kind: AnonObstacleKind::PreRoutedTrace,
         });
     }
     for via in &project.vias {
-        let x = mm_to_nm(via.position[0]);
-        let y = mm_to_nm(via.position[1]);
-        let r = (mm_to_nm(via.diameter) / 2).max(1);
+        let x = via.position.x_nm.get();
+        let y = via.position.y_nm.get();
+        let r = (via.diameter_nm.get() / 2).max(1);
         push_obs(AnonObstacle {
             layer_mask: all_mask,
             vertices_nm: vec![[x - r, y], [x + r, y]],
-            width_nm: Some(mm_to_nm(via.diameter).max(0)),
+            width_nm: Some(via.diameter_nm.get().max(0)),
             net_index: net_id_to_idx.get(&via.net).copied(),
             kind: AnonObstacleKind::PreRoutedVia,
         });
@@ -447,7 +448,7 @@ pub fn build_anonymized_reproducer(
 
     // 5. Design rules in integer nanometres (with safe positive fallbacks).
     let eff = project.rules.effective();
-    let min_trace_width_nm = mm_to_nm(eff.copper.track_width_min);
+    let min_trace_width_nm = eff.copper.track_width_min_nm.get();
     let min_trace_width_nm = if min_trace_width_nm > 0 {
         min_trace_width_nm
     } else {
@@ -464,14 +465,17 @@ pub fn build_anonymized_reproducer(
     } else {
         FALLBACK_CLEARANCE_NM
     };
-    let min_via_drill_nm = mm_to_nm(eff.holes.drill_min).max(0);
+    let min_via_drill_nm = eff.holes.drill_min_nm.get().max(0);
     let min_via_drill_nm = if min_via_drill_nm > 0 {
         min_via_drill_nm
     } else {
         FALLBACK_VIA_DRILL_NM
     };
-    let min_via_diameter_nm = mm_to_nm(eff.holes.via_diameter_default)
-        .max(min_via_drill_nm + 2 * mm_to_nm(eff.holes.via_annular_ring_min).max(0))
+    let min_via_diameter_nm = eff
+        .holes
+        .via_diameter_default_nm
+        .get()
+        .max(min_via_drill_nm + 2 * eff.holes.via_annular_ring_min_nm.get().max(0))
         .max(min_via_drill_nm);
     let min_via_diameter_nm = if min_via_diameter_nm > 0 {
         min_via_diameter_nm

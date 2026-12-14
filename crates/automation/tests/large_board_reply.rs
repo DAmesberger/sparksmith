@@ -27,10 +27,11 @@ fn ms(start: Instant) -> f64 {
 }
 
 fn tent(session: &Session, via: u64, tented: bool) -> Value {
+    let tenting = if tented { "both" } else { "none" };
     json!({"command": "project.apply", "params": {
         "expected_revision": session.engine().revision(),
-        "operation": {"editor": "Layout", "operation": {"command": "layout.via_tent", "params": {
-            "id": via, "tented": tented
+        "operation": {"editor": "Layout", "operation": {"command": "layout.via_edit", "params": {
+            "ids": [via], "tenting": tenting
         }}},
     }})
 }
@@ -151,7 +152,7 @@ fn compact_reply_for_a_small_edit_on_the_large_board() -> Fallible {
         .engine()
         .project()
         .via(via)
-        .map(|v| v.position)
+        .map(|v| v.position_mm())
         .ok_or("via")?;
     replies(&mut session, "via move", "vias", via, |s, k| {
         let dx = if k % 2 == 0 { 0.01 } else { 0.0 };
@@ -163,11 +164,12 @@ fn compact_reply_for_a_small_edit_on_the_large_board() -> Fallible {
     });
     let track =
         session.engine().project().tracks[session.engine().project().tracks.len() / 2].clone();
+    let track_width = track.width_nm.to_mm_f64();
     replies(&mut session, "track width", "tracks", track.id, |s, k| {
         let width = if k % 2 == 0 {
-            track.width * 0.9
+            track_width * 0.9
         } else {
-            track.width
+            track_width
         };
         layout(
             s,

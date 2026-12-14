@@ -14,21 +14,26 @@ use crate::collab_ws::{DEFAULT_CONNECT_TIMEOUT, WsConnection, WsError, WsMessage
 use crate::http::{Agents, Next, Silence};
 use crate::model::Endpoint;
 use crate::model::keys::Secret;
-use serde::{Deserialize, Serialize};
 use sparksmith_core::collab::{
     CollabOpEnvelope, CollabOpPayload, CollabPresence, CollabRole, CollabSession, IdLease,
     RemoteApplyReport,
 };
 use sparksmith_core::{Engine, Operation, Outcome};
 pub use sparksmith_hub_contract::account::Token as CollabToken;
-pub use sparksmith_hub_contract::collab::{CollabAssetReceipt, CollabJoinReply, CollabJoinRequest};
+pub use sparksmith_hub_contract::collab::{
+    COLLAB_WS_TOKEN_HEADER, CollabAssetReceipt, CollabJoinReply, CollabJoinRequest, CollabWsFrame,
+};
 use sparksmith_hub_contract::hash::bytes_hash;
 use sparksmith_hub_contract::ids::{BoardSlug, ContentHash};
 use sparksmith_hub_contract::limits::MAX_COLLAB_ASSET_BYTES;
 use sparksmith_hub_contract::project::ProjectRef;
 use sparksmith_hub_contract::route::Route;
 use sparksmith_hub_contract::status::{ErrorBody, codes};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Low-water threshold of remaining IDs in a disjoint lease before the client
@@ -103,30 +108,26 @@ impl CollabError {
     }
 }
 
-/// JSON message frames exchanged over `Route::BoardCollabWs`.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum CollabWireMessage {
-    /// Editing operation envelope (client -> server submit, server -> client broadcast).
-    Op(CollabOpEnvelope<CollabOpPayload>),
-    /// Live participant presence update (cursor, selection, active workspace).
-    Presence(CollabPresence),
-    /// Client -> server: request all committed ops with `seq > after_seq`.
-    CatchUp { after_seq: u64 },
-    /// Client -> server: request a fresh disjoint local ID lease block.
-    RenewLease,
-    /// Server -> client: granted disjoint local ID lease block.
-    LeaseGranted { id_lease: IdLease },
-    /// Server -> client: structured refusal without tearing down the stream.
-    Error { code: String, message: String },
+/// Incoming remote operation delivered by the room relay for application on a
+/// host's visible [`Engine`].
+#[derive(Clone, Debug)]
+pub struct CollabIncomingOp {
+    pub seq: u64,
+    pub actor: String,
+    pub client_op_id: String,
+    pub operation: Operation,
+    pub assets: Vec<ContentHash>,
+    pub envelope: CollabOpEnvelope<CollabOpPayload>,
 }
 
-/// Events surfaced to the caller by [`CollabRoomClient::poll_incoming`].
+/// Events surfaced to the caller by [`CollabRoomClient::poll_incoming`] or
+/// [`CollabSessionHandle::poll_events`].
 #[derive(Clone, Debug)]
 pub enum CollabEvent {
     OpApplied(RemoteApplyReport),
+    RemoteOp(Box<CollabIncomingOp>),
     PresenceUpdated(CollabPresence),
+    PeerLeft { session_id: String },
     LeaseRenewed(IdLease),
     ServerError { code: String, message: String },
     Closed { code: u16, reason: String },
@@ -178,11 +179,21 @@ impl CollabHttpClient {
         project: &ProjectRef,
         request: &CollabJoinRequest,
     ) -> Result<CollabJoinReply, CollabError> {
+        self.join_board_room(project, &BoardSlug::main(), request)
+    }
+
+    /// `POST /v1/projects/{publisher}/{project}/boards/{board}/collab/join` (`Route::BoardCollabJoin`).
+    pub fn join_board_room(
+        &self,
+        project: &ProjectRef,
+        board: &BoardSlug,
+        request: &CollabJoinRequest,
+    ) -> Result<CollabJoinReply, CollabError> {
         let body = serde_json::to_vec(request)
             .map_err(|e| CollabError::Config(format!("could not encode room join request: {e}")))?;
         let raw = self.request(
             "POST",
-            &Route::BoardCollabJoin(project.clone(), BoardSlug::main()).path(),
+            &Route::BoardCollabJoin(project.clone(), board.clone()).path(),
             Some((&body, "application/json")),
             MAX_COLLAB_JSON_BYTES,
         )?;
@@ -196,6 +207,16 @@ impl CollabHttpClient {
         project: &ProjectRef,
         bytes: &[u8],
     ) -> Result<CollabAssetReceipt, CollabError> {
+        self.upload_board_asset(project, &BoardSlug::main(), bytes)
+    }
+
+    /// `PUT /v1/projects/{publisher}/{project}/boards/{board}/collab/assets/{sha256}` (`Route::BoardCollabAssetPut`).
+    pub fn upload_board_asset(
+        &self,
+        project: &ProjectRef,
+        board: &BoardSlug,
+        bytes: &[u8],
+    ) -> Result<CollabAssetReceipt, CollabError> {
         if bytes.len() as u64 > MAX_COLLAB_ASSET_BYTES {
             return Err(CollabError::AssetTooLarge {
                 message: format!(
@@ -207,7 +228,7 @@ impl CollabHttpClient {
         let sha256 = bytes_hash(bytes);
         let raw = self.request(
             "PUT",
-            &Route::BoardCollabAssetPut(project.clone(), BoardSlug::main(), sha256).path(),
+            &Route::BoardCollabAssetPut(project.clone(), board.clone(), sha256).path(),
             Some((bytes, "application/octet-stream")),
             MAX_COLLAB_JSON_BYTES,
         )?;
@@ -228,9 +249,19 @@ impl CollabHttpClient {
         project: &ProjectRef,
         sha256: ContentHash,
     ) -> Result<Vec<u8>, CollabError> {
+        self.download_board_asset(project, &BoardSlug::main(), sha256)
+    }
+
+    /// `GET /v1/projects/{publisher}/{project}/boards/{board}/collab/assets/{sha256}` (`Route::BoardCollabAssetGet`).
+    pub fn download_board_asset(
+        &self,
+        project: &ProjectRef,
+        board: &BoardSlug,
+        sha256: ContentHash,
+    ) -> Result<Vec<u8>, CollabError> {
         let bytes = self.request(
             "GET",
-            &Route::BoardCollabAssetGet(project.clone(), BoardSlug::main(), sha256).path(),
+            &Route::BoardCollabAssetGet(project.clone(), board.clone(), sha256).path(),
             None,
             MAX_COLLAB_ASSET_BYTES + 1024,
         )?;
@@ -246,6 +277,7 @@ impl CollabHttpClient {
     fn ws_url(
         &self,
         project: &ProjectRef,
+        board: &BoardSlug,
         room_id: &str,
         session_id: &str,
         after_seq: u64,
@@ -260,10 +292,32 @@ impl CollabHttpClient {
                 "unsupported endpoint scheme for WebSocket: {base}"
             )));
         };
-        let path = Route::BoardCollabWs(project.clone(), BoardSlug::main()).path();
+        let path = Route::BoardCollabWs(project.clone(), board.clone()).path();
         Ok(format!(
             "{ws_base}{path}?room_id={room_id}&session_id={session_id}&after_seq={after_seq}"
         ))
+    }
+
+    fn connect_ws(
+        &self,
+        project: &ProjectRef,
+        board: &BoardSlug,
+        room_id: &str,
+        session_id: &str,
+        after_seq: u64,
+        ws_token: Option<&Secret>,
+    ) -> Result<WsConnection, CollabError> {
+        let ws_url = self.ws_url(project, board, room_id, session_id, after_seq)?;
+        // Contract 1.14 (C1): keep the account session token in `Authorization: Bearer`
+        // and send the short-lived room WebSocket ticket in `COLLAB_WS_TOKEN_HEADER`
+        // (`x-sparksmith-ws-token`).
+        let auth_header = format!("Bearer {}", self.token.expose());
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(2);
+        headers.push(("Authorization", auth_header.as_str()));
+        if let Some(tok) = ws_token {
+            headers.push((COLLAB_WS_TOKEN_HEADER, tok.expose()));
+        }
+        WsConnection::connect(&ws_url, &headers, DEFAULT_CONNECT_TIMEOUT).map_err(map_ws_error)
     }
 
     fn request(
@@ -422,40 +476,52 @@ fn map_api_error(status: u16, raw: &[u8]) -> CollabError {
 }
 
 /// Live cooperative editing room client combining HTTP room/CAS operations,
-/// RFC 6455 WebSocket streaming, peer presence, and [`CollabSession`].
+/// RFC 6455 WebSocket streaming (contract 1.14 [`CollabWsFrame`] +
+/// [`COLLAB_WS_TOKEN_HEADER`]), peer presence, and [`CollabSession`].
 pub struct CollabRoomClient {
     http: CollabHttpClient,
     project: ProjectRef,
-    ws_bearer: Secret,
+    board: BoardSlug,
+    ws_token: Option<Secret>,
     ws: WsConnection,
     session: CollabSession,
     peers: BTreeMap<String, CollabPresence>,
-    lease_renewal_in_flight: bool,
 }
 
 impl CollabRoomClient {
-    /// Join a cooperative editing room via `Route::BoardCollabJoin` and open its
-    /// WebSocket stream via `Route::BoardCollabWs`.
+    /// Join a cooperative editing room on board `main` via `Route::BoardCollabJoin`
+    /// and open its WebSocket stream via `Route::BoardCollabWs`.
     pub fn connect(
         http: CollabHttpClient,
         project: ProjectRef,
         engine: Engine,
         join_req: CollabJoinRequest,
     ) -> Result<Self, CollabError> {
-        let reply = http.join_room(&project, &join_req)?;
-        let ws_bearer = reply
+        Self::connect_board(http, project, BoardSlug::main(), engine, join_req)
+    }
+
+    /// Join a board-scoped cooperative editing room via `Route::BoardCollabJoin`
+    /// and open its WebSocket stream via `Route::BoardCollabWs`.
+    pub fn connect_board(
+        http: CollabHttpClient,
+        project: ProjectRef,
+        board: BoardSlug,
+        engine: Engine,
+        join_req: CollabJoinRequest,
+    ) -> Result<Self, CollabError> {
+        let reply = http.join_board_room(&project, &board, &join_req)?;
+        let ws_token = reply
             .ws_token
             .as_ref()
-            .and_then(|tok| Secret::new(tok.0.as_str()))
-            .unwrap_or_else(|| http.token.clone());
-        let ws_url = http.ws_url(&project, &reply.room_id, &reply.session_id, reply.seq)?;
-        let auth_header = format!("Bearer {}", ws_bearer.expose());
-        let ws = WsConnection::connect(
-            &ws_url,
-            &[("Authorization", auth_header.as_str())],
-            DEFAULT_CONNECT_TIMEOUT,
-        )
-        .map_err(map_ws_error)?;
+            .and_then(|tok| Secret::new(tok.0.as_str()));
+        let ws = http.connect_ws(
+            &project,
+            &board,
+            &reply.room_id,
+            &reply.session_id,
+            reply.seq,
+            ws_token.as_ref(),
+        )?;
 
         let session = CollabSession::new(
             reply.room_id,
@@ -474,11 +540,11 @@ impl CollabRoomClient {
         Ok(Self {
             http,
             project,
-            ws_bearer,
+            board,
+            ws_token,
             ws,
             session,
             peers,
-            lease_renewal_in_flight: false,
         })
     }
 
@@ -508,7 +574,9 @@ impl CollabRoomClient {
         }
         let mut hashes = Vec::with_capacity(blobs.len());
         for blob in blobs {
-            let receipt = self.http.upload_asset(&self.project, blob)?;
+            let receipt = self
+                .http
+                .upload_board_asset(&self.project, &self.board, blob)?;
             hashes.push(receipt.sha256);
         }
         Ok(hashes)
@@ -517,10 +585,12 @@ impl CollabRoomClient {
     /// Download and SHA-256 verify a content-addressed binary asset
     /// (`Route::BoardCollabAssetGet`).
     pub fn download_asset(&self, sha256: ContentHash) -> Result<Vec<u8>, CollabError> {
-        self.http.download_asset(&self.project, sha256)
+        self.http
+            .download_board_asset(&self.project, &self.board, sha256)
     }
 
-    /// Apply a local [`Operation`] optimistically and broadcast it if shared.
+    /// Apply a local [`Operation`] optimistically and broadcast it as a
+    /// [`CollabWsFrame::Op`] frame if shared.
     pub fn submit_local(
         &mut self,
         operation: Operation,
@@ -532,9 +602,8 @@ impl CollabRoomClient {
             .apply_local_with_assets(operation, assets, now_unix)
             .map_err(map_core_error)?;
         if let Some(envelope) = applied.broadcast {
-            self.send_wire(&CollabWireMessage::Op(envelope))?;
+            self.send_frame(&CollabWsFrame::Op(envelope))?;
         }
-        self.maybe_request_lease_renewal()?;
         Ok(applied.outcome)
     }
 
@@ -544,9 +613,8 @@ impl CollabRoomClient {
         let envelopes = self.session.undo_local(now_unix).map_err(map_core_error)?;
         let count = envelopes.len();
         for env in envelopes {
-            self.send_wire(&CollabWireMessage::Op(env))?;
+            self.send_frame(&CollabWsFrame::Op(env))?;
         }
-        self.maybe_request_lease_renewal()?;
         Ok(count)
     }
 
@@ -555,9 +623,8 @@ impl CollabRoomClient {
         let envelopes = self.session.redo_local(now_unix).map_err(map_core_error)?;
         let count = envelopes.len();
         for env in envelopes {
-            self.send_wire(&CollabWireMessage::Op(env))?;
+            self.send_frame(&CollabWsFrame::Op(env))?;
         }
-        self.maybe_request_lease_renewal()?;
         Ok(count)
     }
 
@@ -565,49 +632,32 @@ impl CollabRoomClient {
     pub fn send_presence(&mut self, mut presence: CollabPresence) -> Result<(), CollabError> {
         presence.session_id = self.session.session_id().to_owned();
         presence.role = self.session.role();
-        self.send_wire(&CollabWireMessage::Presence(presence))
+        self.send_frame(&CollabWsFrame::Presence(presence))
     }
 
-    /// Proactively request a fresh disjoint ID lease block from the relay.
-    pub fn request_lease_renewal(&mut self) -> Result<(), CollabError> {
-        if !self.session.role().can_edit() {
-            return Err(CollabError::ReadOnly {
-                message: "Viewers cannot lease editing IDs.".into(),
-            });
-        }
-        self.lease_renewal_in_flight = true;
-        self.send_wire(&CollabWireMessage::RenewLease)
-    }
-
-    /// Re-open the WebSocket connection, catch up from `last_server_seq`, and
-    /// re-send any still-unconfirmed local pending operations.
+    /// Re-open the WebSocket connection with `after_seq = last_server_seq` so
+    /// Hub replays missed frames, and re-send any still-unconfirmed local
+    /// pending operations.
     pub fn reconnect(&mut self) -> Result<(), CollabError> {
         let after_seq = self.session.last_server_seq();
-        let ws_url = self.http.ws_url(
+        let new_ws = self.http.connect_ws(
             &self.project,
+            &self.board,
             self.session.room_id(),
             self.session.session_id(),
             after_seq,
+            self.ws_token.as_ref(),
         )?;
-        let auth_header = format!("Bearer {}", self.ws_bearer.expose());
-        let new_ws = WsConnection::connect(
-            &ws_url,
-            &[("Authorization", auth_header.as_str())],
-            DEFAULT_CONNECT_TIMEOUT,
-        )
-        .map_err(map_ws_error)?;
         let old_ws = std::mem::replace(&mut self.ws, new_ws);
         old_ws.close();
-        self.lease_renewal_in_flight = false;
 
-        self.send_wire(&CollabWireMessage::CatchUp { after_seq })?;
         for env in self.session.pending_envelopes() {
-            self.send_wire(&CollabWireMessage::Op(env))?;
+            self.send_frame(&CollabWsFrame::Op(env))?;
         }
         Ok(())
     }
 
-    /// Poll and process incoming WebSocket messages for up to `budget`.
+    /// Poll and process incoming [`CollabWsFrame`] messages for up to `budget`.
     pub fn poll_incoming(&mut self, budget: Duration) -> Result<Vec<CollabEvent>, CollabError> {
         let deadline = Instant::now() + budget;
         let mut events = Vec::new();
@@ -623,28 +673,39 @@ impl CollabRoomClient {
             match self.ws.try_read_message()? {
                 None => break,
                 Some(WsMessage::Text(text)) => {
-                    let wire: CollabWireMessage = serde_json::from_str(&text).map_err(|e| {
-                        CollabError::Offline(format!("invalid collab wire message: {e}"))
-                    })?;
-                    match wire {
-                        CollabWireMessage::Op(envelope) => {
+                    let frame: CollabWsFrame<CollabOpPayload> = serde_json::from_str(&text)
+                        .map_err(|e| {
+                            CollabError::Offline(format!("invalid collab WS frame: {e}"))
+                        })?;
+                    match frame {
+                        CollabWsFrame::Op(envelope) => {
+                            let is_remote = envelope.actor != self.session.session_id();
+                            let incoming = is_remote.then(|| CollabIncomingOp {
+                                seq: envelope.seq,
+                                actor: envelope.actor.clone(),
+                                client_op_id: envelope.client_op_id.clone(),
+                                operation: envelope.payload.operation.clone(),
+                                assets: envelope.payload.assets.clone(),
+                                envelope: envelope.clone(),
+                            });
                             let report = self.session.apply_remote(envelope)?;
                             events.push(CollabEvent::OpApplied(report));
+                            if let Some(op) = incoming {
+                                events.push(CollabEvent::RemoteOp(Box::new(op)));
+                            }
                         }
-                        CollabWireMessage::Presence(presence) => {
+                        CollabWsFrame::Presence(presence) => {
                             self.peers
                                 .insert(presence.session_id.clone(), presence.clone());
                             events.push(CollabEvent::PresenceUpdated(presence));
                         }
-                        CollabWireMessage::LeaseGranted { id_lease } => {
-                            self.session.renew_lease(id_lease);
-                            self.lease_renewal_in_flight = false;
-                            events.push(CollabEvent::LeaseRenewed(id_lease));
+                        CollabWsFrame::Leave { session_id } => {
+                            self.peers.remove(&session_id);
+                            events.push(CollabEvent::PeerLeft { session_id });
                         }
-                        CollabWireMessage::Error { code, message } => {
+                        CollabWsFrame::Error { code, message } => {
                             events.push(CollabEvent::ServerError { code, message });
                         }
-                        CollabWireMessage::CatchUp { .. } | CollabWireMessage::RenewLease => {}
                     }
                 }
                 Some(WsMessage::Close { code, reason }) => {
@@ -660,23 +721,29 @@ impl CollabRoomClient {
         Ok(events)
     }
 
+    /// Convenience helper draining only remote peer operations arriving within `budget`.
+    pub fn poll_incoming_ops(
+        &mut self,
+        budget: Duration,
+    ) -> Result<Vec<CollabIncomingOp>, CollabError> {
+        let events = self.poll_incoming(budget)?;
+        Ok(events
+            .into_iter()
+            .filter_map(|ev| match ev {
+                CollabEvent::RemoteOp(op) => Some(*op),
+                _ => None,
+            })
+            .collect())
+    }
+
     /// Close the live WebSocket session cleanly.
     pub fn disconnect(self) {
         self.ws.close();
     }
 
-    fn maybe_request_lease_renewal(&mut self) -> Result<(), CollabError> {
-        if !self.lease_renewal_in_flight && self.session.needs_lease_renewal(LEASE_RENEW_LOW_WATER)
-        {
-            self.lease_renewal_in_flight = true;
-            self.send_wire(&CollabWireMessage::RenewLease)?;
-        }
-        Ok(())
-    }
-
-    fn send_wire(&mut self, msg: &CollabWireMessage) -> Result<(), CollabError> {
-        let json = serde_json::to_string(msg)
-            .map_err(|e| CollabError::Config(format!("could not encode wire message: {e}")))?;
+    fn send_frame(&mut self, frame: &CollabWsFrame<CollabOpPayload>) -> Result<(), CollabError> {
+        let json = serde_json::to_string(frame)
+            .map_err(|e| CollabError::Config(format!("could not encode collab WS frame: {e}")))?;
         self.ws.send_text(&json)?;
         Ok(())
     }
@@ -688,7 +755,306 @@ impl CollabRoomClient {
         &mut self,
         envelope: CollabOpEnvelope<CollabOpPayload>,
     ) -> Result<(), CollabError> {
-        self.send_wire(&CollabWireMessage::Op(envelope))
+        self.send_frame(&CollabWsFrame::Op(envelope))
+    }
+}
+
+/// Non-blocking, thread-backed cooperative editing session handle designed for
+/// Desktop's visible UI [`Engine`] loop (C1).
+///
+/// Unlike an isolated clone worker, [`CollabSessionHandle`] owns only the live
+/// WebSocket transport and exposes lock-free/channel-backed [`Self::send_op`]
+/// (to forward local committed [`Operation`]s to the room) and
+/// [`Self::poll_incoming_ops`] (to drain remote peer [`Operation`]s for direct
+/// application to the visible [`Engine`]).
+pub struct CollabSessionHandle {
+    room_id: String,
+    session_id: String,
+    role: CollabRole,
+    base_revision: ContentHash,
+    id_lease: Option<IdLease>,
+    next_op_seq: AtomicU64,
+    last_server_seq: Arc<AtomicU64>,
+    peers: Arc<Mutex<BTreeMap<String, CollabPresence>>>,
+    seen_local_ops: Arc<Mutex<BTreeSet<String>>>,
+    out_tx: Sender<CollabWsFrame<CollabOpPayload>>,
+    in_ops_rx: Mutex<Receiver<CollabIncomingOp>>,
+    in_events_rx: Mutex<Receiver<CollabEvent>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl CollabSessionHandle {
+    /// Join a board's cooperative editing room, open its authenticated
+    /// WebSocket stream (using `Authorization` + [`COLLAB_WS_TOKEN_HEADER`]),
+    /// and start the background frame relay thread.
+    pub fn connect(
+        http: CollabHttpClient,
+        project: ProjectRef,
+        board: BoardSlug,
+        join_req: CollabJoinRequest,
+    ) -> Result<Self, CollabError> {
+        let reply = http.join_board_room(&project, &board, &join_req)?;
+        let ws_token = reply
+            .ws_token
+            .as_ref()
+            .and_then(|tok| Secret::new(tok.0.as_str()));
+        let mut ws = http.connect_ws(
+            &project,
+            &board,
+            &reply.room_id,
+            &reply.session_id,
+            reply.seq,
+            ws_token.as_ref(),
+        )?;
+        let _ = ws.set_read_timeout(Some(Duration::from_millis(20)));
+
+        let mut initial_peers = BTreeMap::new();
+        for p in reply.participants {
+            initial_peers.insert(p.session_id.clone(), p);
+        }
+        let peers = Arc::new(Mutex::new(initial_peers));
+        let last_server_seq = Arc::new(AtomicU64::new(reply.seq));
+        let seen_local_ops = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (out_tx, out_rx) = mpsc::channel::<CollabWsFrame<CollabOpPayload>>();
+        let (in_ops_tx, in_ops_rx) = mpsc::channel::<CollabIncomingOp>();
+        let (in_events_tx, in_events_rx) = mpsc::channel::<CollabEvent>();
+
+        let session_id_bg = reply.session_id.clone();
+        let peers_bg = Arc::clone(&peers);
+        let seq_bg = Arc::clone(&last_server_seq);
+        let seen_bg = Arc::clone(&seen_local_ops);
+        let stop_bg = Arc::clone(&stop);
+
+        let worker = std::thread::Builder::new()
+            .name("sparksmith-collab-ws".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) && !ws.is_closed() {
+                    while let Ok(frame) = out_rx.try_recv() {
+                        if let Ok(json) = serde_json::to_string(&frame)
+                            && ws.send_text(&json).is_err()
+                        {
+                            stop_bg.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match ws.try_read_message() {
+                        Ok(None) => {}
+                        Ok(Some(WsMessage::Text(text))) => {
+                            let Ok(frame) =
+                                serde_json::from_str::<CollabWsFrame<CollabOpPayload>>(&text)
+                            else {
+                                continue;
+                            };
+                            match frame {
+                                CollabWsFrame::Op(envelope) => {
+                                    if envelope.seq > 0 {
+                                        seq_bg.fetch_max(envelope.seq, Ordering::AcqRel);
+                                    }
+                                    let is_self_echo = envelope.actor == session_id_bg
+                                        || seen_bg
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .remove(&envelope.client_op_id);
+                                    if !is_self_echo {
+                                        let incoming = CollabIncomingOp {
+                                            seq: envelope.seq,
+                                            actor: envelope.actor.clone(),
+                                            client_op_id: envelope.client_op_id.clone(),
+                                            operation: envelope.payload.operation.clone(),
+                                            assets: envelope.payload.assets.clone(),
+                                            envelope,
+                                        };
+                                        let _ = in_ops_tx.send(incoming);
+                                    }
+                                }
+                                CollabWsFrame::Presence(presence) => {
+                                    peers_bg
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(presence.session_id.clone(), presence.clone());
+                                    let _ =
+                                        in_events_tx.send(CollabEvent::PresenceUpdated(presence));
+                                }
+                                CollabWsFrame::Leave { session_id } => {
+                                    peers_bg
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .remove(&session_id);
+                                    let _ = in_events_tx.send(CollabEvent::PeerLeft { session_id });
+                                }
+                                CollabWsFrame::Error { code, message } => {
+                                    let _ = in_events_tx
+                                        .send(CollabEvent::ServerError { code, message });
+                                }
+                            }
+                        }
+                        Ok(Some(WsMessage::Close { code, reason })) => {
+                            let _ = in_events_tx.send(CollabEvent::Closed { code, reason });
+                            break;
+                        }
+                        Ok(Some(
+                            WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Binary(_),
+                        )) => {}
+                        Err(_) => {
+                            let _ = in_events_tx.send(CollabEvent::Closed {
+                                code: 1006,
+                                reason: "connection lost".into(),
+                            });
+                            break;
+                        }
+                    }
+                }
+                ws.close();
+            })
+            .map_err(|e| CollabError::Offline(format!("could not spawn collab worker: {e}")))?;
+
+        Ok(Self {
+            room_id: reply.room_id,
+            session_id: reply.session_id,
+            role: reply.role,
+            base_revision: reply.base_revision,
+            id_lease: reply.id_lease,
+            next_op_seq: AtomicU64::new(1),
+            last_server_seq,
+            peers,
+            seen_local_ops,
+            out_tx,
+            in_ops_rx: Mutex::new(in_ops_rx),
+            in_events_rx: Mutex::new(in_events_rx),
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn room_id(&self) -> &str {
+        &self.room_id
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn role(&self) -> CollabRole {
+        self.role
+    }
+
+    pub fn base_revision(&self) -> ContentHash {
+        self.base_revision
+    }
+
+    pub fn id_lease(&self) -> Option<IdLease> {
+        self.id_lease
+    }
+
+    pub fn last_server_seq(&self) -> u64 {
+        self.last_server_seq.load(Ordering::Acquire)
+    }
+
+    pub fn peers(&self) -> BTreeMap<String, CollabPresence> {
+        self.peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Forward a locally committed [`Operation`] from the visible [`Engine`]
+    /// to the cooperative editing room as a [`CollabWsFrame::Op`].
+    pub fn send_op(
+        &self,
+        operation: Operation,
+        assets: Vec<ContentHash>,
+        now_unix: u64,
+    ) -> Result<String, CollabError> {
+        if !self.role.can_edit() {
+            return Err(CollabError::ReadOnly {
+                message: "Viewers cannot submit editing operations.".into(),
+            });
+        }
+        let n = self.next_op_seq.fetch_add(1, Ordering::Relaxed);
+        let client_op_id = format!("{}-{n}", self.session_id);
+        self.seen_local_ops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(client_op_id.clone());
+        let envelope = CollabOpEnvelope {
+            room_id: self.room_id.clone(),
+            seq: 0,
+            client_op_id: client_op_id.clone(),
+            actor: self.session_id.clone(),
+            base_revision: self.base_revision,
+            sent_at: now_unix,
+            payload: CollabOpPayload {
+                operation,
+                id_lease: self.id_lease,
+                assets,
+                published_drafts: None,
+            },
+            e2ee_epoch: None,
+            ciphertext_b64: None,
+        };
+        self.out_tx
+            .send(CollabWsFrame::Op(envelope))
+            .map_err(|_| CollabError::Offline("collab WebSocket worker stopped".into()))?;
+        Ok(client_op_id)
+    }
+
+    /// Broadcast this client's live presence (cursor, selection, workspace).
+    pub fn send_presence(&self, mut presence: CollabPresence) -> Result<(), CollabError> {
+        presence.session_id = self.session_id.clone();
+        presence.role = self.role;
+        self.out_tx
+            .send(CollabWsFrame::Presence(presence))
+            .map_err(|_| CollabError::Offline("collab WebSocket worker stopped".into()))
+    }
+
+    /// Non-blocking drain of all incoming remote peer operations ready to apply
+    /// to the host's visible [`Engine`].
+    pub fn poll_incoming_ops(&self) -> Vec<CollabIncomingOp> {
+        let rx = self
+            .in_ops_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut ops = Vec::new();
+        while let Ok(op) = rx.try_recv() {
+            ops.push(op);
+        }
+        ops
+    }
+
+    /// Non-blocking drain of presence updates, peer leaves, server errors, and
+    /// close notices.
+    pub fn poll_events(&self) -> Vec<CollabEvent> {
+        let rx = self
+            .in_events_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        events
+    }
+
+    /// Cleanly shut down the background WebSocket thread and close the room connection.
+    pub fn disconnect(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for CollabSessionHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -718,6 +1084,7 @@ mod tests {
     use sparksmith_core::ids::{ComponentRef, Revision, UnitId};
     use sparksmith_core::instances::NewInstance;
     use sparksmith_core::layout::LayoutCommand;
+    use sparksmith_core::layout::arrange::PartMove;
     use sparksmith_core::model::{LabelKind, Layer};
     use sparksmith_core::schematic::SchematicCommand;
     use sparksmith_core::units::PointNm;
@@ -752,10 +1119,12 @@ mod tests {
         /// Token -> role mapping so tests can connect Owners, Editors, and Viewers.
         token_roles: HashMap<String, CollabRole>,
         sessions: HashMap<String, CollabRole>,
+        /// session_id -> expected short-lived ws_token (distinct from account bearer token!).
+        session_ws_tokens: HashMap<String, String>,
         seen_client_ops: BTreeSet<String>,
         op_log: Vec<CollabOpEnvelope<CollabOpPayload>>,
         assets: HashMap<ContentHash, Vec<u8>>,
-        subscribers: HashMap<String, Sender<CollabWireMessage>>,
+        subscribers: HashMap<String, Sender<CollabWsFrame<CollabOpPayload>>>,
     }
 
     impl MockRelay {
@@ -781,6 +1150,7 @@ mod tests {
                 next_seq: 0,
                 token_roles,
                 sessions: HashMap::new(),
+                session_ws_tokens: HashMap::new(),
                 seen_client_ops: BTreeSet::new(),
                 op_log: Vec::new(),
                 assets: HashMap::new(),
@@ -887,17 +1257,54 @@ mod tests {
                 return;
             };
             let mut session_id = String::new();
+            let mut after_seq: u64 = 0;
             for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=')
-                    && k == "session_id"
-                {
-                    session_id = v.to_owned();
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "session_id" {
+                        session_id = v.to_owned();
+                    } else if k == "after_seq" {
+                        after_seq = v.parse().unwrap_or(0);
+                    }
                 }
             }
-            let role = {
+            // C1 verification: room ticket MUST arrive in `x-sparksmith-ws-token`,
+            // NOT in `Authorization: Bearer`!
+            let ws_ticket = headers
+                .get(COLLAB_WS_TOKEN_HEADER)
+                .map(String::as_str)
+                .unwrap_or("");
+            let (role, expected_ticket, bearer_valid) = {
                 let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.sessions.get(&session_id).copied()
+                (
+                    guard.sessions.get(&session_id).copied(),
+                    guard.session_ws_tokens.get(&session_id).cloned(),
+                    guard.token_roles.contains_key(&bearer),
+                )
             };
+            if !bearer_valid {
+                write_http_json(
+                    &mut stream,
+                    401,
+                    &ErrorBody::new(
+                        codes::AUTH_REQUIRED,
+                        "Authorization header must carry the account token, not the ws_token",
+                    )
+                    .bytes(),
+                );
+                return;
+            }
+            if expected_ticket.as_deref() != Some(ws_ticket) {
+                write_http_json(
+                    &mut stream,
+                    401,
+                    &ErrorBody::new(
+                        codes::AUTH_REQUIRED,
+                        "missing or invalid x-sparksmith-ws-token header",
+                    )
+                    .bytes(),
+                );
+                return;
+            }
             let Some(role) = role else {
                 write_http_json(
                     &mut stream,
@@ -917,7 +1324,7 @@ mod tests {
             if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
                 return;
             }
-            serve_ws(stream, leftover, session_id, role, state, stop);
+            serve_ws(stream, leftover, session_id, role, after_seq, state, stop);
             return;
         }
 
@@ -963,7 +1370,11 @@ mod tests {
             } else {
                 None
             };
+            let ws_ticket = format!("ws-ticket-{sid}");
             guard.sessions.insert(sid.clone(), role);
+            guard
+                .session_ws_tokens
+                .insert(sid.clone(), ws_ticket.clone());
             let reply = CollabJoinReply {
                 room_id: guard.room_id.clone(),
                 project: guard.project.clone(),
@@ -973,7 +1384,7 @@ mod tests {
                 seq: guard.next_seq,
                 id_lease: lease,
                 session_id: sid,
-                ws_token: Some(Token(bearer)),
+                ws_token: Some(Token(ws_ticket)),
                 participants: Vec::new(),
                 max_editors: 8,
             };
@@ -1069,15 +1480,27 @@ mod tests {
         leftover: Vec<u8>,
         session_id: String,
         role: CollabRole,
+        after_seq: u64,
         state: Arc<Mutex<RelayState>>,
         stop: Arc<AtomicBool>,
     ) {
         let mut conn = WsConnection::from_accepted_stream(stream, WsRole::Server, leftover);
         let _ = conn.set_read_timeout(Some(Duration::from_millis(15)));
-        let (tx, rx) = mpsc::channel::<CollabWireMessage>();
-        {
+        let (tx, rx) = mpsc::channel::<CollabWsFrame<CollabOpPayload>>();
+        let missed: Vec<CollabOpEnvelope<CollabOpPayload>> = {
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.subscribers.insert(session_id.clone(), tx);
+            guard
+                .op_log
+                .iter()
+                .filter(|e| e.seq > after_seq)
+                .cloned()
+                .collect()
+        };
+        for env in missed {
+            if let Ok(json) = serde_json::to_string(&CollabWsFrame::Op(env)) {
+                let _ = conn.send_text(&json);
+            }
         }
 
         while !stop.load(Ordering::Relaxed) && !conn.is_closed() {
@@ -1092,13 +1515,14 @@ mod tests {
             match conn.try_read_message() {
                 Ok(None) => {}
                 Ok(Some(WsMessage::Text(text))) => {
-                    let Ok(msg) = serde_json::from_str::<CollabWireMessage>(&text) else {
+                    let Ok(msg) = serde_json::from_str::<CollabWsFrame<CollabOpPayload>>(&text)
+                    else {
                         continue;
                     };
                     match msg {
-                        CollabWireMessage::Op(mut envelope) => {
+                        CollabWsFrame::Op(mut envelope) => {
                             if !role.can_edit() {
-                                let err = CollabWireMessage::Error {
+                                let err: CollabWsFrame<CollabOpPayload> = CollabWsFrame::Error {
                                     code: codes::COLLAB_READ_ONLY.into(),
                                     message: "Viewers cannot submit editing operations.".into(),
                                 };
@@ -1107,7 +1531,7 @@ mod tests {
                                 }
                                 continue;
                             }
-                            let recipients: Vec<Sender<CollabWireMessage>> = {
+                            let recipients: Vec<Sender<CollabWsFrame<CollabOpPayload>>> = {
                                 let mut guard =
                                     state.lock().unwrap_or_else(PoisonError::into_inner);
                                 if !guard.seen_client_ops.insert(envelope.client_op_id.clone()) {
@@ -1120,64 +1544,19 @@ mod tests {
                                 }
                             };
                             for sub in recipients {
-                                let _ = sub.send(CollabWireMessage::Op(envelope.clone()));
+                                let _ = sub.send(CollabWsFrame::Op(envelope.clone()));
                             }
                         }
-                        CollabWireMessage::Presence(presence) => {
-                            let recipients: Vec<Sender<CollabWireMessage>> = {
+                        CollabWsFrame::Presence(presence) => {
+                            let recipients: Vec<Sender<CollabWsFrame<CollabOpPayload>>> = {
                                 let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
                                 guard.subscribers.values().cloned().collect()
                             };
                             for sub in recipients {
-                                let _ = sub.send(CollabWireMessage::Presence(presence.clone()));
+                                let _ = sub.send(CollabWsFrame::Presence(presence.clone()));
                             }
                         }
-                        CollabWireMessage::CatchUp { after_seq } => {
-                            let missed: Vec<CollabOpEnvelope<CollabOpPayload>> = {
-                                let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-                                guard
-                                    .op_log
-                                    .iter()
-                                    .filter(|e| e.seq > after_seq)
-                                    .cloned()
-                                    .collect()
-                            };
-                            for env in missed {
-                                if let Ok(json) = serde_json::to_string(&CollabWireMessage::Op(env))
-                                {
-                                    let _ = conn.send_text(&json);
-                                }
-                            }
-                        }
-                        CollabWireMessage::RenewLease => {
-                            if !role.can_edit() {
-                                let err = CollabWireMessage::Error {
-                                    code: codes::COLLAB_READ_ONLY.into(),
-                                    message: "Viewers cannot renew an ID lease.".into(),
-                                };
-                                if let Ok(json) = serde_json::to_string(&err) {
-                                    let _ = conn.send_text(&json);
-                                }
-                                continue;
-                            }
-                            let lease = {
-                                let mut guard =
-                                    state.lock().unwrap_or_else(PoisonError::into_inner);
-                                let start = guard.next_lease_start;
-                                let end = start + guard.lease_stride;
-                                guard.next_lease_start = end;
-                                IdLease { start, end }
-                            };
-                            if let Ok(json) =
-                                serde_json::to_string(&CollabWireMessage::LeaseGranted {
-                                    id_lease: lease,
-                                })
-                            {
-                                let _ = conn.send_text(&json);
-                            }
-                        }
-                        CollabWireMessage::LeaseGranted { .. }
-                        | CollabWireMessage::Error { .. } => {}
+                        CollabWsFrame::Leave { .. } | CollabWsFrame::Error { .. } => {}
                     }
                 }
                 Ok(Some(WsMessage::Close { .. })) | Err(_) => break,
@@ -1185,8 +1564,16 @@ mod tests {
             }
         }
 
-        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.subscribers.remove(&session_id);
+        let remaining: Vec<Sender<CollabWsFrame<CollabOpPayload>>> = {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.subscribers.remove(&session_id);
+            guard.subscribers.values().cloned().collect()
+        };
+        for sub in remaining {
+            let _ = sub.send(CollabWsFrame::Leave {
+                session_id: session_id.clone(),
+            });
+        }
     }
 
     fn write_http_json(stream: &mut TcpStream, status: u16, body: &[u8]) {
@@ -1329,21 +1716,27 @@ mod tests {
 
         // Layout edits on existing and newly leased parts.
         editor_a.submit_local(
-            Operation::Layout(LayoutCommand::Move {
-                instance: r1,
-                position: [20.0, 14.0],
-                rotation_deg: 90.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![PartMove {
+                    instance: r1,
+                    position: [20.0, 14.0],
+                    rotation_deg: 90.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             }),
             Vec::new(),
             1002,
         )?;
         editor_b.submit_local(
-            Operation::Layout(LayoutCommand::Move {
-                instance: r2,
-                position: [36.0, 18.0],
-                rotation_deg: 180.0,
-                layer: Layer::Top,
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![PartMove {
+                    instance: r2,
+                    position: [36.0, 18.0],
+                    rotation_deg: 180.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
             }),
             Vec::new(),
             1003,
@@ -1389,10 +1782,10 @@ mod tests {
                 .project()
                 .placement_of(r2)
                 .ok_or("R2 missing")?;
-            assert_eq!(p1.position, [8.0, 8.0]);
-            assert_eq!(p1.rotation_deg, 0.0);
-            assert_eq!(p2.position, [36.0, 18.0]);
-            assert_eq!(p2.rotation_deg, 180.0);
+            assert_eq!(p1.position_mm(), [8.0, 8.0]);
+            assert_eq!(p1.rotation_deg(), 0.0);
+            assert_eq!(p2.position_mm(), [36.0, 18.0]);
+            assert_eq!(p2.rotation_deg(), 180.0);
         }
         assert_eq!(
             editor_a.session().canonical_project_sha256()?,
@@ -1511,26 +1904,8 @@ mod tests {
         drain_until_seq(&mut editor_a, 1)?;
         drain_until_seq(&mut editor_b, 1)?;
 
-        // Lease renewal round-trip.
-        let old_lease = editor_a
-            .session()
-            .id_lease()
-            .ok_or("missing initial lease")?;
-        editor_a.request_lease_renewal()?;
-        let mut renewed = None;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while renewed.is_none() && Instant::now() < deadline {
-            for ev in editor_a.poll_incoming(Duration::from_millis(30))? {
-                if let CollabEvent::LeaseRenewed(lease) = ev {
-                    renewed = Some(lease);
-                }
-            }
-        }
-        let new_lease = renewed.ok_or("expected LeaseRenewed event")?;
-        assert!(new_lease.start >= old_lease.end);
-
         // Reconnect catch-up: Editor A commits 2 ops while Editor B does not poll,
-        // then Editor B reconnects and catches up cleanly from `last_server_seq = 1`.
+        // then Editor B reconnects with `?after_seq=1` and catches up cleanly.
         editor_a.submit_local(
             Operation::Schematic(SchematicCommand::PlaceLabel {
                 sheet: None,
@@ -1563,6 +1938,109 @@ mod tests {
 
         editor_a.disconnect();
         editor_b.disconnect();
+        Ok(())
+    }
+
+    #[test]
+    fn collab_ws_frames_round_trip_against_contract_golden_vector()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let golden_json = include_str!("../../hub-contract/vectors/collab-ws-frames.json");
+        let frames: Vec<CollabWsFrame<serde_json::Value>> = serde_json::from_str(golden_json)?;
+        assert_eq!(frames.len(), 4);
+        assert!(matches!(frames[0], CollabWsFrame::Op(_)));
+        assert!(matches!(frames[1], CollabWsFrame::Presence(_)));
+        assert!(matches!(
+            &frames[2],
+            CollabWsFrame::Leave { session_id } if session_id == "sess-1"
+        ));
+        assert!(matches!(
+            &frames[3],
+            CollabWsFrame::Error { code, .. } if code == codes::COLLAB_READ_ONLY
+        ));
+        assert_eq!(serde_json::to_string(&frames)?, golden_json);
+        Ok(())
+    }
+
+    #[test]
+    fn collab_session_handle_forwards_local_ops_applies_remote_ops_and_handles_leave()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut engine_a = Engine::demo()?;
+        let mut engine_b = engine_a.fork();
+        let base_hash = canonical_project_sha256(engine_a.project())?;
+        let project_ref = test_project_ref()?;
+
+        let mut tokens = HashMap::new();
+        tokens.insert("tok-a".into(), CollabRole::Owner);
+        tokens.insert("tok-b".into(), CollabRole::Editor);
+        let relay = MockRelay::start(project_ref.clone(), base_hash, tokens, false, 1_000)?;
+        let secret = |s: &str| Secret::new(s).ok_or("invalid test secret");
+
+        let handle_a = CollabSessionHandle::connect(
+            CollabHttpClient::new(&relay.base_url, secret("tok-a")?)?,
+            project_ref.clone(),
+            BoardSlug::main(),
+            CollabJoinRequest {
+                base_revision: Some(base_hash),
+                client_name: "Alice".into(),
+                ..Default::default()
+            },
+        )?;
+        let handle_b = CollabSessionHandle::connect(
+            CollabHttpClient::new(&relay.base_url, secret("tok-b")?)?,
+            project_ref.clone(),
+            BoardSlug::main(),
+            CollabJoinRequest {
+                base_revision: Some(base_hash),
+                client_name: "Bob".into(),
+                ..Default::default()
+            },
+        )?;
+
+        // Alice edits her visible Engine and forwards the op through `CollabSessionHandle::send_op`.
+        let op = Operation::Schematic(SchematicCommand::RenameProject {
+            name: "Live Co-Edited Board".into(),
+        });
+        let rev_a = engine_a.revision();
+        engine_a.apply(rev_a, op.clone())?;
+        let op_id = handle_a.send_op(op, Vec::new(), 3000)?;
+        assert!(!op_id.is_empty());
+
+        // Bob polls incoming remote ops and applies them directly to his visible Engine.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut received = Vec::new();
+        while received.is_empty() && Instant::now() < deadline {
+            received.extend(handle_b.poll_incoming_ops());
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].actor, handle_a.session_id());
+        let rev_b = engine_b.revision();
+        engine_b.apply(rev_b, received[0].operation.clone())?;
+        assert_eq!(engine_b.project().name, "Live Co-Edited Board");
+        assert_eq!(
+            canonical_project_sha256(engine_a.project())?,
+            canonical_project_sha256(engine_b.project())?
+        );
+
+        // Alice disconnects -> Bob receives `CollabEvent::PeerLeft`.
+        let alice_sid = handle_a.session_id().to_owned();
+        handle_a.disconnect();
+        let leave_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_leave = false;
+        while !saw_leave && Instant::now() < leave_deadline {
+            for ev in handle_b.poll_events() {
+                if matches!(ev, CollabEvent::PeerLeft { ref session_id } if session_id == &alice_sid)
+                {
+                    saw_leave = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            saw_leave,
+            "peer B must receive CollabWsFrame::Leave when peer A disconnects"
+        );
+        handle_b.disconnect();
         Ok(())
     }
 }

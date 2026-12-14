@@ -1019,13 +1019,13 @@ fn generated_footprint_replays_the_mask_expansion_of_its_original_board() -> Tes
     let root = no_lead_library(temp.path())?;
     let mut editor = Session::fixture(Engine::showcase()?);
     editor.set_shipped(ShippedLibrary::at(&root)?);
-    let set_expansion = |editor: &mut Session, mm| -> TestResult {
+    let set_expansion = |editor: &mut Session, mm: f64| -> TestResult {
         let revision = editor.engine().revision();
         editor.engine_mut().apply(
             revision,
             Operation::Rules(RulesCommand::SetOverride {
                 key: RuleKey::MaskExpansion,
-                value: RuleValue::Length(mm),
+                value: RuleValue::Length(sparksmith_core::units::Nm::from_mm_f64_rounded(mm)?),
             }),
         )?;
         Ok(())

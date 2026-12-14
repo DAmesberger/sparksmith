@@ -33,11 +33,14 @@ fn placed(engine: &Engine, designator: &str) -> Fallible<Placement> {
 }
 
 fn posed(p: &Placement, turn: f64, layer: Layer) -> Operation {
-    Operation::Layout(LayoutCommand::Move {
-        instance: p.instance,
-        position: p.position,
-        rotation_deg: (p.rotation_deg + turn).rem_euclid(360.0),
-        layer,
+    Operation::Layout(LayoutCommand::MoveParts {
+        moves: vec![PartMove {
+            instance: p.instance,
+            position: p.position_mm(),
+            rotation_deg: (p.rotation_deg() + turn).rem_euclid(360.0),
+            layer,
+        }],
+        copper: None,
     })
 }
 
@@ -98,8 +101,8 @@ fn an_edge_held_part_flipped_in_place_is_made_said_and_listed() -> Fallible {
     let sw1 = placed(&engine, "SW1")?;
     let flip = |p: &Placement| PartMove {
         instance: p.instance,
-        position: p.position,
-        rotation_deg: p.rotation_deg,
+        position: p.position_mm(),
+        rotation_deg: p.rotation_deg(),
         layer: Layer::Bottom,
     };
     over_the_edge(
@@ -179,7 +182,7 @@ fn a_held_part_flipped_keeps_its_place_and_every_open_connection_is_named() -> F
         let part = placed(&engine, name)?;
         let pose =
             dimensions::flipped(engine.project(), part.instance, evaluator).ok_or("no flip")?;
-        let turned = (pose.rotation_deg - part.rotation_deg).rem_euclid(360.0);
+        let turned = (pose.rotation_deg - part.rotation_deg()).rem_euclid(360.0);
         assert!((turned - turn).abs() < 1e-9, "{name}: {turned}");
         let before = engine.to_file();
         let poses: Vec<Placement> = engine.project().placements.to_vec();
@@ -194,8 +197,8 @@ fn a_held_part_flipped_keeps_its_place_and_every_open_connection_is_named() -> F
                 .project()
                 .placement_of(old.instance)
                 .ok_or("placement")?;
-            let moved =
-                (now.position[0] - old.position[0]).hypot(now.position[1] - old.position[1]);
+            let (now_pos, old_pos) = (now.position_mm(), old.position_mm());
+            let moved = (now_pos[0] - old_pos[0]).hypot(now_pos[1] - old_pos[1]);
             assert!(moved < 1e-6, "{name}: {} moved {moved}", old.instance);
         }
         let mut named = engine.rerouted().unrouted.clone();

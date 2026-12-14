@@ -37,7 +37,7 @@ fn pairs_groups_and_impedance_travel_as_json() -> TestResult {
     let reply = session.dispatch(json!({"command": "project.apply", "params": {
         "expected_revision": revision,
         "operation": {"editor": "Rules", "operation": {"command": "length_group.add", "params": {
-            "group": {"name": "Bus", "pairs": [0], "target": 12.5, "tolerance": 0.25}
+            "group": {"name": "Bus", "pairs": [0], "target_nm": 12_500_000, "tolerance_nm": 250_000}
         }}}
     }}));
     assert_eq!(reply["ok"], true, "{reply}");

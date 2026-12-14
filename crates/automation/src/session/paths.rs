@@ -203,7 +203,7 @@ mod tests {
         both.sort();
         assert_eq!(both, ["/o", "/t"]);
         let place = request(json!({"command": "layout.place_part_file",
-            "params": {"path": "/f", "position": [0.0, 0.0], "expected_revision": 0}}))?;
+            "params": {"source": {"path": "/f"}, "placement": {"position": [0.0, 0.0]}, "expected_revision": 0}}))?;
         assert_eq!(place.paths()?, ["/f"]);
         Ok(())
     }

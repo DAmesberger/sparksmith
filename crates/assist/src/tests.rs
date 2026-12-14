@@ -97,9 +97,19 @@ fn script_on(mut shadow: Session) -> Fallible<Vec<Value>> {
     let pins = doc["pins"].as_array().ok_or("pins")?;
     let (first, rest) = pins.split_at(12);
     let chunks = [
-        json!({"format": doc["format"], "device": doc["device"], "variants": doc["variants"],
-            "peripherals": doc["peripherals"], "pins": first}),
-        json!({"pins": rest, "rules": doc["rules"]}),
+        json!({
+            "header": {
+                "format": doc["format"],
+                "device": doc["device"],
+                "variants": doc["variants"],
+                "peripherals": doc["peripherals"],
+            },
+            "pins": {"upsert": first},
+        }),
+        json!({
+            "pins": {"upsert": rest},
+            "rules": {"upsert": doc["rules"]},
+        }),
     ];
     for (k, chunk) in chunks.into_iter().enumerate() {
         let input = query("assist.pinout_edit", chunk);
@@ -562,9 +572,20 @@ fn a_gated_tool_call_comes_back_as_a_tool_result_and_the_run_goes_on() -> Fallib
     // beyond it; the gate refuses, and the model reads why.
     let mut session = profiled_session();
     let revision = session.engine().revision();
+    let doc = pinout();
+    let pinout_edit = json!({
+        "header": {
+            "format": doc["format"],
+            "device": doc["device"],
+            "variants": doc["variants"],
+            "peripherals": doc["peripherals"],
+        },
+        "pins": {"upsert": doc["pins"]},
+        "rules": {"upsert": doc["rules"]},
+    });
     // The whole document in one call: 23 rows, under the 40-row limit.
     let script = vec![
-        tool_turn("t1", "query", query("assist.pinout_edit", pinout())),
+        tool_turn("t1", "query", query("assist.pinout_edit", pinout_edit)),
         tool_turn(
             "t2",
             "query",
@@ -640,7 +661,22 @@ fn the_pinout_applies_without_a_base_or_with_it_as_text() -> Fallible {
     // The base is optional, text is read, and a float is named as the cause.
     for (base, applies) in [(None, true), (Some("text"), true), (Some("float"), false)] {
         let mut session = profiled_session();
-        verb(&mut session, "query", query("assist.pinout_edit", pinout()))?;
+        let doc = pinout();
+        let pinout_edit = json!({
+            "header": {
+                "format": doc["format"],
+                "device": doc["device"],
+                "variants": doc["variants"],
+                "peripherals": doc["peripherals"],
+            },
+            "pins": {"upsert": doc["pins"]},
+            "rules": {"upsert": doc["rules"]},
+        });
+        verb(
+            &mut session,
+            "query",
+            query("assist.pinout_edit", pinout_edit),
+        )?;
         let plan = verb(
             &mut session,
             "query",
