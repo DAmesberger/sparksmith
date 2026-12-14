@@ -10,6 +10,13 @@ use crate::ids::{BoardSlug, ContentHash};
 use crate::project::ProjectRef;
 use serde::{Deserialize, Serialize};
 
+/// Canonical HTTP header carrying the short-lived room WebSocket token issued
+/// by [`CollabJoinReply::ws_token`] on `GET .../collab/ws` upgrades (1.14).
+///
+/// Clients keep the account session token (when present) in `Authorization`
+/// and send the room-scoped WebSocket credential in this dedicated header.
+pub const COLLAB_WS_TOKEN_HEADER: &str = "x-sparksmith-ws-token";
+
 /// A participant's permissions in a cooperative editing room (1.7).
 /// Distinct from moderation [`crate::account::Role`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -159,4 +166,24 @@ pub struct CollabPresence {
 pub struct CollabAssetReceipt {
     pub sha256: ContentHash,
     pub bytes: u64,
+}
+
+/// Canonical tagged JSON frame exchanged over
+/// `GET /v1/projects/{publisher}/{project}/boards/{board}/collab/ws`
+/// (`Route::BoardCollabWs`, 1.14).
+///
+/// Both Hub relays (`P = serde_json::Value`) and Desktop clients (`P =
+/// CollabOpPayload`) serialize and deserialize this exact tagged enum.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CollabWsFrame<P = serde_json::Value> {
+    /// Editing operation envelope (client -> server submit, server -> client broadcast).
+    Op(CollabOpEnvelope<P>),
+    /// Live participant presence update (cursor, selection, active workspace).
+    Presence(CollabPresence),
+    /// Server -> client notification when a participant leaves the room.
+    Leave { session_id: String },
+    /// Server -> client structured refusal without tearing down the stream.
+    Error { code: String, message: String },
 }

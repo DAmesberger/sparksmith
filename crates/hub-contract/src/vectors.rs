@@ -82,6 +82,12 @@ pub const STUCK_ROUTE_REPRODUCER: &[u8] = include_bytes!("../vectors/stuck-route
 pub const TURN_METRICS: &[u8] = include_bytes!("../vectors/turn-metrics.json");
 /// Public 1-click fab providers manifest (`GET /v1/fab-providers.json`, 1.13).
 pub const FAB_PROVIDERS: &[u8] = include_bytes!("../vectors/fab-providers.json");
+/// Per-asset E2EE revision envelopes, atomic E2EE project init, and unified
+/// tagged cooperative editing WebSocket frames (1.14).
+pub const E2EE_REVISION_ENVELOPES: &[u8] =
+    include_bytes!("../vectors/e2ee-revision-envelopes.json");
+pub const E2EE_PROJECT_INIT: &[u8] = include_bytes!("../vectors/e2ee-project-init.json");
+pub const COLLAB_WS_FRAMES: &[u8] = include_bytes!("../vectors/collab-ws-frames.json");
 
 /// Hashes and request lines both sides must agree on.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

@@ -7,15 +7,15 @@
 //! ([`crate::status::codes::PROJECT_DIVERGED`]), so nothing is overwritten.
 use crate::ai::AiPrivacyMode;
 use crate::assembly::{AssemblySummary, BoardSubstrateKind};
-use crate::e2ee::{E2eeEnvelope, ProjectE2eePolicy};
+use crate::e2ee::{E2eeEnvelope, E2eeProjectInit, E2eeRevisionEnvelopes, ProjectE2eePolicy};
 use crate::fab_order::{FabProviderId, PublicFabOrderLink};
 use crate::hash::{base64_decode, bytes_hash};
 use crate::ids::{BoardSlug, ContentHash};
 use crate::limits::{
-    MAX_BOARD_ROLE, MAX_BOARDS_PER_PROJECT, MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES,
-    MAX_DESIGNATOR, MAX_ECO_PARENTS, MAX_FAB_ZIP_BYTES, MAX_LABEL, MAX_LIST_ROWS, MAX_MACHINE,
-    MAX_MILESTONE_SIGNOFFS, MAX_NAME, MAX_PREVIEW_MODEL_BYTES, MAX_PROJECT_BYTES, MAX_REASON,
-    MAX_RENDER_BYTES, MAX_SUMMARY, MAX_TITLE,
+    MAX_BOARD_ROLE, MAX_BOARDS_PER_PROJECT, MAX_BOM_BYTES, MAX_BOM_DESIGNATORS, MAX_BOM_LINES,
+    MAX_BOM_VALUES, MAX_DESIGNATOR, MAX_ECO_PARENTS, MAX_FAB_ZIP_BYTES, MAX_LABEL, MAX_LIST_ROWS,
+    MAX_MACHINE, MAX_MILESTONE_SIGNOFFS, MAX_NAME, MAX_PREVIEW_MODEL_BYTES, MAX_PROJECT_BYTES,
+    MAX_REASON, MAX_RENDER_BYTES, MAX_SUMMARY, MAX_TITLE,
 };
 use crate::org::{MemberRow, OrgSlug};
 use crate::publish::{EntryName, EntryRef, Page, PublisherSlug, Spdx, Text, Visibility};
@@ -148,7 +148,8 @@ pub struct ProjectSummary {
     pub updated_at: u64,
 }
 
-/// `POST /v1/projects` request: create a holistic hardware project (1.12).
+/// `POST /v1/projects` request: create a holistic hardware project (1.12,
+/// extended in 1.14 with atomic `e2ee_init`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateProjectRequest {
     pub publisher: PublisherSlug,
@@ -161,6 +162,11 @@ pub struct CreateProjectRequest {
     pub org_slug: Option<OrgSlug>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub licence: Option<Spdx>,
+    /// Optional atomic Zero-Knowledge E2EE initialization (policy + initial
+    /// wrapped DEKs) provisioned in the same transaction as project creation
+    /// (1.14). Requires `visibility != Visibility::Public`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_init: Option<E2eeProjectInit>,
 }
 
 impl CreateProjectRequest {
@@ -178,11 +184,21 @@ impl CreateProjectRequest {
                 "project description exceeds {MAX_SUMMARY} characters"
             )));
         }
+        if let Some(e2ee_init) = &self.e2ee_init {
+            if self.visibility == Visibility::Public {
+                return Err(Error::Invalid(
+                    "public projects cannot enable Zero-Knowledge E2EE".into(),
+                ));
+            }
+            e2ee_init.check()?;
+        }
         Ok(())
     }
 }
 
-/// `PATCH /v1/projects/{pub}/{proj}` request: update project metadata (1.12).
+/// `PATCH /v1/projects/{pub}/{proj}` request: explicitly update project
+/// metadata and sharing settings (`visibility`, `licence`, `download`)
+/// separately from revision uploads (1.12, `download` added in 1.14).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateProjectRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +209,8 @@ pub struct UpdateProjectRequest {
     pub visibility: Option<Visibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub licence: Option<Spdx>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_slug: Option<OrgSlug>,
 }
@@ -346,9 +364,15 @@ pub struct RolledUpBom {
 }
 
 /// `POST /v1/projects/{publisher}/{project}/boards/{board}/revisions`: one saved file and
-/// its previews. The project takes the visibility, licence and download
-/// choice of its latest upload. The same bytes as the latest revision add
-/// none and only change those settings.
+/// its previews.
+///
+/// Since contract 1.14, `visibility`, `licence`, and `download` are optional:
+/// ordinary revision pushes omit them so Hub preserves the project's current
+/// authoritative settings (defaulting to [`Visibility::Private`], no licence,
+/// and `download: false` only when implicitly creating a brand-new project).
+/// Deliberate visibility/licence/download changes use
+/// `PATCH /v1/projects/{publisher}/{project}` ([`UpdateProjectRequest`]) or
+/// `POST /v1/projects/{publisher}/{project}/visibility`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectUpload {
     /// The revision this file was saved over; `None` for a project's first.
@@ -356,12 +380,20 @@ pub struct ProjectUpload {
     pub parent: Option<ContentHash>,
     /// The machine it comes from, as the owner's history shows it.
     pub machine: Text<MAX_MACHINE>,
-    pub visibility: Visibility,
+    /// Optional visibility override (`None` preserves the server's current
+    /// visibility; defaults to [`Visibility::Private`] when creating a new
+    /// project, 1.14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<Visibility>,
     /// Any licence, `LicenseRef-…` included (all rights reserved too).
+    /// `None` preserves the server's current licence on existing projects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub licence: Option<Spdx>,
-    /// Whether the share page offers the file for download.
-    pub download: bool,
+    /// Whether the share page offers the file for download (`None` preserves
+    /// the server's current download setting; defaults to `false` when
+    /// creating a new project, 1.14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<bool>,
     /// The `.sparksmith` file, standard padded base64.
     pub file: String,
     pub previews: Previews,
@@ -374,9 +406,22 @@ pub struct ProjectUpload {
     /// Structured hardware Engineering Change Order (ECO) metadata (1.9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eco: Option<Box<RevisionEco>>,
-    /// E2EE encryption header when this revision upload carries ciphertext (1.9).
+    /// E2EE encryption header for `file` when this revision upload carries
+    /// ciphertext (1.9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2ee: Option<Box<E2eeEnvelope>>,
+    /// Per-asset E2EE envelopes (`project`, `top`, `bottom`, `model`, `bom`)
+    /// when preview and BOM blobs are independently encrypted (1.14). When
+    /// both `e2ee` and `e2ee_assets` are present, `e2ee` must equal
+    /// `e2ee_assets.project`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_assets: Option<Box<E2eeRevisionEnvelopes>>,
+    /// Optional AES-256-GCM encrypted BOM JSON ciphertext, standard padded
+    /// base64, bounded to [`MAX_BOM_BYTES`] (1.14). Paired with
+    /// `e2ee_assets.bom` so unlocked browsers and local clients can compare
+    /// BOMs while `previews.bom` stays redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_bom_b64: Option<String>,
     /// Optional verified public fabrication ZIP (`fab.zip`), standard padded
     /// base64, bounded to [`MAX_FAB_ZIP_BYTES`] (1.13). Allowed on public,
     /// non-E2EE revisions only.
@@ -607,6 +652,7 @@ pub struct UploadBytes {
     pub top: Vec<u8>,
     pub bottom: Vec<u8>,
     pub fab_zip: Option<Vec<u8>>,
+    pub encrypted_bom: Option<Vec<u8>>,
 }
 
 fn decode_base64_bounded(text: &str, max: usize, what: &str) -> Result<Vec<u8>> {
@@ -622,6 +668,11 @@ fn decode_base64_bounded(text: &str, max: usize, what: &str) -> Result<Vec<u8>> 
 }
 
 impl ProjectUpload {
+    /// Whether this revision upload carries end-to-end encrypted payloads.
+    pub fn is_e2ee(&self) -> bool {
+        self.e2ee.is_some() || self.e2ee_assets.is_some()
+    }
+
     fn check_metadata(&self) -> Result<()> {
         self.previews.bom.check()?;
         if let Some(eco) = &self.eco {
@@ -630,20 +681,41 @@ impl ProjectUpload {
         if let Some(e2ee) = &self.e2ee {
             e2ee.check()?;
         }
+        if let Some(assets) = &self.e2ee_assets {
+            assets.check()?;
+            if let Some(e2ee) = &self.e2ee
+                && e2ee.as_ref() != &assets.project
+            {
+                return Err(Error::Invalid(
+                    "e2ee envelope must match e2ee_assets.project".into(),
+                ));
+            }
+        }
+        if self.encrypted_bom_b64.is_some()
+            && self
+                .e2ee_assets
+                .as_ref()
+                .and_then(|assets| assets.bom.as_ref())
+                .is_none()
+        {
+            return Err(Error::Invalid(
+                "encrypted_bom_b64 requires e2ee_assets.bom envelope".into(),
+            ));
+        }
         if self.fab_zip.is_some() || self.public_fab_zip_sha256.is_some() {
-            if self.e2ee.is_some() {
+            if self.is_e2ee() {
                 return Err(Error::Invalid(
                     "public fabrication ZIP is forbidden on E2EE revisions".into(),
                 ));
             }
-            if self.visibility != Visibility::Public {
+            if matches!(self.visibility, Some(vis) if vis != Visibility::Public) {
                 return Err(Error::Invalid(
                     "public fabrication ZIP is only allowed on public revisions".into(),
                 ));
             }
         }
         if !self.compatible_fab_providers.is_empty() {
-            if self.e2ee.is_some() {
+            if self.is_e2ee() {
                 return Err(Error::Invalid(
                     "compatible_fab_providers is forbidden on E2EE revisions".into(),
                 ));
@@ -668,21 +740,33 @@ impl ProjectUpload {
         Ok(Some(data))
     }
 
-    /// Validate BOM, optional ECO/E2EE headers, public-only fab ZIP privacy
-    /// boundary, and optional `fab_zip` encoding/hash/size bounds.
+    fn decode_encrypted_bom(&self) -> Result<Option<Vec<u8>>> {
+        let Some(bom_b64) = &self.encrypted_bom_b64 else {
+            return Ok(None);
+        };
+        let max_bom = usize::try_from(MAX_BOM_BYTES).unwrap_or(usize::MAX);
+        let data = decode_base64_bounded(bom_b64, max_bom, "the encrypted BOM")?;
+        Ok(Some(data))
+    }
+
+    /// Validate BOM, optional ECO/E2EE headers, per-asset E2EE envelopes,
+    /// optional `encrypted_bom_b64`, public-only fab ZIP privacy boundary, and
+    /// optional `fab_zip` encoding/hash/size bounds.
     pub fn check(&self) -> Result<()> {
         self.check_metadata()?;
         let _ = self.decode_fab_zip()?;
+        let _ = self.decode_encrypted_bom()?;
         Ok(())
     }
 
-    /// Decode the file, previews, and optional public fabrication ZIP, refusing
-    /// text that is not canonical base64 and anything over its bound; check the
-    /// BOM, ECO, E2EE, and public-only fab ZIP invariants. A plan's own smaller
-    /// bound is the server's to apply.
+    /// Decode the file, previews, optional public fabrication ZIP, and
+    /// optional encrypted BOM, refusing text that is not canonical base64 and
+    /// anything over its bound; check the BOM, ECO, E2EE, and public-only fab
+    /// ZIP invariants. A plan's own smaller bound is the server's to apply.
     pub fn decode(&self) -> Result<UploadBytes> {
         self.check_metadata()?;
         let fab_zip = self.decode_fab_zip()?;
+        let encrypted_bom = self.decode_encrypted_bom()?;
         Ok(UploadBytes {
             file: decode_base64_bounded(&self.file, MAX_PROJECT_BYTES, "the project file")?,
             model: decode_base64_bounded(
@@ -697,6 +781,7 @@ impl ProjectUpload {
                 "the bottom render",
             )?,
             fab_zip,
+            encrypted_bom,
         })
     }
 }
@@ -719,6 +804,10 @@ pub struct RevisionInfo {
     /// Optional E2EE envelope header when this revision is encrypted (1.9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2ee: Option<Box<E2eeEnvelope>>,
+    /// Optional per-asset E2EE envelopes (`project`, `top`, `bottom`, `model`,
+    /// `bom`) for independently encrypted revision assets (1.14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_assets: Option<Box<E2eeRevisionEnvelopes>>,
     /// Optional SHA-256 of the verified public fabrication ZIP (1.13, public
     /// non-E2EE revisions only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -734,11 +823,23 @@ impl RevisionInfo {
         }
         if let Some(e2ee) = &self.e2ee {
             e2ee.check()?;
-            if self.public_fab_zip_sha256.is_some() {
+        }
+        if let Some(assets) = &self.e2ee_assets {
+            assets.check()?;
+            if let Some(e2ee) = &self.e2ee
+                && e2ee.as_ref() != &assets.project
+            {
                 return Err(Error::Invalid(
-                    "public_fab_zip_sha256 is forbidden on E2EE revisions".into(),
+                    "e2ee envelope must match e2ee_assets.project".into(),
                 ));
             }
+        }
+        if (self.e2ee.is_some() || self.e2ee_assets.is_some())
+            && self.public_fab_zip_sha256.is_some()
+        {
+            return Err(Error::Invalid(
+                "public_fab_zip_sha256 is forbidden on E2EE revisions".into(),
+            ));
         }
         Ok(())
     }
@@ -993,7 +1094,9 @@ impl SharePage {
         self.revision.check()?;
         self.bom.check()?;
         self.remixes.check()?;
-        if (self.e2ee.is_some() || self.revision.e2ee.is_some())
+        if (self.e2ee.is_some()
+            || self.revision.e2ee.is_some()
+            || self.revision.e2ee_assets.is_some())
             && (self.fab_zip_bytes.is_some()
                 || !self.fab_order_links.is_empty()
                 || !self.compatible_fab_providers.is_empty())
