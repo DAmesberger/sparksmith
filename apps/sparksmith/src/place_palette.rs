@@ -2400,7 +2400,9 @@ impl PlacePalette {
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(sub)
-                                            .font(sparksmith_ui::ui_kit::type_face::semibold(t.font_label))
+                                            .font(sparksmith_ui::ui_kit::type_face::semibold(
+                                                t.font_label,
+                                            ))
                                             .color(t.form_ink),
                                     )
                                     .wrap(),
