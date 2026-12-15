@@ -1,5 +1,5 @@
 {"format": 2, "modules": [
- {"id": "project", "version": "1.0", "digest": "sha256:4247c09d3cca7245d98cc25307300f89b5112c4338fb09979f5926bde1fbe7aa", "entries": [
+ {"id": "project", "version": "1.1", "digest": "sha256:04393944481599c082915bb4ec400cebe7efd4fb897b0b96668e55d02860f322", "entries": [
   {"name":"block.add","class":"edit","schema":"ded7a9d87b31f7d7","reply":"cb9bcfa5ca25d090","fields":[["name","428293de17850c2e"],["parts","6eed743aac2b3e81"]],"required":["parts"]},
   {"name":"block.apply_suggested_values","class":"edit","schema":"3ff61b280936367c","reply":"82d799e9a7315f15","fields":[["id","9295ea67127970c6"],["slots","1e052309e6b92305"]],"required":["id"]},
   {"name":"block.delete","class":"edit","schema":"869f9ab107d4c073","reply":"5f9ae15ad5617d60","fields":[["ids","6eed743aac2b3e81"]],"required":["ids"]},
@@ -16,8 +16,8 @@
   {"name":"block.set_slot_binding","class":"edit","schema":"869372e011178daa","reply":"5f9ae15ad5617d60","fields":[["id","9295ea67127970c6"],["instance","7a741a10d799de26"],["slot","f186891b5656c9ae"]],"required":["id","slot"]},
   {"name":"bom.suggest_alternates","class":"read","schema":"e2ceab7bc7ba84ff","reply":"6587024bc4260d69","fields":[["currency","a264f1af0a19825d"],["designator","428293de17850c2e"],["instance","c5454bd7e46f4b53"],["limit","726129b43889f18b"],["part","b817d5a10057bc50"],["query","428293de17850c2e"]],"required":[]},
   {"name":"bom.supply_status","class":"read","schema":"d34e98326aec32bb","reply":"779f4d10b1f953ef","fields":[["currency","a264f1af0a19825d"],["quantities","d8589d73557a40bd"]],"required":[]},
-  {"name":"project.apply","class":"edit","schema":"c4f46d9c8320540e","reply":"dd9a74c47aeeb4e6","fields":[["expected_revision","9295ea67127970c6"],["operation","b3a8913f65d8ee78"]],"required":["expected_revision","operation"]},
-  {"name":"project.apply_all","class":"edit","schema":"753a60783558aea9","reply":"a128b535805b5e8d","fields":[["expected_revision","9295ea67127970c6"],["operations","7ea4e9cb3f4bba1d"]],"required":["expected_revision","operations"]},
+  {"name":"project.apply","class":"edit","schema":"a939bdb0879e0c09","reply":"dd9a74c47aeeb4e6","fields":[["expected_revision","9295ea67127970c6"],["operation","3723bdbfb2b42ecd"]],"required":["expected_revision","operation"]},
+  {"name":"project.apply_all","class":"edit","schema":"4056cc25ad2be4e3","reply":"a128b535805b5e8d","fields":[["expected_revision","9295ea67127970c6"],["operations","8df0553f451221b4"]],"required":["expected_revision","operations"]},
   {"name":"project.bom","class":"read","schema":"2c692f52f8c0092b","reply":"34998a478ad1b9bc","fields":[],"required":[]},
   {"name":"project.inspect","class":"read","schema":"249aa00f4b2dbec1","reply":"2a718049cc947764","fields":[["at","40bd5b57f4261fe2"]],"required":[]},
   {"name":"project.query","class":"read","schema":"e49b678a1d01419e","reply":"bcd3eb4bccffe0d3","fields":[],"required":[]},
@@ -335,13 +335,13 @@
   {"name":"project.pin_config","class":"read","schema":"d0db1335626b7e65","reply":"59ecd3abe3a710d3","fields":[["instance","9295ea67127970c6"]],"required":["instance"]},
   {"name":"schematic.export_pdf","class":"ask","schema":"ada7bcf37d13b5f1","reply":"7946d4f3dadce356","fields":[["path","f186891b5656c9ae"],["replace_write_protected","90c3f0cfcf6ff8f0"],["sheets","43c73dc4f3bbbf88"]],"required":["path"]}
  ]},
- {"id": "model3d", "version": "1.0", "digest": "sha256:843d74d9f54d3cf15842767cac0caace566e8a032e6655e940de29ca59d830ee", "entries": [
+ {"id": "model3d", "version": "1.1", "digest": "sha256:868816dd28484bd1cea332d4bafe0a4d85b191cf3b01a318dfb5a6dd75cc68cc", "entries": [
   {"name":"assembly.follow","class":"ask","schema":"c364678f53e017ae","reply":"692b822de6f792d3","fields":[["assembly_param","40bd5b57f4261fe2"],["board_param","40bd5b57f4261fe2"],["body","40bd5b57f4261fe2"],["design","f186891b5656c9ae"],["expected_revision","9295ea67127970c6"],["face","40bd5b57f4261fe2"],["link","3b67158582ea34e4"],["name","40bd5b57f4261fe2"],["path","f186891b5656c9ae"],["pick","60be797d51410d16"]],"required":["design","expected_revision","path"]},
-  {"name":"assembly.preview","class":"read","schema":"ad2f5ca7a3ec1d32","reply":"e56bb86cdec0e2e9","fields":[["design","f186891b5656c9ae"],["link","3b67158582ea34e4"],["path","f186891b5656c9ae"]],"required":["design","path"]},
+  {"name":"assembly.preview","class":"read","schema":"ad2f5ca7a3ec1d32","reply":"7ad07b59f4ccfa5c","fields":[["design","f186891b5656c9ae"],["link","3b67158582ea34e4"],["path","f186891b5656c9ae"]],"required":["design","path"]},
   {"name":"assembly.record_binding","class":"edit","schema":"eac87c54f73686bd","reply":"5f9ae15ad5617d60","fields":[["binding","20943e8744f78f3c"],["link","4fc1bca01b237b23"]],"required":["binding","link"]},
-  {"name":"assembly.record_link","class":"edit","schema":"1ac86412a3538b9c","reply":"a23798f88f46dcb5","fields":[["read","60418469f754f93e"]],"required":["read"]},
+  {"name":"assembly.record_link","class":"edit","schema":"86604f637553b195","reply":"a23798f88f46dcb5","fields":[["read","bd9d20c8a4cc2069"]],"required":["read"]},
   {"name":"assembly.record_reference","class":"edit","schema":"1840fbdf59514dcc","reply":"5f9ae15ad5617d60","fields":[["link","4fc1bca01b237b23"],["reference","6d5b9fda07dbc848"]],"required":["link","reference"]},
-  {"name":"assembly.record_update","class":"edit","schema":"dd544d00953c5358","reply":"5f9ae15ad5617d60","fields":[["link","4fc1bca01b237b23"],["read","60418469f754f93e"],["resolve","0f5bfe71cb4a8cd1"]],"required":["link","read"]},
+  {"name":"assembly.record_update","class":"edit","schema":"1a1cf121b4f93918","reply":"5f9ae15ad5617d60","fields":[["link","4fc1bca01b237b23"],["read","bd9d20c8a4cc2069"],["resolve","0f5bfe71cb4a8cd1"]],"required":["link","read"]},
   {"name":"assembly.remove_reference","class":"edit","schema":"b09392e365da4681","reply":"5f9ae15ad5617d60","fields":[["id","4fc1bca01b237b23"],["link","4fc1bca01b237b23"]],"required":["id","link"]},
   {"name":"assembly.status","class":"read","schema":"2c692f52f8c0092b","reply":"5202b275ea4802e0","fields":[],"required":[]},
   {"name":"assembly.unbind","class":"edit","schema":"c948af90713c26e0","reply":"5f9ae15ad5617d60","fields":[["board_param","661ab81fdf807860"],["link","4fc1bca01b237b23"]],"required":["board_param","link"]},

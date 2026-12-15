@@ -51,7 +51,7 @@
       "module": "model3d",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "1ac86412a3538b9c",
+      "schema_digest": "86604f637553b195",
       "examples": []
     }
   },
@@ -79,7 +79,7 @@
       "module": "model3d",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "dd544d00953c5358",
+      "schema_digest": "1a1cf121b4f93918",
       "examples": []
     }
   },
@@ -4062,7 +4062,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "c4f46d9c8320540e",
+      "schema_digest": "a939bdb0879e0c09",
       "examples": []
     }
   },
@@ -4076,7 +4076,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "753a60783558aea9",
+      "schema_digest": "4056cc25ad2be4e3",
       "examples": []
     }
   },

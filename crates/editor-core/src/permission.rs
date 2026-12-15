@@ -22,7 +22,7 @@ pub use sparksmith_generator_abi::surface::{
 pub const MODULES: &[ModuleDecl] = &[
     module_at(
         "project",
-        (1, 0),
+        (1, 1),
         "Project",
         "The open design: inspect, properties, undo, redo, turns, bill of materials, assembly variants.",
     ),
@@ -76,7 +76,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "model3d",
-        (1, 0),
+        (1, 1),
         "3D model",
         "The exact 3D export, the board interface, the assembly link and part files.",
     ),

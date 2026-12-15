@@ -848,23 +848,12 @@ pub fn enrich_preset_pinout(
             && component.terminals.iter().any(|t| t.name == "RXD0")
             && component.terminals.iter().any(|t| t.name == "EPAD");
         if preset_matches || signature_matches {
-            enrich_esp32_s3_wroom_1(component, preset);
+            enrich_esp32_s3_wroom_1(component);
         }
     }
 }
 
-/// Whether `preset` identifies a verified ESP32-S3-WROOM-1 / 1U octal-PSRAM or
-/// octal-flash SKU (e.g. `N4R8`, `N8R8`, `N16R8`) where `IO35`/`IO36`/`IO37`
-/// are physically reserved for internal OSPI signals (Espressif datasheet v1.8).
-fn is_esp32_s3_wroom_1_octal_variant(preset: Option<&str>) -> bool {
-    let Some(preset) = preset else {
-        return false;
-    };
-    let low = preset.to_ascii_lowercase();
-    low.contains("octal") || low.contains("r8") || low.contains("n16r16") || low.contains("n32r8")
-}
-
-fn enrich_esp32_s3_wroom_1(component: &mut super::ComponentDefinition, preset: Option<&str>) {
+fn enrich_esp32_s3_wroom_1(component: &mut super::ComponentDefinition) {
     use super::TerminalClass;
     use crate::functions::pin_config::{GpioRef, PinOption, Pull};
     use crate::functions::rules::{PinRule, PinRuleScript};
@@ -977,7 +966,6 @@ fn enrich_esp32_s3_wroom_1(component: &mut super::ComponentDefinition, preset: O
         ],
     );
 
-    let verified_octal = is_esp32_s3_wroom_1_octal_variant(preset);
     let pull_opts = vec![PinOption::Pull(vec![Pull::None, Pull::Up, Pull::Down])];
 
     for terminal in &mut component.terminals {
@@ -1004,25 +992,6 @@ fn enrich_esp32_s3_wroom_1(component: &mut super::ComponentDefinition, preset: O
         if let Some(first) = tf.functions.first_mut() {
             first.label = format!("gpio{index}");
             tf.design_default = Some(first.id);
-        }
-        // Only reserve IO35/36/37 on verified octal-PSRAM/flash variants where
-        // those pins connect to internal OSPI flash/PSRAM (datasheet v1.8).
-        if verified_octal && matches!(index, 35..=37) {
-            let reserved_id = FunctionId(alloc());
-            tf.functions.push(Function {
-                id: reserved_id,
-                label: "ospi_reserved".to_owned(),
-                direction: Direction::Passive,
-                signal: SignalKind::Digital,
-                drive: Drive::None,
-                resource_role: None,
-                mux: None,
-                mux_table: None,
-                source: None,
-                electrical: None,
-                output_enable: None,
-            });
-            tf.design_default = Some(reserved_id);
         }
         let mut push_fn = |label: &str,
                            direction: Direction,
@@ -1225,63 +1194,17 @@ fn enrich_esp32_s3_wroom_1(component: &mut super::ComponentDefinition, preset: O
         label: "strapping_pins".into(),
         script: PinRuleScript {
             source: concat!(
-                "let io0_pull = option(\"IO0\", \"pull\");\n",
-                "let io45_pull = option(\"IO45\", \"pull\");\n",
-                "let io46_pull = option(\"IO46\", \"pull\");\n",
-                "if io0_pull == \"down\" && io46_pull == \"down\" {\n",
-                "    warn(\"GPIO0 and GPIO46 both low at reset enter joint download boot (ESP32-S3-WROOM-1/1U v1.8).\", [\"IO0\", \"IO46\"])\n",
-                "} else if io0_pull == \"down\" && io46_pull == \"up\" {\n",
-                "    warn(\"GPIO0 low with GPIO46 high is an invalid boot-mode strap; joint download boot requires both GPIO0 and GPIO46 low at reset.\", [\"IO0\", \"IO46\"])\n",
-                "} else if io0_pull == \"down\" {\n",
-                "    warn(\"Joint download boot requires both GPIO0 and GPIO46 low at reset (GPIO46 defaults low via weak pull-down); verify both pins.\", [\"IO0\", \"IO46\"])\n",
-                "} else if io45_pull == \"up\" {\n",
-                "    warn(\"GPIO45 high selects 1.8 V VDD_SPI on non-eFuse SKUs; PSRAM variants fix VDD_SPI via eFuse regardless of GPIO45—verify module SKU.\", [\"IO45\"])\n",
-                "} else if io46_pull == \"up\" {\n",
-                "    warn(\"GPIO46 is a boot and ROM-log strapping pin (defaults low); pulling it high changes ROM logging and prevents joint download boot.\", [\"IO46\"])\n",
+                "if option(\"IO0\", \"pull\") == \"down\" {\n",
+                "    warn(\"GPIO0 is a boot-mode strapping pin; pulling it low at reset enters download boot.\", [\"IO0\"])\n",
+                "} else if option(\"IO45\", \"pull\") == \"up\" {\n",
+                "    warn(\"GPIO45 selects VDD_SPI voltage (1.8 V when high at reset); leave low/floating for 3.3 V flash.\", [\"IO45\"])\n",
+                "} else if option(\"IO46\", \"pull\") == \"up\" {\n",
+                "    warn(\"GPIO46 is a boot/ROM-log strapping pin; avoid pulling it high at reset.\", [\"IO46\"])\n",
                 "} else {\n",
                 "    ok()\n",
                 "}",
             )
             .into(),
-        },
-        source: None,
-    });
-    let octal_rule_source = if verified_octal {
-        concat!(
-            "let pins = [];\n",
-            "for p in [\"IO35\", \"IO36\", \"IO37\"] {\n",
-            "    let pull = option(p, \"pull\");\n",
-            "    if function(p) != \"ospi_reserved\" || pull == \"up\" || pull == \"down\" {\n",
-            "        pins.push(p);\n",
-            "    }\n",
-            "}\n",
-            "if pins.len() > 0 {\n",
-            "    forbid(\"IO35, IO36, and IO37 are reserved for internal Octal SPI flash/PSRAM on verified octal ESP32-S3-WROOM-1/1U variants.\", pins)\n",
-            "} else {\n",
-            "    ok()\n",
-            "}",
-        )
-    } else {
-        concat!(
-            "let pins = [];\n",
-            "for p in [\"IO35\", \"IO36\", \"IO37\"] {\n",
-            "    let pull = option(p, \"pull\");\n",
-            "    if pull == \"up\" || pull == \"down\" {\n",
-            "        pins.push(p);\n",
-            "    }\n",
-            "}\n",
-            "if pins.len() > 0 {\n",
-            "    warn(\"IO35/IO36/IO37 are reserved only on octal-PSRAM/flash SKUs (e.g. R8) and are available GPIOs on quad-SPI SKUs; verify module SKU.\", pins)\n",
-            "} else {\n",
-            "    ok()\n",
-            "}",
-        )
-    };
-    component.pin_rules.push(PinRule {
-        id: RuleId(alloc()),
-        label: "octal_spi_pins".into(),
-        script: PinRuleScript {
-            source: octal_rule_source.into(),
         },
         source: None,
     });
@@ -1490,7 +1413,11 @@ pub fn expansion(library: &Library, check: &Check<'_>, generated: &Generated) ->
         );
         set_marking(&mut expected, component.marking.as_deref());
         if !component.resources.is_empty() || !component.pin_rules.is_empty() {
-            enrich_preset_pinout(&mut expected, &part.from.generator, None);
+            enrich_preset_pinout(
+                &mut expected,
+                &part.from.generator,
+                part.from.preset.as_deref(),
+            );
         }
     }
     Ok(Expansion {

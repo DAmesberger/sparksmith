@@ -52,7 +52,8 @@ impl Person for Reader {
                 } else {
                     decision.candidates.first().map(|c| c.value.clone())
                 };
-                self.asked.push((*id, "choose".into(), json!({"value": value})));
+                self.asked
+                    .push((*id, "choose".into(), json!({"value": value})));
             }
             Shown::Item {
                 id, layout, data, ..

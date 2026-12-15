@@ -5768,6 +5768,24 @@
     ]
   },
   {
+    "id": "command/view.switch-board",
+    "title": "Switch board…",
+    "summary": "Switch board from any workspace.",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": "Ctrl+Shift+B",
+      "reaches": "panel/browser"
+    },
+    "keywords": [
+      "board",
+      "multi-board",
+      "workspace",
+      "switcher"
+    ]
+  },
+  {
     "id": "command/view.top",
     "title": "Top view",
     "summary": "PCB › 3D: Top view.",
