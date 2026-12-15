@@ -39,6 +39,7 @@ pub(crate) mod welcome;
 pub(crate) mod window_host;
 pub(crate) mod window_state;
 mod workflow_host;
+pub(crate) mod workspace;
 
 use crate::document_version::DocumentVersion;
 use crate::file_ui::{self, Effect, FileUi};
@@ -124,6 +125,9 @@ struct PendingFeedbackCapture {
 pub struct App {
     ctx: egui::Context,
     engine: Engine,
+    /// Multi-board project workspace hosting parked sibling board engines,
+    /// manifest metadata, assemblies, and board switcher dialogs.
+    project_workspace: workspace::ProjectWorkspace,
     /// The opening ([`Engine::opening`]) the editors' state belongs to:
     /// nothing they hold is applied to another document (`apply`).
     opening: u64,
@@ -534,6 +538,7 @@ impl App {
             generators,
             files,
             sources,
+            project_workspace: workspace::ProjectWorkspace::single_from_engine(&engine),
             engine,
             workspace: Workspace::Pcb,
             part,
@@ -764,6 +769,13 @@ impl App {
                     Some(f) => vec![f.clone(), operation.clone()],
                     None => vec![operation.clone()],
                 });
+        let propagates_shared = operation.area() == sparksmith_core::Area::Component
+            || matches!(
+                operation,
+                Operation::Schematic(
+                    sparksmith_core::schematic::SchematicCommand::RenameProject { .. }
+                )
+            );
         let applied = match first {
             None => self.engine.apply_hosted(revision, operation, evaluators),
             Some(first) => {
@@ -789,6 +801,11 @@ impl App {
                 }
             }
             Ok(outcome) => {
+                self.project_workspace.observe_active(&self.engine);
+                if propagates_shared {
+                    self.project_workspace
+                        .propagate_shared_library(&self.engine);
+                }
                 if let Some(ops) = coop_ops {
                     for op in ops {
                         self.forward_coop_local_op(op);
@@ -1913,6 +1930,14 @@ impl App {
         match result {
             Ok(()) => {
                 self.clear_error();
+                self.project_workspace.observe_active(&self.engine);
+                if step
+                    .as_ref()
+                    .is_some_and(|s| s.area == sparksmith_core::Area::Component)
+                {
+                    self.project_workspace
+                        .propagate_shared_library(&self.engine);
+                }
                 let done = match (redo, assistant) {
                     (true, _) => "Redid",
                     (false, true) => "Undid AI assistant edit",
@@ -2048,6 +2073,7 @@ impl App {
             self.say(Level::Error, format!("Open failed: {error}"));
             return;
         }
+        self.project_workspace = workspace::ProjectWorkspace::single_from_engine(&self.engine);
         if for_run {
             // A run's new project, made after the person's answer: the run
             // carries on in it, so the conversation is kept.
@@ -2062,6 +2088,253 @@ impl App {
             }
             Ok(()) => self.say(Level::Ok, format!("Opened {name}")),
             Err(error) => self.say(Level::Error, error),
+        }
+    }
+
+    /// Replace the active project with a decoded multi-board (or non-default)
+    /// [`sparksmith_core::format::MultiBoardFile`], keeping every board live in
+    /// [`Self::project_workspace`].
+    fn replace_multi_board(
+        &mut self,
+        multi: sparksmith_core::format::MultiBoardFile,
+        active_board_id: Option<String>,
+        path: Option<PathBuf>,
+        identity: Option<sparksmith_io::DiskIdentity>,
+        recovered: bool,
+        for_run: bool,
+    ) {
+        let name = path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| multi.name.clone());
+        let board_count = multi.board_entries.len();
+        let context = self.engine.context().cloned();
+        let (ws, mut active_engine) = match workspace::ProjectWorkspace::from_multi_board(
+            multi,
+            active_board_id.as_deref(),
+            recovered,
+            context,
+        ) {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.say(Level::Error, format!("Open failed: {error}"));
+                return;
+            }
+        };
+        if !active_engine.has_generators() {
+            active_engine.set_generators(self.generators.runtime.clone());
+        }
+        self.engine = active_engine;
+        self.project_workspace = ws;
+        if for_run {
+            self.editors_replaced();
+        } else {
+            self.document_replaced();
+        }
+        match self.files.adopt(&self.engine, path, identity, recovered) {
+            Ok(()) if for_run => self.say(Level::Info, "AI assistant opened a new project"),
+            Ok(()) if recovered => {
+                self.say(Level::Info, format!("Recovered {name}; save it to keep it"));
+            }
+            Ok(()) if board_count > 1 => {
+                self.say(Level::Ok, format!("Opened {name} ({board_count} boards)"));
+            }
+            Ok(()) => self.say(Level::Ok, format!("Opened {name}")),
+            Err(error) => self.say(Level::Error, error),
+        }
+        self.files
+            .observe_workspace(&self.engine, &self.project_workspace, self.now);
+    }
+
+    pub(super) fn open_board_switcher(&mut self) {
+        if self.in_home() {
+            self.enter_project();
+        }
+        self.project_workspace.open_quick_switcher();
+    }
+
+    fn capture_board_view(&self) -> workspace::BoardViewState {
+        let lit = self.lit();
+        workspace::BoardViewState {
+            workspace: self.workspace,
+            schematic_instance: self.schematic.selected_instance(),
+            schematic_net: self.schematic.selected_net(&self.engine),
+            schematic_sheet: lit.sheet,
+            pcb_instance: self.pcb.selected_instance(),
+            pcb_track: self.pcb.selected_track(),
+            pcb_net: self.pcb.highlighted_net(),
+            pcb_mode: self.pcb.mode(),
+            pcb_3d: self.pcb.is_3d(),
+            browser_component: self.browser_component,
+        }
+    }
+
+    fn restore_board_view(&mut self, view: workspace::BoardViewState) {
+        self.opening = self.engine.opening();
+        self.autoroute.cancel();
+        self.routing_tools.cancel();
+        self.pdn_heatmap.cancel_in_flight();
+        self.pdn_heatmap = crate::pdn_heatmap::PdnHeatmapState::default();
+        self.scene.viewport.set_pdn_heatmap(None);
+        self.last_autoroute_report = None;
+        self.engine_worker.cancel_all();
+        self.part.document_opened();
+        self.pcb.document_opened();
+        self.resize_reroute.reset(&self.engine);
+        self.scene.document_opened();
+        self.schematic.document_opened(self.engine.project());
+        self.issues.document_opened();
+        self.dialog_was_open = false;
+        self.browser_menu.close();
+        self.last_pcb_block = None;
+
+        self.workspace = view.workspace;
+        self.browser_component = view.browser_component;
+        if let Some(sheet) = view.schematic_sheet {
+            self.schematic.show_sheet(sheet, self.engine.project());
+        }
+        if let Some(inst) = view.schematic_instance {
+            self.schematic
+                .select_instance(Some(inst), self.engine.project());
+        } else if let Some(net) = view.schematic_net {
+            self.schematic.select_net(net, self.engine.project());
+        }
+        self.pcb.set_mode(view.pcb_mode);
+        self.pcb.set_3d(view.pcb_3d);
+        self.pcb
+            .set_selection(view.pcb_instance, view.pcb_track, view.pcb_net);
+        self.files
+            .observe_workspace(&self.engine, &self.project_workspace, self.now);
+    }
+
+    pub(super) fn switch_board(&mut self, target_id: &str) {
+        if target_id == self.project_workspace.active_board_id() {
+            return;
+        }
+        let outgoing_view = self.capture_board_view();
+        match self
+            .project_workspace
+            .switch_to(target_id, &mut self.engine, outgoing_view)
+        {
+            Ok(incoming_view) => {
+                if !self.engine.has_generators() {
+                    self.engine.set_generators(self.generators.runtime.clone());
+                }
+                self.restore_board_view(incoming_view);
+                self.say(
+                    Level::Info,
+                    format!(
+                        "Switched to board “{}”",
+                        self.project_workspace.active_board_name()
+                    ),
+                );
+            }
+            Err(err) => self.say(Level::Error, err),
+        }
+    }
+
+    fn show_workspace_dialog(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.project_workspace.show_dialog(ctx, &self.engine) else {
+            return;
+        };
+        match action {
+            workspace::DialogAction::Switch(id) => self.switch_board(&id),
+            workspace::DialogAction::OpenAdd => self.project_workspace.open_add_dialog(),
+            workspace::DialogAction::Add { name, slug } => {
+                let outgoing_view = self.capture_board_view();
+                let slug_opt = (!slug.trim().is_empty()).then_some(slug.as_str());
+                match self.project_workspace.add_board(
+                    &name,
+                    slug_opt,
+                    &mut self.engine,
+                    outgoing_view,
+                ) {
+                    Ok((new_slug, view)) => {
+                        if !self.engine.has_generators() {
+                            self.engine.set_generators(self.generators.runtime.clone());
+                        }
+                        self.project_workspace.close_dialog();
+                        self.restore_board_view(view);
+                        self.say(Level::Ok, format!("Added board “{name}” ({new_slug})"));
+                    }
+                    Err(err) => self.project_workspace.set_dialog_error(err),
+                }
+            }
+            workspace::DialogAction::Rename {
+                board_id,
+                name,
+                slug,
+            } => {
+                let slug_opt = (!slug.trim().is_empty()).then_some(slug.as_str());
+                match self
+                    .project_workspace
+                    .rename_board(&board_id, &name, slug_opt)
+                {
+                    Ok(final_slug) => {
+                        self.project_workspace.close_dialog();
+                        self.files.observe_workspace(
+                            &self.engine,
+                            &self.project_workspace,
+                            self.now,
+                        );
+                        self.say(
+                            Level::Ok,
+                            format!("Renamed board to “{name}” ({final_slug})"),
+                        );
+                    }
+                    Err(err) => self.project_workspace.set_dialog_error(err),
+                }
+            }
+            workspace::DialogAction::Duplicate {
+                source_id,
+                name,
+                slug,
+            } => {
+                let outgoing_view = self.capture_board_view();
+                let slug_opt = (!slug.trim().is_empty()).then_some(slug.as_str());
+                match self.project_workspace.duplicate_board(
+                    &source_id,
+                    &name,
+                    slug_opt,
+                    &mut self.engine,
+                    outgoing_view,
+                ) {
+                    Ok((new_slug, view)) => {
+                        if !self.engine.has_generators() {
+                            self.engine.set_generators(self.generators.runtime.clone());
+                        }
+                        self.project_workspace.close_dialog();
+                        self.restore_board_view(view);
+                        self.say(Level::Ok, format!("Duplicated board “{name}” ({new_slug})"));
+                    }
+                    Err(err) => self.project_workspace.set_dialog_error(err),
+                }
+            }
+            workspace::DialogAction::ConfirmRemove(board_id) => {
+                let outgoing_view = self.capture_board_view();
+                match self.project_workspace.remove_board(
+                    &board_id,
+                    &mut self.engine,
+                    outgoing_view,
+                ) {
+                    Ok(switched_view) => {
+                        if let Some(view) = switched_view {
+                            if !self.engine.has_generators() {
+                                self.engine.set_generators(self.generators.runtime.clone());
+                            }
+                            self.restore_board_view(view);
+                        } else {
+                            self.files.observe_workspace(
+                                &self.engine,
+                                &self.project_workspace,
+                                self.now,
+                            );
+                        }
+                        self.say(Level::Ok, format!("Removed board '{board_id}'"));
+                    }
+                    Err(err) => self.say(Level::Error, err),
+                }
+            }
         }
     }
 
@@ -2090,6 +2363,7 @@ impl App {
         let Self {
             // The old document's: reset.
             engine,
+            project_workspace: _,
             opening,
             autoroute,
             routing_tools,
@@ -2476,7 +2750,27 @@ impl App {
 
                 Effect::FirstSave { given, saved } => {
                     self.engine.adopt_first_save(&given);
+                    self.project_workspace
+                        .adopt_first_save(&given, &self.engine);
                     self.files.first_saved(&self.engine, saved);
+                }
+                Effect::ReplaceMultiBoard {
+                    multi,
+                    active_board_id,
+                    path,
+                    identity,
+                    recovered,
+                    for_run,
+                } => self.replace_multi_board(
+                    *multi,
+                    active_board_id,
+                    path,
+                    identity,
+                    recovered,
+                    for_run,
+                ),
+                Effect::Saved => {
+                    self.project_workspace.mark_all_saved(&self.engine);
                 }
                 Effect::Close => {
                     self.closing = true;
@@ -3172,13 +3466,18 @@ impl eframe::App for App {
         self.apply(&ctx, Origin::Command, draft);
         // A command held for a field's commit runs next: the file workflow
         // must already hold the document the field committed to.
-        self.files.observe(&self.engine, ctx.input(|i| i.time));
+        self.project_workspace.observe_active(&self.engine);
+        self.files
+            .observe_workspace(&self.engine, &self.project_workspace, ctx.input(|i| i.time));
         self.dispatch_keys(&ctx);
         self.list_changes(&ctx);
         self.native_menu(&ctx);
         guard_close(&ctx, &mut self.files, self.closing);
-        self.files.observe(&self.engine, ctx.input(|i| i.time));
+        self.project_workspace.observe_active(&self.engine);
+        self.files
+            .observe_workspace(&self.engine, &self.project_workspace, ctx.input(|i| i.time));
         self.files.dialogs_with_recovery(&ctx, !self.in_home());
+        self.show_workspace_dialog(&ctx);
         self.sources.dialogs(&ctx);
         self.messages_window(&ctx);
         self.settings(&ctx);

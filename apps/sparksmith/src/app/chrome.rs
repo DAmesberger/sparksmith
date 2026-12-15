@@ -567,13 +567,16 @@ impl App {
                         |ui| kit::card_title(ui, "Browser", &summary),
                         |ui| {
                             super::help_sheet::region(ui, ui.max_rect(), "panel/browser", 1);
-                            pick = browser::show(
+                            let board_rows = self.project_workspace.board_rows(&self.engine);
+                            let ws_summary = self.project_workspace.browser_summary(&board_rows);
+                            pick = browser::show_with_workspace(
                                 ui,
                                 &self.engine,
                                 lit,
                                 &updates,
                                 &badges,
                                 &mut self.browser_menu,
+                                Some(&ws_summary),
                             );
                             source_pick = browser::show_sources(ui, self.sources.sources());
                         },
@@ -993,7 +996,7 @@ impl App {
     }
 
     /// The selection the Browser marks, from the active workspace.
-    fn lit(&self) -> browser::Lit {
+    pub(super) fn lit(&self) -> browser::Lit {
         match self.workspace {
             Workspace::Part => browser::Lit {
                 component: self.part.lineage(),
@@ -1045,6 +1048,7 @@ impl App {
             || self.hardware_diff.is_open()
             || self.assembly.is_open()
             || self.reproducer.is_open()
+            || self.project_workspace.dialog.is_some()
     }
 
     /// Open a Browser row in its workspace and select it there.
@@ -1132,6 +1136,18 @@ impl App {
             Pick::Remove(id) => {
                 self.workspace = Workspace::Schematic;
                 self.schematic.review_removal(&self.engine, id);
+            }
+            Pick::SelectBoard(id) => self.switch_board(&id),
+            Pick::AddBoard => self.project_workspace.open_add_dialog(),
+            Pick::RenameBoard(id) => self.project_workspace.open_rename_dialog(&id),
+            Pick::DuplicateBoard(id) => self.project_workspace.open_duplicate_dialog(&id),
+            Pick::RemoveBoard(id) => {
+                if let Err(err) = self.project_workspace.open_remove_dialog(&id, &self.engine) {
+                    self.say(sparksmith_ui::severity::Level::Warning, err);
+                }
+            }
+            Pick::OpenAssembly(_id) => {
+                self.assembly.open = true;
             }
             // Run where the context is at hand (the Browser's call site).
             Pick::Command(_) => {}

@@ -8,7 +8,7 @@
 use crate::persistence::container::{self, Load, Method, Role};
 use crate::{DiskIdentity, Error, Result};
 use serde::{Deserialize, Serialize};
-use sparksmith_core::format::EditorFile;
+use sparksmith_core::format::{EditorFile, MultiBoardFile};
 use sparksmith_core::ids::ContentHash;
 use std::{
     fs::File,
@@ -34,6 +34,16 @@ const RECORD_VERSION: u32 = 1;
 pub struct RecoveryRecord {
     pub version: u32,
     pub document: EditorFile,
+    pub original_path: Option<PathBuf>,
+    pub saved_unix_ms: u64,
+}
+
+/// Full multi-board recovery snapshot payload restored by [`restore_multi_board`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiBoardRecoveryRecord {
+    pub version: u32,
+    pub multi: MultiBoardFile,
+    pub active_board_id: Option<String>,
     pub original_path: Option<PathBuf>,
     pub saved_unix_ms: u64,
 }
@@ -187,6 +197,49 @@ impl RecoveryStore {
         let meta_bytes = serde_json::to_vec(&meta)?;
         container::write(path, document, Some(&meta_bytes), Method::Stored)
     }
+
+    /// Atomically write a multi-board recovery snapshot preserving ALL live
+    /// boards and the active board slug.
+    pub fn write_multi_board(
+        &mut self,
+        multi: &MultiBoardFile,
+        active_board_id: &str,
+        original_path: Option<&Path>,
+    ) -> Result<()> {
+        multi.validate()?;
+        if original_path.is_some_and(|p| p.as_os_str().len() > 4096) {
+            return Err(Error::Invalid("recovery original path is too long".into()));
+        }
+        let owner = match &mut self.owner {
+            Some(owner) => owner,
+            slot @ None => slot.insert(Owner::reserve(&self.directory)?),
+        };
+        owner.next_version()?;
+        let path = &owner.path;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                return Err(Error::Invalid(
+                    "recovery path is not a regular session file".into(),
+                ));
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        let saved_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Invalid("system clock precedes the Unix epoch".into()))?
+            .as_millis();
+        let saved_unix_ms = u64::try_from(saved_unix_ms)
+            .map_err(|_| Error::Invalid("recovery timestamp exceeds supported range".into()))?;
+        let meta = RecoveryMeta {
+            version: RECORD_VERSION,
+            original_path: original_path.map(Path::to_path_buf),
+            saved_unix_ms,
+            active_board_id: Some(active_board_id.to_owned()),
+        };
+        let meta_bytes = serde_json::to_vec(&meta)?;
+        container::write_multi_board(path, multi, Some(&meta_bytes), Method::Stored)
+    }
     pub fn remove_own(&mut self) -> Result<()> {
         if let Some(owner) = &self.owner {
             match regular(&owner.path) {
@@ -213,6 +266,34 @@ fn regular(path: &Path) -> Result<std::fs::Metadata> {
 pub fn read(path: &Path) -> Result<RecoveryRecord> {
     regular(path)?;
     Ok(read_snapshot(File::open(path)?, Load::Everything)?.record)
+}
+
+/// Read ALL boards of a recovery snapshot for inspection.
+pub fn read_multi_board(path: &Path) -> Result<MultiBoardRecoveryRecord> {
+    regular(path)?;
+    Ok(read_multi_board_snapshot(File::open(path)?, Load::Everything)?.record)
+}
+
+struct MultiBoardSnapshotContents {
+    record: MultiBoardRecoveryRecord,
+    identity: ContentHash,
+}
+
+fn read_multi_board_snapshot(file: File, load: Load) -> Result<MultiBoardSnapshotContents> {
+    let contents = container::read_multi_board_file(file, Role::Recovery, load)?;
+    let meta = RecoveryMeta::parse(contents.recovery.as_deref().unwrap_or_default())?;
+    Ok(MultiBoardSnapshotContents {
+        record: MultiBoardRecoveryRecord {
+            version: meta.version,
+            multi: contents.multi,
+            active_board_id: meta.active_board_id,
+            original_path: meta.original_path,
+            saved_unix_ms: meta.saved_unix_ms,
+        },
+        identity: contents
+            .recovery_identity
+            .ok_or_else(|| Error::Invalid("Missing recovery metadata".into()))?,
+    })
 }
 
 struct SnapshotContents {
@@ -394,6 +475,22 @@ pub fn restore(directory: &Path, snapshot: &Snapshot) -> Result<(RecoveryRecord,
     let mut restored = snapshot.clone();
     restored.content = Some(crate::persistence::identity_of(&mut file)?);
     let contents = read_snapshot(file, Load::Everything)?;
+    if snapshot.summary != Some(contents.identity) {
+        return Err(changed());
+    }
+    Ok((contents.record, restored))
+}
+
+/// Read ALL boards of the listed recovery snapshot and return the reference
+/// required to clean up that version after the restoring host has protected it.
+pub fn restore_multi_board(
+    directory: &Path,
+    snapshot: &Snapshot,
+) -> Result<(MultiBoardRecoveryRecord, Snapshot)> {
+    let (_owner, mut file) = claim(directory, snapshot)?;
+    let mut restored = snapshot.clone();
+    restored.content = Some(crate::persistence::identity_of(&mut file)?);
+    let contents = read_multi_board_snapshot(file, Load::Everything)?;
     if snapshot.summary != Some(contents.identity) {
         return Err(changed());
     }

@@ -13,6 +13,7 @@ struct Harness {
     ctx: egui::Context,
     files: FileUi,
     engine: Engine,
+    workspace: Option<crate::app::workspace::ProjectWorkspace>,
     dir: tempfile::TempDir,
     now: f64,
     effects: Vec<Effect>,
@@ -38,6 +39,7 @@ impl Harness {
             ctx,
             files,
             engine,
+            workspace: None,
             dir,
             now: 0.0,
             effects: Vec::new(),
@@ -54,6 +56,7 @@ impl Harness {
             ctx,
             files,
             engine,
+            workspace,
             now,
             effects,
             ..
@@ -68,8 +71,21 @@ impl Harness {
             ..Default::default()
         };
         let output = crate::test_frame::run(ctx, input, |ui| {
-            effects.extend(files.tick(ui.ctx()));
-            files.observe(engine, *now);
+            let new_effects = files.tick(ui.ctx());
+            if let Some(ws) = workspace.as_mut() {
+                for eff in &new_effects {
+                    if matches!(eff, Effect::Saved) {
+                        ws.mark_all_saved(engine);
+                    }
+                }
+            }
+            effects.extend(new_effects);
+            if let Some(ws) = workspace.as_mut() {
+                ws.observe_active(engine);
+                files.observe_workspace(engine, ws, *now);
+            } else {
+                files.observe(engine, *now);
+            }
             files.dialogs(ui.ctx());
         });
         let mut painted = Vec::new();
@@ -785,7 +801,8 @@ fn an_exit_waits_for_a_held_snapshot_and_has_the_last_word() -> Fallible {
     // Queued before the exit, run after it: an older snapshot and a removal.
     let ticket = h.files.controller.allocate()?;
     let older = Engine::demo()?.document().clone();
-    h.files.send(Job::Recover(ticket.clone(), older, None));
+    h.files
+        .send(Job::Recover(ticket.clone(), older, None, None));
     h.files.send(Job::ClearRecovery(ticket, false));
     let mut said = Vec::new();
     let kept = h.files.keep_for_recovery(&mut |text| {
@@ -941,6 +958,7 @@ fn a_missing_recovery_folder_is_reported_at_startup() -> Fallible {
         ctx,
         files,
         engine,
+        workspace: None,
         dir: tempfile::tempdir()?,
         now: 0.0,
         effects: Vec::new(),
@@ -1344,16 +1362,25 @@ fn multiboard_desktop_save_folder_share_and_recovery_preserve_sibling_boards() -
     // Open sensor-first multi-board file through FileUi.
     h.files.request(Action::OpenPath(zip_path.clone()));
     h.until("open sensor-first", |h| !h.effects.is_empty())?;
-    let Some(Effect::Replace {
-        document,
+    let Some(Effect::ReplaceMultiBoard {
+        multi,
+        active_board_id,
         path,
         identity,
+        recovered,
         ..
     }) = h.effects.pop()
     else {
-        return Err("expected Replace effect on open".into());
+        return Err("expected ReplaceMultiBoard effect on open".into());
     };
-    h.engine.replace_document(*document)?;
+    let (ws, next_engine) = crate::app::workspace::ProjectWorkspace::from_multi_board(
+        *multi,
+        active_board_id.as_deref(),
+        recovered,
+        h.engine.context().cloned(),
+    )?;
+    h.engine = next_engine;
+    h.workspace = Some(ws);
     h.files.adopt(&h.engine, path, identity, false)?;
 
     // Edit (rename project) and Save in place twice.
@@ -1384,9 +1411,9 @@ fn multiboard_desktop_save_folder_share_and_recovery_preserve_sibling_boards() -
     let rec_dir = h.dir.path().join("recovery");
     let listing = recovery::list(&rec_dir)?;
     assert_eq!(listing.entries.len(), 1);
-    let (record, _snap) = recovery::restore(&rec_dir, &listing.entries[0].snapshot)?;
+    let (record, _snap) = recovery::restore_multi_board(&rec_dir, &listing.entries[0].snapshot)?;
     let recovered_path = h.dir.path().join("sensor-first-recovered.sparksmith");
-    sparksmith_io::write_project(&recovered_path, &record.document)?;
+    sparksmith_io::write_multi_board_project(&recovered_path, &record.multi)?;
     assert_preserved(&recovered_path, "Desktop Unsaved Crash")?;
     Ok(())
 }

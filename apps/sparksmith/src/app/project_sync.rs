@@ -482,10 +482,12 @@ enum JobDone {
         error: Option<String>,
     },
     Uploaded {
+        board: SyncBoardSlug,
         record: LocalSyncRecord,
         revisions: Vec<SyncOwnerRevision>,
         share_url: Option<String>,
         generated_recovery: Option<RecoveryKeyModal>,
+        public_fab_zip_error: Option<String>,
     },
     Diverged {
         message: String,
@@ -1744,15 +1746,22 @@ impl App {
                     });
                 }
                 Some(rec) => {
+                    let board_slug = self.active_sync_board_slug();
+                    let is_single_main =
+                        !self.project_workspace.is_multi_board() && board_slug.as_str() == "main";
+                    let board_head = rec.parent_for_board(&board_slug, is_single_main);
                     let slug = format!(
                         "{}/{}",
                         rec.project.publisher.as_str(),
                         rec.project.project.as_str()
                     );
-                    let short_sha = &rec.last_sha256.to_string()[..12];
+                    let short_sha = board_head
+                        .map(|h| h.to_string()[..12].to_owned())
+                        .unwrap_or_else(|| "Not synced yet".to_owned());
                     kit::section(ui, "sync-status", "Synced project", true, None, |ui| {
                         kit::value_row(ui, "Project", &slug);
-                        kit::value_row(ui, "Last synced", short_sha);
+                        kit::value_row(ui, "Board", board_slug.as_str());
+                        kit::value_row(ui, "Last synced", &short_sha);
                         kit::value_row(ui, "Local file", &path.display().to_string());
                         if let Some(url) = &self.project_sync.share_url {
                             kit::value_row(ui, "Share page", url);
@@ -1831,7 +1840,7 @@ impl App {
                                 for rev in &self.project_sync.revisions {
                                     let sha = rev.revision.sha256;
                                     let short = &sha.to_string()[..8];
-                                    let current_mark = if sha == rec.last_sha256 {
+                                    let current_mark = if board_head == Some(sha) {
                                         " · current"
                                     } else {
                                         ""
@@ -2457,52 +2466,64 @@ impl App {
         });
     }
 
+    pub(super) fn active_sync_board_slug(&self) -> SyncBoardSlug {
+        SyncBoardSlug::parse(self.project_workspace.active_board_id())
+            .unwrap_or_else(SyncBoardSlug::main)
+    }
+
     fn start_sync_refresh(&mut self, ctx: &egui::Context, rec: LocalSyncRecord) {
         let registry_url = self.sources.registry_setting().url;
+        let board_slug = self.active_sync_board_slug();
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         self.project_sync.error = None;
         self.project_sync.job = Some(("Loading revision history…".into(), rx));
         std::thread::spawn(move || {
             let outcome = match ProjectSyncClient::from_keychain(&registry_url) {
-                Ok(client) => match client.list_revisions(&rec.project, SyncPage::default()) {
-                    Ok(list) => {
-                        let share_url = (rec.visibility != SyncVisibility::Private)
-                            .then(|| client.share_url(&rec.project));
-                        let e2ee_client = HubE2eeClient::from_keychain_optional(&registry_url);
-                        let e2ee_policy = e2ee_client
-                            .as_ref()
-                            .and_then(|c| c.get_project_policy(&rec.project).ok());
-                        let milestones = e2ee_client
-                            .as_ref()
-                            .and_then(|c| c.list_milestones(&rec.project).ok())
-                            .map(|m| m.milestones)
-                            .unwrap_or_default();
-                        let org_policy =
-                            OrgSlug::parse(rec.project.publisher.as_str()).and_then(|org_slug| {
-                                HubOrgClient::from_keychain_optional(&registry_url)
-                                    .and_then(|oc| oc.get_org_policy(&org_slug).ok())
-                            });
-                        JobDone::Refreshed {
-                            record: Some(rec),
-                            revisions: list.revisions,
-                            share_url,
-                            e2ee_policy,
-                            milestones,
-                            org_policy,
-                            error: None,
+                Ok(client) => {
+                    match client.list_board_revisions(
+                        &rec.project,
+                        &board_slug,
+                        SyncPage::default(),
+                    ) {
+                        Ok(list) => {
+                            let share_url = (rec.visibility != SyncVisibility::Private)
+                                .then(|| client.share_url(&rec.project));
+                            let e2ee_client = HubE2eeClient::from_keychain_optional(&registry_url);
+                            let e2ee_policy = e2ee_client
+                                .as_ref()
+                                .and_then(|c| c.get_project_policy(&rec.project).ok());
+                            let milestones = e2ee_client
+                                .as_ref()
+                                .and_then(|c| c.list_milestones(&rec.project).ok())
+                                .map(|m| m.milestones)
+                                .unwrap_or_default();
+                            let org_policy = OrgSlug::parse(rec.project.publisher.as_str())
+                                .and_then(|org_slug| {
+                                    HubOrgClient::from_keychain_optional(&registry_url)
+                                        .and_then(|oc| oc.get_org_policy(&org_slug).ok())
+                                });
+                            JobDone::Refreshed {
+                                record: Some(rec),
+                                revisions: list.revisions,
+                                share_url,
+                                e2ee_policy,
+                                milestones,
+                                org_policy,
+                                error: None,
+                            }
                         }
+                        Err(e) => JobDone::Refreshed {
+                            record: Some(rec),
+                            revisions: Vec::new(),
+                            share_url: None,
+                            e2ee_policy: None,
+                            milestones: Vec::new(),
+                            org_policy: None,
+                            error: Some(e.to_string()),
+                        },
                     }
-                    Err(e) => JobDone::Refreshed {
-                        record: Some(rec),
-                        revisions: Vec::new(),
-                        share_url: None,
-                        e2ee_policy: None,
-                        milestones: Vec::new(),
-                        org_policy: None,
-                        error: Some(e.to_string()),
-                    },
-                },
+                }
                 Err(e) => JobDone::Failed(e.to_string()),
             };
             let _ = tx.send(outcome);
@@ -2512,6 +2533,16 @@ impl App {
 
     fn start_create_milestone(&mut self, ctx: &egui::Context, rec: LocalSyncRecord) {
         let registry_url = self.sources.registry_setting().url;
+        let board_slug = self.active_sync_board_slug();
+        let is_single_main =
+            !self.project_workspace.is_multi_board() && board_slug.as_str() == "main";
+        let Some(revision) = rec.parent_for_board(&board_slug, is_single_main) else {
+            self.project_sync.error = Some(format!(
+                "Sync board '{}' once before tagging a milestone.",
+                board_slug.as_str()
+            ));
+            return;
+        };
         let name = self.project_sync.new_milestone_name.trim().to_owned();
         let stage = self
             .project_sync
@@ -2533,7 +2564,7 @@ impl App {
                     let tag = HubMilestoneTag {
                         name,
                         stage,
-                        revision: rec.last_sha256,
+                        revision,
                         fab_archive_sha256: None,
                         signoff_ids: Vec::new(),
                         author_sig: sig,
@@ -2575,6 +2606,8 @@ impl App {
         let e2ee_requested = visibility == SyncVisibility::Private
             && (self.project_sync.e2ee_enabled || self.project_sync.org_require_e2ee);
         let org_escrow_pubkey = self.project_sync.org_escrow_pubkey_b64.clone();
+        let board_slug = self.active_sync_board_slug();
+        let is_multi_board = self.project_workspace.is_multi_board();
         let editor_file: EditorFile = self.engine.to_file();
 
         let (tx, rx) = mpsc::channel();
@@ -2597,6 +2630,8 @@ impl App {
             let result = run_upload_job(
                 &registry_url,
                 &path,
+                &board_slug,
+                is_multi_board,
                 &editor_file,
                 existing,
                 pending_remix,
@@ -2621,6 +2656,7 @@ impl App {
         beside: PathBuf,
     ) {
         let registry_url = self.sources.registry_setting().url;
+        let board_slug = self.active_sync_board_slug();
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         self.project_sync.error = None;
@@ -2628,8 +2664,9 @@ impl App {
         self.project_sync.job = Some(("Downloading verified revision…".into(), rx));
         std::thread::spawn(move || {
             let done = match ProjectSyncClient::from_keychain(&registry_url) {
-                Ok(client) => match client.download_as_separate_file_decrypted(
+                Ok(client) => match client.download_board_as_separate_file_decrypted(
                     &project,
+                    &board_slug,
                     sha256,
                     envelope.as_ref(),
                     &beside,
@@ -2817,18 +2854,35 @@ impl App {
                     self.enforce_e2ee_coop_disconnect();
                 }
                 JobDone::Uploaded {
+                    board,
                     record,
                     revisions,
                     share_url,
                     generated_recovery,
+                    public_fab_zip_error,
                 } => {
-                    let short = &record.last_sha256.to_string()[..8];
+                    let head = record
+                        .board_head(&board)
+                        .map_or(record.last_sha256, |h| h.last_sha256);
+                    let short = &head.to_string()[..8];
                     let e2ee_note = if record.e2ee_enabled {
                         " (End-to-End Encrypted)"
                     } else {
                         ""
                     };
-                    self.project_sync.status = Some(format!("Synced revision {short}{e2ee_note}."));
+                    self.project_sync.status = Some(format!(
+                        "Synced board {} revision {short}{e2ee_note}.",
+                        board.as_str()
+                    ));
+                    if let Some(fab_err) = public_fab_zip_error {
+                        self.say(
+                            Level::Warning,
+                            format!(
+                                "Synced board '{}' ({short}), but public fab.zip was not attached: {fab_err}",
+                                board.as_str()
+                            ),
+                        );
+                    }
                     self.project_sync.visibility =
                         Some(VisibilityChoice::from_sync(record.visibility));
                     self.project_sync.e2ee_enabled =
@@ -3344,10 +3398,6 @@ impl App {
             self.project_sync.coop.error = Some(E2EE_COLLAB_UNSUPPORTED_MESSAGE.into());
             return;
         }
-        #[cfg(test)]
-        if self.project_sync.is_test_offline_override() {
-            return;
-        }
         if self.project_sync.coop.busy {
             return;
         }
@@ -3356,6 +3406,20 @@ impl App {
                 Some("Sync this project once before joining a Co-op Room.".into());
             return;
         };
+        let board_slug = self.active_sync_board_slug();
+        let is_single_main =
+            !self.project_workspace.is_multi_board() && board_slug.as_str() == "main";
+        let Some(base_sha) = rec.parent_for_board(&board_slug, is_single_main) else {
+            self.project_sync.coop.error = Some(format!(
+                "Sync board '{}' once before joining a Co-op Room.",
+                board_slug.as_str()
+            ));
+            return;
+        };
+        #[cfg(test)]
+        if self.project_sync.is_test_offline_override() {
+            return;
+        }
         let registry_url = self.sources.registry_setting().url;
         let client_name = self
             .signed_in_handle()
@@ -3369,7 +3433,7 @@ impl App {
             }
         };
         let join_req = CollabJoinRequest {
-            base_revision: Some(rec.last_sha256),
+            base_revision: Some(base_sha),
             invite_token,
             client_name,
         };
@@ -3391,12 +3455,8 @@ impl App {
                         return;
                     }
                 };
-                match CollabSessionHandle::connect(
-                    http,
-                    rec.project.clone(),
-                    SyncBoardSlug::main(),
-                    join_req,
-                ) {
+                match CollabSessionHandle::connect(http, rec.project.clone(), board_slug, join_req)
+                {
                     Ok(handle) => {
                         let invite_url = format!(
                             "sparksmith://open/project/{}/{}?room={}",
@@ -4047,6 +4107,8 @@ fn visibility_label(v: SyncVisibility) -> &'static str {
 fn run_upload_job(
     registry_url: &str,
     path: &std::path::Path,
+    board_slug: &SyncBoardSlug,
+    is_multi_board: bool,
     editor_file: &EditorFile,
     existing: Option<LocalSyncRecord>,
     pending_remix: Option<SyncRemixOf>,
@@ -4057,16 +4119,26 @@ fn run_upload_job(
     e2ee_requested: bool,
     org_escrow_pubkey: Option<String>,
 ) -> JobDone {
-    if let Err(e) = sparksmith_io::check_single_board_sync(editor_file) {
-        return JobDone::Failed(e.to_string());
-    }
     let client = match ProjectSyncClient::from_keychain(registry_url) {
         Ok(c) => c,
         Err(e) => return JobDone::Failed(e.to_string()),
     };
+    let is_single_main = !is_multi_board && board_slug.as_str() == "main";
     let is_new_project = existing.is_none();
     let (pref, parent) = match existing.as_ref() {
-        Some(rec) => (rec.project.clone(), Some(rec.last_sha256)),
+        Some(rec) => {
+            if rec.has_ambiguous_legacy_head(board_slug, is_multi_board) {
+                return JobDone::Failed(format!(
+                    "Local sync record for {} predates per-board tracking and cannot be unambiguously mapped to board '{}'.",
+                    path.display(),
+                    board_slug.as_str()
+                ));
+            }
+            (
+                rec.project.clone(),
+                rec.parent_for_board(board_slug, is_single_main),
+            )
+        }
         None => {
             let account = match client.fetch_account() {
                 Ok(a) => a,
@@ -4087,10 +4159,11 @@ fn run_upload_job(
         }
     };
 
-    let file_bytes = match sparksmith_io::encode_single_board_sync_bytes(editor_file) {
-        Ok(b) => b,
-        Err(e) => return JobDone::Failed(format!("Could not encode project container: {e}")),
-    };
+    let file_bytes =
+        match sparksmith_io::encode_board_container_bytes(editor_file, board_slug.as_str()) {
+            Ok(b) => b,
+            Err(e) => return JobDone::Failed(format!("Could not encode board container: {e}")),
+        };
     let previews = match sparksmith_solidcraft::project_preview::build_sync_previews(
         &editor_file.project,
         None,
@@ -4165,7 +4238,7 @@ fn run_upload_job(
 
     let push_req = PushRevisionRequest {
         project_ref: pref.clone(),
-        board: SyncBoardSlug::main(),
+        board: board_slug.clone(),
         title,
         parent,
         local_record: existing.as_ref(),
@@ -4192,15 +4265,28 @@ fn run_upload_job(
 
     match client.push_revision(push_req) {
         Ok(pushed) => {
-            let record = LocalSyncRecord {
-                project: pref.clone(),
-                last_sha256: pushed.revision.revision.sha256,
-                visibility: pushed.visibility,
-                licence: pushed.licence.clone(),
-                download: pushed.download,
-                uploaded_at: pushed.revision.revision.uploaded_at,
-                e2ee_enabled: pushed.e2ee_enabled,
-            };
+            let mut record = existing.unwrap_or_else(|| {
+                LocalSyncRecord::new_for_board(
+                    pref.clone(),
+                    board_slug.clone(),
+                    pushed.revision.revision.sha256,
+                    pushed.visibility,
+                    pushed.licence.clone(),
+                    pushed.download,
+                    pushed.revision.revision.uploaded_at,
+                    pushed.e2ee_enabled,
+                )
+            });
+            record.project = pref.clone();
+            record.visibility = pushed.visibility;
+            record.licence = pushed.licence.clone();
+            record.download = pushed.download;
+            record.e2ee_enabled = pushed.e2ee_enabled;
+            record.record_board_push(
+                board_slug.clone(),
+                pushed.revision.revision.sha256,
+                pushed.revision.revision.uploaded_at,
+            );
             if let Ok(sp) = ProjectSyncStore::default_path()
                 && let Ok(mut store) = ProjectSyncStore::load_from(&sp)
             {
@@ -4209,27 +4295,30 @@ fn run_upload_job(
                 let _ = store.save_to(&sp);
             }
             let revisions = client
-                .list_revisions(&pref, SyncPage::default())
+                .list_board_revisions(&pref, board_slug, SyncPage::default())
                 .map(|l| l.revisions)
                 .unwrap_or_else(|_| vec![pushed.revision]);
             let share_url =
                 (pushed.visibility != SyncVisibility::Private).then(|| client.share_url(&pref));
             JobDone::Uploaded {
+                board: board_slug.clone(),
                 record,
                 revisions,
                 share_url,
                 generated_recovery,
+                public_fab_zip_error: pushed.public_fab_zip_error,
             }
         }
         Err(SyncError::Diverged { message }) => {
             let revisions = client
-                .list_revisions(&pref, SyncPage::default())
+                .list_board_revisions(&pref, board_slug, SyncPage::default())
                 .map(|l| l.revisions)
                 .unwrap_or_default();
             let account_copy = revisions.first().and_then(|latest| {
                 client
-                    .download_as_separate_file_decrypted(
+                    .download_board_as_separate_file_decrypted(
                         &pref,
+                        board_slug,
                         latest.revision.sha256,
                         latest.revision.e2ee.as_deref(),
                         path,
@@ -4764,15 +4853,16 @@ mod tests {
             project: SyncEntryName::parse("secret-board").ok_or("proj")?,
         };
         ax.app.open_project_sync(&ax.ctx);
-        ax.app.project_sync.record = Some(LocalSyncRecord {
-            project: pref.clone(),
-            last_sha256: sha,
-            visibility: SyncVisibility::Private,
-            licence: None,
-            download: false,
-            uploaded_at: 1_765_000_000,
-            e2ee_enabled: false,
-        });
+        ax.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+            pref.clone(),
+            SyncBoardSlug::main(),
+            sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        ));
         ax.app.project_sync.e2ee_enabled = false;
         ax.settle();
 
@@ -5088,6 +5178,59 @@ mod tests {
                 && ev_err.contains("journal truncated by server"),
             "unexpected event banner: {ev_err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_sync_board_identity_follows_active_workspace_board() -> Fallible {
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@alice".into()));
+        let sha = SyncHash::parse(SAMPLE_SHA).ok_or("valid sample sha")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("dual-board").ok_or("proj")?,
+        };
+        assert_eq!(ax.app.active_sync_board_slug().as_str(), "main");
+
+        // Record sync head ONLY for `main`.
+        ax.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+            pref,
+            SyncBoardSlug::main(),
+            sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        ));
+
+        // Add & switch to sibling board `sensor` -> active sync slug switches to `sensor`.
+        let outgoing = ax.app.capture_board_view();
+        let (_, view) = ax.app.project_workspace.add_board(
+            "Sensor",
+            Some("sensor"),
+            &mut ax.app.engine,
+            outgoing,
+        )?;
+        ax.app.restore_board_view(view);
+        assert_eq!(ax.app.active_sync_board_slug().as_str(), "sensor");
+
+        // Attempting Co-op join on unsynced `sensor` refuses cleanly instead of joining `main`!
+        ax.app.start_coop_room(&ax.ctx);
+        let err = ax
+            .app
+            .project_sync
+            .coop
+            .error
+            .as_deref()
+            .ok_or("expected unsynced board refusal")?;
+        assert!(
+            err.contains("Sync board 'sensor' once"),
+            "unexpected coop error: {err}"
+        );
+        assert!(!ax.app.project_sync.coop.busy);
         Ok(())
     }
 }

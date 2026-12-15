@@ -11,7 +11,8 @@
 //! wrote and the small rest of the project, which bounds the document from
 //! above. Only a bound past the limit measures the whole document exactly.
 use super::{
-    CONTAINER_MAX_BYTES, CONTAINER_MAX_DOCUMENT_BYTES, EditorFile, FILE_VERSION, tree_document_len,
+    CONTAINER_MAX_BYTES, CONTAINER_MAX_DOCUMENT_BYTES, EditorFile, FILE_VERSION, MultiBoardFile,
+    tree_document_len, tree_multi_board_document_len,
 };
 use crate::diagnostics::{Error, Result};
 use crate::library::Drafts;
@@ -52,6 +53,45 @@ pub fn check_file(file: &EditorFile) -> Result<()> {
 /// [`CONTAINER_MAX_BYTES`].
 pub fn check_saveable(file: &EditorFile, limit: usize) -> Result<()> {
     exact(file, limit).map(|_| ())
+}
+
+/// Refuse `multi` when its saved multi-board tree, with an identity when it has
+/// none, would exceed `limit` bytes, or its container [`CONTAINER_MAX_BYTES`].
+pub fn check_multi_board_saveable(multi: &MultiBoardFile, limit: usize) -> Result<()> {
+    let identified;
+    let multi = if multi.project_id.is_none() {
+        let mut copy = multi.clone();
+        copy.project_id = Some(PLACEHOLDER_ID.to_owned());
+        identified = copy;
+        &identified
+    } else {
+        multi
+    };
+    let document = tree_multi_board_document_len(multi, limit).map_err(|_| too_large(limit))?;
+    let mut assets: u64 = multi
+        .library
+        .assets
+        .iter()
+        .map(|a| a.data.len() as u64)
+        .sum();
+    for entry in multi.extra_entries.values() {
+        match entry {
+            crate::model::PreservedEntry::Text(_) => {}
+            crate::model::PreservedEntry::Binary(bytes) => {
+                assets = assets.saturating_add(bytes.len() as u64);
+            }
+            crate::model::PreservedEntry::Asset(asset) => {
+                assets = assets.saturating_add(asset.len() as u64);
+            }
+        }
+    }
+    if (document as u64).saturating_add(assets) > CONTAINER_MAX_BYTES {
+        return Err(Error::Limit(format!(
+            "the project could not be saved: its file would exceed {} MiB",
+            CONTAINER_MAX_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
 }
 
 /// The saved document's length as its first save writes it, refused past

@@ -5,8 +5,13 @@
 use crate::kit::severity::Level;
 use sparksmith_automation::{FileChange, HostFile};
 use sparksmith_core::library::standards::Context;
-use sparksmith_core::{Document, Engine, FirstSave, Project, format::EditorFile};
-use sparksmith_io::recovery::{self, RecoveryEntry, RecoveryRecord, RecoveryStore, Snapshot};
+use sparksmith_core::{
+    Document, Engine, FirstSave, Project,
+    format::{EditorFile, MultiBoardFile},
+};
+use sparksmith_io::recovery::{
+    self, MultiBoardRecoveryRecord, RecoveryEntry, RecoveryStore, Snapshot,
+};
 use sparksmith_io::{DiskIdentity, SavedDocument, UnsavedCopy, WriteProtected};
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
@@ -315,27 +320,44 @@ pub enum Effect {
         given: FirstSave,
         saved: bool,
     },
+    /// Open or recover a multi-board or non-default-board container into the
+    /// Desktop [`crate::app::workspace::ProjectWorkspace`].
+    ReplaceMultiBoard {
+        multi: Box<MultiBoardFile>,
+        active_board_id: Option<String>,
+        path: Option<PathBuf>,
+        identity: Option<DiskIdentity>,
+        recovered: bool,
+        for_run: bool,
+    },
+    /// The current workspace snapshot finished saving cleanly.
+    Saved,
     Close,
 }
 
 enum Job {
     /// Read a project file; when the `bool` is true, open as an untitled copy.
     Read(Ticket, PathBuf, bool),
-    /// Write the document; replace the file only while it holds the
-    /// identity, when one is given. A first save names and identifies it
-    /// here, off the UI thread: that reads the whole document.
+    /// Write the document (or full multi-board container); replace the file
+    /// only while it holds the identity, when one is given.
     Write(
         Ticket,
         PathBuf,
         Document,
+        Option<(MultiBoardFile, String)>,
         Option<DiskIdentity>,
         Option<UnsavedCopy>,
         WriteProtected,
     ),
-    WriteFolder(Ticket, PathBuf, Document),
-    ShareZip(Ticket, PathBuf, Document),
+    WriteFolder(Ticket, PathBuf, Document, Option<(MultiBoardFile, String)>),
+    ShareZip(Ticket, PathBuf, Document, Option<(MultiBoardFile, String)>),
     SchematicPdf(Ticket, PathBuf, Arc<Project>, WriteProtected),
-    Recover(Ticket, Document, Option<PathBuf>),
+    Recover(
+        Ticket,
+        Document,
+        Option<(MultiBoardFile, String)>,
+        Option<PathBuf>,
+    ),
     ClearRecovery(Ticket, bool),
     Restore(Ticket, Snapshot),
     DiscardRecovery(Snapshot),
@@ -350,19 +372,19 @@ enum Event {
         Ticket,
         PathBuf,
         bool,
-        Outcome<(Box<EditorFile>, DiskIdentity)>,
+        Outcome<(Box<MultiBoardFile>, DiskIdentity)>,
     ),
     Written(Ticket, PathBuf, Outcome<Wrote>),
     FolderWritten(Ticket, PathBuf, Outcome<Box<SavedDocument>>),
     ZipShared(Ticket, PathBuf, Outcome<()>),
     PdfExported(Ticket, PathBuf, Arc<Project>, Outcome<Printed>),
     Recovered(Ticket, bool, bool, Outcome<()>),
-    /// The record, its snapshot and the file it was saved from, read
-    /// again so the recovery is one undo step over it (`None` when it was
-    /// never saved or no longer reads).
+    /// The multi-board recovery record, its snapshot, and (for default
+    /// single-board files) the file it was saved from so recovery is one undo
+    /// step over it.
     Restored(
         Ticket,
-        Outcome<Box<(RecoveryRecord, Snapshot, Option<EditorFile>)>>,
+        Outcome<Box<(MultiBoardRecoveryRecord, Snapshot, Option<EditorFile>)>>,
     ),
     Discarded(Snapshot, Outcome<()>),
     /// The older sessions that are gone, and why the rest are not.
@@ -456,6 +478,7 @@ impl Recovery {
     fn end_with(
         &self,
         document: &Document,
+        multi: Option<&(MultiBoardFile, String)>,
         origin: Option<&Path>,
         say: &mut dyn FnMut(&str),
     ) -> Outcome<()> {
@@ -468,7 +491,10 @@ impl Recovery {
             }
         };
         let _context = self.context.as_ref().map(|c| c.enter());
-        let written = store.write(document, origin);
+        let written = match multi {
+            Some((multi, active_id)) => store.write_multi(multi, active_id, origin),
+            None => store.write(document, origin),
+        };
         if written.is_ok() {
             *store = Store::Ended;
         }
@@ -481,6 +507,21 @@ impl Store {
         match self {
             Self::Ready(store) => store
                 .write(&EditorFile::from_document(document), origin)
+                .map_err(|e| e.to_string()),
+            Self::Off(why) => Err(why.clone()),
+            Self::New | Self::Ended => Err("The app is ending".into()),
+        }
+    }
+
+    fn write_multi(
+        &mut self,
+        multi: &MultiBoardFile,
+        active_board_id: &str,
+        origin: Option<&Path>,
+    ) -> Outcome<()> {
+        match self {
+            Self::Ready(store) => store
+                .write_multi_board(multi, active_board_id, origin)
                 .map_err(|e| e.to_string()),
             Self::Off(why) => Err(why.clone()),
             Self::New | Self::Ended => Err("The app is ending".into()),
@@ -523,45 +564,102 @@ fn worker(ctx: egui::Context, recovery: Arc<Recovery>, events: Sender<Event>) ->
         while let Ok(job) = jobs.recv() {
             let result = match job {
                 Job::Read(ticket, path, as_copy) => {
-                    let value = sparksmith_io::open_project(&path)
-                        .map(|(document, id)| (Box::new(document), id))
+                    let value = sparksmith_io::open_multi_board_project(&path)
+                        .map(|(multi, id)| (Box::new(multi), id))
                         .map_err(|e| e.to_string());
                     Event::Read(ticket, path, as_copy, value)
                 }
 
-                Job::Write(ticket, path, document, expected, unsaved, protected) => {
+                Job::Write(ticket, path, document, multi, expected, unsaved, protected) => {
                     // A random nonce: two new projects saved under one file
                     // name are still two projects.
                     let nonce = sparksmith_io::interface::random_hex().unwrap_or_default();
                     // The deep copy into the file form happens here, off the UI thread.
-                    let result = match sparksmith_io::save_document(
-                        &path,
-                        &document,
-                        expected,
-                        &nonce,
-                        unsaved.as_ref(),
-                        protected,
-                    ) {
-                        Ok(saved) => Ok(Wrote::Saved(Box::new(saved))),
-                        Err(sparksmith_io::Error::Conflict(conflict)) => Ok(Wrote::Kept(conflict)),
-                        Err(sparksmith_io::Error::InUse(in_use)) => Ok(Wrote::InUse(in_use)),
-                        Err(error @ sparksmith_io::Error::WriteProtected(_)) => {
-                            Ok(Wrote::Protected(error.to_string()))
+                    let result = if let Some((multi, active_id)) = multi {
+                        match sparksmith_io::save_multi_board_document(
+                            &path,
+                            &multi,
+                            &active_id,
+                            expected,
+                            &nonce,
+                            unsaved.as_ref(),
+                            protected,
+                        ) {
+                            Ok(saved) => {
+                                let active_doc = saved
+                                    .multi
+                                    .board(&active_id)
+                                    .cloned()
+                                    .map(EditorFile::into_document)
+                                    .unwrap_or(document);
+                                Ok(Wrote::Saved(Box::new(SavedDocument {
+                                    identity: saved.identity,
+                                    document: active_doc,
+                                    first: saved.first,
+                                })))
+                            }
+                            Err(sparksmith_io::Error::Conflict(conflict)) => {
+                                Ok(Wrote::Kept(conflict))
+                            }
+                            Err(sparksmith_io::Error::InUse(in_use)) => Ok(Wrote::InUse(in_use)),
+                            Err(error @ sparksmith_io::Error::WriteProtected(_)) => {
+                                Ok(Wrote::Protected(error.to_string()))
+                            }
+                            Err(error) => Err(error.to_string()),
                         }
-                        Err(error) => Err(error.to_string()),
+                    } else {
+                        match sparksmith_io::save_document(
+                            &path,
+                            &document,
+                            expected,
+                            &nonce,
+                            unsaved.as_ref(),
+                            protected,
+                        ) {
+                            Ok(saved) => Ok(Wrote::Saved(Box::new(saved))),
+                            Err(sparksmith_io::Error::Conflict(conflict)) => {
+                                Ok(Wrote::Kept(conflict))
+                            }
+                            Err(sparksmith_io::Error::InUse(in_use)) => Ok(Wrote::InUse(in_use)),
+                            Err(error @ sparksmith_io::Error::WriteProtected(_)) => {
+                                Ok(Wrote::Protected(error.to_string()))
+                            }
+                            Err(error) => Err(error.to_string()),
+                        }
                     };
                     Event::Written(ticket, path, result)
                 }
-                Job::WriteFolder(ticket, path, document) => {
+                Job::WriteFolder(ticket, path, document, multi) => {
                     let nonce = sparksmith_io::interface::random_hex().unwrap_or_default();
-                    let mut written = document;
-                    let first = sparksmith_core::first_save(&mut written, &path, &nonce);
                     let result = if path.exists() && !path.is_dir() {
                         Err(
                             "Choose a new .sparksmith folder path (a file already exists there)"
                                 .into(),
                         )
+                    } else if let Some((mut multi, active_id)) = multi {
+                        let mut written_doc = document;
+                        let first = sparksmith_core::first_save(&mut written_doc, &path, &nonce);
+                        if !first.is_empty() {
+                            multi.name = written_doc.project.name.clone();
+                            multi.project_id = written_doc.project.production.project_id.clone();
+                            for board in multi.boards.values_mut() {
+                                board.project.name = multi.name.clone();
+                                board.project.production.project_id = multi.project_id.clone();
+                            }
+                        }
+                        let _ = active_id;
+                        sparksmith_io::write_multi_board_project_folder(&path, &multi)
+                            .map(|identity| {
+                                Box::new(SavedDocument {
+                                    identity,
+                                    document: written_doc,
+                                    first,
+                                })
+                            })
+                            .map_err(|e| e.to_string())
                     } else {
+                        let mut written = document;
+                        let first = sparksmith_core::first_save(&mut written, &path, &nonce);
                         sparksmith_io::write_project_folder(
                             &path,
                             &EditorFile::from_document(&written),
@@ -577,9 +675,12 @@ fn worker(ctx: egui::Context, recovery: Arc<Recovery>, events: Sender<Event>) ->
                     };
                     Event::FolderWritten(ticket, path, result)
                 }
-                Job::ShareZip(ticket, path, document) => {
+                Job::ShareZip(ticket, path, document, multi) => {
                     let result = if path.is_dir() {
                         Err("Choose a .sparksmith file path (cannot overwrite a folder with a single file)".into())
+                    } else if let Some((multi, _)) = multi {
+                        sparksmith_io::write_multi_board_project(&path, &multi)
+                            .map_err(|e| e.to_string())
                     } else {
                         sparksmith_io::write_project(&path, &EditorFile::from_document(&document))
                             .map_err(|e| e.to_string())
@@ -601,8 +702,15 @@ fn worker(ctx: egui::Context, recovery: Arc<Recovery>, events: Sender<Event>) ->
                     };
                     Event::PdfExported(ticket, path, project, result)
                 }
-                Job::Recover(ticket, document, origin) => {
-                    let result = recovery.lock().write(&document, origin.as_deref());
+                Job::Recover(ticket, document, multi, origin) => {
+                    let result = match multi {
+                        Some((multi, active_id)) => {
+                            recovery
+                                .lock()
+                                .write_multi(&multi, &active_id, origin.as_deref())
+                        }
+                        None => recovery.lock().write(&document, origin.as_deref()),
+                    };
                     Event::Recovered(ticket, false, false, result)
                 }
                 Job::ClearRecovery(ticket, close) => {
@@ -611,12 +719,16 @@ fn worker(ctx: egui::Context, recovery: Arc<Recovery>, events: Sender<Event>) ->
                 }
                 Job::Restore(ticket, snapshot) => {
                     let result = directory.as_ref().map_err(Clone::clone).and_then(|dir| {
-                        recovery::restore(dir, &snapshot)
+                        recovery::restore_multi_board(dir, &snapshot)
                             .map(|(record, snapshot)| {
-                                let saved = record
-                                    .original_path
-                                    .as_deref()
-                                    .and_then(|p| sparksmith_io::read_project(p).ok());
+                                let saved = if record.multi.is_default_single_board() {
+                                    record
+                                        .original_path
+                                        .as_deref()
+                                        .and_then(|p| sparksmith_io::read_project(p).ok())
+                                } else {
+                                    None
+                                };
                                 Box::new((record, snapshot, saved))
                             })
                             .map_err(|e| e.to_string())
@@ -661,6 +773,11 @@ pub struct FileUi {
     /// The current document; cloning shares its data.
     document: Document,
     captured: Option<Document>,
+    /// Multi-board snapshot cached for multi-board / non-default saves & recovery.
+    multi_snapshot: Option<(MultiBoardFile, String)>,
+    captured_multi: Option<(MultiBoardFile, String)>,
+    multi_generation: u64,
+    workspace_dirty: bool,
     /// The content last saved (or opened). Undo and redo restore shared
     /// snapshots, so returning to it is seen by identity, not by revision.
     saved_document: Option<Document>,
@@ -787,6 +904,10 @@ impl FileUi {
             controller: Controller::new(engine.revision()),
             document: engine.document().clone(),
             captured: None,
+            multi_snapshot: None,
+            captured_multi: None,
+            multi_generation: 0,
+            workspace_dirty: false,
             saved_document: Some(engine.document().clone()),
             picker,
             folder: home_directory(),
@@ -864,8 +985,44 @@ impl FileUi {
             self.saved_document = Some(self.document.clone());
         }
     }
+    /// Observe the active board engine alongside the multi-board
+    /// [`crate::app::workspace::ProjectWorkspace`], keeping dirty state and
+    /// multi-board save/recovery snapshots synchronized across board switches.
+    pub(crate) fn observe_workspace(
+        &mut self,
+        engine: &Engine,
+        workspace: &crate::app::workspace::ProjectWorkspace,
+        now: f64,
+    ) {
+        self.observe(engine, now);
+        let needs_multi = workspace.needs_multi_board_io(engine);
+        if needs_multi {
+            let dirty_now = workspace.is_any_dirty(engine);
+            if dirty_now && !self.controller.dirty() {
+                self.controller.saved = None;
+                self.changed_at = now;
+                self.unkept_since.get_or_insert(now);
+            } else if !dirty_now && self.controller.dirty() {
+                self.controller.back_at_saved();
+                self.clear_recovery(false);
+            }
+            self.workspace_dirty = dirty_now;
+            if self.multi_snapshot.is_none() || self.multi_generation != workspace.generation {
+                self.multi_snapshot = Some((
+                    workspace.to_multi_board_file(engine),
+                    workspace.active_board_id().to_owned(),
+                ));
+                self.multi_generation = workspace.generation;
+            }
+        } else {
+            self.workspace_dirty = false;
+            self.multi_snapshot = None;
+            self.multi_generation = 0;
+        }
+    }
+
     pub fn dirty(&self) -> bool {
-        self.controller.dirty()
+        self.controller.dirty() || self.workspace_dirty
     }
     pub fn path(&self) -> Option<&Path> {
         self.controller.path.as_deref()
@@ -1192,8 +1349,12 @@ impl FileUi {
             return Ok(true);
         }
         let origin = self.controller.path.clone();
-        self.recovery
-            .end_with(&self.document, origin.as_deref(), say)?;
+        self.recovery.end_with(
+            &self.document,
+            self.multi_snapshot.as_ref(),
+            origin.as_deref(),
+            say,
+        )?;
         self.controller.recovered = Some(self.controller.current.clone());
         // This session holds the restored work in its own snapshot now.
         let epoch = self.controller.current.epoch;
@@ -1223,6 +1384,7 @@ impl FileUi {
         match self.controller.start(kind, continuation) {
             Ok(ticket) => {
                 self.captured = Some(self.document.clone());
+                self.captured_multi = self.multi_snapshot.clone();
                 Some(ticket)
             }
             Err(error) => {
@@ -1375,9 +1537,10 @@ impl FileUi {
         let Some(document) = self.captured.clone() else {
             return;
         };
+        let multi = self.captured_multi.clone();
         let unsaved = self.controller.unsaved.clone();
         self.send(Job::Write(
-            ticket, path, document, expected, unsaved, protected,
+            ticket, path, document, multi, expected, unsaved, protected,
         ));
     }
     /// What a save to `path` may replace: the window's own file only while
@@ -1581,7 +1744,8 @@ impl FileUi {
         if let Some(ticket) = self.begin(Kind::SaveAsFolder, None)
             && let Some(document) = self.captured.clone()
         {
-            self.send(Job::WriteFolder(ticket, path, document));
+            let multi = self.captured_multi.clone();
+            self.send(Job::WriteFolder(ticket, path, document, multi));
         }
     }
     /// Share a single-file deterministic `.sparksmith` ZIP copy directly to `path` (used by tests).
@@ -1593,7 +1757,8 @@ impl FileUi {
         if let Some(ticket) = self.begin(Kind::ShareZip, None)
             && let Some(document) = self.captured.clone()
         {
-            self.send(Job::ShareZip(ticket, path, document));
+            let multi = self.captured_multi.clone();
+            self.send(Job::ShareZip(ticket, path, document, multi));
         }
     }
     /// Pick an SVG drawing to import, with the same parented native picker.
@@ -1736,6 +1901,7 @@ impl FileUi {
                     self.send(Job::Recover(
                         ticket,
                         self.document.clone(),
+                        self.multi_snapshot.clone(),
                         self.controller.path.clone(),
                     ));
                 }
@@ -1829,12 +1995,14 @@ impl FileUi {
                     }
                     Kind::SaveAsFolder => {
                         if let Some(document) = self.captured.clone() {
-                            self.send(Job::WriteFolder(ticket, path, document));
+                            let multi = self.captured_multi.clone();
+                            self.send(Job::WriteFolder(ticket, path, document, multi));
                         }
                     }
                     Kind::ShareZip => {
                         if let Some(document) = self.captured.clone() {
-                            self.send(Job::ShareZip(ticket, path, document));
+                            let multi = self.captured_multi.clone();
+                            self.send(Job::ShareZip(ticket, path, document, multi));
                         }
                     }
                     Kind::Open if ticket.stamp == self.controller.current => {
@@ -1927,6 +2095,7 @@ impl FileUi {
                         self.controller.saved(&ticket, path.clone(), identity)
                     {
                         let captured = self.captured.take();
+                        self.captured_multi = None;
                         let given = match saved {
                             Some((document, given)) => {
                                 self.saved_document = Some(document);
@@ -1949,8 +2118,10 @@ impl FileUi {
                             ),
                         });
                         if current {
+                            self.workspace_dirty = false;
                             self.clear_recovery(false);
                             self.saved_thumbnail_path = Some(path.clone());
+                            self.effects.push(Effect::Saved);
                         }
                         if self.run_save == RunSave::Asking {
                             self.run_save = RunSave::Ended(Ok(path.clone()));
@@ -1983,6 +2154,7 @@ impl FileUi {
                         saved.identity,
                     ) {
                         self.captured = None;
+                        self.captured_multi = None;
                         self.saved_document = Some(saved.document);
                         self.status = Some(if current {
                             (Level::Ok, format!("Saved folder {}", path.display()))
@@ -1996,8 +2168,10 @@ impl FileUi {
                             )
                         });
                         if current {
+                            self.workspace_dirty = false;
                             self.clear_recovery(false);
                             self.saved_thumbnail_path = Some(path.clone());
+                            self.effects.push(Effect::Saved);
                         }
                         if !saved.first.is_empty() {
                             self.effects.push(Effect::FirstSave {
@@ -2039,14 +2213,30 @@ impl FileUi {
                     return;
                 }
                 match result {
-                    Ok((document, identity)) => self.effects.push(Effect::Replace {
-                        document,
-                        path: (!as_copy).then_some(path),
-                        identity: (!as_copy).then_some(identity),
-                        recovered: false,
-                        saved: None,
-                        for_run: false,
-                    }),
+                    Ok((multi, identity)) => {
+                        if multi.is_default_single_board()
+                            && let Some(doc) =
+                                multi.board(sparksmith_core::format::DEFAULT_BOARD_ID)
+                        {
+                            self.effects.push(Effect::Replace {
+                                document: Box::new(doc.clone()),
+                                path: (!as_copy).then_some(path),
+                                identity: (!as_copy).then_some(identity),
+                                recovered: false,
+                                saved: None,
+                                for_run: false,
+                            });
+                        } else {
+                            self.effects.push(Effect::ReplaceMultiBoard {
+                                multi,
+                                active_board_id: None,
+                                path: (!as_copy).then_some(path),
+                                identity: (!as_copy).then_some(identity),
+                                recovered: false,
+                                for_run: false,
+                            });
+                        }
+                    }
                     Err(error) => {
                         self.status = Some((Level::Error, format!("Open failed: {error}")))
                     }
@@ -2139,14 +2329,29 @@ impl FileUi {
                             .retain(|e| e.snapshot.path() != snapshot.path());
                         self.recovery_selected = 0;
                         self.restored_source = Some((epoch, snapshot));
-                        self.effects.push(Effect::Replace {
-                            document: Box::new(record.document),
-                            path: None,
-                            identity: None,
-                            recovered: true,
-                            saved: saved.map(Box::new),
-                            for_run: false,
-                        });
+                        if record.multi.is_default_single_board()
+                            && let Some(doc) = record
+                                .multi
+                                .board(sparksmith_core::format::DEFAULT_BOARD_ID)
+                        {
+                            self.effects.push(Effect::Replace {
+                                document: Box::new(doc.clone()),
+                                path: None,
+                                identity: None,
+                                recovered: true,
+                                saved: saved.map(Box::new),
+                                for_run: false,
+                            });
+                        } else {
+                            self.effects.push(Effect::ReplaceMultiBoard {
+                                multi: Box::new(record.multi),
+                                active_board_id: record.active_board_id,
+                                path: None,
+                                identity: None,
+                                recovered: true,
+                                for_run: false,
+                            });
+                        }
                     }
                     Err(error) => {
                         self.status = Some((Level::Error, format!("Restore failed: {error}")))

@@ -27,7 +27,7 @@ use sparksmith_core::format::{
     self, CONTAINER_ASSET_PREFIX, CONTAINER_DOCUMENT, CONTAINER_MAX_ASSET_BYTES,
     CONTAINER_MAX_BYTES, CONTAINER_MAX_DOCUMENT_BYTES, CONTAINER_MAX_ENTRIES,
     CONTAINER_MAX_RECOVERY_BYTES, CONTAINER_RECOVERY, DecodedTree, EditorFile, LoadMode,
-    MANIFEST_PATH,
+    MANIFEST_PATH, MultiBoardFile,
 };
 use sparksmith_core::ids::ContentHash;
 use sparksmith_core::library::bundle::AssetBytes;
@@ -45,6 +45,16 @@ const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
 /// Read and validate a project container.
 pub fn read_container(path: &Path) -> Result<EditorFile> {
     Ok(read(path, Role::Project, Load::Everything)?.file)
+}
+
+/// Read and validate ALL boards of a multi-board `.sparksmith` ZIP container.
+pub fn read_multi_board_container(path: &Path) -> Result<MultiBoardFile> {
+    Ok(read_multi_board_file(File::open(path)?, Role::Project, Load::Everything)?.multi)
+}
+
+/// [`read_multi_board_container`] from a file already open.
+pub(crate) fn read_multi_board_open(file: File) -> Result<MultiBoardFile> {
+    Ok(read_multi_board_file(file, Role::Project, Load::Everything)?.multi)
 }
 
 /// Read a project container with forward-compatibility fallback
@@ -179,6 +189,11 @@ pub fn write_container(path: &Path, file: &EditorFile) -> Result<()> {
     write(path, file, None, Method::Deflated)
 }
 
+/// Encode ALL boards of `multi` and atomically replace `path`.
+pub fn write_multi_board_container(path: &Path, multi: &MultiBoardFile) -> Result<()> {
+    write_multi_board(path, multi, None, Method::Deflated)
+}
+
 /// Encode `file` and replace `path` while it holds `expected`
 /// ([`super::save_project`]).
 pub(crate) fn save_container(
@@ -189,6 +204,15 @@ pub(crate) fn save_container(
     super::replace_checked(stage(path, file)?, path, expected)
 }
 
+/// Encode ALL boards of `multi` and replace `path` while it holds `expected`.
+pub(crate) fn save_multi_board_container(
+    path: &Path,
+    multi: &MultiBoardFile,
+    expected: Option<super::DiskIdentity>,
+) -> Result<super::DiskIdentity> {
+    super::replace_checked(stage_multi_board(path, multi)?, path, expected)
+}
+
 /// Encode `file` in a temporary file beside `path`, raw-copying unchanged
 /// packed assets when `path` is already a valid `.sparksmith` ZIP container.
 pub(crate) fn stage(path: &Path, file: &EditorFile) -> Result<tempfile::NamedTempFile> {
@@ -197,10 +221,33 @@ pub(crate) fn stage(path: &Path, file: &EditorFile) -> Result<tempfile::NamedTem
     check_total(&tree, None)?;
     let mut existing = try_open_existing_archive(path);
     super::staged_with(path, super::Access::Shared, |target| {
-        fill_reusing(
+        fill_reusing_mode(
             target,
             &tree,
-            active_board_prefix,
+            PreserveMode::SingleBoard(active_board_prefix),
+            None,
+            Method::Deflated,
+            existing.as_mut(),
+        )
+        .map(|_| ())
+    })
+}
+
+/// Encode ALL boards of `multi` in a temporary file beside `path`, raw-copying
+/// unchanged packed assets and disposable `cache/*` entries while removing any
+/// deleted or renamed boards.
+pub(crate) fn stage_multi_board(
+    path: &Path,
+    multi: &MultiBoardFile,
+) -> Result<tempfile::NamedTempFile> {
+    let tree = format::encode_multi_board_tree(multi)?;
+    check_total(&tree, None)?;
+    let mut existing = try_open_existing_archive(path);
+    super::staged_with(path, super::Access::Shared, |target| {
+        fill_reusing_mode(
+            target,
+            &tree,
+            PreserveMode::CompleteTree,
             None,
             Method::Deflated,
             existing.as_mut(),
@@ -254,6 +301,12 @@ pub(crate) struct Contents {
     pub recovery_identity: Option<ContentHash>,
     /// Bytes decompressed while reading.
     pub read_bytes: u64,
+}
+
+pub(crate) struct MultiBoardContents {
+    pub multi: MultiBoardFile,
+    pub recovery: Option<Vec<u8>>,
+    pub recovery_identity: Option<ContentHash>,
 }
 
 pub(crate) fn read(path: &Path, role: Role, load: Load) -> Result<Contents> {
@@ -505,6 +558,71 @@ pub(crate) fn read_file(file: File, role: Role, load: Load) -> Result<Contents> 
     })
 }
 
+pub(crate) fn read_multi_board_file(
+    file: File,
+    role: Role,
+    load: Load,
+) -> Result<MultiBoardContents> {
+    let ReadRawTree {
+        tree,
+        recovery,
+        mut declared_assets,
+        mismatch,
+        ..
+    } = read_raw_tree(file, role, load)?;
+
+    if let Some((name, recorded, actual)) = mismatch {
+        let decoded = format::decode_tree(&tree, LoadMode::Summary).ok();
+        return Err(changed_asset(decoded.as_ref(), &name, recorded, actual));
+    }
+
+    let mode = if load == Load::Summary {
+        LoadMode::Summary
+    } else {
+        LoadMode::Full
+    };
+    let multi = format::decode_multi_board_tree(&tree, mode)?;
+
+    if load == Load::Summary {
+        let referenced = format::referenced_asset_hashes(&tree)?;
+        for hash in &referenced {
+            if !declared_assets.remove(hash) {
+                return Err(Error::Invalid(format!(
+                    "container.asset_missing: asset {hash} is missing from the container (expected entry {})",
+                    asset_name(*hash)
+                )));
+            }
+        }
+        if let Some(extra) = declared_assets.iter().next() {
+            return Err(entry_error(
+                &asset_name(*extra),
+                "is not an asset the project packs",
+            ));
+        }
+    } else {
+        if load == Load::Everything
+            && let Some(first_board) = multi.boards.values().next()
+        {
+            crate::generated::verify(first_board)?;
+        }
+        admit_multi_board(&multi, CONTAINER_MAX_DOCUMENT_BYTES)?;
+    }
+
+    let recovery_identity = recovery.as_deref().map(|metadata| {
+        let mut hash = Sha256::new();
+        hash.update((metadata.len() as u64).to_le_bytes());
+        hash.update(metadata);
+        hash.update(text_tree_digest(&tree).as_bytes());
+        ContentHash(hash.finalize().into())
+    });
+
+    Ok(MultiBoardContents {
+        multi,
+        recovery,
+        recovery_identity,
+    })
+}
+
 pub(crate) fn read_file_compat(file: File) -> Result<DecodedTree> {
     let ReadRawTree { tree, mismatch, .. } = read_raw_tree(file, Role::Project, Load::Everything)?;
     if let Some((name, recorded, actual)) = mismatch {
@@ -552,6 +670,45 @@ pub(crate) fn admit(file: &EditorFile, limit: usize) -> Result<()> {
             "container.too_large: this project is not opened because it could not be saved again: {error}"
         ))
     })
+}
+
+pub(crate) fn admit_multi_board(multi: &MultiBoardFile, limit: usize) -> Result<()> {
+    format::room::check_multi_board_saveable(multi, limit).map_err(|error| {
+        Error::TooLarge(format!(
+            "container.too_large: this project is not opened because it could not be saved again: {error}"
+        ))
+    })
+}
+
+/// Validate `multi` and atomically write ALL boards as a container to `path`,
+/// with optional `recovery` metadata.
+pub(crate) fn write_multi_board(
+    path: &Path,
+    multi: &MultiBoardFile,
+    recovery: Option<&[u8]>,
+    assets: Method,
+) -> Result<()> {
+    let tree = format::encode_multi_board_tree(multi)?;
+    check_total(&tree, recovery)?;
+    let access = if recovery.is_some() {
+        super::Access::Private
+    } else {
+        super::Access::Shared
+    };
+    let mut existing = try_open_existing_archive(path);
+    let temporary = super::staged_with(path, access, |target| {
+        fill_reusing_mode(
+            target,
+            &tree,
+            PreserveMode::CompleteTree,
+            recovery,
+            assets,
+            existing.as_mut(),
+        )
+        .map(|_| ())
+    })?;
+    drop(existing);
+    super::persist(temporary.into_temp_path(), path, true)
 }
 
 /// Validate `file` and atomically write it as a container to `path`, with
@@ -651,6 +808,54 @@ pub fn encode_container_bytes(file: &EditorFile) -> Result<Vec<u8>> {
     Ok(cursor.into_inner())
 }
 
+/// Encode ALL boards of `multi` into deterministic `.sparksmith` ZIP container
+/// bytes in memory (identical byte-for-byte to [`write_multi_board_container`]).
+pub fn encode_multi_board_container_bytes(multi: &MultiBoardFile) -> Result<Vec<u8>> {
+    let tree = format::encode_multi_board_tree(multi)?;
+    check_total(&tree, None)?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    fill_reusing_mode(
+        &mut cursor,
+        &tree,
+        PreserveMode::CompleteTree,
+        None,
+        Method::Deflated,
+        None,
+    )?;
+    Ok(cursor.into_inner())
+}
+
+/// Encode one board `file` as a standalone single-board `.sparksmith` ZIP
+/// container under `boards/<board_id>/` (for board-scoped revision uploads).
+///
+/// Strips any multi-board preserved sibling state so a single board revision
+/// upload contains strictly that board, its shared library/drafts, and its
+/// referenced assets. For a default single-board `[main]` project, the bytes
+/// are 100% identical to [`encode_container_bytes`].
+pub fn encode_board_container_bytes(file: &EditorFile, board_id: &str) -> Result<Vec<u8>> {
+    format::validate_board_slug(board_id)?;
+    let mut standalone = file.clone();
+    standalone.project.container = Default::default();
+    let tree = format::encode_tree_with_board_id(&standalone, board_id)?;
+    check_total(&tree, None)?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    fill_reusing_mode(
+        &mut cursor,
+        &tree,
+        PreserveMode::CompleteTree,
+        None,
+        Method::Deflated,
+        None,
+    )?;
+    Ok(cursor.into_inner())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreserveMode<'a> {
+    SingleBoard(&'a str),
+    CompleteTree,
+}
+
 /// Write the container's entries to `target` in strict UTF-8 byte-sorted path
 /// order with fixed timestamps (`1980-01-01 00:00:00`).
 fn fill<W: Write + Seek>(
@@ -660,7 +865,15 @@ fn fill<W: Write + Seek>(
     recovery: Option<&[u8]>,
     assets: Method,
 ) -> Result<()> {
-    fill_reusing(target, tree, active_board_prefix, recovery, assets, None).map(|_| ())
+    fill_reusing_mode(
+        target,
+        tree,
+        PreserveMode::SingleBoard(active_board_prefix),
+        recovery,
+        assets,
+        None,
+    )
+    .map(|_| ())
 }
 
 /// Write the container's entries to `target`, raw-copying unchanged packed
@@ -674,6 +887,24 @@ pub(crate) fn fill_reusing<W: Write + Seek>(
     active_board_prefix: &str,
     recovery: Option<&[u8]>,
     assets: Method,
+    existing: Option<&mut ZipArchive<File>>,
+) -> Result<usize> {
+    fill_reusing_mode(
+        target,
+        tree,
+        PreserveMode::SingleBoard(active_board_prefix),
+        recovery,
+        assets,
+        existing,
+    )
+}
+
+fn fill_reusing_mode<W: Write + Seek>(
+    target: &mut W,
+    tree: &FileSet,
+    preserve: PreserveMode<'_>,
+    recovery: Option<&[u8]>,
+    assets: Method,
     mut existing: Option<&mut ZipArchive<File>>,
 ) -> Result<usize> {
     let mut preserved_names: Vec<String> = Vec::new();
@@ -682,10 +913,13 @@ pub(crate) fn fill_reusing<W: Write + Seek>(
         for i in 0..archive.len() {
             let entry = archive.by_index(i).map_err(malformed)?;
             let name = entry.name().map_err(malformed)?.into_owned();
-            if tree.get(&name).is_none()
-                && name != CONTAINER_RECOVERY
-                && is_preserved_container_entry(&name, active_board_prefix)
-            {
+            let should_preserve = match preserve {
+                PreserveMode::SingleBoard(active_board_prefix) => {
+                    is_preserved_container_entry(&name, active_board_prefix)
+                }
+                PreserveMode::CompleteTree => name.starts_with("cache/"),
+            };
+            if tree.get(&name).is_none() && name != CONTAINER_RECOVERY && should_preserve {
                 preserved_bytes = add_total(preserved_bytes, entry.size())?;
                 preserved_names.push(name);
             }

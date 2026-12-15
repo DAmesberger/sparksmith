@@ -1471,3 +1471,178 @@ fn multiboard_preserve_across_orders_non_main_and_assets() -> Fallible {
     assert!(check_single_board_sync(&single_main).is_ok());
     Ok(())
 }
+
+#[test]
+fn multi_board_file_single_main_is_byte_identical_to_encode_tree() -> Fallible {
+    for engine in [Engine::demo()?, Engine::showcase()?] {
+        let single = engine.to_file();
+        let single_tree = encode_tree(&single)?;
+        let multi = MultiBoardFile::from_editor_file(single)?;
+        assert!(multi.is_default_single_board());
+        let multi_tree = encode_multi_board_tree(&multi)?;
+        assert_eq!(multi_tree, single_tree);
+        assert_eq!(multi_tree.digest(), single_tree.digest());
+
+        let decoded = decode_multi_board_tree(&multi_tree, LoadMode::Full)?;
+        assert_eq!(decoded.board_ids(), vec!["main"]);
+        assert_eq!(encode_multi_board_tree(&decoded)?, single_tree);
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_board_file_roundtrip_all_orders_monotonic_def_id_assets_and_extensions() -> Fallible {
+    use crate::model::assembly_link::{
+        AssemblyLink, AssemblyLinkId, ClearanceEnvelope, ClearanceGrid,
+    };
+
+    let build_board = |slug: &str, title: &str, width_mm: i64, def_id: Id| -> Result<EditorFile> {
+        let mut f = Engine::demo()?.to_file();
+        f.project.name = "Dual System".into();
+        f.project.next_definition_id = def_id;
+        f.project.properties.title = title.into();
+        f.project.board_size = PointNm::new(Nm::new(width_mm * 1_000_000)?, Nm::new(35_000_000)?);
+        let link_id = AssemblyLinkId(f.project.next_assembly_link);
+        f.project.next_assembly_link += 1;
+        f.project.assembly_links.push(AssemblyLink {
+            id: link_id,
+            label: format!("link-{slug}"),
+            assembly_hint: "linked.sc".into(),
+            design_hint: "board.sc".into(),
+            component: "pcb".into(),
+            file_sha256: ContentHash([0x11; 32]),
+            board_revision: Some(1),
+            board_sha256: Some(ContentHash([0x22; 32])),
+            next_ref: 1,
+            references: Vec::new(),
+            bindings: Vec::new(),
+            consumers: Vec::new(),
+            unexported: Vec::new(),
+            cycles: Vec::new(),
+            agreed: Vec::new(),
+            clearance: Some(ClearanceEnvelope {
+                source_sha256: Some(ContentHash([0x33; 32])),
+                grid: ClearanceGrid {
+                    origin: PointNm::ORIGIN,
+                    step_nm: Nm::new(1_000_000)?,
+                    cols: 2,
+                    rows: 2,
+                    top_nm: vec![Some(Nm::new(width_mm * 100_000)?); 4],
+                    bottom_nm: vec![None; 4],
+                },
+            }),
+        });
+        Ok(f)
+    };
+
+    type BoardSeed<'a> = (&'a str, &'a str, &'a str, i64, Id);
+    let cases: &[(&str, &[BoardSeed<'_>])] = &[
+        (
+            "main-first",
+            &[
+                ("main", "Main", "Main Title", 60, 100),
+                ("sensor", "Sensor", "Sensor Title", 30, 250),
+            ],
+        ),
+        (
+            "sensor-first",
+            &[
+                ("sensor", "Sensor", "Sensor Title", 30, 180),
+                ("main", "Main", "Main Title", 60, 120),
+            ],
+        ),
+        (
+            "single-sensor",
+            &[("sensor", "Sensor Only", "Only", 34, 150)],
+        ),
+        (
+            "power-sensor",
+            &[
+                ("power", "Power", "Power Stage", 50, 200),
+                ("sensor", "Sensor", "Sensor Array", 28, 300),
+            ],
+        ),
+    ];
+
+    for &(case, specs) in cases {
+        let mut board_entries = Vec::new();
+        let mut boards = BTreeMap::new();
+        let mut library = Library::default();
+        let mut drafts = Drafts::default();
+        let mut expected_max_def = 1u64;
+        for (idx, &(slug, name, title, w, def_id)) in specs.iter().enumerate() {
+            let f = build_board(slug, title, w, def_id)?;
+            if idx == 0 {
+                library = f.project.library.clone();
+                drafts = f.drafts.clone();
+            }
+            expected_max_def = expected_max_def.max(def_id);
+            board_entries.push(BoardManifestEntry {
+                id: slug.into(),
+                name: name.into(),
+                path: format!("boards/{slug}"),
+            });
+            boards.insert(slug.into(), f);
+        }
+        let mut extensions = BTreeMap::new();
+        extensions.insert(
+            "com.example.multi".into(),
+            serde_json::json!({ "case": case, "preserved": true }),
+        );
+        let mut extra_entries = BTreeMap::new();
+        extra_entries.insert(
+            "assemblies/system.json".into(),
+            PreservedEntry::Text(Arc::from(
+                b"{\"format\":\"sparksmith/assembly\",\"version\":1}\n".as_slice(),
+            )),
+        );
+        extra_entries.insert(
+            "mechanical/frame.sc".into(),
+            PreservedEntry::Binary(Arc::from(vec![0x50, 0x4B, 0x03, 0x04, 1, 2, 3, 4])),
+        );
+
+        let multi = MultiBoardFile {
+            version: FILE_VERSION,
+            kind: ProjectKind::Project,
+            name: format!("Project {case}"),
+            project_id: Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into()),
+            min_reader_version: FILE_VERSION,
+            required_features: Vec::new(),
+            material_table: 1,
+            next_definition_id: 50, // intentionally lower than board max -> monotonic bump!
+            library,
+            drafts,
+            board_entries,
+            boards,
+            assemblies: vec![AssemblyManifestEntry {
+                id: "sys".into(),
+                name: "System".into(),
+                path: "assemblies/system.json".into(),
+            }],
+            mechanical: vec![MechanicalManifestEntry {
+                id: "frame".into(),
+                path: "mechanical/frame.sc".into(),
+            }],
+            extensions: extensions.clone(),
+            extra_entries: extra_entries.clone(),
+        };
+
+        let tree = encode_multi_board_tree(&multi)?;
+        let decoded = decode_multi_board_tree(&tree, LoadMode::Full)?;
+        assert_eq!(
+            decoded.board_ids(),
+            specs.iter().map(|s| s.0).collect::<Vec<_>>()
+        );
+        assert!(decoded.next_definition_id >= expected_max_def);
+        assert_eq!(decoded.extensions, extensions);
+        assert_eq!(decoded.extra_entries, extra_entries);
+        for &(slug, _, title, w, _) in specs {
+            let b = decoded.board(slug).ok_or("missing decoded board")?;
+            assert_eq!(b.project.properties.title, title);
+            assert_eq!(b.project.board_size_mm()[0], w as f64);
+        }
+        // Determinism: re-encoding decoded multi-board tree produces identical bytes.
+        assert_eq!(encode_multi_board_tree(&decoded)?, tree);
+    }
+    Ok(())
+}
