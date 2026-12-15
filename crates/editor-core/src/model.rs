@@ -18,6 +18,7 @@ pub mod board;
 pub mod board_text;
 pub mod collections;
 pub mod compact;
+pub mod container;
 pub mod dimension;
 pub mod fill;
 pub mod floorplan;
@@ -34,6 +35,10 @@ pub use block::Block;
 pub use board::{BoardShape, SolvedBoard};
 pub use board_text::{BoardText, BoardTextSpec};
 pub use compact::{CompactReport, compact};
+pub use container::{
+    AssemblyManifestEntry, BoardManifestEntry, ContainerState, MechanicalManifestEntry,
+    PreservedEntry, ProjectKind,
+};
 pub use dimension::PartDimension;
 pub use fill::{Fill, Keepout};
 pub use floorplan::Floorplan;
@@ -884,6 +889,14 @@ pub struct Project {
     #[serde(skip)]
     #[schemars(skip)]
     pub id_lease: Unsaved<Option<LocalIdLease>>,
+    /// Preserved project-container metadata and untouched sibling entries
+    /// carried across open → edit → save / Save As / folder save / recovery.
+    /// Excluded from monolithic JSON serialization and board-level equality so
+    /// single-board comparisons remain unchanged while the tree codec writes
+    /// the full container deterministically.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub container: Unsaved<Option<Arc<ContainerState>>>,
 }
 
 /// The item of `items` with identity `id`. Collections are kept in
@@ -1021,6 +1034,7 @@ impl Project {
             variants: AssemblyVariants::default(),
             floorplan: Shared::default(),
             id_lease: Unsaved(None),
+            container: Unsaved(None),
         }
     }
 }
@@ -1035,6 +1049,12 @@ impl Project {
     /// The active transient cooperative ID lease, if any.
     pub fn id_lease(&self) -> Option<LocalIdLease> {
         self.id_lease.0
+    }
+
+    /// Preserved multi-board / non-default container metadata carried from
+    /// opening a `.sparksmith` container, if any.
+    pub fn container_state(&self) -> Option<&ContainerState> {
+        self.container.0.as_deref()
     }
 
     /// Clear any active transient cooperative ID lease, returning to

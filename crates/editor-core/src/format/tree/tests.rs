@@ -1219,3 +1219,255 @@ fn model_traces_are_stably_keyed_without_positional_index() -> Fallible {
     assert_eq!(one_lines[1], both_lines[2]);
     Ok(())
 }
+
+/// Wave 0A regression: decoding, editing (renaming project + editing active
+/// board), and re-encoding a multi-board or non-default-board tree MUST
+/// preserve manifest board order, per-board properties titles, EVERY untouched
+/// sibling board file byte-for-byte, assemblies, mechanical files, extensions,
+/// and sibling-referenced clearance assets.
+#[test]
+fn multiboard_preserve_across_orders_non_main_and_assets() -> Fallible {
+    use crate::model::assembly_link::{
+        AssemblyLink, AssemblyLinkId, ClearanceEnvelope, ClearanceGrid,
+    };
+
+    let make_board =
+        |slug: &str, title: &str, size_mm: i64, with_clearance: bool| -> Result<EditorFile> {
+            let mut f = Engine::demo()?.to_file();
+            f.project.name = "Original Project".into();
+            f.project.production.project_id = Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into());
+            let board_guid = match slug {
+                "main" => "11111111-1111-4111-8111-111111111111",
+                "sensor" => "22222222-2222-4222-8222-222222222222",
+                _ => "33333333-3333-4333-8333-333333333333",
+            };
+            f.project.production.board_id = Some(board_guid.into());
+            f.project.properties.title = title.into();
+            f.project.board_size =
+                PointNm::new(Nm::new(size_mm * 1_000_000)?, Nm::new(40_000_000)?);
+            if with_clearance {
+                let link_id = AssemblyLinkId(f.project.next_assembly_link);
+                f.project.next_assembly_link += 1;
+                let grid = ClearanceGrid {
+                    origin: PointNm::ORIGIN,
+                    step_nm: Nm::new(1_000_000)?,
+                    cols: 2,
+                    rows: 2,
+                    top_nm: vec![Some(Nm::new(5_000_000)?); 4],
+                    bottom_nm: vec![None; 4],
+                };
+                f.project.assembly_links.push(AssemblyLink {
+                    id: link_id,
+                    label: format!("enclosure-{slug}"),
+                    assembly_hint: "enclosure.solidcraft".into(),
+                    design_hint: "board.solidcraft".into(),
+                    component: "pcb".into(),
+                    file_sha256: ContentHash([0x11; 32]),
+                    board_revision: Some(1),
+                    board_sha256: Some(ContentHash([0x22; 32])),
+                    next_ref: 1,
+                    references: Vec::new(),
+                    bindings: Vec::new(),
+                    consumers: Vec::new(),
+                    unexported: Vec::new(),
+                    cycles: Vec::new(),
+                    agreed: Vec::new(),
+                    clearance: Some(ClearanceEnvelope {
+                        source_sha256: Some(ContentHash([0x33; 32])),
+                        grid,
+                    }),
+                });
+            }
+            Ok(f)
+        };
+
+    let build_container = |specs: &[(&str, &str, &str, i64, bool)]| -> Result<FileSet> {
+        let mut combined = FileSet::new();
+        let mut board_entries = Vec::new();
+        for (idx, &(slug, board_name, title, size_mm, with_clearance)) in specs.iter().enumerate() {
+            let board_file = make_board(slug, title, size_mm, with_clearance)?;
+            let board_tree = encode_tree_with_board_id(&board_file, slug)?;
+            for (path, bytes) in board_tree.iter() {
+                if (idx == 0
+                    || path.starts_with(&format!("boards/{slug}/"))
+                    || path.starts_with(ASSET_FOLDER))
+                    && combined.get(path).is_none()
+                {
+                    combined.insert(path, bytes.clone())?;
+                }
+            }
+            board_entries.push(BoardManifestEntry {
+                id: slug.to_owned(),
+                name: board_name.to_owned(),
+                path: format!("boards/{slug}"),
+            });
+        }
+        let manifest_bytes = combined
+            .get(MANIFEST_PATH)
+            .ok_or_else(|| Error::Invalid("missing manifest".into()))?
+            .as_slice();
+        let mut manifest: ProjectManifest = layout::read_document(
+            MANIFEST_PATH,
+            manifest_bytes,
+            &records::PROJECT_MANIFEST,
+            FILE_VERSION,
+        )?;
+        manifest.boards = board_entries;
+        manifest.assemblies = vec![AssemblyManifestEntry {
+            id: "system".into(),
+            name: "System Assembly".into(),
+            path: "assemblies/system.json".into(),
+        }];
+        manifest.mechanical = vec![MechanicalManifestEntry {
+            id: "shell".into(),
+            path: "mechanical/shell.solidcraft".into(),
+        }];
+        manifest
+            .extensions
+            .insert("com.example.fixture".into(), serde_json::json!({"rev": 7}));
+        let updated = layout::write_document(&records::PROJECT_MANIFEST, FILE_VERSION, &manifest)?;
+        combined.insert_text(MANIFEST_PATH, updated)?;
+        combined.insert_text(
+            "assemblies/system.json",
+            b"{\"format\":\"sparksmith/assembly\",\"version\":1}\n".to_vec(),
+        )?;
+        combined.insert_binary(
+            "mechanical/shell.solidcraft",
+            b"PK\x03\x04shell-bytes".to_vec(),
+        )?;
+        Ok(combined)
+    };
+
+    type BoardCaseSpec<'a> = (&'a str, &'a str, &'a str, i64, bool);
+    let cases: &[(&str, &[BoardCaseSpec<'_>])] = &[
+        (
+            "main-first",
+            &[
+                ("main", "Main Board", "main unique title", 60, false),
+                ("sensor", "Sensor", "sensor unique title", 30, true),
+            ],
+        ),
+        (
+            "sensor-first",
+            &[
+                ("sensor", "Sensor", "sensor unique title", 30, false),
+                ("main", "Main Board", "main unique title", 60, true),
+            ],
+        ),
+        (
+            "single-sensor",
+            &[("sensor", "Sensor Only", "sensor only title", 35, true)],
+        ),
+        (
+            "no-main",
+            &[
+                ("power", "Power Stage", "power unique title", 50, false),
+                ("sensor", "Sensor", "sensor unique title", 30, true),
+            ],
+        ),
+    ];
+
+    for &(label, specs) in cases {
+        let before = build_container(specs)?;
+        let active_slug = specs[0].0;
+        let active_prefix = format!("boards/{active_slug}/");
+
+        let mut decoded = decode_tree(&before, LoadMode::Full)?;
+        assert_eq!(active_board_id(&decoded), active_slug, "{label}");
+        assert_eq!(
+            active_board_prefix(&decoded),
+            format!("boards/{active_slug}"),
+            "{label}"
+        );
+        // Single-board sync check MUST fail closed for every multi-board or non-main container.
+        assert!(
+            check_single_board_sync(&decoded).is_err(),
+            "{label}: single-board sync guard should refuse container"
+        );
+
+        // Rename project (the exact action that destroyed data on v0.2.0-beta.1).
+        decoded.project.name = format!("Renamed {label}");
+        let after = encode_tree(&decoded)?;
+
+        // Check manifest preserves exact board order, ids, names, paths, assemblies, mechanical, extensions.
+        let before_manifest: ProjectManifest = layout::read_document(
+            MANIFEST_PATH,
+            before
+                .get(MANIFEST_PATH)
+                .ok_or("before manifest")?
+                .as_slice(),
+            &records::PROJECT_MANIFEST,
+            FILE_VERSION,
+        )?;
+        let after_manifest: ProjectManifest = layout::read_document(
+            MANIFEST_PATH,
+            after.get(MANIFEST_PATH).ok_or("after manifest")?.as_slice(),
+            &records::PROJECT_MANIFEST,
+            FILE_VERSION,
+        )?;
+        assert_eq!(after_manifest.name, format!("Renamed {label}"), "{label}");
+        assert_eq!(after_manifest.boards, before_manifest.boards, "{label}");
+        assert_eq!(
+            after_manifest.assemblies, before_manifest.assemblies,
+            "{label}"
+        );
+        assert_eq!(
+            after_manifest.mechanical, before_manifest.mechanical,
+            "{label}"
+        );
+        assert_eq!(
+            after_manifest.extensions, before_manifest.extensions,
+            "{label}"
+        );
+
+        // Never synthesize a stray boards/main/ directory when `main` is not a listed board.
+        if !specs.iter().any(|(s, ..)| *s == "main") {
+            assert!(
+                after.iter().all(|(p, _)| !p.starts_with("boards/main/")),
+                "{label}: stray boards/main/ created"
+            );
+        }
+
+        // Verify EVERY per-board properties.json title is untouched.
+        for &(slug, _, expected_title, _, _) in specs {
+            let prop_path = format!("boards/{slug}/properties.json");
+            let props: ProjectProperties = layout::read_document(
+                &prop_path,
+                after
+                    .get(&prop_path)
+                    .ok_or("missing properties.json")?
+                    .as_slice(),
+                &records::PROPERTIES,
+                FILE_VERSION,
+            )?;
+            assert_eq!(props.title, expected_title, "{label} {slug} title");
+        }
+
+        // Verify EVERY untouched sibling board file, assembly, mechanical, and asset survived byte-for-byte.
+        for (path, before_bytes) in before.iter() {
+            if path == MANIFEST_PATH || path.starts_with(&active_prefix) {
+                continue;
+            }
+            let after_bytes = after
+                .get(path)
+                .ok_or_else(|| format!("{label}: missing preserved entry {path}"))?;
+            assert_eq!(
+                after_bytes.as_slice(),
+                before_bytes.as_slice(),
+                "{label}: preserved entry {path} changed bytes"
+            );
+        }
+
+        // Verify every referenced asset exists and re-decoding every board succeeds.
+        for &(slug, _, expected_title, _, _) in specs {
+            let reopened = decode_board_from_tree(&after, Some(slug), LoadMode::Full)?;
+            assert_eq!(reopened.project.name, format!("Renamed {label}"));
+            assert_eq!(reopened.project.properties.title, expected_title);
+        }
+    }
+
+    // Standard single-board [main] project passes single-board sync check.
+    let single_main = Engine::demo()?.to_file();
+    assert!(check_single_board_sync(&single_main).is_ok());
+    Ok(())
+}

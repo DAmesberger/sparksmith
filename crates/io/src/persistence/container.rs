@@ -193,10 +193,19 @@ pub(crate) fn save_container(
 /// packed assets when `path` is already a valid `.sparksmith` ZIP container.
 pub(crate) fn stage(path: &Path, file: &EditorFile) -> Result<tempfile::NamedTempFile> {
     let tree = format::encode_tree(file)?;
+    let active_board_prefix = format::active_board_prefix(file);
     check_total(&tree, None)?;
     let mut existing = try_open_existing_archive(path);
     super::staged_with(path, super::Access::Shared, |target| {
-        fill_reusing(target, &tree, None, Method::Deflated, existing.as_mut()).map(|_| ())
+        fill_reusing(
+            target,
+            &tree,
+            active_board_prefix,
+            None,
+            Method::Deflated,
+            existing.as_mut(),
+        )
+        .map(|_| ())
     })
 }
 
@@ -434,8 +443,19 @@ pub(crate) fn read_file(file: File, role: Role, load: Load) -> Result<Contents> 
         read_bytes,
     } = read_raw_tree(file, role, load)?;
 
+    let recovery_board_id = if role == Role::Recovery {
+        recovery
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .and_then(|v| v.get("active_board_id")?.as_str().map(str::to_owned))
+    } else {
+        None
+    };
+
     if let Some((name, recorded, actual)) = mismatch {
-        let decoded = format::decode_tree(&tree, LoadMode::Summary).ok();
+        let decoded =
+            format::decode_board_from_tree(&tree, recovery_board_id.as_deref(), LoadMode::Summary)
+                .ok();
         return Err(changed_asset(decoded.as_ref(), &name, recorded, actual));
     }
 
@@ -444,7 +464,7 @@ pub(crate) fn read_file(file: File, role: Role, load: Load) -> Result<Contents> 
     } else {
         LoadMode::Full
     };
-    let file = format::decode_tree(&tree, mode)?;
+    let file = format::decode_board_from_tree(&tree, recovery_board_id.as_deref(), mode)?;
 
     if load == Load::Summary {
         let referenced = format::referenced_asset_hashes(&tree)?;
@@ -553,6 +573,7 @@ fn write_with_mode(
     replace: bool,
 ) -> Result<()> {
     let tree = format::encode_tree(file)?;
+    let active_board_prefix = format::active_board_prefix(file);
     check_total(&tree, recovery)?;
     // Only a recovery snapshot carries a recovery entry; it stays owner-only.
     let access = if recovery.is_some() {
@@ -566,7 +587,15 @@ fn write_with_mode(
         None
     };
     let temporary = super::staged_with(path, access, |target| {
-        fill_reusing(target, &tree, recovery, assets, existing.as_mut()).map(|_| ())
+        fill_reusing(
+            target,
+            &tree,
+            active_board_prefix,
+            recovery,
+            assets,
+            existing.as_mut(),
+        )
+        .map(|_| ())
     })?;
     drop(existing);
     super::persist(temporary.into_temp_path(), path, replace)
@@ -590,13 +619,35 @@ fn check_total(tree: &FileSet, recovery: Option<&[u8]>) -> Result<()> {
     Ok(())
 }
 
+/// Fail closed if `file` came from a multi-board or non-default-board
+/// container and a caller attempts to sync/upload it through a single-board
+/// `main` sync path without explicit board selection or multi-board support.
+pub fn check_single_board_sync(file: &EditorFile) -> Result<()> {
+    format::check_single_board_sync(file).map_err(Into::into)
+}
+
+/// Validate single-board `main` sync eligibility and encode `file` into its
+/// deterministic `.sparksmith` ZIP container bytes. Fails closed on
+/// multi-board or non-default-board containers.
+pub fn encode_single_board_sync_bytes(file: &EditorFile) -> Result<Vec<u8>> {
+    check_single_board_sync(file)?;
+    encode_container_bytes(file)
+}
+
 /// Encode `file` into its deterministic `.sparksmith` ZIP container bytes in
 /// memory (identical byte-for-byte to [`write`]).
 pub fn encode_container_bytes(file: &EditorFile) -> Result<Vec<u8>> {
     let tree = format::encode_tree(file)?;
+    let active_board_prefix = format::active_board_prefix(file);
     check_total(&tree, None)?;
     let mut cursor = std::io::Cursor::new(Vec::new());
-    fill(&mut cursor, &tree, None, Method::Deflated)?;
+    fill(
+        &mut cursor,
+        &tree,
+        active_board_prefix,
+        None,
+        Method::Deflated,
+    )?;
     Ok(cursor.into_inner())
 }
 
@@ -605,10 +656,11 @@ pub fn encode_container_bytes(file: &EditorFile) -> Result<Vec<u8>> {
 fn fill<W: Write + Seek>(
     target: &mut W,
     tree: &FileSet,
+    active_board_prefix: &str,
     recovery: Option<&[u8]>,
     assets: Method,
 ) -> Result<()> {
-    fill_reusing(target, tree, recovery, assets, None).map(|_| ())
+    fill_reusing(target, tree, active_board_prefix, recovery, assets, None).map(|_| ())
 }
 
 /// Write the container's entries to `target`, raw-copying unchanged packed
@@ -619,11 +671,11 @@ fn fill<W: Write + Seek>(
 pub(crate) fn fill_reusing<W: Write + Seek>(
     target: &mut W,
     tree: &FileSet,
+    active_board_prefix: &str,
     recovery: Option<&[u8]>,
     assets: Method,
     mut existing: Option<&mut ZipArchive<File>>,
 ) -> Result<usize> {
-    let active_board_prefix = active_board_prefix(tree);
     let mut preserved_names: Vec<String> = Vec::new();
     let mut preserved_bytes: u64 = 0;
     if let Some(archive) = existing.as_deref_mut() {
@@ -632,7 +684,7 @@ pub(crate) fn fill_reusing<W: Write + Seek>(
             let name = entry.name().map_err(malformed)?.into_owned();
             if tree.get(&name).is_none()
                 && name != CONTAINER_RECOVERY
-                && is_preserved_container_entry(&name, &active_board_prefix)
+                && is_preserved_container_entry(&name, active_board_prefix)
             {
                 preserved_bytes = add_total(preserved_bytes, entry.size())?;
                 preserved_names.push(name);
@@ -736,17 +788,6 @@ pub(crate) fn fill_reusing<W: Write + Seek>(
     }
     zip.finish().map_err(malformed)?;
     Ok(reused_assets)
-}
-
-pub(super) fn active_board_prefix(tree: &FileSet) -> String {
-    for (path, _) in tree.iter() {
-        if let Some(rest) = path.strip_prefix("boards/")
-            && let Some((slug, _)) = rest.split_once('/')
-        {
-            return format!("boards/{slug}");
-        }
-    }
-    format!("boards/{}", format::DEFAULT_BOARD_ID)
 }
 
 pub(super) fn is_preserved_container_entry(path: &str, active_board_prefix: &str) -> bool {

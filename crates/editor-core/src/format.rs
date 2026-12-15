@@ -26,10 +26,11 @@ pub use newer::{
     decode_tree_compat, merge_preserved_newer,
 };
 pub use tree::{
-    AssemblyManifestEntry, BoardManifestEntry, DEFAULT_BOARD_ID, LoadMode, MANIFEST_PATH,
-    MechanicalManifestEntry, ProjectKind, SUPPORTED_REQUIRED_FEATURES, decode_board_from_tree,
-    decode_tree, encode_tree, encode_tree_with_board_id, referenced_asset_hashes,
-    validate_board_path, validate_board_slug,
+    AssemblyManifestEntry, BoardManifestEntry, ContainerState, DEFAULT_BOARD_ID,
+    DEFAULT_BOARD_PREFIX, LoadMode, MANIFEST_PATH, MechanicalManifestEntry, PreservedEntry,
+    ProjectKind, SUPPORTED_REQUIRED_FEATURES, active_board_id, active_board_prefix,
+    check_single_board_sync, decode_board_from_tree, decode_tree, encode_tree,
+    encode_tree_with_board_id, referenced_asset_hashes, validate_board_path, validate_board_slug,
 };
 
 use crate::diagnostics::{Error, Result};

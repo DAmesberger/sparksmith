@@ -32,7 +32,9 @@ pub mod shipped;
 pub mod standards;
 pub mod supply_cache;
 
-pub use persistence::container::encode_container_bytes;
+pub use persistence::container::{
+    check_single_board_sync, encode_container_bytes, encode_single_board_sync_bytes,
+};
 pub use persistence::{
     Conflict, DiskIdentity, InUse, ProjectThumbnail, SavedDocument, THUMBNAIL_JSON_PATH,
     THUMBNAIL_PNG_PATH, UnsavedCopy, WriteProtected, create_project, create_project_folder,

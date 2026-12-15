@@ -675,3 +675,116 @@ fn a_save_that_cannot_finish_leaves_the_file_and_history() -> Fallible {
     assert_eq!(sparksmith_io::read_project(&path)?.project.name, "Edited");
     Ok(())
 }
+
+/// Wave 0A regression: automation `project.open` -> `schematic.rename_project`
+/// -> `project.save` (in-place twice) -> `project.save { path }` (Save As)
+/// preserves full multi-board manifest order, per-board titles, and untouched
+/// sibling board files across both `[main, sensor]` and `[sensor, main]` orders
+/// in ZIP and folder containers.
+#[test]
+fn multiboard_automation_open_edit_save_and_save_as_preserve_all_boards() -> Fallible {
+    use sparksmith_core::format::{
+        BoardManifestEntry, LoadMode, MANIFEST_PATH, decode_tree, encode_tree,
+        encode_tree_with_board_id,
+    };
+
+    let make_board = |slug: &str, title: &str| -> Fallible<sparksmith_core::format::EditorFile> {
+        let mut f = Engine::demo()?.to_file();
+        f.project.name = "Original Multi".into();
+        f.project.production.project_id = Some("cccccccc-cccc-4ccc-8ccc-cccccccccccc".into());
+        let board_guid = if slug == "main" {
+            "11111111-1111-4111-8111-111111111111"
+        } else {
+            "22222222-2222-4222-8222-222222222222"
+        };
+        f.project.production.board_id = Some(board_guid.into());
+        f.project.properties.title = title.into();
+        Ok(f)
+    };
+
+    for (first, second) in [("main", "sensor"), ("sensor", "main")] {
+        let dir = tempfile::tempdir()?;
+        let main_tree =
+            encode_tree_with_board_id(&make_board("main", "main unique title")?, "main")?;
+        let sensor_tree =
+            encode_tree_with_board_id(&make_board("sensor", "sensor unique title")?, "sensor")?;
+
+        let mut combined = main_tree.clone();
+        for (p, b) in sensor_tree.iter() {
+            if p.starts_with("boards/sensor/") {
+                combined.insert(p, b.clone())?;
+            }
+        }
+        let mut manifest: Value =
+            serde_json::from_slice(combined.get(MANIFEST_PATH).ok_or("manifest")?.as_slice())?;
+        let entry = |id: &str| {
+            serde_json::to_value(BoardManifestEntry {
+                id: id.into(),
+                name: format!("Board {id}"),
+                path: format!("boards/{id}"),
+            })
+        };
+        manifest["boards"] = json!([entry(first)?, entry(second)?]);
+        if let Some(obj) = manifest.as_object_mut() {
+            obj.remove("format");
+            obj.remove("version");
+        }
+        let mbytes = sparksmith_core::format::layout::write_document(
+            &sparksmith_core::format::records::PROJECT_MANIFEST,
+            sparksmith_core::format::FILE_VERSION,
+            &manifest,
+        )?;
+        combined.insert_text(MANIFEST_PATH, mbytes)?;
+
+        let seed = decode_tree(&combined, LoadMode::Full)?;
+        let expected_before = encode_tree(&seed)?;
+
+        // Exercise both ZIP and folder storage through the automation Session front door.
+        for is_folder in [false, true] {
+            let tag = if is_folder { "folder" } else { "zip" };
+            let path = dir.path().join(format!("{first}-first-{tag}.sparksmith"));
+            let copy_path = dir
+                .path()
+                .join(format!("{first}-first-{tag}-saveas.sparksmith"));
+            if is_folder {
+                sparksmith_io::write_project_folder(&path, &seed)?;
+            } else {
+                sparksmith_io::write_project(&path, &seed)?;
+            }
+
+            let mut session = Session::new(Engine::default());
+            assert_eq!(open(&mut session, &path)["ok"], true);
+            rename(&mut session, &format!("Auto {first} 1"))?;
+            assert_eq!(save(&mut session, None)["ok"], true);
+            rename(&mut session, &format!("Auto {first} 2"))?;
+            assert_eq!(save(&mut session, None)["ok"], true);
+            assert_eq!(save(&mut session, Some(&copy_path))["ok"], true);
+
+            for saved_path in [&path, &copy_path] {
+                let reopened = sparksmith_io::read_project(saved_path)?;
+                assert_eq!(reopened.project.name, format!("Auto {first} 2"));
+                let tree = encode_tree(&reopened)?;
+                let m: Value =
+                    serde_json::from_slice(tree.get(MANIFEST_PATH).ok_or("manifest")?.as_slice())?;
+                assert_eq!(m["boards"], manifest["boards"], "{first}/{tag}");
+                for slug in ["main", "sensor"] {
+                    let p = format!("boards/{slug}/properties.json");
+                    let props: Value =
+                        serde_json::from_slice(tree.get(&p).ok_or("props")?.as_slice())?;
+                    assert_eq!(props["title"], format!("{slug} unique title"));
+                }
+                let untouched = format!("boards/{second}/");
+                for (p, before_bytes) in expected_before.iter() {
+                    if p.starts_with(&untouched) {
+                        assert_eq!(
+                            tree.get(p).map(|b| b.as_slice()),
+                            Some(before_bytes.as_slice()),
+                            "{first}/{tag}: untouched sibling {p} changed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

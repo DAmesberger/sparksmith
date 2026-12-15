@@ -45,6 +45,8 @@ struct RecoveryMeta {
     version: u32,
     original_path: Option<PathBuf>,
     saved_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_board_id: Option<String>,
 }
 
 impl RecoveryMeta {
@@ -177,6 +179,10 @@ impl RecoveryStore {
             version: RECORD_VERSION,
             original_path: original_path.map(Path::to_path_buf),
             saved_unix_ms,
+            active_board_id: document
+                .project
+                .container_state()
+                .map(|c| c.active_board_id.clone()),
         };
         let meta_bytes = serde_json::to_vec(&meta)?;
         container::write(path, document, Some(&meta_bytes), Method::Stored)
