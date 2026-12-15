@@ -99,6 +99,9 @@ pub struct Marking {
     pub note: String,
     /// The pages whose heading names the marking, as the outlines come.
     pub headings: Vec<Heading>,
+    /// An order table with a marking column and one matching order code.
+    #[serde(default)]
+    pub order_table: bool,
     /// The marking's page, and how it was found (`rule:heading`, `model`
     /// or `person`).
     pub document: String,
@@ -214,6 +217,14 @@ pub fn start(state: &mut State) -> Vec<Request> {
 /// face, else the marking is read off the datasheet.
 fn after_draft(state: &mut State) -> Vec<Request> {
     if state.marking.artwork.is_none() {
+        if state.marking.order_table {
+            return page_found(
+                state,
+                state.pages.document.clone(),
+                state.pages.ordering,
+                "rule:order-table",
+            );
+        }
         return outlines(state);
     }
     if state.package_id == 0 {
@@ -549,6 +560,35 @@ pub fn not_printed(text: &str, lines: &[Line]) -> Vec<String> {
         .collect()
 }
 
+/// Prefer a marking column on the actual orderable row to a heading
+/// mentioning marking conventions several pages later. Exclude the order
+/// code itself from the words allowed as marking evidence.
+pub(super) fn order_row<'a>(page: &'a str, number: &str) -> Option<&'a str> {
+    if !number.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let lower = page.to_ascii_lowercase();
+    let header = lower.find("orderable part number")?;
+    let column = header + lower[header..].find("op temp (°c) part marking")?;
+    let mut rows = page[column..].lines().filter_map(|line| {
+        let (code, rest) = line.trim().split_once(char::is_whitespace)?;
+        (code.eq_ignore_ascii_case(number) && !rest.trim().is_empty()).then_some(rest.trim())
+    });
+    let row = rows.next()?;
+    if rows.next().is_some() {
+        return None;
+    }
+    // A single marking after the two temperature bounds is unambiguous.
+    // Other layouts, split rows and multiple options use normal page review.
+    let mut fields = row.split_whitespace().rev();
+    let mark = fields.next()?;
+    let high = fields.next()?.parse::<i32>().ok()?;
+    if fields.next()? != "to" || fields.next()?.parse::<i32>().ok()? > high {
+        return None;
+    }
+    (mark.len() <= 32 && mark.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(mark)
+}
+
 /// The pages whose outline heading names the marking, in `outline`'s
 /// `N: heading | …` lines.
 pub fn headings(outline: &str) -> Vec<u32> {
@@ -672,6 +712,13 @@ fn page_settled(state: &mut State) -> Vec<Request> {
 fn page_decision(state: &State, status: Status) -> Decision {
     let marking = &state.marking;
     let (why, checks) = match marking.found_by.as_str() {
+        "rule:order-table" => (
+            format!(
+                "Page {} lists the order code and a part marking column.",
+                marking.page
+            ),
+            Vec::new(),
+        ),
         "rule:heading" => (
             format!(
                 "The outline heading of page {} names the marking.",
@@ -888,7 +935,12 @@ pub fn replied(
                 None => decode!(state, view, "the engine's reply"),
                 Some(_) => Page::default(),
             };
-            let missing = not_printed(&page.text, &state.marking.lines);
+            let evidence = if state.marking.found_by == "rule:order-table" {
+                order_row(&page.text, part_number(&state.part)).unwrap_or_default()
+            } else {
+                &page.text
+            };
+            let missing = not_printed(evidence, &state.marking.lines);
             state.marking.missing = missing.clone();
             if missing.is_empty() {
                 let why = format!(
@@ -1285,6 +1337,21 @@ mod tests {
         assert!(artwork(&[file("image/svg+xml")], " ").is_err());
         assert!(artwork(&[file("image/png")], "CC0-1.0").is_err());
         assert!(artwork(&[file("image/svg+xml"), file("image/svg+xml")], "CC0-1.0").is_err());
+    }
+
+    #[test]
+    fn marking_evidence_belongs_to_the_exact_orderable_row() {
+        let page = "Orderable part number Status\nOp temp (°C) Part marking\nEX123.A Active 0 to 70 WRONG\nEX123 Active -40 to 85 RIGHT";
+        assert_eq!(order_row(page, "EX123"), Some("RIGHT"));
+        assert_eq!(order_row(page, "EX12"), None);
+        assert_eq!(
+            order_row(&format!("{page}\nEX123 Active OTHER"), "EX123"),
+            None
+        );
+        assert_eq!(
+            order_row("Multiple part markings\nEX123 Active WRONG", "EX123"),
+            None
+        );
     }
 
     #[test]

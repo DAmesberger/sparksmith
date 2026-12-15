@@ -58,6 +58,18 @@
       "unverified": "ask",
       "attempts": 3
     },
+    "reference.circuit": {
+      "methods": [{"model": {"prompt": "reference-circuit", "schema": "reference-circuit"}}, "person"],
+      "pass": ["on-page"],
+      "unverified": "ask",
+      "attempts": 1
+    },
+    "part.rating": {
+      "methods": [{"model": {"prompt": "ratings", "schema": "ratings"}}, "person"],
+      "pass": ["printed-on-page"],
+      "unverified": "ask",
+      "attempts": 1
+    },
     "marking.text": {
       "methods": [
         {"rule": "marking-heading"},

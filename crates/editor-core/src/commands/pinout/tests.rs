@@ -419,6 +419,7 @@ fn uncertain_rows_block_publishing_until_a_person_clears_them() -> Fallible<()> 
             manufacturer: "ExampleCo".into(),
             mpn: "EXL-48-QFN".into(),
             binding: None,
+            datasheet: None,
         }),
     );
     assert!(
@@ -761,6 +762,80 @@ fn the_fixture_is_its_own_schema_and_a_round_trip() -> Fallible<()> {
     Ok(())
 }
 
+#[test]
+fn datasheet_part_selects_typed_fields_atomically() -> Fallible<()> {
+    use crate::commands::{PartDatasheet, PrintedRating};
+    use crate::fields::{FieldValue, SpecMeaning};
+    use crate::library::{Basis, ReferenceKind};
+    let mut engine = Engine::demo()?;
+    let (id, revision) = engine
+        .project()
+        .library
+        .latest_components()
+        .into_iter()
+        .find(|c| c.definition.implementations.len() == 1)
+        .map(|c| (c.id, c.revision))
+        .ok_or("no demo component")?;
+    if engine.drafts().get(id).is_none() {
+        engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::DraftFrom {
+                revision: crate::ids::ComponentRef::new(id, revision).erased(),
+            }),
+        )?;
+    }
+    let draft = |value: &str| {
+        Operation::Library(LibraryCommand::DraftPart {
+            component: id,
+            manufacturer: "ExampleCo".into(),
+            mpn: "EX-DEMO-R".into(),
+            binding: None,
+            datasheet: Some(Box::new(PartDatasheet {
+                title: "EX-DEMO-R.pdf".into(),
+                ratings: vec![PrintedRating {
+                    field: "Rated current".into(),
+                    value: value.into(),
+                    meaning: SpecMeaning::MinimumRating,
+                }],
+            })),
+        })
+    };
+    let before = Snapshot::of(&engine);
+    for value in ["500", "500m", "500mV"] {
+        assert!(engine.apply(engine.revision(), draft(value)).is_err());
+        before.assert_kept(&engine, "an invalid current");
+    }
+    let Outcome::DraftCreated { id: part } = engine.apply(engine.revision(), draft("500 mA"))?
+    else {
+        return Err("missing Part".into());
+    };
+    let Definition::Part(body) = &engine.drafts().get(part).ok_or("missing draft")?.definition
+    else {
+        return Err("wrong draft".into());
+    };
+    assert_eq!(body.provenance.basis, Basis::FromReference(1));
+    assert_eq!(body.references[0].kind, ReferenceKind::Datasheet);
+    assert_eq!(body.references[0].title, "EX-DEMO-R.pdf");
+    assert_eq!(body.next_local, 2);
+    let spec = &body.specs[0];
+    assert_eq!(spec.meaning, SpecMeaning::MinimumRating);
+    assert!(matches!(&spec.value, FieldValue::Quantity { si, .. } if si.to_string() == "0.5"));
+    assert_eq!(
+        component(&engine, id)?
+            .field(spec.field.id)
+            .map(|s| s.field),
+        Some(spec.field)
+    );
+    engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::Publish {
+            drafts: vec![id, part],
+            close: true,
+        }),
+    )?;
+    Ok(())
+}
+
 /// `library.draft_part` drafts a component's manufacturer Part pinning the
 /// component's latest revision and its one binding; it publishes as any
 /// Part, and an empty part number is refused with nothing changed.
@@ -793,6 +868,7 @@ fn a_component_gets_its_manufacturer_part_as_a_draft() -> Fallible<()> {
             manufacturer: "ExampleCo".into(),
             mpn: " ".into(),
             binding: None,
+            datasheet: None,
         }),
     );
     assert!(matches!(empty, Err(Error::Invalid(_))), "{empty:?}");
@@ -804,6 +880,7 @@ fn a_component_gets_its_manufacturer_part_as_a_draft() -> Fallible<()> {
             manufacturer: "ExampleCo".into(),
             mpn: "EX-DEMO-1".into(),
             binding: None,
+            datasheet: None,
         }),
     )?
     else {

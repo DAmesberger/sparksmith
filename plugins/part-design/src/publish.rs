@@ -599,7 +599,7 @@ pub fn named(state: &mut State, action: &str, values: &str) -> Vec<Request> {
     let mut requests = vec![Request::Record {
         decisions: vec![decided],
     }];
-    requests.extend(ask(state, "pub-part", Phase::PartDraft));
+    requests.extend(crate::ratings::start(state));
     requests
 }
 
@@ -619,15 +619,68 @@ fn number_none(state: &mut State) -> Vec<Request> {
     unpublished(state, &why)
 }
 
-/// The publish card:what the publish set's check says one publish
-/// makes, and keeping the drafts.
+/// Keep the engine's exact finding code and affected draft. The message is
+/// illustrative only. Multiple pad pairs can share one mask-web finding code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct ReviewFinding {
+    pub draft: u64,
+    pub code: String,
+    pub count: u32,
+    pub example: String,
+}
+
+pub fn incomplete_check(state: &mut State) -> Vec<Request> {
+    unpublished(
+        state,
+        "The complete draft checks could not be read. Inspect the drafts before publishing.",
+    )
+}
+
+fn collect_findings(state: &mut State, checked: &Checked) -> bool {
+    if checked.codes.len() != checked.messages.len() {
+        return false;
+    }
+    for (code, message) in checked.codes.iter().zip(&checked.messages) {
+        if let Some(row) = state
+            .review_findings
+            .iter_mut()
+            .find(|row| row.draft == checked.id && row.code == *code)
+        {
+            row.count = row.count.saturating_add(1);
+        } else {
+            // The wire has a fixed state budget. If the set is too large
+            // for a complete summary, retain the drafts for direct review.
+            if state.review_findings.len() >= 12 {
+                return false;
+            }
+            state.review_findings.push(ReviewFinding {
+                draft: checked.id,
+                code: code.clone(),
+                count: 1,
+                example: crate::cut_to(message, 160),
+            });
+        }
+    }
+    true
+}
+
+fn next_check(state: &mut State) -> Vec<Request> {
+    if state.review_cursor < state.publish_with.len() {
+        ask(state, "pub-dependency", Phase::Checks)
+    } else {
+        ask(state, "pub-report", Phase::Review)
+    }
+}
+
+/// The check permits publication even with nonblocking findings. Never let
+/// accepting the recommendation approve those findings for the user.
 fn publish_decision(state: &State) -> Decision {
     let preview = Evidence {
         source: Source::Check,
         reference: "component.check".into(),
         page: 0,
         location: "the publish set".into(),
-        // What publishing makes, whole: each lineage with its revision.
         quote: state.note.clone(),
     };
     let count = publish_set(state).len();
@@ -636,34 +689,112 @@ fn publish_decision(state: &State) -> Decision {
     } else {
         "new component revisions"
     };
+    let findings = state
+        .review_findings
+        .iter()
+        .fold(0u32, |n, f| n.saturating_add(f.count));
+    let pending = findings as usize + state.review_notes.len();
+    let items = if pending == 1 { "item" } else { "items" };
+    let mut review = Vec::new();
+    let rows = state
+        .review_findings
+        .iter()
+        .map(|f| Evidence {
+            source: Source::Check,
+            reference: f.code.clone(),
+            page: 0,
+            location: format!(
+                "draft {} ({} {})",
+                f.draft,
+                f.count,
+                if f.count == 1 {
+                    "occurrence"
+                } else {
+                    "occurrences"
+                }
+            ),
+            quote: f.example.clone(),
+        })
+        .chain(state.review_notes.iter().map(|note| {
+            Evidence {
+                source: Source::Rule,
+                reference: note.code.clone(),
+                page: 0,
+                location: note
+                    .pin
+                    .as_ref()
+                    .map_or_else(|| "datasheet review".into(), |p| format!("pin {p}")),
+                quote: note.message.clone(),
+            }
+        }));
+    let groups = state.review_findings.len() + state.review_notes.len();
+    let shown = if groups > crate::limits::EVIDENCE {
+        crate::limits::EVIDENCE.saturating_sub(1)
+    } else {
+        groups
+    };
+    review.extend(rows.take(shown));
+    if groups > shown {
+        review.push(Evidence {
+            source: Source::Check,
+            reference: "review.more".into(),
+            page: 0,
+            location: "review".into(),
+            quote: format!(
+                "{} more groups. Review the full list in the drafts and workflow report.",
+                groups - shown
+            ),
+        });
+    }
+    let publish = Candidate {
+        value: PUBLISH.into(),
+        title: if pending == 0 {
+            format!("Ready to publish {count} {noun}")
+        } else {
+            format!("Publish {count} {noun} despite the findings")
+        },
+        evidence: vec![
+            preview,
+            Evidence {
+                source: Source::Check,
+                reference: "library.review_check".into(),
+                page: 0,
+                location: "report validation".into(),
+                quote: "accepted".into(),
+            },
+        ],
+    };
+    let keep = Candidate {
+        value: KEEP.into(),
+        title: if pending == 0 {
+            "Keep as drafts, unpublished".into()
+        } else {
+            format!("Keep as drafts and review {pending} outstanding {items}")
+        },
+        evidence: review,
+    };
+    let (question, candidates) = if pending == 0 {
+        (
+            format!(
+                "Publish {} by {} to the project's library?",
+                state.mpn, state.manufacturer
+            ),
+            vec![publish, keep],
+        )
+    } else {
+        (
+            format!(
+                "{} has {pending} outstanding {items}. Keep the drafts or publish to the project's library?",
+                state.mpn
+            ),
+            vec![keep, publish],
+        )
+    };
     Decision {
         id: "part/publish".into(),
         kind: KIND_PUBLISH.into(),
-        question: crate::pins::cut(format!(
-            "Publish {} by {} to the project's library?",
-            state.mpn, state.manufacturer
-        )),
-        candidates: vec![
-            Candidate {
-                value: PUBLISH.into(),
-                title: format!("Ready to publish {count} {noun}"),
-                evidence: vec![
-                    preview.clone(),
-                    Evidence {
-                        source: Source::Check,
-                        reference: "library.review_check".into(),
-                        page: 0,
-                        location: String::new(),
-                        quote: "accepted".into(),
-                    },
-                ],
-            },
-            Candidate {
-                value: KEEP.into(),
-                title: "Keep as drafts, unpublished".into(),
-                evidence: vec![preview],
-            },
-        ],
+        question: crate::pins::cut(question),
+        candidates,
         answer: None,
         status: Status::Person,
     }
@@ -873,26 +1004,13 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 .map(|c| c.value.clone())
                 .unwrap_or_default(),
         },
-        "pub-part" => {
-            #[derive(Serialize)]
-            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct DraftPart<'a> {
-                component: u64,
-                manufacturer: &'a str,
-                mpn: &'a str,
-            }
-            call(
-                "library.draft_part",
-                json(&DraftPart {
-                    component: state.root_id,
-                    manufacturer: &state.manufacturer,
-                    mpn: &state.mpn,
-                }),
-                &["/outcome/id"],
-                false,
-            )
-        }
-        "pub-check" | "pub-blocked" => {
+        "pub-part" => call(
+            "library.draft_part",
+            crate::ratings::draft_params(state),
+            &["/outcome/id"],
+            false,
+        ),
+        "pub-check" | "pub-dependency" | "pub-blocked" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct Target {
@@ -906,6 +1024,8 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             }
             let draft = if what == "pub-check" {
                 state.part_draft
+            } else if what == "pub-dependency" {
+                *state.publish_with.get(state.review_cursor)?
             } else {
                 state.blocked.first().copied().unwrap_or(state.part_draft)
             };
@@ -926,6 +1046,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                     "/result/revision/id",
                     "/result/revision/revision",
                     "/result/blocked_by/*/id",
+                    "/result/findings/*/code",
                     "/result/findings/*/message",
                     "/result/findings/*/blocks",
                 ],
@@ -1174,7 +1295,7 @@ fn settle_maker(state: &mut State, decision: Decision, by: &str) -> Vec<Request>
         let mut requests = vec![Request::Record {
             decisions: vec![settled],
         }];
-        requests.extend(ask(state, "pub-part", Phase::PartDraft));
+        requests.extend(crate::ratings::start(state));
         return requests;
     }
     put(state, "pub-maker", Phase::Manufacturer, decision, "")
@@ -1223,6 +1344,8 @@ struct Checked {
     revision: u64,
     #[serde(rename = "/result/blocked_by/*/id", default)]
     blocked: Vec<u64>,
+    #[serde(rename = "/result/findings/*/code", default)]
+    codes: Vec<String>,
     #[serde(rename = "/result/findings/*/message", default)]
     messages: Vec<String>,
     #[serde(rename = "/result/findings/*/blocks", default)]
@@ -1303,7 +1426,7 @@ pub fn replied(
                 )
             }
             "pub-part" => format!("its Part could not be drafted ({})", refusal.message),
-            "pub-check" | "pub-blocked" => {
+            "pub-check" | "pub-dependency" | "pub-blocked" => {
                 format!("its drafts could not be checked ({})", refusal.message)
             }
             "pub-report" => format!("no review report was built ({})", refusal.message),
@@ -1404,6 +1527,7 @@ pub fn replied(
                 id: u64,
             }
             let drafted: Drafted = decode!(state, view, "the engine's reply");
+            state.ratings = Default::default();
             state.part_draft = drafted.id;
             ask(state, "pub-check", Phase::Checks)
         }
@@ -1418,8 +1542,24 @@ pub fn replied(
                 let why = crate::pins::cut(format!("its checks block it: {}", checked.blocking()));
                 unpublished(state, &why)
             } else {
-                ask(state, "pub-report", Phase::Review)
+                state.review_findings.clear();
+                state.review_cursor = 0;
+                if checked.id != state.part_draft || !collect_findings(state, &checked) {
+                    return incomplete_check(state);
+                }
+                next_check(state)
             }
+        }
+        "pub-dependency" => {
+            let checked: Checked = decode!(state, view, "the engine's reply");
+            if state.publish_with.get(state.review_cursor) != Some(&checked.id)
+                || !checked.publishable
+                || !collect_findings(state, &checked)
+            {
+                return incomplete_check(state);
+            }
+            state.review_cursor += 1;
+            next_check(state)
         }
         "pub-blocked" => {
             let checked: Checked = decode!(state, view, "the engine's reply");
@@ -1746,7 +1886,7 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
         }
         "pub-maker" => {
             state.manufacturer = taken.value.clone();
-            ask(state, "pub-part", Phase::PartDraft)
+            crate::ratings::start(state)
         }
         _ if taken.value == PUBLISH => {
             let label = crate::pins::cut(format!("Publish {}", state.mpn));
@@ -1839,5 +1979,55 @@ mod tests {
         assert!(single_verified(&make(vec![person.clone()])).is_none());
         assert!(single_verified(&make(vec![doc, person])).is_none());
         assert!(single_verified(&make(Vec::new())).is_none());
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn checks_each_dependency_and_keeps_drafts_when_findings_repeat() -> Result<(), String> {
+        let mut state = crate::tests::started("EXR-6")?;
+        state.part_draft = 5;
+        let _ = replied(
+            &mut state,
+            "pub-check",
+            String::new(),
+            r#"{"/result/publishable":true,"/result/revision/id":5,"/result/publish_with/*/id":[2,4]}"#,
+            None,
+        );
+        assert!(state.open.iter().any(|r| r.what == "pub-dependency"));
+        for (id, code, n) in [(2, "footprint.mask_web", 14), (4, "pinout.unreviewed", 1)] {
+            let view = format!(
+                r#"{{"/result/publishable":true,"/result/revision/id":{id},"/result/findings/*/code":{},"/result/findings/*/message":{}}}"#,
+                json(&vec![code; n]),
+                json(&vec!["Check this"; n])
+            );
+            let _ = replied(&mut state, "pub-dependency", String::new(), &view, None);
+        }
+        assert_eq!(state.review_cursor, 2);
+        assert_eq!(state.review_findings.len(), 2);
+        assert_eq!(state.review_findings[0].count, 14);
+        assert_eq!(state.review_findings[1].draft, 4);
+        let decision = publish_decision(&state);
+        assert_eq!(decision.candidates[0].value, KEEP);
+        assert!(
+            decision.candidates[0]
+                .evidence
+                .iter()
+                .any(|e| e.reference == "pinout.unreviewed")
+        );
+        assert_eq!(decision.candidates[1].value, PUBLISH);
+        state.review_findings.clear();
+        assert_eq!(publish_decision(&state).candidates[0].value, PUBLISH);
+        assert!(publish_decision(&state).candidates[1].evidence.is_empty());
+        state.flag(
+            "pin.electrical_conflict",
+            Some("6".into()),
+            "Check drive".into(),
+        );
+        assert_eq!(publish_decision(&state).candidates[0].value, KEEP);
+        Ok(())
     }
 }

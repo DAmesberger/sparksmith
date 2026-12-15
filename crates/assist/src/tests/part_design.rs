@@ -103,7 +103,14 @@ impl Person for Chooser {
                     }
                     value
                 });
-                let first = picked.or_else(|| decision.candidates.first().map(|c| c.value.clone()));
+                // These fixtures simulate an explicit approval after inspection.
+                // A warning can put "keep" first on the publish card.
+                let first = picked.or_else(|| {
+                    if decision.id == "part/publish" {
+                        return Some("publish".to_owned());
+                    }
+                    decision.candidates.first().map(|c| c.value.clone())
+                });
                 self.asked.push((
                     *id,
                     "choose".into(),

@@ -2,7 +2,7 @@
 //! checked against the source (`docs/design/decision-engine.md`, "Part
 //! design: how the library fills").
 //!
-//! This version takes the flow's first steps, as far as the package:
+//! The first steps choose and verify the package.
 //!
 //! 0. **Already made?** A rule: the library is searched for the part
 //!    number. A part that carries it ends the run: nothing is made twice.
@@ -29,8 +29,9 @@
 //!    in place; one that stays is recorded, unverified, with its words.
 //!
 //! Then the pins and their functions (`pins.rs`), and, once they are
-//! applied, the checks, the review and publishing (`publish.rs`). The pin
-//! modes, the rule script and the marking are the flow's next steps.
+//! applied, their defaults, device modes, rule scripts and markings.
+//! A reviewed reference circuit can accompany the part. Ratings and a
+//! source reference go on the orderable Part before the checks and review.
 //!
 //! The module is one pure function ([`step`]). Every effect is the
 //! host's; the state keeps what is open and a few values, the ledger and
@@ -51,6 +52,44 @@ macro_rules! decode {
     };
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct ReviewNote {
+    pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    pub message: String,
+}
+
+impl State {
+    /// Keep a bounded, machine-readable list even for large pin tables.
+    fn flag(&mut self, code: &'static str, pin: Option<String>, message: String) {
+        if self
+            .review_notes
+            .iter()
+            .any(|n| n.code == code && n.pin == pin)
+        {
+            return;
+        }
+        let note = match self.review_notes.len() {
+            0..=7 => ReviewNote {
+                code: code.into(),
+                pin,
+                message: cut_to(&message, 160),
+            },
+            8 => ReviewNote {
+                code: "review.truncated".into(),
+                pin: None,
+                message: "Additional concerns were found. Inspect the full workflow and drafts."
+                    .into(),
+            },
+            _ => return,
+        };
+        self.review_notes.push(note);
+    }
+}
+
+mod blueprints;
 mod devmodes;
 mod forms;
 mod lengths;
@@ -58,6 +97,7 @@ mod marking;
 mod modes;
 mod pins;
 mod publish;
+mod ratings;
 mod rows;
 mod rules;
 mod values;
@@ -375,6 +415,10 @@ pub struct Pages {
     /// strapping modes, a debug mode), when it has them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ratings: Vec<u32>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reference_circuit: u32,
 }
 
 /// A page that prints each function's own type, in its document.
@@ -779,6 +823,17 @@ pub struct State {
     pub part_draft: u64,
     #[serde(default)]
     pub publish_with: Vec<u64>,
+    /// Unresolved facts on the part and its dependencies, kept across plugin steps.
+    #[serde(default)]
+    pub ratings: ratings::Ratings,
+    #[serde(default)]
+    pub blueprint: blueprints::Work,
+    #[serde(default)]
+    pub review_notes: Vec<ReviewNote>,
+    #[serde(default)]
+    pub review_findings: Vec<publish::ReviewFinding>,
+    #[serde(default)]
+    pub review_cursor: usize,
     #[serde(default)]
     pub blocked: Vec<u64>,
     /// What one publish makes: each lineage with the revision it gets.
@@ -1418,6 +1473,12 @@ fn request_for(state: &State, entry: &Open) -> Request {
             want: vec![format!("/forms/{}", state.form)],
         },
         "values-edit" => values::item(state, entry.id),
+        what if what.starts_with("ratings-") => {
+            ratings::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
+        }
+        what if what.starts_with("blueprint-") => {
+            blueprints::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
+        }
         what if what.starts_with("pub-") => {
             publish::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
@@ -1668,7 +1729,7 @@ pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
             Stage::Marking => return marking::start(state),
             // A part is published with its pins applied; else it ends
             // made and unpublished.
-            Stage::Publish if state.pins == "applied" => return publish::start(state),
+            Stage::Publish if state.pins == "applied" => return blueprints::start(state),
             // Not for these pins: on to the one after.
             Stage::Publish => {}
         }
@@ -1799,6 +1860,12 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         pins: &'a str,
         preset: &'a str,
         published: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reference_blueprint: Option<&'a blueprints::Blueprint>,
+        #[serde(skip_serializing_if = "<[publish::ReviewFinding]>::is_empty")]
+        review_findings: &'a [publish::ReviewFinding],
+        #[serde(skip_serializing_if = "<[ReviewNote]>::is_empty")]
+        review_notes: &'a [ReviewNote],
         /// The component's revision its publish made; 0 until published.
         revision: u64,
         /// Each stage's outcome after the package ([`report`]).
@@ -1819,6 +1886,9 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         pins: &state.pins,
         preset,
         published: state.published_revision > 0,
+        review_findings: &state.review_findings,
+        reference_blueprint: state.blueprint.result(),
+        review_notes: &state.review_notes,
         revision: state.published_revision,
         stages: &state.stages,
         stated: &state.on_page,
@@ -2565,6 +2635,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 outcome, result, ..
             } = requests.remove(at)
         {
+            // The serialized result owns the review data from here on.
+            state.blueprint = Default::default();
+            state.review_notes.clear();
+            state.review_findings.clear();
             state.ending = Some(Ending {
                 made: matches!(outcome, Outcome::Made),
                 result,
@@ -2731,6 +2805,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 manufacturer: String::new(),
                 part_draft: 0,
                 publish_with: Vec::new(),
+                ratings: Default::default(),
+                blueprint: Default::default(),
+                review_notes: Vec::new(),
+                review_findings: Vec::new(),
+                review_cursor: 0,
                 blocked: Vec::new(),
                 publishing: String::new(),
                 report: String::new(),
@@ -2817,6 +2896,16 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 (ENDING, _) => ended(&mut state, &view, cut),
                 (what, refusal) if what.starts_with("mark-") => {
                     marking::replied(&mut state, what, entry.sheet, handle, &view, refusal)
+                }
+                ("pub-check" | "pub-dependency", _) if cut => publish::incomplete_check(&mut state),
+                ("ratings-cite", _) if cut => {
+                    ratings::omit(&mut state, "The source text was truncated.")
+                }
+                (what, refusal) if what.starts_with("ratings-") => {
+                    ratings::replied(&mut state, what, handle, &view, refusal.as_ref())
+                }
+                (what, refusal) if what.starts_with("blueprint-") => {
+                    blueprints::replied(&mut state, what, handle, &view, refusal.as_ref(), cut)
                 }
                 (what, refusal) if what.starts_with("pub-") => {
                     publish::replied(&mut state, what, handle, &view, refusal.as_ref())
@@ -3686,6 +3775,12 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         text: String,
                     }
                     let text: Text = crate::decoded(&view, "the engine's reply")?;
+                    state.marking.order_table = !cut
+                        && state.pages.ordering > 0
+                        && rules::sections(&text.text)
+                            .get(&state.pages.ordering)
+                            .and_then(|page| marking::order_row(page, part_number(&state.part)))
+                            .is_some();
                     let found = written(&text.text, &state.code);
                     // Text too long for one look, or pages that are
                     // drawings without text, cannot bear the code out.
@@ -4159,6 +4254,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         function_tables: Vec<FunctionTableIn>,
                         #[serde(default)]
                         modes: Vec<u32>,
+                        #[serde(default)]
+                        ratings: Vec<u32>,
+                        #[serde(default)]
+                        reference_circuit: u32,
                     }
                     let found = answers
                         .first()
@@ -4179,6 +4278,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             let pages = Pages {
                                 document,
                                 pin_table: found.pin_table,
+                                reference_circuit: found.reference_circuit,
+                                ratings: {
+                                    let mut ratings = found.ratings;
+                                    ratings.sort_unstable();
+                                    ratings.dedup();
+                                    ratings
+                                },
                                 // A last page that is the first says nothing more.
                                 pin_table_last: found
                                     .pin_table_last
@@ -4230,8 +4336,15 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                     ("drawing", pages.drawing, true),
                                     ("land_pattern", pages.land_pattern, false),
                                     ("ordering", pages.ordering, false),
+                                    ("reference_circuit", pages.reference_circuit, false),
                                 ]
                                 .into_iter()
+                                .chain(
+                                    pages
+                                        .ratings
+                                        .iter()
+                                        .map(|page| ("a ratings page", *page, true)),
+                                )
                                 .chain(pages.modes.iter().map(|page| ("a modes page", *page, true)))
                                 .find(|(_, page, needed)| !within(*page) || (*needed && *page == 0))
                                 .map(|(name, page, _)| {
@@ -4244,6 +4357,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             // The pin table's pages run forward, and not past
                             // what one read takes.
                             let problem = problem.or_else(|| {
+                                if pages.ratings.len() > 3 {
+                                    return Some("Give at most three pages of electrical ratings.".into());
+                                }
                                 let (first, last) = (pages.pin_table, pages.pin_table_last);
                                 if last == 0 {
                                     None
@@ -4413,6 +4529,12 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     marking::modelled(&mut state, what, &answers, said)
                 }
                 "rules" => rules::modelled(&mut state, &answers, &handles, said),
+                what if what.starts_with("ratings-") => {
+                    ratings::modelled(&mut state, &answers, said)
+                }
+                what if what.starts_with("blueprint-") => {
+                    blueprints::modelled(&mut state, &answers, said)
+                }
                 "pub-maker-read" => publish::maker_modelled(&mut state, &answers, said),
                 "dev-read" => devmodes::modelled(&mut state, &answers, &handles, said),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
@@ -4556,6 +4678,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         ));
                     }
                 }
+                state.open.sort_by_key(|o| o.id);
+                return Ok((state, requests));
+            }
+            if entry.what.starts_with("blueprint-") {
+                let requests = blueprints::answered(&mut state, &entry.what, &action, &values);
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }

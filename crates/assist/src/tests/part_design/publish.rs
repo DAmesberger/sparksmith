@@ -304,6 +304,23 @@ fn a_person_who_keeps_the_drafts_publishes_nothing() -> Fallible {
     )?;
     let (outcome, card) = result(&ran.outcome)?;
     assert_eq!(outcome, Outcome::Partial, "{card}\n{}", ran.record);
+    let first = ran
+        .outcome
+        .ledger
+        .get("part/publish")
+        .and_then(|d| d.candidates.first())
+        .ok_or("missing publish recommendation")?;
+    assert_eq!(first.value, "keep");
+    assert!(
+        first
+            .evidence
+            .iter()
+            .any(|e| e.reference == "pinout.unreviewed")
+    );
+    assert!(card["review_findings"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|r| r["code"] == "pinout.unreviewed" && r["count"] == 1)
+    }));
     assert!(found(&mut session, "EXR-6DBVR").is_empty());
     assert!(!session.engine().drafts().items.is_empty());
     Ok(())
@@ -1068,5 +1085,69 @@ fn a_part_already_published_here_is_offered_to_a_library_folder() -> Fallible {
         components,
         "nothing was made"
     );
+    Ok(())
+}
+
+/// Walk both optional paths through the shipped plugin, host, review card
+/// and engine, including a standalone project with no schematic block.
+#[test]
+fn application_and_rating_are_reviewed_with_the_order_code() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exr6.pdf");
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I COPYRIGHT EXEMPLAR DEVICES",
+            "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM ALL DIMENSIONS IN MILLIMETRES",
+            "ORDERING INFORMATION EXR-6DBVR SOT-23-6 TAPE AND REEL ORDERABLE PART NUMBERS",
+            "Typical application. Connect capacitor C1 between IN and GND on U1. Use the same circuit for this device.",
+            "Continuous output current 500 mA for the selected device under recommended operating conditions",
+        ]),
+    )?;
+    let person = Chooser {
+        acts: vec!["keep"],
+        picks: vec![("part/publish", "keep")],
+        ..Chooser::default()
+    };
+    let mut session = profiled_session();
+    let ran = run_as(
+        &bundle()?,
+        person,
+        path.to_string_lossy().into_owned(),
+        "Exemplar EXR-6DBVR",
+        vec![
+            says(
+                "a1",
+                "find-pages",
+                json!({"document":"exr6.pdf","pin_table":1,"drawing":2,"ordering":3,"reference_circuit":4,"ratings":[5]}),
+            ),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            pin_rows("ap"),
+            says("am", "marking-page", json!({"page":0})),
+            says(
+                "ab",
+                "reference-circuit",
+                json!({"quote":"Typical application","anchor_slot":"U1",
+            "slots":[{"name":"U1","role":"ic"},{"name":"C1","role":"capacitor"}],
+            "topology":[{"from_slot":"U1","from_pin":"IN","to_slot":"C1","to_pin":"*"},
+                        {"from_slot":"C1","from_pin":"*","to_slot":"U1","to_pin":"GND"}]}),
+            ),
+            says(
+                "arating",
+                "ratings",
+                json!({"ratings":[{"field":"Rated current","label":"Continuous output current","meaning":"minimum_rating","page":5,"quote":"Continuous output current 500 mA","value":"500 mA"}]}),
+            ),
+        ],
+        &mut session,
+    )?;
+    let (_, card) = result(&ran.outcome)?;
+    assert_eq!(card["reference_blueprint"]["anchor_slot"], "U1", "{card}");
+    assert_eq!(
+        answered(&ran, "part.rating.1"),
+        Some(("500 mA".into(), "model".into(), true)),
+        "{card}"
+    );
+    assert_eq!(card["published"], false);
     Ok(())
 }
