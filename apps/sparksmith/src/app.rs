@@ -4,6 +4,7 @@
 //! an [`Operation`], which [`App::apply`] sends through the engine, the same
 //! path the CLI and MCP use. Long work (3D builds, file I/O, recovery) runs on
 //! background threads and reports back with the input it was made from.
+pub(crate) mod assembly_sync;
 pub(crate) mod assistant_host;
 mod assistant_run;
 mod browser;
@@ -260,6 +261,7 @@ pub struct App {
     part_publish: part_publish_modal::PartPublishModal,
     hardware_diff: hub2_windows::HardwareDiffHost,
     assembly: crate::assembly_ui::AssemblyInspectorState,
+    assembly_sync: assembly_sync::AssemblySyncHost,
     reproducer: hub2_windows::ReproducerHost,
     firmware_export: firmware_export::FirmwareExportWindow,
     hub_part_publish: part_publish::HubPartPublishWindow,
@@ -589,6 +591,7 @@ impl App {
             part_publish: Default::default(),
             hardware_diff: Default::default(),
             assembly: Default::default(),
+            assembly_sync: Default::default(),
             reproducer: Default::default(),
             firmware_export: Default::default(),
             hub_part_publish: Default::default(),
@@ -2437,6 +2440,7 @@ impl App {
             part_publish,
             hardware_diff: _,
             assembly: _,
+            assembly_sync: _,
             reproducer: _,
             firmware_export,
             hub_part_publish,
@@ -2855,6 +2859,12 @@ impl App {
     /// edited in 2D, prepare its model in the background (debounced), so
     /// switching to 3D shows it at once.
     fn request_model(&mut self, ctx: &egui::Context) {
+        if self.assembly.workspace_active {
+            if let Some(input) = self.assembly.build_scene_input() {
+                self.scene.request_assembly(input);
+            }
+            return;
+        }
         if let Some(key) = self.model_key() {
             if self.workspace == Workspace::Part {
                 self.scene.package_subject(self.part.shown_component());
@@ -2870,6 +2880,142 @@ impl App {
             let key = ModelKey::Project(Arc::clone(self.engine.project_arc()));
             if let Some(wait) = self.scene.prefetch(key, self.now) {
                 ctx.request_repaint_after(wait);
+            }
+        }
+    }
+
+    /// Top ribbon when `Workspace::Assembly` is active.
+    fn assembly_ribbon(&mut self, ui: &mut egui::Ui) {
+        let ribbon = self.assembly.ribbon();
+        let issues = self.issues.ribbon_toggle(&self.engine, self.workspace);
+        if let Some(event) = crate::shell::assembly_ribbon(ui, &ribbon, &issues) {
+            ui.ctx().request_repaint();
+            match event {
+                crate::shell::RibbonEvent::Workspace(ws) => {
+                    self.assembly.workspace_active = false;
+                    self.scene.viewport.set_assembly_overlay(None);
+                    self.workspace = ws;
+                }
+                crate::shell::RibbonEvent::Tab(tab) => {
+                    self.assembly.on_ribbon_tab(tab);
+                }
+                crate::shell::RibbonEvent::Tool(tool) => {
+                    self.assembly.on_ribbon_tool(tool);
+                }
+                crate::shell::RibbonEvent::Issues => {
+                    self.assembly.tab = crate::assembly_ui::AssemblyTab::Erc3d;
+                }
+            }
+        }
+    }
+
+    /// Full-window central area hosting the live 3D Assembly Viewport and Inspector dock.
+    fn assembly_workspace_area(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let t = theme::Tokens::get();
+        sparksmith_ui::ui_kit::Container::new(&ctx, sparksmith_ui::ui_kit::Surface::Viewport)
+            .central()
+            .frame(egui::Frame::NONE.fill(t.viewport_bottom))
+            .show(ui, |ui| {
+                self.browser_visible = false;
+                crate::assembly_ui::assembly_workspace_canvas_ui(
+                    ui,
+                    &mut self.assembly,
+                    &mut self.scene,
+                );
+            });
+    }
+
+    /// Dispatch actions emitted by the Assembly Inspector / live 3D Assembly Workspace.
+    fn handle_assembly_actions(&mut self, ctx: &egui::Context) {
+        let actions = self.assembly.take_actions();
+        if actions.is_empty() {
+            return;
+        }
+        let registry_url = sparksmith_io::settings::effective_registry_url(
+            sparksmith_io::settings::DEFAULT_REGISTRY_URL,
+        );
+        let local_file = self.files.path().map(std::path::Path::to_path_buf);
+
+        for action in actions {
+            match action {
+                crate::assembly_ui::AssemblyUiAction::EnterWorkspace => {
+                    self.assembly.workspace_active = true;
+                    self.assembly
+                        .sync_from_workspace(&self.project_workspace, &self.engine);
+                    ctx.request_repaint();
+                }
+                crate::assembly_ui::AssemblyUiAction::JumpToBoard {
+                    board_id,
+                    net_name,
+                    connector,
+                } => {
+                    self.assembly.workspace_active = false;
+                    self.scene.viewport.set_assembly_overlay(None);
+                    if self.project_workspace.boards.contains_key(&board_id) {
+                        self.switch_board(&board_id);
+                    }
+                    self.workspace = Workspace::Pcb;
+                    let proj = self.engine.project();
+                    if let Some(conn) = connector
+                        && let Some(inst) = proj.instances.iter().find(|i| i.designator == conn)
+                    {
+                        self.pcb.set_selection(Some(inst.id), None, None);
+                    } else if let Some(net) = net_name
+                        && let Some(n) = proj.nets.iter().find(|n| n.name == net)
+                    {
+                        self.pcb.set_selection(None, None, Some(n.id));
+                    }
+                    ctx.request_repaint();
+                }
+                crate::assembly_ui::AssemblyUiAction::ReturnToBoard(board_id) => {
+                    self.assembly.workspace_active = false;
+                    self.scene.viewport.set_assembly_overlay(None);
+                    if self.project_workspace.boards.contains_key(&board_id) {
+                        self.switch_board(&board_id);
+                    }
+                    self.workspace = Workspace::Pcb;
+                    ctx.request_repaint();
+                }
+                crate::assembly_ui::AssemblyUiAction::FocusAssembly3d { at_mm, member } => {
+                    self.assembly.workspace_active = true;
+                    if let Some(m) = member {
+                        self.assembly.selected_member = Some(m);
+                    }
+                    self.scene.focus_assembly_point(at_mm);
+                    ctx.request_repaint();
+                }
+                crate::assembly_ui::AssemblyUiAction::TriggerHolisticHubSync => {
+                    self.assembly_sync.start_sync(
+                        ctx,
+                        &mut self.assembly,
+                        &registry_url,
+                        local_file.clone(),
+                    );
+                }
+                crate::assembly_ui::AssemblyUiAction::CreateNotePin {
+                    node_key,
+                    local_pos_mm,
+                    normal_dir,
+                    body,
+                } => {
+                    self.assembly_sync.create_3d_note(
+                        ctx,
+                        &mut self.assembly,
+                        &registry_url,
+                        local_file.clone(),
+                        assembly_sync::NotePinAnchor {
+                            node_key,
+                            local_pos_mm,
+                            normal_dir,
+                            body,
+                        },
+                    );
+                }
+                crate::assembly_ui::AssemblyUiAction::FitCamera => {
+                    self.scene.viewport.fit();
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -3444,10 +3590,28 @@ impl eframe::App for App {
         self.sync_workspace_stage();
         self.app_bar(ui);
         if !self.in_home() {
-            self.ribbon(ui);
-            self.assistant_column(ui);
+            if self.assembly.workspace_active {
+                self.assembly
+                    .sync_from_workspace(&self.project_workspace, &self.engine);
+                self.assembly_ribbon(ui);
+                self.assistant_column(ui);
+            } else {
+                self.ribbon(ui);
+                if crate::shell::take_assembly_workspace_request(&ctx) {
+                    self.assembly.workspace_active = true;
+                    self.assembly
+                        .sync_from_workspace(&self.project_workspace, &self.engine);
+                    ctx.request_repaint();
+                }
+                self.assistant_column(ui);
+            }
         }
-        self.workspace_area(ui);
+        if !self.in_home() && self.assembly.workspace_active {
+            self.assembly_workspace_area(ui);
+        } else {
+            self.scene.viewport.set_assembly_overlay(None);
+            self.workspace_area(ui);
+        }
         self.sync_block_selection();
         if self.resize_reroute.observe(&self.engine) {
             ctx.request_repaint();
@@ -3485,6 +3649,8 @@ impl eframe::App for App {
         self.part_publish_window(&ctx);
         self.hardware_diff_window(&ctx);
         crate::assembly_ui::assembly_window_ui(&ctx, &mut self.assembly);
+        self.assembly_sync.poll(&ctx, &mut self.assembly);
+        self.handle_assembly_actions(&ctx);
         self.reproducer_window(&ctx);
         self.firmware_export_window(&ctx);
         self.hub_part_publish_window(&ctx);

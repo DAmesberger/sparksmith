@@ -23,7 +23,7 @@ use solidcraft_viewport_gpu::view::{
     FACE_SLOPE, FACE_STEPS, Frame, GpuScene, INSTANCE_SIZE, InstanceLook, InstancedMesh, LINE_SIZE,
     PALETTE_WIDTH, Palette, SHARED_SIZE, SceneSlot, SharedTris, TRI_SIZE, depth_bias,
     depth_compare, far_depth, gpu_view_proj, level_for, placed_box_in_view, placement_scale,
-    sort_back_to_front, supersampled_size,
+    supersampled_size,
 };
 use sparksmith_solidcraft::geom::Aabb3;
 use std::collections::HashMap;
@@ -268,6 +268,9 @@ pub struct PcbFrame {
     pub pcb_slot: PcbSlot,
     pub pdn_heatmap_key: u64,
     pub pdn_heatmap_slot: PdnHeatmapSlot,
+    /// Dedicated live 3D assembly overlay slot (collision AABBs, gizmos, snap guides).
+    pub assembly_overlay_key: u64,
+    pub assembly_overlay_slot: SceneSlot,
     pub product_look: ProductLook,
     pub units_per_mm: f32,
     pub backdrop: StudioBackdrop,
@@ -518,6 +521,7 @@ pub struct PcbRenderer {
     sketch: SceneGpu,
     highlight: SceneGpu,
     preview: SceneGpu,
+    assembly_overlay: SceneGpu,
     pcb: PcbGpu,
     surface_maps: SurfaceMapsGpu,
     /// Last model upload byte counters `(geometry_bytes, placement_bytes)` for diagnostics/tests.
@@ -1762,6 +1766,7 @@ impl PcbRenderer {
         let sketch = empty_scene_gpu(device, queue, &group0_layout);
         let highlight = empty_scene_gpu(device, queue, &group0_layout);
         let preview = empty_scene_gpu(device, queue, &group0_layout);
+        let assembly_overlay = empty_scene_gpu(device, queue, &group0_layout);
         let pcb = PcbGpu {
             key: 0,
             materials_buf: ibl::buffer_init(
@@ -1816,6 +1821,7 @@ impl PcbRenderer {
             sketch,
             highlight,
             preview,
+            assembly_overlay,
             pcb,
             surface_maps,
             last_uploads: (0, 0),
@@ -2223,6 +2229,14 @@ impl PcbRenderer {
             cb.pv_key,
             &cb.pv_slot,
         );
+        Self::upload_scene(
+            device,
+            queue,
+            &self.group0_layout,
+            &mut self.assembly_overlay,
+            pf.assembly_overlay_key,
+            &pf.assembly_overlay_slot,
+        );
         self.upload_pcb(device, queue, pf.pcb_key, &pf.pcb_slot);
         self.upload_heatmap(device, queue, pf.pdn_heatmap_key, &pf.pdn_heatmap_slot);
 
@@ -2230,6 +2244,7 @@ impl PcbRenderer {
         update_trans_sorted(device, &mut self.model, cb.back);
         update_trans_sorted(device, &mut self.sketch, cb.back);
         update_trans_sorted(device, &mut self.preview, cb.back);
+        update_trans_sorted(device, &mut self.assembly_overlay, cb.back);
 
         // Cull and assign LOD levels into persistent reusable GPU instance buffers
         // only when camera VP, viewport size, or scene geometry changed.
@@ -2272,6 +2287,7 @@ impl PcbRenderer {
         queue.write_buffer(&self.sketch.uniform, 0, &u_bytes);
         queue.write_buffer(&self.highlight.uniform, 0, &u_bytes);
         queue.write_buffer(&self.preview.uniform, 0, &u_bytes);
+        queue.write_buffer(&self.assembly_overlay.uniform, 0, &u_bytes);
 
         let post_bytes = build_post_uniform_bytes(
             self.linear_target,
@@ -2649,6 +2665,38 @@ impl PcbRenderer {
                 }
             }
         }
+
+        // 8. Live 3D Assembly overlays: back-to-front translucent collision volumes,
+        //    crisp collision AABB wireframes, translate/rotate gizmos & snap guides.
+        if self.assembly_overlay.trans.is_some()
+            || self
+                .assembly_overlay
+                .blocks
+                .iter()
+                .any(|b| b.lines.is_some())
+        {
+            pass.set_bind_group(0, &self.assembly_overlay.palette_bind, &[]);
+            if let Some(trans) = &self.assembly_overlay.trans {
+                pass.set_pipeline(&self.trans_tri);
+                pass.set_vertex_buffer(0, trans.buffer.slice(..));
+                pass.draw(0..trans.count, 0..1);
+            }
+            if self
+                .assembly_overlay
+                .blocks
+                .iter()
+                .any(|b| b.lines.is_some())
+            {
+                pass.set_pipeline(&self.hl_line);
+                for block in &self.assembly_overlay.blocks {
+                    let Some(lines) = &block.lines else {
+                        continue;
+                    };
+                    pass.set_vertex_buffer(0, lines.buffer.slice(..));
+                    pass.draw(0..6, 0..lines.count);
+                }
+            }
+        }
     }
 
     pub fn paint(&self, pass: &mut wgpu::RenderPass<'static>, viewport: [f32; 4]) {
@@ -2879,7 +2927,7 @@ fn update_trans_sorted(device: &wgpu::Device, dst: &mut SceneGpu, back: [f32; 3]
     if dst.trans.is_some() && dot.is_finite() && dot > 0.999 {
         return;
     }
-    let sorted = sort_back_to_front(&dst.trans_cpu, back);
+    let sorted = super::assembly_overlay::sort_translucent_back_to_front(&dst.trans_cpu, back);
     dst.trans = upload_verts(device, "pcb_trans_sorted", &sorted, TRI_SIZE);
     dst.trans_back = back;
 }

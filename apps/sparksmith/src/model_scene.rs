@@ -1989,6 +1989,514 @@ fn contact(out: &mut Vec<ShadowVertex>, corners: &[[f64; 2]], z: f64, reach: f64
     }
 }
 
+/// Physically calibrated material look for an assembly mesh part or linked mechanical shell.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssemblyPartLook {
+    pub surface: OpaqueSurface,
+    pub detail: sparksmith_solidcraft::material::Detail,
+    pub kind: BodyKind,
+    /// Opacity in `0.0..=1.0` (`< 1.0` routes into the back-to-front translucent pass).
+    pub opacity: f32,
+    pub role: &'static str,
+}
+
+/// Map an [`sparksmith_assembly::AssemblyMaterialKind`] into calibrated Studio PBR surface parameters
+/// (FFC polyamide/copper, wire-harness jacket/crimps, B2B connectors, stiffeners, gold contacts).
+pub fn assembly_material_look(
+    kind: &sparksmith_assembly::AssemblyMaterialKind,
+) -> Result<AssemblyPartLook, String> {
+    use sparksmith_assembly::AssemblyMaterialKind as M;
+    use sparksmith_solidcraft::material::Detail;
+
+    let make_surface = |rgb: [f64; 3], metallic: f64, roughness: f64, ior: f64| {
+        OpaqueSurface::new(Vec3::new(rgb[0], rgb[1], rgb[2]), metallic, roughness, ior)
+            .map_err(|e| e.to_string())
+    };
+
+    match kind {
+        M::KaptonPolyimide => Ok(AssemblyPartLook {
+            surface: make_surface([0.78, 0.45, 0.08], 0.0, 0.30, 1.55)?,
+            detail: Detail::NONE,
+            kind: BodyKind::MaskTop,
+            opacity: 1.0,
+            role: "ffc",
+        }),
+        M::CopperTrace => Ok(AssemblyPartLook {
+            surface: make_surface([0.85, 0.50, 0.28], 0.95, 0.24, 1.5)?,
+            detail: Detail::NONE,
+            kind: BodyKind::CopperTrack,
+            opacity: 1.0,
+            role: "ffc",
+        }),
+        M::GoldContact => Ok(AssemblyPartLook {
+            surface: make_surface([0.95, 0.78, 0.26], 0.98, 0.20, 1.5)?,
+            detail: Detail::NONE,
+            kind: BodyKind::PadFinish,
+            opacity: 1.0,
+            role: "b2b",
+        }),
+        M::Stiffener => Ok(AssemblyPartLook {
+            surface: make_surface([0.20, 0.22, 0.25], 0.08, 0.52, 1.5)?,
+            detail: Detail::NONE,
+            kind: BodyKind::Substrate,
+            opacity: 1.0,
+            role: "stiffener",
+        }),
+        M::WireInsulation { color } => {
+            let rgb = match color.trim().to_ascii_uppercase().as_str() {
+                "RED" => [0.78, 0.12, 0.10],
+                "BLK" | "BLACK" => [0.09, 0.09, 0.10],
+                "YEL" | "YELLOW" => [0.88, 0.74, 0.12],
+                "GRN" | "GREEN" => [0.14, 0.56, 0.22],
+                "BLU" | "BLUE" => [0.12, 0.34, 0.78],
+                "WHT" | "WHITE" => [0.90, 0.90, 0.88],
+                "ORG" | "ORANGE" => [0.88, 0.42, 0.08],
+                "VIO" | "VIOLET" | "PUR" | "PURPLE" => [0.46, 0.18, 0.68],
+                "BRN" | "BROWN" => [0.40, 0.22, 0.10],
+                "GRY" | "GRAY" | "GREY" => [0.46, 0.49, 0.53],
+                _ => [0.45, 0.48, 0.52],
+            };
+            Ok(AssemblyPartLook {
+                surface: make_surface(rgb, 0.0, 0.46, 1.48)?,
+                detail: Detail::NONE,
+                kind: BodyKind::PackageBody,
+                opacity: 1.0,
+                role: "harness",
+            })
+        }
+        M::ConnectorBody => Ok(AssemblyPartLook {
+            surface: make_surface([0.14, 0.14, 0.16], 0.0, 0.44, 1.52)?,
+            detail: Detail::NONE,
+            kind: BodyKind::PackageBody,
+            opacity: 1.0,
+            role: "b2b",
+        }),
+        M::PinMetal => Ok(AssemblyPartLook {
+            surface: make_surface([0.88, 0.86, 0.78], 0.95, 0.22, 1.5)?,
+            detail: Detail::NONE,
+            kind: BodyKind::ModelLead,
+            opacity: 1.0,
+            role: "b2b",
+        }),
+    }
+}
+
+/// Calibrated translucent shell look for linked mechanical designs, respecting
+/// `default_opacity` and Mechanical X-Ray mode.
+pub fn mechanical_shell_look(default_opacity: f32, xray: bool) -> Result<AssemblyPartLook, String> {
+    let base_opacity = if default_opacity.is_finite() {
+        default_opacity.clamp(0.05, 1.0)
+    } else {
+        0.35
+    };
+    let opacity = if xray {
+        base_opacity.min(0.24)
+    } else {
+        base_opacity
+    };
+    let surface = OpaqueSurface::new(Vec3::new(0.60, 0.68, 0.78), 0.08, 0.36, 1.5)
+        .map_err(|e| e.to_string())?;
+    Ok(AssemblyPartLook {
+        surface,
+        detail: sparksmith_solidcraft::material::Detail::NONE,
+        kind: BodyKind::ModelBody,
+        opacity,
+        role: "shell",
+    })
+}
+
+/// Convert a rigid [`sparksmith_core::geometry::Transform3`] plus an optional explode
+/// displacement vector (in assembly millimetres) into a renderer [`Place`].
+pub fn transform3_to_place(
+    t: &sparksmith_core::geometry::Transform3,
+    explode_offset_mm: [f64; 3],
+) -> Place {
+    Place([
+        [
+            t.rotation[0][0],
+            t.rotation[0][1],
+            t.rotation[0][2],
+            t.translation[0] + explode_offset_mm[0],
+        ],
+        [
+            t.rotation[1][0],
+            t.rotation[1][1],
+            t.rotation[1][2],
+            t.translation[1] + explode_offset_mm[1],
+        ],
+        [
+            t.rotation[2][0],
+            t.rotation[2][1],
+            t.rotation[2][2],
+            t.translation[2] + explode_offset_mm[2],
+        ],
+    ])
+}
+
+/// Transform a local axis-aligned bounding box `[lo, hi]` through `place`.
+pub fn transformed_aabb(lo: [f64; 3], hi: [f64; 3], place: &Place) -> ([f64; 3], [f64; 3]) {
+    let mut out_min = [f64::INFINITY; 3];
+    let mut out_max = [f64::NEG_INFINITY; 3];
+    for mask in 0..8usize {
+        let p = Vec3::new(
+            if (mask & 1) == 0 { lo[0] } else { hi[0] },
+            if (mask & 2) == 0 { lo[1] } else { hi[1] },
+            if (mask & 4) == 0 { lo[2] } else { hi[2] },
+        );
+        let q = place.point(p);
+        out_min[0] = out_min[0].min(q.x);
+        out_min[1] = out_min[1].min(q.y);
+        out_min[2] = out_min[2].min(q.z);
+        out_max[0] = out_max[0].max(q.x);
+        out_max[1] = out_max[1].max(q.y);
+        out_max[2] = out_max[2].max(q.z);
+    }
+    (out_min, out_max)
+}
+
+/// Build a closed, outward-facing 6-face box [`Mesh`] spanning `[min, max]` (mm).
+pub fn build_box_mesh(min: [f64; 3], max: [f64; 3]) -> Arc<Mesh> {
+    let [x0, y0, z0] = [min[0].min(max[0]), min[1].min(max[1]), min[2].min(max[2])];
+    let [x1, y1, z1] = [
+        min[0].max(max[0]).max(x0 + 1e-3),
+        min[1].max(max[1]).max(y0 + 1e-3),
+        min[2].max(max[2]).max(z0 + 1e-3),
+    ];
+    let faces: [([Vec3; 4], Vec3); 6] = [
+        (
+            [
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x0, y1, z1),
+            ],
+            Vec3::new(0.0, 0.0, 1.0),
+        ),
+        (
+            [
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x0, y0, z0),
+            ],
+            Vec3::new(0.0, 0.0, -1.0),
+        ),
+        (
+            [
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x1, y0, z1),
+            ],
+            Vec3::new(1.0, 0.0, 0.0),
+        ),
+        (
+            [
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x0, y0, z0),
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x0, y1, z1),
+            ],
+            Vec3::new(-1.0, 0.0, 0.0),
+        ),
+        (
+            [
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x0, y1, z1),
+                Vec3::new(x1, y1, z1),
+            ],
+            Vec3::new(0.0, 1.0, 0.0),
+        ),
+        (
+            [
+                Vec3::new(x0, y0, z0),
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x0, y0, z1),
+            ],
+            Vec3::new(0.0, -1.0, 0.0),
+        ),
+    ];
+    let mut positions = Vec::with_capacity(24);
+    let mut normals = Vec::with_capacity(24);
+    let mut triangles = Vec::with_capacity(12);
+    for (quad, n) in faces {
+        let base = positions.len() as u32;
+        for p in quad {
+            positions.push(p);
+            normals.push(n);
+        }
+        triangles.push([base, base + 1, base + 2]);
+        triangles.push([base, base + 2, base + 3]);
+    }
+    Arc::new(Mesh {
+        positions,
+        normals,
+        triangles,
+        ..Mesh::default()
+    })
+}
+
+/// Convert a pure [`sparksmith_assembly::AssemblyMeshPart`] into renderable [`Geometry`].
+pub fn assembly_part_to_geometry(
+    part: &sparksmith_assembly::AssemblyMeshPart,
+    pick_id: Option<u64>,
+    place: Option<Place>,
+) -> Result<Option<Geometry>, String> {
+    if part.is_empty() {
+        return Ok(None);
+    }
+    let look = assembly_material_look(&part.material)?;
+    let positions: Vec<Vec3> = part
+        .positions_mm
+        .iter()
+        .map(|p| Vec3::new(p[0], p[1], p[2]))
+        .collect();
+    let normals: Vec<Vec3> = if part.normals.len() == part.positions_mm.len() {
+        part.normals
+            .iter()
+            .map(|n| Vec3::new(n[0], n[1], n[2]))
+            .collect()
+    } else {
+        vec![Vec3::Z; positions.len()]
+    };
+    let mesh = Arc::new(Mesh {
+        positions,
+        normals,
+        triangles: part.triangles.clone(),
+        ..Mesh::default()
+    });
+    let b = mesh.bounds();
+    if b.is_empty() {
+        return Ok(None);
+    }
+    let lo = [b.min.x, b.min.y, b.min.z];
+    let hi = [b.max.x, b.max.y, b.max.z];
+    let (min, max) = match place {
+        Some(pl) => transformed_aabb(lo, hi, &pl),
+        None => (lo, hi),
+    };
+    Ok(Some(Geometry {
+        item: pick_id,
+        kind: look.kind,
+        layer: None,
+        dielectric: None,
+        surface: look.surface,
+        detail: look.detail,
+        mesh,
+        place,
+        volume: sparksmith_solidcraft::scene::Volume::known(part.signed_volume_mm3().abs()),
+        min,
+        max,
+    }))
+}
+
+/// Append a mesh's triangles into `scene.trans` for back-to-front translucent rendering.
+pub fn pack_translucent_mesh(
+    scene: &mut GpuScene,
+    mesh: &Mesh,
+    place: Option<Place>,
+    rgba: [u8; 4],
+) {
+    let color = scene.color(rgba);
+    let n_verts = mesh.positions.len();
+    let has_normals = mesh.normals.len() == n_verts;
+    for &[a, b, c] in &mesh.triangles {
+        let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+        if ia >= n_verts || ib >= n_verts || ic >= n_verts {
+            continue;
+        }
+        let tri_pts = [mesh.positions[ia], mesh.positions[ib], mesh.positions[ic]];
+        let tri_norms = if has_normals {
+            [mesh.normals[ia], mesh.normals[ib], mesh.normals[ic]]
+        } else {
+            let fnm = unit_direction((tri_pts[1] - tri_pts[0]).cross(tri_pts[2] - tri_pts[0]))
+                .unwrap_or(Vec3::Z);
+            [fnm; 3]
+        };
+        for (p, n) in tri_pts.into_iter().zip(tri_norms) {
+            let (wp, wn) = match place {
+                Some(pl) => (pl.point(p), pl.vector(n)),
+                None => (p, n),
+            };
+            scene.trans_tri(wp.to_f32(), wn.to_f32(), color);
+        }
+    }
+}
+
+/// One placed child PCB supplied to [`compose_assembly_scene`].
+pub struct AssemblyBoardSlice<'a> {
+    pub geometry: &'a [Geometry],
+    pub place: Place,
+    pub pick_id: u64,
+    /// When another board is isolated, dimmed boards render into the translucent pass.
+    pub dimmed: bool,
+}
+
+/// One interconnect mesh part supplied to [`compose_assembly_scene`].
+pub struct AssemblyInterconnectSlice<'a> {
+    pub part: &'a sparksmith_assembly::AssemblyMeshPart,
+    pub pick_id: u64,
+    pub place: Option<Place>,
+}
+
+/// One linked mechanical shell supplied to [`compose_assembly_scene`].
+pub struct AssemblyMechanicalSlice<'a> {
+    pub mesh: &'a Arc<Mesh>,
+    pub place: Place,
+    pub pick_id: u64,
+    pub default_opacity: f32,
+    pub xray: bool,
+}
+
+/// Compose a live multi-board 3D assembly [`ModelScene`] from pre-built per-board geometry,
+/// interconnect [`sparksmith_assembly::AssemblyMeshPart`]s, and linked mechanical shells.
+///
+/// Reuses every board's `Arc<Mesh>` and `cache` so transform-only updates (gizmo drag,
+/// explode slider, isolate toggle, X-Ray toggle) repack only instance matrices without
+/// rebuilding any native board model or re-indexing unchanged meshes.
+pub fn compose_assembly_scene(
+    boards: &[AssemblyBoardSlice<'_>],
+    interconnects: &[AssemblyInterconnectSlice<'_>],
+    mechanicals: &[AssemblyMechanicalSlice<'_>],
+    cache: &mut PackedMeshCache,
+) -> Result<ModelScene, String> {
+    let mut opaque_geometry: Vec<Geometry> = Vec::new();
+    let mut translucent_draws: Vec<(Arc<Mesh>, Option<Place>, [u8; 4])> = Vec::new();
+    let mut all_bounds = Aabb3::EMPTY;
+    let mut all_pick_geometry: Vec<Geometry> = Vec::new();
+
+    // 1. Child PCBs — keep exact `Arc<Mesh>` with composed `Place` so `PackedMeshCache`
+    // gets 100% cache hits across gizmo drags & explode scrubbing.
+    for board in boards {
+        for g in board.geometry {
+            let local_place = g.place.unwrap_or(Place::IDENTITY);
+            let combined_place = board.place.then(&local_place);
+            let local_bounds = g.mesh.bounds();
+            let (min, max) = if local_bounds.is_empty() {
+                transformed_aabb(g.min, g.max, &board.place)
+            } else {
+                transformed_aabb(
+                    [local_bounds.min.x, local_bounds.min.y, local_bounds.min.z],
+                    [local_bounds.max.x, local_bounds.max.y, local_bounds.max.z],
+                    &combined_place,
+                )
+            };
+            all_bounds.add(Vec3::new(min[0], min[1], min[2]));
+            all_bounds.add(Vec3::new(max[0], max[1], max[2]));
+
+            let mut placed = g.clone();
+            placed.item = Some(board.pick_id);
+            placed.place = Some(combined_place);
+            placed.min = min;
+            placed.max = max;
+
+            if board.dimmed {
+                let mut rgba = plain_colour(placed.surface);
+                rgba[3] = 48;
+                translucent_draws.push((Arc::clone(&placed.mesh), placed.place, rgba));
+            } else {
+                opaque_geometry.push(placed.clone());
+            }
+            all_pick_geometry.push(placed);
+        }
+    }
+
+    // 2. Interconnects (FFC polyimide/copper, wire-harness jackets/crimps, B2B connectors)
+    for ic in interconnects {
+        let Some(mut geom) = assembly_part_to_geometry(ic.part, Some(ic.pick_id), ic.place)? else {
+            continue;
+        };
+        if geom.place.is_none() {
+            geom.place = Some(Place::IDENTITY);
+        }
+        all_bounds.add(Vec3::new(geom.min[0], geom.min[1], geom.min[2]));
+        all_bounds.add(Vec3::new(geom.max[0], geom.max[1], geom.max[2]));
+        opaque_geometry.push(geom.clone());
+        all_pick_geometry.push(geom);
+    }
+
+    // 3. Linked mechanical shells (translucent back-to-front pass when opacity < 1 or X-Ray)
+    for mech in mechanicals {
+        let look = mechanical_shell_look(mech.default_opacity, mech.xray)?;
+        let local_bounds = mech.mesh.bounds();
+        if local_bounds.is_empty() {
+            continue;
+        }
+        let (min, max) = transformed_aabb(
+            [local_bounds.min.x, local_bounds.min.y, local_bounds.min.z],
+            [local_bounds.max.x, local_bounds.max.y, local_bounds.max.z],
+            &mech.place,
+        );
+        all_bounds.add(Vec3::new(min[0], min[1], min[2]));
+        all_bounds.add(Vec3::new(max[0], max[1], max[2]));
+
+        let geom = Geometry {
+            item: Some(mech.pick_id),
+            kind: look.kind,
+            layer: None,
+            dielectric: None,
+            surface: look.surface,
+            detail: look.detail,
+            mesh: Arc::clone(mech.mesh),
+            place: Some(mech.place),
+            volume: sparksmith_solidcraft::scene::Volume::known(0.0),
+            min,
+            max,
+        };
+        if look.opacity < 0.999 {
+            let mut rgba = plain_colour(look.surface);
+            rgba[3] = (look.opacity.clamp(0.05, 0.98) * 255.0).round() as u8;
+            translucent_draws.push((Arc::clone(mech.mesh), Some(mech.place), rgba));
+        } else {
+            opaque_geometry.push(geom.clone());
+        }
+        all_pick_geometry.push(geom);
+    }
+
+    let stack = Stack::none().map_err(|e| e.to_string())?;
+    let mut stats = BuildStats::default();
+    let instanced = instance_with(&opaque_geometry, &stack, cache, &mut stats)?;
+    let mut stream = palette_of(&opaque_geometry);
+    let mut pcb = PcbScene::default();
+    for group in &instanced {
+        group.shade(&mut pcb, &group.mesh);
+    }
+    for (mesh, place, rgba) in translucent_draws {
+        pack_translucent_mesh(&mut stream, &mesh, place, rgba);
+    }
+
+    let mut shadows = Shadows::default();
+    ground(&mut shadows.ground, &all_bounds);
+
+    let pick_grid = BoundsGrid::new(
+        all_pick_geometry.iter().map(|g| {
+            Some(Bounds {
+                min: [g.min[0], g.min[1]],
+                max: [g.max[0], g.max[1]],
+            })
+        }),
+        0.0,
+    );
+    cache.sweep_dead_pointers();
+
+    Ok(ModelScene {
+        instanced,
+        geometry: all_pick_geometry,
+        stream,
+        pcb,
+        copper_relief: Arc::new(CopperReliefMap::disabled()),
+        runs: Vec::new(),
+        shadows,
+        highlight: Vec::new(),
+        bounds: all_bounds,
+        stack,
+        pick_grid,
+        stats,
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -3237,6 +3745,140 @@ pub(crate) mod tests {
                 .any(|&idx| scene.geometry.get(idx).and_then(|g| g.item) == Some(target_id)),
             "pick_grid must locate via {target_id}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_material_mapping_covers_ffc_harness_b2b_and_translucent_shells()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_assembly::AssemblyMaterialKind as M;
+
+        let kapton = assembly_material_look(&M::KaptonPolyimide)?;
+        assert_eq!(kapton.role, "ffc");
+        assert!(kapton.surface.base_color().x > kapton.surface.base_color().z);
+        assert_eq!(kapton.opacity, 1.0);
+
+        let copper = assembly_material_look(&M::CopperTrace)?;
+        assert_eq!(copper.role, "ffc");
+        assert_eq!(copper.kind, BodyKind::CopperTrack);
+
+        let gold = assembly_material_look(&M::GoldContact)?;
+        assert_eq!(gold.kind, BodyKind::PadFinish);
+
+        let stiffener = assembly_material_look(&M::Stiffener)?;
+        assert_eq!(stiffener.role, "stiffener");
+
+        let red = assembly_material_look(&M::WireInsulation {
+            color: "RED".into(),
+        })?;
+        let blu = assembly_material_look(&M::WireInsulation {
+            color: "BLU".into(),
+        })?;
+        assert_eq!(red.role, "harness");
+        assert!(red.surface.base_color().x > blu.surface.base_color().x);
+        assert!(blu.surface.base_color().z > red.surface.base_color().z);
+
+        let conn = assembly_material_look(&M::ConnectorBody)?;
+        assert_eq!(conn.role, "b2b");
+        let pin = assembly_material_look(&M::PinMetal)?;
+        assert_eq!(pin.kind, BodyKind::ModelLead);
+
+        let normal_shell = mechanical_shell_look(0.60, false)?;
+        assert!((normal_shell.opacity - 0.60).abs() < 1e-5);
+        let xray_shell = mechanical_shell_look(0.60, true)?;
+        assert!(xray_shell.opacity <= 0.25);
+        Ok(())
+    }
+
+    #[test]
+    fn compose_assembly_scene_reuses_cached_meshes_on_transform_repack_and_emits_translucent_shells()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let board_mesh = build_box_mesh([0.0, 0.0, 0.0], [30.0, 20.0, 1.6]);
+        let board_geom = vec![Geometry {
+            item: Some(1),
+            kind: BodyKind::Substrate,
+            layer: None,
+            dielectric: None,
+            surface: OpaqueSurface::new(Vec3::new(0.1, 0.4, 0.2), 0.0, 0.4, 1.5)?,
+            detail: sparksmith_solidcraft::material::Detail::NONE,
+            mesh: Arc::clone(&board_mesh),
+            place: None,
+            volume: sparksmith_solidcraft::scene::Volume::known(960.0),
+            min: [0.0, 0.0, 0.0],
+            max: [30.0, 20.0, 1.6],
+        }];
+        let ffc_part = sparksmith_assembly::AssemblyMeshPart {
+            name: "ffc1_polyimide".into(),
+            material: sparksmith_assembly::AssemblyMaterialKind::KaptonPolyimide,
+            positions_mm: vec![
+                [0.0, 0.0, 2.0],
+                [10.0, 0.0, 2.0],
+                [10.0, 5.0, 2.0],
+                [0.0, 5.0, 2.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        let shell_mesh = build_box_mesh([-2.0, -2.0, -2.0], [32.0, 22.0, 12.0]);
+
+        let mut cache = PackedMeshCache::default();
+        let first = compose_assembly_scene(
+            &[AssemblyBoardSlice {
+                geometry: &board_geom,
+                place: Place::IDENTITY,
+                pick_id: 100,
+                dimmed: false,
+            }],
+            &[AssemblyInterconnectSlice {
+                part: &ffc_part,
+                pick_id: 200,
+                place: None,
+            }],
+            &[AssemblyMechanicalSlice {
+                mesh: &shell_mesh,
+                place: Place::IDENTITY,
+                pick_id: 300,
+                default_opacity: 0.35,
+                xray: true,
+            }],
+            &mut cache,
+        )?;
+        assert!(!first.instanced.is_empty());
+        assert!(
+            !first.stream.trans.is_empty(),
+            "translucent mechanical shell must emit back-to-front translucent triangles"
+        );
+        assert!(first.bounds.max.z >= 11.9);
+
+        // Second repack with moved board (gizmo drag / explode): zero mesh re-indexing!
+        let moved = compose_assembly_scene(
+            &[AssemblyBoardSlice {
+                geometry: &board_geom,
+                place: Place::translation([15.0, 0.0, 10.0]),
+                pick_id: 100,
+                dimmed: false,
+            }],
+            &[AssemblyInterconnectSlice {
+                part: &ffc_part,
+                pick_id: 200,
+                place: None,
+            }],
+            &[AssemblyMechanicalSlice {
+                mesh: &shell_mesh,
+                place: Place::IDENTITY,
+                pick_id: 300,
+                default_opacity: 0.35,
+                xray: true,
+            }],
+            &mut cache,
+        )?;
+        assert!(
+            moved.stats.meshes_reused >= 1,
+            "transform-only repack must reuse cached board mesh"
+        );
+        assert!(moved.bounds.max.x >= 44.9);
         Ok(())
     }
 }

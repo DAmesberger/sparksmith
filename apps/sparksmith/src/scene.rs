@@ -31,6 +31,82 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
+/// Cache key identifying one exact board revision in a multi-board assembly.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoardCacheKey {
+    pub board_slug: String,
+    pub revision_hash: String,
+}
+
+/// Identifies a selectable 3D member inside the live Assembly Viewport.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AssemblyMemberRef {
+    Board(String),
+    Interconnect(String),
+    Mechanical(String),
+}
+
+impl AssemblyMemberRef {
+    /// Canonical Hub / glTF 2.0 node key (`pcb__<id>`, `ic__<id>`, `mech__<id>`).
+    pub fn node_key(&self) -> String {
+        match self {
+            Self::Board(id) => format!("pcb__{id}"),
+            Self::Interconnect(id) => format!("ic__{id}"),
+            Self::Mechanical(id) => format!("mech__{id}"),
+        }
+    }
+}
+
+/// One child PCB participating in a live 3D multi-board assembly render.
+#[derive(Clone, Debug)]
+pub struct AssemblyBoardInput {
+    pub id: String,
+    pub board_slug: String,
+    pub revision_hash: String,
+    pub project: Arc<Project>,
+    pub transform: sparksmith_core::geometry::Transform3,
+    pub explode_axis: [f64; 3],
+    pub explode_distance_mm: f64,
+}
+
+/// One linked mechanical shell participating in a live 3D assembly render.
+#[derive(Clone, Debug)]
+pub struct AssemblyMechanicalInput {
+    pub id: String,
+    pub transform: sparksmith_core::geometry::Transform3,
+    pub default_opacity: f32,
+    pub inner_bounds_mm: Option<([f64; 3], [f64; 3])>,
+    pub explode_axis: [f64; 3],
+    pub explode_distance_mm: f64,
+    pub mesh: Option<Arc<sparksmith_solidcraft::geom::Mesh>>,
+}
+
+/// Display-only options for the live 3D Assembly Viewport (transform-only repack; zero board rebuild).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AssemblyDisplayOptions {
+    pub explode_fraction: f32,
+    pub mechanical_xray: bool,
+    pub isolated_board: Option<String>,
+}
+
+/// Complete scene request for [`Job::Assembly`].
+#[derive(Clone, Debug)]
+pub struct AssemblySceneInput {
+    pub fingerprint: u64,
+    pub boards: Vec<AssemblyBoardInput>,
+    pub interconnects: Vec<(String, sparksmith_assembly::AssemblyMeshPart)>,
+    pub mechanicals: Vec<AssemblyMechanicalInput>,
+    pub display: AssemblyDisplayOptions,
+}
+
+/// Diagnostics from the last multi-board assembly build on the worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AssemblyBuildStats {
+    pub boards_rebuilt: usize,
+    pub boards_reused: usize,
+    pub transform_only_repack: bool,
+}
+
 /// What a model was built from. Projects compare by shared identity, so a
 /// draft-only edit never rebuilds the board model.
 #[derive(Clone, Debug)]
@@ -38,6 +114,8 @@ pub enum ModelKey {
     Project(Arc<Project>),
     /// A package envelope preview, keyed by its content.
     Package(Vec<u8>),
+    /// A live multi-board 3D assembly snapshot, keyed by its deterministic fingerprint.
+    Assembly(u64),
 }
 
 impl PartialEq for ModelKey {
@@ -45,6 +123,7 @@ impl PartialEq for ModelKey {
         match (self, other) {
             (Self::Project(a), Self::Project(b)) => Arc::ptr_eq(a, b),
             (Self::Package(a), Self::Package(b)) => a == b,
+            (Self::Assembly(a), Self::Assembly(b)) => a == b,
             _ => false,
         }
     }
@@ -54,8 +133,13 @@ impl ModelKey {
     pub fn package(package: &PackageDefinition) -> Option<Self> {
         serde_json::to_vec(package).ok().map(Self::Package)
     }
-    fn is_package(&self) -> bool {
-        matches!(self, Self::Package(_))
+
+    fn kind_slot(&self) -> usize {
+        match self {
+            Self::Project(_) => 0,
+            Self::Package(_) => 1,
+            Self::Assembly(_) => 2,
+        }
     }
 }
 
@@ -108,6 +192,8 @@ enum Job {
     /// replaces it.
     Project(u64, Arc<Project>, Arc<AtomicBool>),
     Package(u64, Box<PackageDefinition>, Option<Box<LibraryAsset>>),
+    /// A live multi-board 3D assembly, reusing per-board `KeptBoard` caches.
+    Assembly(u64, Box<AssemblySceneInput>, Arc<AtomicBool>),
     /// A build that panics, as a dependency's bug would.
     #[cfg(test)]
     Panic(u64),
@@ -116,7 +202,9 @@ enum Job {
 impl Job {
     fn ticket(&self) -> u64 {
         match self {
-            Self::Project(ticket, ..) | Self::Package(ticket, ..) => *ticket,
+            Self::Project(ticket, ..) | Self::Package(ticket, ..) | Self::Assembly(ticket, ..) => {
+                *ticket
+            }
             #[cfg(test)]
             Self::Panic(ticket) => *ticket,
         }
@@ -135,6 +223,17 @@ type BuiltGeometry = Result<
 
 type BoardModel = sparksmith_solidcraft::project::NativeModel;
 
+/// Per-board cached native model and packed GPU cache for live multi-board assemblies,
+/// keyed by `(board_slug, board_revision_hash)` so transform-only updates (gizmo drag,
+/// explode slider, X-Ray, isolate) rebuild ZERO board geometry.
+pub(crate) struct KeptBoard {
+    pub(crate) model: BoardModel,
+    pub(crate) decals: Vec<sparksmith_solidcraft::scene::Geometry>,
+    #[allow(dead_code)]
+    pub(crate) stack: Stack,
+    pub(crate) packed: model_scene::PackedMeshCache,
+}
+
 /// What the worker keeps between builds.
 #[derive(Default)]
 struct Kept {
@@ -146,6 +245,11 @@ struct Kept {
     /// Persistent GPU-ready mesh, chunk, and instance buffer cache reused
     /// across edits so unchanged bodies keep stable `InstancedMesh::key`s.
     packed: model_scene::PackedMeshCache,
+    /// Per-board native model + mesh cache for `Job::Assembly`, keyed by
+    /// `(board_slug, board_revision_hash)`.
+    assembly_boards: std::collections::HashMap<BoardCacheKey, KeptBoard>,
+    /// Shared GPU mesh/instance buffer cache across composed assembly frames.
+    assembly_packed: model_scene::PackedMeshCache,
 }
 
 /// How the worker made a board model, for `SPARKSMITH_TIMINGS`.
@@ -241,14 +345,207 @@ fn build(job: Job, kept: &mut Kept) -> (u64, BuiltGeometry) {
             };
             (ticket, built.map_err(|e| e.to_string()))
         }
+        Job::Assembly(ticket, ..) => {
+            // Handled directly by `build_assembly` in the worker loop.
+            (
+                ticket,
+                Err("assembly jobs build via build_assembly".to_owned()),
+            )
+        }
         #[cfg(test)]
         Job::Panic(_) => std::panic::resume_unwind(Box::new("a build panicked")),
     }
 }
 
+type BuiltAssembly = (
+    ModelScene,
+    Vec<(u64, AssemblyMemberRef)>,
+    AssemblyBuildStats,
+);
+
+/// Build or transform-only repack a live multi-board 3D assembly using `kept.assembly_boards`.
+fn build_assembly(
+    input: &AssemblySceneInput,
+    cancel: Option<Arc<AtomicBool>>,
+    kept: &mut Kept,
+) -> Result<BuiltAssembly, String> {
+    let mut stats = AssemblyBuildStats::default();
+    let mut active_keys: Vec<BoardCacheKey> = Vec::with_capacity(input.boards.len());
+
+    // 1. Ensure each board revision is present in `kept.assembly_boards` (cache hit skips build_flat).
+    for board in &input.boards {
+        let key = BoardCacheKey {
+            board_slug: board.board_slug.clone(),
+            revision_hash: board.revision_hash.clone(),
+        };
+        if kept.assembly_boards.contains_key(&key) {
+            stats.boards_reused += 1;
+        } else {
+            let model = sparksmith_solidcraft::project::build_flat(
+                &board.project,
+                &kept.sources,
+                cancel.clone(),
+                Flat::Meshed,
+            )
+            .map_err(|e| format!("Board '{}' 3D build failed: {e}", board.id))?;
+            let decals = kept
+                .markings
+                .decals(&board.project, &model.geometry, &model.sources);
+            let stack = Stack::of(&board.project.stackup, board.project.fabrication.pad_finish)
+                .map_err(|e| format!("Board '{}' stackup error: {e}", board.id))?;
+            kept.assembly_boards.insert(
+                key.clone(),
+                KeptBoard {
+                    model,
+                    decals,
+                    stack,
+                    packed: model_scene::PackedMeshCache::default(),
+                },
+            );
+            stats.boards_rebuilt += 1;
+        }
+        active_keys.push(key);
+    }
+
+    // Retain only active revisions plus up to 8 recent entries to keep memory bounded.
+    if kept.assembly_boards.len() > active_keys.len().saturating_add(8) {
+        let active_set: std::collections::HashSet<&BoardCacheKey> = active_keys.iter().collect();
+        kept.assembly_boards.retain(|k, _| active_set.contains(k));
+    }
+    stats.transform_only_repack = stats.boards_rebuilt == 0 && stats.boards_reused > 0;
+
+    let explode = f64::from(input.display.explode_fraction.clamp(0.0, 1.0));
+    let mut pick_map: Vec<(u64, AssemblyMemberRef)> = Vec::new();
+    let mut next_pick: u64 = 10_000;
+
+    // Combine cached board geometry + decals per board without cloning underlying `Arc<Mesh>` data.
+    let mut per_board_geoms: Vec<(
+        Vec<sparksmith_solidcraft::scene::Geometry>,
+        sparksmith_solidcraft::scene::Place,
+        u64,
+        bool,
+    )> = Vec::with_capacity(input.boards.len());
+    for (board, key) in input.boards.iter().zip(&active_keys) {
+        let Some(cached) = kept.assembly_boards.get(key) else {
+            continue;
+        };
+        let pick_id = next_pick;
+        next_pick = next_pick.saturating_add(1);
+        pick_map.push((pick_id, AssemblyMemberRef::Board(board.id.clone())));
+
+        let explode_offset = [
+            board.explode_axis[0] * board.explode_distance_mm * explode,
+            board.explode_axis[1] * board.explode_distance_mm * explode,
+            board.explode_axis[2] * board.explode_distance_mm * explode,
+        ];
+        let place = model_scene::transform3_to_place(&board.transform, explode_offset);
+        let dimmed = input
+            .display
+            .isolated_board
+            .as_deref()
+            .is_some_and(|iso| iso != board.id);
+        let mut combined = Vec::with_capacity(cached.model.geometry.len() + cached.decals.len());
+        combined.extend(cached.model.geometry.iter().cloned());
+        combined.extend(cached.decals.iter().cloned());
+        per_board_geoms.push((combined, place, pick_id, dimmed));
+    }
+
+    let board_slices: Vec<model_scene::AssemblyBoardSlice<'_>> = per_board_geoms
+        .iter()
+        .map(
+            |(geom, place, pick_id, dimmed)| model_scene::AssemblyBoardSlice {
+                geometry: geom.as_slice(),
+                place: *place,
+                pick_id: *pick_id,
+                dimmed: *dimmed,
+            },
+        )
+        .collect();
+
+    // Interconnects
+    let mut ic_slices: Vec<model_scene::AssemblyInterconnectSlice<'_>> =
+        Vec::with_capacity(input.interconnects.len());
+    let mut ic_pick_by_id: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    for (ic_id, part) in &input.interconnects {
+        let pick_id = *ic_pick_by_id.entry(ic_id.as_str()).or_insert_with(|| {
+            let p = next_pick;
+            next_pick = next_pick.saturating_add(1);
+            pick_map.push((p, AssemblyMemberRef::Interconnect(ic_id.clone())));
+            p
+        });
+        ic_slices.push(model_scene::AssemblyInterconnectSlice {
+            part,
+            pick_id,
+            place: None,
+        });
+    }
+
+    // Linked mechanical shells (explicit mesh or synthesized shell box from `inner_bounds_mm`)
+    let mut mech_meshes: Vec<(
+        Arc<sparksmith_solidcraft::geom::Mesh>,
+        sparksmith_solidcraft::scene::Place,
+        u64,
+        f32,
+    )> = Vec::with_capacity(input.mechanicals.len());
+    for mech in &input.mechanicals {
+        let mesh = if let Some(explicit) = &mech.mesh {
+            Arc::clone(explicit)
+        } else if let Some((lo, hi)) = mech.inner_bounds_mm {
+            model_scene::build_box_mesh(lo, hi)
+        } else {
+            continue;
+        };
+        let pick_id = next_pick;
+        next_pick = next_pick.saturating_add(1);
+        pick_map.push((pick_id, AssemblyMemberRef::Mechanical(mech.id.clone())));
+        let explode_offset = [
+            mech.explode_axis[0] * mech.explode_distance_mm * explode,
+            mech.explode_axis[1] * mech.explode_distance_mm * explode,
+            mech.explode_axis[2] * mech.explode_distance_mm * explode,
+        ];
+        let place = model_scene::transform3_to_place(&mech.transform, explode_offset);
+        mech_meshes.push((mesh, place, pick_id, mech.default_opacity));
+    }
+    let mech_slices: Vec<model_scene::AssemblyMechanicalSlice<'_>> = mech_meshes
+        .iter()
+        .map(
+            |(mesh, place, pick_id, default_opacity)| model_scene::AssemblyMechanicalSlice {
+                mesh,
+                place: *place,
+                pick_id: *pick_id,
+                default_opacity: *default_opacity,
+                xray: input.display.mechanical_xray,
+            },
+        )
+        .collect();
+
+    // Reuse per-board packed cache when single-board or shared `assembly_packed` across frames.
+    if let Some(first_key) = active_keys.first()
+        && active_keys.len() == 1
+        && let Some(kb) = kept.assembly_boards.get_mut(first_key)
+    {
+        let scene = model_scene::compose_assembly_scene(
+            &board_slices,
+            &ic_slices,
+            &mech_slices,
+            &mut kb.packed,
+        )?;
+        return Ok((scene, pick_map, stats));
+    }
+    let scene = model_scene::compose_assembly_scene(
+        &board_slices,
+        &ic_slices,
+        &mech_slices,
+        &mut kept.assembly_packed,
+    )?;
+    Ok((scene, pick_map, stats))
+}
+
 struct Built {
     ticket: u64,
     result: Result<(ModelScene, Vec<Source>), String>,
+    assembly_picks: Vec<(u64, AssemblyMemberRef)>,
+    assembly_stats: AssemblyBuildStats,
 }
 
 /// One background thread building native models. Only the newest queued
@@ -281,10 +578,26 @@ impl Worker {
                 }
                 let ticket = job.ticket();
                 let board = matches!(job, Job::Project(..));
+                let assembly = matches!(job, Job::Assembly(..));
                 // A build that panics (a bug in a dependency) fails its
                 // request; the worker goes on with the next one, from no
                 // kept model, so the view never waits on a dead worker.
                 let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if assembly {
+                        let started = std::time::Instant::now();
+                        let Job::Assembly(_, input, cancel) = job else {
+                            return None;
+                        };
+                        let built = build_assembly(&input, Some(cancel), &mut kept);
+                        return Some(match built {
+                            Ok((scene, picks, stats)) => {
+                                (Ok((scene, Vec::new())), picks, stats, started)
+                            }
+                            Err(err) => {
+                                (Err(err), Vec::new(), AssemblyBuildStats::default(), started)
+                            }
+                        });
+                    }
                     let (_, result) = build(job, &mut kept);
                     // A board's next model is made in a fraction of the
                     // time packing this one takes: once a newer request
@@ -306,15 +619,17 @@ impl Worker {
                         };
                         scene.map(|scene| (scene, sources))
                     });
-                    Some((result, started))
+                    Some((result, Vec::new(), AssemblyBuildStats::default(), started))
                 }));
-                let (result, started) = match made {
+                let (result, assembly_picks, assembly_stats, started) = match made {
                     Ok(Some(made)) => made,
                     Ok(None) => continue,
                     Err(_) => {
                         kept = Kept::default();
                         (
                             Err("The 3D model could not be built (internal error)".to_owned()),
+                            Vec::new(),
+                            AssemblyBuildStats::default(),
                             std::time::Instant::now(),
                         )
                     }
@@ -325,7 +640,15 @@ impl Worker {
                         started.elapsed().as_secs_f64()
                     );
                 }
-                if results.send(Built { ticket, result }).is_err() {
+                if results
+                    .send(Built {
+                        ticket,
+                        result,
+                        assembly_picks,
+                        assembly_stats,
+                    })
+                    .is_err()
+                {
                     break;
                 }
                 ctx.request_repaint();
@@ -372,12 +695,12 @@ pub enum Display {
     Current,
 }
 
-/// A project model is never shown for a package request or the other way
+/// A project model is never shown for a package or assembly request or the other way
 /// round; a shown model of the right kind stays up while a newer one builds.
 pub fn display(shown: Option<&ModelKey>, requested: &ModelKey, ready: bool) -> Display {
     match shown {
         Some(shown) if shown == requested && ready => Display::Current,
-        Some(shown) if shown.is_package() == requested.is_package() => Display::Stale,
+        Some(shown) if shown.kind_slot() == requested.kind_slot() => Display::Stale,
         _ => Display::Blank,
     }
 }
@@ -445,10 +768,13 @@ pub struct SceneController {
     /// The request whose model is shown.
     shown_ticket: u64,
     sources: Vec<Source>,
+    /// Mapping from pick IDs in the active live Assembly 3D scene to member refs.
+    assembly_picks: Vec<(u64, AssemblyMemberRef)>,
+    assembly_stats: AssemblyBuildStats,
     status: Status,
-    /// The camera each kind of model (board, package) was last seen with,
+    /// The camera each kind of model (board=0, package=1, assembly=2) was last seen with,
     /// so switching workspaces keeps each view's framing.
-    cameras: [Option<sparksmith_solidcraft::viewport::Camera>; 2],
+    cameras: [Option<sparksmith_solidcraft::viewport::Camera>; 3],
     /// Another document was opened: its first board model is framed.
     fit_board: bool,
     /// The component whose package the Part view shows; another one's
@@ -456,6 +782,7 @@ pub struct SceneController {
     /// previous component's camera.
     package_subject: Option<sparksmith_core::DefinitionId>,
     fit_package: bool,
+    fit_assembly: bool,
     /// Results taken from the worker, current or dropped.
     #[cfg(test)]
     received: u64,
@@ -474,11 +801,14 @@ impl SceneController {
             shown: None,
             shown_ticket: 0,
             sources: vec![],
+            assembly_picks: Vec::new(),
+            assembly_stats: AssemblyBuildStats::default(),
             status: Status::Idle,
-            cameras: [None; 2],
+            cameras: [None; 3],
             fit_board: false,
             package_subject: None,
             fit_package: false,
+            fit_assembly: true,
             #[cfg(test)]
             received: 0,
         }
@@ -494,7 +824,9 @@ impl SceneController {
     /// until the opened project's own model arrives.
     pub fn document_opened(&mut self) {
         self.cameras[0] = None;
+        self.cameras[2] = None;
         self.fit_board = true;
+        self.fit_assembly = true;
         if let Some(cancel) = self.cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -509,6 +841,7 @@ impl SceneController {
         self.sent.clear();
         self.shown = None;
         self.sources.clear();
+        self.assembly_picks.clear();
         self.prefetch = Prefetch::default();
     }
 
@@ -571,7 +904,7 @@ impl SceneController {
                     return;
                 }
             },
-            (ModelKey::Package(_), None) => return,
+            (ModelKey::Package(_), None) | (ModelKey::Assembly(_), _) => return,
         };
         match self.worker.sender.send(job) {
             Ok(()) => {
@@ -585,6 +918,77 @@ impl SceneController {
             }
             Err(error) => self.status = Status::Failed(error.to_string()),
         }
+    }
+
+    /// Ask for a live multi-board 3D assembly model unless its fingerprint is already
+    /// requested. Camera orbit/pan/zoom leaves the fingerprint unchanged and triggers
+    /// ZERO geometry rebuilds; gizmo drags & explode changes reuse `KeptBoard` caches.
+    pub fn request_assembly(&mut self, input: AssemblySceneInput) {
+        let key = ModelKey::Assembly(input.fingerprint);
+        if self.key.as_ref() == Some(&key) {
+            return;
+        }
+        let Some(ticket) = self.ticket.checked_add(1) else {
+            self.status = Status::Failed("model request identity exhausted".into());
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = Job::Assembly(ticket, Box::new(input), Arc::clone(&cancel));
+        match self.worker.sender.send(job) {
+            Ok(()) => {
+                if let Some(previous) = self.cancel.replace(cancel) {
+                    previous.store(true, Ordering::Relaxed);
+                }
+                self.ticket = ticket;
+                self.sent.push((ticket, key.clone()));
+                self.key = Some(key);
+                self.status = Status::Building;
+            }
+            Err(error) => self.status = Status::Failed(error.to_string()),
+        }
+    }
+
+    /// Resolve a 3D viewport pick ID in the active live Assembly scene to its member.
+    pub fn assembly_member(&self, pick_id: u64) -> Option<&AssemblyMemberRef> {
+        self.assembly_picks
+            .iter()
+            .find(|(id, _)| *id == pick_id)
+            .map(|(_, member)| member)
+    }
+
+    /// Pick IDs belonging to `member` in the active live Assembly scene.
+    pub fn assembly_pick_ids_for(&self, member: &AssemblyMemberRef) -> Vec<u64> {
+        self.assembly_picks
+            .iter()
+            .filter(|(_, m)| m == member)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Highlight one selected member in the live Assembly 3D scene without rebuilding geometry.
+    pub fn highlight_assembly_member(&mut self, selected: Option<&AssemblyMemberRef>) {
+        let ids = selected
+            .map(|m| self.assembly_pick_ids_for(m))
+            .unwrap_or_default();
+        self.viewport
+            .highlight_selected_grouped(ids.clone(), ids, Vec::new());
+        self.viewport.set_focus(Vec::new());
+    }
+
+    /// Center the 3D camera on `at_mm` without triggering any geometry rebuild.
+    pub fn focus_assembly_point(&mut self, at_mm: [f64; 3]) {
+        let mut cam = self.viewport.camera();
+        cam.target = sparksmith_solidcraft::geom::Vec3::new(at_mm[0], at_mm[1], at_mm[2]);
+        if !cam.distance.is_finite() || cam.distance > 90.0 {
+            cam.distance = 45.0;
+        }
+        self.viewport.set_camera(cam);
+    }
+
+    /// Build/reuse diagnostics from the most recent completed assembly job.
+    #[cfg(test)]
+    pub fn assembly_stats(&self) -> AssemblyBuildStats {
+        self.assembly_stats
     }
 
     /// Prepare the board's model in the background while it is edited in
@@ -624,7 +1028,7 @@ impl SceneController {
                 Some((ticket, key)) if ticket == built.ticket => key,
                 _ => continue,
             };
-            let kind = |k: &ModelKey| k.is_package();
+            let kind = |k: &ModelKey| k.kind_slot();
             let earlier = !current
                 && built.ticket > self.shown_ticket
                 && self.key.as_ref().map(kind) == Some(kind(&key));
@@ -633,34 +1037,47 @@ impl SceneController {
             }
             match built.result {
                 Ok((scene, sources)) => {
-                    let was = self.shown.as_ref().map(ModelKey::is_package);
+                    let was = self.shown.as_ref().map(ModelKey::kind_slot);
                     let now = Some(kind(&key));
                     let empty = scene.bounds.is_empty();
                     self.viewport.set_model(scene);
-                    if self.fit_board && now == Some(false) {
-                        if was == Some(true) {
-                            self.cameras[1] = Some(self.viewport.camera());
+                    if self.fit_board && now == Some(0) {
+                        if let Some(was_slot) = was
+                            && was_slot != 0
+                        {
+                            self.cameras[was_slot] = Some(self.viewport.camera());
                         }
                         self.fit_board = false;
                         self.viewport.fit();
-                    } else if self.fit_package && now == Some(true) {
-                        if was == Some(false) {
-                            self.cameras[0] = Some(self.viewport.camera());
+                    } else if self.fit_package && now == Some(1) {
+                        if let Some(was_slot) = was
+                            && was_slot != 1
+                        {
+                            self.cameras[was_slot] = Some(self.viewport.camera());
                         }
                         // A model with nothing to frame waits for the next.
                         self.fit_package = empty;
                         self.viewport.fit();
-                    } else if was != now {
-                        let slot = |package: bool| usize::from(package);
-                        if let Some(was) = was {
-                            self.cameras[slot(was)] = Some(self.viewport.camera());
+                    } else if self.fit_assembly && now == Some(2) {
+                        if let Some(was_slot) = was
+                            && was_slot != 2
+                        {
+                            self.cameras[was_slot] = Some(self.viewport.camera());
                         }
-                        match now.and_then(|now| self.cameras[slot(now)]) {
+                        self.fit_assembly = empty;
+                        self.viewport.fit();
+                    } else if was != now {
+                        if let Some(was_slot) = was {
+                            self.cameras[was_slot] = Some(self.viewport.camera());
+                        }
+                        match now.and_then(|slot| self.cameras[slot]) {
                             Some(camera) => self.viewport.set_camera(camera),
                             None => self.viewport.fit(),
                         }
                     }
                     self.sources = sources;
+                    self.assembly_picks = built.assembly_picks;
+                    self.assembly_stats = built.assembly_stats;
                     self.shown = Some(key);
                     self.shown_ticket = built.ticket;
                     if current {
@@ -1124,6 +1541,8 @@ mod tests {
             Ok(Built {
                 ticket: 0,
                 result: Ok((model_scene::build(geometry, &stack)?, sources)),
+                assembly_picks: Vec::new(),
+                assembly_stats: AssemblyBuildStats::default(),
             })
         };
         let key = |project: &Arc<Project>| ModelKey::Project(Arc::clone(project));
@@ -1544,6 +1963,109 @@ mod open_tests {
                 assert_eq!(can, 3, "the module's board, can and antenna");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_kept_board_cache_reuses_boards_on_transform_repack_and_rebuilds_only_changed()
+    -> Fallible<()> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let p_main = Arc::new(Engine::demo()?.project().clone());
+        let p_daughter = Arc::new(Engine::demo()?.project().clone());
+
+        let mut kept = Kept::default();
+        let make_input =
+            |fp: u64, dz: f64, rev_daughter: &str, explode: f32, xray: bool| AssemblySceneInput {
+                fingerprint: fp,
+                boards: vec![
+                    AssemblyBoardInput {
+                        id: "main".into(),
+                        board_slug: "main".into(),
+                        revision_hash: "rev-main-1".into(),
+                        project: Arc::clone(&p_main),
+                        transform: sparksmith_core::geometry::Transform3::IDENTITY,
+                        explode_axis: [0.0, 0.0, 1.0],
+                        explode_distance_mm: 0.0,
+                    },
+                    AssemblyBoardInput {
+                        id: "daughter".into(),
+                        board_slug: "daughter".into(),
+                        revision_hash: rev_daughter.into(),
+                        project: Arc::clone(&p_daughter),
+                        transform: sparksmith_core::geometry::Transform3 {
+                            rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                            translation: [0.0, 0.0, dz],
+                        },
+                        explode_axis: [0.0, 0.0, 1.0],
+                        explode_distance_mm: 20.0,
+                    },
+                ],
+                interconnects: Vec::new(),
+                mechanicals: vec![AssemblyMechanicalInput {
+                    id: "case".into(),
+                    transform: sparksmith_core::geometry::Transform3::IDENTITY,
+                    default_opacity: 0.4,
+                    inner_bounds_mm: Some(([-5.0, -5.0, -5.0], [80.0, 60.0, 30.0])),
+                    explode_axis: [0.0, 0.0, 1.0],
+                    explode_distance_mm: 35.0,
+                    mesh: None,
+                }],
+                display: AssemblyDisplayOptions {
+                    explode_fraction: explode,
+                    mechanical_xray: xray,
+                    isolated_board: None,
+                },
+            };
+
+        // 1. Cold build: both boards built and cached.
+        let (scene1, picks1, stats1) =
+            build_assembly(&make_input(1, 10.0, "rev-d-1", 0.0, false), None, &mut kept)?;
+        assert_eq!(stats1.boards_rebuilt, 2);
+        assert_eq!(stats1.boards_reused, 0);
+        assert!(!stats1.transform_only_repack);
+        assert!(!scene1.stream.trans.is_empty(), "translucent shell present");
+        assert!(
+            picks1
+                .iter()
+                .any(|(_, m)| *m == AssemblyMemberRef::Board("main".into()))
+        );
+        assert!(
+            picks1
+                .iter()
+                .any(|(_, m)| *m == AssemblyMemberRef::Mechanical("case".into()))
+        );
+
+        // 2. Gizmo drag + explode slider + X-Ray: ZERO board rebuilds (transform-only repack).
+        let (scene2, _, stats2) =
+            build_assembly(&make_input(2, 14.5, "rev-d-1", 0.5, true), None, &mut kept)?;
+        assert_eq!(stats2.boards_rebuilt, 0);
+        assert_eq!(stats2.boards_reused, 2);
+        assert!(stats2.transform_only_repack);
+        assert!(scene2.bounds.max.z > scene1.bounds.max.z);
+
+        // 3. Daughter board revision hash changes: ONLY daughter rebuilds; main stays cached.
+        let (_, _, stats3) =
+            build_assembly(&make_input(3, 14.5, "rev-d-2", 0.5, true), None, &mut kept)?;
+        assert_eq!(stats3.boards_rebuilt, 1);
+        assert_eq!(stats3.boards_reused, 1);
+        assert!(!stats3.transform_only_repack);
+
+        // 4. Camera move with identical fingerprint triggers ZERO worker requests.
+        let mut ctrl = SceneController::new(
+            egui::Context::default(),
+            crate::viewport::Viewport::detached(),
+        );
+        let inp = make_input(42, 10.0, "rev-d-1", 0.0, false);
+        ctrl.request_assembly(inp.clone());
+        let first_req = ctrl.requests();
+        ctrl.focus_assembly_point([10.0, 20.0, 5.0]);
+        ctrl.request_assembly(inp);
+        assert_eq!(
+            ctrl.requests(),
+            first_req,
+            "camera orbit/focus must not trigger assembly geometry rebuild"
+        );
+        assert_eq!(ctrl.assembly_stats().boards_rebuilt, 0);
         Ok(())
     }
 }

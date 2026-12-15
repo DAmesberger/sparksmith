@@ -8,11 +8,17 @@
 //!   the Org & Project UI stays completely hidden when offline or unsigned-in.
 use crate::hub_review::{HubError, HubTransport};
 use crate::model::keys::Secret;
+use sparksmith_hub_contract::hash::bytes_hash;
+use sparksmith_hub_contract::ids::ContentHash;
 use sparksmith_hub_contract::project::ProjectRef;
 use sparksmith_hub_contract::review::WorkspaceRole;
 use sparksmith_hub_contract::route::Route;
 
-pub use sparksmith_hub_contract::assembly::BoardSubstrateKind;
+pub use sparksmith_hub_contract::assembly::{
+    AssemblyBlobReceipt, AssemblyListReply, AssemblyPin, AssemblyRev, AssemblySnapshotReply,
+    AssemblySummary, BoardSubstrateKind, CreateAssemblyRequest, MechanicalFormat, ic_node_key,
+    mech_node_key, pcb_node_key,
+};
 pub use sparksmith_hub_contract::ids::BoardSlug;
 pub use sparksmith_hub_contract::org::{
     CreateOrgRequest, InviteMemberRequest, MemberReply, MemberRow, OrgDetailReply, OrgPolicy,
@@ -287,6 +293,104 @@ impl HubOrgClient {
         String::from_utf8(raw)
             .map_err(|e| HubError::Http(format!("project BOM CSV is not valid UTF-8: {e}")))
     }
+
+    // --- Holistic 3D Assemblies & CAS Blobs (1.12–1.15) ---
+
+    /// `PUT /v1/projects/{pub}/{proj}/assemblies/blobs/{sha256}` (`Editor+`).
+    /// Verifies that `bytes` matches `sha256` locally before uploading to CAS.
+    pub fn upload_assembly_blob(
+        &self,
+        project: &ProjectRef,
+        sha256: &ContentHash,
+        bytes: &[u8],
+        content_type: &str,
+    ) -> Result<AssemblyBlobReceipt, HubError> {
+        if bytes.is_empty() {
+            return Err(HubError::Config(
+                "assembly blob payload must not be empty".into(),
+            ));
+        }
+        let actual = bytes_hash(bytes);
+        if &actual != sha256 {
+            return Err(HubError::Config(format!(
+                "assembly blob SHA-256 mismatch: expected {sha256}, computed {actual}"
+            )));
+        }
+        let ct = if content_type.trim().is_empty() {
+            "application/octet-stream"
+        } else {
+            content_type
+        };
+        let route = Route::UploadAssemblyBlob(project.clone(), *sha256);
+        let raw = self.transport.request(&route, Some((bytes, ct)), &[])?;
+        let receipt: AssemblyBlobReceipt = sparksmith_hub_contract::decode_reply(&route, &raw)
+            .map_err(|e| HubError::Http(format!("invalid reply for {}: {e}", route.path())))?;
+        if receipt.sha256 != *sha256 {
+            return Err(HubError::Http(format!(
+                "assembly blob receipt hash mismatch: expected {sha256}, got {}",
+                receipt.sha256
+            )));
+        }
+        Ok(receipt)
+    }
+
+    /// `GET /v1/projects/{pub}/{proj}/assemblies/blobs/{sha256}` (`Viewer+`).
+    /// Verifies downloaded CAS bytes match `sha256`.
+    pub fn download_assembly_blob(
+        &self,
+        project: &ProjectRef,
+        sha256: &ContentHash,
+    ) -> Result<Vec<u8>, HubError> {
+        let route = Route::AssemblyBlob(project.clone(), *sha256);
+        let raw = self.transport.request(&route, None, &[])?;
+        let actual = bytes_hash(&raw);
+        if actual != *sha256 {
+            return Err(HubError::Http(format!(
+                "downloaded assembly blob hash mismatch: expected {sha256}, got {actual}"
+            )));
+        }
+        Ok(raw)
+    }
+
+    /// `POST /v1/projects/{pub}/{proj}/assemblies` (`Editor+`).
+    /// Publishes an immutable holistic 3D product assembly snapshot.
+    pub fn create_assembly(
+        &self,
+        project: &ProjectRef,
+        req: &CreateAssemblyRequest,
+    ) -> Result<AssemblySnapshotReply, HubError> {
+        req.check()
+            .map_err(|e| HubError::Config(format!("invalid create assembly request: {e}")))?;
+        let route = Route::CreateAssembly(project.clone());
+        let body = serde_json::to_vec(req)
+            .map_err(|e| HubError::Config(format!("cannot encode create assembly request: {e}")))?;
+        self.transport.json(&route, Some(&body))
+    }
+
+    /// `GET /v1/projects/{pub}/{proj}/assemblies` (`Viewer+`).
+    pub fn list_assemblies(&self, project: &ProjectRef) -> Result<Vec<AssemblySummary>, HubError> {
+        let route = Route::ListAssemblies(project.clone());
+        let reply: AssemblyListReply = self.transport.json(&route, None)?;
+        reply
+            .check()
+            .map_err(|e| HubError::Http(format!("invalid assembly list reply: {e}")))?;
+        Ok(reply.assemblies)
+    }
+
+    /// Offline-safe wrapper returning empty when offline or signed out.
+    pub fn list_assemblies_or_empty(&self, project: &ProjectRef) -> Vec<AssemblySummary> {
+        self.list_assemblies(project).unwrap_or_default()
+    }
+
+    /// `GET /v1/projects/{pub}/{proj}/assemblies/{rev}` (`Viewer+`).
+    pub fn get_assembly(
+        &self,
+        project: &ProjectRef,
+        rev: AssemblyRev,
+    ) -> Result<AssemblySnapshotReply, HubError> {
+        let route = Route::AssemblyDetail(project.clone(), rev);
+        self.transport.json(&route, None)
+    }
 }
 
 #[cfg(test)]
@@ -523,5 +627,146 @@ mod tests {
     #[test]
     fn offline_optional_constructor_is_silent() {
         assert!(HubOrgClient::from_keychain_optional("").is_none());
+    }
+
+    #[test]
+    fn assembly_blob_create_list_and_get_wire_exact() -> TestResult {
+        let glb_bytes = b"glTF\x02\x00\x00\x00mock-assembly-glb-payload";
+        let glb_sha = bytes_hash(glb_bytes);
+        let glb_sha_str = glb_sha.to_string();
+        let board_sha = ContentHash::parse(SAMPLE_SHA).ok_or("board sha")?;
+
+        let blob_receipt = format!(
+            r#"{{ "sha256": "{glb_sha_str}", "bytes": {} }}"#,
+            glb_bytes.len()
+        );
+        let snapshot_reply = format!(
+            r#"{{
+              "rev": 3,
+              "assembly_manifest": {{ "format": "sparksmith/assembly", "version": 1, "name": "drone-stack" }},
+              "child_pins": [{{
+                "kind": "pcb",
+                "id": "main",
+                "board": "main",
+                "revision_sha256": "{SAMPLE_SHA}",
+                "substrate": "rigid",
+                "transform_mm_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+              }}],
+              "preview_glb_sha256": "{glb_sha_str}",
+              "erc_report": {{ "passed": true }},
+              "unified_bom": {{ "lines": [] }},
+              "net_index": {{ "nets": [] }},
+              "created_at": 1765201000,
+              "author_email": "alice@acme.com"
+            }}"#
+        );
+        let list_reply = format!(
+            r#"{{
+              "assemblies": [{{
+                "rev": 3,
+                "preview_glb_sha256": "{glb_sha_str}",
+                "pcb_count": 2,
+                "mechanical_count": 1,
+                "erc_errors": 0,
+                "created_at": 1765201000,
+                "author_email": "alice@acme.com"
+              }}]
+            }}"#
+        );
+
+        let (base, handle) = run_mock_server(vec![
+            (200, "application/json", blob_receipt.into_bytes()),
+            (200, "application/json", snapshot_reply.clone().into_bytes()),
+            (200, "application/json", list_reply.into_bytes()),
+            (200, "application/json", snapshot_reply.into_bytes()),
+            (200, "model/gltf-binary", glb_bytes.to_vec()),
+        ])?;
+
+        let client = HubOrgClient::new(&base, Secret::new("ssp_asm_token").ok_or("token")?)?;
+        let drone_ref = ProjectRef {
+            publisher: PublisherSlug::parse("acme").ok_or("pub")?,
+            project: EntryName::parse("drone-v2").ok_or("proj")?,
+        };
+
+        // Reject mismatched SHA-256 locally before hitting the wire.
+        let bad_upload =
+            client.upload_assembly_blob(&drone_ref, &board_sha, glb_bytes, "model/gltf-binary");
+        assert!(bad_upload.is_err());
+
+        let receipt =
+            client.upload_assembly_blob(&drone_ref, &glb_sha, glb_bytes, "model/gltf-binary")?;
+        assert_eq!(receipt.sha256, glb_sha);
+        assert_eq!(receipt.bytes, glb_bytes.len() as u64);
+
+        let req = CreateAssemblyRequest {
+            assembly_manifest: serde_json::json!({
+                "format": "sparksmith/assembly",
+                "version": 1,
+                "name": "drone-stack",
+            }),
+            child_pins: vec![AssemblyPin::Pcb {
+                id: "main".into(),
+                board: BoardSlug::main(),
+                revision_sha256: board_sha,
+                substrate: BoardSubstrateKind::Rigid,
+                transform_mm_deg: [0.0; 6],
+            }],
+            preview_glb_sha256: glb_sha,
+            erc_report: Some(serde_json::json!({ "passed": true })),
+            unified_bom: Some(serde_json::json!({ "lines": [] })),
+            net_index: Some(serde_json::json!({ "nets": [] })),
+            e2ee: None,
+        };
+        let snap = client.create_assembly(&drone_ref, &req)?;
+        assert_eq!(snap.rev, 3);
+        assert_eq!(snap.preview_glb_sha256, glb_sha);
+
+        let list = client.list_assemblies(&drone_ref)?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].rev, 3);
+        assert_eq!(list[0].pcb_count, 2);
+        assert_eq!(list[0].mechanical_count, 1);
+
+        let fetched = client.get_assembly(&drone_ref, AssemblyRev::Latest)?;
+        assert_eq!(fetched.rev, 3);
+
+        let downloaded = client.download_assembly_blob(&drone_ref, &glb_sha)?;
+        assert_eq!(downloaded, glb_bytes);
+
+        let recorded = handle.join().map_err(|_| "server thread panicked")?;
+        assert_eq!(recorded.len(), 5);
+        assert_eq!(
+            recorded[0],
+            (
+                "PUT".into(),
+                format!("/v1/projects/acme/drone-v2/assemblies/blobs/{glb_sha_str}")
+            )
+        );
+        assert_eq!(
+            recorded[1],
+            (
+                "POST".into(),
+                "/v1/projects/acme/drone-v2/assemblies".into()
+            )
+        );
+        assert_eq!(
+            recorded[2],
+            ("GET".into(), "/v1/projects/acme/drone-v2/assemblies".into())
+        );
+        assert_eq!(
+            recorded[3],
+            (
+                "GET".into(),
+                "/v1/projects/acme/drone-v2/assemblies/latest".into()
+            )
+        );
+        assert_eq!(
+            recorded[4],
+            (
+                "GET".into(),
+                format!("/v1/projects/acme/drone-v2/assemblies/blobs/{glb_sha_str}")
+            )
+        );
+        Ok(())
     }
 }

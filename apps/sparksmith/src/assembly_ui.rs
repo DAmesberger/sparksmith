@@ -12,11 +12,20 @@
 //! Strictly uses `ui_kit::Window`, `ui_kit::button`, and `crate::kit` rows so
 //! `xtask ui-containers`, `xtask ui-forms`, and `xtask raw-keys` all pass.
 use crate::kit::{self, severity::Level, toast};
+use crate::pcb_renderer::{
+    AssemblyGizmo, AssemblyOverlay, CollisionBox, CollisionSeverity, GizmoAxis, GizmoMode,
+    SnapGuide,
+};
+use crate::scene::{
+    AssemblyBoardInput, AssemblyDisplayOptions, AssemblyMechanicalInput, AssemblyMemberRef,
+    AssemblySceneInput, SceneController,
+};
+use crate::shell::{Group as RibbonGroup, Ribbon, Tab as RibbonTab, Tool as RibbonTool};
 use sparksmith_assembly::{
     AssemblyCheckReport, AssemblyMaterialKind, AssemblyMeshPart, AssemblySpec, BoardEntry,
     BoardPlacement, BoardSubstrate, BoardToBoardLink, ConductorKind, ContactSide, FfcCableType,
     FfcPinOrder, FfcRibbonLink, FindingSeverity, FoldAxis, HarnessWire, Interconnect,
-    MateConstraint, PinMapMode, ResolvedAssembly, ResolvedFfc, ResolvedHarness,
+    MateConstraint, NetDomain, PinMapMode, ResolvedAssembly, ResolvedFfc, ResolvedHarness,
     ResolvedInterconnect, UnifiedAssemblyBom, WireHarnessLink, bom, build_unified_bom,
     check_assembly, collect_assembly_mesh_parts,
 };
@@ -39,9 +48,111 @@ use sparksmith_solidcraft::export::{
 use sparksmith_solidcraft::native::files::NewFile;
 use sparksmith_ui::ui_kit::{self, Button};
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+/// Revision verification state for one child board in a loaded assembly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoardReferenceStatus {
+    Current { revision_hash: String },
+    Stale { expected: String, actual: String },
+    Missing { reason: String },
+}
+
+/// 3D Hub `ProjectNote` pin projected into the live Assembly Viewport.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssemblyNotePin {
+    pub note_id: u64,
+    pub node_key: String,
+    pub local_pos_mm: [f64; 3],
+    pub normal_dir: [f32; 3],
+    pub author: String,
+    pub body: String,
+    pub resolved: bool,
+}
+
+/// User actions emitted from the Assembly UI to be handled by [`crate::app::App`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssemblyUiAction {
+    EnterWorkspace,
+    JumpToBoard {
+        board_id: String,
+        net_name: Option<String>,
+        connector: Option<String>,
+    },
+    FocusAssembly3d {
+        at_mm: [f64; 3],
+        member: Option<AssemblyMemberRef>,
+    },
+    ReturnToBoard(String),
+    TriggerHolisticHubSync,
+    CreateNotePin {
+        node_key: String,
+        local_pos_mm: [f64; 3],
+        normal_dir: [f32; 3],
+        body: String,
+    },
+    FitCamera,
+}
+
+/// One interconnect hop inside a cross-board net trace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossBoardHop {
+    pub from_board: String,
+    pub from_connector: String,
+    pub from_pin: String,
+    pub from_net: String,
+    pub interconnect_id: String,
+    pub interconnect_summary: String,
+    pub to_board: String,
+    pub to_connector: String,
+    pub to_pin: String,
+    pub to_net: String,
+    pub pin_flipped: bool,
+    pub missing_return_path: bool,
+}
+
+impl CrossBoardHop {
+    /// Canonical single-line hop-by-hop trace representation, e.g.:
+    /// `main:J1.3 (SPI_MOSI) ──[ffc1: Straight, 45.0 mm]──> daughter:J2.3 (SPI_MOSI)`
+    pub fn format_trace(&self) -> String {
+        format!(
+            "{}:{}.{} ({}) ──[{}: {}]──> {}:{}.{} ({})",
+            self.from_board,
+            self.from_connector,
+            self.from_pin,
+            self.from_net,
+            self.interconnect_id,
+            self.interconnect_summary,
+            self.to_board,
+            self.to_connector,
+            self.to_pin,
+            self.to_net,
+        )
+    }
+}
+
+/// Enriched cross-board net entry with hop-by-hop traces and inline ERC flags.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CrossBoardNetTrace {
+    pub canonical_name: String,
+    pub boards: Vec<String>,
+    pub hops: Vec<CrossBoardHop>,
+    pub voltage_mismatch: Option<String>,
+    pub missing_return_path: bool,
+    pub pin_flipped: bool,
+    pub at_mm: Option<[f64; 3]>,
+}
+
+/// Compute the canonical SHA-256 revision hash of one board [`Project`].
+pub fn hash_project_revision(project: &Project) -> String {
+    sparksmith_hub_contract::hash::record_hash(project)
+        .map(|h| h.to_string())
+        .unwrap_or_else(|_| format!("rev-{}", project.name))
+}
 
 /// Active tab of the Multi-Board Assembly window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -652,14 +763,63 @@ pub struct LoadedAssembly {
     pub spec: AssemblySpec,
     pub projects: BTreeMap<String, Project>,
     pub drafts: BTreeMap<String, Drafts>,
+    /// Canonical board revision hash per board ID (`board_id -> sha256`).
+    pub board_revisions: BTreeMap<String, String>,
+    /// Per-board pinned reference status (`Current`, `Stale`, or `Missing`).
+    pub board_statuses: BTreeMap<String, BoardReferenceStatus>,
     pub resolved: ResolvedAssembly,
     pub report: AssemblyCheckReport,
     pub unified_bom: UnifiedAssemblyBom,
 }
 
-/// Persistent UI state for the Multi-Board Assembly Authoring & Inspector window.
+impl LoadedAssembly {
+    /// Return every board reference that is missing or stale (blocks release / Hub sync).
+    pub fn missing_or_stale_boards(&self) -> Vec<(String, String)> {
+        let mut issues = Vec::new();
+        for entry in &self.spec.boards {
+            match self.board_statuses.get(&entry.id) {
+                Some(BoardReferenceStatus::Current { .. }) => {
+                    if !self.projects.contains_key(&entry.id) {
+                        issues.push((
+                            entry.id.clone(),
+                            format!("Pinned board '{}' is not loaded.", entry.id),
+                        ));
+                    }
+                }
+                Some(BoardReferenceStatus::Stale { expected, actual }) => {
+                    issues.push((
+                        entry.id.clone(),
+                        format!(
+                            "Pinned board '{}' is stale (expected {}, live {}).",
+                            entry.id,
+                            &expected[..expected.len().min(10)],
+                            &actual[..actual.len().min(10)]
+                        ),
+                    ));
+                }
+                Some(BoardReferenceStatus::Missing { reason }) => {
+                    issues.push((entry.id.clone(), reason.clone()));
+                }
+                None => {
+                    if !self.projects.contains_key(&entry.id) {
+                        issues.push((
+                            entry.id.clone(),
+                            format!("Pinned board '{}' is missing from workspace.", entry.id),
+                        ));
+                    }
+                }
+            }
+        }
+        issues
+    }
+}
+
+/// Persistent UI state for the Multi-Board Assembly Authoring & Inspector window
+/// and the live interactive 3D `Workspace::Assembly` view.
 pub struct AssemblyInspectorState {
     pub open: bool,
+    /// True when the full-window live 3D `Workspace::Assembly` mode is active.
+    pub workspace_active: bool,
     pub tab: AssemblyTab,
     pub path_input: String,
     pub add_board_path_input: String,
@@ -673,6 +833,27 @@ pub struct AssemblyInspectorState {
     pub status_note: Option<String>,
     pub error: Option<String>,
     pub written_files: Vec<String>,
+    // --- Live 3D Assembly Viewport state (S3 + S4) ---
+    pub explode_fraction: f32,
+    pub mechanical_xray: bool,
+    pub show_collision_aabbs: bool,
+    pub show_3d_notes: bool,
+    pub gizmo_mode: GizmoMode,
+    pub gizmo_active_axis: Option<GizmoAxis>,
+    pub gizmo_hovered_axis: Option<GizmoAxis>,
+    pub selected_member: Option<AssemblyMemberRef>,
+    pub isolated_board: Option<String>,
+    pub snap_guide: Option<SnapGuide>,
+    pub hub_notes: Vec<AssemblyNotePin>,
+    pub rolled_up_bom: Option<sparksmith_assist::hub_org::RolledUpBom>,
+    pub last_hub_assembly_rev: Option<u64>,
+    pub hub_sync_busy: bool,
+    pub hub_sync_stage: Option<String>,
+    pub hub_project_input: String,
+    pub draft_note_body: String,
+    pub pending_actions: Vec<AssemblyUiAction>,
+    gizmo_drag_prev: Option<egui::Pos2>,
+    workspace_synced_gen: u64,
     picking_file: Option<Receiver<Option<PathBuf>>>,
     picking_save_as: Option<Receiver<Option<PathBuf>>>,
     picking_add_board: Option<Receiver<Option<PathBuf>>>,
@@ -683,6 +864,7 @@ impl Default for AssemblyInspectorState {
     fn default() -> Self {
         Self {
             open: false,
+            workspace_active: false,
             tab: AssemblyTab::BoardsMates,
             path_input: String::new(),
             add_board_path_input: String::new(),
@@ -696,6 +878,26 @@ impl Default for AssemblyInspectorState {
             status_note: None,
             error: None,
             written_files: Vec::new(),
+            explode_fraction: 0.0,
+            mechanical_xray: false,
+            show_collision_aabbs: true,
+            show_3d_notes: true,
+            gizmo_mode: GizmoMode::None,
+            gizmo_active_axis: None,
+            gizmo_hovered_axis: None,
+            selected_member: None,
+            isolated_board: None,
+            snap_guide: None,
+            hub_notes: Vec::new(),
+            rolled_up_bom: None,
+            last_hub_assembly_rev: None,
+            hub_sync_busy: false,
+            hub_sync_stage: None,
+            hub_project_input: String::new(),
+            draft_note_body: String::new(),
+            pending_actions: Vec::new(),
+            gizmo_drag_prev: None,
+            workspace_synced_gen: 0,
             picking_file: None,
             picking_save_as: None,
             picking_add_board: None,
@@ -723,6 +925,8 @@ impl AssemblyInspectorState {
             spec,
             projects: BTreeMap::new(),
             drafts: BTreeMap::new(),
+            board_revisions: BTreeMap::new(),
+            board_statuses: BTreeMap::new(),
             resolved: empty_resolved_assembly(),
             report: empty_check_report(),
             unified_bom: empty_unified_bom(),
@@ -847,8 +1051,16 @@ impl AssemblyInspectorState {
             substrate: BoardSubstrate::Rigid,
             bend_angle_overrides_mdeg: BTreeMap::new(),
         });
+        let rev_hash = hash_project_revision(&editor_file.project);
         loaded.projects.insert(id.clone(), editor_file.project);
         loaded.drafts.insert(id.clone(), editor_file.drafts);
+        loaded.board_revisions.insert(id.clone(), rev_hash.clone());
+        loaded.board_statuses.insert(
+            id.clone(),
+            BoardReferenceStatus::Current {
+                revision_hash: rev_hash,
+            },
+        );
         loaded.dirty = true;
         recompute_loaded(loaded)?;
         self.panel_plan = None;
@@ -865,6 +1077,8 @@ impl AssemblyInspectorState {
         loaded.spec.boards.retain(|b| b.id != board_id);
         loaded.projects.remove(board_id);
         loaded.drafts.remove(board_id);
+        loaded.board_revisions.remove(board_id);
+        loaded.board_statuses.remove(board_id);
         // Reset any child board mated to the removed board back to Explicit origin.
         for b in &mut loaded.spec.boards {
             if let BoardPlacement::Mate(m) = &b.placement
@@ -1435,6 +1649,17 @@ pub fn load_assembly(asm_path: &Path) -> Result<LoadedAssembly, String> {
         drafts.insert(entry.id.clone(), editor_file.drafts);
     }
 
+    let mut board_revisions = BTreeMap::new();
+    let mut board_statuses = BTreeMap::new();
+    for (id, proj) in &projects {
+        let rev = hash_project_revision(proj);
+        board_revisions.insert(id.clone(), rev.clone());
+        board_statuses.insert(
+            id.clone(),
+            BoardReferenceStatus::Current { revision_hash: rev },
+        );
+    }
+
     let refs: BTreeMap<String, &Project> = projects.iter().map(|(k, v)| (k.clone(), v)).collect();
     let resolved = ResolvedAssembly::solve(&spec, &refs)?;
     let report = check_assembly(&spec, &refs)?;
@@ -1446,6 +1671,8 @@ pub fn load_assembly(asm_path: &Path) -> Result<LoadedAssembly, String> {
         spec,
         projects,
         drafts,
+        board_revisions,
+        board_statuses,
         resolved,
         report,
         unified_bom,
@@ -1587,7 +1814,7 @@ fn assembly_mesh_to_glb_part(part: &AssemblyMeshPart, idx: usize) -> AssemblyGlb
     }
 }
 
-fn build_assembly_glb_scene<'a>(
+pub(crate) fn build_assembly_glb_scene<'a>(
     loaded: &'a LoadedAssembly,
 ) -> Result<AssemblyGlbScene<'a>, String> {
     let mut boards = Vec::with_capacity(loaded.spec.boards.len());
@@ -1867,7 +2094,14 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
                 false,
             );
         });
+        let loaded_path = state.loaded.as_ref().and_then(|l| l.path.as_ref());
         let has_loaded = state.loaded.is_some();
+        let has_path = loaded_path.is_some();
+        let path_differs = !state.path_input.trim().is_empty()
+            && loaded_path
+                .map(|p| p.display().to_string())
+                .as_deref()
+                != Some(state.path_input.trim());
         let can_save = state
             .loaded
             .as_ref()
@@ -1877,24 +2111,22 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
         } else {
             Button::Primary
         };
+        // Deduplicated manifest action row (Pass 2 UX P2 #8): no redundant Open/Load/Save/Refresh clutter.
         kit::actions(ui, |ui| {
-            if ui_kit::button(ui, "New assembly", Button::Normal).clicked() {
+            if ui_kit::button(ui, "New", Button::Normal).clicked() {
                 state.new_assembly("new-assembly");
             }
-            if ui_kit::button(ui, "Open assembly…", open_style).clicked() {
+            if ui_kit::button(ui, "Open…", open_style).clicked() {
                 state.start_pick_manifest(ctx);
             }
-            if ui_kit::button(ui, "Load path", Button::Normal).clicked() {
+            if path_differs && ui_kit::button(ui, "Load", Button::Normal).clicked() {
                 let p = state.path_input.trim().to_owned();
-                if p.is_empty() {
-                    state.error = Some("Enter a .sparksmith-asm.json file path".into());
-                } else if let Err(e) = state.load_manifest(PathBuf::from(p)) {
+                if let Err(e) = state.load_manifest(PathBuf::from(p)) {
                     state.error = Some(e);
                 }
             }
             ui.add_enabled_ui(can_save, |ui| {
                 if ui_kit::button(ui, "Save", Button::Normal).clicked() {
-                    let has_path = state.loaded.as_ref().and_then(|l| l.path.as_ref()).is_some();
                     if has_path {
                         if let Err(e) = state.save_manifest(None) {
                             state.error = Some(e);
@@ -1903,15 +2135,28 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
                         state.start_pick_save_as(ctx);
                     }
                 }
-                if ui_kit::button(ui, "Save As…", Button::Normal).clicked() {
+                if has_path && ui_kit::button(ui, "Save As…", Button::Normal).clicked() {
                     state.start_pick_save_as(ctx);
                 }
             });
-            if let Some(current_path) = state.loaded.as_ref().and_then(|l| l.path.clone())
-                && ui_kit::button(ui, "Refresh", Button::Normal).clicked()
-                && let Err(e) = state.load_manifest(current_path)
-            {
-                state.error = Some(e);
+            if has_loaded {
+                if ui_kit::button(ui, "3D Assembly", Button::Primary).clicked() {
+                    state.workspace_active = true;
+                    state.open = false;
+                    state.pending_actions.push(AssemblyUiAction::EnterWorkspace);
+                }
+                let sync_label = if state.hub_sync_busy {
+                    "Syncing…"
+                } else {
+                    "Sync Hub"
+                };
+                ui.add_enabled_ui(!state.hub_sync_busy, |ui| {
+                    if ui_kit::button(ui, sync_label, Button::Normal).clicked() {
+                        state
+                            .pending_actions
+                            .push(AssemblyUiAction::TriggerHolisticHubSync);
+                    }
+                });
             }
         });
 
@@ -1923,6 +2168,7 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
                 l.report.warnings().count(),
                 l.report.passed(),
                 l.dirty,
+                l.missing_or_stale_boards(),
             )
         }) else {
             kit::note(
@@ -1948,23 +2194,23 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
             }
         }
 
-        let (board_count, ic_count, err_count, warn_count, passed, dirty) = loaded_summary;
-        let status_text = if board_count == 0 {
-            "Empty — add a board to solve".to_owned()
-        } else if passed && warn_count == 0 {
-            format!("PASS · 0 errors · 0 warnings{}", if dirty { " · unsaved" } else { "" })
-        } else if passed {
-            format!(
-                "PASS with {warn_count} warning(s){}",
-                if dirty { " · unsaved" } else { "" }
-            )
-        } else {
-            format!(
-                "FAIL · {err_count} error(s) · {warn_count} warning(s){}",
-                if dirty { " · unsaved" } else { "" }
-            )
-        };
-        kit::value_row(ui, "Verification", &status_text);
+        let (board_count, ic_count, err_count, warn_count, passed, dirty, stale_or_missing) =
+            loaded_summary;
+        let total_errors = err_count + stale_or_missing.len();
+        let (pill_level, status_text) = verification_pill_status(
+            board_count,
+            total_errors,
+            warn_count,
+            passed && stale_or_missing.is_empty(),
+            dirty,
+        );
+        // Crisp red error status pill when assembly verification has errors (Pass 2 UX P2 #8).
+        kit::row(ui, "Verification", |ui| {
+            toast::state_chip(ui, pill_level, &status_text);
+        });
+        for (_, reason) in &stale_or_missing {
+            kit::refusal_wrapped(ui, reason);
+        }
 
         // 4 compact tabs on a single stable row.
         ui.horizontal(|ui| {
@@ -2026,9 +2272,11 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
                         render_interconnects_tab(ui, state);
                     }
                     AssemblyTab::Erc3d => {
+                        let mut emitted = Vec::new();
                         if let Some(loaded) = &state.loaded {
-                            render_erc_tab(ui, loaded);
+                            render_erc_tab(ui, loaded, &mut emitted);
                         }
+                        state.pending_actions.extend(emitted);
                     }
                     AssemblyTab::BomPanel => {
                         render_bom_panel_tab(ctx, ui, state);
@@ -2782,9 +3030,267 @@ fn render_interconnects_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorStat
     }
 }
 
-fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly) {
+fn verification_pill_status(
+    board_count: usize,
+    err_count: usize,
+    warn_count: usize,
+    passed: bool,
+    dirty: bool,
+) -> (Option<Level>, String) {
+    let suffix = if dirty { " · unsaved" } else { "" };
+    if board_count == 0 {
+        (None, "Empty — add a board to solve".to_owned())
+    } else if !passed || err_count > 0 {
+        (
+            Some(Level::Error),
+            format!("FAIL · {err_count} error(s) · {warn_count} warning(s){suffix}"),
+        )
+    } else if warn_count > 0 {
+        (
+            Some(Level::Warning),
+            format!("PASS · {warn_count} warning(s){suffix}"),
+        )
+    } else {
+        (
+            Some(Level::Ok),
+            format!("PASS · 0 errors · 0 warnings{suffix}"),
+        )
+    }
+}
+
+/// Build hop-by-hop cross-board net traces with inline voltage, return-path, and pin-flip flags.
+pub fn build_cross_board_net_traces(loaded: &LoadedAssembly) -> Vec<CrossBoardNetTrace> {
+    let mut ffc_by_id: BTreeMap<&str, &ResolvedFfc> = BTreeMap::new();
+    for ffc in &loaded.report.resolved_ffcs {
+        ffc_by_id.insert(ffc.id.as_str(), ffc);
+    }
+    let mut harness_by_id: BTreeMap<&str, &ResolvedHarness> = BTreeMap::new();
+    for h in &loaded.report.resolved_harnesses {
+        harness_by_id.insert(h.id.as_str(), h);
+    }
+    let missing_return_ics: std::collections::BTreeSet<&str> = loaded
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.code == "assembly.missing_return_path")
+        .filter_map(|f| f.interconnect.as_deref())
+        .collect();
+    let flipped_ics: std::collections::BTreeSet<&str> = loaded
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.code == "assembly.ffc_pin_order_flipped")
+        .filter_map(|f| f.interconnect.as_deref())
+        .collect();
+
+    let mut traces = Vec::with_capacity(loaded.report.cross_board_nets.len());
+    for net in &loaded.report.cross_board_nets {
+        let member_set: std::collections::BTreeSet<(&str, &str)> = net
+            .members
+            .iter()
+            .map(|m| (m.board_id.as_str(), m.net_name.as_str()))
+            .collect();
+        let boards: Vec<String> = net
+            .members
+            .iter()
+            .map(|m| m.board_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        // Detect voltage domain mismatch across merged power rails.
+        let mut mv_set: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for m in &net.members {
+            if let NetDomain::PowerMv(mv) = m.domain {
+                mv_set.insert(mv);
+            }
+        }
+        let voltage_mismatch = if mv_set.len() >= 2 {
+            let labels: Vec<String> = mv_set
+                .iter()
+                .map(|mv| format!("{:.2}V", f64::from(*mv) / 1000.0))
+                .collect();
+            Some(format!("Voltage mismatch: {}", labels.join(" ↔ ")))
+        } else {
+            None
+        };
+
+        let mut hops = Vec::new();
+        let mut any_missing_return = false;
+        let mut any_pin_flipped = false;
+
+        for ric in &loaded.report.resolved_interconnects {
+            if !net.via_interconnects.iter().any(|id| id == &ric.id) {
+                continue;
+            }
+            let ic_flipped = flipped_ics.contains(ric.id.as_str())
+                || ffc_by_id
+                    .get(ric.id.as_str())
+                    .is_some_and(|f| f.pin_order == FfcPinOrder::Flipped);
+            let ic_missing_return = missing_return_ics.contains(ric.id.as_str());
+            let ic_summary = if let Some(ffc) = ffc_by_id.get(ric.id.as_str()) {
+                let order = match ffc.pin_order {
+                    FfcPinOrder::Straight => "Straight",
+                    FfcPinOrder::Flipped => "FLIPPED",
+                };
+                format!("{order}, {:.1} mm", ffc.min_required_length_mm)
+            } else if let Some(h) = harness_by_id.get(ric.id.as_str()) {
+                format!("Harness, {:.1} mm", h.total_wire_length_mm)
+            } else if !ric.summary.is_empty() {
+                ric.summary.clone()
+            } else {
+                ric.kind_label.clone()
+            };
+
+            for edge in &ric.electrical_edges {
+                let net_a = connector_pin_net_name(
+                    loaded.projects.get(&edge.from_board),
+                    &edge.from_connector,
+                    &edge.from_pin,
+                );
+                let net_b = connector_pin_net_name(
+                    loaded.projects.get(&edge.to_board),
+                    &edge.to_connector,
+                    &edge.to_pin,
+                );
+                let (Some(na), Some(nb)) = (net_a, net_b) else {
+                    continue;
+                };
+                if member_set.contains(&(edge.from_board.as_str(), na.as_str()))
+                    || member_set.contains(&(edge.to_board.as_str(), nb.as_str()))
+                {
+                    any_missing_return |= ic_missing_return;
+                    any_pin_flipped |= ic_flipped;
+                    hops.push(CrossBoardHop {
+                        from_board: edge.from_board.clone(),
+                        from_connector: edge.from_connector.clone(),
+                        from_pin: edge.from_pin.clone(),
+                        from_net: na,
+                        interconnect_id: ric.id.clone(),
+                        interconnect_summary: ic_summary.clone(),
+                        to_board: edge.to_board.clone(),
+                        to_connector: edge.to_connector.clone(),
+                        to_pin: edge.to_pin.clone(),
+                        to_net: nb,
+                        pin_flipped: ic_flipped,
+                        missing_return_path: ic_missing_return,
+                    });
+                }
+            }
+        }
+
+        // Anchor 3D jump point from first relevant finding `at_mm` or first board center.
+        let at_mm = loaded
+            .report
+            .findings
+            .iter()
+            .find(|f| {
+                f.at_mm.is_some()
+                    && f.interconnect
+                        .as_ref()
+                        .is_some_and(|ic| net.via_interconnects.contains(ic))
+            })
+            .and_then(|f| f.at_mm)
+            .or_else(|| {
+                boards
+                    .first()
+                    .and_then(|b| loaded.resolved.boards.get(b))
+                    .map(|rb| rb.substrate_aabb.center())
+            });
+
+        traces.push(CrossBoardNetTrace {
+            canonical_name: net.canonical_name.clone(),
+            boards,
+            hops,
+            voltage_mismatch,
+            missing_return_path: any_missing_return,
+            pin_flipped: any_pin_flipped,
+            at_mm,
+        });
+    }
+    traces
+}
+
+/// Build the canonical JSON net index uploaded in `CreateAssemblyRequest::net_index`.
+pub fn build_net_index_json(loaded: &LoadedAssembly) -> serde_json::Value {
+    let traces = build_cross_board_net_traces(loaded);
+    let nets: Vec<serde_json::Value> = traces
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "canonical_name": t.canonical_name,
+                "boards": t.boards,
+                "hops": t.hops.iter().map(CrossBoardHop::format_trace).collect::<Vec<_>>(),
+                "voltage_mismatch": t.voltage_mismatch,
+                "missing_return_path": t.missing_return_path,
+                "pin_flipped": t.pin_flipped,
+                "at_mm": t.at_mm,
+            })
+        })
+        .collect();
+    serde_json::json!({ "nets": nets })
+}
+
+fn connector_pin_net_name(
+    project: Option<&Project>,
+    designator: &str,
+    pin_number: &str,
+) -> Option<String> {
+    let project = project?;
+    let inst = project
+        .instances
+        .iter()
+        .find(|i| i.designator == designator)?;
+    let resolved = sparksmith_core::instances::resolve(&project.library, inst).ok()?;
+    let target_terminal = if let Some(phys) = resolved.physical {
+        phys.footprint
+            .definition
+            .pads
+            .iter()
+            .find(|p| p.number == pin_number)
+            .and_then(|p| p.terminal)
+            .and_then(|pkg_term| phys.binding.definition.terminal_of(pkg_term))
+    } else {
+        None
+    }
+    .or_else(|| {
+        pin_number
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|idx| resolved.component.definition.terminals.get(idx))
+            .map(|t| t.id)
+    })?;
+    let endpoint = sparksmith_core::ids::Endpoint {
+        instance: inst.id,
+        terminal: target_terminal,
+    };
+    project
+        .nets
+        .iter()
+        .find(|net| net.terminals.contains(&endpoint))
+        .map(|net| net.name.clone())
+}
+
+fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly, actions: &mut Vec<AssemblyUiAction>) {
     let errors: Vec<_> = loaded.report.errors().collect();
     let warnings: Vec<_> = loaded.report.warnings().collect();
+    let stale_or_missing = loaded.missing_or_stale_boards();
+
+    if !stale_or_missing.is_empty() {
+        kit::section(
+            ui,
+            "asm-pinned-refs",
+            "Missing or stale board references",
+            true,
+            Some(stale_or_missing.len()),
+            |ui| {
+                for (_, reason) in &stale_or_missing {
+                    kit::refusal_wrapped(ui, reason);
+                }
+            },
+        );
+    }
 
     kit::section(
         ui,
@@ -2805,6 +3311,7 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly) {
                     if let Some(hint) = &f.hint {
                         kit::note(ui, &format!("  Hint: {hint}"));
                     }
+                    render_finding_jump_actions(ui, f, loaded, actions);
                 }
             }
         },
@@ -2829,29 +3336,144 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly) {
                     if let Some(hint) = &f.hint {
                         kit::note(ui, &format!("  Hint: {hint}"));
                     }
+                    render_finding_jump_actions(ui, f, loaded, actions);
                 }
             }
         },
     );
 
     let _ = FindingSeverity::Error;
+    let traces = build_cross_board_net_traces(loaded);
     kit::section(
         ui,
         "asm-cross-nets",
-        "Cross-board nets",
-        false,
-        Some(loaded.report.cross_board_nets.len()),
+        "Cross-board netlist & hop trace",
+        true,
+        Some(traces.len()),
         |ui| {
-            for net in &loaded.report.cross_board_nets {
-                let members: Vec<String> = net
-                    .members
-                    .iter()
-                    .map(|m| format!("{}:{}", m.board_id, m.net_name))
-                    .collect();
-                kit::value_row(ui, &net.canonical_name, &members.join(" ↔ "));
+            if traces.is_empty() {
+                kit::note(ui, "No cross-board nets resolved yet.");
+            }
+            for trace in &traces {
+                let header = if trace.boards.is_empty() {
+                    "Single-board".to_owned()
+                } else {
+                    trace.boards.join(" ↔ ")
+                };
+                kit::value_row(ui, &trace.canonical_name, &header);
+
+                // Inline ERC flags (voltage mismatch, missing return path, pin-flip).
+                if let Some(vm) = &trace.voltage_mismatch {
+                    kit::refusal_wrapped(ui, vm);
+                }
+                if trace.missing_return_path {
+                    kit::refusal_wrapped(ui, "Missing GND return path across interconnect");
+                }
+                if trace.pin_flipped {
+                    kit::warning_row(ui, "Pin-order FLIPPED on FFC/FPC interconnect");
+                }
+
+                for hop in &trace.hops {
+                    kit::note(ui, &hop.format_trace());
+                }
+
+                kit::actions(ui, |ui| {
+                    if let Some(board_a) = trace.boards.first()
+                        && ui_kit::button(ui, format!("Board A ({board_a})"), Button::Small)
+                            .clicked()
+                    {
+                        let conn_a = trace
+                            .hops
+                            .first()
+                            .filter(|h| h.from_board == *board_a)
+                            .map(|h| h.from_connector.clone());
+                        actions.push(AssemblyUiAction::JumpToBoard {
+                            board_id: board_a.clone(),
+                            net_name: Some(trace.canonical_name.clone()),
+                            connector: conn_a,
+                        });
+                    }
+                    if let Some(board_b) = trace.boards.get(1)
+                        && ui_kit::button(ui, format!("Board B ({board_b})"), Button::Small)
+                            .clicked()
+                    {
+                        let conn_b = trace
+                            .hops
+                            .first()
+                            .filter(|h| h.to_board == *board_b)
+                            .map(|h| h.to_connector.clone());
+                        actions.push(AssemblyUiAction::JumpToBoard {
+                            board_id: board_b.clone(),
+                            net_name: Some(trace.canonical_name.clone()),
+                            connector: conn_b,
+                        });
+                    }
+                    if let Some(at_mm) = trace.at_mm
+                        && ui_kit::button(ui, "Focus 3D", Button::Small).clicked()
+                    {
+                        let member = trace
+                            .hops
+                            .first()
+                            .map(|h| AssemblyMemberRef::Interconnect(h.interconnect_id.clone()));
+                        actions.push(AssemblyUiAction::FocusAssembly3d { at_mm, member });
+                    }
+                });
             }
         },
     );
+}
+
+fn render_finding_jump_actions(
+    ui: &mut egui::Ui,
+    finding: &sparksmith_assembly::AssemblyFinding,
+    loaded: &LoadedAssembly,
+    actions: &mut Vec<AssemblyUiAction>,
+) {
+    let at_mm = finding.at_mm.or_else(|| {
+        finding
+            .boards
+            .first()
+            .and_then(|b| loaded.resolved.boards.get(b))
+            .map(|rb| rb.substrate_aabb.center())
+    });
+    if finding.boards.is_empty() && at_mm.is_none() {
+        return;
+    }
+    kit::actions(ui, |ui| {
+        if let Some(board_a) = finding.boards.first()
+            && ui_kit::button(ui, format!("Open {board_a}"), Button::Small).clicked()
+        {
+            actions.push(AssemblyUiAction::JumpToBoard {
+                board_id: board_a.clone(),
+                net_name: None,
+                connector: None,
+            });
+        }
+        if let Some(board_b) = finding.boards.get(1)
+            && ui_kit::button(ui, format!("Open {board_b}"), Button::Small).clicked()
+        {
+            actions.push(AssemblyUiAction::JumpToBoard {
+                board_id: board_b.clone(),
+                net_name: None,
+                connector: None,
+            });
+        }
+        if let Some(at) = at_mm
+            && ui_kit::button(ui, "Focus 3D", Button::Small).clicked()
+        {
+            let member = finding
+                .interconnect
+                .as_ref()
+                .map(|id| AssemblyMemberRef::Interconnect(id.clone()))
+                .or_else(|| {
+                    finding
+                        .boards
+                        .first()
+                        .map(|id| AssemblyMemberRef::Board(id.clone()))
+                });
+            actions.push(AssemblyUiAction::FocusAssembly3d { at_mm: at, member });
+        }
+    });
 }
 
 fn render_bom_panel_tab(
@@ -3129,6 +3751,1236 @@ fn render_bom_panel_tab(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live 3D Assembly Workspace (`Workspace::Assembly`), Gizmos, Snapping & Pins
+// ---------------------------------------------------------------------------
+
+impl AssemblyInspectorState {
+    /// Drain queued UI actions emitted during the current frame.
+    pub fn take_actions(&mut self) -> Vec<AssemblyUiAction> {
+        std::mem::take(&mut self.pending_actions)
+    }
+
+    /// Return any missing or stale board references blocking release / Hub sync.
+    pub fn missing_or_stale_boards(&self) -> Vec<(String, String)> {
+        self.loaded
+            .as_ref()
+            .map(LoadedAssembly::missing_or_stale_boards)
+            .unwrap_or_default()
+    }
+
+    /// Synchronize the live assembly state with the open [`crate::app::workspace::ProjectWorkspace`]
+    /// so every child PCB renders from the exact same board revisions used by clearance checks,
+    /// fabrication, and export.
+    pub(crate) fn sync_from_workspace(
+        &mut self,
+        workspace: &crate::app::workspace::ProjectWorkspace,
+        active_engine: &sparksmith_core::Engine,
+    ) {
+        let sync_gen = workspace
+            .generation
+            .wrapping_mul(31)
+            .wrapping_add(active_engine.revision());
+        if self.loaded.is_some() && self.workspace_synced_gen == sync_gen {
+            return;
+        }
+        // Only overwrite an externally opened `.sparksmith-asm.json` if none is loaded yet
+        // or the loaded assembly is workspace-backed (`path.is_none()`).
+        if self.loaded.as_ref().is_some_and(|l| l.path.is_some()) {
+            return;
+        }
+
+        // 1. Collect live board snapshots from `ProjectWorkspace` + `active_engine`.
+        let mut live_projects: BTreeMap<String, Project> = BTreeMap::new();
+        let mut live_drafts: BTreeMap<String, Drafts> = BTreeMap::new();
+        let mut live_revs: BTreeMap<String, String> = BTreeMap::new();
+
+        for id in &workspace.order {
+            let Some(slot) = workspace.boards.get(id) else {
+                continue;
+            };
+            let (proj, drafts) = if id == &workspace.active_board {
+                (
+                    active_engine.project().clone(),
+                    active_engine.drafts().clone(),
+                )
+            } else if let Some(eng) = slot.engine.as_ref() {
+                (eng.project().clone(), eng.drafts().clone())
+            } else {
+                continue;
+            };
+            live_revs.insert(id.clone(), hash_project_revision(&proj));
+            live_projects.insert(id.clone(), proj);
+            live_drafts.insert(id.clone(), drafts);
+        }
+
+        // 2. Load embedded assembly manifest from container if present, otherwise synthesize
+        //    a default in-memory assembly placing all workspace boards cleanly side-by-side.
+        let embedded_spec: Option<AssemblySpec> = workspace
+            .assemblies
+            .first()
+            .and_then(|entry| workspace.extra_entries.get(&entry.path))
+            .and_then(|bytes| serde_json::from_slice::<AssemblySpec>(bytes.as_slice()).ok());
+
+        let spec = if let Some(spec) = embedded_spec {
+            spec
+        } else if let Some(existing) = self.loaded.as_ref().filter(|l| l.path.is_none()) {
+            let mut next = existing.spec.clone();
+            // Ensure all workspace boards are present in the live spec.
+            let mut cursor_x = next
+                .boards
+                .iter()
+                .filter_map(|b| existing.resolved.boards.get(&b.id))
+                .map(|rb| rb.substrate_aabb.max[0])
+                .fold(0.0_f64, f64::max);
+            for (idx, id) in workspace.order.iter().enumerate() {
+                if !next.boards.iter().any(|b| b.id == *id) {
+                    let slot_name = workspace
+                        .boards
+                        .get(id)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| id.clone());
+                    let ox = if next.boards.is_empty() {
+                        0.0
+                    } else {
+                        cursor_x + 18.0
+                    };
+                    let width_mm = live_projects
+                        .get(id)
+                        .map(|p| p.board_size.to_mm_f64()[0])
+                        .unwrap_or(50.0);
+                    cursor_x = ox + width_mm;
+                    next.boards.push(BoardEntry {
+                        id: id.clone(),
+                        title: Some(slot_name),
+                        prefix: Some(format!("B{}", idx + 1)),
+                        board_id: Some(id.clone()),
+                        project_path: None,
+                        placement: BoardPlacement::Explicit {
+                            origin_nm: [
+                                Nm::from_mm_f64_rounded(ox).unwrap_or(Nm::ZERO),
+                                Nm::ZERO,
+                                Nm::ZERO,
+                            ],
+                            rotation_mdeg: [Angle::ZERO; 3],
+                        },
+                        thickness_override_nm: None,
+                        substrate: BoardSubstrate::Rigid,
+                        bend_angle_overrides_mdeg: BTreeMap::new(),
+                    });
+                }
+            }
+            next
+        } else {
+            let mut entries = Vec::with_capacity(workspace.order.len());
+            let mut cursor_x = 0.0_f64;
+            for (idx, id) in workspace.order.iter().enumerate() {
+                let slot_name = workspace
+                    .boards
+                    .get(id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                let width_mm = live_projects
+                    .get(id)
+                    .map(|p| p.board_size.to_mm_f64()[0])
+                    .unwrap_or(50.0);
+                let origin_x = Nm::from_mm_f64_rounded(cursor_x).unwrap_or(Nm::ZERO);
+                cursor_x += width_mm + 18.0;
+                entries.push(BoardEntry {
+                    id: id.clone(),
+                    title: Some(slot_name),
+                    prefix: Some(format!("B{}", idx + 1)),
+                    board_id: Some(id.clone()),
+                    project_path: None,
+                    placement: BoardPlacement::Explicit {
+                        origin_nm: [origin_x, Nm::ZERO, Nm::ZERO],
+                        rotation_mdeg: [Angle::ZERO; 3],
+                    },
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                });
+            }
+            AssemblySpec::new(active_engine.project().name.clone(), entries)
+        };
+
+        // 3. Map each spec board entry to its exact workspace board revision and flag any missing/stale ref.
+        let prev_revisions = self
+            .loaded
+            .as_ref()
+            .map(|l| l.board_revisions.clone())
+            .unwrap_or_default();
+        let mut projects = BTreeMap::new();
+        let mut drafts = BTreeMap::new();
+        let mut board_revisions = BTreeMap::new();
+        let mut board_statuses = BTreeMap::new();
+        for entry in &spec.boards {
+            let slug = entry.board_id.as_deref().unwrap_or(entry.id.as_str());
+            if let Some(proj) = live_projects.get(slug) {
+                let rev = live_revs
+                    .get(slug)
+                    .cloned()
+                    .unwrap_or_else(|| hash_project_revision(proj));
+                projects.insert(entry.id.clone(), proj.clone());
+                if let Some(dr) = live_drafts.get(slug) {
+                    drafts.insert(entry.id.clone(), dr.clone());
+                }
+                board_revisions.insert(entry.id.clone(), rev.clone());
+                let status = if let Some(prev) = prev_revisions.get(&entry.id)
+                    && self.loaded.as_ref().is_some_and(|l| l.dirty)
+                    && prev != &rev
+                {
+                    BoardReferenceStatus::Stale {
+                        expected: prev.clone(),
+                        actual: rev,
+                    }
+                } else {
+                    BoardReferenceStatus::Current { revision_hash: rev }
+                };
+                board_statuses.insert(entry.id.clone(), status);
+            } else {
+                board_statuses.insert(
+                    entry.id.clone(),
+                    BoardReferenceStatus::Missing {
+                        reason: format!(
+                            "Pinned board '{}' (slug '{slug}') is missing from the open project workspace.",
+                            entry.id
+                        ),
+                    },
+                );
+            }
+        }
+
+        // Solve only across boards that exist; keep missing boards surfaced explicitly.
+        let refs: BTreeMap<String, &Project> =
+            projects.iter().map(|(k, v)| (k.clone(), v)).collect();
+        let (resolved, report, unified_bom) = if projects.len() == spec.boards.len()
+            && !spec.boards.is_empty()
+            && spec.validate().is_ok()
+        {
+            match (
+                ResolvedAssembly::solve(&spec, &refs),
+                check_assembly(&spec, &refs),
+                build_unified_bom(&spec, &refs),
+            ) {
+                (Ok(r), Ok(rep), Ok(bom)) => (r, rep, bom),
+                _ => (
+                    empty_resolved_assembly(),
+                    empty_check_report(),
+                    empty_unified_bom(),
+                ),
+            }
+        } else {
+            (
+                empty_resolved_assembly(),
+                empty_check_report(),
+                empty_unified_bom(),
+            )
+        };
+
+        self.loaded = Some(LoadedAssembly {
+            path: None,
+            dirty: false,
+            spec,
+            projects,
+            drafts,
+            board_revisions,
+            board_statuses,
+            resolved,
+            report,
+            unified_bom,
+        });
+        self.workspace_synced_gen = sync_gen;
+    }
+
+    /// Build the live [`AssemblySceneInput`] for `Job::Assembly` from the currently loaded
+    /// assembly. Camera moves do NOT affect the fingerprint, so orbit/pan/zoom causes ZERO
+    /// geometry rebuilds.
+    pub fn build_scene_input(&self) -> Option<AssemblySceneInput> {
+        let loaded = self.loaded.as_ref()?;
+        if loaded.spec.boards.is_empty() {
+            return None;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        loaded.spec.name.hash(&mut hasher);
+        ((self.explode_fraction * 1000.0).round() as i32).hash(&mut hasher);
+        self.mechanical_xray.hash(&mut hasher);
+        self.isolated_board.hash(&mut hasher);
+
+        let mut boards = Vec::with_capacity(loaded.spec.boards.len());
+        for (idx, entry) in loaded.spec.boards.iter().enumerate() {
+            let Some(proj) = loaded.projects.get(&entry.id) else {
+                continue;
+            };
+            let Some(rb) = loaded.resolved.boards.get(&entry.id) else {
+                continue;
+            };
+            let slug = entry.board_id.clone().unwrap_or_else(|| entry.id.clone());
+            let rev_hash = loaded
+                .board_revisions
+                .get(&entry.id)
+                .cloned()
+                .unwrap_or_else(|| hash_project_revision(proj));
+            let explode_distance_mm = (idx as f64) * 24.0;
+            let explode_axis = [0.0, 0.0, 1.0];
+
+            entry.id.hash(&mut hasher);
+            slug.hash(&mut hasher);
+            rev_hash.hash(&mut hasher);
+            for row in &rb.transform.rotation {
+                for v in row {
+                    v.to_bits().hash(&mut hasher);
+                }
+            }
+            for v in &rb.transform.translation {
+                v.to_bits().hash(&mut hasher);
+            }
+
+            boards.push(AssemblyBoardInput {
+                id: entry.id.clone(),
+                board_slug: slug,
+                revision_hash: rev_hash,
+                project: Arc::new(proj.clone()),
+                transform: rb.transform,
+                explode_axis,
+                explode_distance_mm,
+            });
+        }
+
+        let mut interconnects: Vec<(String, AssemblyMeshPart)> = Vec::new();
+        for ric in &loaded.report.resolved_interconnects {
+            ric.id.hash(&mut hasher);
+            ric.mesh_parts.len().hash(&mut hasher);
+            for part in &ric.mesh_parts {
+                part.name.hash(&mut hasher);
+                part.positions_mm.len().hash(&mut hasher);
+                interconnects.push((ric.id.clone(), part.clone()));
+            }
+        }
+        // Include flex stiffeners too.
+        let all_parts = collect_assembly_mesh_parts(
+            &loaded.spec,
+            &loaded.resolved,
+            &loaded.report.resolved_interconnects,
+        );
+        if all_parts.len() > interconnects.len() {
+            for part in all_parts.into_iter().skip(interconnects.len()) {
+                part.name.hash(&mut hasher);
+                interconnects.push(("stiffener".into(), part));
+            }
+        }
+
+        let mut mechanicals = Vec::with_capacity(loaded.resolved.mechanicals.len());
+        for (idx, (id, mech)) in loaded.resolved.mechanicals.iter().enumerate() {
+            id.hash(&mut hasher);
+            mech.default_opacity.to_bits().hash(&mut hasher);
+            for v in &mech.transform.translation {
+                v.to_bits().hash(&mut hasher);
+            }
+            let inner_bounds_mm = mech.inner_bounds.map(|b| (b.min, b.max));
+            mechanicals.push(AssemblyMechanicalInput {
+                id: id.clone(),
+                transform: mech.transform,
+                default_opacity: mech.default_opacity,
+                inner_bounds_mm,
+                explode_axis: [0.0, 0.0, 1.0],
+                explode_distance_mm: (boards.len() + idx) as f64 * 24.0 + 18.0,
+                mesh: None,
+            });
+        }
+
+        Some(AssemblySceneInput {
+            fingerprint: hasher.finish(),
+            boards,
+            interconnects,
+            mechanicals,
+            display: AssemblyDisplayOptions {
+                explode_fraction: self.explode_fraction.clamp(0.0, 1.0),
+                mechanical_xray: self.mechanical_xray,
+                isolated_board: self.isolated_board.clone(),
+            },
+        })
+    }
+
+    /// Build the live 3D overlay (collision AABB wireframes + translate/rotate gizmo + snap guide).
+    pub fn build_overlay(&self) -> AssemblyOverlay {
+        let mut overlay = AssemblyOverlay::default();
+        let Some(loaded) = &self.loaded else {
+            return overlay;
+        };
+        let explode = f64::from(self.explode_fraction.clamp(0.0, 1.0));
+
+        if self.show_collision_aabbs {
+            for f in &loaded.report.findings {
+                let is_collision = f.code.contains("collision")
+                    || f.code.contains("clearance")
+                    || f.code.contains("overlap")
+                    || f.code.contains("bounds");
+                if !is_collision {
+                    continue;
+                }
+                let sev = match f.severity {
+                    FindingSeverity::Error => CollisionSeverity::Error,
+                    FindingSeverity::Warning => CollisionSeverity::Warning,
+                };
+                if let Some(at) = f.at_mm {
+                    let half = 4.0;
+                    overlay.collisions.push(CollisionBox {
+                        min_mm: [
+                            (at[0] - half) as f32,
+                            (at[1] - half) as f32,
+                            (at[2] - half) as f32,
+                        ],
+                        max_mm: [
+                            (at[0] + half) as f32,
+                            (at[1] + half) as f32,
+                            (at[2] + half) as f32,
+                        ],
+                        severity: sev,
+                        label: f.message.clone(),
+                    });
+                } else if f.boards.len() >= 2
+                    && let (Some(a), Some(b)) = (
+                        loaded.resolved.boards.get(&f.boards[0]),
+                        loaded.resolved.boards.get(&f.boards[1]),
+                    )
+                {
+                    let lo = [
+                        a.substrate_aabb.min[0].max(b.substrate_aabb.min[0]),
+                        a.substrate_aabb.min[1].max(b.substrate_aabb.min[1]),
+                        a.substrate_aabb.min[2].max(b.substrate_aabb.min[2]),
+                    ];
+                    let hi = [
+                        a.substrate_aabb.max[0].min(b.substrate_aabb.max[0]),
+                        a.substrate_aabb.max[1].min(b.substrate_aabb.max[1]),
+                        a.substrate_aabb.max[2].min(b.substrate_aabb.max[2]),
+                    ];
+                    let (min_mm, max_mm) = if lo[0] < hi[0] && lo[1] < hi[1] && lo[2] < hi[2] {
+                        (
+                            [lo[0] as f32, lo[1] as f32, lo[2] as f32],
+                            [hi[0] as f32, hi[1] as f32, hi[2] as f32],
+                        )
+                    } else {
+                        (
+                            [
+                                a.substrate_aabb.min[0] as f32,
+                                a.substrate_aabb.min[1] as f32,
+                                a.substrate_aabb.min[2] as f32,
+                            ],
+                            [
+                                a.substrate_aabb.max[0] as f32,
+                                a.substrate_aabb.max[1] as f32,
+                                a.substrate_aabb.max[2] as f32,
+                            ],
+                        )
+                    };
+                    overlay.collisions.push(CollisionBox {
+                        min_mm,
+                        max_mm,
+                        severity: sev,
+                        label: f.message.clone(),
+                    });
+                }
+            }
+        }
+
+        if self.gizmo_mode != GizmoMode::None
+            && let Some(AssemblyMemberRef::Board(board_id)) = &self.selected_member
+            && let Some((idx, _)) = loaded
+                .spec
+                .boards
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.id == *board_id)
+            && let Some(rb) = loaded.resolved.boards.get(board_id)
+        {
+            let mut center = rb.substrate_aabb.center();
+            center[2] += (idx as f64) * 24.0 * explode;
+            let span = (rb.substrate_aabb.max[0] - rb.substrate_aabb.min[0])
+                .max(rb.substrate_aabb.max[1] - rb.substrate_aabb.min[1])
+                .max(24.0);
+            overlay.gizmo = Some(AssemblyGizmo {
+                mode: self.gizmo_mode,
+                origin_mm: [center[0] as f32, center[1] as f32, center[2] as f32],
+                radius_mm: (span * 0.45).clamp(12.0, 42.0) as f32,
+                active_axis: self.gizmo_active_axis,
+                hovered_axis: self.gizmo_hovered_axis,
+            });
+        }
+
+        overlay.snap_guide = self.snap_guide.clone();
+        overlay
+    }
+
+    /// Apply an interactive gizmo translation (mm) or rotation (deg) delta to `board_id`,
+    /// keeping `KeptBoard` caches warm (transform-only repack).
+    pub fn apply_gizmo_delta(
+        &mut self,
+        board_id: &str,
+        axis: GizmoAxis,
+        delta: f64,
+    ) -> Result<(), String> {
+        if !delta.is_finite() || delta.abs() < 1e-6 {
+            return Ok(());
+        }
+        let Some(loaded) = &self.loaded else {
+            return Err("No active assembly".into());
+        };
+        let entry = loaded
+            .spec
+            .board(board_id)
+            .ok_or_else(|| format!("Board '{board_id}' not found"))?;
+        let rb = loaded
+            .resolved
+            .boards
+            .get(board_id)
+            .ok_or_else(|| format!("Board '{board_id}' transform unresolved"))?;
+
+        let (mut origin_mm, mut rot_deg) = match &entry.placement {
+            BoardPlacement::Explicit {
+                origin_nm,
+                rotation_mdeg,
+            } => (
+                [
+                    origin_nm[0].to_mm_f64(),
+                    origin_nm[1].to_mm_f64(),
+                    origin_nm[2].to_mm_f64(),
+                ],
+                [
+                    rotation_mdeg[0].to_degrees_f64(),
+                    rotation_mdeg[1].to_degrees_f64(),
+                    rotation_mdeg[2].to_degrees_f64(),
+                ],
+            ),
+            BoardPlacement::Mate(_) => (rb.transform.translation, [0.0, 0.0, 0.0]),
+        };
+
+        let axis_idx = match axis {
+            GizmoAxis::X => 0,
+            GizmoAxis::Y => 1,
+            GizmoAxis::Z => 2,
+        };
+        match self.gizmo_mode {
+            GizmoMode::Translate => {
+                origin_mm[axis_idx] += delta;
+            }
+            GizmoMode::Rotate => {
+                rot_deg[axis_idx] = (rot_deg[axis_idx] + delta).rem_euclid(360.0);
+            }
+            GizmoMode::None => return Ok(()),
+        }
+
+        let placement = BoardPlacement::Explicit {
+            origin_nm: [
+                Nm::from_mm_f64_rounded(origin_mm[0]).map_err(|e| e.to_string())?,
+                Nm::from_mm_f64_rounded(origin_mm[1]).map_err(|e| e.to_string())?,
+                Nm::from_mm_f64_rounded(origin_mm[2]).map_err(|e| e.to_string())?,
+            ],
+            rotation_mdeg: [
+                Angle::from_degrees_f64_rounded(rot_deg[0]).map_err(|e| e.to_string())?,
+                Angle::from_degrees_f64_rounded(rot_deg[1]).map_err(|e| e.to_string())?,
+                Angle::from_degrees_f64_rounded(rot_deg[2]).map_err(|e| e.to_string())?,
+            ],
+        };
+        self.apply_board_placement(board_id, placement)?;
+        self.update_connector_snap_preview(board_id);
+        Ok(())
+    }
+
+    /// Update `snap_guide` if the moved board has a connector close to a sibling board's connector.
+    fn update_connector_snap_preview(&mut self, board_id: &str) {
+        self.snap_guide = self
+            .find_nearest_connector_pair(board_id)
+            .filter(|cand| cand.distance_mm <= 18.0)
+            .map(|cand| SnapGuide {
+                from_mm: [
+                    cand.child_pos_mm[0] as f32,
+                    cand.child_pos_mm[1] as f32,
+                    cand.child_pos_mm[2] as f32,
+                ],
+                to_mm: [
+                    cand.parent_pos_mm[0] as f32,
+                    cand.parent_pos_mm[1] as f32,
+                    cand.parent_pos_mm[2] as f32,
+                ],
+                label: format!(
+                    "{}.{} ↔ {}.{} ({:.1} mm)",
+                    cand.child_board,
+                    cand.child_connector,
+                    cand.parent_board,
+                    cand.parent_connector,
+                    cand.distance_mm
+                ),
+            });
+    }
+
+    fn find_nearest_connector_pair(&self, board_id: &str) -> Option<ConnectorSnapCandidate> {
+        let loaded = self.loaded.as_ref()?;
+        let child_proj = loaded.projects.get(board_id)?;
+        let child_rb = loaded.resolved.boards.get(board_id)?;
+        let child_conns = board_connector_designators(Some(child_proj));
+
+        let mut best: Option<ConnectorSnapCandidate> = None;
+        for other in &loaded.spec.boards {
+            if other.id == board_id {
+                continue;
+            }
+            let Some(parent_proj) = loaded.projects.get(&other.id) else {
+                continue;
+            };
+            let Some(parent_rb) = loaded.resolved.boards.get(&other.id) else {
+                continue;
+            };
+            let parent_conns = board_connector_designators(Some(parent_proj));
+            for cc in &child_conns {
+                let Some(c_local) = connector_origin_mm(child_proj, cc) else {
+                    continue;
+                };
+                let c_world = child_rb.transform.apply(c_local);
+                for pc in &parent_conns {
+                    let Some(p_local) = connector_origin_mm(parent_proj, pc) else {
+                        continue;
+                    };
+                    let p_world = parent_rb.transform.apply(p_local);
+                    let dx = c_world[0] - p_world[0];
+                    let dy = c_world[1] - p_world[1];
+                    let dz = c_world[2] - p_world[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if best.as_ref().is_none_or(|b| dist < b.distance_mm) {
+                        best = Some(ConnectorSnapCandidate {
+                            parent_board: other.id.clone(),
+                            parent_connector: pc.clone(),
+                            parent_pos_mm: p_world,
+                            child_board: board_id.to_owned(),
+                            child_connector: cc.clone(),
+                            child_pos_mm: c_world,
+                            distance_mm: dist,
+                        });
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Snap the selected board's nearest connector to its sibling board's connector via a
+    /// parametric `StackedBoardToBoard` mate (8.5 mm mated stack height).
+    pub fn snap_selected_board_connectors(&mut self) -> Result<String, String> {
+        let board_id = match &self.selected_member {
+            Some(AssemblyMemberRef::Board(id)) => id.clone(),
+            _ => return Err("Select a board in the 3D Assembly first to snap connectors.".into()),
+        };
+        let cand = self.find_nearest_connector_pair(&board_id).ok_or_else(|| {
+            format!("No mating connector pair found for board '{board_id}' against sibling boards.")
+        })?;
+        let placement = BoardPlacement::Mate(MateConstraint::StackedBoardToBoard {
+            parent_board: cand.parent_board.clone(),
+            parent_connector: cand.parent_connector.clone(),
+            child_connector: cand.child_connector.clone(),
+            mated_height_nm: Nm::from_mm_f64_rounded(8.5).map_err(|e| e.to_string())?,
+            rotation_mdeg: Angle::ZERO,
+            face_to_face: true,
+        });
+        self.apply_board_placement(&board_id, placement)?;
+        self.snap_guide = None;
+        let msg = format!(
+            "Snapped {}.{} ↔ {}.{} (8.5 mm stacked mate)",
+            cand.child_board, cand.child_connector, cand.parent_board, cand.parent_connector
+        );
+        self.status_note = Some(msg.clone());
+        Ok(msg)
+    }
+
+    /// Build the ribbon definition for `Workspace::Assembly`.
+    pub fn ribbon(&self) -> Ribbon {
+        let tabs = vec![
+            RibbonTab {
+                id: "asm-boards",
+                label: "Boards & Mates",
+                active: self.tab == AssemblyTab::BoardsMates,
+            },
+            RibbonTab {
+                id: "asm-erc",
+                label: "ERC & Netlist",
+                active: self.tab == AssemblyTab::Erc3d,
+            },
+            RibbonTab {
+                id: "asm-interconnects",
+                label: "Interconnects",
+                active: self.tab == AssemblyTab::Interconnects,
+            },
+            RibbonTab {
+                id: "asm-bom",
+                label: "BOM & Sync",
+                active: self.tab == AssemblyTab::BomPanel,
+            },
+        ];
+        let has_board_selected = matches!(self.selected_member, Some(AssemblyMemberRef::Board(_)));
+        let groups = vec![
+            RibbonGroup {
+                label: "Transform",
+                tools: vec![
+                    RibbonTool::new("asm-select", "select", "Select")
+                        .selected(self.gizmo_mode == GizmoMode::None)
+                        .tip("Pick boards, interconnects, and mechanical shells"),
+                    RibbonTool::new("asm-translate", "move", "Move")
+                        .selected(self.gizmo_mode == GizmoMode::Translate)
+                        .enabled(has_board_selected)
+                        .tip("Drag selected board along X/Y/Z (transform-only repack)"),
+                    RibbonTool::new("asm-rotate", "rotate", "Rotate")
+                        .selected(self.gizmo_mode == GizmoMode::Rotate)
+                        .enabled(has_board_selected)
+                        .tip("Rotate selected board around X/Y/Z"),
+                    RibbonTool::new("asm-snap", "component", "Snap")
+                        .enabled(has_board_selected)
+                        .tip("Snap selected board to nearest sibling connector pair"),
+                ],
+            },
+            RibbonGroup {
+                label: "Inspect",
+                tools: vec![
+                    RibbonTool::new("asm-xray", "plane", "X-Ray")
+                        .selected(self.mechanical_xray)
+                        .tip("Toggle translucent Mechanical X-Ray shells"),
+                    RibbonTool::new("asm-aabb", "sketch", "Collisions")
+                        .selected(self.show_collision_aabbs)
+                        .tip("Toggle live 3D collision & clearance AABB wireframes"),
+                    RibbonTool::new("asm-isolate", "component", "Isolate")
+                        .selected(self.isolated_board.is_some())
+                        .enabled(has_board_selected || self.isolated_board.is_some())
+                        .tip("Isolate selected board by dimming sibling boards"),
+                    RibbonTool::new("asm-fit", "fit", "Fit")
+                        .tip("Frame the entire 3D assembly"),
+                ],
+            },
+            RibbonGroup {
+                label: "Publish",
+                tools: vec![
+                    RibbonTool::new("asm-edit-board", "plane", "Edit Board")
+                        .enabled(has_board_selected)
+                        .tip("Return to the selected child board's PCB workspace"),
+                    RibbonTool::new("asm-sync-hub", "component", "Sync Hub")
+                        .enabled(!self.hub_sync_busy && self.loaded.is_some())
+                        .tip("1-click holistic Hub sync: changed boards, .glb, rolled-up BOM & 3D notes"),
+                ],
+            },
+        ];
+        Ribbon {
+            tabs,
+            groups,
+            notice: None,
+        }
+    }
+
+    /// Handle a ribbon tab click in `Workspace::Assembly`.
+    pub fn on_ribbon_tab(&mut self, tab: &str) {
+        match tab {
+            "asm-boards" => self.tab = AssemblyTab::BoardsMates,
+            "asm-erc" => self.tab = AssemblyTab::Erc3d,
+            "asm-interconnects" => self.tab = AssemblyTab::Interconnects,
+            "asm-bom" => self.tab = AssemblyTab::BomPanel,
+            _ => {}
+        }
+    }
+
+    /// Handle a ribbon tool click in `Workspace::Assembly`.
+    pub fn on_ribbon_tool(&mut self, tool: &str) {
+        match tool {
+            "asm-select" => {
+                self.gizmo_mode = GizmoMode::None;
+                self.gizmo_active_axis = None;
+            }
+            "asm-translate" => {
+                self.gizmo_mode = if self.gizmo_mode == GizmoMode::Translate {
+                    GizmoMode::None
+                } else {
+                    GizmoMode::Translate
+                };
+            }
+            "asm-rotate" => {
+                self.gizmo_mode = if self.gizmo_mode == GizmoMode::Rotate {
+                    GizmoMode::None
+                } else {
+                    GizmoMode::Rotate
+                };
+            }
+            "asm-snap" => {
+                if let Err(e) = self.snap_selected_board_connectors() {
+                    self.error = Some(e);
+                }
+            }
+            "asm-xray" => {
+                self.mechanical_xray = !self.mechanical_xray;
+            }
+            "asm-aabb" => {
+                self.show_collision_aabbs = !self.show_collision_aabbs;
+            }
+            "asm-isolate" => {
+                if self.isolated_board.is_some() {
+                    self.isolated_board = None;
+                } else if let Some(AssemblyMemberRef::Board(id)) = &self.selected_member {
+                    self.isolated_board = Some(id.clone());
+                }
+            }
+            "asm-fit" => {
+                self.pending_actions.push(AssemblyUiAction::FitCamera);
+            }
+            "asm-edit-board" => {
+                if let Some(AssemblyMemberRef::Board(id)) = &self.selected_member {
+                    self.pending_actions
+                        .push(AssemblyUiAction::ReturnToBoard(id.clone()));
+                }
+            }
+            "asm-sync-hub" => {
+                self.pending_actions
+                    .push(AssemblyUiAction::TriggerHolisticHubSync);
+            }
+            _ => {}
+        }
+    }
+}
+
+struct ConnectorSnapCandidate {
+    parent_board: String,
+    parent_connector: String,
+    parent_pos_mm: [f64; 3],
+    child_board: String,
+    child_connector: String,
+    child_pos_mm: [f64; 3],
+    distance_mm: f64,
+}
+
+fn connector_origin_mm(project: &Project, designator: &str) -> Option<[f64; 3]> {
+    let inst = project
+        .instances
+        .iter()
+        .find(|i| i.designator == designator)?;
+    let pl = project.placements.iter().find(|p| p.instance == inst.id)?;
+    let xy = pl.position_mm();
+    Some([xy[0], xy[1], 0.0])
+}
+
+/// Render the full live interactive `Workspace::Assembly` surface (3D Assembly Viewport on
+/// the left + docked Inspector card on the right with Explode, X-Ray, Collisions, Gizmos,
+/// Cross-Board Netlist & ERC Inspector, 3D Hub `ProjectNote` pins, and 1-click Hub Sync).
+pub fn assembly_workspace_canvas_ui(
+    ui: &mut egui::Ui,
+    state: &mut AssemblyInspectorState,
+    scene: &mut SceneController,
+) {
+    let ctx = ui.ctx().clone();
+    state.poll_pickers();
+    let total = ui.max_rect();
+    let inspector_w = (total.width() * 0.31).clamp(320.0, 440.0);
+    let viewport_rect = egui::Rect::from_min_max(
+        total.min,
+        egui::pos2(
+            (total.right() - inspector_w - 8.0).max(total.left() + 200.0),
+            total.bottom(),
+        ),
+    );
+    let inspector_rect = egui::Rect::from_min_max(
+        egui::pos2(viewport_rect.right() + 8.0, total.top()),
+        total.max,
+    );
+
+    // 1. Live 3D Assembly Viewport
+    ui.scope_builder(egui::UiBuilder::new().max_rect(viewport_rect), |ui| {
+        ui.set_clip_rect(viewport_rect);
+        let overlay = state.build_overlay();
+        scene.viewport.set_assembly_overlay(Some(&overlay));
+        scene.highlight_assembly_member(state.selected_member.as_ref());
+
+        // Handle interactive screen-space gizmo dragging before normal viewport click.
+        let gizmo_consumed = handle_gizmo_drag(ui, state, scene, &overlay);
+
+        let pick = scene.viewport.show(ui, crate::viewport::NavCaps::BOARD);
+        if !gizmo_consumed && let Some(picked) = pick {
+            state.selected_member = picked.and_then(|id| scene.assembly_member(id).cloned());
+        }
+
+        // Render projected 3D Hub `ProjectNote` pins cleanly over the 3D viewport.
+        if state.show_3d_notes && !state.hub_notes.is_empty() {
+            paint_3d_note_pins(ui, state, scene);
+        }
+
+        // Top-left compact status & selected-member HUD pill inside the 3D viewport.
+        let hud_rect = egui::Rect::from_min_size(
+            viewport_rect.min + egui::vec2(12.0, 12.0),
+            egui::vec2((viewport_rect.width() - 24.0).max(120.0), 32.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(hud_rect), |ui| {
+            ui.horizontal(|ui| {
+                if let Some(loaded) = &state.loaded {
+                    let stale_count = loaded.missing_or_stale_boards().len();
+                    let err_count = loaded.report.errors().count() + stale_count;
+                    let warn_count = loaded.report.warnings().count();
+                    let (lvl, text) = verification_pill_status(
+                        loaded.spec.boards.len(),
+                        err_count,
+                        warn_count,
+                        loaded.report.passed() && stale_count == 0,
+                        loaded.dirty,
+                    );
+                    toast::state_chip(ui, lvl, &text);
+                }
+                if let Some(member) = &state.selected_member {
+                    let label = format!("Selected: {}", member.node_key());
+                    toast::state_chip(ui, None, &label);
+                }
+                if let Some(iso) = &state.isolated_board {
+                    let resp = toast::pill(ui, Some(Level::Info), &format!("Isolated: {iso}"));
+                    if resp.closed {
+                        state.isolated_board = None;
+                    }
+                }
+                if let Some(stage) = &state.hub_sync_stage {
+                    toast::status_chip(ui, None, stage);
+                }
+            });
+        });
+    });
+
+    // 2. Right docked Assembly Inspector card
+    crate::shell::column_card(
+        &ctx,
+        "assembly-inspector-dock",
+        inspector_rect,
+        crate::shell::COLUMN_CARD_INSET,
+        |ui| {
+            render_assembly_dock_inspector(&ctx, ui, state);
+        },
+    );
+}
+
+fn handle_gizmo_drag(
+    ui: &egui::Ui,
+    state: &mut AssemblyInspectorState,
+    scene: &SceneController,
+    overlay: &AssemblyOverlay,
+) -> bool {
+    let Some(gizmo) = overlay.gizmo.as_ref().filter(|g| g.mode != GizmoMode::None) else {
+        state.gizmo_active_axis = None;
+        state.gizmo_hovered_axis = None;
+        state.gizmo_drag_prev = None;
+        return false;
+    };
+    let Some(AssemblyMemberRef::Board(board_id)) = state.selected_member.clone() else {
+        return false;
+    };
+    let origin = [
+        f64::from(gizmo.origin_mm[0]),
+        f64::from(gizmo.origin_mm[1]),
+        f64::from(gizmo.origin_mm[2]),
+    ];
+    let Some(origin_px) = scene.viewport.project_world_to_screen(origin) else {
+        return false;
+    };
+    let (pointer_pos, primary_down, primary_pressed) = ui.input(|i| {
+        (
+            i.pointer.hover_pos(),
+            i.pointer.primary_down(),
+            i.pointer.primary_pressed(),
+        )
+    });
+
+    // Project each axis tip to screen space to hit-test and measure drag along axis.
+    let mut axis_tips: [(GizmoAxis, Option<egui::Pos2>); 3] = [
+        (GizmoAxis::X, None),
+        (GizmoAxis::Y, None),
+        (GizmoAxis::Z, None),
+    ];
+    for (axis, tip_slot) in &mut axis_tips {
+        let u = axis.unit();
+        let tip = [
+            origin[0] + f64::from(u[0] * gizmo.radius_mm),
+            origin[1] + f64::from(u[1] * gizmo.radius_mm),
+            origin[2] + f64::from(u[2] * gizmo.radius_mm),
+        ];
+        *tip_slot = scene.viewport.project_world_to_screen(tip);
+    }
+
+    // Hover test against axis segments.
+    state.gizmo_hovered_axis = pointer_pos.and_then(|p| {
+        let mut best: Option<(GizmoAxis, f32)> = None;
+        for (axis, tip_opt) in axis_tips {
+            let Some(tip) = tip_opt else {
+                continue;
+            };
+            let dist = dist_point_to_segment(p, origin_px, tip);
+            if dist <= 12.0 && best.is_none_or(|(_, bd)| dist < bd) {
+                best = Some((axis, dist));
+            }
+        }
+        best.map(|(a, _)| a)
+    });
+
+    if primary_pressed && let Some(axis) = state.gizmo_hovered_axis {
+        state.gizmo_active_axis = Some(axis);
+        state.gizmo_drag_prev = pointer_pos;
+        return true;
+    }
+
+    if primary_down
+        && let Some(active) = state.gizmo_active_axis
+        && let (Some(prev), Some(curr)) = (state.gizmo_drag_prev, pointer_pos)
+    {
+        let screen_delta = curr - prev;
+        state.gizmo_drag_prev = Some(curr);
+        if screen_delta.length_sq() > 0.25 {
+            let tip_opt = axis_tips
+                .iter()
+                .find(|(a, _)| *a == active)
+                .and_then(|(_, p)| *p);
+            if let Some(tip) = tip_opt {
+                let axis_vec = tip - origin_px;
+                let axis_len = axis_vec.length().max(1.0);
+                let proj_px = screen_delta.dot(axis_vec / axis_len);
+                let delta = match gizmo.mode {
+                    GizmoMode::Translate => {
+                        f64::from(proj_px) * (f64::from(gizmo.radius_mm) / f64::from(axis_len))
+                    }
+                    GizmoMode::Rotate => f64::from(proj_px) * 0.5,
+                    GizmoMode::None => 0.0,
+                };
+                if let Err(e) = state.apply_gizmo_delta(&board_id, active, delta) {
+                    state.error = Some(e);
+                }
+            }
+        }
+        return true;
+    }
+
+    if !primary_down {
+        state.gizmo_active_axis = None;
+        state.gizmo_drag_prev = None;
+    }
+    false
+}
+
+fn dist_point_to_segment(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq < 1e-4 {
+        return (p - a).length();
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    let proj = a + ab * t;
+    (p - proj).length()
+}
+
+fn paint_3d_note_pins(ui: &mut egui::Ui, state: &AssemblyInspectorState, scene: &SceneController) {
+    let Some(loaded) = &state.loaded else {
+        return;
+    };
+    let explode = f64::from(state.explode_fraction.clamp(0.0, 1.0));
+    let t = sparksmith_ui::theme::Tokens::get();
+    for (idx, pin) in state.hub_notes.iter().enumerate() {
+        let world_mm = resolve_note_world_mm(loaded, pin, explode);
+        let Some(pos) = scene.viewport.project_world_to_screen(world_mm) else {
+            continue;
+        };
+        let badge_rect = egui::Rect::from_center_size(pos, egui::vec2(22.0, 22.0));
+        let fill = if pin.resolved { t.text_dim } else { t.accent };
+        ui.painter().circle_filled(pos, 10.0, fill);
+        ui.painter()
+            .circle_stroke(pos, 10.0, egui::Stroke::new(1.5, t.toolbar));
+        ui.painter().text(
+            pos,
+            egui::Align2::CENTER_CENTER,
+            format!("{}", idx + 1),
+            egui::FontId::proportional(t.font_small),
+            t.toolbar,
+        );
+        let resp = ui.interact(
+            badge_rect,
+            ui.scope_id().with(("asm-note-pin", pin.note_id, idx)),
+            egui::Sense::hover(),
+        );
+        resp.on_hover_text(format!(
+            "#{}: {} ({})\n{}",
+            idx + 1,
+            pin.node_key,
+            pin.author,
+            pin.body
+        ));
+    }
+}
+
+fn resolve_note_world_mm(loaded: &LoadedAssembly, pin: &AssemblyNotePin, explode: f64) -> [f64; 3] {
+    if let Some(board_id) = pin.node_key.strip_prefix("pcb__")
+        && let Some((idx, _)) = loaded
+            .spec
+            .boards
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.id == board_id)
+        && let Some(rb) = loaded.resolved.boards.get(board_id)
+    {
+        let mut p = rb.transform.apply(pin.local_pos_mm);
+        p[2] += (idx as f64) * 24.0 * explode;
+        return p;
+    }
+    if let Some(mech_id) = pin.node_key.strip_prefix("mech__")
+        && let Some(rm) = loaded.resolved.mechanicals.get(mech_id)
+    {
+        return rm.transform.apply(pin.local_pos_mm);
+    }
+    pin.local_pos_mm
+}
+
+fn render_assembly_dock_inspector(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &mut AssemblyInspectorState,
+) {
+    if let Some(err) = &state.error {
+        kit::refusal_wrapped(ui, err);
+    }
+    if let Some(note) = &state.status_note {
+        kit::note(ui, note);
+    }
+
+    // 3D Viewport Controls section (Explode 0-100%, Mechanical X-Ray, Collision AABBs, Gizmo)
+    kit::section(
+        ui,
+        "asm-3d-controls",
+        "3D Assembly View",
+        true,
+        None,
+        |ui| {
+            let mut explode_pct = state.explode_fraction * 100.0;
+            if kit::slider_row(ui, "Explode", &mut explode_pct, 0.0..=100.0, |v| {
+                format!("{:.0}%", v)
+            }) {
+                state.explode_fraction = (explode_pct / 100.0).clamp(0.0, 1.0);
+            }
+            kit::check_row(ui, "Mechanical X-Ray", &mut state.mechanical_xray);
+            kit::check_row(ui, "Collision AABBs", &mut state.show_collision_aabbs);
+            kit::check_row(ui, "3D Hub Notes", &mut state.show_3d_notes);
+
+            let gizmo_choices = [
+                (GizmoMode::None, "Off".to_owned()),
+                (GizmoMode::Translate, "Translate (XYZ)".to_owned()),
+                (GizmoMode::Rotate, "Rotate (XYZ)".to_owned()),
+            ];
+            kit::choice_row(ui, "Gizmo", &mut state.gizmo_mode, &gizmo_choices);
+
+            if let Some(AssemblyMemberRef::Board(board_id)) = state.selected_member.clone() {
+                kit::actions(ui, |ui| {
+                    let iso_label = if state.isolated_board.as_deref() == Some(board_id.as_str()) {
+                        "Show all"
+                    } else {
+                        "Isolate"
+                    };
+                    if ui_kit::button(ui, iso_label, Button::Small).clicked() {
+                        if state.isolated_board.as_deref() == Some(board_id.as_str()) {
+                            state.isolated_board = None;
+                        } else {
+                            state.isolated_board = Some(board_id.clone());
+                        }
+                    }
+                    if ui_kit::button(ui, "Snap Connectors", Button::Small).clicked()
+                        && let Err(e) = state.snap_selected_board_connectors()
+                    {
+                        state.error = Some(e);
+                    }
+                    if ui_kit::button(ui, format!("Return to {board_id}"), Button::Small).clicked()
+                    {
+                        state
+                            .pending_actions
+                            .push(AssemblyUiAction::ReturnToBoard(board_id));
+                    }
+                });
+            }
+        },
+    );
+
+    // 1-Click Holistic Hub Sync & 3D Note Pin Composer
+    kit::section(ui, "asm-hub-sync", "Holistic Hub Sync", false, None, |ui| {
+        kit::text_row(ui, "Hub project", &mut state.hub_project_input);
+        let stale = state.missing_or_stale_boards();
+        if !stale.is_empty() {
+            kit::refusal_wrapped(
+                ui,
+                "Sync blocked: resolve missing or stale pinned board references first.",
+            );
+        }
+        if let Some(rev) = state.last_hub_assembly_rev {
+            kit::value_row(ui, "Last synced", &format!("Assembly rev #{rev}"));
+        }
+        if let Some(bom) = &state.rolled_up_bom {
+            kit::value_row(
+                ui,
+                "Rolled-up BOM",
+                &format!(
+                    "{} boards · {} unique lines · {} fitted parts",
+                    bom.boards_included, bom.unique_lines, bom.total_fitted_parts
+                ),
+            );
+        }
+        kit::actions(ui, |ui| {
+            let can_sync = !state.hub_sync_busy && state.loaded.is_some() && stale.is_empty();
+            ui.add_enabled_ui(can_sync, |ui| {
+                if ui_kit::button(ui, "1-Click Sync to Hub", Button::Primary).clicked() {
+                    state
+                        .pending_actions
+                        .push(AssemblyUiAction::TriggerHolisticHubSync);
+                }
+            });
+        });
+
+        if let Some(member) = state.selected_member.clone() {
+            kit::rule(ui);
+            kit::text_row(ui, "3D Note", &mut state.draft_note_body);
+            let can_pin = !state.draft_note_body.trim().is_empty();
+            kit::actions(ui, |ui| {
+                ui.add_enabled_ui(can_pin, |ui| {
+                    if ui_kit::button(
+                        ui,
+                        format!("Pin note on {}", member.node_key()),
+                        Button::Small,
+                    )
+                    .clicked()
+                    {
+                        let body = state.draft_note_body.trim().to_owned();
+                        state.draft_note_body.clear();
+                        state.pending_actions.push(AssemblyUiAction::CreateNotePin {
+                            node_key: member.node_key(),
+                            local_pos_mm: [0.0, 0.0, 2.0],
+                            normal_dir: [0.0, 0.0, 1.0],
+                            body,
+                        });
+                    }
+                });
+            });
+        }
+    });
+
+    kit::rule(ui);
+
+    // Tabbed Assembly Details (reusing the exact same tab renderers!)
+    ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
+    egui::ScrollArea::vertical()
+        .id_salt("asm-dock-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            match state.tab {
+                AssemblyTab::BoardsMates => render_boards_tab(ctx, ui, state),
+                AssemblyTab::Interconnects => render_interconnects_tab(ui, state),
+                AssemblyTab::Erc3d => {
+                    let mut emitted = Vec::new();
+                    if let Some(loaded) = &state.loaded {
+                        render_erc_tab(ui, loaded, &mut emitted);
+                    }
+                    state.pending_actions.extend(emitted);
+                }
+                AssemblyTab::BomPanel => render_bom_panel_tab(ctx, ui, state),
+            }
+            ui.add_space(12.0);
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3386,6 +5238,110 @@ mod tests {
         let reloaded = state.loaded.as_ref().ok_or("reloaded missing")?;
         assert_eq!(reloaded.spec.boards.len(), 2);
         assert_eq!(reloaded.spec.interconnects.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn explode_xray_aabb_gizmo_and_erc_hop_trace_work_end_to_end() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let p1 = dir.path().join("main.sparksmith");
+        let p2 = dir.path().join("daughter.sparksmith");
+        write_demo_board(&p1, "Main", 45.0, 35.0)?;
+        write_demo_board(&p2, "Daughter", 30.0, 25.0)?;
+
+        let mut state = AssemblyInspectorState {
+            workspace_active: true,
+            ..Default::default()
+        };
+        state.new_assembly("rig-3d");
+        let b1 = state.add_board_from_path(p1)?;
+        let b2 = state.add_board_from_path(p2)?;
+
+        // Move b2 into collision with b1 via explicit placement so collision AABB overlay triggers.
+        state.apply_board_placement(
+            &b2,
+            BoardPlacement::Explicit {
+                origin_nm: [Nm::ZERO, Nm::ZERO, Nm::ZERO],
+                rotation_mdeg: [Angle::ZERO; 3],
+            },
+        )?;
+        let loaded = state.loaded.as_ref().ok_or("loaded")?;
+        assert!(
+            !loaded.report.passed(),
+            "overlapping boards must trigger collision error"
+        );
+        let (pill_level, pill_text) = verification_pill_status(
+            loaded.spec.boards.len(),
+            loaded.report.errors().count(),
+            loaded.report.warnings().count(),
+            loaded.report.passed(),
+            loaded.dirty,
+        );
+        assert_eq!(pill_level, Some(Level::Error));
+        assert!(pill_text.starts_with("FAIL"));
+
+        // Verify live 3D overlay carries collision AABB + gizmo.
+        state.selected_member = Some(AssemblyMemberRef::Board(b2.clone()));
+        state.gizmo_mode = GizmoMode::Translate;
+        state.show_collision_aabbs = true;
+        state.explode_fraction = 0.5;
+        state.mechanical_xray = true;
+        let overlay = state.build_overlay();
+        assert!(!overlay.collisions.is_empty());
+        assert!(overlay.gizmo.is_some());
+
+        // Gizmo translate along Z separates the boards cleanly.
+        state.apply_gizmo_delta(&b2, GizmoAxis::Z, 12.0)?;
+        let scene_input = state.build_scene_input().ok_or("scene input")?;
+        assert!((scene_input.display.explode_fraction - 0.5).abs() < 1e-4);
+        assert!(scene_input.display.mechanical_xray);
+
+        // Verify canonical hop trace formatting.
+        let hop = CrossBoardHop {
+            from_board: "main".into(),
+            from_connector: "J1".into(),
+            from_pin: "3".into(),
+            from_net: "SPI_MOSI".into(),
+            interconnect_id: "ffc1".into(),
+            interconnect_summary: "Straight, 45.0 mm".into(),
+            to_board: "daughter".into(),
+            to_connector: "J2".into(),
+            to_pin: "3".into(),
+            to_net: "SPI_MOSI".into(),
+            pin_flipped: false,
+            missing_return_path: false,
+        };
+        assert_eq!(
+            hop.format_trace(),
+            "main:J1.3 (SPI_MOSI) ──[ffc1: Straight, 45.0 mm]──> daughter:J2.3 (SPI_MOSI)"
+        );
+
+        // Missing pinned board blocks sync cleanly.
+        if let Some(loaded_mut) = state.loaded.as_mut() {
+            loaded_mut.board_statuses.insert(
+                b1.clone(),
+                BoardReferenceStatus::Missing {
+                    reason: format!("Board '{b1}' missing from workspace"),
+                },
+            );
+        }
+        assert_eq!(state.missing_or_stale_boards().len(), 1);
+
+        // Render full Assembly workspace canvas headless without panicking.
+        let ctx = egui::Context::default();
+        let mut scene = SceneController::new(ctx.clone(), crate::viewport::Viewport::detached());
+        state.hub_notes.push(AssemblyNotePin {
+            note_id: 1,
+            node_key: format!("pcb__{b2}"),
+            local_pos_mm: [5.0, 5.0, 1.0],
+            normal_dir: [0.0, 0.0, 1.0],
+            author: "alice@acme.com".into(),
+            body: "Check connector clearance".into(),
+            resolved: false,
+        });
+        let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+            assembly_workspace_canvas_ui(ui, &mut state, &mut scene);
+        });
         Ok(())
     }
 }

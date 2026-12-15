@@ -12,6 +12,7 @@
 //! sharing vanilla upstream `solidcraft_viewport_gpu::view` geometry types
 //! (`GpuScene`, `InstancedMesh`, `SharedTris`, `SceneBlock`).
 
+pub mod assembly_overlay;
 pub mod copper_relief;
 pub mod heatmap;
 pub mod ibl;
@@ -19,6 +20,10 @@ mod renderer;
 pub mod scene;
 pub mod studio_render;
 
+pub use assembly_overlay::{
+    AssemblyGizmo, AssemblyOverlay, CollisionBox, CollisionSeverity, GizmoAxis, GizmoMode,
+    SnapGuide,
+};
 pub use copper_relief::CopperReliefMap;
 #[allow(unused_imports)]
 pub use heatmap::{PdnHeatmapMode, PdnHeatmapOverlay, encode_pdn_heatmap_rgba};
