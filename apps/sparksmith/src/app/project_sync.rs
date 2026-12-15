@@ -16,8 +16,9 @@ use crate::program_hub_ui::{self, ProgramHubAction, ProgramHubState};
 use crate::review_pins_ui::{self, ReviewAction, ReviewWorkspaceState};
 use egui::vec2;
 use sparksmith_assist::collab_client::{
-    CollabError, CollabEvent, CollabHttpClient, CollabJoinRequest, CollabSessionHandle,
-    CollabToken, E2EE_COLLAB_UNSUPPORTED_MESSAGE,
+    COLLAB_RESYNC_REQUIRED_MESSAGE, CollabError, CollabEvent, CollabHttpClient, CollabJoinRequest,
+    CollabSessionHandle, CollabToken, E2EE_COLLAB_UNSUPPORTED_MESSAGE,
+    format_resync_required_message,
 };
 use sparksmith_assist::e2ee::{
     AccountKeypair, HubE2eeClient, HubE2eeEnvelope, HubMilestoneTag, HubProjectE2eePolicy,
@@ -555,6 +556,7 @@ enum CoopConnectResult {
     },
     PlanRequired(String),
     E2eeUnsupported(String),
+    ResyncRequired(String),
     Failed(String),
 }
 
@@ -586,7 +588,9 @@ pub(super) struct CoopRoomState {
 
 impl CoopRoomState {
     pub(super) fn is_editing_live(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| h.role().can_edit())
+        self.handle
+            .as_ref()
+            .is_some_and(|h| h.role().can_edit() && !h.is_disconnected() && !h.is_resync_required())
     }
 
     fn sync_canvas(&self) {
@@ -3411,6 +3415,9 @@ impl App {
                     Err(CollabError::E2eeUnsupported { message }) => {
                         let _ = tx.send(CoopConnectResult::E2eeUnsupported(message));
                     }
+                    Err(CollabError::ResyncRequired { message }) => {
+                        let _ = tx.send(CoopConnectResult::ResyncRequired(message));
+                    }
                     Err(err) => {
                         let _ = tx.send(CoopConnectResult::Failed(err.to_string()));
                     }
@@ -3451,6 +3458,12 @@ impl App {
                 }
                 self.leave_coop_room();
                 self.project_sync.coop.error = Some(message);
+            }
+            Err(CollabError::ResyncRequired { message }) => {
+                let banner = format_resync_required_message(&message);
+                self.leave_coop_room();
+                self.project_sync.coop.error = Some(banner.clone());
+                self.say(Level::Warning, banner);
             }
             Err(err) => {
                 self.project_sync.coop.error = Some(err.to_string());
@@ -3505,6 +3518,12 @@ impl App {
                     self.project_sync.coop.reset();
                     self.project_sync.coop.error = Some(message);
                 }
+                Ok(CoopConnectResult::ResyncRequired(message)) => {
+                    let banner = format_resync_required_message(&message);
+                    self.project_sync.coop.reset();
+                    self.project_sync.coop.error = Some(banner.clone());
+                    self.say(Level::Warning, banner);
+                }
                 Ok(CoopConnectResult::Failed(why)) => {
                     self.project_sync.coop.reset();
                     self.project_sync.coop.error = Some(why);
@@ -3521,8 +3540,9 @@ impl App {
             incoming_ops,
             events,
             latest_peers,
-            latest_seq,
             handle_e2ee_revoked,
+            handle_resync_required,
+            handle_resync_message,
             handle_disconnected,
         ) = {
             let Some(handle) = &self.project_sync.coop.handle else {
@@ -3531,37 +3551,100 @@ impl App {
             let ops = handle.poll_incoming_ops();
             let evts = handle.poll_events();
             let peers = handle.peers().into_values().collect::<Vec<_>>();
-            let seq = handle.last_server_seq();
             let e2ee_revoked = handle.is_e2ee_revoked();
+            let resync_required = handle.is_resync_required();
+            let resync_message = handle.resync_required_message();
             let disconnected = handle.is_disconnected();
-            (ops, evts, peers, seq, e2ee_revoked, disconnected)
+            (
+                ops,
+                evts,
+                peers,
+                e2ee_revoked,
+                resync_required,
+                resync_message,
+                disconnected,
+            )
         };
 
         // Keep polling smoothly while connected to a live room.
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
 
         // Apply incoming remote peer operations directly onto the visible Engine.
-        if !incoming_ops.is_empty() {
+        // Advance the durable applied sequence cursor ONLY after `apply_hosted`
+        // succeeds, and halt fail-closed on any sequence gap or apply failure.
+        let mut applied_any = false;
+        let mut resync_reason: Option<String> = None;
+        if !incoming_ops.is_empty() && !handle_resync_required && !handle_e2ee_revoked {
             let evaluators = sparksmith_core::Evaluators {
                 footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
                 board: crate::pcb_editor::board_shape::host_evaluator(),
             };
             for incoming in incoming_ops {
+                let applied_seq = self
+                    .project_sync
+                    .coop
+                    .handle
+                    .as_ref()
+                    .map_or(0, CollabSessionHandle::applied_server_seq);
+                if incoming.seq > 0 && incoming.seq <= applied_seq {
+                    continue;
+                }
+                let expected_seq = applied_seq.saturating_add(1);
+                if incoming.seq != expected_seq {
+                    let detail = format!(
+                        "sequence gap: expected op seq {expected_seq}, received seq {}",
+                        incoming.seq
+                    );
+                    let banner = self
+                        .project_sync
+                        .coop
+                        .handle
+                        .as_ref()
+                        .map(|h| h.report_apply_failed(incoming.seq, &detail))
+                        .unwrap_or_else(|| format_resync_required_message(&detail));
+                    resync_reason = Some(banner);
+                    break;
+                }
                 let rev = self.engine.revision();
-                if let Err(err) = self
+                match self
                     .engine
                     .apply_hosted(rev, incoming.operation, evaluators)
                 {
-                    self.project_sync.coop.note =
-                        Some(format!("Remote op seq {} skipped: {err}", incoming.seq));
+                    Ok(_) => {
+                        applied_any = true;
+                        if let Some(handle) = &self.project_sync.coop.handle
+                            && let Err(err) = handle.mark_op_applied(incoming.seq)
+                        {
+                            resync_reason = Some(format_resync_required_message(&err.to_string()));
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let banner = self
+                            .project_sync
+                            .coop
+                            .handle
+                            .as_ref()
+                            .map(|h| h.report_apply_failed(incoming.seq, err.to_string()))
+                            .unwrap_or_else(|| {
+                                format_resync_required_message(&format!(
+                                    "failed to apply remote op seq {}: {err}",
+                                    incoming.seq
+                                ))
+                            });
+                        resync_reason = Some(banner);
+                        break;
+                    }
                 }
             }
-            self.files.observe(&self.engine, self.now);
+            if applied_any {
+                self.files.observe(&self.engine, self.now);
+            }
         }
 
         let mut closed_reason: Option<Option<String>> = None;
         let mut e2ee_discovered = handle_e2ee_revoked;
-        let mut updated = false;
+        let mut updated = applied_any;
         for event in events {
             match event {
                 CollabEvent::PresenceUpdated(_)
@@ -3571,25 +3654,56 @@ impl App {
                     updated = true;
                 }
                 CollabEvent::LeaseRenewed(_) => {}
+                CollabEvent::ResyncRequired { message } => {
+                    if resync_reason.is_none() {
+                        resync_reason = Some(format_resync_required_message(&message));
+                    }
+                }
                 CollabEvent::ServerError { code, message } => {
                     if code == sparksmith_hub_contract::status::codes::E2EE_COLLAB_UNSUPPORTED {
                         e2ee_discovered = true;
                         closed_reason = Some(Some(message));
+                    } else if code == sparksmith_hub_contract::status::codes::COLLAB_RESYNC_REQUIRED
+                    {
+                        if resync_reason.is_none() {
+                            resync_reason = Some(format_resync_required_message(&message));
+                        }
                     } else {
                         self.project_sync.coop.error = Some(format!("{code}: {message}"));
                     }
                 }
                 CollabEvent::Closed { code, reason } => {
-                    if code == 1008
-                        || reason.to_ascii_lowercase().contains(
-                            sparksmith_hub_contract::status::codes::E2EE_COLLAB_UNSUPPORTED,
-                        )
+                    let lower = reason.to_ascii_lowercase();
+                    if lower
+                        .contains(sparksmith_hub_contract::status::codes::COLLAB_RESYNC_REQUIRED)
+                        || lower.contains("out of sync")
+                        || (code == 1008 && lower.contains("resync"))
+                    {
+                        if resync_reason.is_none() {
+                            resync_reason = Some(format_resync_required_message(&reason));
+                        }
+                    } else if lower
+                        .contains(sparksmith_hub_contract::status::codes::E2EE_COLLAB_UNSUPPORTED)
+                        || (code == 1008 && (lower.contains("e2ee") || lower.contains("encrypt")))
                     {
                         e2ee_discovered = true;
                     }
                     closed_reason = Some((!reason.is_empty()).then_some(reason));
                 }
             }
+        }
+
+        if resync_reason.is_none() && handle_resync_required {
+            resync_reason = Some(
+                handle_resync_message.unwrap_or_else(|| COLLAB_RESYNC_REQUIRED_MESSAGE.to_owned()),
+            );
+        }
+
+        if let Some(resync_msg) = resync_reason {
+            self.project_sync.coop.reset();
+            self.project_sync.coop.error = Some(resync_msg.clone());
+            self.say(Level::Warning, resync_msg);
+            return;
         }
 
         if handle_disconnected && closed_reason.is_none() {
@@ -3612,7 +3726,17 @@ impl App {
             return;
         }
 
-        if updated || self.project_sync.coop.peers != latest_peers {
+        let latest_seq = self
+            .project_sync
+            .coop
+            .handle
+            .as_ref()
+            .map_or(0, CollabSessionHandle::last_server_seq);
+        let seq_changed = matches!(
+            self.project_sync.coop.status,
+            LiveSessionStatus::Connected { server_seq, .. } if server_seq != latest_seq
+        );
+        if updated || seq_changed || self.project_sync.coop.peers != latest_peers {
             let count = latest_peers.len().max(1);
             self.project_sync.coop.peers = latest_peers;
             if let LiveSessionStatus::Connected {
@@ -4764,6 +4888,202 @@ mod tests {
         assert_eq!(
             ax.app.project_sync.coop.error.as_deref(),
             Some(E2EE_COLLAB_UNSUPPORTED_MESSAGE)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn coop_room_advances_seq_only_after_apply_and_halts_on_apply_failure_gap_or_resync() -> Fallible
+    {
+        use sparksmith_assist::collab_client::CollabIncomingOp;
+        use sparksmith_core::Operation;
+        use sparksmith_core::collab::{CollabOpEnvelope, CollabOpPayload, CollabRole};
+        use sparksmith_core::commands::InstanceCommand;
+        use sparksmith_core::schematic::SchematicCommand;
+
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        let base_sha = SyncHash::parse(SAMPLE_SHA).ok_or("valid sample sha")?;
+        let make_incoming = |seq: u64, op: Operation| -> CollabIncomingOp {
+            let envelope = CollabOpEnvelope {
+                room_id: "room-sync-safety".into(),
+                seq,
+                client_op_id: format!("peer-op-{seq}"),
+                actor: "sess-bob".into(),
+                base_revision: base_sha,
+                sent_at: 1_765_000_000 + seq,
+                payload: CollabOpPayload {
+                    operation: op.clone(),
+                    id_lease: None,
+                    assets: Vec::new(),
+                    published_drafts: None,
+                },
+                e2ee_epoch: None,
+                ciphertext_b64: None,
+            };
+            CollabIncomingOp {
+                seq,
+                actor: "sess-bob".into(),
+                client_op_id: format!("peer-op-{seq}"),
+                operation: op,
+                assets: Vec::new(),
+                envelope,
+            }
+        };
+
+        // 1. Connect via CoopConnectResult::Connected starting at applied seq 0.
+        let (handle, ops_tx, _events_tx, _out_rx) = CollabSessionHandle::for_test(
+            "room-sync-safety",
+            "sess-alice",
+            CollabRole::Owner,
+            base_sha,
+            0,
+        );
+        let (conn_tx, conn_rx) = mpsc::channel();
+        ax.app.project_sync.coop.busy = true;
+        ax.app.project_sync.coop.connecting = Some(conn_rx);
+        conn_tx.send(CoopConnectResult::Connected {
+            handle: Box::new(handle),
+            invite_url: "sparksmith://open/project/alice/demo?room=room-sync-safety".into(),
+        })?;
+        ax.settle();
+
+        assert!(matches!(
+            ax.app.project_sync.coop.status,
+            LiveSessionStatus::Connected { server_seq: 0, .. }
+        ));
+        assert!(ax.app.project_sync.coop.is_editing_live());
+
+        // 2. Valid remote op seq=1 applies to Engine and advances server_seq to 1.
+        ops_tx.send(make_incoming(
+            1,
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Verified Seq 1".into(),
+            }),
+        ))?;
+        ax.settle();
+        assert_eq!(ax.app.engine.project().name, "Verified Seq 1");
+        assert!(matches!(
+            ax.app.project_sync.coop.status,
+            LiveSessionStatus::Connected { server_seq: 1, .. }
+        ));
+        assert_eq!(
+            ax.app
+                .project_sync
+                .coop
+                .handle
+                .as_ref()
+                .map(CollabSessionHandle::applied_server_seq),
+            Some(1)
+        );
+
+        // 3. Engine::apply failure on seq=2 (missing instance) + queued seq=3:
+        //    must NOT apply seq=3, must halt Co-op Room, and must show resync banner!
+        ops_tx.send(make_incoming(
+            2,
+            Operation::Instance(InstanceCommand::Remove { instance: 999_999 }),
+        ))?;
+        ops_tx.send(make_incoming(
+            3,
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Must Not Apply After Failure".into(),
+            }),
+        ))?;
+        ax.settle();
+
+        assert_eq!(ax.app.engine.project().name, "Verified Seq 1");
+        assert_eq!(ax.app.project_sync.coop.status, LiveSessionStatus::Offline);
+        assert!(ax.app.project_sync.coop.handle.is_none());
+        assert!(!ax.app.project_sync.coop.is_editing_live());
+        assert!(
+            !ax.app.project_sync.e2ee_enabled,
+            "resync pause must not falsely flag project as E2EE"
+        );
+        let apply_err = ax
+            .app
+            .project_sync
+            .coop
+            .error
+            .as_deref()
+            .ok_or("expected resync banner after Engine::apply failure")?;
+        assert!(
+            apply_err.contains("Co-op Room paused: document fell out of sync")
+                && apply_err.contains("Pull/reopen the latest revision to rejoin."),
+            "unexpected resync banner: {apply_err}"
+        );
+
+        // 4. Sequence gap (seq=5 when at seq=0) must NOT mutate Engine and must halt with resync banner.
+        let (handle2, ops_tx2, _events_tx2, _out_rx2) = CollabSessionHandle::for_test(
+            "room-sync-safety",
+            "sess-alice",
+            CollabRole::Owner,
+            base_sha,
+            0,
+        );
+        let (conn_tx2, conn_rx2) = mpsc::channel();
+        ax.app.project_sync.coop.connecting = Some(conn_rx2);
+        conn_tx2.send(CoopConnectResult::Connected {
+            handle: Box::new(handle2),
+            invite_url: "sparksmith://open/project/alice/demo?room=room-sync-safety".into(),
+        })?;
+        ax.settle();
+
+        ops_tx2.send(make_incoming(
+            5,
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Skipped Gap Op".into(),
+            }),
+        ))?;
+        ax.settle();
+
+        assert_eq!(ax.app.engine.project().name, "Verified Seq 1");
+        assert_eq!(ax.app.project_sync.coop.status, LiveSessionStatus::Offline);
+        let gap_err = ax
+            .app
+            .project_sync
+            .coop
+            .error
+            .as_deref()
+            .ok_or("expected resync banner on sequence gap")?;
+        assert!(
+            gap_err.contains("Co-op Room paused: document fell out of sync")
+                && gap_err.contains("sequence gap"),
+            "unexpected gap banner: {gap_err}"
+        );
+
+        // 5. Mid-session CollabEvent::ResyncRequired halts Co-op Room cleanly and surfaces banner.
+        let (handle3, _ops_tx3, events_tx3, _out_rx3) = CollabSessionHandle::for_test(
+            "room-sync-safety",
+            "sess-alice",
+            CollabRole::Owner,
+            base_sha,
+            0,
+        );
+        let (conn_tx3, conn_rx3) = mpsc::channel();
+        ax.app.project_sync.coop.connecting = Some(conn_rx3);
+        conn_tx3.send(CoopConnectResult::Connected {
+            handle: Box::new(handle3),
+            invite_url: "sparksmith://open/project/alice/demo?room=room-sync-safety".into(),
+        })?;
+        ax.settle();
+
+        events_tx3.send(CollabEvent::ResyncRequired {
+            message: format_resync_required_message("journal truncated by server"),
+        })?;
+        ax.settle();
+
+        assert_eq!(ax.app.project_sync.coop.status, LiveSessionStatus::Offline);
+        assert!(!ax.app.project_sync.e2ee_enabled);
+        let ev_err = ax
+            .app
+            .project_sync
+            .coop
+            .error
+            .as_deref()
+            .ok_or("expected resync banner on CollabEvent::ResyncRequired")?;
+        assert!(
+            ev_err.contains("Co-op Room paused: document fell out of sync")
+                && ev_err.contains("journal truncated by server"),
+            "unexpected event banner: {ev_err}"
         );
         Ok(())
     }
