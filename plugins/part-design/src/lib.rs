@@ -3775,6 +3775,12 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         text: String,
                     }
                     let text: Text = crate::decoded(&view, "the engine's reply")?;
+                    state.marking.order_table = !cut
+                        && state.pages.ordering > 0
+                        && rules::sections(&text.text)
+                            .get(&state.pages.ordering)
+                            .and_then(|page| marking::order_row(page, part_number(&state.part)))
+                            .is_some();
                     let found = written(&text.text, &state.code);
                     // Text too long for one look, or pages that are
                     // drawings without text, cannot bear the code out.
