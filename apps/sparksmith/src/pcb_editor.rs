@@ -2329,6 +2329,15 @@ impl PcbEditor {
         }
     }
 
+    /// Frame the PCB 2D viewport onto a spatial spot or region and optionally
+    /// focus `layer`.
+    pub fn focus_spot_mm(&mut self, bounds_mm: [[f64; 2]; 2], layer: Option<CopperLayer>) {
+        self.frame_request = Some(bounds_mm);
+        if let Some(layer) = layer {
+            self.layer = layer;
+        }
+    }
+
     /// The docked update review, for the app's Esc.
     pub fn review_mut(&mut self) -> &mut crate::update_preview::UpdatePreview {
         &mut self.update
@@ -3267,6 +3276,22 @@ impl PcbEditor {
         crate::review_pins_ui::paint_layout_review_pins(ui, &painter, surface, |x_nm, y_nm| {
             view.screen([x_nm as f64 / 1_000_000.0, y_nm as f64 / 1_000_000.0])
         });
+        let visible_copper: Vec<CopperLayer> = project
+            .stackup
+            .layers()
+            .into_iter()
+            .filter(|&layer| self.layers.copper_layer(layer))
+            .collect();
+        let _ = crate::spot_tool::handle_pcb_canvas(
+            ui,
+            &painter,
+            surface,
+            project,
+            Some(self.layer),
+            &visible_copper,
+            |p| view.world(p),
+            |w| view.screen(w),
+        );
         let active_ws = if self.mode == PcbMode::Floorplan {
             "floorplan"
         } else {

@@ -312,12 +312,16 @@ impl App {
                     text,
                     context,
                     attachments,
+                    snapshots,
                 } => {
+                    let snap_labels: Vec<String> =
+                        snapshots.iter().map(|s| s.chip_label()).collect();
                     serialized_items.push(json!({
                         "kind": "you",
                         "text": text,
                         "context": context,
                         "attachments": attachments,
+                        "snapshots": snap_labels,
                     }));
                 }
                 Item::Reply(text) => {
@@ -982,6 +986,7 @@ impl App {
             Action::SignInSparksmith => {
                 self.open_sign_in_flow();
             }
+            Action::JumpToSnapshot(target) => self.jump_to_snapshot(target),
             Action::ProposalAccept(proposal) => {
                 self.pcb.set_preview_proposal(None);
                 let op =
@@ -1871,6 +1876,7 @@ impl App {
                 text,
                 context: "Steered mid-run".to_owned(),
                 attachments: Vec::new(),
+                snapshots: Vec::new(),
             });
             self.assistant.conversation.state = State::Running;
             self.assistant.follow = true;
@@ -1924,10 +1930,21 @@ impl App {
         }
         // A path still being typed becomes a chip too.
         self.assistant.chip_paths(ctx, true);
-        let text = self.assistant.composer.trim().to_owned();
-        if text.is_empty() {
+        let raw_text = self.assistant.composer.trim().to_owned();
+        if raw_text.is_empty() && self.assistant.snapshots.is_empty() {
             return;
         }
+        let text = if raw_text.is_empty() {
+            let labels: Vec<String> = self
+                .assistant
+                .snapshots
+                .iter()
+                .map(|s| s.chip_label())
+                .collect();
+            format!("Inspect {}", labels.join(", "))
+        } else {
+            raw_text
+        };
         let ChatChoice {
             model,
             limits,
@@ -2074,17 +2091,23 @@ impl App {
         );
         open_turn.metrics.record_user_undid(prev_undone);
         self.assistant.turn = Some(open_turn);
-        // The message's files: attached to the conversation (a workflow's
-        // files input is filled from them) and named to the model.
+        // The message's files and ephemeral spatial snapshots: attached to the
+        // turn, sent to the model, and immediately cleared from the composer
+        // and canvas overlay (zero lingering pins and zero `.sparksmith` writes).
         let files = std::mem::take(&mut self.assistant.files);
+        let snapshots = std::mem::take(&mut self.assistant.snapshots);
+        crate::spot_tool::clear_overlay();
         self.workflow_cards.attach(&files);
         let names: Vec<String> = files
             .iter()
             .map(|p| assistant::mentions::file_name(p))
             .collect();
-        self.assistant
-            .conversation
-            .sent(text.clone(), context_summary, names.clone());
+        self.assistant.conversation.sent_with_snapshots(
+            text.clone(),
+            context_summary,
+            names.clone(),
+            snapshots.clone(),
+        );
         self.assistant.composer.clear();
         let attached: String = files
             .iter()
@@ -2100,7 +2123,8 @@ impl App {
         // declined, a run's result.
         let mut said = std::mem::take(&mut self.assistant.notes);
         said.push(format!("The window shows: {context}\n\n{text}"));
-        let message = vec![Part::text(said.join("\n\n"))];
+        let mut message = vec![Part::text(said.join("\n\n"))];
+        sparksmith_assist::chat_snapshot::append_snapshots_to_parts(&mut message, &snapshots);
         let history = std::mem::take(&mut self.assistant.history);
         let wake = ctx.clone();
         match worker::start(
@@ -2123,10 +2147,80 @@ impl App {
         }
     }
 
+    /// Pan/focus the matching workspace canvas onto an ephemeral snapshot's
+    /// captured coordinates when the user clicks a snapshot chip.
+    fn jump_to_snapshot(&mut self, target: sparksmith_assist::chat_snapshot::SnapshotTarget) {
+        use sparksmith_assist::chat_snapshot::SnapshotTarget;
+        match target {
+            SnapshotTarget::Schematic {
+                sheet_id,
+                center_nm,
+                ..
+            } => {
+                self.window()
+                    .show_workspace(crate::shell::Workspace::Schematic);
+                self.schematic.show_sheet(sheet_id, self.engine.project());
+                self.schematic.focus_spot_mm(center_nm.to_mm_f64());
+            }
+            SnapshotTarget::Layout {
+                center_nm,
+                bounds_nm,
+                layer,
+            } => {
+                self.window().show_pcb(false);
+                let bounds_mm = match bounds_nm {
+                    Some((min, max)) => [min.to_mm_f64(), max.to_mm_f64()],
+                    None => {
+                        let [cx, cy] = center_nm.to_mm_f64();
+                        [[cx - 4.0, cy - 4.0], [cx + 4.0, cy + 4.0]]
+                    }
+                };
+                self.pcb.focus_spot_mm(bounds_mm, layer);
+            }
+            SnapshotTarget::ThreeD { .. } => {
+                self.window().show_pcb(true);
+            }
+        }
+    }
+
+    /// Drain actions emitted by the unified Spot Tool (`Shift+C`) popover.
+    fn drain_spot_tool_actions(&mut self, ctx: &egui::Context) {
+        for action in crate::spot_tool::drain_actions() {
+            match action {
+                crate::spot_tool::SpotAction::AttachToChat {
+                    snapshot,
+                    prompt,
+                    send_now,
+                } => {
+                    self.assistant.open = true;
+                    self.assistant.folded = false;
+                    self.assistant.snapshots.push(*snapshot);
+                    crate::spot_tool::sync_queued_markers(&self.assistant.snapshots);
+                    if !prompt.is_empty() {
+                        if self.assistant.composer.trim().is_empty() {
+                            self.assistant.composer = prompt;
+                        } else {
+                            self.assistant.composer.push(' ');
+                            self.assistant.composer.push_str(&prompt);
+                        }
+                    }
+                    if send_now {
+                        self.assistant_send(ctx);
+                    }
+                }
+                crate::spot_tool::SpotAction::Toast(msg) => {
+                    self.say(Level::Ok, msg);
+                }
+            }
+        }
+    }
+
     /// What the turn running sent since the last frame: its events, its
     /// tool calls and its end. Bounded by a 4 ms wall-clock frame budget so
     /// panning, panel dragging, and Stop clicks stay responsive at 60 FPS.
     pub(super) fn serve_assistant(&mut self, ctx: &egui::Context) {
+        crate::spot_tool::show_popover(ctx);
+        self.drain_spot_tool_actions(ctx);
         let started = std::time::Instant::now();
         for _ in 0..PER_FRAME {
             if self.assistant.held.is_some()
@@ -3927,6 +4021,107 @@ mod tests {
         assert_eq!(built.user_undid, Some(false));
         assert_eq!(built.stop_reason.as_deref(), Some("converged"));
         assert_eq!(built.unplaced_components, Some(sc.unplaced_components));
+        Ok(())
+    }
+
+    #[test]
+    fn spot_tool_shift_c_popover_composer_chips_and_removal_dark_and_light()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use egui::accesskit::Role;
+        use sparksmith_core::spatial::{
+            SpatialHits, SpatialInstanceHit, SpatialQuery, SpatialView,
+        };
+        use sparksmith_core::units::PointNm;
+
+        let viewport = egui::vec2(1280.0, 800.0);
+        for dark in [false, true] {
+            sparksmith_ui::theme::set_dark(dark);
+            crate::spot_tool::reset_for_tests();
+
+            let mut ax = super::super::ax_harness::Ax::new(super::super::Workspace::Pcb)?;
+            ax.window = viewport;
+            ax.settle();
+
+            let before_project = serde_json::to_vec(ax.app.engine.project())?;
+
+            // Shift+C arms the unified Spot Tool with AI Chat as the default mode.
+            ax.key_with(egui::Key::C, egui::Modifiers::SHIFT);
+            ax.settle();
+            assert!(
+                crate::spot_tool::is_armed(),
+                "Shift+C must arm Spot Tool (dark={dark})"
+            );
+            assert_eq!(crate::spot_tool::mode(), crate::spot_tool::SpotMode::AiChat);
+
+            // Simulate a captured PCB 2D spot over U1 and verify the inline popover.
+            let mut hits = SpatialHits::empty(
+                SpatialView::Layout,
+                SpatialQuery::Point(PointNm::from_mm_f64_rounded([10.0, 10.0])?),
+            );
+            hits.active_layer = Some(sparksmith_core::CopperLayer::Top);
+            hits.instances.push(SpatialInstanceHit {
+                id: 7,
+                designator: "U1".into(),
+                distance_mm: 0.0,
+            });
+            crate::spot_tool::open_with_2d_hits(hits, egui::pos2(360.0, 260.0), None, None);
+            ax.settle();
+
+            assert!(ax.has(Role::RadioButton, "AI Chat"));
+            assert!(ax.has(Role::RadioButton, "Team Note"));
+            assert!(ax.has(Role::Button, "Add to chat"));
+            assert!(ax.has(Role::Button, "Send"));
+
+            // Toggle to Team Note and verify Team Note button appears, then toggle back.
+            ax.click(Role::RadioButton, "Team Note")?;
+            ax.settle();
+            assert_eq!(
+                crate::spot_tool::mode(),
+                crate::spot_tool::SpotMode::TeamNote
+            );
+            assert!(ax.has(Role::Button, "Save team note"));
+
+            ax.click(Role::RadioButton, "AI Chat")?;
+            ax.settle();
+            assert_eq!(crate::spot_tool::mode(), crate::spot_tool::SpotMode::AiChat);
+
+            // Click "Add to chat" -> opens Assistant and attaches removable #1 chip!
+            ax.click(Role::Button, "Add to chat")?;
+            ax.settle();
+            assert!(ax.app.assistant.open);
+            assert_eq!(ax.app.assistant.snapshots.len(), 1);
+            assert!(ax.has(Role::Button, "Snapshot #1 U1"));
+            assert!(ax.has(Role::Button, "Remove snapshot #1"));
+
+            // Verify zero clipping of the chip and Send button at 1280x800.
+            let chip = ax.find(Role::Button, "Snapshot #1 U1")?;
+            assert!(
+                chip.rect.right() <= viewport.x && chip.rect.bottom() <= viewport.y,
+                "snapshot chip clipped at 1280x800 (dark={dark}): {:?}",
+                chip.rect
+            );
+            let send = ax.find(Role::Button, "Send")?;
+            assert!(
+                send.rect.bottom() <= viewport.y,
+                "Send button clipped at 1280x800 (dark={dark}): {:?}",
+                send.rect
+            );
+
+            // Click remove button -> chip clears cleanly.
+            ax.click(Role::Button, "Remove snapshot #1")?;
+            ax.settle();
+            assert!(ax.app.assistant.snapshots.is_empty());
+            assert!(!ax.has(Role::Button, "Snapshot #1 U1"));
+
+            // Project must remain byte-for-byte unchanged (zero persistence!).
+            let after_project = serde_json::to_vec(ax.app.engine.project())?;
+            assert_eq!(
+                before_project, after_project,
+                "AI Chat snapshot flow must never mutate Project (dark={dark})"
+            );
+            crate::spot_tool::reset_for_tests();
+        }
+        sparksmith_ui::theme::set_dark(false);
         Ok(())
     }
 }

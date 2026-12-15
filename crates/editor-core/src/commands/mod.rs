@@ -9,7 +9,13 @@ mod library;
 pub(crate) mod marking;
 pub(crate) mod model3d;
 pub(crate) mod pinout;
+pub mod spatial;
 pub mod working_package;
+
+pub use spatial::{
+    SpatialFindingHit, SpatialHits, SpatialInstanceHit, SpatialLabelHit, SpatialNetHit,
+    SpatialPadHit, SpatialPinHit, SpatialQuery, SpatialView, query_pcb, query_schematic,
+};
 
 pub use generated::{
     Generate, GenerateReport, GeneratedModel, ModuleSource, PackageFromGenerator, generator_request,

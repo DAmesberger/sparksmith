@@ -989,6 +989,11 @@ impl SchematicEditor {
         }
     }
 
+    /// Pan the schematic canvas so `center_mm` sits in the middle of the viewport.
+    pub fn focus_spot_mm(&mut self, center_mm: [f64; 2]) {
+        self.pan = -Vec2::new(center_mm[0] as f32, -center_mm[1] as f32) * self.scale;
+    }
+
     /// Open the update review for `change` (the palette's "Update project
     /// copy" after `library.import`), with a checkbox per instance and
     /// `note` (what the import already did) above the changes.
@@ -3275,6 +3280,15 @@ impl SchematicEditor {
         crate::review_pins_ui::paint_schematic_review_pins(ui, &painter, rect, |x_nm, y_nm| {
             view.screen([x_nm as f64 / 1_000_000.0, y_nm as f64 / 1_000_000.0])
         });
+        let _ = crate::spot_tool::handle_schematic_canvas(
+            ui,
+            &painter,
+            rect,
+            project,
+            self.sheet,
+            |p| view.world(p),
+            |w| view.screen(w),
+        );
         crate::collab_ui::paint_active_workspace_presence(
             &painter,
             "schematic",

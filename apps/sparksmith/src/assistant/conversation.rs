@@ -367,6 +367,7 @@ pub enum Item {
         text: String,
         context: String,
         attachments: Vec<String>,
+        snapshots: Vec<sparksmith_assist::chat_snapshot::ChatSnapshotAttachment>,
     },
     /// Reply text, in bounded Markdown.
     Reply(String),
@@ -579,11 +580,24 @@ impl Conversation {
     }
 
     /// A message sent: a turn starts.
+    #[cfg(test)]
     pub fn sent(&mut self, text: String, context: String, attachments: Vec<String>) {
+        self.sent_with_snapshots(text, context, attachments, Vec::new());
+    }
+
+    /// A message sent with optional ephemeral spatial snapshots (session-only).
+    pub fn sent_with_snapshots(
+        &mut self,
+        text: String,
+        context: String,
+        attachments: Vec<String>,
+        snapshots: Vec<sparksmith_assist::chat_snapshot::ChatSnapshotAttachment>,
+    ) {
         self.push(Item::You {
             text,
             context,
             attachments,
+            snapshots,
         });
         self.state = State::Running;
         self.usage = Use::default();

@@ -536,3 +536,34 @@ fn warning_callout_meets_wcag_aa_and_fits_both_themes() {
     });
     crate::tokens::set_dark(false);
 }
+
+#[test]
+fn snapshot_chip_supports_click_and_remove_with_wcag_aa_contrast_in_dark_and_light() {
+    for dark in [false, true] {
+        crate::tokens::set_dark(dark);
+        let t = crate::tokens::Tokens::get();
+        let style = ChipTone::Accent.style(&t);
+        let ratio = crate::tokens::contrast_ratio(style.ink, style.fill);
+        assert!(ratio >= 4.5, "snapshot_chip contrast ratio ({ratio:.2}) below WCAG AA 4.5:1 (dark={dark})");
+
+        every_size(|h| {
+            let last = Cell::new(SnapshotChipEvent::default());
+            let mut draw = |ui: &mut Ui| {
+                let ev = snapshot_chip(ui, 1, "U1 · 2 tracks", None, true, "Click to pan to U1");
+                if ev.clicked || ev.removed {
+                    last.set(ev);
+                }
+            };
+            h.settle(&mut draw);
+            h.buttons_fit();
+            h.click(Role::Button, "Snapshot #1 U1 · 2 tracks", &mut draw);
+            assert!(last.get().clicked);
+            assert!(!last.get().removed);
+
+            last.set(SnapshotChipEvent::default());
+            h.click(Role::Button, "Remove snapshot #1", &mut draw);
+            assert!(last.get().removed);
+        });
+    }
+    crate::tokens::set_dark(false);
+}

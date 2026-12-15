@@ -426,8 +426,13 @@ pub const SHADOWS: &[(Context, Chord, &str)] = &[
         "pcb.cancel",
     ),
     // The board shape sketch hides the Layout keys; of the Everywhere
-    // keys, F is its Fillet.
+    // keys, F is its Fillet and ⇧C is its Ellipse.
     (Context::BoardShape, Chord::key(egui::Key::F), "view.fit"),
+    (
+        Context::BoardShape,
+        Chord::key(egui::Key::C).with_shift(),
+        "spot.toggle",
+    ),
     // Backspace takes back the last route step or outline point instead
     // of deleting the selection.
     (
@@ -564,6 +569,9 @@ pub enum AppCommand {
     /// Turn following the net on or off in PCB 3D: the selected net solid,
     /// everything else see-through.
     ToggleFollowNet,
+    /// Arm or disarm the unified Spatial Spot Tool (`Shift+C`) for ephemeral
+    /// AI chat snapshots or persistent Hub Team Review Notes.
+    ToggleSpotTool,
     /// Quit the app: unsaved work asks Save, Don't Save or Cancel first.
     Quit,
     /// Close the window: the app's one window, so the same request as Quit.
@@ -739,7 +747,7 @@ impl Command {
                 A::Messages => "panel/messages",
                 A::LibrarySources => "panel/libraries",
                 A::Settings => "panel/settings",
-                A::ToggleAssistant | A::ConnectAssistants => "panel/assistant",
+                A::ToggleAssistant | A::ConnectAssistants | A::ToggleSpotTool => "panel/assistant",
                 A::CheckUpdates => "guide/updates",
                 A::AiMode => "guide/ai-setup",
                 A::ReportIssue => "panel/help",
@@ -2042,6 +2050,19 @@ fn defaults() -> Vec<Command> {
         .chord(Chord::key(K::R).with_shift())
         .icon("render_scene")
         .keywords("standard photoreal materials studio lighting render shading"),
+    );
+    // Unified Spatial Spot Tool (`Shift+C`): point click or box drag across
+    // Schematic, PCB 2D, and 3D for ephemeral AI snapshots or Team Notes.
+    v.push(
+        Command::new(
+            "spot.toggle",
+            "Spot snapshot & review tool",
+            C::Global,
+            Action::App(A::ToggleSpotTool),
+        )
+        .chord(Chord::key(K::C).with_shift())
+        .icon("inspect")
+        .keywords("spot snapshot ai chat capture region team review note pin"),
     );
     // Altium's net-follow view: ⇧N for Net.
     v.push(
