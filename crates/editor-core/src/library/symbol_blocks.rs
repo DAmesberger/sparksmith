@@ -138,7 +138,8 @@ pub fn fit_pin_names(
             let Some(text) = name(pin.terminal) else {
                 continue;
             };
-            let width = text.chars().count() as f64 * em + pin.name.offset_nm.to_mm_f64().max(0.0);
+            let width = super::rich_text::visual_columns(&text) * em
+                + pin.name.offset_nm.to_mm_f64().max(0.0);
             let y = position[1];
             let row = match rows.iter_mut().find(|r| (r.0 - y).abs() < 1e-9) {
                 Some(row) => row,
@@ -265,4 +266,56 @@ pub fn column_symbol(
             .collect::<Result<_>>()?;
     }
     Ok(symbol)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body_width(symbol: &SymbolDefinition) -> f64 {
+        symbol
+            .units
+            .first()
+            .and_then(|u| {
+                u.graphics.iter().find_map(|g| match &g.item {
+                    super::super::Item::Shape {
+                        shape: ShapeNm::Rect { a, b, .. },
+                        ..
+                    } => Some((b.x_nm.to_mm_f64() - a.x_nm.to_mm_f64()).abs()),
+                    _ => None,
+                })
+            })
+            .unwrap_or(0.0)
+    }
+
+    #[test]
+    fn fit_pin_names_measures_visible_rich_text_not_markup_delimiters() -> Result<()> {
+        let plain = named_block_symbol(
+            DefinitionId(1),
+            &[(TerminalId(1), "RESET"), (TerminalId(2), "R/W")],
+        )?;
+        let overlined = named_block_symbol(
+            DefinitionId(1),
+            &[(TerminalId(1), "~{RESET}"), (TerminalId(2), "R/~{W}")],
+        )?;
+        assert_eq!(
+            body_width(&overlined),
+            body_width(&plain),
+            "~{{...}} delimiters must not inflate symbol body width"
+        );
+
+        let raw_literal = named_block_symbol(
+            DefinitionId(1),
+            &[(TerminalId(1), "VVVVVVVVVV"), (TerminalId(2), "DDDDDDDDDD")],
+        )?;
+        let subscripted = named_block_symbol(
+            DefinitionId(1),
+            &[(TerminalId(1), "V_{CC}"), (TerminalId(2), "V_{DD}")],
+        )?;
+        assert!(
+            body_width(&subscripted) < body_width(&raw_literal),
+            "V_{{CC}} / V_{{DD}} must size to compact subscript width"
+        );
+        Ok(())
+    }
 }

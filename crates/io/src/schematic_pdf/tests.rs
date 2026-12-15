@@ -403,3 +403,314 @@ fn printing_a_repeated_sheet_links_to_each_channel() -> TestResult {
     assert!(find(&pdf, b"(Second channel)") >= 2);
     Ok(())
 }
+
+/// Parse every single-segment stroked line (`x1 y1 m\nx2 y2 l\nS`) from an
+/// uncompressed PDF stream, returning pairs of `[x, y]` in points.
+fn pdf_line_segments(pdf: &[u8]) -> Vec<([f64; 2], [f64; 2])> {
+    let text = String::from_utf8_lossy(pdf);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    for w in lines.windows(3) {
+        if w[2].trim() != "S" {
+            continue;
+        }
+        let m: Vec<&str> = w[0].split_whitespace().collect();
+        let l: Vec<&str> = w[1].split_whitespace().collect();
+        if m.len() == 3
+            && m[2] == "m"
+            && l.len() == 3
+            && l[2] == "l"
+            && let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
+                m[0].parse::<f64>(),
+                m[1].parse::<f64>(),
+                l[0].parse::<f64>(),
+                l[1].parse::<f64>(),
+            )
+        {
+            out.push(([x1, y1], [x2, y2]));
+        }
+    }
+    out
+}
+
+#[test]
+fn schematic_pdf_renders_rich_text_plain_spans_scripts_and_exact_overline_bars() -> TestResult {
+    use sparksmith_core::functions::{
+        Direction, Drive, Function, FunctionEdit, SignalKind, TerminalFunctions,
+    };
+    use sparksmith_core::library::{
+        ComponentDefinition, Definition, DefinitionMeta, Terminal, TerminalClass, symbol_blocks,
+    };
+    use sparksmith_core::{
+        FunctionId, InstanceCommand, LibraryCommand, Revision, SymbolRef, TerminalId,
+    };
+
+    let mut engine = Engine::default();
+    let mk_fn = |id: u32, label: &str, drive: Drive| Function {
+        id: FunctionId(id),
+        label: label.to_owned(),
+        direction: if drive == Drive::None {
+            Direction::Input
+        } else {
+            Direction::Bidirectional
+        },
+        signal: SignalKind::Digital,
+        drive,
+        resource_role: None,
+        mux: None,
+        mux_table: None,
+        source: None,
+        electrical: None,
+        output_enable: None,
+    };
+    let comp_def = ComponentDefinition {
+        next_local: 100,
+        designator_prefix: "U".to_owned(),
+        terminals: vec![
+            Terminal {
+                id: TerminalId(1),
+                name: "R/~{W}".to_owned(),
+                class: TerminalClass::Electrical(TerminalFunctions {
+                    functions: vec![mk_fn(10, "R/~{W}", Drive::None)],
+                    design_default: Some(FunctionId(10)),
+                    gpio: None,
+                    options: Vec::new(),
+                }),
+            },
+            Terminal {
+                id: TerminalId(2),
+                name: "~{OE}".to_owned(),
+                class: TerminalClass::Electrical(TerminalFunctions {
+                    functions: vec![mk_fn(20, "~{OE}", Drive::None)],
+                    design_default: Some(FunctionId(20)),
+                    gpio: None,
+                    options: Vec::new(),
+                }),
+            },
+            Terminal {
+                id: TerminalId(3),
+                name: "V_{CC}".to_owned(),
+                class: TerminalClass::Electrical(TerminalFunctions {
+                    functions: vec![mk_fn(30, "V_{CC}", Drive::None)],
+                    design_default: Some(FunctionId(30)),
+                    gpio: None,
+                    options: Vec::new(),
+                }),
+            },
+            Terminal {
+                id: TerminalId(4),
+                name: "D^{+}".to_owned(),
+                class: TerminalClass::Electrical(TerminalFunctions {
+                    functions: vec![mk_fn(40, "D^{+}", Drive::None)],
+                    design_default: Some(FunctionId(40)),
+                    gpio: None,
+                    options: Vec::new(),
+                }),
+            },
+            Terminal {
+                id: TerminalId(5),
+                name: "~{V_{CC}}".to_owned(),
+                class: TerminalClass::Electrical(TerminalFunctions {
+                    functions: vec![mk_fn(50, "~{V_{CC}}", Drive::OpenDrain)],
+                    design_default: Some(FunctionId(50)),
+                    gpio: None,
+                    options: Vec::new(),
+                }),
+            },
+            Terminal {
+                id: TerminalId(6),
+                name: "IO4".to_owned(),
+                class: TerminalClass::Electrical(TerminalFunctions {
+                    functions: vec![
+                        mk_fn(60, "gpio4", Drive::PushPull),
+                        mk_fn(61, "uart0_txd", Drive::PushPull),
+                    ],
+                    design_default: Some(FunctionId(60)),
+                    gpio: None,
+                    options: Vec::new(),
+                }),
+            },
+        ],
+        ..ComponentDefinition::default()
+    };
+
+    let Outcome::DraftCreated { id: comp_id } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::NewDraft {
+            meta: DefinitionMeta {
+                name: "RichPinIC".to_owned(),
+                ..DefinitionMeta::default()
+            },
+            definition: Definition::Component(ComponentDefinition::default()),
+        }),
+    )?
+    else {
+        return Err("no comp draft".into());
+    };
+    let terms: Vec<(TerminalId, &str)> = comp_def
+        .terminals
+        .iter()
+        .map(|t| (t.id, t.name.as_str()))
+        .collect();
+    let sym_def = symbol_blocks::named_block_symbol(comp_id, &terms)?;
+    let Outcome::DraftCreated { id: sym_id } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::NewDraft {
+            meta: DefinitionMeta {
+                name: "RichPinIC Sym".to_owned(),
+                ..DefinitionMeta::default()
+            },
+            definition: Definition::Symbol(sym_def),
+        }),
+    )?
+    else {
+        return Err("no sym draft".into());
+    };
+    let mut comp_with_rep = comp_def;
+    comp_with_rep.representations.push(SymbolRef {
+        id: sym_id,
+        revision: Revision(1),
+    });
+    engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::Edit {
+            edits: vec![sparksmith_core::library::DraftEdit {
+                id: comp_id,
+                meta: DefinitionMeta {
+                    name: "RichPinIC".to_owned(),
+                    ..DefinitionMeta::default()
+                },
+                definition: Definition::Component(comp_with_rep),
+            }],
+        }),
+    )?;
+    engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::Publish {
+            drafts: vec![sym_id, comp_id],
+            close: true,
+        }),
+    )?;
+    let Outcome::InstancePlaced { instance, .. } = engine.apply(
+        engine.revision(),
+        Operation::Instance(InstanceCommand::Place(
+            sparksmith_core::instances::NewInstance {
+                component: sparksmith_core::ComponentRef {
+                    id: comp_id,
+                    revision: Revision(1),
+                },
+                representation: Some(sym_id),
+                unit: None,
+                physical: None,
+                designator: Some("U1".to_owned()),
+                properties: Vec::new(),
+                sheet: None,
+                position: Some(pt([80.0, -80.0])),
+            },
+        )),
+    )?
+    else {
+        return Err("not placed".into());
+    };
+    // Select peripheral function `uart0_txd` on IO4 so dynamic label prints in PDF.
+    engine.apply(
+        engine.revision(),
+        Operation::Instance(InstanceCommand::SelectFunctions {
+            instance,
+            edits: vec![FunctionEdit {
+                terminal: TerminalId(6),
+                function: Some(FunctionId(61)),
+            }],
+        }),
+    )?;
+    // Also add a vertical (90°) note with `~{RESET}` to test rotated overline bars.
+    apply(
+        &mut engine,
+        C::AddDrawing {
+            sheet: None,
+            item: SheetItem::Text {
+                at: pt([160.0, -90.0]),
+                text: "~{RESET}".into(),
+                height_nm: nm(2.0),
+                rotation: sparksmith_core::library::Rotation::R90,
+            },
+        },
+    )?;
+
+    let pdf = schematic_pdf(engine.project(), &[])?;
+    let stream = String::from_utf8_lossy(&pdf);
+
+    // 1. Plain text emitted cleanly without raw markup delimiters.
+    assert!(stream.contains("(R/W) Tj"), "R/~{{W}} emits (R/W) Tj");
+    assert!(stream.contains("(OE) Tj"), "~{{OE}} emits (OE) Tj");
+    assert!(stream.contains("(RESET) Tj"), "~{{RESET}} emits (RESET) Tj");
+    assert!(stream.contains("(V) Tj") && stream.contains("(CC) Tj"));
+    assert!(stream.contains("(D) Tj") && stream.contains("(+) Tj"));
+    assert!(
+        !stream.contains("~{"),
+        "raw ~{{ markup must never appear in schematic PDF"
+    );
+    assert!(
+        !stream.contains("_{"),
+        "raw _{{ markup must never appear in schematic PDF"
+    );
+    assert!(
+        !stream.contains("^{"),
+        "raw ^{{ markup must never appear in schematic PDF"
+    );
+    // Dynamic active-function pin label appears in PDF stream (WinAnsi 0xB7 middle dot,
+    // which pdf-writer emits as a hex string `<...> Tj`).
+    let shown_texts: Vec<String> = stream
+        .lines()
+        .filter_map(|l| l.strip_suffix(" Tj"))
+        .map(|t| {
+            if let Some(hex) = t.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
+                (0..hex.len() / 2)
+                    .filter_map(|k| u8::from_str_radix(hex.get(2 * k..2 * k + 2)?, 16).ok())
+                    .map(char::from)
+                    .collect()
+            } else {
+                t.trim_start_matches('(').trim_end_matches(')').to_owned()
+            }
+        })
+        .collect();
+    assert!(
+        shown_texts.iter().any(|s| s == "IO4 \u{00b7} uart0_txd"),
+        "dynamic pin-mux label IO4 · uart0_txd must print in schematic PDF; got {shown_texts:?}"
+    );
+
+    // 2. Exact overline vector stroke above "W" ONLY for pin `R/~{W}`:
+    //    pin height = 1.0 mm -> size = 1.0 / 0.718 mm -> width("W") * 72/25.4 pt.
+    let pt_per_mm = 72.0 / 25.4;
+    let pin_size = sparksmith_core::library::graphics::PIN_TEXT_HEIGHT_MM / CAP_HEIGHT;
+    let expected_w_len_pt = crate::pdf::text_width("W", pin_size) * pt_per_mm;
+    let expected_rw_len_pt = crate::pdf::text_width("R/W", pin_size) * pt_per_mm;
+    let segs = pdf_line_segments(&pdf);
+    let has_w_overline = segs.iter().any(|(a, b)| {
+        (a[1] - b[1]).abs() < 0.05 && ((b[0] - a[0]).abs() - expected_w_len_pt).abs() < 0.15
+    });
+    assert!(
+        has_w_overline,
+        "expected horizontal overline segment of length {expected_w_len_pt:.2} pt above W only (not {expected_rw_len_pt:.2} pt)"
+    );
+    let has_full_rw_overline = segs.iter().any(|(a, b)| {
+        (a[1] - b[1]).abs() < 0.05 && ((b[0] - a[0]).abs() - expected_rw_len_pt).abs() < 0.05
+    });
+    assert!(
+        !has_full_rw_overline,
+        "R/~{{W}} must not draw an overline spanning the full R/W width"
+    );
+
+    // 3. Rotated 90° `~{RESET}` emits a vertical overline bar (constant x, length == width("RESET")).
+    let note_size = 2.0 / CAP_HEIGHT;
+    let expected_reset_len_pt = crate::pdf::text_width("RESET", note_size) * pt_per_mm;
+    let has_vertical_reset_bar = segs.iter().any(|(a, b)| {
+        (a[0] - b[0]).abs() < 0.05 && ((b[1] - a[1]).abs() - expected_reset_len_pt).abs() < 0.2
+    });
+    assert!(
+        has_vertical_reset_bar,
+        "rotated 90° ~{{RESET}} must emit a vertical overline bar of length {expected_reset_len_pt:.2} pt"
+    );
+
+    Ok(())
+}

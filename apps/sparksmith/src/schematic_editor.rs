@@ -48,6 +48,7 @@ mod menu;
 mod net_card;
 mod no_connect;
 mod path_edit;
+mod pin_badges;
 mod sheet_card;
 mod sheet_ui;
 mod wire_tool;
@@ -285,6 +286,9 @@ pub struct SchematicEditor {
     hovered_segment: Option<(Id, usize)>,
     /// What the thing under the pointer is (`about`).
     hover_card: crate::about::Card,
+    /// Optional schematic overlay: show voltage-domain, drive, and strapping
+    /// micro-pills beside pins (default OFF so default schematics stay clean).
+    show_pin_badges: bool,
     /// Two or more objects selected together; one object is the single
     /// selection above.
     group: group::Group,
@@ -457,6 +461,7 @@ impl Default for SchematicEditor {
             path_drag: None,
             hovered_segment: None,
             hover_card: crate::about::Card::default(),
+            show_pin_badges: false,
             group: Default::default(),
             group_drag: None,
             box_from: None,
@@ -1414,6 +1419,9 @@ impl SchematicEditor {
                             .enabled(!reviewing)
                             .selected(self.resolve.is_open())
                             .tip("Resolve parts: choose one manufacturer part per group of instances"),
+                        Button::new("pin-badges", "list", "Pin badges")
+                            .selected(self.show_pin_badges)
+                            .tip("Show voltage domain, drive, and strapping badges beside schematic pins"),
                     ],
                 },
             ],
@@ -1463,6 +1471,10 @@ impl SchematicEditor {
                     self.tool = Tool::Select;
                     self.resolve.open();
                 }
+                return None;
+            }
+            "pin-badges" => {
+                self.show_pin_badges = !self.show_pin_badges;
                 return None;
             }
             _ => return None,
@@ -2543,6 +2555,17 @@ impl SchematicEditor {
                     pin_text: dim(t.text_dim),
                 },
             );
+            let overlay_context = self
+                .show_pin_badges
+                .then(|| {
+                    let inst = project
+                        .instance(physical)
+                        .or_else(|| project.drawing_instance(physical))?;
+                    let comp = &project.library.component(inst.component)?.definition;
+                    let res = instances::function_resolution(&project.library, inst).ok();
+                    Some((comp, res))
+                })
+                .flatten();
             for pin in &placed.pins {
                 let endpoint = Endpoint {
                     instance: occurrence.instance,
@@ -2565,6 +2588,16 @@ impl SchematicEditor {
                             .unwrap_or(PinMark::ToDo),
                         dim,
                     );
+                }
+                if let Some((comp, ref res)) = overlay_context
+                    && let Some(term) = comp.terminal(pin.terminal)
+                {
+                    let active_fn = res
+                        .as_ref()
+                        .and_then(|r| r.active(pin.terminal))
+                        .map(|a| a.function);
+                    let badges = pin_badges::derive_pin_badges(comp, term, active_fn);
+                    pin_badges::paint_pin_overlay_badges(&painter, view, pin, &badges, &t);
                 }
                 pin_hits.push((endpoint, p));
                 pin_lines.push((endpoint, p, view.screen(pin.line_end)));
@@ -2867,6 +2900,14 @@ impl SchematicEditor {
             }
             None => None,
         };
+        if let Some(p) = pointer
+            && let Some(Target {
+                subject: About::Pin(endpoint),
+                ..
+            }) = &target
+        {
+            pin_badges::paint_pin_hover_badges(&painter, p, project, *endpoint, &t);
+        }
         self.hover_card
             .show(ui, project, engine.revision(), target, pointer, clear);
         // What the path being dragged would land on and run over.

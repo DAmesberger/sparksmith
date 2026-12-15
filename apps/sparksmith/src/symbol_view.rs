@@ -9,7 +9,11 @@ use sparksmith_core::Point;
 use sparksmith_core::geometry::{Shape, signed_area2};
 use sparksmith_core::library::graphics::SYMBOL_STROKE_MM;
 use sparksmith_core::library::{Fill, HAlign, TextMetric, VAlign};
-use sparksmith_core::schematic::{PlacedText, PlacedUnit};
+use sparksmith_core::schematic::{
+    OVERLINE_CLEARANCE_RATIO, OVERLINE_STROKE_RATIO, PlacedText, PlacedUnit, SCRIPT_SCALE,
+    SUBSCRIPT_SHIFT_RATIO, SUPERSCRIPT_SHIFT_RATIO, TextScript, has_rich_text_markup,
+    parse_rich_text,
+};
 use sparksmith_ui::ui_kit::type_face;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -355,11 +359,245 @@ fn above_line_box(galley: &egui::Galley) -> f32 {
     (CLEAR * height - galley.mesh_bounds.top()).clamp(0.0, height)
 }
 
+/// One shaped span within a laid-out rich-text line (unrotated screen pixels,
+/// y down, relative to the line box's top-left corner).
+pub(crate) struct LaidOutSpan {
+    pub galley: Arc<egui::Galley>,
+    pub x_start: f32,
+    pub x_end: f32,
+    pub y_offset: f32,
+    pub overline: bool,
+}
+
+/// One contiguous vector overline bar in unrotated line-local screen pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OverlineBar {
+    pub x_start: f32,
+    pub x_end: f32,
+    pub y: f32,
+    pub stroke_width: f32,
+}
+
+/// Measured spans and overline bars for one line of KiCad rich text.
+pub(crate) struct LaidOutRichLine {
+    pub spans: Vec<LaidOutSpan>,
+    pub overlines: Vec<OverlineBar>,
+    pub total_size: egui::Vec2,
+    pub top_adjust: f32,
+}
+
+/// Screen-space geometry of one laid-out line after alignment and rotation.
+pub(crate) struct PlacedRichLine {
+    pub spans: Vec<(Pos2, Arc<egui::Galley>)>,
+    pub overlines: Vec<([Pos2; 2], f32)>,
+    pub angle: f32,
+}
+
+/// Shape one line of KiCad rich text (`~{...}`, `_{...}`, `^{...}`) at base
+/// font size `size` (px), returning exact glyph advances and vector overline
+/// bar coordinates in unrotated line-local screen pixels (y down).
+pub(crate) fn layout_rich_line(
+    painter: &Painter,
+    text: &str,
+    size: f32,
+    color: Color32,
+) -> Option<LaidOutRichLine> {
+    if text.is_empty() {
+        return None;
+    }
+    if !has_rich_text_markup(text) {
+        let galley = painter.layout_no_wrap(text.to_owned(), type_face::medium(size), color);
+        let total_size = galley.size();
+        let top_adjust = above_line_box(&galley);
+        return Some(LaidOutRichLine {
+            spans: vec![LaidOutSpan {
+                galley,
+                x_start: 0.0,
+                x_end: total_size.x,
+                y_offset: 0.0,
+                overline: false,
+            }],
+            overlines: Vec::new(),
+            total_size,
+            top_adjust,
+        });
+    }
+    let parsed = parse_rich_text(text);
+    if parsed.is_empty() {
+        return None;
+    }
+    let ref_galley = painter.layout_no_wrap("H".to_owned(), type_face::medium(size), color);
+    let line_h = ref_galley.size().y;
+    let top_adjust = above_line_box(&ref_galley);
+    let cap_px = size * CAP_HEIGHT;
+    let (cap_top, baseline, cap_h) =
+        if ref_galley.mesh_bounds.is_positive() && ref_galley.mesh_bounds.height() > 0.5 {
+            let ct = ref_galley.mesh_bounds.top();
+            let bl = ref_galley.mesh_bounds.bottom();
+            (ct, bl, (bl - ct).max(cap_px * 0.5))
+        } else {
+            let ct = (line_h - cap_px) * 0.5;
+            (ct, ct + cap_px, cap_px)
+        };
+    let has_scripts = parsed.iter().any(|s| s.script != TextScript::Normal);
+    let script_size = (size * SCRIPT_SCALE as f32).max(1.0);
+    let (sub_cap_top, sub_baseline) = if has_scripts {
+        let sub_ref = painter.layout_no_wrap("H".to_owned(), type_face::medium(script_size), color);
+        let sub_line_h = sub_ref.size().y;
+        let sub_cap_px = script_size * CAP_HEIGHT;
+        if sub_ref.mesh_bounds.is_positive() && sub_ref.mesh_bounds.height() > 0.5 {
+            (sub_ref.mesh_bounds.top(), sub_ref.mesh_bounds.bottom())
+        } else {
+            let ct = (sub_line_h - sub_cap_px) * 0.5;
+            (ct, ct + sub_cap_px)
+        }
+    } else {
+        (cap_top, baseline)
+    };
+
+    let mut spans = Vec::with_capacity(parsed.len());
+    let mut span_tops = Vec::with_capacity(parsed.len());
+    let mut cursor_x = 0.0_f32;
+    for sp in parsed {
+        let span_font = match sp.script {
+            TextScript::Normal => type_face::medium(size),
+            TextScript::Sub | TextScript::Super => type_face::medium(script_size),
+        };
+        let galley = painter.layout_no_wrap(sp.text, span_font, color);
+        let w = galley.size().x;
+        let y_offset = match sp.script {
+            TextScript::Normal => 0.0,
+            TextScript::Sub => (baseline + SUBSCRIPT_SHIFT_RATIO as f32 * cap_h) - sub_baseline,
+            TextScript::Super => (baseline - SUPERSCRIPT_SHIFT_RATIO as f32 * cap_h) - sub_baseline,
+        };
+        let span_top = match sp.script {
+            TextScript::Normal | TextScript::Sub => cap_top,
+            TextScript::Super => y_offset + sub_cap_top,
+        };
+        spans.push(LaidOutSpan {
+            galley,
+            x_start: cursor_x,
+            x_end: cursor_x + w,
+            y_offset,
+            overline: sp.overline,
+        });
+        span_tops.push(span_top);
+        cursor_x += w;
+    }
+
+    // Merge consecutive `overline == true` spans into single crisp bars.
+    let mut overlines = Vec::new();
+    let stroke_width = (cap_h * OVERLINE_STROKE_RATIO as f32).max(1.0);
+    let clearance = OVERLINE_CLEARANCE_RATIO as f32 * cap_h;
+    let mut idx = 0usize;
+    while idx < spans.len() {
+        if !spans[idx].overline {
+            idx += 1;
+            continue;
+        }
+        let x_start = spans[idx].x_start;
+        let mut x_end = spans[idx].x_end;
+        let mut run_top = span_tops[idx];
+        idx += 1;
+        while idx < spans.len() && spans[idx].overline {
+            x_end = spans[idx].x_end;
+            run_top = run_top.min(span_tops[idx]);
+            idx += 1;
+        }
+        if x_end > x_start {
+            overlines.push(OverlineBar {
+                x_start,
+                x_end,
+                y: run_top - clearance,
+                stroke_width,
+            });
+        }
+    }
+
+    Some(LaidOutRichLine {
+        spans,
+        overlines,
+        total_size: egui::vec2(cursor_x, line_h),
+        top_adjust,
+    })
+}
+
+/// Place a laid-out rich-text line at world anchor `line_at` with upright
+/// justification and counter-clockwise `rotation_deg`.
+pub(crate) fn place_rich_line(
+    view: View,
+    line_at: Point,
+    rotation_deg: f64,
+    justify: sparksmith_core::library::Justify,
+    layout: LaidOutRichLine,
+) -> PlacedRichLine {
+    let box_size = layout.total_size;
+    let dx = match justify.h {
+        HAlign::Left => 0.0,
+        HAlign::Center => -box_size.x / 2.0,
+        HAlign::Right => -box_size.x,
+    };
+    let dy = match justify.v {
+        VAlign::Top => layout.top_adjust,
+        VAlign::Middle => -box_size.y / 2.0,
+        VAlign::Bottom => -box_size.y,
+    };
+    // World counter-clockwise is screen clockwise-negative.
+    let angle = -(rotation_deg as f32).to_radians();
+    let (s, c) = angle.sin_cos();
+    let anchor = view.screen(line_at);
+    let to_screen = |lx: f32, ly: f32| anchor + egui::vec2(lx * c - ly * s, lx * s + ly * c);
+    let spans = layout
+        .spans
+        .into_iter()
+        .map(|sp| (to_screen(dx + sp.x_start, dy + sp.y_offset), sp.galley))
+        .collect();
+    let overlines = layout
+        .overlines
+        .into_iter()
+        .map(|bar| {
+            (
+                [
+                    to_screen(dx + bar.x_start, dy + bar.y),
+                    to_screen(dx + bar.x_end, dy + bar.y),
+                ],
+                bar.stroke_width,
+            )
+        })
+        .collect();
+    PlacedRichLine {
+        spans,
+        overlines,
+        angle,
+    }
+}
+
+/// Paint an already laid-out rich-text line horizontally at screen top-left `pos`.
+pub(crate) fn paint_rich_inline(
+    painter: &Painter,
+    pos: Pos2,
+    layout: LaidOutRichLine,
+    color: Color32,
+) {
+    for sp in layout.spans {
+        painter.galley(pos + egui::vec2(sp.x_start, sp.y_offset), sp.galley, color);
+    }
+    for bar in layout.overlines {
+        painter.line_segment(
+            [
+                pos + egui::vec2(bar.x_start, bar.y),
+                pos + egui::vec2(bar.x_end, bar.y),
+            ],
+            Stroke::new(bar.stroke_width, color),
+        );
+    }
+}
+
 /// Paint text at its justification anchor, turned upright by the core rule.
 /// Each line of a multi-line text goes where the core layout puts it
 /// ([`PlacedText::lines`]), so line spacing and justification match the
-/// core metric. Reflected text (a future occurrence mirror) is drawn
-/// unreflected, which keeps it legible.
+/// core metric. KiCad rich-text spans (`~{...}`, `_{...}`, `^{...}`) render
+/// with scaled sub/superscript baselines and vector overline bars.
 pub fn paint_text(painter: &Painter, view: View, text: &PlacedText, color: Color32) {
     let size = text.height as f32 * view.scale / CAP_HEIGHT;
     if text.text.trim().is_empty() || !size.is_finite() || size < MIN_TEXT_PX {
@@ -368,31 +606,16 @@ pub fn paint_text(painter: &Painter, view: View, text: &PlacedText, color: Color
     let (rotation_deg, lines) = text.lines();
     let justify = text.line_justify();
     for line in lines {
-        if line.text.is_empty() {
+        let Some(layout) = layout_rich_line(painter, line.text, size, color) else {
             continue;
+        };
+        let placed = place_rich_line(view, line.at, rotation_deg, justify, layout);
+        for (pos, galley) in placed.spans {
+            painter.add(TextShape::new(pos, galley, color).with_angle(placed.angle));
         }
-        let galley = painter.layout_no_wrap(line.text.to_owned(), type_face::medium(size), color);
-        let box_size = galley.size();
-        // Offset from the line's anchor to the galley's top-left corner,
-        // unrotated, screen axes (y down); every line centres vertically.
-        let dx = match justify.h {
-            HAlign::Left => 0.0,
-            HAlign::Center => -box_size.x / 2.0,
-            HAlign::Right => -box_size.x,
-        };
-        let dy = match justify.v {
-            // Glyphs of a taller fallback font (CJK) keep off the body's
-            // edge above them.
-            VAlign::Top => above_line_box(&galley),
-            VAlign::Middle => -box_size.y / 2.0,
-            VAlign::Bottom => -box_size.y,
-        };
-        // World counter-clockwise is screen clockwise-negative.
-        let angle = -(rotation_deg as f32).to_radians();
-        let (s, c) = angle.sin_cos();
-        let anchor = view.screen(line.at);
-        let pos = anchor + egui::vec2(dx * c - dy * s, dx * s + dy * c);
-        painter.add(TextShape::new(pos, galley, color).with_angle(angle));
+        for (seg, width) in placed.overlines {
+            painter.line_segment(seg, Stroke::new(width, color));
+        }
     }
 }
 
@@ -627,5 +850,108 @@ mod tests {
             times[1],
             times[2]
         );
+    }
+
+    #[test]
+    fn rich_text_layout_and_overlines_respect_rotations_and_alignments() {
+        let ctx = egui::Context::default();
+        fonts::setup_bundled_fonts(&ctx);
+        let view = View {
+            origin: pos2(200.0, 200.0),
+            scale: 16.0,
+        };
+        let size = 1.5_f32 * view.scale / CAP_HEIGHT;
+        crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+
+            // 1. Subscript lowers rendered centre, superscript raises rendered centre, ~{V_{CC}} merges into 1 bar.
+            let mid_y = |sp: &LaidOutSpan| sp.y_offset + sp.galley.size().y * 0.5;
+            let vcc = layout_rich_line(painter, "V_{CC}", size, Color32::BLACK);
+            assert!(vcc.is_some());
+            if let Some(vcc) = vcc {
+                assert_eq!(vcc.spans.len(), 2);
+                assert!(vcc.overlines.is_empty());
+                assert!(
+                    mid_y(&vcc.spans[1]) > mid_y(&vcc.spans[0]),
+                    "subscript centre must be lower on screen (larger y)"
+                );
+            }
+            let dplus = layout_rich_line(painter, "D^{+}", size, Color32::BLACK);
+            assert!(dplus.is_some());
+            if let Some(dplus) = dplus {
+                assert_eq!(dplus.spans.len(), 2);
+                assert!(
+                    mid_y(&dplus.spans[1]) < mid_y(&dplus.spans[0]),
+                    "superscript centre must be higher on screen (smaller y)"
+                );
+            }
+            let over_vcc = layout_rich_line(painter, "~{V_{CC}}", size, Color32::BLACK);
+            assert!(over_vcc.is_some());
+            if let Some(over_vcc) = over_vcc {
+                assert_eq!(over_vcc.spans.len(), 2);
+                assert_eq!(
+                    over_vcc.overlines.len(),
+                    1,
+                    "contiguous overlined normal + subscript merges into one continuous bar"
+                );
+                assert!((over_vcc.overlines[0].x_start - 0.0).abs() < 1e-3);
+                assert!((over_vcc.overlines[0].x_end - over_vcc.total_size.x).abs() < 1e-3);
+            }
+            let cs_ss = layout_rich_line(painter, "~{CS}/~{SS}", size, Color32::BLACK);
+            assert!(cs_ss.is_some());
+            if let Some(cs_ss) = cs_ss {
+                assert_eq!(
+                    cs_ss.overlines.len(),
+                    2,
+                    "~{{CS}}/~{{SS}} emits two separate bars"
+                );
+                assert!(cs_ss.overlines[0].x_end < cs_ss.overlines[1].x_start);
+            }
+
+            // 2. Verify R/~{W} across all 4 rotations (0°, 90°, 180°, 270°) and Left/Center/Right.
+            for rot in [0.0_f64, 90.0, 180.0, 270.0] {
+                for h in [HAlign::Left, HAlign::Center, HAlign::Right] {
+                    let pt = PlacedText {
+                        graphic: None,
+                        text: "R/~{W}".to_owned(),
+                        at: [0.0, 0.0],
+                        height: 1.5,
+                        rotation_deg: rot,
+                        justify: sparksmith_core::library::Justify {
+                            h,
+                            v: VAlign::Middle,
+                        },
+                        mirrored: false,
+                        line_spacing: 1.6,
+                    };
+                    let (upright_rot, lines) = pt.lines();
+                    let line = &lines[0];
+                    let layout = layout_rich_line(painter, line.text, size, Color32::BLACK);
+                    assert!(layout.is_some());
+                    if let Some(layout) = layout {
+                        let w_span_width = layout.spans[1].x_end - layout.spans[1].x_start;
+                        let placed =
+                            place_rich_line(view, line.at, upright_rot, pt.line_justify(), layout);
+                        assert_eq!(placed.overlines.len(), 1);
+                        let ([a, b], width) = placed.overlines[0];
+                        assert!(width >= 1.0);
+                        let len = a.distance(b);
+                        assert!(
+                            (len - w_span_width).abs() < 1e-2,
+                            "rot={rot} h={h:?}: bar length {len} must match W span width {w_span_width}"
+                        );
+                        if (rot - 0.0).abs() < 1e-6 || (rot - 180.0).abs() < 1e-6 {
+                            // Horizontal text -> horizontal bar strictly above anchor y=200.
+                            assert!((a.y - b.y).abs() < 1e-2, "rot={rot} h={h:?} horizontal bar");
+                            assert!(a.y < 200.0, "rot={rot} h={h:?} bar above horizontal centre");
+                        } else {
+                            // Vertical upright text (90°/270° -> reads bottom-to-top) -> vertical bar left of x=200.
+                            assert!((a.x - b.x).abs() < 1e-2, "rot={rot} h={h:?} vertical bar");
+                            assert!(a.x < 200.0, "rot={rot} h={h:?} bar above vertical text");
+                        }
+                    }
+                }
+            }
+        });
     }
 }

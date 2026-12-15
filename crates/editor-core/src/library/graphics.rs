@@ -4,14 +4,17 @@
 //! the rules for it. Text is a structured reference (designator, field,
 //! name), never a placeholder string, so it is never the authority for a
 //! value.
+use super::component::{ComponentDefinition, Terminal};
 use super::drafts::{Draft, Drafts};
 use super::publish::{issue, object};
+use super::rich_text;
 use super::{Definition, Library, MAX_LABEL};
 use crate::diagnostics::FindingCode;
 use crate::diagnostics::Result;
 use crate::diagnostics::{Finding, ObjectRef};
+use crate::functions::{Direction, Drive, EnablePolarity, Function};
 use crate::geometry::{Bounds, Point, Shape, cos_sin, polygon_self_intersects};
-use crate::ids::{DefinitionId, GraphicId, TerminalId};
+use crate::ids::{DefinitionId, FunctionId, GraphicId, TerminalId};
 use crate::units::{self, Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -548,12 +551,14 @@ impl TextSize {
             line_spacing: TEXT_LINE_SPACING,
         }
     }
-    /// The block `text` lays out, broken at `\n`.
+    /// The block `text` lays out, broken at `\n`, measuring visible columns
+    /// with KiCad rich-text delimiters (`~{...}`, `_{...}`, `^{...}`) stripped
+    /// and sub/superscript runs scaled to [`rich_text::SCRIPT_SCALE`].
     pub fn of(text: &str, line_spacing: f64) -> Self {
         Self {
             columns: text
                 .split('\n')
-                .map(|l| l.chars().count())
+                .map(rich_text::visual_columns_ceil)
                 .max()
                 .unwrap_or(0),
             lines: text.split('\n').count().clamp(1, MAX_TEXT_LINES),
@@ -918,8 +923,14 @@ impl Pin {
     /// The drawn stub: from the connection end to the body, stopping short
     /// of an inversion bubble.
     pub fn line(&self) -> [Point; 2] {
+        self.line_with(false)
+    }
+
+    /// Like [`Self::line`], also shortening the stub when an auto-derived
+    /// inversion bubble (`extra_inverted`) sits at the body edge.
+    pub fn line_with(&self, extra_inverted: bool) -> [Point; 2] {
         let d = self.direction.vector();
-        let cut = if self.decorations.inverted {
+        let cut = if self.decorations.inverted || extra_inverted {
             Self::decoration_size().min(self.length_mm())
         } else {
             0.0
@@ -934,27 +945,106 @@ impl Pin {
     /// The decorations every view draws the same way: the bubble replaces
     /// the body end of the stub; the clock wedge sits inside the body edge.
     pub fn decoration_shapes(&self) -> Vec<Shape> {
+        self.decoration_shapes_with(&PinFunctionDecor::default())
+    }
+
+    /// Authored pin decorations combined with auto-derived IEEE/IEC pin glyphs
+    /// from the terminal's active function (`decor`). Never duplicates an
+    /// authored inversion bubble or clock chevron.
+    pub fn decoration_shapes_with(&self, decor: &PinFunctionDecor) -> Vec<Shape> {
         let size = Self::decoration_size();
         let d = self.direction.vector();
         let n = [-d[1], d[0]];
         let body = self.body_end();
         let mut out = Vec::new();
-        if self.decorations.inverted {
+        let inverted = self.decorations.inverted || decor.inverted;
+        let clock = self.decorations.clock || decor.clock;
+        let bubble_r = if inverted {
             let r = size.min(self.length_mm()) / 2.0;
             if r >= MIN_RADIUS_MM {
                 out.push(Shape::Circle {
                     center: [body[0] - d[0] * r, body[1] - d[1] * r],
                     radius: r,
                 });
+                r
+            } else {
+                0.0
             }
-        }
-        if self.decorations.clock {
+        } else {
+            0.0
+        };
+        if clock {
             let h = size / 2.0;
             out.push(Shape::polyline(vec![
                 [body[0] + n[0] * h, body[1] + n[1] * h],
                 [body[0] + d[0] * size, body[1] + d[1] * size],
                 [body[0] - n[0] * h, body[1] - n[1] * h],
             ]));
+        }
+        if let Some(drive) = decor.drive {
+            // Position the IEEE/IEC drive glyph cleanly beside the pin stub on
+            // the side opposite the pin number (`-up`), clear of the body edge
+            // and any inversion bubble.
+            let up = if d[0].abs() >= d[1].abs() {
+                [0.0, 1.0]
+            } else {
+                [-1.0, 0.0]
+            };
+            let r = 0.28 * size;
+            let bar_gap = 0.12 * size;
+            let bubble_d = 2.0 * bubble_r;
+            let len = self.length_mm();
+            let base_perp = match drive {
+                PinDriveGlyph::OpenSource => r + bar_gap + 0.16 * size,
+                PinDriveGlyph::OpenDrain | PinDriveGlyph::TriState => r + 0.16 * size,
+            };
+            let (along, perp) = if bubble_r > 0.0 {
+                if len >= bubble_d + 2.0 * r + 0.3 {
+                    (bubble_d + r + 0.18 * size, base_perp)
+                } else {
+                    (r + 0.24 * size, bubble_r + base_perp)
+                }
+            } else {
+                (r + 0.24 * size, base_perp)
+            };
+            let c = [
+                body[0] - d[0] * along - up[0] * perp,
+                body[1] - d[1] * along - up[1] * perp,
+            ];
+            let pt =
+                |da: f64, du: f64| [c[0] + d[0] * da + up[0] * du, c[1] + d[1] * da + up[1] * du];
+            match drive {
+                PinDriveGlyph::OpenDrain => {
+                    // IEEE Std 91 diamond ◇ with lower bar _.
+                    out.push(Shape::polygon(vec![
+                        pt(0.0, r),
+                        pt(r, 0.0),
+                        pt(0.0, -r),
+                        pt(-r, 0.0),
+                    ]));
+                    out.push(Shape::Line {
+                        a: pt(-r, -(r + bar_gap)),
+                        b: pt(r, -(r + bar_gap)),
+                    });
+                }
+                PinDriveGlyph::OpenSource => {
+                    // IEEE Std 91 diamond ◇ with upper bar ¯.
+                    out.push(Shape::polygon(vec![
+                        pt(0.0, r),
+                        pt(r, 0.0),
+                        pt(0.0, -r),
+                        pt(-r, 0.0),
+                    ]));
+                    out.push(Shape::Line {
+                        a: pt(-r, r + bar_gap),
+                        b: pt(r, r + bar_gap),
+                    });
+                }
+                PinDriveGlyph::TriState => {
+                    // IEEE Std 91 inverted triangle ▽.
+                    out.push(Shape::polygon(vec![pt(-r, r), pt(r, r), pt(0.0, -r)]));
+                }
+            }
         }
         out
     }
@@ -1238,5 +1328,167 @@ impl PlacedText {
             h: justify.h,
             v: VAlign::Middle,
         }
+    }
+}
+
+/// IEEE/IEC pin-edge drive glyph derived from a terminal's active function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinDriveGlyph {
+    OpenDrain,
+    OpenSource,
+    TriState,
+}
+
+/// Auto-derived pin presentation metadata (dynamic active-function label and
+/// IEEE/IEC pin-edge glyphs) computed from a component's terminal declaration
+/// and an optional placed instance's resolved active function.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinFunctionDecor {
+    /// Dynamic active-function label appended as `"{terminal} · {label}"` on
+    /// placed multi-function instances when distinct and non-redundant.
+    pub active_label: Option<String>,
+    /// Auto-derived active-low inversion bubble (`○`) at the body edge.
+    pub inverted: bool,
+    /// Auto-derived clock input chevron (`▷`) inside the body edge.
+    pub clock: bool,
+    /// Auto-derived IEEE/IEC drive glyph on the pin stub.
+    pub drive: Option<PinDriveGlyph>,
+}
+
+fn is_redundant_default_gpio(terminal_name: &str, func_label: &str) -> bool {
+    let f = func_label.trim().to_ascii_lowercase();
+    let t = terminal_name.trim().to_ascii_lowercase();
+    if f == t {
+        return true;
+    }
+    if f == "gpio" {
+        return t.starts_with("io")
+            || t.starts_with("gpio")
+            || (t.starts_with('p')
+                && t.chars()
+                    .nth(1)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c.is_ascii_digit()));
+    }
+    if let Some(f_num) = f.strip_prefix("gpio").map(|s| s.trim_start_matches('_'))
+        && !f_num.is_empty()
+        && f_num.chars().all(|c| c.is_ascii_digit())
+    {
+        let t_num = t
+            .strip_prefix("gpio")
+            .or_else(|| t.strip_prefix("io"))
+            .map(|s| s.trim_start_matches('_'));
+        if t_num == Some(f_num) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_clock_role(component: &ComponentDefinition, func: &Function) -> bool {
+    if func.direction != Direction::Input {
+        return false;
+    }
+    let Some(rr) = func.resource_role else {
+        return false;
+    };
+    let Some(resource) = component.resources.iter().find(|r| r.id == rr.resource) else {
+        return false;
+    };
+    let Some(role) = resource.role(rr.role) else {
+        return false;
+    };
+    let matches_clock = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "clk"
+                | "sck"
+                | "sclk"
+                | "clock"
+                | "bclk"
+                | "mclk"
+                | "lrclk"
+                | "swclk"
+                | "tck"
+                | "xclk"
+                | "pclk"
+                | "clkin"
+        ) || lower.ends_with("_clk")
+            || lower.ends_with("_sck")
+            || lower.ends_with("_sclk")
+            || lower.ends_with("_clock")
+    };
+    matches_clock(&role.label) || role.interface_role.as_deref().is_some_and(matches_clock)
+}
+
+/// Derive dynamic active-function pin label and IEEE/IEC pin decorations for
+/// `terminal` on `component`.
+///
+/// Pass `active_function: Some(id)` for a placed schematic instance (with
+/// `explicit_selection` indicating whether the instance explicitly selected
+/// that function); pass `None` for definition/library previews so library
+/// previews show static glyphs without appending instance mux suffixes.
+pub fn pin_function_decor(
+    component: &ComponentDefinition,
+    terminal: &Terminal,
+    active_function: Option<FunctionId>,
+    explicit_selection: bool,
+) -> PinFunctionDecor {
+    let tf = terminal.functions();
+    let func: Option<&Function> = tf.and_then(|tf| {
+        if let Some(fid) = active_function {
+            tf.function(fid)
+        } else if tf.functions.len() == 1 {
+            tf.functions.first()
+        } else {
+            tf.design_default.and_then(|fid| tf.function(fid))
+        }
+    });
+    let active_label = tf
+        .filter(|tf| active_function.is_some() && tf.functions.len() > 1)
+        .and_then(|tf| {
+            let f = func?;
+            let label = f.label.trim();
+            if label.is_empty() {
+                return None;
+            }
+            let term_trimmed = terminal.name.trim();
+            if label.eq_ignore_ascii_case(term_trimmed)
+                || rich_text::plain_rich_text(label)
+                    .eq_ignore_ascii_case(&rich_text::plain_rich_text(term_trimmed))
+            {
+                return None;
+            }
+            if !explicit_selection
+                && tf.design_default == Some(f.id)
+                && is_redundant_default_gpio(term_trimmed, label)
+            {
+                return None;
+            }
+            Some(label.to_owned())
+        });
+    let effective_name = active_label.as_deref().unwrap_or(&terminal.name);
+    let is_active_low_oe = component.terminals.iter().any(|other| {
+        other.functions().is_some_and(|otf| {
+            otf.functions.iter().any(|f| {
+                f.output_enable.is_some_and(|oe| {
+                    oe.control == terminal.id && oe.polarity == EnablePolarity::ActiveLow
+                })
+            })
+        })
+    });
+    let inverted = rich_text::is_full_overline(effective_name) || is_active_low_oe;
+    let clock = func.is_some_and(|f| is_clock_role(component, f));
+    let drive = func.and_then(|f| match f.drive {
+        Drive::OpenDrain => Some(PinDriveGlyph::OpenDrain),
+        Drive::OpenSource => Some(PinDriveGlyph::OpenSource),
+        Drive::TriState => Some(PinDriveGlyph::TriState),
+        Drive::None | Drive::PushPull | Drive::Unspecified => None,
+    });
+    PinFunctionDecor {
+        active_label,
+        inverted,
+        clock,
+        drive,
     }
 }

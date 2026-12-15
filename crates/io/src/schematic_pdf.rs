@@ -11,6 +11,10 @@ use crate::{Error, Result};
 use sparksmith_core::geometry::{Point, Shape};
 use sparksmith_core::library::{Fill, HAlign, PlacedText};
 use sparksmith_core::schematic::scene::{self, Drawing, SheetScene};
+use sparksmith_core::schematic::{
+    OVERLINE_CLEARANCE_RATIO, OVERLINE_STROKE_RATIO, SCRIPT_SCALE, SUBSCRIPT_SHIFT_RATIO,
+    SUPERSCRIPT_SHIFT_RATIO, TextScript, has_rich_text_markup, parse_rich_text,
+};
 use sparksmith_core::{Project, SheetId};
 use std::path::Path;
 
@@ -82,35 +86,142 @@ fn line(page: &mut Page, f: &Frame, a: Point, b: Point) {
 }
 
 /// One placed text: each line's cap box is centred on its anchor, then
-/// aligned horizontally by the text's justification.
+/// aligned horizontally by the text's justification. KiCad rich-text spans
+/// (`~{...}`, `_{...}`, `^{...}`) emit plain text at normal/script baselines
+/// and exact vector overline bars (`m ... l S`) above every overlined span.
 fn text(page: &mut Page, f: &Frame, t: &PlacedText) {
     if t.text.trim().is_empty() || !(t.height.is_finite() && t.height > 0.0) {
         return;
     }
     let size = t.height / CAP_HEIGHT;
+    let script_size = size * SCRIPT_SCALE;
     let (rotation_deg, lines) = t.lines();
-    let align = match t.line_justify().h {
+    let h_align = t.line_justify().h;
+    let align = match h_align {
         HAlign::Left => Align::Left,
         HAlign::Center => Align::Centre,
         HAlign::Right => Align::Right,
     };
     let (s, c) = rotation_deg.to_radians().sin_cos();
-    let dy = -t.height / 2.0;
+    let base_y = -t.height / 2.0;
     for l in lines {
         if l.text.is_empty() {
             continue;
         }
-        let [x, y] = f.map(l.at);
-        let baseline = [x - dy * s, y + dy * c];
-        page.text(
-            baseline,
-            size,
-            &printable(l.text),
-            Font::Regular,
-            align,
-            rotation_deg,
-            Colour::BLACK,
-        );
+        let [ax, ay] = f.map(l.at);
+        if !has_rich_text_markup(l.text) {
+            let baseline = [ax - base_y * s, ay + base_y * c];
+            page.text(
+                baseline,
+                size,
+                &printable(l.text),
+                Font::Regular,
+                align,
+                rotation_deg,
+                Colour::BLACK,
+            );
+            continue;
+        }
+        let spans = parse_rich_text(l.text);
+        if spans.is_empty() {
+            continue;
+        }
+        struct MeasuredSpan {
+            text: String,
+            x_start: f64,
+            x_end: f64,
+            overline: bool,
+            script: TextScript,
+        }
+        let mut measured = Vec::with_capacity(spans.len());
+        let mut cursor_x = 0.0;
+        for sp in spans {
+            let clean = printable(&sp.text);
+            let span_size = match sp.script {
+                TextScript::Normal => size,
+                TextScript::Sub | TextScript::Super => script_size,
+            };
+            let w = crate::pdf::text_width(&clean, span_size);
+            measured.push(MeasuredSpan {
+                text: clean,
+                x_start: cursor_x,
+                x_end: cursor_x + w,
+                overline: sp.overline,
+                script: sp.script,
+            });
+            cursor_x += w;
+        }
+        let x0 = match h_align {
+            HAlign::Left => 0.0,
+            HAlign::Center => -cursor_x / 2.0,
+            HAlign::Right => -cursor_x,
+        };
+        let to_page = |lx: f64, ly: f64| [ax + lx * c - ly * s, ay + lx * s + ly * c];
+
+        // Emit contiguous runs of the same script together so normal text such
+        // as `R/~{W}` or `~{CS}/~{SS}` stays a single searchable PDF text run
+        // (`(R/W) Tj`, `(CS/SS) Tj`).
+        let mut idx = 0usize;
+        while idx < measured.len() {
+            let script = measured[idx].script;
+            let run_x = x0 + measured[idx].x_start;
+            let mut run_text = measured[idx].text.clone();
+            idx += 1;
+            while idx < measured.len() && measured[idx].script == script {
+                run_text.push_str(&measured[idx].text);
+                idx += 1;
+            }
+            if run_text.is_empty() {
+                continue;
+            }
+            let (run_size, run_y) = match script {
+                TextScript::Normal => (size, base_y),
+                TextScript::Sub => (script_size, base_y - SUBSCRIPT_SHIFT_RATIO * t.height),
+                TextScript::Super => (script_size, base_y + SUPERSCRIPT_SHIFT_RATIO * t.height),
+            };
+            page.text(
+                to_page(run_x, run_y),
+                run_size,
+                &run_text,
+                Font::Regular,
+                Align::Left,
+                rotation_deg,
+                Colour::BLACK,
+            );
+        }
+
+        // Emit contiguous overline bars directly above each `overline == true`
+        // span run, respecting alignment and rotation.
+        let bar_stroke = ink(t.height * OVERLINE_STROKE_RATIO);
+        let clearance = OVERLINE_CLEARANCE_RATIO * t.height;
+        let mut idx = 0usize;
+        while idx < measured.len() {
+            if !measured[idx].overline {
+                idx += 1;
+                continue;
+            }
+            let span_top = |script: TextScript| match script {
+                TextScript::Normal | TextScript::Sub => base_y + t.height,
+                TextScript::Super => base_y + (SUPERSCRIPT_SHIFT_RATIO + SCRIPT_SCALE) * t.height,
+            };
+            let run_x0 = measured[idx].x_start;
+            let mut run_x1 = measured[idx].x_end;
+            let mut top = span_top(measured[idx].script);
+            idx += 1;
+            while idx < measured.len() && measured[idx].overline {
+                run_x1 = measured[idx].x_end;
+                top = top.max(span_top(measured[idx].script));
+                idx += 1;
+            }
+            if run_x1 > run_x0 {
+                let bar_y = top + clearance;
+                page.line(
+                    to_page(x0 + run_x0, bar_y),
+                    to_page(x0 + run_x1, bar_y),
+                    &bar_stroke,
+                );
+            }
+        }
     }
 }
 
