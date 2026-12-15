@@ -56,13 +56,15 @@ pub const DEFAULT_WIRE_MAX_CROSSINGS: u8 = 1;
 /// Default maximum Manhattan distance (mm) for direct orthogonal signal wires.
 pub const DEFAULT_WIRE_MAX_DISTANCE_MM: f64 = 80.0;
 /// Minimum clearance kept between symbol bounding boxes within a cluster (mm).
-const SYMBOL_MARGIN_MM: f64 = 3.81;
-/// Preferred wire gap between a parent IC pin and its glued companion (mm).
-const COMPANION_GAP_MM: f64 = 5.08;
+/// Sized to keep refdes, value, and MPN annotations from colliding across adjacent symbols.
+const SYMBOL_MARGIN_MM: f64 = 8.89;
+/// Preferred wire gap between a parent IC/connector pin and its glued companion (mm).
+/// Reserves horizontal clearance for protruding net-label flags on multi-pin connectors.
+const COMPANION_GAP_MM: f64 = 12.7;
 /// Horizontal channel gap between functional columns (mm).
-const COL_GAP_MM: f64 = 25.4;
+const COL_GAP_MM: f64 = 35.56;
 /// Vertical gap between stacked groups/blocks in a column (mm).
-const ROW_GAP_MM: f64 = 17.78;
+const ROW_GAP_MM: f64 = 22.86;
 /// Margin inside the sheet page frame from top-left (mm).
 const PAGE_MARGIN_MM: f64 = 20.32;
 /// Padding around a block's members for its dashed `SheetBlockRegion` (mm).
@@ -600,8 +602,17 @@ fn inverse_transform(t: &Transform2) -> Transform2 {
 }
 
 fn unit_full_bounds(unit: &PlacedUnit, fallback: Point) -> Bounds {
-    unit.bounds(TextMetric::default())
-        .unwrap_or_else(|| Bounds::point(fallback))
+    let base = unit
+        .bounds(TextMetric::default())
+        .unwrap_or_else(|| Bounds::point(fallback));
+    // Reserve horizontal clearance for attached net-label flags and long MPN text,
+    // plus vertical clearance for power/GND port symbols attached to pins.
+    let label_x_pad = if unit.pins.len() >= 6 { 10.16 } else { 5.08 };
+    let label_y_pad = 3.81;
+    Bounds {
+        min: [base.min[0] - label_x_pad, base.min[1] - label_y_pad],
+        max: [base.max[0] + label_x_pad, base.max[1] + label_y_pad],
+    }
 }
 
 fn unit_body_bounds(unit: &PlacedUnit) -> Option<Bounds> {
@@ -2884,6 +2895,13 @@ fn pack_groups_on_sheet(
             .inflated(BLOCK_FRAME_PAD_MM)
         })
         .collect();
+    // Reserve the bottom-right title-block area so auto-laid-out symbols never overlap it.
+    let [page_w, page_h] = page.size_mm();
+    let [right, bottom] = [left + page_w, top - page_h];
+    occupied.push(Bounds {
+        min: [right - 115.0, bottom],
+        max: [right, bottom + 38.0],
+    });
 
     let mut deltas = vec![ZERO_NM; groups.len()];
     let mut col_x = start_x;
