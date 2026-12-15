@@ -354,6 +354,8 @@ fn the_status_reads_published_then_stale_then_broken() -> TestResult {
                 board_sha256: None,
                 unexported: Vec::new(),
                 clearance: None,
+                connector_poses: Vec::new(),
+                link_parameters: Vec::new(),
             },
         }),
     )?;
@@ -709,6 +711,8 @@ fn the_linked_design_preview_lists_what_moves_or_why_it_is_refused() -> TestResu
                 board_sha256: None,
                 unexported: Vec::new(),
                 clearance: None,
+                connector_poses: Vec::new(),
+                link_parameters: Vec::new(),
             },
         }),
     )?;
@@ -765,6 +769,7 @@ fn the_linked_design_preview_lists_what_moves_or_why_it_is_refused() -> TestResu
             conflicts: Vec::new(),
             refused: None,
             findings: Vec::new(),
+            copper_impact: None,
         })),
     );
     let shown = shows(&mut editor, &engine, &ctx);
@@ -773,7 +778,7 @@ fn the_linked_design_preview_lists_what_moves_or_why_it_is_refused() -> TestResu
         "The linked design changed · 2 board objects move",
         "Board edge top, 1 mm along Y",
         "SW2, 1 mm along Y",
-        "Update",
+        "Apply Update",
     ] {
         assert!(shown.iter().any(|t| t == text), "{text} in {shown:?}");
     }
@@ -792,6 +797,7 @@ fn the_linked_design_preview_lists_what_moves_or_why_it_is_refused() -> TestResu
             conflicts: Vec::new(),
             refused: Some("The board would not solve with the wall moved".into()),
             findings: Vec::new(),
+            copper_impact: None,
         })),
     );
     let shown = shows(&mut editor, &engine, &ctx);
@@ -827,6 +833,7 @@ fn the_linked_design_preview_lists_what_moves_or_why_it_is_refused() -> TestResu
             conflicts: vec![conflict.clone()],
             refused: None,
             findings: Vec::new(),
+            copper_impact: None,
         })),
     );
     let shown = shows(&mut editor, &engine, &ctx);
@@ -855,6 +862,7 @@ fn the_linked_design_preview_lists_what_moves_or_why_it_is_refused() -> TestResu
             conflicts: conflicts.to_vec(),
             refused: None,
             findings: Vec::new(),
+            copper_impact: None,
         };
         interface_card::assembly_content(&preview, choices).1
     };
@@ -926,7 +934,7 @@ fn publish_writes_the_design_off_the_ui_thread_and_records_it() -> TestResult {
         operation,
         Operation::Interface(InterfaceCommand::RecordPublish { .. })
     ));
-    assert!(dir.path().join("demo-board.solidcraft").is_file());
+    assert!(dir.path().join("demo-board.sc").is_file());
     assert!(dir.path().join("demo-board.interface.json").is_file());
     assert_eq!(
         engine.project().interface.published,
@@ -961,8 +969,8 @@ fn the_last_publish_path_is_the_default_after_a_restart() -> TestResult {
     };
     assert_eq!(
         fresh(&engine),
-        Some(dir.path().join("demo-board.solidcraft")),
-        "never published: beside the project"
+        Some(dir.path().join("demo-board.sc")),
+        "never published: beside the project as .sc"
     );
     let source = sparksmith_core::ids::InterfaceSourceId(7);
     let sidecar = candidate(engine.project(), Tier::Mechanical, source)?;
@@ -1205,19 +1213,23 @@ fn a_stored_path_reads_with_either_separator() {
     }
 }
 
-/// The linked design section lets the user pause/resume auto-reload and
-/// surfaces a subtle toast when an off-thread reload applies an update.
+/// The linked design section supports multiple simultaneous `.sc`/`.solidcraft`
+/// links, lets the user pause/resume auto-reload, and opens the reviewed impact
+/// preview (showing exact geometry delta + CopperImpact + explicit "Apply Update"
+/// and "Update & Reroute" actions) when a watched linked design changes on disk —
+/// never silently applying a mutation.
 #[test]
-fn auto_reload_toggle_and_reload_toast() -> TestResult {
+fn auto_reload_toggle_opens_reviewed_copper_impact_preview_for_multiple_links() -> TestResult {
     use super::interface_host::AutoReloadOutcome;
+    use sparksmith_core::interface::assembly_link::CopperImpact;
 
     let mut engine = demo()?;
     record_publish(&mut engine)?;
-    // Link a placeholder design so the linked-design controls render.
-    let read = AssemblyRead {
-        label: String::new(),
-        assembly_hint: "linked.solidcraft".into(),
-        design_hint: "board.solidcraft".into(),
+    // Link two designs (.sc default and legacy .solidcraft) simultaneously.
+    let read_a = AssemblyRead {
+        label: "Outer Frame".into(),
+        assembly_hint: "frame.sc".into(),
+        design_hint: "board.sc".into(),
         component: "Board".into(),
         file_sha256: ContentHash::parse(&"11".repeat(32)).ok_or("hash")?,
         board_revision: Some(1),
@@ -1227,19 +1239,50 @@ fn auto_reload_toggle_and_reload_toast() -> TestResult {
         board_sha256: None,
         unexported: Vec::new(),
         clearance: None,
+        connector_poses: Vec::new(),
+        link_parameters: Vec::new(),
+    };
+    let read_b = AssemblyRead {
+        label: "Heatsink".into(),
+        assembly_hint: "heatsink.solidcraft".into(),
+        design_hint: "board.sc".into(),
+        component: "Board".into(),
+        file_sha256: ContentHash::parse(&"33".repeat(32)).ok_or("hash3")?,
+        board_revision: Some(1),
+        references: Vec::new(),
+        bindings: Vec::new(),
+        consumers: Vec::new(),
+        board_sha256: None,
+        unexported: Vec::new(),
+        clearance: None,
+        connector_poses: Vec::new(),
+        link_parameters: Vec::new(),
     };
     engine.apply(
         engine.revision(),
-        Operation::Assembly(AssemblyCommand::RecordLink { read: read.clone() }),
+        Operation::Assembly(AssemblyCommand::RecordLink { read: read_a }),
     )?;
+    engine.apply(
+        engine.revision(),
+        Operation::Assembly(AssemblyCommand::RecordLink { read: read_b }),
+    )?;
+    assert_eq!(engine.project().assembly_links.len(), 2);
 
     let ctx = context();
     let mut editor = PcbEditor::default();
     assert!(!editor.interface_auto_reload_paused());
 
-    // Toggle "Auto-reload linked design" off -> paused indicator shows.
+    // Both linked designs render as independent rows plus the Add link row.
     let (out1, _) = frame(&mut editor, &engine, &ctx, Vec::new());
     let words1 = texts(&out1);
+    assert!(
+        words1.iter().any(|w| w.contains("frame.sc")),
+        "missing .sc link row: {words1:?}"
+    );
+    assert!(
+        words1.iter().any(|w| w.contains("heatsink.solidcraft")),
+        "missing legacy .solidcraft link row: {words1:?}"
+    );
     assert!(
         words1
             .iter()
@@ -1255,22 +1298,68 @@ fn auto_reload_toggle_and_reload_toast() -> TestResult {
         "{words2:?}"
     );
 
-    // Stage an automatic reload completion and verify the operation is returned.
-    let mut updated_read = read;
-    let expected_hash = ContentHash::parse(&"22".repeat(32)).ok_or("hash2")?;
-    updated_read.file_sha256 = expected_hash;
-    let link = engine.project().assembly_links.first().ok_or("link")?.id;
-    let expected_op = Operation::Assembly(AssemblyCommand::RecordUpdate {
-        link,
-        read: updated_read,
-        resolve: Vec::new(),
-    });
-    editor.stage_auto_reload(Ok(AutoReloadOutcome::Apply(Box::new(expected_op))));
-    let (_, emitted) = frame(&mut editor, &engine, &ctx, Vec::new());
-    let Some(Operation::Assembly(AssemblyCommand::RecordUpdate { read: got_read, .. })) = emitted
-    else {
-        return Err("expected RecordUpdate operation from auto-reload".into());
+    // Stage a watched disk-change preview for link 1: MUST open the reviewed
+    // impact preview and MUST NOT emit a silent Operation!
+    let link_id = engine.project().assembly_links.first().ok_or("link")?.id;
+    let preview = AssemblyPreview {
+        document_revision: engine.revision(),
+        expect_hash: ContentHash::parse(&"22".repeat(32)).ok_or("hash2")?,
+        changed: true,
+        references: Vec::new(),
+        objects: vec![ObjectChange {
+            kind: ObjectKind::Part,
+            name: "J1".into(),
+            motion: Motion::Moved {
+                offset: [5.0, 0.0],
+                turn_deg: 0.0,
+            },
+            summary: "J1, 5 mm along X".into(),
+            objects: Vec::new(),
+        }],
+        consumers: Vec::new(),
+        board_changes: Vec::new(),
+        conflicts: Vec::new(),
+        refused: None,
+        findings: Vec::new(),
+        copper_impact: Some(CopperImpact {
+            affected_nets: vec![1],
+            affected_net_names: vec!["USB_DP".into()],
+            stretched_nets: 1,
+            affected_tracks: 2,
+            opened_airwires: 1,
+            stale_fills: 1,
+            drc_delta: 1,
+            new_drc_findings: vec!["Net USB_DP has 1 unrouted connection".into()],
+        }),
     };
-    assert_eq!(got_read.file_sha256, expected_hash);
+    editor.stage_auto_reload(
+        link_id,
+        Ok(AutoReloadOutcome::Preview {
+            link: link_id,
+            preview: Box::new(preview),
+        }),
+    );
+    let (_, emitted) = frame(&mut editor, &engine, &ctx, Vec::new());
+    assert!(
+        emitted.is_none(),
+        "watched linked-design change must never silently apply an Operation"
+    );
+    assert!(
+        editor.interface.review.is_some(),
+        "watched linked-design change must open the docked ReviewPanel"
+    );
+
+    let shown = shows(&mut editor, &engine, &ctx);
+    for text in [
+        "J1, 5 mm along X",
+        "Copper impact",
+        "Apply Update",
+        "Update & Reroute",
+    ] {
+        assert!(
+            shown.iter().any(|t| t == text || t.contains(text)),
+            "expected `{text}` in reviewed preview: {shown:?}"
+        );
+    }
     Ok(())
 }

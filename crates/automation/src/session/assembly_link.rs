@@ -15,8 +15,8 @@ use serde_json::Value;
 use sparksmith_core::Operation;
 use sparksmith_core::diagnostics::Error as CoreError;
 use sparksmith_core::interface::assembly_link::{
-    self, AssemblyCommand, AssemblyRead, BindingRead, FollowParams, NewReference, PreviewParams,
-    ReferenceRead, UpdateParams,
+    self, AssemblyCommand, AssemblyPreview, AssemblyRead, BindingRead, FollowParams, NewReference,
+    PreviewParams, ReferenceRead, UpdateParams,
 };
 use sparksmith_core::interface::{DryRun, Sidecar};
 use sparksmith_core::library::footprint_source::ParamName;
@@ -29,7 +29,7 @@ use sparksmith_io::assembly_link::{LinkedDesignCopy, copy};
 use sparksmith_solidcraft::linked_design::{BoardLink, LinkedDesign, Use};
 use std::path::{Path, PathBuf};
 
-/// Outcome of an automatic background reload of a linked design.
+/// Outcome of an automatic background reload of a linked design (headless API).
 #[derive(Clone, Debug)]
 pub enum AutoReloadResult {
     /// File bytes hash matched the already-loaded link; nothing changed.
@@ -172,6 +172,8 @@ impl Session {
             )
             .ok()
             .map(|(env, _)| env);
+        let connector_poses = opened.linked_design.connector_poses(&opened.board, project);
+        let link_parameters = opened.linked_design.link_parameters(&opened.board);
         AssemblyRead {
             label: label
                 .map(str::to_owned)
@@ -188,6 +190,8 @@ impl Session {
             board_sha256: opened.board.file_sha256,
             unexported: unexported(opened),
             clearance,
+            connector_poses,
+            link_parameters,
         }
     }
 
@@ -399,6 +403,13 @@ impl Session {
         Ok(reply)
     }
 
+    /// Read a new linked design at `params.path` and produce
+    /// `AssemblyCommand::RecordLink` (supports linking additional designs even
+    /// when one or more links already exist, up to core's 32-link limit).
+    pub fn assembly_link_command(&self, params: &UpdateParams) -> Result<AssemblyCommand> {
+        self.assembly_link(params)
+    }
+
     /// What `assembly.update` would apply, read from the linked design without
     /// applying it: `assembly.record_link` when none is linked, else
     /// `assembly.record_update` at the hash the preview showed. The desktop
@@ -467,6 +478,30 @@ impl Session {
         )))
     }
 
+    /// Check a watched linked design at `path` off the UI thread and build a
+    /// reviewed [`AssemblyPreview`] (including exact geometry delta and
+    /// `CopperImpact`) whenever the file changed on disk. Returns `Ok(None)`
+    /// when unchanged; never returns a silent mutation command.
+    pub fn assembly_reload_preview(
+        &self,
+        link: Option<AssemblyLinkId>,
+        path: &str,
+        design: &str,
+    ) -> Result<Option<(AssemblyLinkId, AssemblyPreview)>> {
+        let resolved = match link {
+            Some(id) => self.resolve_assembly_link(Some(id))?,
+            None => self.resolve_assembly_link_by_path(path)?,
+        };
+        let (_, read) = self.update_read(Some(resolved.id), path, design, None)?;
+        if read.file_sha256 == resolved.file_sha256 {
+            return Ok(None);
+        }
+        let preview = self
+            .engine
+            .assembly_preview(resolved.id, read, super::hosted());
+        Ok(Some((resolved.id, preview)))
+    }
+
     /// The dry run of a publish on the linked design at `linked_design`: the
     /// candidate design built into the copy's scratch folder, the copy's
     /// board link pointed at it. `design` is the published design the
@@ -496,7 +531,15 @@ impl Session {
         };
         let project = self.engine.project_arc().clone();
         let exported = sparksmith_solidcraft::interface::build(&project, candidate)?;
-        let built = opened.copy.scratch().join("candidate.solidcraft");
+        let ext = if Path::new(design)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("solidcraft"))
+        {
+            "solidcraft"
+        } else {
+            "sc"
+        };
+        let built = opened.copy.scratch().join(format!("candidate.{ext}"));
         let built_text = built.to_string_lossy().into_owned();
         exported.save_new(crate::native_files::new_file(&built_text))?;
         let (effects, warnings) = opened.linked_design.dry_run(

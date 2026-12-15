@@ -31,6 +31,7 @@ pub mod apply;
 pub mod assembly_link;
 pub mod auto;
 pub mod command;
+pub mod copper_impact;
 pub mod findings;
 pub mod list;
 pub mod package;

@@ -9,28 +9,19 @@
 use super::App;
 use crate::kit::severity::Level;
 use crate::kit::toast::ToastAction;
-use sparksmith_core::geometry::Point;
+use sparksmith_core::interface::assembly_link::{
+    analyze_resize, board_bounds, bounds_shift, outline_shift,
+};
 use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
 use sparksmith_core::layout::{self, LayoutCommand};
 use sparksmith_core::library::Outline;
-use sparksmith_core::model::board::{BoardShape, SolvedBoard};
-use sparksmith_core::{CopperLayer, Engine, Id, ObjectRef, Operation, Project};
+use sparksmith_core::model::board::BoardShape;
+use sparksmith_core::{Engine, Id, Operation, Project};
 use sparksmith_ui::frame::Side;
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button, Container, Surface};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
-
-/// Minimum board outline shift (width, height, edge, or sketch geometry) in mm
-/// that qualifies as a major resize.
-pub(crate) const MAJOR_RESIZE_MM: f64 = 2.0;
-
-/// Tolerance when comparing against [`MAJOR_RESIZE_MM`] so an exact 2.0 mm
-/// resize is not lost to floating-point rounding.
-const RESIZE_EPS_MM: f64 = 1e-6;
-
-/// Tolerance for detecting track/via geometry changes across a resize.
-const COPPER_EPS_MM: f64 = 1e-4;
 
 /// Tolerance for matching the pre-resize outline on undo.
 const UNDO_MATCH_EPS_MM: f64 = 1e-3;
@@ -61,13 +52,6 @@ impl ResizeBanner {
         };
         format!("Board resized — {count} {noun} {verb}")
     }
-}
-
-/// Summary of how a major board resize affected routed nets.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ResizeImpact {
-    pub(crate) affected_nets: Vec<Id>,
-    pub(crate) stretched_count: usize,
 }
 
 /// Observer tracking board outline changes and affected routed nets across
@@ -208,122 +192,11 @@ impl ResizeReroute {
     }
 }
 
-/// Board outline bounding box `[min_x, min_y, max_x, max_y]` in mm.
-pub(crate) fn board_bounds(project: &Project) -> [f64; 4] {
-    let [bw, bh] = project.board_size_mm();
-    match &project.board_shape {
-        BoardShape::Rectangle => [0.0, 0.0, bw, bh],
-        BoardShape::Sketch(sketch) => {
-            let b = sketch.solved.bounds();
-            if b.min.iter().all(|v| v.is_finite()) && b.max.iter().all(|v| v.is_finite()) {
-                [b.min[0], b.min[1], b.max[0], b.max[1]]
-            } else {
-                [0.0, 0.0, bw, bh]
-            }
-        }
-    }
-}
-
 fn sketch_outer(project: &Project) -> Option<Outline> {
     match &project.board_shape {
         BoardShape::Rectangle => None,
         BoardShape::Sketch(sketch) => Some(sketch.solved.outer.clone()),
     }
-}
-
-/// Maximum delta across width, height, and all four bounding-box edges (mm).
-pub(crate) fn bounds_shift(a: [f64; 4], b: [f64; 4]) -> f64 {
-    let w_a = a[2] - a[0];
-    let h_a = a[3] - a[1];
-    let w_b = b[2] - b[0];
-    let h_b = b[3] - b[1];
-    [
-        (a[0] - b[0]).abs(),
-        (a[1] - b[1]).abs(),
-        (a[2] - b[2]).abs(),
-        (a[3] - b[3]).abs(),
-        (w_a - w_b).abs(),
-        (h_a - h_b).abs(),
-    ]
-    .into_iter()
-    .fold(0.0_f64, f64::max)
-}
-
-fn point_distance(a: Point, b: Point) -> f64 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
-}
-
-fn outline_vertices(outline: &Outline) -> Vec<Point> {
-    let mut pts = Vec::with_capacity(outline.segments.len() + 1);
-    pts.push(outline.start.to_mm_f64());
-    for seg in &outline.segments {
-        pts.push(seg.to().to_mm_f64());
-    }
-    pts
-}
-
-fn outline_shift(a: &Outline, b: &Outline) -> f64 {
-    let va = outline_vertices(a);
-    let vb = outline_vertices(b);
-    if va.is_empty() || vb.is_empty() {
-        return 0.0;
-    }
-    if va.len() == vb.len() {
-        va.iter()
-            .zip(vb.iter())
-            .map(|(&p, &q)| point_distance(p, q))
-            .fold(0.0_f64, f64::max)
-    } else {
-        let dir = |from: &[Point], to: &[Point]| -> f64 {
-            from.iter()
-                .map(|&p| {
-                    to.iter()
-                        .map(|&q| point_distance(p, q))
-                        .fold(f64::INFINITY, f64::min)
-                })
-                .fold(0.0_f64, f64::max)
-        };
-        dir(&va, &vb).max(dir(&vb, &va))
-    }
-}
-
-fn solved_geometry_shift(a: &SolvedBoard, b: &SolvedBoard) -> f64 {
-    let mut max_shift = outline_shift(&a.outer, &b.outer);
-
-    let edges_b: BTreeMap<&str, (Point, Point)> = b
-        .edges
-        .iter()
-        .map(|e| (e.name.0.as_str(), (e.a.to_mm_f64(), e.b.to_mm_f64())))
-        .collect();
-    for edge in &a.edges {
-        if let Some(&(ba, bb)) = edges_b.get(edge.name.0.as_str()) {
-            max_shift = max_shift
-                .max(point_distance(edge.a.to_mm_f64(), ba))
-                .max(point_distance(edge.b.to_mm_f64(), bb));
-        }
-    }
-
-    let holes_b: BTreeMap<u32, Point> = b.holes.iter().map(|h| (h.id.0, h.at_mm())).collect();
-    for hole in &a.holes {
-        if let Some(&bat) = holes_b.get(&hole.id.0) {
-            max_shift = max_shift.max(point_distance(hole.at_mm(), bat));
-        }
-    }
-
-    let cutouts_b: BTreeMap<u32, &Outline> = b
-        .cutouts
-        .iter()
-        .filter_map(|c| c.id.map(|id| (id.0, &c.outline)))
-        .collect();
-    for cutout in &a.cutouts {
-        if let Some(id) = cutout.id
-            && let Some(other) = cutouts_b.get(&id.0)
-        {
-            max_shift = max_shift.max(outline_shift(&cutout.outline, other));
-        }
-    }
-
-    max_shift
 }
 
 fn outline_matches_pre_resize(curr: &Project, banner: &ResizeBanner) -> bool {
@@ -339,213 +212,65 @@ fn outline_matches_pre_resize(curr: &Project, banner: &ResizeBanner) -> bool {
     }
 }
 
-/// Returns `true` when the board outline shifted by `>= 2.0 mm` in bounding
-/// box (width, height, or edge position) OR a board sketch parameter changed
-/// with an outline geometry shift `>= 2.0 mm`.
-pub(crate) fn is_major_outline_resize(prev: &Project, curr: &Project) -> bool {
-    let bbox_delta = bounds_shift(board_bounds(prev), board_bounds(curr));
-    if bbox_delta >= MAJOR_RESIZE_MM - RESIZE_EPS_MM {
-        return true;
-    }
-    if let (BoardShape::Sketch(s_prev), BoardShape::Sketch(s_curr)) =
-        (&prev.board_shape, &curr.board_shape)
-        && s_prev.solved.values != s_curr.solved.values
-        && solved_geometry_shift(&s_prev.solved, &s_curr.solved) >= MAJOR_RESIZE_MM - RESIZE_EPS_MM
-    {
-        return true;
-    }
-    false
-}
-
-#[derive(Clone, Copy, Debug)]
-struct TrackGeom {
-    start: Point,
-    end: Point,
-    layer: CopperLayer,
-}
-
-fn tracks_by_net(project: &Project) -> BTreeMap<Id, BTreeMap<Id, TrackGeom>> {
-    let mut out: BTreeMap<Id, BTreeMap<Id, TrackGeom>> = BTreeMap::new();
-    for track in &project.tracks {
-        out.entry(track.net).or_default().insert(
-            track.id,
-            TrackGeom {
-                start: track.start_mm(),
-                end: track.end_mm(),
-                layer: track.layer,
-            },
-        );
-    }
-    out
-}
-
-fn vias_by_net(project: &Project) -> BTreeMap<Id, BTreeMap<Id, Point>> {
-    let mut out: BTreeMap<Id, BTreeMap<Id, Point>> = BTreeMap::new();
-    for via in &project.vias {
-        out.entry(via.net)
-            .or_default()
-            .insert(via.id, via.position_mm());
-    }
-    out
-}
-
-fn stretched_copper_nets(prev: &Project, curr: &Project) -> BTreeSet<Id> {
-    let prev_tracks = tracks_by_net(prev);
-    let curr_tracks = tracks_by_net(curr);
-    let prev_vias = vias_by_net(prev);
-    let curr_vias = vias_by_net(curr);
-
-    let mut changed = BTreeSet::new();
-    for net in &curr.nets {
-        let id = net.id;
-        let pt = prev_tracks.get(&id);
-        let ct = curr_tracks.get(&id);
-        let tracks_changed = match (pt, ct) {
-            (None, None) => false,
-            (Some(_), None) | (None, Some(_)) => true,
-            (Some(a), Some(b)) => {
-                a.len() != b.len()
-                    || a.iter().any(|(tid, ga)| match b.get(tid) {
-                        None => true,
-                        Some(gb) => {
-                            ga.layer != gb.layer
-                                || point_distance(ga.start, gb.start) > COPPER_EPS_MM
-                                || point_distance(ga.end, gb.end) > COPPER_EPS_MM
-                        }
-                    })
-            }
-        };
-        if tracks_changed {
-            changed.insert(id);
-            continue;
-        }
-        let pv = prev_vias.get(&id);
-        let cv = curr_vias.get(&id);
-        let vias_changed = match (pv, cv) {
-            (None, None) => false,
-            (Some(_), None) | (None, Some(_)) => true,
-            (Some(a), Some(b)) => {
-                a.len() != b.len()
-                    || a.iter().any(|(vid, pa)| match b.get(vid) {
-                        None => true,
-                        Some(pb) => point_distance(*pa, *pb) > COPPER_EPS_MM,
-                    })
-            }
-        };
-        if vias_changed {
-            changed.insert(id);
-        }
-    }
-    changed
-}
-
-fn is_copper_drc_code(code: &str) -> bool {
-    matches!(
-        code,
-        "board.unrouted"
-            | "board.clearance"
-            | "board.overlap"
-            | "board.outside_outline"
-            | "board.edge_clearance"
-            | "keepout.track"
-            | "keepout.via"
-            | "board.via_class"
-            | "board.class_layer"
-            | "board.via_dangling"
-    )
-}
-
-fn copper_findings_with_nets(project: &Project) -> Vec<((String, String), BTreeSet<Id>)> {
-    let track_net: BTreeMap<Id, Id> = project.tracks.iter().map(|t| (t.id, t.net)).collect();
-    let via_net: BTreeMap<Id, Id> = project.vias.iter().map(|v| (v.id, v.net)).collect();
-    let pad_net: BTreeMap<(Id, sparksmith_core::PadId), Id> = layout::pads(project)
-        .into_iter()
-        .map(|p| ((p.instance, p.pad), p.net))
+/// Plan the operations needed to unroute/re-route `affected_nets` and refill
+/// any stale copper fills on `project`. Shared by both the resize banner and
+/// the linked-design "Update & Reroute" action.
+pub(crate) fn plan_reroute_operations(
+    project: &Project,
+    affected_nets: &[Id],
+    refill_stale_fills: bool,
+) -> Result<(Vec<Operation>, Option<layout::autoroute::AutorouteReport>), String> {
+    let nets: Vec<Id> = affected_nets
+        .iter()
+        .copied()
+        .filter(|id| project.net(*id).is_some())
         .collect();
+    let mut ops: Vec<Operation> = Vec::new();
+    let mut report = None;
+    let mut need_refill = refill_stale_fills && !project.fills.is_empty();
+    if !nets.is_empty() {
+        project.rules.require().map_err(|e| e.to_string())?;
+        let profile = sparksmith_io::shipped::load_routing_profile("default").unwrap_or_default();
+        let brief = layout::autoroute::AutorouteBrief {
+            nets,
+            rip_up_existing: true,
+            ..Default::default()
+        };
+        let strategy = sparksmith_io::shipped::load_routing_strategy();
+        let plan = layout::autoroute::strategy::plan_autoroute_with_strategy(
+            project,
+            &brief,
+            &profile,
+            strategy.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
 
-    let mut out = Vec::new();
-    for finding in layout::checks(project, &Default::default()) {
-        if !is_copper_drc_code(finding.code.as_str()) {
-            continue;
+        if !plan.removed_vias.vias.is_empty() || !plan.removed_vias.tracks.is_empty() {
+            ops.push(Operation::Layout(LayoutCommand::DeleteObjects {
+                objects: plan.removed_vias,
+            }));
         }
-        let mut nets = BTreeSet::new();
-        for obj in &finding.objects {
-            match *obj {
-                ObjectRef::Net { id } => {
-                    if project.net(id).is_some() {
-                        nets.insert(id);
-                    }
-                }
-                ObjectRef::Track { id } => {
-                    if let Some(&net) = track_net.get(&id) {
-                        nets.insert(net);
-                    }
-                }
-                ObjectRef::Via { id } => {
-                    if let Some(&net) = via_net.get(&id) {
-                        nets.insert(net);
-                    }
-                }
-                ObjectRef::Pad { instance, pad } | ObjectRef::PadVia { instance, pad, .. } => {
-                    if let Some(&net) = pad_net.get(&(instance, pad)) {
-                        nets.insert(net);
-                    }
-                }
-                _ => {}
-            }
+        let has_edits = !plan.edits.add.is_empty()
+            || !plan.edits.replace.is_empty()
+            || !plan.edits.remove.is_empty()
+            || !plan.edits.vias.is_empty()
+            || !plan.edits.move_vias.is_empty();
+        if has_edits {
+            ops.push(Operation::Layout(LayoutCommand::ApplyRoute {
+                edits: plan.edits,
+            }));
         }
-        if !nets.is_empty() {
-            out.push(((finding.code.as_str().to_owned(), finding.message), nets));
+        if plan.refill_pours && !project.fills.is_empty() {
+            need_refill = true;
         }
+        report = Some(plan.report);
     }
-    out
-}
-
-fn new_drc_finding_nets(prev: &Project, curr: &Project) -> BTreeSet<Id> {
-    let mut prev_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for (key, _) in copper_findings_with_nets(prev) {
-        *prev_counts.entry(key).or_insert(0) += 1;
+    if need_refill {
+        ops.push(Operation::Fill(FillCommand::Refill {
+            target: RefillTarget::Stale,
+        }));
     }
-
-    let mut curr_seen: BTreeMap<(String, String), usize> = BTreeMap::new();
-    let mut affected = BTreeSet::new();
-    for (key, nets) in copper_findings_with_nets(curr) {
-        let idx = curr_seen.entry(key.clone()).or_insert(0);
-        *idx += 1;
-        let prev_count = prev_counts.get(&key).copied().unwrap_or(0);
-        if *idx > prev_count {
-            affected.extend(nets.into_iter().filter(|id| curr.net(*id).is_some()));
-        }
-    }
-    affected
-}
-
-/// Analyze a revision transition `prev -> curr`. Returns `Some(ResizeImpact)`
-/// only when:
-/// 1. The outline shifted significantly (`>= 2.0 mm`),
-/// 2. The board already had routed copper (`!prev.tracks.is_empty() && !curr.tracks.is_empty()`),
-/// 3. At least one net had its copper stretched/changed or gained a new copper
-///    DRC finding.
-pub(crate) fn analyze_resize(prev: &Project, curr: &Project) -> Option<ResizeImpact> {
-    if !is_major_outline_resize(prev, curr) {
-        return None;
-    }
-    if prev.tracks.is_empty() || curr.tracks.is_empty() {
-        return None;
-    }
-
-    let stretched = stretched_copper_nets(prev, curr);
-    let new_findings = new_drc_finding_nets(prev, curr);
-
-    let affected_nets: Vec<Id> = stretched.union(&new_findings).copied().collect();
-    if affected_nets.is_empty() {
-        return None;
-    }
-
-    Some(ResizeImpact {
-        affected_nets,
-        stretched_count: stretched.len(),
-    })
+    Ok((ops, report))
 }
 
 /// Unroute and re-route strictly `affected_nets` as a single atomic undoable
@@ -554,55 +279,7 @@ pub(crate) fn reroute_nets(
     engine: &mut Engine,
     affected_nets: &[Id],
 ) -> Result<Option<layout::autoroute::AutorouteReport>, String> {
-    let nets: Vec<Id> = affected_nets
-        .iter()
-        .copied()
-        .filter(|id| engine.project().net(*id).is_some())
-        .collect();
-    if nets.is_empty() {
-        return Ok(None);
-    }
-    engine
-        .project()
-        .rules
-        .require()
-        .map_err(|e| e.to_string())?;
-    let profile = sparksmith_io::shipped::load_routing_profile("default").unwrap_or_default();
-    let brief = layout::autoroute::AutorouteBrief {
-        nets,
-        rip_up_existing: true,
-        ..Default::default()
-    };
-    let strategy = sparksmith_io::shipped::load_routing_strategy();
-    let plan = layout::autoroute::strategy::plan_autoroute_with_strategy(
-        engine.project(),
-        &brief,
-        &profile,
-        strategy.as_ref(),
-    )
-    .map_err(|e| e.to_string())?;
-
-    let mut ops: Vec<Operation> = Vec::new();
-    if !plan.removed_vias.vias.is_empty() || !plan.removed_vias.tracks.is_empty() {
-        ops.push(Operation::Layout(LayoutCommand::DeleteObjects {
-            objects: plan.removed_vias,
-        }));
-    }
-    let has_edits = !plan.edits.add.is_empty()
-        || !plan.edits.replace.is_empty()
-        || !plan.edits.remove.is_empty()
-        || !plan.edits.vias.is_empty()
-        || !plan.edits.move_vias.is_empty();
-    if has_edits {
-        ops.push(Operation::Layout(LayoutCommand::ApplyRoute {
-            edits: plan.edits,
-        }));
-    }
-    if plan.refill_pours && !engine.project().fills.is_empty() {
-        ops.push(Operation::Fill(FillCommand::Refill {
-            target: RefillTarget::Stale,
-        }));
-    }
+    let (ops, report) = plan_reroute_operations(engine.project(), affected_nets, false)?;
     if !ops.is_empty() {
         let evaluators = sparksmith_core::Evaluators {
             footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
@@ -613,7 +290,7 @@ pub(crate) fn reroute_nets(
             .apply_all_hosted(rev, ops, evaluators)
             .map_err(|e| e.to_string())?;
     }
-    Ok(Some(plan.report))
+    Ok(report)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -757,6 +434,7 @@ mod tests {
     use sparksmith_core::model::dimension::{
         BoardRef, FeatureRef, PartDimensionSpec, PartRelation,
     };
+    use sparksmith_core::{CopperLayer, ObjectRef, Point};
 
     fn evaluators() -> sparksmith_core::Evaluators<'static> {
         sparksmith_core::Evaluators {

@@ -49,10 +49,12 @@ use sparksmith_core::interface::{
     PublishParams, PublishPreview, PublishPreviewParams, list as datums,
 };
 use sparksmith_core::library::datum::{DatumKind, DatumName};
+use sparksmith_core::model::assembly_link::{AssemblyLinkId, MAX_ASSEMBLY_LINKS};
 use sparksmith_core::model::interface::{
     AutoRule, DatumId, DatumOwner, DatumRole, DatumSource, InterfaceDatum, Tier,
 };
 use sparksmith_core::{Engine, Id, Operation, Project};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 /// Something that may be exported and is not: a row under "Not exported".
@@ -153,12 +155,26 @@ pub(super) enum ReviewKind {
         publishing: bool,
     },
     Assembly {
+        link: AssemblyLinkId,
         preview: Option<AssemblyPreview>,
         /// Which side wins, per item both changed (`preview.conflicts`);
         /// `None` until the user chooses.
         choices: Vec<Option<Side>>,
         updating: bool,
+        /// Re-route affected nets and refill stale copper fills once the update lands.
+        reroute_after: bool,
     },
+}
+
+/// Deferred reroute / refill queued by "Update & Reroute" until the preceding
+/// `assembly.record_update` operation has been applied to `Engine`.
+struct PendingReroute {
+    after_revision: u64,
+    affected_nets: Vec<Id>,
+    refill_stale: bool,
+    queued: VecDeque<Operation>,
+    planned: bool,
+    net_count: usize,
 }
 
 /// The interface's desktop state (`PcbEditor::interface`).
@@ -175,9 +191,11 @@ pub(super) struct InterfaceUi {
     picking: Option<(Pick, std::sync::mpsc::Receiver<Option<PathBuf>>)>,
     /// Linking a linked design, which needs no preview.
     linking: Option<Running>,
-    /// Automatic background reload of the linked design after an on-disk edit.
-    reloading: Option<Running>,
-    /// Debounced file-mtime watcher for live auto-reload of the linked design.
+    /// Background preview check for a watched linked design after an on-disk edit.
+    reloading: Option<(AssemblyLinkId, Running)>,
+    /// Deferred reroute operations queued by "Update & Reroute".
+    pending_reroute: Option<PendingReroute>,
+    /// Debounced multi-link file-mtime watcher for live change detection.
     watch: sparksmith_io::assembly_link::LinkedDesignWatch,
     /// A design file was just chosen: preview against it next frame.
     pending_preview: bool,
@@ -633,6 +651,46 @@ pub(super) fn assembly_content(
                 .collect(),
         },
     ];
+    if let Some(impact) = &preview.copper_impact {
+        let mut lines = Vec::new();
+        if !impact.affected_net_names.is_empty() {
+            lines.push(format!(
+                "Affected nets: {}",
+                impact.affected_net_names.join(", ")
+            ));
+        }
+        if impact.affected_tracks > 0 {
+            let n = impact.affected_tracks;
+            lines.push(format!(
+                "{n} track{} stretched or detached",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        if impact.opened_airwires > 0 {
+            let n = impact.opened_airwires;
+            lines.push(format!(
+                "{n} opened airwire{}",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        if impact.stale_fills > 0 {
+            let n = impact.stale_fills;
+            lines.push(format!(
+                "{n} stale copper fill{} to refill",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        if impact.drc_delta != 0 {
+            let sign = if impact.drc_delta > 0 { "+" } else { "" };
+            lines.push(format!("Copper DRC delta: {sign}{}", impact.drc_delta));
+        }
+        lines.extend(impact.new_drc_findings.iter().cloned());
+        groups.push(ReviewGroup {
+            title: "Copper impact".into(),
+            summary: impact.summary(),
+            lines,
+        });
+    }
     if !preview.consumers.is_empty() {
         groups.push(ReviewGroup {
             title: "Linked design features".into(),
@@ -666,8 +724,7 @@ impl PcbEditor {
 
     /// The published design: the one chosen, where the project last
     /// published it (kept in the project, so it survives restarts), the
-    /// linked design's, or `<project>-board.solidcraft` beside a saved
-    /// project.
+    /// linked design's, or `<project>-board.sc` beside a saved project.
     pub(super) fn design_path(&self, project: &Project) -> Option<PathBuf> {
         if let Some(path) = &self.interface.design {
             return Some(path.clone());
@@ -686,7 +743,7 @@ impl PcbEditor {
         }
         let file = file?;
         let stem = file.file_stem()?.to_string_lossy().into_owned();
-        Some(file.with_file_name(format!("{stem}-board.solidcraft")))
+        Some(file.with_file_name(format!("{stem}-board.sc")))
     }
 
     /// The datum lit as if selected: its row under the pointer, this frame
@@ -753,41 +810,107 @@ impl PcbEditor {
     }
 
     /// Take what the interface's requests gave back: an operation to apply
-    /// now (a publish's record, a linked design's read or auto-reload), once
-    /// per result.
+    /// now (a publish's record, a linked design's read, or a queued reroute
+    /// step), once per result. Watched linked-design changes always open the
+    /// reviewed impact preview and are never applied silently.
     pub(super) fn interface_poll(
         &mut self,
         ctx: &egui::Context,
         engine: &Engine,
     ) -> Option<Operation> {
         self.poll_picker();
-        if let Some(running) = &mut self.interface.reloading
+        // Drain any deferred reroute/refill queued by "Update & Reroute" once
+        // the preceding `assembly.record_update` has advanced the engine revision.
+        if let Some(mut pending) = self.interface.pending_reroute.take() {
+            if engine.revision() > pending.after_revision {
+                if !pending.planned {
+                    pending.planned = true;
+                    match plan_update_reroute_ops(
+                        engine.project(),
+                        &pending.affected_nets,
+                        pending.refill_stale,
+                    ) {
+                        Ok(ops) => {
+                            pending.queued.extend(ops);
+                        }
+                        Err(err) => {
+                            toast::post(
+                                ctx,
+                                Level::Warning,
+                                format!("Updated, but could not re-route affected nets: {err}"),
+                                Vec::new(),
+                            );
+                        }
+                    }
+                }
+                if let Some(op) = pending.queued.pop_front() {
+                    let more = !pending.queued.is_empty();
+                    if more {
+                        self.interface.pending_reroute = Some(pending);
+                        ctx.request_repaint();
+                    } else {
+                        let msg = if pending.net_count > 0 {
+                            let n = pending.net_count;
+                            format!(
+                                "Updated from linked design and re-routed {n} affected net{}",
+                                if n == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            "Updated from linked design and refilled stale copper".into()
+                        };
+                        toast::post(ctx, Level::Ok, msg, Vec::new());
+                    }
+                    return Some(op);
+                }
+            } else {
+                self.interface.pending_reroute = Some(pending);
+                ctx.request_repaint();
+            }
+        }
+        if let Some((reloading_link, running)) = &mut self.interface.reloading
             && let Some(done) = running.poll()
         {
+            let link_id = *reloading_link;
             self.interface.reloading = None;
             if let Done::AssemblyAutoReload(result) = done {
                 match result {
-                    Ok(AutoReloadOutcome::Apply(operation)) => {
-                        if let Some(path) = self.linked_design_path(engine.project()) {
-                            self.interface.watch.mark_synced(&path);
+                    Ok(AutoReloadOutcome::Preview { link, preview }) => {
+                        if let Some(path) = self.linked_design_path_for(engine.project(), link) {
+                            self.interface.watch.mark_link_synced(link, &path);
                         }
-                        toast::post(ctx, Level::Ok, "Linked design reloaded", Vec::new());
-                        return Some(*operation);
-                    }
-                    Ok(AutoReloadOutcome::NeedsReview(why)) => {
+                        let choices = vec![None; preview.conflicts.len()];
+                        let acked = vec![false; assembly_content(&preview, &choices).1.len()];
+                        self.interface.review = Some(Review {
+                            kind: ReviewKind::Assembly {
+                                link,
+                                preview: Some(*preview),
+                                choices,
+                                updating: false,
+                                reroute_after: false,
+                            },
+                            running: None,
+                            acked,
+                            refusal: None,
+                            replace_protected: None,
+                            opening: true,
+                        });
                         toast::post(
                             ctx,
-                            Level::Warning,
-                            format!("Linked design changed: {why}"),
+                            Level::Info,
+                            "Linked design changed — review impact to apply",
                             Vec::new(),
                         );
                     }
-                    Ok(AutoReloadOutcome::Unchanged) => {}
+                    Ok(AutoReloadOutcome::Unchanged) => {
+                        if let Some(path) = self.linked_design_path_for(engine.project(), link_id) {
+                            self.interface.watch.mark_link_synced(link_id, &path);
+                        }
+                    }
                     Err(why) => {
                         toast::post(
                             ctx,
                             Level::Warning,
-                            format!("Could not reload linked design: {why}"),
+                            format!("Could not preview linked design change: {why}"),
                             Vec::new(),
                         );
                     }
@@ -800,8 +923,9 @@ impl PcbEditor {
             self.interface.linking = None;
             match done {
                 Done::AssemblyRead(Ok(operation)) => {
-                    if let Some(path) = self.linked_design_path(engine.project()) {
-                        self.interface.watch.mark_synced(&path);
+                    for link in &engine.project().assembly_links {
+                        let path = resolved(self.project_path.as_deref(), &link.assembly_hint);
+                        self.interface.watch.mark_link_synced(link.id, &path);
                     }
                     toast::post(ctx, Level::Ok, "Linked the design", Vec::new());
                     return Some(operation);
@@ -820,53 +944,77 @@ impl PcbEditor {
                 _ => {}
             }
         }
-        // Poll the linked design file on disk when auto-reload is enabled and
-        // no interactive link/review job is already running.
+        // Poll all linked design files on disk when watching is enabled and no
+        // interactive link/review job is already running.
         if self.interface.review.is_none()
             && self.interface.linking.is_none()
             && self.interface.reloading.is_none()
         {
-            if let Some(link) = engine.project().assembly_links.first() {
-                if !self.interface.watch.is_paused() {
-                    let file = self.project_path.as_deref();
-                    let linked_path = resolved(file, &link.assembly_hint);
-                    let design_path = resolved(file, &link.design_hint);
-                    match self
-                        .interface
-                        .watch
-                        .poll_at(&linked_path, std::time::Instant::now())
-                    {
-                        sparksmith_io::assembly_link::WatchEvent::Changed(_) => {
-                            self.interface.reloading = interface_host::start(
-                                ctx,
-                                engine,
-                                self.project_path.clone(),
-                                Job::AssemblyAutoReload {
-                                    path: linked_path.to_string_lossy().into_owned(),
-                                    design: design_path.to_string_lossy().into_owned(),
-                                },
-                            );
+            let links = &engine.project().assembly_links;
+            if links.is_empty() {
+                self.interface.watch.clear();
+            } else if !self.interface.watch.is_paused() {
+                let file = self.project_path.as_deref();
+                let watched: Vec<(AssemblyLinkId, PathBuf)> = links
+                    .iter()
+                    .take(MAX_ASSEMBLY_LINKS)
+                    .map(|l| (l.id, resolved(file, &l.assembly_hint)))
+                    .collect();
+                let events = self
+                    .interface
+                    .watch
+                    .poll_links_at(&watched, std::time::Instant::now());
+                let mut any_debouncing = false;
+                let mut triggered = false;
+                for (id, ev) in events {
+                    match ev {
+                        sparksmith_io::assembly_link::WatchEvent::Changed(_) if !triggered => {
+                            if let Some(link) = engine.project().assembly_link(id) {
+                                let linked_path = resolved(file, &link.assembly_hint);
+                                let design_path = resolved(file, &link.design_hint);
+                                if let Some(running) = interface_host::start(
+                                    ctx,
+                                    engine,
+                                    self.project_path.clone(),
+                                    Job::AssemblyAutoReload {
+                                        link: id,
+                                        path: linked_path.to_string_lossy().into_owned(),
+                                        design: design_path.to_string_lossy().into_owned(),
+                                    },
+                                ) {
+                                    self.interface.reloading = Some((id, running));
+                                    triggered = true;
+                                }
+                            }
                         }
                         sparksmith_io::assembly_link::WatchEvent::Debouncing => {
-                            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                            any_debouncing = true;
                         }
-                        sparksmith_io::assembly_link::WatchEvent::Idle => {
-                            ctx.request_repaint_after(std::time::Duration::from_secs(1));
-                        }
+                        _ => {}
                     }
                 }
-            } else {
-                self.interface.watch.clear();
+                if !triggered {
+                    if any_debouncing {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    } else {
+                        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                    }
+                }
             }
         }
         let review = self.interface.review.as_mut()?;
         let done = review.running.as_mut()?.poll()?;
         review.running = None;
-        self.interface_done(ctx, done)
+        self.interface_done(ctx, engine, done)
     }
 
     /// A finished request's result, in the open review.
-    fn interface_done(&mut self, ctx: &egui::Context, done: Done) -> Option<Operation> {
+    fn interface_done(
+        &mut self,
+        ctx: &egui::Context,
+        engine: &Engine,
+        done: Done,
+    ) -> Option<Operation> {
         let review = self.interface.review.as_mut()?;
         match (&mut review.kind, done) {
             (ReviewKind::Publish { preview, .. }, Done::PublishPreview(result)) => match result {
@@ -913,16 +1061,54 @@ impl PcbEditor {
                 }
                 Err(why) => review.refusal = Some(why),
             },
-            (ReviewKind::Assembly { updating, .. }, Done::AssemblyRead(result)) => {
+            (
+                ReviewKind::Assembly {
+                    link,
+                    preview,
+                    updating,
+                    reroute_after,
+                    ..
+                },
+                Done::AssemblyRead(result),
+            ) => {
                 *updating = false;
+                let link_id = *link;
+                let should_reroute = *reroute_after;
+                let impact = preview.as_ref().and_then(|p| p.copper_impact.clone());
                 match result {
                     Ok(operation) => {
                         self.interface.review = None;
-                        self.interface.watch.clear();
-                        toast::post(ctx, Level::Ok, "Updated from the linked design", Vec::new());
+                        if let Some(path) = self.linked_design_path_for(engine.project(), link_id) {
+                            self.interface.watch.mark_link_synced(link_id, &path);
+                        }
+                        if should_reroute
+                            && let Some(impact) = impact
+                            && (!impact.affected_nets.is_empty() || impact.stale_fills > 0)
+                        {
+                            let net_count = impact.affected_nets.len();
+                            self.interface.pending_reroute = Some(PendingReroute {
+                                after_revision: engine.revision(),
+                                affected_nets: impact.affected_nets,
+                                refill_stale: impact.stale_fills > 0,
+                                queued: VecDeque::new(),
+                                planned: false,
+                                net_count,
+                            });
+                            ctx.request_repaint();
+                        } else {
+                            toast::post(
+                                ctx,
+                                Level::Ok,
+                                "Updated from the linked design",
+                                Vec::new(),
+                            );
+                        }
                         return Some(operation);
                     }
-                    Err(why) => review.refusal = Some(why),
+                    Err(why) => {
+                        *reroute_after = false;
+                        review.refusal = Some(why);
+                    }
                 }
             }
             (_, other) => {
@@ -948,7 +1134,8 @@ impl PcbEditor {
         if let Some(review) = &mut self.interface.review {
             review.running = None;
         }
-        self.interface_done(ctx, done)
+        let dummy = Engine::placeholder();
+        self.interface_done(ctx, &dummy, done)
     }
 
     /// A linked design just read for the open document: `operation` is
@@ -960,12 +1147,16 @@ impl PcbEditor {
         self.interface.linking = Some(running);
     }
 
-    /// Stage an automatic background reload result (tests).
+    /// Stage a watched linked-design preview check result (tests).
     #[cfg(test)]
-    pub(super) fn stage_auto_reload(&mut self, outcome: Result<AutoReloadOutcome, String>) {
+    pub(super) fn stage_auto_reload(
+        &mut self,
+        link: AssemblyLinkId,
+        outcome: Result<AutoReloadOutcome, String>,
+    ) {
         let (sender, running) = Running::pending();
         let _ = sender.send(Done::AssemblyAutoReload(outcome));
-        self.interface.reloading = Some(running);
+        self.interface.reloading = Some((link, running));
     }
 
     /// Whether live auto-reload of the linked design is paused (tests).
@@ -1052,7 +1243,7 @@ impl PcbEditor {
             return;
         }
         let mut dialog =
-            rfd::AsyncFileDialog::new().add_filter("SolidCraft design", &["solidcraft"]);
+            rfd::AsyncFileDialog::new().add_filter("SolidCraft design", &["sc", "solidcraft"]);
         if let Some(folder) = proposed.and_then(Path::parent) {
             dialog = dialog.set_directory(folder);
         }
@@ -1060,10 +1251,9 @@ impl PcbEditor {
             Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>,
         > = match pick {
             Pick::Design => {
-                let name = proposed.and_then(Path::file_name).map_or_else(
-                    || "board.solidcraft".into(),
-                    |n| n.to_string_lossy().into_owned(),
-                );
+                let name = proposed
+                    .and_then(Path::file_name)
+                    .map_or_else(|| "board.sc".into(), |n| n.to_string_lossy().into_owned());
                 Box::pin(
                     dialog
                         .set_title("Publish the board interface as")
@@ -1142,7 +1332,19 @@ impl PcbEditor {
             interface_host::start(ctx, engine, project_path, Job::PublishPreview(params));
     }
 
-    /// The linked design file, resolved against the project's folder.
+    /// The linked design file for `link_id`, resolved against the project's folder.
+    fn linked_design_path_for(
+        &self,
+        project: &sparksmith_core::Project,
+        link_id: AssemblyLinkId,
+    ) -> Option<PathBuf> {
+        project
+            .assembly_link(link_id)
+            .map(|l| resolved(self.project_path.as_deref(), &l.assembly_hint))
+    }
+
+    /// The primary linked design file (for publish dry-runs), resolved against
+    /// the project's folder.
     fn linked_design_path(&self, project: &sparksmith_core::Project) -> Option<PathBuf> {
         project
             .assembly_links
@@ -1150,10 +1352,23 @@ impl PcbEditor {
             .map(|l| resolved(self.project_path.as_deref(), &l.assembly_hint))
     }
 
-    /// Open the linked design preview, and compute it.
+    /// Open the linked design preview for the first linked design, and compute it.
+    #[cfg(test)]
     pub(super) fn open_assembly(&mut self, ctx: &egui::Context, engine: &Engine) {
+        if let Some(link) = engine.project().assembly_links.first() {
+            self.open_assembly_link(ctx, engine, link.id);
+        }
+    }
+
+    /// Open the linked design preview for a specific `link_id`, and compute it.
+    pub(super) fn open_assembly_link(
+        &mut self,
+        ctx: &egui::Context,
+        engine: &Engine,
+        link_id: AssemblyLinkId,
+    ) {
         let project = engine.project();
-        let Some(link) = project.assembly_links.first() else {
+        let Some(link) = project.assembly_link(link_id) else {
             return;
         };
         let file = self.project_path.as_deref();
@@ -1176,9 +1391,11 @@ impl PcbEditor {
         );
         self.interface.review = Some(Review {
             kind: ReviewKind::Assembly {
+                link: link.id,
                 preview: None,
                 choices: Vec::new(),
                 updating: false,
+                reroute_after: false,
             },
             running,
             acked: Vec::new(),
@@ -1188,7 +1405,8 @@ impl PcbEditor {
         });
     }
 
-    /// Link the linked design at `path` to the published design.
+    /// Link the linked design at `path` to the published design (supporting
+    /// multiple simultaneous links up to `MAX_ASSEMBLY_LINKS`).
     fn link_linked_design(&mut self, ctx: &egui::Context, engine: &Engine, path: &Path) {
         let Some(design) = self.design_path(engine.project()) else {
             return;
@@ -1206,7 +1424,7 @@ impl PcbEditor {
             ctx,
             engine,
             self.project_path.clone(),
-            Job::AssemblyUpdate(params),
+            Job::AssemblyLink(params),
         );
     }
 
@@ -1227,7 +1445,7 @@ impl PcbEditor {
         let state = State::of(&shown.list, &shown.assembly_link);
         let mut operation = None;
         let mut publish = false;
-        let mut update = false;
+        let mut update_link: Option<AssemblyLinkId> = None;
         let mut link = false;
         let user_count = shown
             .list
@@ -1264,30 +1482,62 @@ impl PcbEditor {
                     };
                     publish = kit::summary_row(ui, &summary, Some("Publish…"));
                 });
-                kit::row(ui, "Linked design", |ui| {
-                    match project.assembly_links.first() {
-                        Some(l) => {
-                            let status_tail = if self.interface.reloading.is_some() {
-                                "Reloading…"
-                            } else if self.interface.watch.is_paused() {
-                                "Auto-reload paused"
-                            } else {
-                                shown.assembly_link.words.as_str()
-                            };
-                            let summary =
-                                format!("{} · {}", file_name(&l.assembly_hint), status_tail);
-                            update = kit::summary_row(ui, &summary, Some("Update…"));
-                        }
-                        None if linking => {
+                if project.assembly_links.is_empty() {
+                    kit::row(ui, "Linked design", |ui| {
+                        if linking {
                             kit::summary_row(ui, "Reading the linked design…", None);
-                        }
-                        None if shown.list.published.is_none() => {
+                        } else if shown.list.published.is_none() {
                             kit::summary_row(ui, "Publish first to link a design", None);
+                        } else {
+                            link = kit::summary_row(ui, "No linked design", Some("Link…"));
                         }
-                        None => link = kit::summary_row(ui, "No linked design", Some("Link…")),
+                    });
+                } else {
+                    for (idx, l) in project.assembly_links.iter().enumerate() {
+                        let row_label = if !l.label.is_empty() {
+                            l.label.as_str()
+                        } else {
+                            "Linked design"
+                        };
+                        ui.push_id(("assembly-link", l.id.0, idx), |ui| {
+                            kit::row(ui, row_label, |ui| {
+                                let status_tail = if self
+                                    .interface
+                                    .reloading
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| *id == l.id)
+                                {
+                                    "Checking changes…"
+                                } else if self.interface.watch.is_link_paused(l.id) {
+                                    "Auto-reload paused"
+                                } else {
+                                    shown.assembly_link.words.as_str()
+                                };
+                                let summary =
+                                    format!("{} · {}", file_name(&l.assembly_hint), status_tail);
+                                if kit::summary_row(ui, &summary, Some("Update…")) {
+                                    update_link = Some(l.id);
+                                }
+                            });
+                        });
                     }
-                });
-                if !project.assembly_links.is_empty() {
+                    if linking {
+                        kit::row(ui, "Add linked design", |ui| {
+                            kit::summary_row(ui, "Reading the linked design…", None);
+                        });
+                    } else if shown.list.published.is_some()
+                        && project.assembly_links.len() < MAX_ASSEMBLY_LINKS
+                    {
+                        kit::row(ui, "Add linked design", |ui| {
+                            let summary = format!(
+                                "{} of {MAX_ASSEMBLY_LINKS} linked",
+                                project.assembly_links.len()
+                            );
+                            if kit::summary_row(ui, &summary, Some("Link…")) {
+                                link = true;
+                            }
+                        });
+                    }
                     let mut auto_reload = !self.interface.watch.is_paused();
                     if kit::check_row(ui, "Auto-reload linked design", &mut auto_reload) {
                         self.interface.watch.set_paused(!auto_reload);
@@ -1314,8 +1564,8 @@ impl PcbEditor {
         if publish {
             self.open_publish(&ctx, engine);
         }
-        if update {
-            self.open_assembly(&ctx, engine);
+        if let Some(link_id) = update_link {
+            self.open_assembly_link(&ctx, engine, link_id);
         }
         if link {
             let proposed = design.clone();
@@ -1777,16 +2027,35 @@ impl PcbEditor {
                 }
             }
             ReviewKind::Assembly {
+                link,
                 preview,
                 choices,
                 updating,
+                reroute_after,
             } => {
-                let title = "Update from linked design";
+                let target_link = engine.project().assembly_link(*link);
+                let title_owned = match target_link {
+                    Some(l) if !l.label.is_empty() => {
+                        format!("Update from linked design · {}", l.label)
+                    }
+                    Some(l) if engine.project().assembly_links.len() > 1 => {
+                        format!(
+                            "Update from linked design · {}",
+                            file_name(&l.assembly_hint)
+                        )
+                    }
+                    _ => "Update from linked design".into(),
+                };
+                let title = title_owned.as_str();
                 match (preview.as_ref(), waiting) {
                     (Some(p), false) => {
                         let stale = !engine.still_at(p.document_revision);
                         let (summary, blockers, groups) = assembly_content(p, choices);
                         review.acked.resize(blockers.len(), false);
+                        let can_apply =
+                            crate::kit::review::apply_gate(stale, &blockers, &review.acked)
+                                .is_none();
+                        let mut apply_and_reroute = false;
                         let panel = ReviewPanel {
                             id: review_id(),
                             icon: "update",
@@ -1796,30 +2065,52 @@ impl PcbEditor {
                             blockers: &blockers,
                             after: &[],
                             groups: &groups,
-                            apply: "Update",
+                            apply: "Apply Update",
                             destructive: false,
                         };
                         action = panel.show_with(
                             ui,
                             &mut review.acked,
                             review.refusal.as_deref(),
-                            |ui| conflict_choices(ui, &p.conflicts, choices),
+                            |ui| {
+                                conflict_choices(ui, &p.conflicts, choices);
+                                if let Some(impact) = &p.copper_impact {
+                                    kit::value_row(ui, "Copper impact", &impact.summary());
+                                    if can_apply
+                                        && (!impact.affected_nets.is_empty()
+                                            || impact.stale_fills > 0)
+                                    {
+                                        kit::row(ui, "", |ui| {
+                                            if sparksmith_ui::ui_kit::button(
+                                                ui,
+                                                "Update & Reroute",
+                                                sparksmith_ui::ui_kit::Button::Normal,
+                                            )
+                                            .clicked()
+                                            {
+                                                apply_and_reroute = true;
+                                            }
+                                        });
+                                    }
+                                }
+                            },
                         );
-                        if action == Some(ReviewAction::Apply)
-                            && let Some(link) = engine.project().assembly_links.first()
+                        if (action == Some(ReviewAction::Apply) || apply_and_reroute)
+                            && let Some(target) = target_link
                         {
                             let resolve = resolutions(&p.conflicts, choices);
                             let file = self.project_path.as_deref();
                             *updating = true;
+                            *reroute_after = apply_and_reroute;
                             review.refusal = None;
                             start = Some(Job::AssemblyUpdate(UpdateParams {
-                                link: Some(link.id),
+                                link: Some(target.id),
                                 label: None,
-                                path: resolved(file, &link.assembly_hint)
+                                path: resolved(file, &target.assembly_hint)
                                     .to_string_lossy()
                                     .into_owned()
                                     .into(),
-                                design: resolved(file, &link.design_hint)
+                                design: resolved(file, &target.design_hint)
                                     .to_string_lossy()
                                     .into_owned()
                                     .into(),
@@ -1840,7 +2131,7 @@ impl PcbEditor {
                         if waiting_panel(
                             ui,
                             title,
-                            "Update",
+                            "Apply Update",
                             status,
                             review.refusal.as_deref().filter(|_| !waiting),
                             opening,
@@ -1871,7 +2162,10 @@ impl PcbEditor {
         if recompute {
             match self.interface.review.as_ref().map(|r| &r.kind) {
                 Some(ReviewKind::Publish { .. }) => self.preview_publish(&ctx, engine),
-                Some(ReviewKind::Assembly { .. }) => self.open_assembly(&ctx, engine),
+                Some(ReviewKind::Assembly { link, .. }) => {
+                    let link_id = *link;
+                    self.open_assembly_link(&ctx, engine, link_id);
+                }
                 None => {}
             }
         }
@@ -1881,6 +2175,66 @@ impl PcbEditor {
         }
         CardResponse::output(None)
     }
+}
+
+/// Plan the operations needed to re-route `affected_nets` and refill stale
+/// copper fills after an assembly link update ("Update & Reroute").
+fn plan_update_reroute_ops(
+    project: &Project,
+    affected_nets: &[Id],
+    refill_stale: bool,
+) -> Result<Vec<Operation>, String> {
+    use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
+    use sparksmith_core::layout::{self, LayoutCommand};
+
+    let nets: Vec<Id> = affected_nets
+        .iter()
+        .copied()
+        .filter(|id| project.net(*id).is_some())
+        .collect();
+    let mut ops = Vec::new();
+    let mut need_refill = refill_stale && !project.fills.is_empty();
+    if !nets.is_empty() {
+        project.rules.require().map_err(|e| e.to_string())?;
+        let profile = sparksmith_io::shipped::load_routing_profile("default").unwrap_or_default();
+        let brief = layout::autoroute::AutorouteBrief {
+            nets,
+            rip_up_existing: true,
+            ..Default::default()
+        };
+        let strategy = sparksmith_io::shipped::load_routing_strategy();
+        let plan = layout::autoroute::strategy::plan_autoroute_with_strategy(
+            project,
+            &brief,
+            &profile,
+            strategy.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+        if !plan.removed_vias.vias.is_empty() || !plan.removed_vias.tracks.is_empty() {
+            ops.push(Operation::Layout(LayoutCommand::DeleteObjects {
+                objects: plan.removed_vias,
+            }));
+        }
+        let has_edits = !plan.edits.add.is_empty()
+            || !plan.edits.replace.is_empty()
+            || !plan.edits.remove.is_empty()
+            || !plan.edits.vias.is_empty()
+            || !plan.edits.move_vias.is_empty();
+        if has_edits {
+            ops.push(Operation::Layout(LayoutCommand::ApplyRoute {
+                edits: plan.edits,
+            }));
+        }
+        if plan.refill_pours && !project.fills.is_empty() {
+            need_refill = true;
+        }
+    }
+    if need_refill {
+        ops.push(Operation::Fill(FillCommand::Refill {
+            target: RefillTarget::Stale,
+        }));
+    }
+    Ok(ops)
 }
 
 /// The preview's text for Copy report.

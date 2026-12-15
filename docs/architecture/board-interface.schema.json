@@ -107,6 +107,13 @@
           "component": {
             "type": "string"
           },
+          "connector_poses": {
+            "description": "Board part / connector poses driven by flexible subassembly constraints\n(`LinkTree` / `PlacedPose` / parent `Constraint::{Distance,Mate,Flush}`).",
+            "items": {
+              "$ref": "#/$defs/ConnectorPoseRead"
+            },
+            "type": "array"
+          },
           "consumers": {
             "items": {
               "$ref": "#/$defs/Consumer"
@@ -123,6 +130,13 @@
           "label": {
             "description": "Optional human label for this link (e.g. `\"Main Case\"`, `\"Heatsink\"`).",
             "type": "string"
+          },
+          "link_parameters": {
+            "description": "Board parameter overrides set on the linked design's `DesignLink::parameters`.",
+            "items": {
+              "$ref": "#/$defs/LinkParamRead"
+            },
+            "type": "array"
           },
           "references": {
             "description": "One per followed face of the link (none for a new link).",
@@ -285,6 +299,50 @@
           }
         ]
       },
+      "ConnectorPoseRead": {
+        "additionalProperties": false,
+        "description": "One board part or connector pose read back from a flexible subassembly\n(`LinkTree` / `PlacedPose` / parent constraint) in the linked design.",
+        "properties": {
+          "designator": {
+            "description": "Part designator on the board (e.g. `\"J1\"`).",
+            "type": "string"
+          },
+          "instance": {
+            "description": "Stable Sparksmith instance ID when carried in component metadata.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "position_mm": {
+            "description": "Target placement position in board mm.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "rotation_deg": {
+            "description": "Target placement rotation in board degrees.",
+            "format": "double",
+            "type": "number"
+          },
+          "source": {
+            "description": "Human-readable source description (e.g. `\"Distance constraint ‘PortGap’\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "designator",
+          "position_mm",
+          "rotation_deg"
+        ],
+        "type": "object"
+      },
       "Consumer": {
         "additionalProperties": false,
         "description": "A linked design feature that uses one of the board's published datums\n(a sketch projecting a datum's face, a joint on it), as the board last\nread the linked design. A consumer whose datum no longer resolves is a\nbroken reference (`assembly.reference_lost`), a warning that blocks\npublishing to the linked design until it is resolved.",
@@ -428,6 +486,30 @@
         "format": "uint32",
         "minimum": 0,
         "type": "integer"
+      },
+      "LinkParamRead": {
+        "additionalProperties": false,
+        "description": "One board parameter override read back from SolidCraft's `DesignLink::parameters`.",
+        "properties": {
+          "expression": {
+            "description": "Original expression stored on `DesignLink::parameters`, if any.",
+            "type": "string"
+          },
+          "name": {
+            "$ref": "#/$defs/ParamName",
+            "description": "Parameter name on the linked board design (e.g. `\"width\"` or `\"board_width\"`)."
+          },
+          "value_mm": {
+            "description": "Evaluated length in mm.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "name",
+          "value_mm"
+        ],
+        "type": "object"
       },
       "NewReference": {
         "additionalProperties": false,
@@ -1616,6 +1698,69 @@
         "description": "A SHA-256 digest, written as 64 lower-case hex digits. Names a revision\nrecord's canonical content (`library::bundle::content_hash`) or an\nasset's bytes (`library::bundle::asset_hash`).",
         "type": "string"
       },
+      "CopperImpact": {
+        "description": "Summary of how a board-geometry or part-placement update affects routed\ncopper, pours, connectivity, and copper DRC findings.",
+        "properties": {
+          "affected_net_names": {
+            "description": "Human-readable net names matching `affected_nets`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "affected_nets": {
+            "description": "Sorted, deduplicated net IDs whose copper stretched/changed, detached\nfrom a moved pad, opened an airwire, or gained a copper DRC finding.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "affected_tracks": {
+            "default": 0,
+            "description": "Count of individual track segments whose geometry changed or whose\nendpoint detached from a moved pad.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "drc_delta": {
+            "default": 0,
+            "description": "Net delta in copper DRC findings (`after - before`; positive means new\nviolations).",
+            "format": "int32",
+            "type": "integer"
+          },
+          "new_drc_findings": {
+            "description": "Newly introduced copper DRC finding messages (bounded).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "opened_airwires": {
+            "default": 0,
+            "description": "Newly opened unrouted connections (positive delta in `board.unrouted`).",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stale_fills": {
+            "default": 0,
+            "description": "Count of copper fills that are stale after the update.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stretched_nets": {
+            "default": 0,
+            "description": "Count of affected nets whose track/via geometry changed directly.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "DefinitionId": {
         "description": "A definition lineage. Opaque so the representation can change when shared\nlibrary folders need collision-free identities.",
         "format": "uint64",
@@ -2469,6 +2614,17 @@
           "type": "string"
         },
         "type": "array"
+      },
+      "copper_impact": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/CopperImpact"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Impact on routed copper, pours, airwires, and DRC findings. `None` when\nthe update leaves copper unaffected."
       },
       "document_revision": {
         "description": "The document revision the preview was made at.",

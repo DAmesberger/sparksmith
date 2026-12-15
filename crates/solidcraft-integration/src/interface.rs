@@ -521,6 +521,163 @@ pub fn read_metadata(native: &Native) -> Result<Option<Sidecar>> {
         .map_err(|e| Error::Verification(e.to_string()))
 }
 
+/// Find the SolidCraft occurrence representing Sparksmith part `instance_id`
+/// in `native`, matching via `io.sparksmith.component` metadata.
+fn part_occurrence_for_instance(native: &Native, instance_id: sparksmith_core::Id) -> Option<u64> {
+    let doc = &native.session().doc;
+    let comp = doc.components.iter().find(|c| {
+        let Some(meta) = c.metadata.0.get(crate::native::COMPONENT_METADATA_KEY) else {
+            return false;
+        };
+        if meta.get("instance_ids").is_some() {
+            return false;
+        }
+        meta.get("instance_id").and_then(serde_json::Value::as_u64) == Some(instance_id)
+    })?;
+    doc.occurrences
+        .iter()
+        .find(|o| o.component == comp.id)
+        .map(|o| o.id)
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn unit3(v: [f64; 3]) -> Option<[f64; 3]> {
+    if !v.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (len > 1e-12).then_some([v[0] / len, v[1] / len, v[2] / len])
+}
+
+/// Emit SolidCraft `NamedOrigin`s (`joint.origin`) for mating datums (connector
+/// openings/frames, board frame, mounting hole axes). Runs after the slot loop
+/// so slot feature IDs and budgets are never disturbed.
+fn emit_named_origins(
+    native: &mut Native,
+    sidecar: &Sidecar,
+    reference_occurrence: u64,
+) -> Result<()> {
+    let mut existing: BTreeSet<String> = native
+        .session()
+        .doc
+        .assembly
+        .origins
+        .iter()
+        .map(|o| o.name.clone())
+        .collect();
+
+    for datum in &sidecar.datums {
+        if existing.contains(&datum.token) {
+            continue;
+        }
+        let pose = match &datum.geometry {
+            DatumGeometry::Frame { frame }
+            | DatumGeometry::Volume { frame, .. }
+            | DatumGeometry::Profile { frame, .. } => {
+                if let (Some(x), Some(z)) = (unit3(frame.x.0), unit3(cross3(frame.x.0, frame.y.0)))
+                    && frame.origin.0.iter().all(|v| v.is_finite())
+                {
+                    Some((frame.origin.0, z, Some(x)))
+                } else {
+                    None
+                }
+            }
+            DatumGeometry::Axis {
+                point, direction, ..
+            } => {
+                if let Some(z) = unit3(direction.0)
+                    && point.0.iter().all(|v| v.is_finite())
+                {
+                    Some((point.0, z, None))
+                } else {
+                    None
+                }
+            }
+            DatumGeometry::Plane { .. } | DatumGeometry::Parameter { .. } => None,
+        };
+        let Some((point, z, x)) = pose else {
+            continue;
+        };
+        // Attach instance mating datums to the part's own occurrence when
+        // Section 2 placed it, so the NamedOrigin moves with the connector.
+        let occurrence = match datum.owner {
+            DatumOwner::Instance { id } => {
+                part_occurrence_for_instance(native, id).unwrap_or(reference_occurrence)
+            }
+            _ => reference_occurrence,
+        };
+        let mut params = serde_json::json!({
+            "name": datum.token,
+            "occurrence": occurrence,
+            "point": point,
+            "z": z,
+        });
+        if let Some(x_dir) = x {
+            params["x"] = serde_json::json!(x_dir);
+        }
+        native.call("joint.origin", params)?;
+        existing.insert(datum.token.clone());
+    }
+    Ok(())
+}
+
+/// Export board-level and sketched parameters onto the interface `.sc` document
+/// when Section 2 did not already write them (e.g. `Tier::Interface`), plus any
+/// exported parameter datums.
+fn export_interface_parameters(
+    native: &mut Native,
+    project: &Project,
+    sidecar: &Sidecar,
+) -> Result<()> {
+    let existing: BTreeSet<String> = native.session().doc.param_values().0.into_keys().collect();
+    if !existing.contains("board_width") || !existing.contains("board_depth") {
+        let bounds = project.board().bounds();
+        let w = bounds.max[0] - bounds.min[0];
+        let d = bounds.max[1] - bounds.min[1];
+        let [bw, bd] = if w.is_finite() && d.is_finite() && w > 0.0 && d > 0.0 {
+            [w, d]
+        } else {
+            project.board_size.to_mm_f64()
+        };
+        if !existing.contains("board_width") {
+            native.parameter("board_width", crate::native::mm(bw))?;
+        }
+        if !existing.contains("board_depth") {
+            native.parameter("board_depth", crate::native::mm(bd))?;
+        }
+    }
+    if !existing.contains("board_thickness") {
+        native.parameter(
+            "board_thickness",
+            crate::native::mm(project.stackup.thickness_mm()),
+        )?;
+    }
+    project::export_sketched_board_params(native, project)?;
+    let defined: BTreeSet<String> = native.session().doc.param_values().0.into_keys().collect();
+    for datum in &sidecar.datums {
+        if let DatumGeometry::Parameter { value, unit } = &datum.geometry
+            && let Some(param_name) = datum.token.strip_prefix("board.parameter.")
+            && value.is_finite()
+            && !defined.contains(param_name)
+        {
+            match unit.as_str() {
+                "mm" => native.parameter(param_name, crate::native::mm(*value))?,
+                "deg" => native.parameter(param_name, format!("{} deg", *value + 0.0))?,
+                "" if *value >= 0.0 => native.count_parameter(param_name, value.round() as u32)?,
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build the interface design of `project` from `sidecar` (the core's
 /// `interface::publish::candidate`): the slots, then the tier's section 2.
 /// Returns the design and the sidecar with every datum's faces named and
@@ -614,6 +771,8 @@ pub fn build_watched(
             (native, Some(check), true)
         }
     };
+    export_interface_parameters(&mut native, project, &sidecar)?;
+    emit_named_origins(&mut native, &sidecar, reference.occurrence)?;
     sidecar
         .check()
         .map_err(|e| Error::Verification(e.to_string()))?;

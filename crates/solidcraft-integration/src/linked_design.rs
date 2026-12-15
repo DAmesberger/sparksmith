@@ -15,10 +15,14 @@ use crate::native::{BoxBody, Native, id};
 use crate::{Error, Result};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::FeatureKind;
+use solidcraft_engine::doc::joints::Constraint;
 use solidcraft_engine::sketch::LinkSource;
 use sparksmith_core::geometry::Transform3;
 use sparksmith_core::ids::ContentHash;
+use sparksmith_core::interface::assembly_link::{ConnectorPoseRead, LinkParamRead};
 use sparksmith_core::interface::{AssemblyEffect, EffectKind, Sidecar};
+use sparksmith_core::library::footprint_source::ParamName;
+use sparksmith_core::model::Project;
 use sparksmith_core::model::assembly_link::{
     ClearanceEnvelope, ClearanceGrid, MAX_CLEARANCE_CELLS, MAX_CLEARANCE_DIM, UseKind,
 };
@@ -113,17 +117,90 @@ impl LinkedDesign {
     /// Link the published board design at `path` as a grounded component
     /// `name`; returns the linked bodies' names.
     pub fn link(&mut self, path: &str, name: &str) -> Result<Vec<String>> {
+        self.link_with_options(path, name, false, false, None)
+    }
+
+    /// Link the published board design at `path` as a grounded flexible
+    /// subassembly (`structure: true, flexible: true`), preserving its
+    /// sub-components (`LinkTree`) so parent assembly constraints can
+    /// reposition connectors/parts as `PlacedPose`s.
+    pub fn link_flexible(&mut self, path: &str, name: &str) -> Result<Vec<String>> {
+        self.link_with_options(path, name, true, true, None)
+    }
+
+    /// Link the published board design at `path` with explicit `structure`,
+    /// `flexible`, and optional `parameters` overrides (`DesignLink::parameters`).
+    pub fn link_with_options(
+        &mut self,
+        path: &str,
+        name: &str,
+        structure: bool,
+        flexible: bool,
+        parameters: Option<&BTreeMap<String, String>>,
+    ) -> Result<Vec<String>> {
         crate::native::validate_path(path)?;
-        let reply = self.native.call(
-            "component.insert_design",
-            json!({"path": path, "name": name}),
-        )?;
+        let mut params = json!({"path": path, "name": name});
+        if structure || flexible {
+            params["structure"] = json!(true);
+        }
+        if flexible {
+            params["flexible"] = json!(true);
+        }
+        if let Some(map) = parameters
+            && !map.is_empty()
+        {
+            params["parameters"] = json!(map);
+        }
+        let reply = self.native.call("component.insert_design", params)?;
         let occurrence = id(&reply, "occurrence")?;
         self.native.call(
             "occurrence.ground",
             json!({"occurrence": occurrence, "grounded": true}),
         )?;
         Ok(strings(&reply["bodies"]))
+    }
+
+    /// Set `DesignLink::parameters` on linked component `component` and rebuild it.
+    pub fn set_link_parameters(
+        &mut self,
+        component: u64,
+        parameters: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.native.call(
+            "component.set_link_parameters",
+            json!({"component": component, "parameters": parameters}),
+        )?;
+        Ok(())
+    }
+
+    /// Create a SolidCraft assembly constraint (`mate`, `flush`, `distance`, …)
+    /// between `a` and `b` in this linked design.
+    pub fn constrain(
+        &mut self,
+        kind: &str,
+        a: Value,
+        b: Value,
+        offset: Option<f64>,
+        name: Option<&str>,
+    ) -> Result<Value> {
+        let mut params = json!({"type": kind, "a": a, "b": b});
+        if let Some(gap) = offset {
+            params["offset"] = json!(gap);
+        }
+        if let Some(label) = name {
+            params["name"] = json!(label);
+        }
+        self.native.call("assembly.constraint.create", params)
+    }
+
+    /// Underlying SolidCraft native design (for inspection and test fixtures).
+    pub fn native(&self) -> &Native {
+        &self.native
+    }
+
+    /// Mutable access to the underlying SolidCraft native design (for fixtures).
+    pub fn native_mut(&mut self) -> &mut Native {
+        &mut self.native
     }
 
     /// Read every linked design again (SolidCraft's Update Links).
@@ -342,6 +419,8 @@ const CLEARANCE_EPS_MM: f64 = 1e-4;
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoardLink {
     pub component: u64,
+    /// The board component's placement occurrence id in the linked design.
+    pub occurrence: u64,
     /// Its name in the linked design.
     pub name: String,
     /// The Import feature that holds the linked bodies.
@@ -354,6 +433,22 @@ pub struct BoardLink {
     /// (SolidCraft keeps it on the link), when it keeps one: the older-board
     /// check.
     pub file_sha256: Option<ContentHash>,
+    /// Local sub-component IDs kept under `DesignLink::tree` (`LinkTree::components`).
+    pub tree_components: BTreeSet<u64>,
+    /// Local sub-occurrence IDs kept under `DesignLink::tree` (`LinkTree::occurrences`).
+    pub tree_occurrences: BTreeSet<u64>,
+    /// Whether `occurrence` is flexible in `LinkTree::flexible`.
+    pub flexible: bool,
+    /// Parameter overrides stored on `DesignLink::parameters` (param name → expression).
+    pub link_parameters: BTreeMap<String, String>,
+}
+
+impl BoardLink {
+    /// Whether `component` belongs to the linked board (either the linked top
+    /// component itself or any sub-component inside its `LinkTree`).
+    pub fn owns_component(&self, component: u64) -> bool {
+        component == self.component || self.tree_components.contains(&component)
+    }
 }
 
 /// A linked design feature that uses a published datum, as its sketch's
@@ -638,8 +733,17 @@ impl LinkedDesign {
             .find(|f| f.id == link.feature)
             .map(|f| f.body_names.clone())
             .unwrap_or_default();
+        let (tree_components, tree_occurrences, flexible) = match &link.tree {
+            Some(tree) => (
+                tree.components.values().copied().collect(),
+                tree.occurrences.values().copied().collect(),
+                tree.flexible.contains_key(&occurrence.id),
+            ),
+            None => (BTreeSet::new(), BTreeSet::new(), false),
+        };
         Ok(BoardLink {
             component: *component,
+            occurrence: occurrence.id,
             name,
             feature: link.feature,
             to_board: to_transform(&inverse),
@@ -648,7 +752,188 @@ impl LinkedDesign {
                 .file_sha256
                 .as_deref()
                 .and_then(parse_design_link_digest),
+            tree_components,
+            tree_occurrences,
+            flexible,
+            link_parameters: link.parameters.clone(),
         })
+    }
+
+    /// Read board parameter overrides set on `DesignLink::parameters`,
+    /// evaluating each expression in the linked design's parameter context
+    /// into millimetres.
+    pub fn link_parameters(&self, link: &BoardLink) -> Vec<LinkParamRead> {
+        let doc = &self.native.session().doc;
+        let mut out = Vec::new();
+        for (name, expr) in &link.link_parameters {
+            let param = ParamName(name.clone());
+            if !param.valid() {
+                continue;
+            }
+            let evaluated = doc
+                .eval(expr, solidcraft_engine::doc::expr::Kind::Length)
+                .ok()
+                .or_else(|| parse_mm_literal(expr));
+            let Some(value_mm) = evaluated.filter(|v| v.is_finite() && v.abs() <= 10_000.0) else {
+                continue;
+            };
+            out.push(LinkParamRead {
+                name: param,
+                value_mm,
+                expression: expr.clone(),
+            });
+        }
+        out
+    }
+
+    /// Read connector / part poses driven by flexible subassembly poses
+    /// (`LinkTree` + `assembly.poses` [`PlacedPose`]) and parent assembly
+    /// constraints (`Constraint::{Distance, Mate, Flush}`) in the linked design.
+    pub fn connector_poses(&self, link: &BoardLink, project: &Project) -> Vec<ConnectorPoseRead> {
+        let doc = &self.native.session().doc;
+        let Some(design_link) = doc.links.get(&link.component) else {
+            return Vec::new();
+        };
+        let Some(tree) = &design_link.tree else {
+            return Vec::new();
+        };
+
+        // Map local sub-occurrence id -> constraining parent Distance/Mate/Flush description.
+        let mut constraint_sources: BTreeMap<u64, String> = BTreeMap::new();
+        for joint in &doc.assembly.joints {
+            if joint.suppressed {
+                continue;
+            }
+            let Some(rule) = joint.constraint else {
+                continue;
+            };
+            if !matches!(
+                rule,
+                Constraint::Distance | Constraint::Mate | Constraint::Flush
+            ) {
+                continue;
+            }
+            let label = format!("{} constraint ‘{}’", constraint_word(rule), joint.name);
+            for side in [&joint.a, &joint.b] {
+                let target = side.part();
+                if link.tree_occurrences.contains(&target) {
+                    constraint_sources
+                        .entry(target)
+                        .or_insert_with(|| label.clone());
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for &local_occ_id in tree.occurrences.values() {
+            let Some(occ) = doc.occurrences.iter().find(|o| o.id == local_occ_id) else {
+                continue;
+            };
+            let Some(comp) = doc.components.iter().find(|c| c.id == occ.component) else {
+                continue;
+            };
+            let Some(meta) = comp.metadata.0.get(crate::native::COMPONENT_METADATA_KEY) else {
+                continue;
+            };
+            // Skip shared multi-instance definitions whose single metadata cannot
+            // unambiguously identify which occurrence maps to which refdes.
+            if meta.get("instance_ids").is_some() {
+                continue;
+            }
+            let instance_id = meta.get("instance_id").and_then(Value::as_u64);
+            let Some(designator) = meta
+                .get("refdes")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains(','))
+            else {
+                continue;
+            };
+            let matched_instance = instance_id
+                .filter(|id| project.placement_of(*id).is_some())
+                .or_else(|| {
+                    project
+                        .instances
+                        .iter()
+                        .find(|i| {
+                            i.designator == designator && project.placement_of(i.id).is_some()
+                        })
+                        .map(|i| i.id)
+                });
+            let Some(inst_id) = matched_instance else {
+                continue;
+            };
+
+            // Locate the flexible PlacedPose for this sub-occurrence under the
+            // board occurrence (empty `through` = direct child of board).
+            let placed_pose = doc.assembly.poses.iter().find(|p| {
+                p.occurrence == link.occurrence && p.inner == local_occ_id && p.through.is_empty()
+            });
+            let Some(pose) = placed_pose else {
+                continue;
+            };
+
+            let baseline = occ.transform;
+            let current = pose.transform;
+            let Some(inv_base) = solidcraft_engine::doc::mat_inverse(&baseline) else {
+                continue;
+            };
+            let delta = solidcraft_engine::doc::mat_mul(&current, &inv_base);
+            let delta_t = to_transform(&delta);
+            // Relative Z rotation from R_delta = R1 * R0^T (rotation row-major:
+            // R_delta[1][0] = sin(theta), R_delta[0][0] = cos(theta)).
+            let d_rot_deg = delta_t.rotation[1][0]
+                .atan2(delta_t.rotation[0][0])
+                .to_degrees();
+
+            // Prefer the exported baseline pose recorded in component metadata
+            // so repeated reads before re-publishing are 100% idempotent (zero
+            // double-offset!). Fall back to the project's current placement only
+            // for legacy exports lacking `placement_mm`.
+            let (base_pos, base_rot) = match (
+                meta.get("placement_mm").and_then(|v| {
+                    let arr = v.as_array()?;
+                    if arr.len() == 2 {
+                        Some([arr[0].as_f64()?, arr[1].as_f64()?])
+                    } else {
+                        None
+                    }
+                }),
+                meta.get("rotation_deg").and_then(Value::as_f64),
+            ) {
+                (Some(pos), Some(rot)) => (pos, rot),
+                _ => match project.placement_of(inst_id) {
+                    Some(p) => (p.position_mm(), p.rotation_deg()),
+                    None => continue,
+                },
+            };
+
+            let moved_pt = delta_t.apply([base_pos[0], base_pos[1], 0.0]);
+            let target_pos = [moved_pt[0], moved_pt[1]];
+            let target_rot = base_rot + d_rot_deg;
+
+            let dx = target_pos[0] - base_pos[0];
+            let dy = target_pos[1] - base_pos[1];
+            if dx.hypot(dy) <= MOVED_MM && d_rot_deg.abs() <= 1e-6 {
+                continue;
+            }
+            if !target_pos.iter().all(|v| v.is_finite()) || !target_rot.is_finite() {
+                continue;
+            }
+            let source = constraint_sources
+                .get(&local_occ_id)
+                .cloned()
+                .unwrap_or_else(|| "Flexible subassembly pose".into());
+            out.push(ConnectorPoseRead {
+                instance: Some(inst_id),
+                designator: designator.to_owned(),
+                position_mm: target_pos,
+                rotation_deg: target_rot,
+                source,
+            });
+        }
+        out.sort_by(|a, b| a.designator.cmp(&b.designator));
+        out
     }
 
     /// Trace the face `face` of linked design body `body` (picked at `pick`,
@@ -931,7 +1216,7 @@ impl LinkedDesign {
     ) -> Result<()> {
         let state = self.native.world_state()?;
         for body in &state.bodies {
-            if body.component != link.component && !body.body.is_mesh() {
+            if !link.owns_component(body.component) && !body.body.is_mesh() {
                 let faces = self.faces(&body.name).map_err(|error| {
                     Error::Verification(format!(
                         "Could not compare faces of ‘{}’. {error}",
@@ -1280,7 +1565,7 @@ impl LinkedDesign {
         let grid_y_end = oy + rows as f64 * step;
 
         for body in &state.bodies {
-            if body.component == link.component {
+            if link.owns_component(body.component) {
                 continue;
             }
             let mesh = body.mesh();
@@ -1600,6 +1885,25 @@ fn record_z_hit(
     }
 }
 
+fn constraint_word(rule: Constraint) -> &'static str {
+    match rule {
+        Constraint::Distance => "Distance",
+        Constraint::Mate => "Mate",
+        Constraint::Flush => "Flush",
+        _ => "Assembly",
+    }
+}
+
+fn parse_mm_literal(expr: &str) -> Option<f64> {
+    let trimmed = expr.trim();
+    let num = trimmed
+        .strip_suffix("mm")
+        .or_else(|| trimmed.strip_suffix("MM"))
+        .unwrap_or(trimmed)
+        .trim();
+    num.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 /// The body a sketch link names.
 fn link_body(source: &LinkSource) -> Option<&str> {
     match source {
@@ -1715,11 +2019,16 @@ mod tests {
         // `LowCeiling` (component 0) is treated as a non-board solid.
         let board_link = BoardLink {
             component: 999,
+            occurrence: 999,
             name: "Board".into(),
             feature: 999,
             to_board: Transform3::IDENTITY,
             bodies: Vec::new(),
             file_sha256: None,
+            tree_components: BTreeSet::new(),
+            tree_occurrences: BTreeSet::new(),
+            flexible: false,
+            link_parameters: BTreeMap::new(),
         };
 
         let hash_v1 = ContentHash([11; 32]);

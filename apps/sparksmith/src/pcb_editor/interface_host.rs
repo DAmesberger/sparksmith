@@ -9,11 +9,11 @@
 //! request would have applied (`interface.record_publish`,
 //! `assembly.record_link` or `assembly.record_update`), and the window
 //! applies it on its own engine as one undo step.
-use sparksmith_automation::session::AutoReloadResult;
 use sparksmith_automation::{Request, Session};
 use sparksmith_core::interface::PublishPreview;
 use sparksmith_core::interface::assembly_link::{AssemblyPreview, PreviewParams, UpdateParams};
 use sparksmith_core::interface::{PublishParams, PublishPreviewParams};
+use sparksmith_core::model::assembly_link::AssemblyLinkId;
 use sparksmith_core::{Engine, Operation};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -23,17 +23,26 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 pub(super) enum Job {
     PublishPreview(PublishPreviewParams),
     Publish(PublishParams),
+    AssemblyLink(UpdateParams),
     AssemblyPreview(PreviewParams),
     AssemblyUpdate(UpdateParams),
-    AssemblyAutoReload { path: String, design: String },
+    AssemblyAutoReload {
+        link: AssemblyLinkId,
+        path: String,
+        design: String,
+    },
 }
 
-/// Outcome of an automatic background reload of a linked design.
+/// Outcome of a watched linked-design change check off the UI thread.
+/// Link updates always go through a reviewed preview bound to both files'
+/// revisions and are never silently applied.
 #[derive(Debug)]
 pub(super) enum AutoReloadOutcome {
     Unchanged,
-    Apply(Box<Operation>),
-    NeedsReview(String),
+    Preview {
+        link: AssemblyLinkId,
+        preview: Box<AssemblyPreview>,
+    },
 }
 
 /// What a job gave back, in the words the window shows on failure.
@@ -129,6 +138,12 @@ pub(super) fn run(session: &mut Session, job: Job) -> Done {
                 }
             }
         },
+        Job::AssemblyLink(params) => Done::AssemblyRead(
+            session
+                .assembly_link_command(&params)
+                .map(Operation::Assembly)
+                .map_err(|e| crate::refusal::automation_error(&e)),
+        ),
         Job::AssemblyPreview(params) => Done::AssemblyPreview(
             session
                 .execute(Request::AssemblyPreview(params))
@@ -141,15 +156,15 @@ pub(super) fn run(session: &mut Session, job: Job) -> Done {
                 .map(Operation::Assembly)
                 .map_err(|e| crate::refusal::automation_error(&e)),
         ),
-        Job::AssemblyAutoReload { path, design } => Done::AssemblyAutoReload(
+        Job::AssemblyAutoReload { link, path, design } => Done::AssemblyAutoReload(
             session
-                .assembly_auto_reload(&path, &design)
+                .assembly_reload_preview(Some(link), &path, &design)
                 .map(|res| match res {
-                    AutoReloadResult::Unchanged => AutoReloadOutcome::Unchanged,
-                    AutoReloadResult::Apply(cmd) => {
-                        AutoReloadOutcome::Apply(Box::new(Operation::Assembly(*cmd)))
-                    }
-                    AutoReloadResult::NeedsReview(why) => AutoReloadOutcome::NeedsReview(why),
+                    None => AutoReloadOutcome::Unchanged,
+                    Some((id, preview)) => AutoReloadOutcome::Preview {
+                        link: id,
+                        preview: Box::new(preview),
+                    },
                 })
                 .map_err(|e| crate::refusal::automation_error(&e)),
         ),

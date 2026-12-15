@@ -146,6 +146,8 @@ fn multi_link_assemblies_roundtrip_and_unlink_independently() -> Result<()> {
         board_sha256: None,
         unexported: Vec::new(),
         clearance: None,
+        connector_poses: Vec::new(),
+        link_parameters: Vec::new(),
     };
     let read2 = AssemblyRead {
         label: "Heatsink".into(),
@@ -160,6 +162,8 @@ fn multi_link_assemblies_roundtrip_and_unlink_independently() -> Result<()> {
         board_sha256: None,
         unexported: Vec::new(),
         clearance: None,
+        connector_poses: Vec::new(),
+        link_parameters: Vec::new(),
     };
     let id1 = match engine.apply(
         engine.revision(),
