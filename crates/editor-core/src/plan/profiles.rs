@@ -1840,6 +1840,7 @@ mod tests {
             mux_table: None,
             source: None,
             electrical,
+            output_enable: None,
         }
     }
 
@@ -2927,6 +2928,7 @@ mod tests {
                         direction: Direction::PowerInput,
                         signal: SignalKind::Power,
                         drive: Drive::None,
+                        output_enable: None,
                         peripheral: None,
                         role: None,
                         mux: None,
@@ -2957,6 +2959,7 @@ mod tests {
                         direction: Direction::Bidirectional,
                         signal: SignalKind::Digital,
                         drive: Drive::OpenDrain,
+                        output_enable: None,
                         peripheral: Some("I2C0".into()),
                         role: Some("sda".into()),
                         mux: None,

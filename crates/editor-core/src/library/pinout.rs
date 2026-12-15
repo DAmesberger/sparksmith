@@ -16,7 +16,7 @@ pub use stage::{StagedDraft, StagedImport, check_document, stage};
 
 use super::{DefinitionMeta, Drafts, Library};
 use crate::diagnostics::{Error, Finding, ObjectRef, Result, Stage};
-use crate::functions::{Direction, Drive, GpioRef, Pull, SignalKind, SourceSpan};
+use crate::functions::{Direction, Drive, EnablePolarity, GpioRef, Pull, SignalKind, SourceSpan};
 use crate::ids::{DefinitionId, PackageRowRef, TerminalId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,15 @@ pub struct PinoutPeripheral {
     pub roles: Vec<PinoutRole>,
 }
 
+/// Output-enable control pin reference in a [`PinoutDocument`].
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PinoutOutputEnable {
+    /// Exact `PinoutPin::name` of the controlling enable pin on the same device (e.g. `"OE#"`).
+    pub control: String,
+    pub polarity: EnablePolarity,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PinoutFunction {
@@ -102,8 +111,8 @@ pub struct PinoutFunction {
     /// `input` or `passive` with signal `digital`, `analog` or
     /// `unspecified` and drive `none`; `output` or `bidirectional` with
     /// signal `digital`, `analog` or `unspecified` and drive `push_pull`,
-    /// `open_drain` or `open_source` (only these two directions drive);
-    /// `power_input` or `power_output` with signal `power` and drive
+    /// `open_drain`, `open_source`, `tri_state` or `unspecified` (only these
+    /// two directions drive); `power_input` or `power_output` with signal `power` and drive
     /// `none`. An analog pin that neither only reads nor drives (a crystal
     /// or USB data pin) is `passive`.
     pub direction: Direction,
@@ -113,6 +122,9 @@ pub struct PinoutFunction {
     /// need one; see `direction`. Defaults to `none`.
     #[serde(default = "no_drive")]
     pub drive: Drive,
+    /// Optional output-enable control pin and polarity (valid only with `drive: "tri_state"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_enable: Option<PinoutOutputEnable>,
     /// Peripheral and role labels, stated explicitly.
     #[serde(default)]
     pub peripheral: Option<String>,

@@ -65,6 +65,7 @@ fn function(
         mux_table: None,
         source: None,
         electrical: None,
+        output_enable: None,
     }
 }
 

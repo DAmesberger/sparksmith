@@ -21,6 +21,7 @@ fn function(id: u32, resource: u32, role: u32) -> Function {
         mux_table: None,
         source: None,
         electrical: None,
+        output_enable: None,
     }
 }
 

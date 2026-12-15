@@ -1013,6 +1013,7 @@ fn enrich_esp32_s3_wroom_1(component: &mut super::ComponentDefinition) {
                 mux_table: None,
                 source: None,
                 electrical: None,
+                output_enable: None,
             });
         };
 

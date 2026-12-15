@@ -487,6 +487,7 @@ mod tests {
                     mux_table: None,
                     source: None,
                     electrical: None,
+                    output_enable: None,
                 }],
                 design_default: None,
                 gpio: Some(GpioRef {

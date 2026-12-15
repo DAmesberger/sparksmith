@@ -1078,3 +1078,184 @@ fn an_import_into_an_empty_working_set_numbers_its_package() -> Fallible<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sn74hc595_pinout_output_enable_staging_roundtrip_and_validation() -> Fallible<()> {
+    use crate::diagnostics::FindingCode;
+    use crate::functions::{Drive, EnablePolarity, OutputEnable};
+
+    let sn74hc595_json = r#"{
+        "format": 1,
+        "device": {
+            "name": "SN74HC595",
+            "reference": { "title": "TI SN74HC595 Datasheet" }
+        },
+        "variants": [
+            { "name": "SOIC-16", "terminal_count": 5 }
+        ],
+        "pins": [
+            {
+                "row": "r1",
+                "number": { "SOIC-16": "15" },
+                "name": "QA",
+                "class": "electrical",
+                "functions": [{
+                    "label": "qa",
+                    "direction": "output",
+                    "signal": "digital",
+                    "drive": "tri_state",
+                    "output_enable": { "control": "OE#", "polarity": "active_low" }
+                }]
+            },
+            {
+                "row": "r2",
+                "number": { "SOIC-16": "9" },
+                "name": "QH'",
+                "class": "electrical",
+                "functions": [{
+                    "label": "qh_prime",
+                    "direction": "output",
+                    "signal": "digital",
+                    "drive": "push_pull"
+                }]
+            },
+            {
+                "row": "r3",
+                "number": { "SOIC-16": "13" },
+                "name": "OE#",
+                "class": "electrical",
+                "functions": [{
+                    "label": "oe_n",
+                    "direction": "input",
+                    "signal": "digital",
+                    "drive": "none"
+                }]
+            },
+            {
+                "row": "r4",
+                "number": { "SOIC-16": "1" },
+                "name": "RSVD",
+                "class": "reserved",
+                "functions": [],
+                "note": "Reserved: leave open."
+            },
+            {
+                "row": "r5",
+                "number": { "SOIC-16": "2" },
+                "name": "NC",
+                "class": "device_nc",
+                "functions": []
+            }
+        ]
+    }"#;
+
+    let doc: PinoutDocument = serde_json::from_str(sn74hc595_json)?;
+    let mut engine = Engine::default();
+    let target = PinoutTarget::New {
+        name: "SN74HC595".into(),
+        row: None,
+    };
+    let plan = preview(&engine, &target, &doc)?;
+    let fn_or_pinout_blocking: Vec<_> = plan
+        .findings
+        .iter()
+        .filter(|f| {
+            f.blocks.is_some() && (f.code.starts_with("function.") || f.code.starts_with("pinout."))
+        })
+        .collect();
+    assert!(
+        fn_or_pinout_blocking.is_empty(),
+        "expected no function/pinout blocking findings: {fn_or_pinout_blocking:?}"
+    );
+    let applied = apply(&mut engine, &target, &doc, plan.base, PinoutAccept::All)?;
+    let comp_id = *applied.drafts.first().ok_or("component draft")?;
+    let c = component(&engine, comp_id)?;
+
+    let oe_id = terminal_named(&c, "OE#")?;
+    let qa = c
+        .terminals
+        .iter()
+        .find(|t| t.name == "QA")
+        .ok_or("QA terminal")?;
+    let qa_fn = qa
+        .functions()
+        .and_then(|tf| tf.functions.first())
+        .ok_or("QA function")?;
+    assert_eq!(qa_fn.drive, Drive::TriState);
+    assert_eq!(
+        qa_fn.output_enable,
+        Some(OutputEnable {
+            control: oe_id,
+            polarity: EnablePolarity::ActiveLow,
+        })
+    );
+
+    let qhp = c
+        .terminals
+        .iter()
+        .find(|t| t.name == "QH'")
+        .ok_or("QH' terminal")?;
+    let qhp_fn = qhp
+        .functions()
+        .and_then(|tf| tf.functions.first())
+        .ok_or("QH' function")?;
+    assert_eq!(qhp_fn.drive, Drive::PushPull);
+    assert_eq!(qhp_fn.output_enable, None);
+
+    // Reserved stays Reserved (never silently converted to DeviceNc).
+    let rsvd = c
+        .terminals
+        .iter()
+        .find(|t| t.name == "RSVD")
+        .ok_or("RSVD terminal")?;
+    assert!(matches!(rsvd.class, TerminalClass::Reserved));
+    let nc = c
+        .terminals
+        .iter()
+        .find(|t| t.name == "NC")
+        .ok_or("NC terminal")?;
+    assert!(matches!(nc.class, TerminalClass::DeviceNc));
+
+    // JSON roundtrip of ComponentDefinition keeps output_enable on QA and omits it on QH'.
+    let serialized = serde_json::to_string(&c)?;
+    let roundtripped: ComponentDefinition = serde_json::from_str(&serialized)?;
+    assert_eq!(roundtripped, c);
+    let qhp_json = serde_json::to_string(qhp_fn)?;
+    assert!(!qhp_json.contains("output_enable"), "{qhp_json}");
+
+    // 1. output_enable on push_pull is rejected with blocking function.combination.
+    let mut bad_drive = doc.clone();
+    bad_drive.pins[1].functions[0].output_enable =
+        Some(crate::library::pinout::PinoutOutputEnable {
+            control: "OE#".into(),
+            polarity: EnablePolarity::ActiveLow,
+        });
+    let plan = preview(&engine, &target, &bad_drive)?;
+    assert!(
+        plan.findings.iter().any(|f| {
+            f.code == FindingCode::FunctionCombination && f.blocks_stage(Stage::Publish)
+        }),
+        "{:?}",
+        plan.findings
+    );
+
+    // 2. output_enable naming a missing pin, itself, a reserved pin, or a device_nc pin is rejected.
+    for bad_name in ["MISSING_OE", "QA", "RSVD", "NC"] {
+        let mut bad_ctrl = doc.clone();
+        bad_ctrl.pins[0].functions[0].output_enable =
+            Some(crate::library::pinout::PinoutOutputEnable {
+                control: bad_name.into(),
+                polarity: EnablePolarity::ActiveLow,
+            });
+        let plan = preview(&engine, &target, &bad_ctrl)?;
+        assert!(
+            plan.findings.iter().any(|f| {
+                f.code == FindingCode::FunctionOutputEnable && f.blocks_stage(Stage::Publish)
+            }),
+            "control '{bad_name}' should fail: {:?}",
+            plan.findings
+        );
+    }
+
+    Ok(())
+}

@@ -357,6 +357,7 @@ pub(super) fn add_function(
         mux_table: None,
         source: None,
         electrical: None,
+        output_enable: None,
     });
     Ok(function)
 }

@@ -10,7 +10,8 @@ use crate::kit;
 use egui::Ui;
 use sparksmith_core::TerminalId;
 use sparksmith_core::functions::{
-    Direction, Drive, Function, MAX_ELECTRICAL_SOURCE, PinElectrical, SignalKind, SourceSpan,
+    Direction, Drive, EnablePolarity, Function, MAX_ELECTRICAL_SOURCE, OutputEnable, PinElectrical,
+    SignalKind, SourceSpan,
 };
 use sparksmith_core::ids::{MAX_LABEL, printable};
 use sparksmith_core::library::{Terminal, TerminalClass};
@@ -38,11 +39,18 @@ pub(super) const SIGNALS: [(SignalKind, &str); 4] = [
 /// Kept in one place with [`drive_label`] and [`drive_rows`] so adding
 /// `Drive::TriState` + output-enable control pin & polarity is a drop-in
 /// extension here.
-pub(super) const DRIVES: [(Drive, &str); 4] = [
+pub(super) const DRIVES: [(Drive, &str); 6] = [
     (Drive::None, "None"),
     (Drive::PushPull, "Push-pull"),
     (Drive::OpenDrain, "Open-drain"),
     (Drive::OpenSource, "Open-source"),
+    (Drive::TriState, "Tri-state"),
+    (Drive::Unspecified, "Unspecified"),
+];
+
+pub(super) const ENABLE_POLARITIES: [(EnablePolarity, &str); 2] = [
+    (EnablePolarity::ActiveLow, "Active low"),
+    (EnablePolarity::ActiveHigh, "Active high"),
 ];
 
 /// Human-readable label for a [`Direction`].
@@ -67,6 +75,15 @@ pub(super) fn drive_label(drive: Drive) -> &'static str {
         Drive::PushPull => "Push-pull",
         Drive::OpenDrain => "Open-drain",
         Drive::OpenSource => "Open-source",
+        Drive::TriState => "Tri-state",
+        Drive::Unspecified => "Unspecified",
+    }
+}
+
+pub(super) fn enable_polarity_label(polarity: EnablePolarity) -> &'static str {
+    match polarity {
+        EnablePolarity::ActiveHigh => "Active high",
+        EnablePolarity::ActiveLow => "Active low",
     }
 }
 
@@ -349,15 +366,62 @@ pub(super) fn drive_rows(
     control_pins: &[(TerminalId, String)],
     editable: bool,
 ) {
-    let _ = control_pins;
     if editable {
         let drives: Vec<_> = DRIVES.iter().map(|(d, l)| (*d, (*l).to_owned())).collect();
-        kit::choice_row(ui, "Drive", &mut function.drive, &drives);
+        if kit::choice_row(ui, "Drive", &mut function.drive, &drives)
+            && function.drive != Drive::TriState
+        {
+            function.output_enable = None;
+        }
+        if function.drive == Drive::TriState {
+            let mut control = function.output_enable.map(|oe| oe.control);
+            let mut control_options: Vec<(Option<TerminalId>, String)> =
+                vec![(None, "Internal / register".to_owned())];
+            control_options.extend(
+                control_pins
+                    .iter()
+                    .map(|(tid, name)| (Some(*tid), name.clone())),
+            );
+            if kit::choice_row(ui, "Output enable", &mut control, &control_options) {
+                function.output_enable = control.map(|c| OutputEnable {
+                    control: c,
+                    polarity: function
+                        .output_enable
+                        .map_or(EnablePolarity::ActiveLow, |oe| oe.polarity),
+                });
+            }
+            if let Some(mut oe) = function.output_enable {
+                let polarities: Vec<_> = ENABLE_POLARITIES
+                    .iter()
+                    .map(|(p, l)| (*p, (*l).to_owned()))
+                    .collect();
+                if kit::choice_row(ui, "Enable polarity", &mut oe.polarity, &polarities) {
+                    function.output_enable = Some(oe);
+                }
+            }
+        }
     } else {
         kit::value_row(ui, "Drive", drive_label(function.drive));
+        if function.drive == Drive::TriState {
+            match function.output_enable {
+                Some(oe) => {
+                    let pin_name = control_pins
+                        .iter()
+                        .find(|(tid, _)| *tid == oe.control)
+                        .map(|(_, name)| name.as_str())
+                        .unwrap_or("Unknown pin");
+                    kit::value_row(
+                        ui,
+                        "Output enable",
+                        &format!("{pin_name} ({})", enable_polarity_label(oe.polarity)),
+                    );
+                }
+                None => {
+                    kit::value_row(ui, "Output enable", "Internal / register");
+                }
+            }
+        }
     }
-    // Extension hook for `Drive::TriState`:
-    // match &mut function.drive { Drive::TriState { .. } => { ... } _ => {} }
 }
 
 /// Render `Direction`, `Signal`, and `Drive` rows for `function`.
