@@ -16,9 +16,14 @@ use crate::model::Endpoint;
 use crate::model::keys::Secret;
 use sparksmith_core::collab::{
     CollabOpEnvelope, CollabOpPayload, CollabPresence, CollabRole, CollabSession, IdLease,
-    RemoteApplyReport,
+    RemoteApplyReport, canonical_project_json, role_allows_operation,
 };
-use sparksmith_core::{Engine, Operation, Outcome};
+use sparksmith_core::commands::LibraryCommand;
+use sparksmith_core::format::EditorFile;
+use sparksmith_core::library::Drafts;
+use sparksmith_core::library::import::PlaceSource;
+use sparksmith_core::model::Project;
+use sparksmith_core::{Engine, Evaluators, Operation, Outcome};
 pub use sparksmith_hub_contract::account::Token as CollabToken;
 pub use sparksmith_hub_contract::collab::{
     COLLAB_WS_TOKEN_HEADER, CollabAssetReceipt, CollabJoinReply, CollabJoinRequest, CollabWsFrame,
@@ -30,7 +35,7 @@ use sparksmith_hub_contract::limits::MAX_COLLAB_ASSET_BYTES;
 use sparksmith_hub_contract::project::ProjectRef;
 use sparksmith_hub_contract::route::Route;
 use sparksmith_hub_contract::status::{ErrorBody, codes};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -98,6 +103,11 @@ pub enum CollabError {
     /// gap, or failed to apply cleanly (`collab.resync_required`).
     #[error("{message}")]
     ResyncRequired { message: String },
+    /// A provisional local edit could not deterministically rebase onto
+    /// authoritative server state, or a remote op failed to apply. The session
+    /// is paused in an explicit non-synced conflict state until resynced.
+    #[error("{message}")]
+    Conflict { message: String },
     /// Room or CAS asset not found (`collab.not_found`).
     #[error("{message}")]
     NotFound { message: String },
@@ -141,6 +151,14 @@ impl CollabError {
         matches!(self, Self::ResyncRequired { .. })
     }
 
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict { .. })
+    }
+
+    pub fn needs_resync(&self) -> bool {
+        matches!(self, Self::ResyncRequired { .. } | Self::Conflict { .. })
+    }
+
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::PlanRequired { .. } => Some(codes::COLLAB_PLAN),
@@ -148,7 +166,9 @@ impl CollabError {
             Self::ReadOnly { .. } => Some(codes::COLLAB_READ_ONLY),
             Self::RoomFull { .. } => Some(codes::COLLAB_ROOM_FULL),
             Self::BaseMismatch { .. } => Some(codes::COLLAB_BASE_MISMATCH),
-            Self::ResyncRequired { .. } => Some(codes::COLLAB_RESYNC_REQUIRED),
+            Self::ResyncRequired { .. } | Self::Conflict { .. } => {
+                Some(codes::COLLAB_RESYNC_REQUIRED)
+            }
             Self::NotFound { .. } => Some(codes::COLLAB_NOT_FOUND),
             Self::AssetTooLarge { .. } => Some(codes::COLLAB_ASSET_TOO_LARGE),
             Self::Api { code, .. } => code.as_deref(),
@@ -176,11 +196,190 @@ pub enum CollabEvent {
     OpApplied(RemoteApplyReport),
     RemoteOp(Box<CollabIncomingOp>),
     PresenceUpdated(CollabPresence),
-    PeerLeft { session_id: String },
+    PeerLeft {
+        session_id: String,
+    },
     LeaseRenewed(IdLease),
-    ResyncRequired { message: String },
-    ServerError { code: String, message: String },
-    Closed { code: u16, reason: String },
+    Conflict {
+        failed_op_id: String,
+        command: String,
+        reason: String,
+        message: String,
+    },
+    ResyncRequired {
+        message: String,
+    },
+    ServerError {
+        code: String,
+        message: String,
+    },
+    Closed {
+        code: u16,
+        reason: String,
+    },
+}
+
+/// One locally applied optimistic operation awaiting authoritative server
+/// confirmation in Hub's total order (Pillar 1B C3).
+#[derive(Clone, Debug)]
+pub struct ProvisionalOp {
+    /// Client-generated idempotency identifier (`client_op_id`) matched
+    /// against echoed server envelopes so confirmed local edits drain cleanly
+    /// without double-applying.
+    pub op_id: String,
+    /// Domain operation applied optimistically to the local engine.
+    pub op: Operation,
+    /// Author's disjoint local ID lease cursor immediately before this op ran,
+    /// ensuring deterministic ID allocation on server-order replay.
+    pub id_lease: Option<IdLease>,
+    /// Content-addressed binary asset hashes pre-uploaded to Hub CAS before
+    /// this operation was broadcast.
+    pub assets: Vec<ContentHash>,
+    /// Published draft items when `op` is `LibraryCommand::Publish*`.
+    pub published_drafts: Option<Drafts>,
+    /// Exact project snapshot immediately before this provisional op executed
+    /// (enabling exact rollback and auditability).
+    pub pre_snapshot: EditorFile,
+    /// Authoritative server sequence number this op was originally based on.
+    pub base_seq: u64,
+    /// Unix timestamp (seconds) when submitted.
+    pub sent_at: u64,
+}
+
+/// Explicit synchronization state for a live cooperative editing session.
+///
+/// Whenever reconciliation fails, a sequence gap occurs, the journal is
+/// truncated (`collab.resync_required`), or E2EE is enabled, the session
+/// transitions OUT of `Synced` / `Provisional` into an explicit non-synced
+/// state so no caller can ever silently present a diverged document as synced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CollabSyncState {
+    /// Local engine matches the authoritative Hub server state at `applied_seq`
+    /// with zero unconfirmed provisional ops.
+    Synced { applied_seq: u64 },
+    /// Local engine holds `pending` optimistic provisional ops layered cleanly
+    /// on top of authoritative `applied_seq`.
+    Provisional { applied_seq: u64, pending: usize },
+    /// Provisional local edits could not cleanly rebase onto authoritative
+    /// server state, or a remote op failed to apply. Outbound editing is halted
+    /// until the user explicitly resyncs from Hub.
+    Conflict {
+        applied_seq: u64,
+        failed_seq: Option<u64>,
+        failed_op_id: String,
+        command: String,
+        reason: String,
+        message: String,
+    },
+    /// Journal truncation, broadcast lag overflow (`collab.resync_required`),
+    /// or a wire sequence gap paused the room fail-closed.
+    ResyncRequired { applied_seq: u64, message: String },
+    /// Room was refused or revoked because the project requires E2EE
+    /// (`e2ee.collab_unsupported`).
+    E2eeRevoked { message: String },
+    /// Transport disconnected cleanly or unexpectedly (may reconnect if not
+    /// conflicted / resync-required / E2EE-revoked).
+    Disconnected { applied_seq: u64, reason: String },
+}
+
+impl CollabSyncState {
+    /// True ONLY when local state matches authoritative Hub state with zero
+    /// unconfirmed provisional edits and zero conflicts.
+    pub fn is_synchronized(&self) -> bool {
+        matches!(self, Self::Synced { .. })
+    }
+
+    /// True when the session is actively live (`Synced` or `Provisional`).
+    pub fn is_live(&self) -> bool {
+        matches!(self, Self::Synced { .. } | Self::Provisional { .. })
+    }
+
+    /// True when an unresolvable conflict paused the session fail-closed.
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict { .. })
+    }
+
+    /// True when the user must resync from Hub (either `Conflict` or
+    /// `ResyncRequired`).
+    pub fn needs_resync(&self) -> bool {
+        matches!(self, Self::Conflict { .. } | Self::ResyncRequired { .. })
+    }
+
+    /// Actionable user-facing recovery banner for non-synced fault states.
+    pub fn banner_message(&self) -> Option<&str> {
+        match self {
+            Self::Conflict { message, .. }
+            | Self::ResyncRequired { message, .. }
+            | Self::E2eeRevoked { message } => Some(message.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Summary returned by [`CollabReconciler::reconcile_stream`] after processing
+/// a batch of ordered server envelopes against the host's visible [`Engine`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileOutcome {
+    pub applied_remote_ops: usize,
+    pub confirmed_local_ops: usize,
+    pub rebased_provisional_ops: usize,
+    pub applied_server_seq: u64,
+    pub engine_updated: bool,
+    pub conflict_banner: Option<String>,
+    pub resync_banner: Option<String>,
+}
+
+/// Extract all binary [`sparksmith_core::library::PackedAsset`] payloads
+/// carried or referenced by `operation` (deduplicated by verified SHA-256) so
+/// callers can pre-upload them to Hub CAS (`Route::BoardCollabAssetPut`) before
+/// broadcasting an asset-bearing op.
+pub fn extract_operation_assets(
+    operation: &Operation,
+    project: &Project,
+) -> Result<Vec<(ContentHash, Vec<u8>)>, CollabError> {
+    let mut by_hash: BTreeMap<ContentHash, Vec<u8>> = BTreeMap::new();
+    let mut collect_packed =
+        |assets: &[sparksmith_core::library::PackedAsset]| -> Result<(), CollabError> {
+            for asset in assets {
+                let actual = bytes_hash(asset.data.as_ref());
+                if actual != asset.hash {
+                    return Err(CollabError::Integrity(format!(
+                        "operation asset hash mismatch (declared {}, actual {actual})",
+                        asset.hash
+                    )));
+                }
+                by_hash
+                    .entry(asset.hash)
+                    .or_insert_with(|| asset.data.as_ref().to_vec());
+            }
+            Ok(())
+        };
+
+    match operation {
+        Operation::Library(LibraryCommand::Import { bundle })
+        | Operation::Library(LibraryCommand::EditCopy { bundle }) => {
+            collect_packed(&bundle.assets)?;
+        }
+        Operation::Library(LibraryCommand::PlaceFrom {
+            source: PlaceSource::Bundle { bundle },
+            ..
+        }) => {
+            collect_packed(&bundle.assets)?;
+        }
+        Operation::Library(LibraryCommand::ImportModel(req)) => {
+            collect_packed(&req.assets)?;
+        }
+        Operation::Library(LibraryCommand::PackArtwork { artwork, .. }) => {
+            collect_packed(artwork)?;
+        }
+        Operation::Library(
+            LibraryCommand::Publish { .. } | LibraryCommand::PublishWithParts { .. },
+        ) => {
+            collect_packed(&project.library.assets)?;
+        }
+        _ => {}
+    }
+    Ok(by_hash.into_iter().collect())
 }
 
 /// HTTP client for cooperative editing room setup and out-of-band CAS assets.
@@ -609,7 +808,8 @@ fn validate_join_replay_cursor(reply: &CollabJoinReply) -> Result<u64, CollabErr
 
 /// Live cooperative editing room client combining HTTP room/CAS operations,
 /// RFC 6455 WebSocket streaming (contract 1.14 [`CollabWsFrame`] +
-/// [`COLLAB_WS_TOKEN_HEADER`]), peer presence, and [`CollabSession`].
+/// [`COLLAB_WS_TOKEN_HEADER`]), peer presence, explicit provisional local op
+/// reconciliation, and [`CollabSession`].
 pub struct CollabRoomClient {
     http: CollabHttpClient,
     project: ProjectRef,
@@ -618,6 +818,10 @@ pub struct CollabRoomClient {
     ws: WsConnection,
     session: CollabSession,
     peers: BTreeMap<String, CollabPresence>,
+    provisional: VecDeque<ProvisionalOp>,
+    sync_state: CollabSyncState,
+    uploaded_assets: BTreeSet<ContentHash>,
+    asset_cache: BTreeMap<ContentHash, Vec<u8>>,
     received_seq: u64,
     applied_server_seq: u64,
     closed: bool,
@@ -683,6 +887,12 @@ impl CollabRoomClient {
             ws,
             session,
             peers,
+            provisional: VecDeque::new(),
+            sync_state: CollabSyncState::Synced {
+                applied_seq: initial_seq,
+            },
+            uploaded_assets: BTreeSet::new(),
+            asset_cache: BTreeMap::new(),
             received_seq: initial_seq,
             applied_server_seq: initial_seq,
             closed: false,
@@ -700,11 +910,29 @@ impl CollabRoomClient {
     }
 
     pub fn is_resync_required(&self) -> bool {
-        self.resync_required_message.is_some()
+        self.resync_required_message.is_some() || self.sync_state.needs_resync()
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        self.sync_state.is_conflict()
+    }
+
+    pub fn sync_state(&self) -> &CollabSyncState {
+        &self.sync_state
+    }
+
+    pub fn provisional_ops(&self) -> &VecDeque<ProvisionalOp> {
+        &self.provisional
+    }
+
+    pub fn cached_asset(&self, hash: ContentHash) -> Option<&[u8]> {
+        self.asset_cache.get(&hash).map(Vec::as_slice)
     }
 
     pub fn resync_required_message(&self) -> Option<&str> {
-        self.resync_required_message.as_deref()
+        self.resync_required_message
+            .as_deref()
+            .or_else(|| self.sync_state.banner_message())
     }
 
     /// Highest contiguous server sequence verified applied to the engine.
@@ -737,6 +965,7 @@ impl CollabRoomClient {
         }
         self.applied_server_seq = seq;
         self.received_seq = self.received_seq.max(seq);
+        self.refresh_live_sync_state();
         Ok(())
     }
 
@@ -751,14 +980,67 @@ impl CollabRoomClient {
     fn halt_for_resync(&mut self, detail: &str) -> String {
         let reason = format_resync_required_message(detail);
         self.resync_required_message = Some(reason.clone());
+        self.sync_state = CollabSyncState::ResyncRequired {
+            applied_seq: self.applied_server_seq,
+            message: reason.clone(),
+        };
         self.closed = true;
         let _ = self.ws.send_close(1008, codes::COLLAB_RESYNC_REQUIRED);
         reason
     }
 
+    fn halt_for_conflict(
+        &mut self,
+        failed_seq: Option<u64>,
+        failed_op_id: String,
+        command: String,
+        reason: String,
+    ) -> String {
+        let detail = match failed_seq {
+            Some(seq) => format!("conflict at seq {seq} ({command}): {reason}"),
+            None => format!("conflict ({command}): {reason}"),
+        };
+        let message = format_resync_required_message(&detail);
+        self.resync_required_message = Some(message.clone());
+        self.sync_state = CollabSyncState::Conflict {
+            applied_seq: self.applied_server_seq,
+            failed_seq,
+            failed_op_id,
+            command,
+            reason,
+            message: message.clone(),
+        };
+        self.closed = true;
+        let _ = self.ws.send_close(1008, codes::COLLAB_RESYNC_REQUIRED);
+        message
+    }
+
+    fn refresh_live_sync_state(&mut self) {
+        if self.sync_state.needs_resync()
+            || matches!(self.sync_state, CollabSyncState::E2eeRevoked { .. })
+        {
+            return;
+        }
+        if self.provisional.is_empty() {
+            self.sync_state = CollabSyncState::Synced {
+                applied_seq: self.applied_server_seq,
+            };
+        } else {
+            self.sync_state = CollabSyncState::Provisional {
+                applied_seq: self.applied_server_seq,
+                pending: self.provisional.len(),
+            };
+        }
+    }
+
     fn ensure_session_open(&self) -> Result<(), CollabError> {
         if let Some(message) = &self.e2ee_revoked_message {
             return Err(CollabError::E2eeUnsupported {
+                message: message.clone(),
+            });
+        }
+        if let CollabSyncState::Conflict { message, .. } = &self.sync_state {
+            return Err(CollabError::Conflict {
                 message: message.clone(),
             });
         }
@@ -771,6 +1053,30 @@ impl CollabRoomClient {
             return Err(CollabError::Offline(
                 "cooperative editing session is disconnected".into(),
             ));
+        }
+        Ok(())
+    }
+
+    fn ensure_mutable_for_provisional(&self) -> Result<(), CollabError> {
+        if let Some(message) = &self.e2ee_revoked_message {
+            return Err(CollabError::E2eeUnsupported {
+                message: message.clone(),
+            });
+        }
+        if let CollabSyncState::Conflict { message, .. } = &self.sync_state {
+            return Err(CollabError::Conflict {
+                message: message.clone(),
+            });
+        }
+        if let Some(message) = &self.resync_required_message {
+            return Err(CollabError::ResyncRequired {
+                message: message.clone(),
+            });
+        }
+        if !self.session.role().can_edit() {
+            return Err(CollabError::ReadOnly {
+                message: "Viewers cannot submit editing operations.".into(),
+            });
         }
         Ok(())
     }
@@ -813,8 +1119,72 @@ impl CollabRoomClient {
     /// Download and SHA-256 verify a content-addressed binary asset
     /// (`Route::BoardCollabAssetGet`).
     pub fn download_asset(&self, sha256: ContentHash) -> Result<Vec<u8>, CollabError> {
+        if let Some(cached) = self.asset_cache.get(&sha256) {
+            return Ok(cached.clone());
+        }
         self.http
             .download_board_asset(&self.project, &self.board, sha256)
+    }
+
+    fn upload_dedup_assets(
+        &mut self,
+        assets: &[(ContentHash, Vec<u8>)],
+    ) -> Result<Vec<ContentHash>, CollabError> {
+        if assets.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_session_open()?;
+        if !self.session.role().can_edit() {
+            return Err(CollabError::ReadOnly {
+                message: "Viewers cannot upload assets to a cooperative editing room.".into(),
+            });
+        }
+        let mut hashes = Vec::with_capacity(assets.len());
+        for (hash, bytes) in assets {
+            if !self.uploaded_assets.contains(hash) {
+                let receipt = self
+                    .http
+                    .upload_board_asset(&self.project, &self.board, bytes)?;
+                if receipt.sha256 != *hash {
+                    return Err(CollabError::Integrity(format!(
+                        "uploaded asset hash mismatch (expected {hash}, got {})",
+                        receipt.sha256
+                    )));
+                }
+                self.uploaded_assets.insert(*hash);
+            }
+            self.asset_cache
+                .entry(*hash)
+                .or_insert_with(|| bytes.clone());
+            hashes.push(*hash);
+        }
+        Ok(hashes)
+    }
+
+    /// Apply a local [`Operation`] optimistically, automatically extracting
+    /// and pre-uploading any referenced CAS assets (`LibraryCommand::Import`,
+    /// `PlaceFrom`, `Publish`, etc.) before broadcasting.
+    pub fn submit_local_with_assets_auto(
+        &mut self,
+        operation: Operation,
+        extra_blobs: &[&[u8]],
+        now_unix: u64,
+    ) -> Result<Outcome, CollabError> {
+        self.ensure_session_open()?;
+        if !role_allows_operation(self.session.role(), &operation) {
+            return Err(CollabError::ReadOnly {
+                message: "Viewers cannot submit editing operations.".into(),
+            });
+        }
+        let mut assets = extract_operation_assets(&operation, self.session.project())?;
+        for blob in extra_blobs {
+            let hash = bytes_hash(blob);
+            if !assets.iter().any(|(h, _)| *h == hash) {
+                assets.push((hash, (*blob).to_vec()));
+            }
+        }
+        let hashes = self.upload_dedup_assets(&assets)?;
+        self.submit_local(operation, hashes, now_unix)
     }
 
     /// Apply a local [`Operation`] optimistically and broadcast it as a
@@ -826,36 +1196,124 @@ impl CollabRoomClient {
         now_unix: u64,
     ) -> Result<Outcome, CollabError> {
         self.ensure_session_open()?;
+        let pre_snapshot = self.session.engine().to_file();
+        let base_seq = self.applied_server_seq;
         let applied = self
             .session
             .apply_local_with_assets(operation, assets, now_unix)
             .map_err(map_core_error)?;
         if let Some(envelope) = applied.broadcast {
+            self.provisional.push_back(ProvisionalOp {
+                op_id: envelope.client_op_id.clone(),
+                op: envelope.payload.operation.clone(),
+                id_lease: envelope.payload.id_lease,
+                assets: envelope.payload.assets.clone(),
+                published_drafts: envelope.payload.published_drafts.clone(),
+                pre_snapshot,
+                base_seq,
+                sent_at: envelope.sent_at,
+            });
+            self.refresh_live_sync_state();
             self.send_frame(&CollabWsFrame::Op(envelope))?;
         }
         Ok(applied.outcome)
+    }
+
+    /// Queue an optimistic provisional edit while temporarily disconnected from
+    /// the WebSocket relay (refusing if viewer, E2EE-revoked, conflicted, or
+    /// resync-required). Queued edits flush and reconcile automatically on
+    /// [`Self::reconnect`].
+    pub fn submit_disconnected_local(
+        &mut self,
+        operation: Operation,
+        assets: Vec<ContentHash>,
+        now_unix: u64,
+    ) -> Result<Outcome, CollabError> {
+        self.ensure_mutable_for_provisional()?;
+        let pre_snapshot = self.session.engine().to_file();
+        let base_seq = self.applied_server_seq;
+        let applied = self
+            .session
+            .apply_local_with_assets(operation, assets, now_unix)
+            .map_err(map_core_error)?;
+        if let Some(envelope) = applied.broadcast {
+            self.provisional.push_back(ProvisionalOp {
+                op_id: envelope.client_op_id,
+                op: envelope.payload.operation,
+                id_lease: envelope.payload.id_lease,
+                assets: envelope.payload.assets,
+                published_drafts: envelope.payload.published_drafts,
+                pre_snapshot,
+                base_seq,
+                sent_at: envelope.sent_at,
+            });
+            if !self.closed && !self.ws.is_closed() {
+                self.refresh_live_sync_state();
+            }
+        }
+        Ok(applied.outcome)
+    }
+
+    /// Close only the underlying WebSocket transport (for transient disconnect
+    /// recovery / reconnect tests) while preserving provisional local edits and
+    /// `applied_server_seq`.
+    pub fn close_transport(&mut self) {
+        self.closed = true;
+        let _ = self.ws.send_close(1000, "temporary disconnect");
+        if self.sync_state.is_live() {
+            self.sync_state = CollabSyncState::Disconnected {
+                applied_seq: self.applied_server_seq,
+                reason: "transport disconnected".into(),
+            };
+        }
     }
 
     /// Per-user compensating undo: applies inverse domain commands and
     /// broadcasts them without clobbering concurrent edits from peers.
     pub fn undo_local(&mut self, now_unix: u64) -> Result<usize, CollabError> {
         self.ensure_session_open()?;
+        let pre_snapshot = self.session.engine().to_file();
+        let base_seq = self.applied_server_seq;
         let envelopes = self.session.undo_local(now_unix).map_err(map_core_error)?;
         let count = envelopes.len();
         for env in envelopes {
+            self.provisional.push_back(ProvisionalOp {
+                op_id: env.client_op_id.clone(),
+                op: env.payload.operation.clone(),
+                id_lease: env.payload.id_lease,
+                assets: env.payload.assets.clone(),
+                published_drafts: env.payload.published_drafts.clone(),
+                pre_snapshot: pre_snapshot.clone(),
+                base_seq,
+                sent_at: env.sent_at,
+            });
             self.send_frame(&CollabWsFrame::Op(env))?;
         }
+        self.refresh_live_sync_state();
         Ok(count)
     }
 
     /// Per-user compensating redo.
     pub fn redo_local(&mut self, now_unix: u64) -> Result<usize, CollabError> {
         self.ensure_session_open()?;
+        let pre_snapshot = self.session.engine().to_file();
+        let base_seq = self.applied_server_seq;
         let envelopes = self.session.redo_local(now_unix).map_err(map_core_error)?;
         let count = envelopes.len();
         for env in envelopes {
+            self.provisional.push_back(ProvisionalOp {
+                op_id: env.client_op_id.clone(),
+                op: env.payload.operation.clone(),
+                id_lease: env.payload.id_lease,
+                assets: env.payload.assets.clone(),
+                published_drafts: env.payload.published_drafts.clone(),
+                pre_snapshot: pre_snapshot.clone(),
+                base_seq,
+                sent_at: env.sent_at,
+            });
             self.send_frame(&CollabWsFrame::Op(env))?;
         }
+        self.refresh_live_sync_state();
         Ok(count)
     }
 
@@ -870,10 +1328,16 @@ impl CollabRoomClient {
     /// Re-open the WebSocket connection with `after_seq = applied_server_seq` so
     /// Hub replays missed frames, and re-send any still-unconfirmed local
     /// pending operations. Re-checks Hub's authoritative E2EE policy first
-    /// (fail-closed) and refuses to reconnect once a resync is required.
+    /// (fail-closed) and refuses to reconnect once a resync or conflict pause
+    /// is active.
     pub fn reconnect(&mut self) -> Result<(), CollabError> {
         if let Some(message) = &self.e2ee_revoked_message {
             return Err(CollabError::E2eeUnsupported {
+                message: message.clone(),
+            });
+        }
+        if let CollabSyncState::Conflict { message, .. } = &self.sync_state {
+            return Err(CollabError::Conflict {
                 message: message.clone(),
             });
         }
@@ -896,6 +1360,10 @@ impl CollabRoomClient {
             Err(CollabError::ResyncRequired { message }) => {
                 let formatted = format_resync_required_message(&message);
                 self.resync_required_message = Some(formatted.clone());
+                self.sync_state = CollabSyncState::ResyncRequired {
+                    applied_seq: self.applied_server_seq,
+                    message: formatted.clone(),
+                };
                 self.closed = true;
                 return Err(CollabError::ResyncRequired { message: formatted });
             }
@@ -904,10 +1372,66 @@ impl CollabRoomClient {
         let old_ws = std::mem::replace(&mut self.ws, new_ws);
         old_ws.close();
         self.closed = false;
+        self.received_seq = self.applied_server_seq;
+        self.refresh_live_sync_state();
 
         for env in self.session.pending_envelopes() {
             self.send_frame(&CollabWsFrame::Op(env))?;
         }
+        Ok(())
+    }
+
+    /// Cleanly recover from a paused conflict or `COLLAB_RESYNC_REQUIRED` state
+    /// by replacing the local engine with a freshly fetched verified snapshot
+    /// from Hub and rejoining the room from that snapshot's exact revision.
+    pub fn reset_from_snapshot(
+        &mut self,
+        snapshot_engine: Engine,
+        join_req: CollabJoinRequest,
+    ) -> Result<(), CollabError> {
+        let reply = self
+            .http
+            .join_board_room(&self.project, &self.board, &join_req)?;
+        let initial_seq = validate_join_replay_cursor(&reply)?;
+        let ws_token = reply
+            .ws_token
+            .as_ref()
+            .and_then(|tok| Secret::new(tok.0.as_str()));
+        let new_ws = self.http.connect_ws(
+            &self.project,
+            &self.board,
+            &reply.room_id,
+            &reply.session_id,
+            initial_seq,
+            ws_token.as_ref(),
+        )?;
+
+        let old_ws = std::mem::replace(&mut self.ws, new_ws);
+        old_ws.close();
+        self.ws_token = ws_token;
+        self.session = CollabSession::new(
+            reply.room_id,
+            reply.session_id,
+            reply.role,
+            reply.base_revision,
+            initial_seq,
+            reply.id_lease,
+            snapshot_engine,
+        );
+        self.peers.clear();
+        for participant in reply.participants {
+            self.peers
+                .insert(participant.session_id.clone(), participant);
+        }
+        self.provisional.clear();
+        self.received_seq = initial_seq;
+        self.applied_server_seq = initial_seq;
+        self.closed = false;
+        self.e2ee_revoked_message = None;
+        self.resync_required_message = None;
+        self.sync_state = CollabSyncState::Synced {
+            applied_seq: initial_seq,
+        };
         Ok(())
     }
 
@@ -963,6 +1487,39 @@ impl CollabRoomClient {
                             let op_seq = envelope.seq;
                             let op_client_id = envelope.client_op_id.clone();
                             let is_remote = envelope.actor != self.session.session_id();
+
+                            // Verify every referenced CAS asset before applying a remote op.
+                            if is_remote && !envelope.payload.assets.is_empty() {
+                                let mut asset_err: Option<String> = None;
+                                for &hash in &envelope.payload.assets {
+                                    if !self.asset_cache.contains_key(&hash) {
+                                        match self.http.download_board_asset(
+                                            &self.project,
+                                            &self.board,
+                                            hash,
+                                        ) {
+                                            Ok(bytes) => {
+                                                self.asset_cache.insert(hash, bytes);
+                                            }
+                                            Err(err) => {
+                                                asset_err = Some(format!(
+                                                    "missing or invalid CAS asset {hash} for op seq {op_seq}: {err}"
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(detail) = asset_err {
+                                    let reason = self.halt_for_resync(&detail);
+                                    events.push(CollabEvent::ResyncRequired {
+                                        message: reason.clone(),
+                                    });
+                                    events.push(CollabEvent::Closed { code: 1008, reason });
+                                    break;
+                                }
+                            }
+
                             let incoming = is_remote.then(|| CollabIncomingOp {
                                 seq: envelope.seq,
                                 actor: envelope.actor.clone(),
@@ -987,10 +1544,18 @@ impl CollabRoomClient {
                                 .iter()
                                 .find(|c| c.client_op_id == op_client_id)
                             {
-                                let reason = self.report_apply_failed(
-                                    op_seq,
-                                    format!("{}: {}", conflict.command, conflict.reason),
+                                let reason = self.halt_for_conflict(
+                                    Some(op_seq),
+                                    conflict.client_op_id.clone(),
+                                    conflict.command.to_owned(),
+                                    conflict.reason.clone(),
                                 );
+                                events.push(CollabEvent::Conflict {
+                                    failed_op_id: conflict.client_op_id.clone(),
+                                    command: conflict.command.to_owned(),
+                                    reason: conflict.reason.clone(),
+                                    message: reason.clone(),
+                                });
                                 events.push(CollabEvent::ResyncRequired {
                                     message: reason.clone(),
                                 });
@@ -998,6 +1563,44 @@ impl CollabRoomClient {
                                 break;
                             }
                             self.applied_server_seq = op_seq;
+                            if report.acknowledged_local
+                                && let Some(pos) = self
+                                    .provisional
+                                    .iter()
+                                    .position(|p| p.op_id == op_client_id)
+                            {
+                                self.provisional.remove(pos);
+                            }
+                            // Any provisional local op that failed to rebase onto the newly
+                            // confirmed server state transitions the session into an explicit
+                            // non-synced Conflict state (NEVER silently synchronized!).
+                            if let Some(conflict) = report.conflicts.first() {
+                                let conflicted_ids: BTreeSet<&str> = report
+                                    .conflicts
+                                    .iter()
+                                    .map(|c| c.client_op_id.as_str())
+                                    .collect();
+                                self.provisional
+                                    .retain(|p| !conflicted_ids.contains(p.op_id.as_str()));
+                                let reason = self.halt_for_conflict(
+                                    Some(op_seq),
+                                    conflict.client_op_id.clone(),
+                                    conflict.command.to_owned(),
+                                    conflict.reason.clone(),
+                                );
+                                events.push(CollabEvent::Conflict {
+                                    failed_op_id: conflict.client_op_id.clone(),
+                                    command: conflict.command.to_owned(),
+                                    reason: conflict.reason.clone(),
+                                    message: reason.clone(),
+                                });
+                                events.push(CollabEvent::ResyncRequired {
+                                    message: reason.clone(),
+                                });
+                                events.push(CollabEvent::Closed { code: 1008, reason });
+                                break;
+                            }
+                            self.refresh_live_sync_state();
                             events.push(CollabEvent::OpApplied(report));
                             if let Some(op) = incoming {
                                 events.push(CollabEvent::RemoteOp(Box::new(op)));
@@ -1016,6 +1619,9 @@ impl CollabRoomClient {
                             if code == codes::E2EE_COLLAB_UNSUPPORTED {
                                 let reason = normalize_e2ee_reason(&message);
                                 self.e2ee_revoked_message = Some(reason.clone());
+                                self.sync_state = CollabSyncState::E2eeRevoked {
+                                    message: reason.clone(),
+                                };
                                 self.closed = true;
                                 let _ = self.ws.send_close(1008, codes::E2EE_COLLAB_UNSUPPORTED);
                                 events.push(CollabEvent::ServerError {
@@ -1046,15 +1652,28 @@ impl CollabRoomClient {
                     let final_reason = if is_e2ee_policy_close(code, &reason) {
                         let normalized = normalize_e2ee_reason(&reason);
                         self.e2ee_revoked_message = Some(normalized.clone());
+                        self.sync_state = CollabSyncState::E2eeRevoked {
+                            message: normalized.clone(),
+                        };
                         normalized
                     } else if is_resync_required_close(code, &reason) {
                         let normalized = format_resync_required_message(&reason);
                         self.resync_required_message = Some(normalized.clone());
+                        self.sync_state = CollabSyncState::ResyncRequired {
+                            applied_seq: self.applied_server_seq,
+                            message: normalized.clone(),
+                        };
                         events.push(CollabEvent::ResyncRequired {
                             message: normalized.clone(),
                         });
                         normalized
                     } else {
+                        if self.sync_state.is_live() {
+                            self.sync_state = CollabSyncState::Disconnected {
+                                applied_seq: self.applied_server_seq,
+                                reason: reason.clone(),
+                            };
+                        }
                         reason
                     };
                     events.push(CollabEvent::Closed {
@@ -1101,8 +1720,8 @@ impl CollabRoomClient {
 
     /// Test-only helper to transmit an unvalidated raw op frame directly to the
     /// relay (used to prove server-side enforcement of `collab.read_only`).
-    #[cfg(test)]
-    fn send_raw_op_for_test(
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn send_raw_op_for_test(
         &mut self,
         envelope: CollabOpEnvelope<CollabOpPayload>,
     ) -> Result<(), CollabError> {
@@ -1112,11 +1731,13 @@ impl CollabRoomClient {
 
 /// Tracks received wire sequence separately from engine-committed applied
 /// sequence so unapplied remote ops never advance the durable applied cursor,
-/// while self-echoed local ops advance only once all earlier remote ops have
-/// been verified applied.
+/// while self-echoed local ops advance automatically in legacy mode or only
+/// after explicit [`CollabSessionHandle::mark_op_applied`] confirmation in
+/// reconciled mode.
 struct SeqTracker {
     received_seq: u64,
     applied_seq: u64,
+    explicit_ack_mode: bool,
     pending_self_acks: BTreeSet<u64>,
     pending_remote_seqs: BTreeSet<u64>,
 }
@@ -1126,12 +1747,22 @@ impl SeqTracker {
         Self {
             received_seq: initial_seq,
             applied_seq: initial_seq,
+            explicit_ack_mode: false,
             pending_self_acks: BTreeSet::new(),
             pending_remote_seqs: BTreeSet::new(),
         }
     }
 
+    fn reset_for_reconnect(&mut self) {
+        self.received_seq = self.applied_seq;
+        self.pending_self_acks.clear();
+        self.pending_remote_seqs.clear();
+    }
+
     fn advance_self_acks(&mut self) {
+        if self.explicit_ack_mode {
+            return;
+        }
         while self
             .pending_self_acks
             .remove(&self.applied_seq.saturating_add(1))
@@ -1156,30 +1787,267 @@ impl SeqTracker {
     }
 }
 
+struct HandleHttpContext {
+    http: CollabHttpClient,
+    project: ProjectRef,
+    board: BoardSlug,
+    ws_token: Option<Secret>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_handle_worker(
+    mut ws: WsConnection,
+    session_id_bg: String,
+    peers_bg: Arc<Mutex<BTreeMap<String, CollabPresence>>>,
+    seq_bg: Arc<Mutex<SeqTracker>>,
+    seen_bg: Arc<Mutex<BTreeSet<String>>>,
+    out_rx: Receiver<CollabWsFrame<CollabOpPayload>>,
+    in_ops_tx: Sender<CollabIncomingOp>,
+    in_echo_tx: Sender<CollabIncomingOp>,
+    events_tx_bg: Sender<CollabEvent>,
+    stop_bg: Arc<AtomicBool>,
+    e2ee_revoked_bg: Arc<AtomicBool>,
+    revoked_msg_bg: Arc<Mutex<Option<String>>>,
+    resync_required_bg: Arc<AtomicBool>,
+    resync_msg_bg: Arc<Mutex<Option<String>>>,
+) -> Result<JoinHandle<()>, CollabError> {
+    std::thread::Builder::new()
+        .name("sparksmith-collab-ws".into())
+        .spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) && !ws.is_closed() {
+                while let Ok(frame) = out_rx.try_recv() {
+                    if stop_bg.load(Ordering::Acquire)
+                        || e2ee_revoked_bg.load(Ordering::Acquire)
+                        || resync_required_bg.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    if let Ok(json) = serde_json::to_string(&frame)
+                        && ws.send_text(&json).is_err()
+                    {
+                        stop_bg.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                match ws.try_read_message() {
+                    Ok(None) => {}
+                    Ok(Some(WsMessage::Text(text))) => {
+                        let Ok(frame) =
+                            serde_json::from_str::<CollabWsFrame<CollabOpPayload>>(&text)
+                        else {
+                            continue;
+                        };
+                        match frame {
+                            CollabWsFrame::Op(envelope) => {
+                                if envelope.seq == 0 {
+                                    let reason = format_resync_required_message(
+                                        "server delivered unsequenced op (seq 0)",
+                                    );
+                                    *resync_msg_bg.lock().unwrap_or_else(PoisonError::into_inner) =
+                                        Some(reason.clone());
+                                    resync_required_bg.store(true, Ordering::Release);
+                                    stop_bg.store(true, Ordering::Release);
+                                    let _ = ws.send_close(1008, codes::COLLAB_RESYNC_REQUIRED);
+                                    let _ = events_tx_bg.send(CollabEvent::ResyncRequired {
+                                        message: reason.clone(),
+                                    });
+                                    let _ = events_tx_bg
+                                        .send(CollabEvent::Closed { code: 1008, reason });
+                                    break;
+                                }
+
+                                let removed_local = seen_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .remove(&envelope.client_op_id);
+                                let is_self_echo = envelope.actor == session_id_bg || removed_local;
+
+                                let (is_duplicate, gap_detail) = {
+                                    let mut tracker =
+                                        seq_bg.lock().unwrap_or_else(PoisonError::into_inner);
+                                    if envelope.seq <= tracker.received_seq {
+                                        (true, None)
+                                    } else if envelope.seq != tracker.received_seq.saturating_add(1)
+                                    {
+                                        (
+                                            false,
+                                            Some(format!(
+                                                "sequence gap: expected op seq {}, received seq {}",
+                                                tracker.received_seq.saturating_add(1),
+                                                envelope.seq
+                                            )),
+                                        )
+                                    } else {
+                                        if is_self_echo {
+                                            tracker.record_self_echo(envelope.seq);
+                                        } else {
+                                            tracker.record_remote_received(envelope.seq);
+                                        }
+                                        (false, None)
+                                    }
+                                };
+
+                                if let Some(detail) = gap_detail {
+                                    let reason = format_resync_required_message(&detail);
+                                    *resync_msg_bg.lock().unwrap_or_else(PoisonError::into_inner) =
+                                        Some(reason.clone());
+                                    resync_required_bg.store(true, Ordering::Release);
+                                    stop_bg.store(true, Ordering::Release);
+                                    let _ = ws.send_close(1008, codes::COLLAB_RESYNC_REQUIRED);
+                                    let _ = events_tx_bg.send(CollabEvent::ResyncRequired {
+                                        message: reason.clone(),
+                                    });
+                                    let _ = events_tx_bg
+                                        .send(CollabEvent::Closed { code: 1008, reason });
+                                    break;
+                                }
+
+                                if !is_duplicate {
+                                    let incoming = CollabIncomingOp {
+                                        seq: envelope.seq,
+                                        actor: envelope.actor.clone(),
+                                        client_op_id: envelope.client_op_id.clone(),
+                                        operation: envelope.payload.operation.clone(),
+                                        assets: envelope.payload.assets.clone(),
+                                        envelope,
+                                    };
+                                    if is_self_echo {
+                                        let _ = in_echo_tx.send(incoming);
+                                    } else {
+                                        let _ = in_ops_tx.send(incoming);
+                                    }
+                                }
+                            }
+                            CollabWsFrame::Presence(presence) => {
+                                peers_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .insert(presence.session_id.clone(), presence.clone());
+                                let _ = events_tx_bg.send(CollabEvent::PresenceUpdated(presence));
+                            }
+                            CollabWsFrame::Leave { session_id } => {
+                                peers_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .remove(&session_id);
+                                let _ = events_tx_bg.send(CollabEvent::PeerLeft { session_id });
+                            }
+                            CollabWsFrame::Error { code, message } => {
+                                if code == codes::E2EE_COLLAB_UNSUPPORTED {
+                                    let reason = normalize_e2ee_reason(&message);
+                                    *revoked_msg_bg
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner) =
+                                        Some(reason.clone());
+                                    e2ee_revoked_bg.store(true, Ordering::Release);
+                                    stop_bg.store(true, Ordering::Release);
+                                    let _ = ws.send_close(1008, codes::E2EE_COLLAB_UNSUPPORTED);
+                                    let _ = events_tx_bg.send(CollabEvent::ServerError {
+                                        code,
+                                        message: reason.clone(),
+                                    });
+                                    let _ = events_tx_bg
+                                        .send(CollabEvent::Closed { code: 1008, reason });
+                                    break;
+                                }
+                                if code == codes::COLLAB_RESYNC_REQUIRED {
+                                    let reason = format_resync_required_message(&message);
+                                    *resync_msg_bg.lock().unwrap_or_else(PoisonError::into_inner) =
+                                        Some(reason.clone());
+                                    resync_required_bg.store(true, Ordering::Release);
+                                    stop_bg.store(true, Ordering::Release);
+                                    let _ = ws.send_close(1008, codes::COLLAB_RESYNC_REQUIRED);
+                                    let _ = events_tx_bg.send(CollabEvent::ResyncRequired {
+                                        message: reason.clone(),
+                                    });
+                                    let _ = events_tx_bg.send(CollabEvent::ServerError {
+                                        code,
+                                        message: reason.clone(),
+                                    });
+                                    let _ = events_tx_bg
+                                        .send(CollabEvent::Closed { code: 1008, reason });
+                                    break;
+                                }
+                                let _ =
+                                    events_tx_bg.send(CollabEvent::ServerError { code, message });
+                            }
+                        }
+                    }
+                    Ok(Some(WsMessage::Close { code, reason })) => {
+                        let final_reason = if is_e2ee_policy_close(code, &reason) {
+                            let normalized = normalize_e2ee_reason(&reason);
+                            *revoked_msg_bg
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = Some(normalized.clone());
+                            e2ee_revoked_bg.store(true, Ordering::Release);
+                            normalized
+                        } else if is_resync_required_close(code, &reason) {
+                            let normalized = format_resync_required_message(&reason);
+                            *resync_msg_bg.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(normalized.clone());
+                            resync_required_bg.store(true, Ordering::Release);
+                            let _ = events_tx_bg.send(CollabEvent::ResyncRequired {
+                                message: normalized.clone(),
+                            });
+                            normalized
+                        } else {
+                            reason
+                        };
+                        stop_bg.store(true, Ordering::Release);
+                        let _ = events_tx_bg.send(CollabEvent::Closed {
+                            code,
+                            reason: final_reason,
+                        });
+                        break;
+                    }
+                    Ok(Some(WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Binary(_))) => {}
+                    Err(_) => {
+                        stop_bg.store(true, Ordering::Release);
+                        let _ = events_tx_bg.send(CollabEvent::Closed {
+                            code: 1006,
+                            reason: "connection lost".into(),
+                        });
+                        break;
+                    }
+                }
+            }
+            ws.close();
+        })
+        .map_err(|e| CollabError::Offline(format!("could not spawn collab worker: {e}")))
+}
+
 /// Non-blocking, thread-backed cooperative editing session handle designed for
-/// Desktop's visible UI [`Engine`] loop (C1).
+/// Desktop's visible UI [`Engine`] loop (C1–C3).
 ///
-/// Unlike an isolated clone worker, [`CollabSessionHandle`] owns only the live
-/// WebSocket transport and exposes lock-free/channel-backed [`Self::send_op`]
-/// (to forward local committed [`Operation`]s to the room) and
-/// [`Self::poll_incoming_ops`] (to drain remote peer [`Operation`]s for direct
-/// application to the visible [`Engine`]).
+/// Pairs with [`CollabReconciler`] for deterministic provisional local op
+/// reconciliation, per-user compensating undo/redo, CAS asset pre-upload and
+/// verification, and reconnect catch-up.
 ///
 /// Hosts MUST call [`Self::mark_op_applied`] only after [`Engine::apply`]
-/// succeeds and [`Self::report_apply_failed`] on any application error so the
-/// verified applied sequence cursor never advances past unapplied operations.
+/// succeeds and [`Self::report_apply_failed`] / [`Self::report_conflict`] on
+/// any application or rebase error so the verified applied sequence cursor
+/// never advances past unapplied operations.
 pub struct CollabSessionHandle {
     room_id: String,
     session_id: String,
     role: CollabRole,
     base_revision: ContentHash,
     id_lease: Option<IdLease>,
+    http_ctx: Option<HandleHttpContext>,
     next_op_seq: AtomicU64,
     seq_tracker: Arc<Mutex<SeqTracker>>,
     peers: Arc<Mutex<BTreeMap<String, CollabPresence>>>,
     seen_local_ops: Arc<Mutex<BTreeSet<String>>>,
-    out_tx: Sender<CollabWsFrame<CollabOpPayload>>,
+    uploaded_assets: Mutex<BTreeSet<ContentHash>>,
+    asset_cache: Mutex<BTreeMap<ContentHash, Vec<u8>>>,
+    out_tx: Mutex<Sender<CollabWsFrame<CollabOpPayload>>>,
+    in_ops_tx: Sender<CollabIncomingOp>,
     in_ops_rx: Mutex<Receiver<CollabIncomingOp>>,
+    in_echo_tx: Sender<CollabIncomingOp>,
+    in_echo_rx: Mutex<Receiver<CollabIncomingOp>>,
     in_events_tx: Sender<CollabEvent>,
     in_events_rx: Mutex<Receiver<CollabEvent>>,
     stop: Arc<AtomicBool>,
@@ -1230,236 +2098,25 @@ impl CollabSessionHandle {
         let resync_message = Arc::new(Mutex::new(None::<String>));
         let (out_tx, out_rx) = mpsc::channel::<CollabWsFrame<CollabOpPayload>>();
         let (in_ops_tx, in_ops_rx) = mpsc::channel::<CollabIncomingOp>();
+        let (in_echo_tx, in_echo_rx) = mpsc::channel::<CollabIncomingOp>();
         let (in_events_tx, in_events_rx) = mpsc::channel::<CollabEvent>();
 
-        let session_id_bg = reply.session_id.clone();
-        let peers_bg = Arc::clone(&peers);
-        let seq_bg = Arc::clone(&seq_tracker);
-        let seen_bg = Arc::clone(&seen_local_ops);
-        let stop_bg = Arc::clone(&stop);
-        let e2ee_revoked_bg = Arc::clone(&e2ee_revoked);
-        let revoked_msg_bg = Arc::clone(&revoked_message);
-        let resync_required_bg = Arc::clone(&resync_required);
-        let resync_msg_bg = Arc::clone(&resync_message);
-        let events_tx_bg = in_events_tx.clone();
-
-        let worker = std::thread::Builder::new()
-            .name("sparksmith-collab-ws".into())
-            .spawn(move || {
-                while !stop_bg.load(Ordering::Acquire) && !ws.is_closed() {
-                    while let Ok(frame) = out_rx.try_recv() {
-                        if stop_bg.load(Ordering::Acquire)
-                            || e2ee_revoked_bg.load(Ordering::Acquire)
-                            || resync_required_bg.load(Ordering::Acquire)
-                        {
-                            break;
-                        }
-                        if let Ok(json) = serde_json::to_string(&frame)
-                            && ws.send_text(&json).is_err()
-                        {
-                            stop_bg.store(true, Ordering::Release);
-                            break;
-                        }
-                    }
-                    if stop_bg.load(Ordering::Acquire) {
-                        break;
-                    }
-                    match ws.try_read_message() {
-                        Ok(None) => {}
-                        Ok(Some(WsMessage::Text(text))) => {
-                            let Ok(frame) =
-                                serde_json::from_str::<CollabWsFrame<CollabOpPayload>>(&text)
-                            else {
-                                continue;
-                            };
-                            match frame {
-                                CollabWsFrame::Op(envelope) => {
-                                    if envelope.seq == 0 {
-                                        let reason = format_resync_required_message(
-                                            "server delivered unsequenced op (seq 0)",
-                                        );
-                                        *resync_msg_bg
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner) =
-                                            Some(reason.clone());
-                                        resync_required_bg.store(true, Ordering::Release);
-                                        stop_bg.store(true, Ordering::Release);
-                                        let _ = ws.send_close(1008, codes::COLLAB_RESYNC_REQUIRED);
-                                        let _ = events_tx_bg.send(CollabEvent::ResyncRequired {
-                                            message: reason.clone(),
-                                        });
-                                        let _ = events_tx_bg
-                                            .send(CollabEvent::Closed { code: 1008, reason });
-                                        break;
-                                    }
-
-                                    let removed_local = seen_bg
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .remove(&envelope.client_op_id);
-                                    let is_self_echo =
-                                        envelope.actor == session_id_bg || removed_local;
-
-                                    let gap_detail = {
-                                        let mut tracker =
-                                            seq_bg.lock().unwrap_or_else(PoisonError::into_inner);
-                                        if envelope.seq <= tracker.received_seq {
-                                            None
-                                        } else if envelope.seq
-                                            != tracker.received_seq.saturating_add(1)
-                                        {
-                                            Some(format!(
-                                                "sequence gap: expected op seq {}, received seq {}",
-                                                tracker.received_seq.saturating_add(1),
-                                                envelope.seq
-                                            ))
-                                        } else {
-                                            if is_self_echo {
-                                                tracker.record_self_echo(envelope.seq);
-                                            } else {
-                                                tracker.record_remote_received(envelope.seq);
-                                            }
-                                            None
-                                        }
-                                    };
-
-                                    if let Some(detail) = gap_detail {
-                                        let reason = format_resync_required_message(&detail);
-                                        *resync_msg_bg
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner) =
-                                            Some(reason.clone());
-                                        resync_required_bg.store(true, Ordering::Release);
-                                        stop_bg.store(true, Ordering::Release);
-                                        let _ = ws.send_close(1008, codes::COLLAB_RESYNC_REQUIRED);
-                                        let _ = events_tx_bg.send(CollabEvent::ResyncRequired {
-                                            message: reason.clone(),
-                                        });
-                                        let _ = events_tx_bg
-                                            .send(CollabEvent::Closed { code: 1008, reason });
-                                        break;
-                                    }
-
-                                    let already_seen = {
-                                        let tracker =
-                                            seq_bg.lock().unwrap_or_else(PoisonError::into_inner);
-                                        !is_self_echo
-                                            && !tracker.pending_remote_seqs.contains(&envelope.seq)
-                                    };
-                                    if !is_self_echo && !already_seen {
-                                        let incoming = CollabIncomingOp {
-                                            seq: envelope.seq,
-                                            actor: envelope.actor.clone(),
-                                            client_op_id: envelope.client_op_id.clone(),
-                                            operation: envelope.payload.operation.clone(),
-                                            assets: envelope.payload.assets.clone(),
-                                            envelope,
-                                        };
-                                        let _ = in_ops_tx.send(incoming);
-                                    }
-                                }
-                                CollabWsFrame::Presence(presence) => {
-                                    peers_bg
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .insert(presence.session_id.clone(), presence.clone());
-                                    let _ =
-                                        events_tx_bg.send(CollabEvent::PresenceUpdated(presence));
-                                }
-                                CollabWsFrame::Leave { session_id } => {
-                                    peers_bg
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .remove(&session_id);
-                                    let _ = events_tx_bg.send(CollabEvent::PeerLeft { session_id });
-                                }
-                                CollabWsFrame::Error { code, message } => {
-                                    if code == codes::E2EE_COLLAB_UNSUPPORTED {
-                                        let reason = normalize_e2ee_reason(&message);
-                                        *revoked_msg_bg
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner) =
-                                            Some(reason.clone());
-                                        e2ee_revoked_bg.store(true, Ordering::Release);
-                                        stop_bg.store(true, Ordering::Release);
-                                        let _ = ws.send_close(1008, codes::E2EE_COLLAB_UNSUPPORTED);
-                                        let _ = events_tx_bg.send(CollabEvent::ServerError {
-                                            code,
-                                            message: reason.clone(),
-                                        });
-                                        let _ = events_tx_bg
-                                            .send(CollabEvent::Closed { code: 1008, reason });
-                                        break;
-                                    }
-                                    if code == codes::COLLAB_RESYNC_REQUIRED {
-                                        let reason = format_resync_required_message(&message);
-                                        *resync_msg_bg
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner) =
-                                            Some(reason.clone());
-                                        resync_required_bg.store(true, Ordering::Release);
-                                        stop_bg.store(true, Ordering::Release);
-                                        let _ = ws.send_close(1008, codes::COLLAB_RESYNC_REQUIRED);
-                                        let _ = events_tx_bg.send(CollabEvent::ResyncRequired {
-                                            message: reason.clone(),
-                                        });
-                                        let _ = events_tx_bg.send(CollabEvent::ServerError {
-                                            code,
-                                            message: reason.clone(),
-                                        });
-                                        let _ = events_tx_bg
-                                            .send(CollabEvent::Closed { code: 1008, reason });
-                                        break;
-                                    }
-                                    let _ = events_tx_bg
-                                        .send(CollabEvent::ServerError { code, message });
-                                }
-                            }
-                        }
-                        Ok(Some(WsMessage::Close { code, reason })) => {
-                            let final_reason = if is_e2ee_policy_close(code, &reason) {
-                                let normalized = normalize_e2ee_reason(&reason);
-                                *revoked_msg_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner) =
-                                    Some(normalized.clone());
-                                e2ee_revoked_bg.store(true, Ordering::Release);
-                                normalized
-                            } else if is_resync_required_close(code, &reason) {
-                                let normalized = format_resync_required_message(&reason);
-                                *resync_msg_bg.lock().unwrap_or_else(PoisonError::into_inner) =
-                                    Some(normalized.clone());
-                                resync_required_bg.store(true, Ordering::Release);
-                                let _ = events_tx_bg.send(CollabEvent::ResyncRequired {
-                                    message: normalized.clone(),
-                                });
-                                normalized
-                            } else {
-                                reason
-                            };
-                            stop_bg.store(true, Ordering::Release);
-                            let _ = events_tx_bg.send(CollabEvent::Closed {
-                                code,
-                                reason: final_reason,
-                            });
-                            break;
-                        }
-                        Ok(Some(
-                            WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Binary(_),
-                        )) => {}
-                        Err(_) => {
-                            stop_bg.store(true, Ordering::Release);
-                            let _ = events_tx_bg.send(CollabEvent::Closed {
-                                code: 1006,
-                                reason: "connection lost".into(),
-                            });
-                            break;
-                        }
-                    }
-                }
-                ws.close();
-            })
-            .map_err(|e| CollabError::Offline(format!("could not spawn collab worker: {e}")))?;
+        let worker = spawn_handle_worker(
+            ws,
+            reply.session_id.clone(),
+            Arc::clone(&peers),
+            Arc::clone(&seq_tracker),
+            Arc::clone(&seen_local_ops),
+            out_rx,
+            in_ops_tx.clone(),
+            in_echo_tx.clone(),
+            in_events_tx.clone(),
+            Arc::clone(&stop),
+            Arc::clone(&e2ee_revoked),
+            Arc::clone(&revoked_message),
+            Arc::clone(&resync_required),
+            Arc::clone(&resync_message),
+        )?;
 
         Ok(Self {
             room_id: reply.room_id,
@@ -1467,12 +2124,23 @@ impl CollabSessionHandle {
             role: reply.role,
             base_revision: reply.base_revision,
             id_lease: reply.id_lease,
+            http_ctx: Some(HandleHttpContext {
+                http,
+                project,
+                board,
+                ws_token,
+            }),
             next_op_seq: AtomicU64::new(1),
             seq_tracker,
             peers,
             seen_local_ops,
-            out_tx,
+            uploaded_assets: Mutex::new(BTreeSet::new()),
+            asset_cache: Mutex::new(BTreeMap::new()),
+            out_tx: Mutex::new(out_tx),
+            in_ops_tx,
             in_ops_rx: Mutex::new(in_ops_rx),
+            in_echo_tx,
+            in_echo_rx: Mutex::new(in_echo_rx),
             in_events_tx,
             in_events_rx: Mutex::new(in_events_rx),
             stop,
@@ -1501,6 +2169,7 @@ impl CollabSessionHandle {
     ) {
         let (out_tx, out_rx) = mpsc::channel();
         let (in_ops_tx, in_ops_rx) = mpsc::channel();
+        let (in_echo_tx, in_echo_rx) = mpsc::channel();
         let (in_events_tx, in_events_rx) = mpsc::channel();
         let handle = Self {
             room_id: room_id.into(),
@@ -1508,12 +2177,18 @@ impl CollabSessionHandle {
             role,
             base_revision,
             id_lease: None,
+            http_ctx: None,
             next_op_seq: AtomicU64::new(1),
             seq_tracker: Arc::new(Mutex::new(SeqTracker::new(initial_seq))),
             peers: Arc::new(Mutex::new(BTreeMap::new())),
             seen_local_ops: Arc::new(Mutex::new(BTreeSet::new())),
-            out_tx,
+            uploaded_assets: Mutex::new(BTreeSet::new()),
+            asset_cache: Mutex::new(BTreeMap::new()),
+            out_tx: Mutex::new(out_tx),
+            in_ops_tx: in_ops_tx.clone(),
             in_ops_rx: Mutex::new(in_ops_rx),
+            in_echo_tx,
+            in_echo_rx: Mutex::new(in_echo_rx),
             in_events_tx: in_events_tx.clone(),
             in_events_rx: Mutex::new(in_events_rx),
             stop: Arc::new(AtomicBool::new(false)),
@@ -1524,6 +2199,16 @@ impl CollabSessionHandle {
             worker: None,
         };
         (handle, in_ops_tx, in_events_tx, out_rx)
+    }
+
+    /// Require explicit [`Self::mark_op_applied`] confirmation before advancing
+    /// `applied_server_seq` even for self-echoed local operations (used when
+    /// paired with [`CollabReconciler`]).
+    pub fn enable_explicit_ack_mode(&self) {
+        self.seq_tracker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .explicit_ack_mode = true;
     }
 
     pub fn room_id(&self) -> &str {
@@ -1571,7 +2256,7 @@ impl CollabSessionHandle {
             .received_seq
     }
 
-    /// Confirm that the host [`Engine`] successfully applied remote op `seq`,
+    /// Confirm that the host [`Engine`] successfully applied op `seq`,
     /// advancing [`Self::applied_server_seq`] only on strict monotonic
     /// continuity (`seq == applied_server_seq + 1`).
     pub fn mark_op_applied(&self, seq: u64) -> Result<(), CollabError> {
@@ -1598,6 +2283,7 @@ impl CollabSessionHandle {
                     ))
                 } else {
                     tracker.pending_remote_seqs.remove(&seq);
+                    tracker.pending_self_acks.remove(&seq);
                     tracker.applied_seq = seq;
                     tracker.received_seq = tracker.received_seq.max(seq);
                     tracker.advance_self_acks();
@@ -1619,6 +2305,42 @@ impl CollabSessionHandle {
     pub fn report_apply_failed(&self, seq: u64, err: impl Into<String>) -> String {
         let detail = err.into();
         self.halt_for_resync(&format!("failed to apply remote op seq {seq}: {detail}"))
+    }
+
+    /// Report an unresolvable reconciliation conflict: halts outbound ops and
+    /// the WebSocket worker fail-closed, emits both [`CollabEvent::Conflict`]
+    /// and [`CollabEvent::ResyncRequired`], and returns the actionable banner.
+    pub fn report_conflict(
+        &self,
+        failed_seq: Option<u64>,
+        failed_op_id: impl Into<String>,
+        command: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> String {
+        let failed_op_id = failed_op_id.into();
+        let command = command.into();
+        let reason = reason.into();
+        let detail = match failed_seq {
+            Some(seq) => format!("conflict at seq {seq} ({command}): {reason}"),
+            None => format!("conflict ({command}): {reason}"),
+        };
+        let message = format_resync_required_message(&detail);
+        *self
+            .resync_message
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(message.clone());
+        self.resync_required.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        let _ = self.in_events_tx.send(CollabEvent::Conflict {
+            failed_op_id,
+            command,
+            reason,
+            message: message.clone(),
+        });
+        let _ = self.in_events_tx.send(CollabEvent::ResyncRequired {
+            message: message.clone(),
+        });
+        message
     }
 
     fn halt_for_resync(&self, detail: &str) -> String {
@@ -1689,6 +2411,90 @@ impl CollabSessionHandle {
             .clone()
     }
 
+    /// Pre-upload any referenced CAS assets (`Route::BoardCollabAssetPut`)
+    /// before broadcasting an asset-bearing op, skipping hashes already
+    /// verified in this session.
+    pub fn upload_assets_if_needed(
+        &self,
+        assets: &[(ContentHash, Vec<u8>)],
+    ) -> Result<Vec<ContentHash>, CollabError> {
+        if assets.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_outbound_allowed()?;
+        if !self.role.can_edit() {
+            return Err(CollabError::ReadOnly {
+                message: "Viewers cannot upload assets to a cooperative editing room.".into(),
+            });
+        }
+        let mut hashes = Vec::with_capacity(assets.len());
+        for (hash, bytes) in assets {
+            let actual = bytes_hash(bytes);
+            if actual != *hash {
+                return Err(CollabError::Integrity(format!(
+                    "asset SHA-256 mismatch before upload (expected {hash}, got {actual})"
+                )));
+            }
+            let already_uploaded = self
+                .uploaded_assets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(hash);
+            if !already_uploaded {
+                if let Some(ctx) = &self.http_ctx {
+                    let receipt = ctx
+                        .http
+                        .upload_board_asset(&ctx.project, &ctx.board, bytes)?;
+                    if receipt.sha256 != *hash {
+                        return Err(CollabError::Integrity(format!(
+                            "uploaded asset hash mismatch (expected {hash}, server returned {})",
+                            receipt.sha256
+                        )));
+                    }
+                }
+                self.uploaded_assets
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(*hash);
+            }
+            self.asset_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(*hash)
+                .or_insert_with(|| bytes.clone());
+            hashes.push(*hash);
+        }
+        Ok(hashes)
+    }
+
+    /// Download and SHA-256 verify a referenced CAS binary asset
+    /// (`Route::BoardCollabAssetGet`), using the session cache if already
+    /// verified.
+    pub fn download_and_verify_asset(&self, sha256: ContentHash) -> Result<Vec<u8>, CollabError> {
+        if let Some(cached) = self
+            .asset_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&sha256)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let Some(ctx) = &self.http_ctx else {
+            return Err(CollabError::NotFound {
+                message: format!("CAS asset {sha256} is unavailable without an HTTP relay"),
+            });
+        };
+        let bytes = ctx
+            .http
+            .download_board_asset(&ctx.project, &ctx.board, sha256)?;
+        self.asset_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(sha256, bytes.clone());
+        Ok(bytes)
+    }
+
     /// Forward a locally committed [`Operation`] from the visible [`Engine`]
     /// to the cooperative editing room as a [`CollabWsFrame::Op`].
     pub fn send_op(
@@ -1705,10 +2511,6 @@ impl CollabSessionHandle {
         }
         let n = self.next_op_seq.fetch_add(1, Ordering::Relaxed);
         let client_op_id = format!("{}-{n}", self.session_id);
-        self.seen_local_ops
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(client_op_id.clone());
         let envelope = CollabOpEnvelope {
             room_id: self.room_id.clone(),
             seq: 0,
@@ -1725,10 +2527,31 @@ impl CollabSessionHandle {
             e2ee_epoch: None,
             ciphertext_b64: None,
         };
-        self.out_tx
-            .send(CollabWsFrame::Op(envelope))
-            .map_err(|_| CollabError::Offline("collab WebSocket worker stopped".into()))?;
+        self.send_op_envelope(envelope)?;
         Ok(client_op_id)
+    }
+
+    /// Transmit a pre-constructed [`CollabOpEnvelope`] (built by
+    /// [`CollabReconciler`]) verbatim over the live WebSocket stream.
+    pub fn send_op_envelope(
+        &self,
+        envelope: CollabOpEnvelope<CollabOpPayload>,
+    ) -> Result<(), CollabError> {
+        self.ensure_outbound_allowed()?;
+        if !self.role.can_edit() {
+            return Err(CollabError::ReadOnly {
+                message: "Viewers cannot submit editing operations.".into(),
+            });
+        }
+        self.seen_local_ops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(envelope.client_op_id.clone());
+        self.out_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(CollabWsFrame::Op(envelope))
+            .map_err(|_| CollabError::Offline("collab WebSocket worker stopped".into()))
     }
 
     /// Broadcast this client's live presence (cursor, selection, workspace).
@@ -1737,8 +2560,111 @@ impl CollabSessionHandle {
         presence.session_id = self.session_id.clone();
         presence.role = self.role;
         self.out_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .send(CollabWsFrame::Presence(presence))
             .map_err(|_| CollabError::Offline("collab WebSocket worker stopped".into()))
+    }
+
+    /// Close the live WebSocket transport temporarily without marking
+    /// `resync_required`, allowing subsequent reconnect via
+    /// [`Self::reconnect_with_pending`].
+    pub fn close_transport(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    /// Re-open the WebSocket connection at `after_seq = applied_server_seq`,
+    /// verify Hub E2EE policy fail-closed, and re-enqueue every unconfirmed
+    /// provisional op envelope (deduplicated by `client_op_id` on the relay).
+    pub fn reconnect_with_pending(
+        &mut self,
+        pending: &[CollabOpEnvelope<CollabOpPayload>],
+    ) -> Result<(), CollabError> {
+        if self.e2ee_revoked.load(Ordering::Acquire) {
+            let message = self
+                .revoked_message
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .unwrap_or_else(|| E2EE_COLLAB_UNSUPPORTED_MESSAGE.to_owned());
+            return Err(CollabError::E2eeUnsupported { message });
+        }
+        if self.resync_required.load(Ordering::Acquire) {
+            let message = self
+                .resync_required_message()
+                .unwrap_or_else(|| COLLAB_RESYNC_REQUIRED_MESSAGE.to_owned());
+            return Err(CollabError::ResyncRequired { message });
+        }
+        if let Some(ctx) = &self.http_ctx {
+            ctx.http.ensure_collab_allowed(&ctx.project)?;
+        } else {
+            return Err(CollabError::Offline(
+                "cannot reconnect a channel-only test handle".into(),
+            ));
+        }
+
+        self.close_transport();
+
+        let after_seq = {
+            let mut tracker = self
+                .seq_tracker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tracker.reset_for_reconnect();
+            tracker.applied_seq
+        };
+
+        let Some(ctx) = &self.http_ctx else {
+            return Err(CollabError::Offline(
+                "cannot reconnect a channel-only test handle".into(),
+            ));
+        };
+        let mut ws = match ctx.http.connect_ws(
+            &ctx.project,
+            &ctx.board,
+            &self.room_id,
+            &self.session_id,
+            after_seq,
+            ctx.ws_token.as_ref(),
+        ) {
+            Ok(ws) => ws,
+            Err(CollabError::ResyncRequired { message }) => {
+                let banner = self.halt_for_resync(&message);
+                return Err(CollabError::ResyncRequired { message: banner });
+            }
+            Err(err) => return Err(err),
+        };
+        let _ = ws.set_read_timeout(Some(Duration::from_millis(20)));
+
+        let (new_out_tx, new_out_rx) = mpsc::channel::<CollabWsFrame<CollabOpPayload>>();
+        *self.out_tx.lock().unwrap_or_else(PoisonError::into_inner) = new_out_tx;
+        self.stop.store(false, Ordering::Release);
+
+        let worker = spawn_handle_worker(
+            ws,
+            self.session_id.clone(),
+            Arc::clone(&self.peers),
+            Arc::clone(&self.seq_tracker),
+            Arc::clone(&self.seen_local_ops),
+            new_out_rx,
+            self.in_ops_tx.clone(),
+            self.in_echo_tx.clone(),
+            self.in_events_tx.clone(),
+            Arc::clone(&self.stop),
+            Arc::clone(&self.e2ee_revoked),
+            Arc::clone(&self.revoked_message),
+            Arc::clone(&self.resync_required),
+            Arc::clone(&self.resync_message),
+        )?;
+        self.worker = Some(worker);
+
+        for env in pending {
+            self.send_op_envelope(env.clone())?;
+        }
+        Ok(())
     }
 
     /// Non-blocking drain of all incoming remote peer operations ready to apply
@@ -1752,6 +2678,22 @@ impl CollabSessionHandle {
         while let Ok(op) = rx.try_recv() {
             ops.push(op);
         }
+        ops
+    }
+
+    /// Non-blocking drain of the complete authoritative server op stream
+    /// (both remote peer operations AND echoed local operations), sorted by
+    /// strict monotonic `server_seq` for [`CollabReconciler`].
+    pub fn poll_reconcile_stream(&self) -> Vec<CollabIncomingOp> {
+        let mut ops = self.poll_incoming_ops();
+        let echo_rx = self
+            .in_echo_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while let Ok(echo) = echo_rx.try_recv() {
+            ops.push(echo);
+        }
+        ops.sort_by_key(|op| op.seq);
         ops
     }
 
@@ -1784,6 +2726,654 @@ impl Drop for CollabSessionHandle {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+/// Single authoritative engine reconciler shared by Desktop (`project_sync.rs`)
+/// and headless/test clients (Pillar 1B C3).
+///
+/// Maintains:
+/// - confirmed server state anchored at `applied_server_seq`
+/// - explicit [`ProvisionalOp`] queue for optimistic local edits
+/// - deterministic rollback + server-order apply + provisional rebase onto the
+///   host's visible [`Engine`]
+/// - per-user compensating undo/redo (preserving concurrent peer edits)
+/// - CAS asset extraction, pre-upload, and incoming SHA-256 verification
+/// - strict read-only viewer enforcement and explicit non-synced fault states
+///   (`Conflict` / `ResyncRequired` / `E2eeRevoked`).
+pub struct CollabReconciler {
+    session: CollabSession,
+    applied_server_seq: u64,
+    provisional: VecDeque<ProvisionalOp>,
+    sync_state: CollabSyncState,
+    last_synced_engine_revision: u64,
+}
+
+impl CollabReconciler {
+    /// Anchor a fresh reconciler to a connected [`CollabSessionHandle`] and the
+    /// host's visible [`Engine`], enabling explicit ack mode on `handle`.
+    pub fn from_handle(handle: &CollabSessionHandle, visible_engine: &Engine) -> Self {
+        handle.enable_explicit_ack_mode();
+        let initial_seq = handle.applied_server_seq();
+        let session = CollabSession::new(
+            handle.room_id(),
+            handle.session_id(),
+            handle.role(),
+            handle.base_revision(),
+            initial_seq,
+            handle.id_lease(),
+            visible_engine.fork(),
+        );
+        Self {
+            session,
+            applied_server_seq: initial_seq,
+            provisional: VecDeque::new(),
+            sync_state: CollabSyncState::Synced {
+                applied_seq: initial_seq,
+            },
+            last_synced_engine_revision: visible_engine.revision(),
+        }
+    }
+
+    pub fn role(&self) -> CollabRole {
+        self.session.role()
+    }
+
+    pub fn applied_server_seq(&self) -> u64 {
+        self.applied_server_seq
+    }
+
+    pub fn provisional_ops(&self) -> &VecDeque<ProvisionalOp> {
+        &self.provisional
+    }
+
+    pub fn provisional_count(&self) -> usize {
+        self.provisional.len()
+    }
+
+    pub fn sync_state(&self) -> &CollabSyncState {
+        &self.sync_state
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.sync_state.is_live() && self.session.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.sync_state.is_live() && self.session.can_redo()
+    }
+
+    pub fn undo_title(&self) -> Option<&'static str> {
+        self.session.undo_title()
+    }
+
+    pub fn redo_title(&self) -> Option<&'static str> {
+        self.session.redo_title()
+    }
+
+    pub fn last_synced_engine_revision(&self) -> u64 {
+        self.last_synced_engine_revision
+    }
+
+    pub fn session(&self) -> &CollabSession {
+        &self.session
+    }
+
+    pub fn pending_envelopes(&self) -> Vec<CollabOpEnvelope<CollabOpPayload>> {
+        self.session.pending_envelopes()
+    }
+
+    /// Snapshot of the current authoritative + rebased view document.
+    pub fn view_snapshot(&self) -> EditorFile {
+        self.session.engine().to_file()
+    }
+
+    /// Restore `visible_engine` to the reconciler's authoritative view (e.g.
+    /// when a read-only viewer triggers a local edit shortcut).
+    pub fn enforce_view_on_engine(
+        &mut self,
+        visible_engine: &mut Engine,
+    ) -> Result<(), CollabError> {
+        let target = self.session.engine().to_file();
+        visible_engine
+            .replace_document(target)
+            .map_err(map_core_error)?;
+        self.last_synced_engine_revision = visible_engine.revision();
+        Ok(())
+    }
+
+    fn ensure_can_edit_live(&self) -> Result<(), CollabError> {
+        match &self.sync_state {
+            CollabSyncState::E2eeRevoked { message } => Err(CollabError::E2eeUnsupported {
+                message: message.clone(),
+            }),
+            CollabSyncState::Conflict { message, .. } => Err(CollabError::Conflict {
+                message: message.clone(),
+            }),
+            CollabSyncState::ResyncRequired { message, .. } => Err(CollabError::ResyncRequired {
+                message: message.clone(),
+            }),
+            CollabSyncState::Disconnected { reason, .. } => {
+                Err(CollabError::Offline(reason.clone()))
+            }
+            CollabSyncState::Synced { .. } | CollabSyncState::Provisional { .. } => {
+                if !self.session.role().can_edit() {
+                    Err(CollabError::ReadOnly {
+                        message: "Viewers have read-only access in this Co-op Room.".into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn ensure_can_queue_local(&self) -> Result<(), CollabError> {
+        match &self.sync_state {
+            CollabSyncState::E2eeRevoked { message } => Err(CollabError::E2eeUnsupported {
+                message: message.clone(),
+            }),
+            CollabSyncState::Conflict { message, .. } => Err(CollabError::Conflict {
+                message: message.clone(),
+            }),
+            CollabSyncState::ResyncRequired { message, .. } => Err(CollabError::ResyncRequired {
+                message: message.clone(),
+            }),
+            CollabSyncState::Synced { .. }
+            | CollabSyncState::Provisional { .. }
+            | CollabSyncState::Disconnected { .. } => {
+                if !self.session.role().can_edit() {
+                    Err(CollabError::ReadOnly {
+                        message: "Viewers have read-only access in this Co-op Room.".into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn refresh_live_state(&mut self) {
+        if self.sync_state.needs_resync()
+            || matches!(self.sync_state, CollabSyncState::E2eeRevoked { .. })
+        {
+            return;
+        }
+        if self.provisional.is_empty() {
+            self.sync_state = CollabSyncState::Synced {
+                applied_seq: self.applied_server_seq,
+            };
+        } else {
+            self.sync_state = CollabSyncState::Provisional {
+                applied_seq: self.applied_server_seq,
+                pending: self.provisional.len(),
+            };
+        }
+    }
+
+    /// Mark the transport temporarily disconnected while preserving the
+    /// provisional queue and `applied_server_seq` for reconnect reconciliation.
+    pub fn mark_disconnected(&mut self, reason: impl Into<String>) {
+        if self.sync_state.is_live() {
+            self.sync_state = CollabSyncState::Disconnected {
+                applied_seq: self.applied_server_seq,
+                reason: reason.into(),
+            };
+        }
+    }
+
+    /// Mark the reconciler back online after [`CollabSessionHandle::reconnect_with_pending`].
+    pub fn mark_reconnected(&mut self) {
+        if matches!(self.sync_state, CollabSyncState::Disconnected { .. }) {
+            self.sync_state = if self.provisional.is_empty() {
+                CollabSyncState::Synced {
+                    applied_seq: self.applied_server_seq,
+                }
+            } else {
+                CollabSyncState::Provisional {
+                    applied_seq: self.applied_server_seq,
+                    pending: self.provisional.len(),
+                }
+            };
+        }
+    }
+
+    /// Single authoritative local edit path: enforces role & session state,
+    /// extracts and pre-uploads any CAS binary assets, applies `operation` to
+    /// the session + visible [`Engine`] with exact leased IDs, queues the
+    /// [`ProvisionalOp`], and broadcasts over `handle`.
+    pub fn apply_local_and_broadcast(
+        &mut self,
+        handle: &CollabSessionHandle,
+        visible_engine: &mut Engine,
+        operation: Operation,
+        extra_blobs: &[&[u8]],
+        now_unix: u64,
+        evaluators: Evaluators<'_>,
+    ) -> Result<Outcome, CollabError> {
+        self.ensure_can_edit_live()?;
+        if !role_allows_operation(self.session.role(), &operation) {
+            return Err(CollabError::ReadOnly {
+                message: "Viewers have read-only access in this Co-op Room.".into(),
+            });
+        }
+        let mut assets = extract_operation_assets(&operation, self.session.project())?;
+        for blob in extra_blobs {
+            let hash = bytes_hash(blob);
+            if !assets.iter().any(|(h, _)| *h == hash) {
+                assets.push((hash, (*blob).to_vec()));
+            }
+        }
+        let uploaded_hashes = handle.upload_assets_if_needed(&assets)?;
+
+        let pre_snapshot = self.session.engine().to_file();
+        let base_seq = self.applied_server_seq;
+        let applied = self
+            .session
+            .apply_local_hosted(operation, uploaded_hashes, now_unix, evaluators)
+            .map_err(map_core_error)?;
+
+        let next_file = self.session.engine().to_file();
+        visible_engine
+            .replace_document(next_file)
+            .map_err(map_core_error)?;
+        self.last_synced_engine_revision = visible_engine.revision();
+
+        if let Some(envelope) = applied.broadcast {
+            self.provisional.push_back(ProvisionalOp {
+                op_id: envelope.client_op_id.clone(),
+                op: envelope.payload.operation.clone(),
+                id_lease: envelope.payload.id_lease,
+                assets: envelope.payload.assets.clone(),
+                published_drafts: envelope.payload.published_drafts.clone(),
+                pre_snapshot,
+                base_seq,
+                sent_at: envelope.sent_at,
+            });
+            self.refresh_live_state();
+            if let Err(err) = handle.send_op_envelope(envelope) {
+                match &err {
+                    CollabError::E2eeUnsupported { message } => {
+                        self.sync_state = CollabSyncState::E2eeRevoked {
+                            message: message.clone(),
+                        };
+                    }
+                    CollabError::ResyncRequired { message } => {
+                        self.sync_state = CollabSyncState::ResyncRequired {
+                            applied_seq: self.applied_server_seq,
+                            message: message.clone(),
+                        };
+                    }
+                    CollabError::Offline(why) => {
+                        self.mark_disconnected(why.clone());
+                    }
+                    _ => {}
+                }
+                return Err(err);
+            }
+        }
+        Ok(applied.outcome)
+    }
+
+    /// Queue a provisional local edit while temporarily disconnected (to be
+    /// flushed and reconciled when [`CollabSessionHandle::reconnect_with_pending`]
+    /// succeeds). Refuses viewers, conflicts, resync-required, and E2EE rooms.
+    pub fn apply_local_disconnected(
+        &mut self,
+        visible_engine: &mut Engine,
+        operation: Operation,
+        assets: Vec<ContentHash>,
+        now_unix: u64,
+        evaluators: Evaluators<'_>,
+    ) -> Result<Outcome, CollabError> {
+        self.ensure_can_queue_local()?;
+        let pre_snapshot = self.session.engine().to_file();
+        let base_seq = self.applied_server_seq;
+        let applied = self
+            .session
+            .apply_local_hosted(operation, assets, now_unix, evaluators)
+            .map_err(map_core_error)?;
+        let next_file = self.session.engine().to_file();
+        visible_engine
+            .replace_document(next_file)
+            .map_err(map_core_error)?;
+        self.last_synced_engine_revision = visible_engine.revision();
+
+        if let Some(envelope) = applied.broadcast {
+            self.provisional.push_back(ProvisionalOp {
+                op_id: envelope.client_op_id,
+                op: envelope.payload.operation,
+                id_lease: envelope.payload.id_lease,
+                assets: envelope.payload.assets,
+                published_drafts: envelope.payload.published_drafts,
+                pre_snapshot,
+                base_seq,
+                sent_at: envelope.sent_at,
+            });
+        }
+        Ok(applied.outcome)
+    }
+
+    /// Route an automated or AI batch of operations through the exact same
+    /// authoritative [`Self::apply_local_and_broadcast`] engine path.
+    pub fn apply_automated_batch(
+        &mut self,
+        handle: &CollabSessionHandle,
+        visible_engine: &mut Engine,
+        operations: Vec<Operation>,
+        now_unix: u64,
+        evaluators: Evaluators<'_>,
+    ) -> Result<Vec<Outcome>, CollabError> {
+        self.ensure_can_edit_live()?;
+        let mut outcomes = Vec::with_capacity(operations.len());
+        for op in operations {
+            outcomes.push(self.apply_local_and_broadcast(
+                handle,
+                visible_engine,
+                op,
+                &[],
+                now_unix,
+                evaluators,
+            )?);
+        }
+        Ok(outcomes)
+    }
+
+    /// Per-user compensating undo routed through the authoritative `Engine`
+    /// path: applies inverse domain commands and broadcasts them without
+    /// clobbering concurrent edits from peers.
+    pub fn undo_local_and_broadcast(
+        &mut self,
+        handle: &CollabSessionHandle,
+        visible_engine: &mut Engine,
+        now_unix: u64,
+        evaluators: Evaluators<'_>,
+    ) -> Result<usize, CollabError> {
+        self.ensure_can_edit_live()?;
+        let pre_snapshot = self.session.engine().to_file();
+        let base_seq = self.applied_server_seq;
+        let envelopes = self
+            .session
+            .undo_local_hosted(now_unix, evaluators)
+            .map_err(map_core_error)?;
+        let count = envelopes.len();
+        let next_file = self.session.engine().to_file();
+        visible_engine
+            .replace_document(next_file)
+            .map_err(map_core_error)?;
+        self.last_synced_engine_revision = visible_engine.revision();
+
+        for env in envelopes {
+            self.provisional.push_back(ProvisionalOp {
+                op_id: env.client_op_id.clone(),
+                op: env.payload.operation.clone(),
+                id_lease: env.payload.id_lease,
+                assets: env.payload.assets.clone(),
+                published_drafts: env.payload.published_drafts.clone(),
+                pre_snapshot: pre_snapshot.clone(),
+                base_seq,
+                sent_at: env.sent_at,
+            });
+            handle.send_op_envelope(env)?;
+        }
+        self.refresh_live_state();
+        Ok(count)
+    }
+
+    /// Per-user compensating redo routed through the authoritative `Engine`
+    /// path.
+    pub fn redo_local_and_broadcast(
+        &mut self,
+        handle: &CollabSessionHandle,
+        visible_engine: &mut Engine,
+        now_unix: u64,
+        evaluators: Evaluators<'_>,
+    ) -> Result<usize, CollabError> {
+        self.ensure_can_edit_live()?;
+        let pre_snapshot = self.session.engine().to_file();
+        let base_seq = self.applied_server_seq;
+        let envelopes = self
+            .session
+            .redo_local_hosted(now_unix, evaluators)
+            .map_err(map_core_error)?;
+        let count = envelopes.len();
+        let next_file = self.session.engine().to_file();
+        visible_engine
+            .replace_document(next_file)
+            .map_err(map_core_error)?;
+        self.last_synced_engine_revision = visible_engine.revision();
+
+        for env in envelopes {
+            self.provisional.push_back(ProvisionalOp {
+                op_id: env.client_op_id.clone(),
+                op: env.payload.operation.clone(),
+                id_lease: env.payload.id_lease,
+                assets: env.payload.assets.clone(),
+                published_drafts: env.payload.published_drafts.clone(),
+                pre_snapshot: pre_snapshot.clone(),
+                base_seq,
+                sent_at: env.sent_at,
+            });
+            handle.send_op_envelope(env)?;
+        }
+        self.refresh_live_state();
+        Ok(count)
+    }
+
+    /// Drain and deterministically reconcile all incoming server-ordered ops
+    /// (both remote peer ops and local echoes) against `visible_engine`.
+    ///
+    /// Guarantees:
+    /// - Strict monotonic `server_seq` (`seq == applied_server_seq + 1`); any
+    ///   gap halts fail-closed without mutating `visible_engine`.
+    /// - Incoming asset-bearing remote ops verify every referenced CAS blob
+    ///   before application.
+    /// - Provisional local edits cleanly rollback to last confirmed server
+    ///   base, apply authoritative remote ops, and replay remaining pending
+    ///   provisional ops.
+    /// - Echoes of our own committed ops (`op_id` match) drain the provisional
+    ///   queue cleanly without double-applying.
+    /// - Any remote apply error or unresolvable provisional rebase failure
+    ///   transitions to [`CollabSyncState::Conflict`] and halts outbound ops
+    ///   fail-closed — NEVER silently presenting as synchronized.
+    pub fn poll_and_reconcile(
+        &mut self,
+        handle: &CollabSessionHandle,
+        visible_engine: &mut Engine,
+        evaluators: Evaluators<'_>,
+    ) -> ReconcileOutcome {
+        let stream = handle.poll_reconcile_stream();
+        self.reconcile_stream(handle, visible_engine, stream, evaluators)
+    }
+
+    /// Reconcile an explicit ordered batch of [`CollabIncomingOp`] frames.
+    pub fn reconcile_stream(
+        &mut self,
+        handle: &CollabSessionHandle,
+        visible_engine: &mut Engine,
+        mut ops: Vec<CollabIncomingOp>,
+        evaluators: Evaluators<'_>,
+    ) -> ReconcileOutcome {
+        let mut out = ReconcileOutcome {
+            applied_server_seq: self.applied_server_seq,
+            ..Default::default()
+        };
+        if self.sync_state.needs_resync()
+            || matches!(self.sync_state, CollabSyncState::E2eeRevoked { .. })
+        {
+            out.resync_banner = self.sync_state.banner_message().map(str::to_owned);
+            return out;
+        }
+        ops.sort_by_key(|op| op.seq);
+
+        for incoming in ops {
+            let seq = incoming.seq;
+            if seq == 0 {
+                let banner = handle.halt_for_resync("server delivered unsequenced op (seq 0)");
+                self.sync_state = CollabSyncState::ResyncRequired {
+                    applied_seq: self.applied_server_seq,
+                    message: banner.clone(),
+                };
+                out.resync_banner = Some(banner);
+                break;
+            }
+            if seq <= self.applied_server_seq {
+                continue;
+            }
+            let expected = self.applied_server_seq.saturating_add(1);
+            if seq != expected {
+                let detail =
+                    format!("sequence gap: expected op seq {expected}, received seq {seq}");
+                let banner = handle.report_apply_failed(seq, &detail);
+                self.sync_state = CollabSyncState::ResyncRequired {
+                    applied_seq: self.applied_server_seq,
+                    message: banner.clone(),
+                };
+                out.resync_banner = Some(banner);
+                break;
+            }
+
+            let is_remote = incoming.actor != self.session.session_id();
+            if is_remote && !incoming.assets.is_empty() {
+                let mut missing_err: Option<String> = None;
+                for &hash in &incoming.assets {
+                    if let Err(err) = handle.download_and_verify_asset(hash) {
+                        missing_err = Some(format!(
+                            "missing or corrupted CAS asset {hash} for op seq {seq}: {err}"
+                        ));
+                        break;
+                    }
+                }
+                if let Some(detail) = missing_err {
+                    let banner = handle.report_apply_failed(seq, detail);
+                    self.sync_state = CollabSyncState::ResyncRequired {
+                        applied_seq: self.applied_server_seq,
+                        message: banner.clone(),
+                    };
+                    out.resync_banner = Some(banner);
+                    break;
+                }
+            }
+
+            let op_id = incoming.client_op_id.clone();
+            let report = match self
+                .session
+                .apply_remote_hosted(incoming.envelope, evaluators)
+            {
+                Ok(report) => report,
+                Err(err) => {
+                    let banner = handle.report_apply_failed(seq, err.to_string());
+                    self.sync_state = CollabSyncState::ResyncRequired {
+                        applied_seq: self.applied_server_seq,
+                        message: banner.clone(),
+                    };
+                    out.resync_banner = Some(banner);
+                    break;
+                }
+            };
+
+            // 1. Authoritative remote/server op itself failed -> DO NOT advance
+            //    `applied_server_seq`, DO NOT mutate `visible_engine`!
+            if let Some(conflict) = report.conflicts.iter().find(|c| c.client_op_id == op_id) {
+                let banner = handle.report_conflict(
+                    Some(seq),
+                    conflict.client_op_id.clone(),
+                    conflict.command,
+                    conflict.reason.clone(),
+                );
+                self.sync_state = CollabSyncState::Conflict {
+                    applied_seq: self.applied_server_seq,
+                    failed_seq: Some(seq),
+                    failed_op_id: conflict.client_op_id.clone(),
+                    command: conflict.command.to_owned(),
+                    reason: conflict.reason.clone(),
+                    message: banner.clone(),
+                };
+                out.conflict_banner = Some(banner);
+                break;
+            }
+
+            // 2. Authoritative op applied cleanly to confirmed base.
+            self.applied_server_seq = seq;
+            out.applied_server_seq = seq;
+            if let Err(err) = handle.mark_op_applied(seq) {
+                let banner = format_resync_required_message(&err.to_string());
+                self.sync_state = CollabSyncState::ResyncRequired {
+                    applied_seq: self.applied_server_seq,
+                    message: banner.clone(),
+                };
+                out.resync_banner = Some(banner);
+                break;
+            }
+
+            let drained_local =
+                if let Some(pos) = self.provisional.iter().position(|p| p.op_id == op_id) {
+                    self.provisional.remove(pos);
+                    true
+                } else {
+                    report.acknowledged_local
+                };
+
+            // 3. Any remaining provisional local op failed to replay/rebase ->
+            //    explicit non-synced Conflict state (NEVER silently synced!).
+            if let Some(conflict) = report.conflicts.first() {
+                let conflicted_ids: BTreeSet<&str> = report
+                    .conflicts
+                    .iter()
+                    .map(|c| c.client_op_id.as_str())
+                    .collect();
+                self.provisional
+                    .retain(|p| !conflicted_ids.contains(p.op_id.as_str()));
+                let banner = handle.report_conflict(
+                    Some(seq),
+                    conflict.client_op_id.clone(),
+                    conflict.command,
+                    conflict.reason.clone(),
+                );
+                self.sync_state = CollabSyncState::Conflict {
+                    applied_seq: self.applied_server_seq,
+                    failed_seq: Some(seq),
+                    failed_op_id: conflict.client_op_id.clone(),
+                    command: conflict.command.to_owned(),
+                    reason: conflict.reason.clone(),
+                    message: banner.clone(),
+                };
+                out.conflict_banner = Some(banner);
+                break;
+            }
+
+            if drained_local {
+                out.confirmed_local_ops += 1;
+            } else {
+                out.applied_remote_ops += 1;
+            }
+            out.rebased_provisional_ops = self.provisional.len();
+
+            // Sync visible_engine cleanly, avoiding redundant document replacement
+            // when a pure local echo already matches `visible_engine` byte-for-byte.
+            let already_equal = drained_local
+                && canonical_project_json(visible_engine.project()).ok()
+                    == canonical_project_json(self.session.project()).ok();
+            if !already_equal {
+                let reconciled_file = self.session.engine().to_file();
+                if let Err(err) = visible_engine.replace_document(reconciled_file) {
+                    let banner = handle.report_apply_failed(seq, err.to_string());
+                    self.sync_state = CollabSyncState::ResyncRequired {
+                        applied_seq: self.applied_server_seq,
+                        message: banner.clone(),
+                    };
+                    out.resync_banner = Some(banner);
+                    break;
+                }
+                self.last_synced_engine_revision = visible_engine.revision();
+                out.engine_updated = true;
+            }
+
+            self.refresh_live_state();
+        }
+
+        out.applied_server_seq = self.applied_server_seq;
+        out
     }
 }
 
