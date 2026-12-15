@@ -545,7 +545,7 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
 
     // PlanLimits stays backward-compatible with 1.6 JSON (new fields default to 0).
     let legacy_limits: PlanLimits = serde_json::from_str(
@@ -922,7 +922,7 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
     };
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
 
     // 1. Committed 1.9 vectors round-trip byte-for-byte and pass check().
     round_trips::<E2eeEnvelope>(vectors::E2EE_ENVELOPE)?;
@@ -1245,7 +1245,7 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
 
     // 1. EntryKind::Block round-trips cleanly alongside existing kinds.
     assert_eq!(serde_json::to_string(&EntryKind::Block)?, "\"block\"");
@@ -1490,7 +1490,7 @@ fn contract_1_11_feedback_issues_round_trip_bounds_and_png_magic() -> Fallible {
     use crate::route::{Auth, CREATE_FEEDBACK_ISSUE, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
     assert_eq!(codes::FEEDBACK_RATE_LIMITED, "feedback.rate_limited");
 
     // Enum wire spelling & labels.
@@ -1637,7 +1637,7 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
     };
     use crate::route::{Auth, Caching, Method};
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
 
     // 1. BoardSlug validation & default `"main"`.
     assert_eq!(BoardSlug::default().as_str(), DEFAULT_BOARD_SLUG);
@@ -1782,6 +1782,7 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
             revisions: 2,
             open_notes: 0,
             approved_reviews: 1,
+            latest_reviews: None,
         },
     };
     let board_list = BoardListReply {
@@ -2068,7 +2069,7 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
     use crate::route::{Auth, Caching, MEDIA_TYPE, Method};
     use std::str::FromStr;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
     assert_eq!(FAB_PROVIDERS_MANIFEST_PATH, "/v1/fab-providers.json");
     assert_eq!(FAB_PROVIDERS_SCHEMA_VERSION, 1);
     assert_eq!(MAX_FAB_ZIP_BYTES, 16 * 1024 * 1024);
@@ -2471,7 +2472,7 @@ fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
     use crate::route::{Auth, Caching, MEDIA_TYPE, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
     assert_eq!(codes::E2EE_EPOCH_CONFLICT, "e2ee.epoch_conflict");
     assert_eq!(codes::E2EE_REQUIRED, "e2ee.required");
     assert_eq!(codes::E2EE_COLLAB_UNSUPPORTED, "e2ee.collab_unsupported");
@@ -2852,6 +2853,128 @@ fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
     let rt_featured: crate::project::PublicProjectsReply =
         serde_json::from_slice(&serde_json::to_vec(&featured_reply)?)?;
     assert_eq!(rt_featured, featured_reply);
+
+    Ok(())
+}
+
+#[test]
+fn contract_v1_15_collab_replay_and_board_scoped_review_state() -> Fallible {
+    use crate::collab::{CollabJoinReply, CollabRole, CollabWsFrame};
+    use crate::ids::BoardSlug;
+    use crate::project::{BoardSummary, ProjectRef};
+    use crate::publish::Visibility;
+    use crate::review::{WorkspaceReviewCounts, WorkspaceRole, WorkspaceSummary};
+    use crate::status::codes;
+
+    assert_eq!(crate::version::MINOR, 15);
+    assert_eq!(codes::COLLAB_RESYNC_REQUIRED, "collab.resync_required");
+    assert_eq!(codes::BOARD_AMBIGUOUS, "project.board_ambiguous");
+    assert_eq!(codes::E2EE_COLLAB_UNSUPPORTED, "e2ee.collab_unsupported");
+
+    let pref = ProjectRef {
+        publisher: crate::publish::PublisherSlug::parse("acme").ok_or("pub")?,
+        project: crate::publish::EntryName::parse("sensor-pod").ok_or("proj")?,
+    };
+    let hash = ContentHash([0xAB; 32]);
+
+    // Empty room: seq == 0, journal_min_seq == 0.
+    let empty_room = CollabJoinReply {
+        room_id: "room-1".into(),
+        project: pref.clone(),
+        board: Some(BoardSlug::main()),
+        role: CollabRole::Owner,
+        base_revision: hash,
+        seq: 0,
+        replay_from_seq: 0,
+        journal_min_seq: 0,
+        id_lease: None,
+        session_id: "s-1".into(),
+        ws_token: None,
+        participants: Vec::new(),
+        max_editors: 4,
+    };
+    assert!(empty_room.can_replay_from(0));
+    assert!(!empty_room.can_replay_from(1));
+
+    // Late join on room base_revision after 3 ops (untruncated journal: min == 1).
+    let untruncated = CollabJoinReply {
+        seq: 3,
+        replay_from_seq: 0,
+        journal_min_seq: 1,
+        ..empty_room.clone()
+    };
+    assert!(untruncated.can_replay_from(0));
+    assert!(untruncated.can_replay_from(1));
+    assert!(untruncated.can_replay_from(3));
+    assert!(!untruncated.can_replay_from(4));
+
+    // Truncated journal (evicted ops 1..=4, retained 5..=8): seq 0..3 cannot replay; 4..=8 can.
+    let truncated = CollabJoinReply {
+        seq: 8,
+        replay_from_seq: 0,
+        journal_min_seq: 5,
+        ..empty_room.clone()
+    };
+    assert!(!truncated.can_replay_from(0));
+    assert!(!truncated.can_replay_from(3));
+    assert!(truncated.can_replay_from(4));
+    assert!(truncated.can_replay_from(8));
+    assert!(!truncated.can_replay_from(9));
+
+    // Wire roundtrip of CollabJoinReply + collab.resync_required WS error frame.
+    let rt_join: CollabJoinReply = serde_json::from_slice(&serde_json::to_vec(&untruncated)?)?;
+    assert_eq!(rt_join, untruncated);
+    let resync_frame: CollabWsFrame<serde_json::Value> = CollabWsFrame::Error {
+        code: codes::COLLAB_RESYNC_REQUIRED.into(),
+        message: "room journal truncated; resync snapshot required".into(),
+    };
+    let rt_frame: CollabWsFrame<serde_json::Value> =
+        serde_json::from_slice(&serde_json::to_vec(&resync_frame)?)?;
+    assert_eq!(rt_frame, resync_frame);
+
+    // Board-scoped vs project-wide WorkspaceSummary & BoardSummary review counts.
+    let sensor = BoardSlug::parse("sensor").ok_or("sensor slug")?;
+    let ws = WorkspaceSummary {
+        project: pref,
+        visibility: Visibility::Private,
+        licence: None,
+        role: WorkspaceRole::Owner,
+        board: Some(sensor.clone()),
+        latest: None,
+        revisions: 5,
+        open_notes: 1,
+        total_notes: 3,
+        docs: 1,
+        latest_reviews: WorkspaceReviewCounts {
+            approved: 1,
+            changes_requested: 0,
+        },
+        project_reviews: Some(WorkspaceReviewCounts {
+            approved: 4,
+            changes_requested: 1,
+        }),
+    };
+    let rt_ws: WorkspaceSummary = serde_json::from_slice(&serde_json::to_vec(&ws)?)?;
+    assert_eq!(rt_ws, ws);
+
+    let board_summary = BoardSummary {
+        board: sensor,
+        title: "Sensor".into(),
+        role: "Daughterboard".into(),
+        substrate: crate::assembly::BoardSubstrateKind::Rigid,
+        quantity_per_unit: 1,
+        latest_sha256: Some(hash),
+        latest_uploaded_at: Some(1_765_200_000),
+        revisions: 2,
+        open_notes: 0,
+        approved_reviews: 3,
+        latest_reviews: Some(WorkspaceReviewCounts {
+            approved: 1,
+            changes_requested: 0,
+        }),
+    };
+    let rt_board: BoardSummary = serde_json::from_slice(&serde_json::to_vec(&board_summary)?)?;
+    assert_eq!(rt_board, board_summary);
 
     Ok(())
 }

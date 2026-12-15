@@ -60,6 +60,10 @@ pub struct BoardSummary {
     pub open_notes: u64,
     #[serde(default)]
     pub approved_reviews: u64,
+    /// Review counts scoped strictly to `(board, latest_sha256)`, distinct from
+    /// all-time `approved_reviews` (contract 1.15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_reviews: Option<crate::review::WorkspaceReviewCounts>,
 }
 
 /// `GET /v1/projects/{pub}/{proj}/boards` reply (1.12).

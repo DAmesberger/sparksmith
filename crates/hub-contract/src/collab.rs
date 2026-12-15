@@ -71,6 +71,10 @@ pub struct CollabJoinRequest {
     pub client_name: String,
 }
 
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
 /// `POST /v1/projects/{publisher}/{project}/boards/{board}/collab/join` reply (1.12).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollabJoinReply {
@@ -86,6 +90,15 @@ pub struct CollabJoinReply {
     /// Latest committed operation sequence number in this room.
     #[serde(default)]
     pub seq: u64,
+    /// Sequence cursor corresponding to the client's verified `base_revision`
+    /// snapshot (`0` when joining on the room's `base_revision` so ops
+    /// `1..=seq` replay cleanly; contract 1.15).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub replay_from_seq: u64,
+    /// Lowest committed operation sequence still retained in the room journal
+    /// (`0` when `seq == 0`, `1` when untruncated, `> 1` after eviction; contract 1.15).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub journal_min_seq: u64,
     /// Disjoint local ID lease for editors and owners; `None` for viewers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_lease: Option<IdLease>,
@@ -100,6 +113,22 @@ pub struct CollabJoinReply {
     /// Maximum concurrent editors allowed in this room by the owner's plan.
     #[serde(default)]
     pub max_editors: u32,
+}
+
+impl CollabJoinReply {
+    /// Single-source-of-truth check for whether this room's retained journal
+    /// can losslessly replay every operation strictly after `applied_seq` up to
+    /// `self.seq` (contract 1.15).
+    ///
+    /// Returns `false` when `applied_seq` is ahead of `self.seq` or when
+    /// journal eviction dropped `applied_seq + 1` (requiring a fresh snapshot
+    /// resync via [`crate::status::codes::COLLAB_RESYNC_REQUIRED`]).
+    pub fn can_replay_from(&self, applied_seq: u64) -> bool {
+        applied_seq <= self.seq
+            && (applied_seq == self.seq
+                || (self.journal_min_seq > 0
+                    && self.journal_min_seq <= applied_seq.saturating_add(1)))
+    }
 }
 
 /// One cooperative editing operation envelope exchanged over

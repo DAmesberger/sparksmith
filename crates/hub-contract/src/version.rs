@@ -95,7 +95,13 @@ pub const MAJOR: u32 = 1;
 /// (`GET /v1/web/projects/{pub}/{proj}/boards/{board}/e2ee/blobs/{sha256}/{asset}`),
 /// and unified co-edit WebSocket auth & tagged frame contract
 /// (`COLLAB_WS_TOKEN_HEADER`, `CollabWsFrame`).
-pub const MINOR: u32 = 14;
+/// 15: Snapshot-anchored co-edit replay cursor & truncation/lag resync
+/// (`CollabJoinReply::{replay_from_seq, journal_min_seq, can_replay_from}`,
+/// `codes::COLLAB_RESYNC_REQUIRED`, `codes::E2EE_COLLAB_UNSUPPORTED`), plus
+/// unambiguous board-scoped vs project-wide review state
+/// (`WorkspaceSummary::{board, project_reviews}`, `BoardSummary::latest_reviews`,
+/// `codes::BOARD_AMBIGUOUS`).
+pub const MINOR: u32 = 15;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

@@ -683,6 +683,7 @@ mod tests {
             revisions: 3,
             open_notes: 2,
             approved_reviews: 1,
+            latest_reviews: None,
         };
         let mut state = ProgramHubState {
             signed_in: true,

@@ -126,6 +126,9 @@ pub struct WorkspaceSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub licence: Option<Spdx>,
     pub role: WorkspaceRole,
+    /// Board owning `latest` and `latest_reviews` (contract 1.15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardSlug>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest: Option<OwnerRevision>,
     #[serde(default)]
@@ -136,8 +139,13 @@ pub struct WorkspaceSummary {
     pub total_notes: u64,
     #[serde(default)]
     pub docs: u64,
+    /// Review counts scoped strictly to `(board, latest.sha256)`.
     #[serde(default)]
     pub latest_reviews: WorkspaceReviewCounts,
+    /// Project-wide review counts across all boards, revisions, and assemblies
+    /// (distinct from `latest_reviews`; contract 1.15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_reviews: Option<WorkspaceReviewCounts>,
 }
 
 /// Which workspace view a spatial or general project review note targets (1.12).

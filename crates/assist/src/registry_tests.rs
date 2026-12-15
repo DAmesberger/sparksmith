@@ -1082,6 +1082,8 @@ fn publishing_vectors(
                 role: sparksmith_hub_contract::collab::CollabRole::Owner,
                 base_revision: latest.sha256,
                 seq: 4,
+                replay_from_seq: 0,
+                journal_min_seq: 0,
                 id_lease: Some(sparksmith_hub_contract::collab::IdLease {
                     start: 1000,
                     end: 2000,
@@ -1137,6 +1139,7 @@ fn publishing_vectors(
                 visibility: Visibility::Private,
                 licence: Some(Spdx::parse("MIT").ok_or("licence")?),
                 role: sparksmith_hub_contract::review::WorkspaceRole::Owner,
+                board: Some(sparksmith_hub_contract::ids::BoardSlug::main()),
                 latest: Some(owned(&latest)?),
                 revisions: 4,
                 open_notes: 2,
@@ -1146,6 +1149,7 @@ fn publishing_vectors(
                     approved: 1,
                     changes_requested: 0,
                 },
+                project_reviews: None,
             }),
         ),
         (
@@ -1273,6 +1277,7 @@ fn publishing_vectors(
                     revisions: 1,
                     open_notes: 1,
                     approved_reviews: 1,
+                    latest_reviews: None,
                 }],
                 latest_assembly: Some(sparksmith_hub_contract::assembly::AssemblySummary {
                     rev: 1,

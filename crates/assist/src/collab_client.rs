@@ -1701,6 +1701,8 @@ mod tests {
                 role,
                 base_revision: guard.base_revision,
                 seq: guard.next_seq,
+                replay_from_seq: 0,
+                journal_min_seq: if guard.next_seq == 0 { 0 } else { 1 },
                 id_lease: lease,
                 session_id: sid,
                 ws_token: Some(Token(ws_ticket)),

@@ -147,10 +147,17 @@ pub mod codes {
     pub const COLLAB_READ_ONLY: &str = "collab.read_only";
     /// 409: the client's base revision does not match the room's base revision.
     pub const COLLAB_BASE_MISMATCH: &str = "collab.base_mismatch";
+    /// 409 (and WS `CollabWsFrame::Error`): the requested sequence cursor fell
+    /// behind the retained room journal or lagged behind broadcast; the client
+    /// must pause local editing and resync from a verified snapshot (contract 1.15).
+    pub const COLLAB_RESYNC_REQUIRED: &str = "collab.resync_required";
     /// 404: no cooperative editing room or asset was found.
     pub const COLLAB_NOT_FOUND: &str = "collab.not_found";
     /// 413: the binary asset exceeds the allowed size.
     pub const COLLAB_ASSET_TOO_LARGE: &str = "collab.asset_too_large";
+    /// 409: `board` was omitted and `revision_sha` matched more than one board
+    /// in the project; callers must specify the target `BoardSlug` (contract 1.15).
+    pub const BOARD_AMBIGUOUS: &str = "project.board_ambiguous";
 
     // Unified in-app feedback issue reporting (contract 1.11).
 
