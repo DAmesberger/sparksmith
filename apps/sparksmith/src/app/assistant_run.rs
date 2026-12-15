@@ -770,10 +770,8 @@ impl App {
                                 "Refused unguarded workflow mutation/file operation while a Co-op Room is active.",
                             );
                         } else if multi_board && (has_file_open_or_new || has_file_save) {
-                            if has_file_open_or_new {
-                                if let Some(snapshot) = pre_snapshot {
-                                    let _ = self.engine.replace_document(snapshot);
-                                }
+                            if has_file_open_or_new && let Some(snapshot) = pre_snapshot {
+                                let _ = self.engine.replace_document(snapshot);
                             }
                             self.say(
                                 crate::kit::severity::Level::Warning,
