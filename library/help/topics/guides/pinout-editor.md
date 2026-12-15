@@ -20,7 +20,22 @@
     "terminal mapping",
     "pin to pad",
     "unreviewed pins",
-    "write a pin rule"
+    "write a pin rule",
+    "overline",
+    "subscript",
+    "superscript",
+    "rich text",
+    "IEEE",
+    "IEC",
+    "pin stub glyph",
+    "micro-pills",
+    "voltage domain",
+    "strapping",
+    "tri-state",
+    "output enable",
+    "enable polarity",
+    "reserved",
+    "PinElectrical"
   ],
   "kind": "guide",
   "related": [
@@ -41,7 +56,14 @@ In the Component workspace ({key:workspace.component}), the ribbon has the tabs 
 Pins has three views: Table, Peripherals and Rules.
 
 - Table lists every terminal with the columns #, Name, Type, GPIO, Functions, Pads and Src. The design default function is bold, and each function is tinted by its peripheral; + adds a function. Filter by text, or with the All, Multi-function, Unreviewed, Power and NC chips.
-- Select a row to edit it on its card: the terminal's name, class, GPIO port and index and its options (pull, speed, initial level, Schmitt trigger), and for each function its label, direction, signal, drive, peripheral role, mux code and source. Design default marks the function a pin has until someone chooses another.
+- Select a row to edit its Pin Metadata card: the terminal's name, class (including `Reserved` for `RSVD` pins), GPIO port and index, and pin options (pull, speed, initial level, Schmitt trigger). For each function, configure its label, direction, signal kind, `Drive` (`None`, `Push-pull`, `Open-drain`, `Open-source`, `Tri-state`, or `Unspecified`), optional `Output enable` control pin and `Enable polarity` (`Active low` or `Active high`, valid with `Tri-state` and checked by [[finding/function.output_enable]]), `PinElectrical` ratings (voltage domain and min/max bounds, current, max rate, edge time, and datasheet citation), peripheral role, mux code, and source. Design default marks the function a pin has until someone chooses another.
+
+Pin names and schematic labels support KiCad rich-text syntax: `~{...}` draws an overline for active-low signals, `_{...}` draws subscripts, and `^{...}` draws superscripts — for example `~{OE}`, `R/~{W}`, `V_{CC}`, and `D^{+}`.
+
+Schematic symbols derive visual indicators automatically from each pin's metadata without manual drawing:
+
+- IEEE/IEC pin stub glyphs: open-drain and open-source pins show a diamond, tri-state pins show an inverted triangle, active-low pins show an inversion bubble, and clock inputs show a chevron.
+- Optional voltage-domain and strapping micro-pills: compact pin badges such as `1.8V`, `3.3V`, `5V-TOL`, `STRAP`, `OD`, `3-ST`, and `RSVD` highlight electrical domains and boot-strap constraints directly beside the pin on the schematic sheet.
 
 To fill the table from a datasheet, press Paste table… on the toolbar.
 

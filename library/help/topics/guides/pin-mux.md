@@ -20,7 +20,12 @@
     "pin rule",
     "rhai",
     "forbid",
-    "pin conflict"
+    "pin conflict",
+    "active function label",
+    "tri-state",
+    "output enable",
+    "floating output enable",
+    "unspecified drive"
   ],
   "kind": "guide",
   "related": [
@@ -45,7 +50,12 @@ A microcontroller pin often offers several functions, such as GPIO, a UART trans
 - The Pins list shows each multi-function pin with its function, mux code and net. A dot marks the pins the suggestion changes. The Package view tints each pad by the peripheral that uses it; point at a pad for its name and function, and click it to find the pin.
 - The footer says how many pins change function. Nets, pads and copper stay as they are. Apply writes the staged pins as one undo step; Cancel closes the panel without changes. Enter applies while the pointer is over the panel.
 
-A single pin can also be set in the Pin functions section of the card: each multi-function pin has a list of its functions. Fixed pins are shown, not offered.
+A single pin can also be set in the Pin functions section of the card: each multi-function pin has a list of its functions. Fixed pins are shown, not offered. Once a function is selected, the placed schematic symbol updates its pin label dynamically (for example `IO12 · spi2_clk`) so the active peripheral role stays visible directly on the sheet.
+
+ERC evaluates each active pin function's drive mode against the net it connects to:
+
+- Tri-state outputs (`Drive::TriState`) can share a bus without triggering driver conflicts when enabled dynamically or controlled by an `OutputEnable` pin (`ActiveHigh` or `ActiveLow`). If the output-enable control pin is tied statically to its active rail, ERC treats the pin as an active driver; if the control pin is left floating, ERC raises [[finding/erc.floating_output_enable]].
+- Output or bidirectional functions whose drive is left as `Drive::Unspecified` emit [[finding/function.drive_unspecified]] and are checked conservatively for [[finding/erc.driver_conflict]].
 
 Pin rules are short Rhai scripts in the component, written from the datasheet: for example, that the debug pins must not become GPIO, or that only two ADC inputs exist on a small package. A rule returns one of four verdicts:
 
