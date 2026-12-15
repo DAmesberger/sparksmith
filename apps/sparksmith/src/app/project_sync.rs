@@ -4057,6 +4057,9 @@ fn run_upload_job(
     e2ee_requested: bool,
     org_escrow_pubkey: Option<String>,
 ) -> JobDone {
+    if let Err(e) = sparksmith_io::check_single_board_sync(editor_file) {
+        return JobDone::Failed(e.to_string());
+    }
     let client = match ProjectSyncClient::from_keychain(registry_url) {
         Ok(c) => c,
         Err(e) => return JobDone::Failed(e.to_string()),
@@ -4084,7 +4087,7 @@ fn run_upload_job(
         }
     };
 
-    let file_bytes = match sparksmith_io::encode_container_bytes(editor_file) {
+    let file_bytes = match sparksmith_io::encode_single_board_sync_bytes(editor_file) {
         Ok(b) => b,
         Err(e) => return JobDone::Failed(format!("Could not encode project container: {e}")),
     };
