@@ -313,7 +313,11 @@ pub(super) fn checked_row(
     }
     match problem(&text) {
         None => {
-            ui.data_mut(|d| d.remove::<String>(key));
+            if response.has_focus() {
+                ui.data_mut(|d| d.insert_temp(key, text.clone()));
+            } else {
+                ui.data_mut(|d| d.remove::<String>(key));
+            }
             (text != current).then_some(text)
         }
         Some(message) => {

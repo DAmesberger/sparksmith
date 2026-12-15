@@ -1564,3 +1564,110 @@ fn pin_metadata_inspector_renders_drive_signal_electrical_reserved_and_source_in
     sparksmith_ui::theme::set_dark(false);
     Ok(())
 }
+
+/// Regression for V02-B1: typing "2 V" character-by-character into Voltage min
+/// must keep the in-progress buffer while focused instead of reformatting "2"
+/// to "2 mV" mid-keystroke and producing "2 VmV".
+#[test]
+fn checked_row_preserves_in_progress_typing_while_focused() -> TestResult {
+    let ctx = egui::Context::default();
+    let mut voltage_mv: Option<i64> = None;
+
+    let run_frame = |events: Vec<egui::Event>, current_mv: &mut Option<i64>| {
+        let mut out_texts = Vec::new();
+        let mut row_rect = Rect::NOTHING;
+        let output = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 200.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let formatted = current_mv
+                    .map(pin_metadata::format_voltage_mv)
+                    .unwrap_or_default();
+                let resp_rect = ui.scope(|ui| {
+                    if let Some(raw) =
+                        super::checked_row(ui, "Voltage min", &formatted, "1.8 V or -300 mV", |s| {
+                            pin_metadata::parse_voltage_mv(s).err()
+                        })
+                        && let Ok(parsed) = pin_metadata::parse_voltage_mv(&raw)
+                    {
+                        *current_mv = parsed;
+                    }
+                });
+                row_rect = resp_rect.response.rect;
+            },
+        );
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        for shape in &output.shapes {
+            collect(&shape.shape, &mut out_texts);
+        }
+        (row_rect, out_texts)
+    };
+
+    // Frame 1: lay out and click the input field on the right half of the row.
+    let (field_rect, _) = run_frame(Vec::new(), &mut voltage_mv);
+    let click_at = egui::pos2(field_rect.right() - 20.0, field_rect.center().y);
+    run_frame(
+        vec![
+            egui::Event::PointerMoved(click_at),
+            egui::Event::PointerButton {
+                pos: click_at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: click_at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &mut voltage_mv,
+    );
+
+    // Type '2', then ' ', then 'V' across separate frames while focused.
+    for ch in ["2", " ", "V"] {
+        let (_, shown) = run_frame(vec![egui::Event::Text(ch.into())], &mut voltage_mv);
+        assert!(
+            !shown.iter().any(|t| t.contains("VmV")),
+            "live typing corrupted buffer into VmV: {shown:?}"
+        );
+    }
+    assert_eq!(voltage_mv, Some(2_000));
+
+    // Blur by clicking outside the row; formatted canonical text "2 V" remains.
+    let outside = egui::pos2(10.0, 180.0);
+    let (_, shown) = run_frame(
+        vec![
+            egui::Event::PointerMoved(outside),
+            egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &mut voltage_mv,
+    );
+    assert!(
+        shown.iter().any(|t| t == "2 V"),
+        "expected canonical '2 V' after blur, got {shown:?}"
+    );
+    Ok(())
+}
