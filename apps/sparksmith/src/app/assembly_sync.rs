@@ -253,9 +253,9 @@ impl HolisticSyncBackend for LiveHubBackend {
                     board_slug,
                     &UpsertBoardRequest {
                         title: title.to_owned(),
-                        role: String::new(),
+                        role: None,
                         substrate,
-                        quantity_per_unit: 1,
+                        quantity_per_unit: None,
                     },
                 )
                 .map_err(|e| {
@@ -508,6 +508,8 @@ pub fn run_holistic_sync_with_hooks<B: HolisticSyncBackend>(
             revision_sha256,
             substrate,
             transform_mm_deg: transform3_to_mm_deg(&rb.transform),
+            quantity_per_unit: None,
+            role: None,
         });
     }
 

@@ -162,10 +162,6 @@ impl ModelBackend for Measured<'_> {
         self.backend.recorded_workflow()
     }
 
-    fn legacy_tools(&self) -> bool {
-        self.backend.legacy_tools()
-    }
-
     fn count_prompt_tokens(
         &mut self,
         req: &ModelRequest<'_>,

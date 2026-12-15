@@ -34,7 +34,8 @@ pub use sparksmith_hub_contract::publish::{Spdx, Visibility};
 /// Error code emitted when multi-board 3D assembly uploads or 3D assembly notes
 /// are refused because the target project or its organization enforces E2EE
 /// (or because authoritative E2EE policy could not be verified).
-pub const E2EE_ASSEMBLY_UNSUPPORTED_CODE: &str = "e2ee.assembly_unsupported";
+pub const E2EE_ASSEMBLY_UNSUPPORTED_CODE: &str =
+    sparksmith_hub_contract::status::codes::E2EE_ASSEMBLY_UNSUPPORTED;
 
 /// Authoritative project + organization E2EE policy snapshot fetched from Hub
 /// before generating or transmitting any assembly artifact (GLB, ERC, BOM,
@@ -646,9 +647,9 @@ mod tests {
             &esc_slug,
             &UpsertBoardRequest {
                 title: "4-in-1 ESC".into(),
-                role: "Motor ESC".into(),
+                role: Some("Motor ESC".into()),
                 substrate: sparksmith_hub_contract::assembly::BoardSubstrateKind::Rigid,
-                quantity_per_unit: 4,
+                quantity_per_unit: Some(4),
             },
         )?;
         assert_eq!(saved_board.role, "Motor ESC");
@@ -782,6 +783,8 @@ mod tests {
                 revision_sha256: board_sha,
                 substrate: BoardSubstrateKind::Rigid,
                 transform_mm_deg: [0.0; 6],
+                quantity_per_unit: None,
+                role: None,
             }],
             preview_glb_sha256: glb_sha,
             erc_report: Some(serde_json::json!({ "passed": true })),

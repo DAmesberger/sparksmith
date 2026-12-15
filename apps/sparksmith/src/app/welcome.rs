@@ -1608,7 +1608,6 @@ mod tests {
                     parent: None,
                     uploaded_at: 1_700_000_000,
                     bytes: 1024,
-                    e2ee: None,
                     e2ee_assets: None,
                     eco: None,
                     public_fab_zip_sha256: None,
