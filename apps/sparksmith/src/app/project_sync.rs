@@ -17,7 +17,7 @@ use crate::review_pins_ui::{self, ReviewAction, ReviewWorkspaceState};
 use egui::vec2;
 use sparksmith_assist::collab_client::{
     COLLAB_RESYNC_REQUIRED_MESSAGE, CollabError, CollabEvent, CollabHttpClient, CollabJoinRequest,
-    CollabSessionHandle, CollabToken, E2EE_COLLAB_UNSUPPORTED_MESSAGE,
+    CollabReconciler, CollabSessionHandle, CollabToken, E2EE_COLLAB_UNSUPPORTED_MESSAGE,
     format_resync_required_message,
 };
 use sparksmith_assist::e2ee::{
@@ -562,7 +562,7 @@ enum CoopConnectResult {
     Failed(String),
 }
 
-/// UI actions emitted by the `Co-op Room` section inside `Project Sync…`.
+/// UI actions emitted by the `Co-op Room (Experimental)` section inside `Project Sync…`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum CoopSectionAction {
     #[default]
@@ -570,6 +570,9 @@ enum CoopSectionAction {
     JoinRoom,
     CopyInviteLink,
     LeaveRoom,
+    UndoLocal,
+    RedoLocal,
+    ResyncFromHub,
     DismissNotice,
 }
 
@@ -582,17 +585,26 @@ pub(super) struct CoopRoomState {
     pub(super) invite_url: Option<String>,
     pub(super) invite_token: String,
     pub(super) error: Option<String>,
+    pub(super) resync_banner: Option<String>,
+    pub(super) pending_resync_pull: bool,
     pub(super) note: Option<String>,
     pub(super) busy: bool,
     connecting: Option<Receiver<CoopConnectResult>>,
     handle: Option<CollabSessionHandle>,
+    reconciler: Option<CollabReconciler>,
 }
 
 impl CoopRoomState {
     pub(super) fn is_editing_live(&self) -> bool {
-        self.handle
-            .as_ref()
-            .is_some_and(|h| h.role().can_edit() && !h.is_disconnected() && !h.is_resync_required())
+        self.handle.as_ref().is_some_and(|h| {
+            h.role().can_edit()
+                && !h.is_disconnected()
+                && !h.is_resync_required()
+                && self
+                    .reconciler
+                    .as_ref()
+                    .is_none_or(|r| r.sync_state().is_live())
+        })
     }
 
     fn sync_canvas(&self) {
@@ -605,6 +617,7 @@ impl CoopRoomState {
 
     fn reset(&mut self) {
         self.connecting = None;
+        self.reconciler = None;
         if let Some(handle) = self.handle.take() {
             handle.disconnect();
         }
@@ -613,13 +626,15 @@ impl CoopRoomState {
         self.peers.clear();
         self.invite_url = None;
         self.error = None;
+        self.resync_banner = None;
+        self.pending_resync_pull = false;
         self.note = None;
         self.busy = false;
         collab_ui::clear_canvas_presence();
     }
 }
 
-/// Render the `Co-op Room` section inside `Project Sync…`.
+/// Render the `Co-op Room (Experimental)` section inside `Project Sync…`.
 fn show_coop_room_section(
     ui: &mut egui::Ui,
     coop: &mut CoopRoomState,
@@ -632,126 +647,177 @@ fn show_coop_room_section(
         LiveSessionStatus::Connected { peer_count, .. } => Some((*peer_count).max(1)),
         _ => None,
     };
-    kit::section(ui, "sync-coop-room", "Co-op Room", true, peer_badge, |ui| {
-        if let Some(err) = &coop.error {
-            kit::refusal_wrapped(ui, err);
-        }
-        if let Some(note) = &coop.note {
-            kit::note(ui, note);
-        }
-        match &coop.status {
-            LiveSessionStatus::Offline => {
-                kit::note(
-                    ui,
-                    "Work live with teammates: shared peer cursors, selection halos, and role-based room access (Owner / Editor / Viewer). Local offline CAD needs no room.",
-                );
-                kit::text_row(ui, "Invite token", &mut coop.invite_token);
-                let can_join = signed_in && has_synced_record && !e2ee_enabled && !coop.busy;
-                if e2ee_enabled {
-                    kit::note(ui, E2EE_COLLAB_UNSUPPORTED_MESSAGE);
-                } else if !signed_in {
-                    kit::note(
-                        ui,
-                        "Sign in and sync this project once to start or join a Co-op Room.",
-                    );
-                } else if !has_synced_record {
-                    kit::note(
-                        ui,
-                        "Sync this project to Sparksmith Hub first to start a Co-op Room.",
-                    );
-                }
-                kit::actions(ui, |ui| {
-                    let label = if coop.busy {
-                        "Joining Co-op Room…"
-                    } else {
-                        "Join Co-op Room"
-                    };
-                    if ui_kit::button(ui, label, Button::Enabled(can_join)).clicked() {
-                        action = CoopSectionAction::JoinRoom;
-                    }
-                });
-            }
-            LiveSessionStatus::Connected {
-                room_id,
-                role,
-                peer_count,
-                pending_ops,
-                server_seq,
-            } => {
-                kit::value_row(ui, "Room", room_id);
-                kit::value_row(ui, "Role", collab_ui::role_badge_label(*role));
-                let status_str = if *pending_ops > 0 {
-                    format!(
-                        "Connected · {} peers · seq {server_seq} ({pending_ops} syncing)",
-                        (*peer_count).max(1)
-                    )
-                } else {
-                    format!(
-                        "Connected · {} peers · seq {server_seq}",
-                        (*peer_count).max(1)
-                    )
-                };
-                kit::value_row(ui, "Session", &status_str);
-                if let Some(url) = &coop.invite_url {
-                    kit::value_row(ui, "Invite link", url);
-                }
-                if !coop.peers.is_empty() {
-                    kit::note(ui, "Connected peers");
-                    for peer in &coop.peers {
-                        let is_me = peer.session_id == coop.local_session_id;
-                        let handle = if is_me {
-                            format!("{} (you)", collab_ui::peer_handle(&peer.display_name))
-                        } else {
-                            collab_ui::peer_handle(&peer.display_name)
-                        };
-                        let ws = peer.workspace.as_deref().unwrap_or("active");
-                        kit::value_row(
-                            ui,
-                            &handle,
-                            &format!("{} · {ws}", collab_ui::role_badge_label(peer.role)),
-                        );
-                    }
-                }
+    kit::section(
+        ui,
+        "sync-coop-room",
+        "Co-op Room (Experimental)",
+        true,
+        peer_badge,
+        |ui| {
+            if let Some(banner) = &coop.resync_banner {
+                kit::refusal_wrapped(ui, banner);
                 kit::actions(ui, |ui| {
                     if ui_kit::button(
                         ui,
-                        "Copy Invite Link",
-                        Button::Enabled(coop.invite_url.is_some()),
+                        "Resync from Hub",
+                        Button::Enabled(signed_in && has_synced_record),
                     )
                     .clicked()
                     {
-                        action = CoopSectionAction::CopyInviteLink;
+                        action = CoopSectionAction::ResyncFromHub;
                     }
-                    if ui_kit::button(ui, "Leave Room", Button::Normal).clicked() {
-                        action = CoopSectionAction::LeaveRoom;
-                    }
-                });
-            }
-            LiveSessionStatus::Reconnecting {
-                last_server_seq,
-                pending_ops,
-            } => {
-                kit::value_row(
-                    ui,
-                    "Session",
-                    &format!("Reconnecting from seq {last_server_seq} ({pending_ops} queued)"),
-                );
-                kit::actions(ui, |ui| {
-                    if ui_kit::button(ui, "Leave Room", Button::Normal).clicked() {
-                        action = CoopSectionAction::LeaveRoom;
-                    }
-                });
-            }
-            LiveSessionStatus::PlanNotice { message } => {
-                kit::note(ui, message);
-                kit::actions(ui, |ui| {
                     if ui_kit::button(ui, "Dismiss", Button::Normal).clicked() {
                         action = CoopSectionAction::DismissNotice;
                     }
                 });
+            } else if let Some(err) = &coop.error {
+                kit::refusal_wrapped(ui, err);
             }
-        }
-    });
+            if let Some(note) = &coop.note {
+                kit::note(ui, note);
+            }
+            match &coop.status {
+                LiveSessionStatus::Offline => {
+                    kit::note(
+                        ui,
+                        "Experimental live co-editing: shared peer cursors, selection halos, and role-based room access (Owner / Editor / Viewer). Local offline CAD needs no room.",
+                    );
+                    kit::text_row(ui, "Invite token", &mut coop.invite_token);
+                    let can_join = signed_in && has_synced_record && !e2ee_enabled && !coop.busy;
+                    if e2ee_enabled {
+                        kit::note(ui, E2EE_COLLAB_UNSUPPORTED_MESSAGE);
+                    } else if !signed_in {
+                        kit::note(
+                            ui,
+                            "Sign in and sync this project once to start or join a Co-op Room.",
+                        );
+                    } else if !has_synced_record {
+                        kit::note(
+                            ui,
+                            "Sync this project to Sparksmith Hub first to start a Co-op Room.",
+                        );
+                    }
+                    kit::actions(ui, |ui| {
+                        let label = if coop.busy {
+                            "Joining Co-op Room…"
+                        } else {
+                            "Join Co-op Room"
+                        };
+                        if ui_kit::button(ui, label, Button::Enabled(can_join)).clicked() {
+                            action = CoopSectionAction::JoinRoom;
+                        }
+                    });
+                }
+                LiveSessionStatus::Connected {
+                    room_id,
+                    role,
+                    peer_count,
+                    pending_ops,
+                    server_seq,
+                } => {
+                    kit::value_row(ui, "Room", room_id);
+                    kit::value_row(ui, "Role", collab_ui::role_badge_label(*role));
+                    let status_str = if *pending_ops > 0 {
+                        format!(
+                            "Experimental · Connected · {} peers · seq {server_seq} ({pending_ops} syncing)",
+                            (*peer_count).max(1)
+                        )
+                    } else {
+                        format!(
+                            "Experimental · Connected · {} peers · seq {server_seq}",
+                            (*peer_count).max(1)
+                        )
+                    };
+                    kit::value_row(ui, "Session", &status_str);
+                    if !role.can_edit() {
+                        kit::note(
+                            ui,
+                            "Read-only Viewer: receiving live peer edits and presence. Local edits are blocked from broadcasting.",
+                        );
+                    }
+                    if let Some(url) = &coop.invite_url {
+                        kit::value_row(ui, "Invite link", url);
+                    }
+                    if !coop.peers.is_empty() {
+                        kit::note(ui, "Connected peers");
+                        for peer in &coop.peers {
+                            let is_me = peer.session_id == coop.local_session_id;
+                            let handle = if is_me {
+                                format!("{} (you)", collab_ui::peer_handle(&peer.display_name))
+                            } else {
+                                collab_ui::peer_handle(&peer.display_name)
+                            };
+                            let ws = peer.workspace.as_deref().unwrap_or("active");
+                            kit::value_row(
+                                ui,
+                                &handle,
+                                &format!("{} · {ws}", collab_ui::role_badge_label(peer.role)),
+                            );
+                        }
+                    }
+                    let can_undo = role.can_edit()
+                        && coop
+                            .reconciler
+                            .as_ref()
+                            .is_some_and(CollabReconciler::can_undo);
+                    let can_redo = role.can_edit()
+                        && coop
+                            .reconciler
+                            .as_ref()
+                            .is_some_and(CollabReconciler::can_redo);
+                    kit::actions(ui, |ui| {
+                        if role.can_edit() {
+                            if ui_kit::button(ui, "Undo my edit", Button::Enabled(can_undo))
+                                .clicked()
+                            {
+                                action = CoopSectionAction::UndoLocal;
+                            }
+                            if ui_kit::button(ui, "Redo my edit", Button::Enabled(can_redo))
+                                .clicked()
+                            {
+                                action = CoopSectionAction::RedoLocal;
+                            }
+                        }
+                        if ui_kit::button(
+                            ui,
+                            "Copy Invite Link",
+                            Button::Enabled(coop.invite_url.is_some()),
+                        )
+                        .clicked()
+                        {
+                            action = CoopSectionAction::CopyInviteLink;
+                        }
+                        if ui_kit::button(ui, "Leave Room", Button::Normal).clicked() {
+                            action = CoopSectionAction::LeaveRoom;
+                        }
+                    });
+                }
+                LiveSessionStatus::Reconnecting {
+                    last_server_seq,
+                    pending_ops,
+                } => {
+                    kit::value_row(
+                        ui,
+                        "Session",
+                        &format!("Reconnecting from seq {last_server_seq} ({pending_ops} queued)"),
+                    );
+                    kit::actions(ui, |ui| {
+                        if ui_kit::button(ui, "Leave Room", Button::Normal).clicked() {
+                            action = CoopSectionAction::LeaveRoom;
+                        }
+                    });
+                }
+                LiveSessionStatus::PlanNotice { message } => {
+                    kit::note(ui, message);
+                    kit::actions(ui, |ui| {
+                        if ui_kit::button(ui, "Dismiss", Button::Normal).clicked() {
+                            action = CoopSectionAction::DismissNotice;
+                        }
+                    });
+                }
+            }
+        },
+    );
     action
 }
 
@@ -922,6 +988,7 @@ impl ProjectSyncWindow {
     }
 
     fn reset_for(&mut self, path: Option<PathBuf>) {
+        let same_project = self.for_path == path;
         self.for_path = path.clone();
         self.record = None;
         self.pending_remix = None;
@@ -944,7 +1011,9 @@ impl ProjectSyncWindow {
         self.milestones.clear();
         self.new_milestone_name = "Rev A".into();
         self.new_milestone_stage = Some(MilestoneStage::Proto);
-        self.coop.reset();
+        if !same_project {
+            self.coop.reset();
+        }
 
         if let Some(p) = &path
             && let Ok(store_path) = ProjectSyncStore::default_path()
@@ -1959,6 +2028,18 @@ impl App {
                 self.leave_coop_room();
                 return;
             }
+            CoopSectionAction::UndoLocal => {
+                let _ = self.coop_undo_local();
+                return;
+            }
+            CoopSectionAction::RedoLocal => {
+                let _ = self.coop_redo_local();
+                return;
+            }
+            CoopSectionAction::ResyncFromHub => {
+                self.resync_coop_from_hub(ctx);
+                return;
+            }
             CoopSectionAction::DismissNotice => {
                 self.project_sync.coop.reset();
                 return;
@@ -2852,6 +2933,27 @@ impl App {
                     self.project_sync.share_url = share_url;
                     self.project_sync.error = error;
                     self.enforce_e2ee_coop_disconnect();
+                    if self.project_sync.coop.pending_resync_pull {
+                        self.project_sync.coop.pending_resync_pull = false;
+                        if let (Some(rec), Some(latest), Some(path)) = (
+                            self.project_sync.record.clone(),
+                            self.project_sync.revisions.first().cloned(),
+                            self.files.path().map(std::path::Path::to_path_buf),
+                        ) {
+                            let env = latest.revision.e2ee.as_deref().cloned();
+                            self.start_sync_restore(
+                                ctx,
+                                rec.project,
+                                latest.revision.sha256,
+                                env,
+                                path,
+                            );
+                        } else {
+                            self.project_sync.coop.note = Some(
+                                "Refreshed revision history from Hub. Restore the latest revision to rejoin the Co-op Room.".into(),
+                            );
+                        }
+                    }
                 }
                 JobDone::Uploaded {
                     board,
@@ -2923,6 +3025,13 @@ impl App {
                     let short = &sha256.to_string()[..8];
                     self.project_sync.status =
                         Some(format!("Restored revision {short} to a new file."));
+                    if self.project_sync.coop.resync_banner.is_some() {
+                        self.project_sync.coop.resync_banner = None;
+                        self.project_sync.coop.error = None;
+                        self.project_sync.coop.note = Some(format!(
+                            "Downloaded verified Hub revision {short}. Open the restored copy to rejoin the Co-op Room."
+                        ));
+                    }
                     self.project_sync.separate_copy = Some((
                         "Your current open project was left untouched. Open the restored copy to inspect or continue from it."
                             .into(),
@@ -3493,46 +3602,282 @@ impl App {
         }
     }
 
-    /// Forward a locally committed user [`sparksmith_core::Operation`] to the
-    /// live Co-op Room via [`CollabSessionHandle::send_op`].
-    pub(super) fn forward_coop_local_op(&mut self, operation: sparksmith_core::Operation) {
-        if self.project_sync.is_e2ee_active() {
-            self.enforce_e2ee_coop_disconnect();
-            return;
+    fn coop_evaluators() -> sparksmith_core::Evaluators<'static> {
+        sparksmith_core::Evaluators {
+            footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
+            board: crate::pcb_editor::board_shape::host_evaluator(),
         }
-        let Some(handle) = &self.project_sync.coop.handle else {
-            return;
-        };
-        if !handle.role().can_edit() {
-            return;
-        }
-        let now_unix = std::time::SystemTime::now()
+    }
+
+    fn coop_unix_now() -> u64 {
+        std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        match handle.send_op(operation, Vec::new(), now_unix) {
-            Ok(_) => {}
-            Err(CollabError::E2eeUnsupported { message }) => {
+            .map_or(0, |d| d.as_secs())
+    }
+
+    fn pause_coop_for_resync(&mut self, banner: String) {
+        self.project_sync.coop.reset();
+        self.project_sync.coop.error = Some(banner.clone());
+        self.project_sync.coop.resync_banner = Some(banner.clone());
+        self.say(Level::Warning, banner);
+    }
+
+    fn handle_coop_error(&mut self, err: &CollabError) {
+        match err {
+            CollabError::E2eeUnsupported { message } => {
                 self.project_sync.e2ee_enabled = true;
                 if let Some(rec) = &mut self.project_sync.record {
                     rec.e2ee_enabled = true;
                 }
                 self.leave_coop_room();
-                self.project_sync.coop.error = Some(message);
+                self.project_sync.coop.error = Some(message.clone());
             }
-            Err(CollabError::ResyncRequired { message }) => {
-                let banner = format_resync_required_message(&message);
-                self.leave_coop_room();
-                self.project_sync.coop.error = Some(banner.clone());
-                self.say(Level::Warning, banner);
+            CollabError::Conflict { message } | CollabError::ResyncRequired { message } => {
+                let banner = format_resync_required_message(message);
+                self.pause_coop_for_resync(banner);
             }
-            Err(err) => {
-                self.project_sync.coop.error = Some(err.to_string());
+            CollabError::ReadOnly { message } => {
+                self.project_sync.coop.error = Some(message.clone());
+                self.say(Level::Warning, message.clone());
+            }
+            other => {
+                self.project_sync.coop.error = Some(other.to_string());
             }
         }
     }
 
-    /// Poll non-blocking Co-op Room connection, remote peer ops (applying them
-    /// directly onto the visible `self.engine`), and presence/lifecycle events.
+    fn sync_coop_status_counters(&mut self) {
+        let pending = self
+            .project_sync
+            .coop
+            .reconciler
+            .as_ref()
+            .map_or(0, CollabReconciler::provisional_count);
+        let applied = self
+            .project_sync
+            .coop
+            .reconciler
+            .as_ref()
+            .map(CollabReconciler::applied_server_seq)
+            .or_else(|| {
+                self.project_sync
+                    .coop
+                    .handle
+                    .as_ref()
+                    .map(CollabSessionHandle::applied_server_seq)
+            })
+            .unwrap_or(0);
+        if let LiveSessionStatus::Connected {
+            pending_ops,
+            server_seq,
+            ..
+        } = &mut self.project_sync.coop.status
+        {
+            *pending_ops = pending;
+            *server_seq = applied;
+        }
+    }
+
+    /// 1-click **"Resync from Hub"** recovery action triggered from the
+    /// conflict / resync recovery banner after lag overflow, journal
+    /// truncation (`COLLAB_RESYNC_REQUIRED`), sequence gap, or unresolvable
+    /// provisional conflict.
+    pub(super) fn resync_coop_from_hub(&mut self, ctx: &egui::Context) {
+        let Some(rec) = self.project_sync.record.clone() else {
+            self.project_sync.coop.error =
+                Some("Sync this project once before resyncing from Sparksmith Hub.".into());
+            return;
+        };
+        #[cfg(test)]
+        if self.project_sync.is_test_offline_override() {
+            self.project_sync.coop.pending_resync_pull = true;
+            self.project_sync.coop.note =
+                Some("Resyncing latest verified revision from Sparksmith Hub…".into());
+            return;
+        }
+        if let (Some(latest), Some(path)) = (
+            self.project_sync.revisions.first().cloned(),
+            self.files.path().map(std::path::Path::to_path_buf),
+        ) {
+            let env = latest.revision.e2ee.as_deref().cloned();
+            self.project_sync.coop.note =
+                Some("Resyncing latest verified revision from Sparksmith Hub…".into());
+            self.start_sync_restore(ctx, rec.project, latest.revision.sha256, env, path);
+        } else {
+            self.project_sync.coop.pending_resync_pull = true;
+            self.project_sync.coop.note =
+                Some("Fetching latest revision list from Sparksmith Hub…".into());
+            self.start_sync_refresh(ctx, rec);
+        }
+    }
+
+    /// Single authoritative engine entry point for live Co-op local edits,
+    /// automated/AI edits, and asset-bearing operations. Enforces E2EE refusal,
+    /// read-only viewer role, CAS asset pre-upload, provisional op queuing, and
+    /// exact leased ID alignment on `self.engine`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn coop_apply_local_op(
+        &mut self,
+        operation: sparksmith_core::Operation,
+    ) -> Result<sparksmith_core::Outcome, CollabError> {
+        if self.project_sync.is_e2ee_active() {
+            self.enforce_e2ee_coop_disconnect();
+            return Err(CollabError::E2eeUnsupported {
+                message: E2EE_COLLAB_UNSUPPORTED_MESSAGE.into(),
+            });
+        }
+        let evaluators = Self::coop_evaluators();
+        if self.project_sync.coop.handle.is_none() {
+            let rev = self.engine.revision();
+            let outcome = self
+                .engine
+                .apply_hosted(rev, operation, evaluators)
+                .map_err(CollabError::Core)?;
+            self.files.observe(&self.engine, self.now);
+            return Ok(outcome);
+        }
+
+        let now_unix = Self::coop_unix_now();
+        let result = {
+            let Some(handle) = self.project_sync.coop.handle.as_ref() else {
+                return Err(CollabError::Offline(
+                    "Co-op Room handle is not connected".into(),
+                ));
+            };
+            let Some(reconciler) = self.project_sync.coop.reconciler.as_mut() else {
+                return Err(CollabError::Offline(
+                    "Co-op Room reconciler is not initialized".into(),
+                ));
+            };
+            reconciler.apply_local_and_broadcast(
+                handle,
+                &mut self.engine,
+                operation,
+                &[],
+                now_unix,
+                evaluators,
+            )
+        };
+        match result {
+            Ok(outcome) => {
+                self.files.observe(&self.engine, self.now);
+                self.sync_coop_status_counters();
+                Ok(outcome)
+            }
+            Err(err) => {
+                if err.is_read_only()
+                    && let Some(reconciler) = self.project_sync.coop.reconciler.as_mut()
+                {
+                    let _ = reconciler.enforce_view_on_engine(&mut self.engine);
+                }
+                self.handle_coop_error(&err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Route an automated/AI edit batch through the exact same authoritative
+    /// [`Self::coop_apply_local_op`] engine path.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn coop_apply_automated_ops(
+        &mut self,
+        operations: Vec<sparksmith_core::Operation>,
+    ) -> Result<Vec<sparksmith_core::Outcome>, CollabError> {
+        let mut outcomes = Vec::with_capacity(operations.len());
+        for op in operations {
+            outcomes.push(self.coop_apply_local_op(op)?);
+        }
+        Ok(outcomes)
+    }
+
+    /// Per-user compensating undo routed through the authoritative
+    /// [`CollabReconciler`] engine path without clobbering concurrent peer edits.
+    pub(super) fn coop_undo_local(&mut self) -> Result<usize, CollabError> {
+        if self.project_sync.is_e2ee_active() {
+            self.enforce_e2ee_coop_disconnect();
+            return Err(CollabError::E2eeUnsupported {
+                message: E2EE_COLLAB_UNSUPPORTED_MESSAGE.into(),
+            });
+        }
+        let evaluators = Self::coop_evaluators();
+        let now_unix = Self::coop_unix_now();
+        let result = {
+            let Some(handle) = self.project_sync.coop.handle.as_ref() else {
+                return Err(CollabError::Offline(
+                    "Not connected to a live Co-op Room".into(),
+                ));
+            };
+            let Some(reconciler) = self.project_sync.coop.reconciler.as_mut() else {
+                return Err(CollabError::Offline(
+                    "Co-op Room reconciler is not initialized".into(),
+                ));
+            };
+            reconciler.undo_local_and_broadcast(handle, &mut self.engine, now_unix, evaluators)
+        };
+        match result {
+            Ok(count) => {
+                self.files.observe(&self.engine, self.now);
+                self.sync_coop_status_counters();
+                Ok(count)
+            }
+            Err(err) => {
+                self.handle_coop_error(&err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Per-user compensating redo routed through the authoritative
+    /// [`CollabReconciler`] engine path.
+    pub(super) fn coop_redo_local(&mut self) -> Result<usize, CollabError> {
+        if self.project_sync.is_e2ee_active() {
+            self.enforce_e2ee_coop_disconnect();
+            return Err(CollabError::E2eeUnsupported {
+                message: E2EE_COLLAB_UNSUPPORTED_MESSAGE.into(),
+            });
+        }
+        let evaluators = Self::coop_evaluators();
+        let now_unix = Self::coop_unix_now();
+        let result = {
+            let Some(handle) = self.project_sync.coop.handle.as_ref() else {
+                return Err(CollabError::Offline(
+                    "Not connected to a live Co-op Room".into(),
+                ));
+            };
+            let Some(reconciler) = self.project_sync.coop.reconciler.as_mut() else {
+                return Err(CollabError::Offline(
+                    "Co-op Room reconciler is not initialized".into(),
+                ));
+            };
+            reconciler.redo_local_and_broadcast(handle, &mut self.engine, now_unix, evaluators)
+        };
+        match result {
+            Ok(count) => {
+                self.files.observe(&self.engine, self.now);
+                self.sync_coop_status_counters();
+                Ok(count)
+            }
+            Err(err) => {
+                self.handle_coop_error(&err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Forward a locally committed user [`sparksmith_core::Operation`] to the
+    /// live Co-op Room through the authoritative [`Self::coop_apply_local_op`]
+    /// reconciler path (extracting & uploading any CAS assets, queuing the
+    /// provisional op, and keeping leased IDs aligned).
+    pub(super) fn forward_coop_local_op(&mut self, operation: sparksmith_core::Operation) {
+        if self.project_sync.coop.handle.is_none() {
+            return;
+        }
+        let _ = self.coop_apply_local_op(operation);
+    }
+
+    /// Poll non-blocking Co-op Room connection, ordered server op stream
+    /// reconciliation (with deterministic provisional rollback & rebase), and
+    /// presence/lifecycle events.
     fn poll_coop_room(&mut self, ctx: &egui::Context) {
         if self.project_sync.is_e2ee_active() {
             self.enforce_e2ee_coop_disconnect();
@@ -3544,10 +3889,12 @@ impl App {
                     self.project_sync.coop.connecting = None;
                     self.project_sync.coop.busy = false;
                     self.project_sync.coop.error = None;
+                    self.project_sync.coop.resync_banner = None;
+                    let reconciler = CollabReconciler::from_handle(&handle, &self.engine);
                     let room_id = handle.room_id().to_owned();
                     let session_id = handle.session_id().to_owned();
                     let role = handle.role();
-                    let server_seq = handle.last_server_seq();
+                    let server_seq = reconciler.applied_server_seq();
                     let peers: Vec<CollabPresence> = handle.peers().into_values().collect();
                     let peer_count = peers.len().max(1);
                     self.project_sync.coop.local_session_id = session_id;
@@ -3561,6 +3908,7 @@ impl App {
                         server_seq,
                     };
                     self.project_sync.coop.handle = Some(*handle);
+                    self.project_sync.coop.reconciler = Some(reconciler);
                     self.project_sync.coop.sync_canvas();
                     self.say(Level::Ok, "Joined Co-op Room");
                 }
@@ -3580,9 +3928,7 @@ impl App {
                 }
                 Ok(CoopConnectResult::ResyncRequired(message)) => {
                     let banner = format_resync_required_message(&message);
-                    self.project_sync.coop.reset();
-                    self.project_sync.coop.error = Some(banner.clone());
-                    self.say(Level::Warning, banner);
+                    self.pause_coop_for_resync(banner);
                 }
                 Ok(CoopConnectResult::Failed(why)) => {
                     self.project_sync.coop.reset();
@@ -3597,24 +3943,26 @@ impl App {
         }
 
         let (
-            incoming_ops,
+            ordered_ops,
             events,
             latest_peers,
             handle_e2ee_revoked,
             handle_resync_required,
             handle_resync_message,
             handle_disconnected,
+            is_read_only_viewer,
         ) = {
             let Some(handle) = &self.project_sync.coop.handle else {
                 return;
             };
-            let ops = handle.poll_incoming_ops();
+            let ops = handle.poll_reconcile_stream();
             let evts = handle.poll_events();
             let peers = handle.peers().into_values().collect::<Vec<_>>();
             let e2ee_revoked = handle.is_e2ee_revoked();
             let resync_required = handle.is_resync_required();
             let resync_message = handle.resync_required_message();
             let disconnected = handle.is_disconnected();
+            let read_only = !handle.role().can_edit();
             (
                 ops,
                 evts,
@@ -3623,82 +3971,50 @@ impl App {
                 resync_required,
                 resync_message,
                 disconnected,
+                read_only,
             )
         };
 
         // Keep polling smoothly while connected to a live room.
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
 
-        // Apply incoming remote peer operations directly onto the visible Engine.
-        // Advance the durable applied sequence cursor ONLY after `apply_hosted`
-        // succeeds, and halt fail-closed on any sequence gap or apply failure.
+        // Enforce read-only Viewer ceiling: if a local edit shortcut mutated
+        // `self.engine` while connected as a Viewer, restore the authoritative
+        // room view immediately and surface a clear read-only notice.
+        if is_read_only_viewer
+            && let Some(reconciler) = self.project_sync.coop.reconciler.as_mut()
+            && self.engine.revision() != reconciler.last_synced_engine_revision()
+        {
+            let _ = reconciler.enforce_view_on_engine(&mut self.engine);
+            let notice = "Read-only Viewer: local edits are disabled during a live Co-op session."
+                .to_owned();
+            self.project_sync.coop.error = Some(notice.clone());
+            self.say(Level::Warning, notice);
+        }
+
+        // Deterministically reconcile ordered server ops (remote ops + local
+        // echoes) via `CollabReconciler`, advancing `applied_server_seq` ONLY
+        // after `Engine::apply` succeeds and halting fail-closed on any gap,
+        // apply failure, or unresolvable provisional conflict.
         let mut applied_any = false;
         let mut resync_reason: Option<String> = None;
-        if !incoming_ops.is_empty() && !handle_resync_required && !handle_e2ee_revoked {
-            let evaluators = sparksmith_core::Evaluators {
-                footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
-                board: crate::pcb_editor::board_shape::host_evaluator(),
-            };
-            for incoming in incoming_ops {
-                let applied_seq = self
-                    .project_sync
-                    .coop
-                    .handle
-                    .as_ref()
-                    .map_or(0, CollabSessionHandle::applied_server_seq);
-                if incoming.seq > 0 && incoming.seq <= applied_seq {
-                    continue;
+        if !ordered_ops.is_empty() && !handle_resync_required && !handle_e2ee_revoked {
+            let evaluators = Self::coop_evaluators();
+            if let (Some(handle), Some(reconciler)) = (
+                self.project_sync.coop.handle.as_ref(),
+                self.project_sync.coop.reconciler.as_mut(),
+            ) {
+                let outcome =
+                    reconciler.reconcile_stream(handle, &mut self.engine, ordered_ops, evaluators);
+                if outcome.engine_updated {
+                    applied_any = true;
+                    self.files.observe(&self.engine, self.now);
+                } else if outcome.confirmed_local_ops > 0 {
+                    applied_any = true;
                 }
-                let expected_seq = applied_seq.saturating_add(1);
-                if incoming.seq != expected_seq {
-                    let detail = format!(
-                        "sequence gap: expected op seq {expected_seq}, received seq {}",
-                        incoming.seq
-                    );
-                    let banner = self
-                        .project_sync
-                        .coop
-                        .handle
-                        .as_ref()
-                        .map(|h| h.report_apply_failed(incoming.seq, &detail))
-                        .unwrap_or_else(|| format_resync_required_message(&detail));
+                if let Some(banner) = outcome.conflict_banner.or(outcome.resync_banner) {
                     resync_reason = Some(banner);
-                    break;
                 }
-                let rev = self.engine.revision();
-                match self
-                    .engine
-                    .apply_hosted(rev, incoming.operation, evaluators)
-                {
-                    Ok(_) => {
-                        applied_any = true;
-                        if let Some(handle) = &self.project_sync.coop.handle
-                            && let Err(err) = handle.mark_op_applied(incoming.seq)
-                        {
-                            resync_reason = Some(format_resync_required_message(&err.to_string()));
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        let banner = self
-                            .project_sync
-                            .coop
-                            .handle
-                            .as_ref()
-                            .map(|h| h.report_apply_failed(incoming.seq, err.to_string()))
-                            .unwrap_or_else(|| {
-                                format_resync_required_message(&format!(
-                                    "failed to apply remote op seq {}: {err}",
-                                    incoming.seq
-                                ))
-                            });
-                        resync_reason = Some(banner);
-                        break;
-                    }
-                }
-            }
-            if applied_any {
-                self.files.observe(&self.engine, self.now);
             }
         }
 
@@ -3714,7 +4030,7 @@ impl App {
                     updated = true;
                 }
                 CollabEvent::LeaseRenewed(_) => {}
-                CollabEvent::ResyncRequired { message } => {
+                CollabEvent::Conflict { message, .. } | CollabEvent::ResyncRequired { message } => {
                     if resync_reason.is_none() {
                         resync_reason = Some(format_resync_required_message(&message));
                     }
@@ -3760,9 +4076,7 @@ impl App {
         }
 
         if let Some(resync_msg) = resync_reason {
-            self.project_sync.coop.reset();
-            self.project_sync.coop.error = Some(resync_msg.clone());
-            self.say(Level::Warning, resync_msg);
+            self.pause_coop_for_resync(resync_msg);
             return;
         }
 
@@ -3789,23 +4103,43 @@ impl App {
         let latest_seq = self
             .project_sync
             .coop
-            .handle
+            .reconciler
             .as_ref()
-            .map_or(0, CollabSessionHandle::last_server_seq);
-        let seq_changed = matches!(
+            .map(CollabReconciler::applied_server_seq)
+            .or_else(|| {
+                self.project_sync
+                    .coop
+                    .handle
+                    .as_ref()
+                    .map(CollabSessionHandle::last_server_seq)
+            })
+            .unwrap_or(0);
+        let latest_pending = self
+            .project_sync
+            .coop
+            .reconciler
+            .as_ref()
+            .map_or(0, CollabReconciler::provisional_count);
+        let status_changed = matches!(
             self.project_sync.coop.status,
-            LiveSessionStatus::Connected { server_seq, .. } if server_seq != latest_seq
+            LiveSessionStatus::Connected {
+                server_seq,
+                pending_ops,
+                ..
+            } if server_seq != latest_seq || pending_ops != latest_pending
         );
-        if updated || seq_changed || self.project_sync.coop.peers != latest_peers {
+        if updated || status_changed || self.project_sync.coop.peers != latest_peers {
             let count = latest_peers.len().max(1);
             self.project_sync.coop.peers = latest_peers;
             if let LiveSessionStatus::Connected {
                 peer_count,
+                pending_ops,
                 server_seq,
                 ..
             } = &mut self.project_sync.coop.status
             {
                 *peer_count = count;
+                *pending_ops = latest_pending;
                 *server_seq = latest_seq;
             }
             self.project_sync.coop.sync_canvas();
@@ -5231,6 +5565,357 @@ mod tests {
             "unexpected coop error: {err}"
         );
         assert!(!ax.app.project_sync.coop.busy);
+        Ok(())
+    }
+
+    #[test]
+    fn coop_c3_provisional_reconciliation_undo_redo_automated_viewer_and_resync_ui() -> Fallible {
+        use sparksmith_assist::collab_client::CollabIncomingOp;
+        use sparksmith_core::Operation;
+        use sparksmith_core::collab::{CollabOpEnvelope, CollabOpPayload, CollabRole};
+        use sparksmith_core::layout::LayoutCommand;
+        use sparksmith_core::layout::arrange::PartMove;
+        use sparksmith_core::model::Layer;
+        use sparksmith_core::schematic::SchematicCommand;
+
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@alice".into()));
+        let base_sha = SyncHash::parse(SAMPLE_SHA).ok_or("valid sample sha")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("coop-c3").ok_or("proj")?,
+        };
+        let sync_rec = LocalSyncRecord::new_for_board(
+            pref,
+            SyncBoardSlug::main(),
+            base_sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        );
+        ax.app.open_project_sync(&ax.ctx);
+        ax.app.project_sync.record = Some(sync_rec);
+        ax.settle();
+
+        let r1 = ax.app.engine.project().instances[0].id;
+        let r2 = ax.app.engine.project().instances[1].id;
+
+        let make_remote = |seq: u64, actor: &str, client_op_id: &str, op: Operation| {
+            let envelope = CollabOpEnvelope {
+                room_id: "room-c3".into(),
+                seq,
+                client_op_id: client_op_id.into(),
+                actor: actor.into(),
+                base_revision: base_sha,
+                sent_at: 1_765_000_100 + seq,
+                payload: CollabOpPayload {
+                    operation: op.clone(),
+                    id_lease: None,
+                    assets: Vec::new(),
+                    published_drafts: None,
+                },
+                e2ee_epoch: None,
+                ciphertext_b64: None,
+            };
+            CollabIncomingOp {
+                seq,
+                actor: actor.into(),
+                client_op_id: client_op_id.into(),
+                operation: op,
+                assets: Vec::new(),
+                envelope,
+            }
+        };
+
+        // 1. Connect as Owner and submit provisional local edit + automated edit.
+        let (handle, ops_tx, _events_tx, out_rx) =
+            CollabSessionHandle::for_test("room-c3", "sess-alice", CollabRole::Owner, base_sha, 0);
+        let (conn_tx, conn_rx) = mpsc::channel();
+        ax.app.project_sync.coop.connecting = Some(conn_rx);
+        conn_tx.send(CoopConnectResult::Connected {
+            handle: Box::new(handle),
+            invite_url: "sparksmith://open/project/alice/coop-c3?room=room-c3".into(),
+        })?;
+        ax.settle();
+
+        ax.app
+            .coop_apply_local_op(Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Alice Provisional".into(),
+            }))?;
+        ax.app
+            .coop_apply_automated_ops(vec![Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![PartMove {
+                    instance: r1,
+                    position: [22.0, 16.0],
+                    rotation_deg: 90.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
+            })])?;
+        assert!(matches!(
+            ax.app.project_sync.coop.status,
+            LiveSessionStatus::Connected {
+                pending_ops: 2,
+                server_seq: 0,
+                ..
+            }
+        ));
+
+        let frame1 = out_rx.try_recv()?;
+        let frame2 = out_rx.try_recv()?;
+        let sparksmith_assist::collab_client::CollabWsFrame::Op(env_a1) = frame1 else {
+            return Err("expected Op frame 1".into());
+        };
+        let sparksmith_assist::collab_client::CollabWsFrame::Op(env_a2) = frame2 else {
+            return Err("expected Op frame 2".into());
+        };
+
+        // Peer Bob commits seq 1 (same field RenameProject!) and seq 2 (MoveParts R2)
+        // BEFORE Alice's ops echo back as seq 3 and seq 4!
+        ops_tx.send(make_remote(
+            1,
+            "sess-bob",
+            "bob-1",
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Bob First".into(),
+            }),
+        ))?;
+        ops_tx.send(make_remote(
+            2,
+            "sess-bob",
+            "bob-2",
+            Operation::Layout(LayoutCommand::MoveParts {
+                moves: vec![PartMove {
+                    instance: r2,
+                    position: [34.0, 18.0],
+                    rotation_deg: 180.0,
+                    layer: Layer::Top,
+                }],
+                copper: None,
+            }),
+        ))?;
+        let mut echo_a1 = env_a1.clone();
+        echo_a1.seq = 3;
+        ops_tx.send(CollabIncomingOp {
+            seq: 3,
+            actor: echo_a1.actor.clone(),
+            client_op_id: echo_a1.client_op_id.clone(),
+            operation: echo_a1.payload.operation.clone(),
+            assets: Vec::new(),
+            envelope: echo_a1,
+        })?;
+        let mut echo_a2 = env_a2.clone();
+        echo_a2.seq = 4;
+        ops_tx.send(CollabIncomingOp {
+            seq: 4,
+            actor: echo_a2.actor.clone(),
+            client_op_id: echo_a2.client_op_id.clone(),
+            operation: echo_a2.payload.operation.clone(),
+            assets: Vec::new(),
+            envelope: echo_a2,
+        })?;
+        ax.settle();
+
+        // Provisional queue drained cleanly, Alice's later Rename wins, R1 AND R2 moves both kept!
+        assert_eq!(ax.app.engine.project().name, "Alice Provisional");
+        assert_eq!(
+            ax.app
+                .engine
+                .project()
+                .placement_of(r1)
+                .ok_or("R1")?
+                .position_mm(),
+            [22.0, 16.0]
+        );
+        assert_eq!(
+            ax.app
+                .engine
+                .project()
+                .placement_of(r2)
+                .ok_or("R2")?
+                .position_mm(),
+            [34.0, 18.0]
+        );
+        assert!(matches!(
+            ax.app.project_sync.coop.status,
+            LiveSessionStatus::Connected {
+                pending_ops: 0,
+                server_seq: 4,
+                ..
+            }
+        ));
+
+        // 2. Per-user compensating undo & redo reverts ONLY Alice's R1 move while preserving Bob's R2!
+        assert_eq!(ax.app.coop_undo_local()?, 1);
+        assert_eq!(
+            ax.app
+                .engine
+                .project()
+                .placement_of(r1)
+                .ok_or("R1")?
+                .position_mm(),
+            [8.0, 8.0]
+        );
+        assert_eq!(
+            ax.app
+                .engine
+                .project()
+                .placement_of(r2)
+                .ok_or("R2")?
+                .position_mm(),
+            [34.0, 18.0]
+        );
+        let sparksmith_assist::collab_client::CollabWsFrame::Op(mut undo_env) =
+            out_rx.try_recv()?
+        else {
+            return Err("expected undo Op frame".into());
+        };
+        undo_env.seq = 5;
+        ops_tx.send(CollabIncomingOp {
+            seq: 5,
+            actor: undo_env.actor.clone(),
+            client_op_id: undo_env.client_op_id.clone(),
+            operation: undo_env.payload.operation.clone(),
+            assets: Vec::new(),
+            envelope: undo_env,
+        })?;
+        ax.settle();
+
+        assert_eq!(ax.app.coop_redo_local()?, 1);
+        assert_eq!(
+            ax.app
+                .engine
+                .project()
+                .placement_of(r1)
+                .ok_or("R1")?
+                .position_mm(),
+            [22.0, 16.0]
+        );
+        let sparksmith_assist::collab_client::CollabWsFrame::Op(mut redo_env) =
+            out_rx.try_recv()?
+        else {
+            return Err("expected redo Op frame".into());
+        };
+        redo_env.seq = 6;
+        ops_tx.send(CollabIncomingOp {
+            seq: 6,
+            actor: redo_env.actor.clone(),
+            client_op_id: redo_env.client_op_id.clone(),
+            operation: redo_env.payload.operation.clone(),
+            assets: Vec::new(),
+            envelope: redo_env,
+        })?;
+        ax.settle();
+        assert!(matches!(
+            ax.app.project_sync.coop.status,
+            LiveSessionStatus::Connected {
+                pending_ops: 0,
+                server_seq: 6,
+                ..
+            }
+        ));
+
+        // 3. Unresolvable provisional conflict (place unwired label, then local MoveLabel
+        //    vs peer RemoveLabel) must pause fail-closed and render the 1-click "Resync from Hub" banner!
+        let placed_lbl =
+            ax.app
+                .coop_apply_local_op(Operation::Schematic(SchematicCommand::PlaceLabel {
+                    sheet: None,
+                    name: "TMP_CONFLICT".into(),
+                    kind: sparksmith_core::model::LabelKind::Local,
+                    position: sparksmith_core::units::PointNm::from_mm_f64_rounded([6.0, 6.0])?,
+                    rotation: Default::default(),
+                    attach: None,
+                }))?;
+        let sparksmith_core::Outcome::LabelPlaced { label: lbl_id } = placed_lbl else {
+            return Err("expected LabelPlaced".into());
+        };
+        let sparksmith_assist::collab_client::CollabWsFrame::Op(mut place_env) =
+            out_rx.try_recv()?
+        else {
+            return Err("expected PlaceLabel Op frame".into());
+        };
+        place_env.seq = 7;
+        ops_tx.send(CollabIncomingOp {
+            seq: 7,
+            actor: place_env.actor.clone(),
+            client_op_id: place_env.client_op_id.clone(),
+            operation: place_env.payload.operation.clone(),
+            assets: Vec::new(),
+            envelope: place_env,
+        })?;
+        ax.settle();
+
+        ax.app
+            .coop_apply_local_op(Operation::Schematic(SchematicCommand::MoveLabel {
+                label: lbl_id,
+                position: sparksmith_core::units::PointNm::from_mm_f64_rounded([10.0, 10.0])?,
+            }))?;
+        ops_tx.send(make_remote(
+            8,
+            "sess-bob",
+            "bob-delete-label",
+            Operation::Schematic(SchematicCommand::RemoveLabel { label: lbl_id }),
+        ))?;
+        ax.settle();
+
+        assert_eq!(ax.app.project_sync.coop.status, LiveSessionStatus::Offline);
+        assert!(ax.app.project_sync.coop.resync_banner.is_some());
+        ax.settle();
+        assert!(
+            ax.texts
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains("co-op room (experimental)")),
+            "Co-op Room must stay explicitly labeled Experimental: {:?}",
+            ax.texts
+        );
+        let resync_btn = ax.find(Role::Button, "Resync from Hub")?;
+        assert!(!resync_btn.disabled, "Resync from Hub CTA must be enabled");
+        ax.click(Role::Button, "Resync from Hub")?;
+        assert!(ax.app.project_sync.coop.pending_resync_pull);
+
+        // 4. Read-only Viewer enforces ceiling on local ops, undo/redo, AND direct engine edits.
+        let (viewer_handle, viewer_ops_tx, _viewer_events_tx, viewer_out_rx) =
+            CollabSessionHandle::for_test("room-c3", "sess-carol", CollabRole::Viewer, base_sha, 0);
+        let (v_tx, v_rx) = mpsc::channel();
+        ax.app.project_sync.coop.connecting = Some(v_rx);
+        v_tx.send(CoopConnectResult::Connected {
+            handle: Box::new(viewer_handle),
+            invite_url: "sparksmith://open/project/alice/coop-c3?room=room-c3".into(),
+        })?;
+        ax.settle();
+        assert!(!ax.app.project_sync.coop.is_editing_live());
+        assert!(
+            ax.texts.iter().any(|t| t.contains("Read-only Viewer")),
+            "Viewer must see clear read-only UI indication: {:?}",
+            ax.texts
+        );
+
+        let viewer_write =
+            ax.app
+                .coop_apply_local_op(Operation::Schematic(SchematicCommand::RenameProject {
+                    name: "Viewer Hijack".into(),
+                }));
+        assert!(viewer_write.is_err_and(|e| e.is_read_only()));
+        assert!(ax.app.coop_undo_local().is_err_and(|e| e.is_read_only()));
+        assert!(ax.app.coop_redo_local().is_err_and(|e| e.is_read_only()));
+        assert!(viewer_out_rx.try_recv().is_err());
+
+        // Viewer still receives remote peer edits cleanly!
+        viewer_ops_tx.send(make_remote(
+            1,
+            "sess-bob",
+            "bob-viewer-1",
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Viewer Saw Peer Edit".into(),
+            }),
+        ))?;
+        ax.settle();
+        assert_eq!(ax.app.engine.project().name, "Viewer Saw Peer Edit");
         Ok(())
     }
 }
