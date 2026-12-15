@@ -29,6 +29,52 @@ pub use sparksmith_hub_contract::project::{
     ProjectDetail, ProjectMembersReply, ProjectSummary, RolledUpBom, RolledUpBomBoard,
     RolledUpBomLine, UpdateProjectRequest, UpsertBoardRequest,
 };
+pub use sparksmith_hub_contract::publish::{Spdx, Visibility};
+
+/// Error code emitted when multi-board 3D assembly uploads or 3D assembly notes
+/// are refused because the target project or its organization enforces E2EE
+/// (or because authoritative E2EE policy could not be verified).
+pub const E2EE_ASSEMBLY_UNSUPPORTED_CODE: &str = "e2ee.assembly_unsupported";
+
+/// Authoritative project + organization E2EE policy snapshot fetched from Hub
+/// before generating or transmitting any assembly artifact (GLB, ERC, BOM,
+/// net index, or 3D review notes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssemblyE2eePolicy {
+    pub project_e2ee_enabled: bool,
+    pub org_slug: Option<OrgSlug>,
+    pub org_require_e2ee: bool,
+    pub visibility: Visibility,
+    pub licence: Option<Spdx>,
+    pub existing_boards: Vec<BoardSummary>,
+}
+
+impl AssemblyE2eePolicy {
+    /// True whenever either the project or its owning organization enforces
+    /// Zero-Knowledge E2EE.
+    pub fn e2ee_enforced(&self) -> bool {
+        self.project_e2ee_enabled || self.org_require_e2ee
+    }
+}
+
+/// Format a clear, actionable fail-closed error when Hub rejects an assembly
+/// write due to E2EE enforcement (including mid-sync policy changes returning
+/// `409`/`503` `e2ee.assembly_unsupported` or `e2ee.required`).
+pub fn format_assembly_hub_error(context: &str, err: &HubError) -> String {
+    if let HubError::Api {
+        status,
+        code: Some(code),
+        message,
+    } = err
+        && (code == E2EE_ASSEMBLY_UNSUPPORTED_CODE
+            || code == sparksmith_hub_contract::status::codes::E2EE_REQUIRED)
+    {
+        return format!(
+            "Refused ({E2EE_ASSEMBLY_UNSUPPORTED_CODE}, HTTP {status}): multi-board 3D assembly uploads are blocked for end-to-end encrypted projects until encrypted assembly sync is supported ({message})."
+        );
+    }
+    format!("{context}: {err}")
+}
 
 /// Synchronous HTTP client for `/v1/orgs/...` and holistic project container
 /// routes on `hub.sparksmith.io`.
@@ -170,6 +216,32 @@ impl HubOrgClient {
     /// Offline-safe wrapper returning `None` on failure.
     pub fn get_project_or_offline(&self, project: &ProjectRef) -> Option<ProjectDetail> {
         self.get_project(project).ok()
+    }
+
+    /// Authoritative fail-closed lookup of project + organization E2EE policy
+    /// (and existing registered boards) before any multi-board 3D assembly
+    /// export, upload, or 3D note creation.
+    ///
+    /// Any HTTP/network/server error fails closed (`Err`) so callers never
+    /// assume plaintext is allowed when policy is unknown.
+    pub fn fetch_assembly_e2ee_policy(
+        &self,
+        project: &ProjectRef,
+    ) -> Result<AssemblyE2eePolicy, HubError> {
+        let detail = self.get_project(project)?;
+        let org_require_e2ee = if let Some(org_slug) = &detail.org_slug {
+            self.get_org_policy(org_slug)?.require_e2ee
+        } else {
+            false
+        };
+        Ok(AssemblyE2eePolicy {
+            project_e2ee_enabled: detail.e2ee_enabled,
+            org_slug: detail.org_slug,
+            org_require_e2ee,
+            visibility: detail.visibility,
+            licence: detail.licence,
+            existing_boards: detail.boards,
+        })
     }
 
     /// `PATCH /v1/projects/{pub}/{proj}` (`Admin+`)
@@ -766,6 +838,107 @@ mod tests {
                 "GET".into(),
                 format!("/v1/projects/acme/drone-v2/assemblies/blobs/{glb_sha_str}")
             )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_e2ee_policy_checks_project_org_and_fails_closed_on_error() -> TestResult {
+        let drone_ref = ProjectRef {
+            publisher: PublisherSlug::parse("acme").ok_or("pub")?,
+            project: EntryName::parse("drone-v2").ok_or("proj")?,
+        };
+        let make_detail = |e2ee_enabled: bool, org_slug: Option<&str>| -> Vec<u8> {
+            let org_json = org_slug
+                .map(|s| format!(r#""{s}""#))
+                .unwrap_or_else(|| "null".to_owned());
+            format!(
+                r#"{{
+                  "project": {{ "publisher": "acme", "project": "drone-v2" }},
+                  "title": "Drone v2",
+                  "description": "Multi-board UAV",
+                  "visibility": "private",
+                  "org_slug": {org_json},
+                  "role": "owner",
+                  "boards": [],
+                  "members": [],
+                  "docs": [],
+                  "e2ee_enabled": {e2ee_enabled},
+                  "open_notes": 0,
+                  "review_counts": {{ "approved": 0, "changes_requested": 0 }},
+                  "updated_at": 1765200500
+                }}"#
+            )
+            .into_bytes()
+        };
+
+        // 1. Project with e2ee_enabled = true -> e2ee_enforced() == true.
+        // 2. Project with e2ee_enabled = false + org require_e2ee = true -> e2ee_enforced() == true.
+        // 3. Org policy lookup 503 -> Err (fail-closed).
+        // 4. Project lookup 503 -> Err (fail-closed).
+        // 5. Plaintext project + org require_e2ee = false -> e2ee_enforced() == false.
+        let (base, handle) = run_mock_server(vec![
+            (200, "application/json", make_detail(true, None)),
+            (200, "application/json", make_detail(false, Some("acme-hw"))),
+            (
+                200,
+                "application/json",
+                br#"{ "require_e2ee": true }"#.to_vec(),
+            ),
+            (200, "application/json", make_detail(false, Some("acme-hw"))),
+            (
+                503,
+                "application/json",
+                br#"{ "error": { "code": "e2ee.assembly_unsupported", "message": "policy unavailable" } }"#
+                    .to_vec(),
+            ),
+            (
+                503,
+                "application/json",
+                br#"{ "error": { "code": "e2ee.required", "message": "policy lookup failed" } }"#
+                    .to_vec(),
+            ),
+            (200, "application/json", make_detail(false, Some("acme-hw"))),
+            (
+                200,
+                "application/json",
+                br#"{ "require_e2ee": false }"#.to_vec(),
+            ),
+        ])?;
+
+        let client = HubOrgClient::new(&base, Secret::new("ssp_e2ee_token").ok_or("token")?)?;
+
+        let p1 = client.fetch_assembly_e2ee_policy(&drone_ref)?;
+        assert!(p1.project_e2ee_enabled);
+        assert!(p1.e2ee_enforced());
+
+        let p2 = client.fetch_assembly_e2ee_policy(&drone_ref)?;
+        assert!(!p2.project_e2ee_enabled);
+        assert!(p2.org_require_e2ee);
+        assert!(p2.e2ee_enforced());
+
+        let p3_err = client.fetch_assembly_e2ee_policy(&drone_ref);
+        assert!(p3_err.is_err(), "org policy failure must fail closed");
+        if let Err(err) = p3_err {
+            let formatted = format_assembly_hub_error("policy lookup", &err);
+            assert!(formatted.contains(E2EE_ASSEMBLY_UNSUPPORTED_CODE));
+        }
+
+        let p4_err = client.fetch_assembly_e2ee_policy(&drone_ref);
+        assert!(p4_err.is_err(), "project policy failure must fail closed");
+        if let Err(err) = p4_err {
+            let formatted = format_assembly_hub_error("policy lookup", &err);
+            assert!(formatted.contains(E2EE_ASSEMBLY_UNSUPPORTED_CODE));
+        }
+
+        let p5 = client.fetch_assembly_e2ee_policy(&drone_ref)?;
+        assert!(!p5.e2ee_enforced());
+
+        let recorded = handle.join().map_err(|_| "server thread panicked")?;
+        assert_eq!(recorded.len(), 8);
+        assert_eq!(
+            recorded[2],
+            ("GET".into(), "/v1/orgs/acme-hw/policy".into())
         );
         Ok(())
     }

@@ -66,6 +66,10 @@ pub enum BoardReferenceStatus {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssemblyNotePin {
     pub note_id: u64,
+    /// Workspace assembly ID that owns this pin (prevents cross-assembly bleed).
+    pub assembly_id: Option<String>,
+    /// Hub assembly revision that owns this pin (`ProjectNote::assembly_rev`).
+    pub assembly_rev: Option<u64>,
     pub node_key: String,
     pub local_pos_mm: [f64; 3],
     pub normal_dir: [f32; 3],
@@ -217,13 +221,28 @@ pub struct MateEditorDraft {
 }
 
 impl MateEditorDraft {
-    fn from_entry(entry: &BoardEntry, other_boards: &[String]) -> Self {
+    fn from_entry(
+        entry: &BoardEntry,
+        resolved: Option<&Transform3>,
+        other_boards: &[String],
+    ) -> Self {
         let default_parent = other_boards.first().cloned().unwrap_or_default();
+        let (default_origin, default_rot) = resolved
+            .map(|t| (t.translation, transform3_to_intrinsic_xyz_deg(t)))
+            .unwrap_or(([0.0; 3], [0.0; 3]));
         let mut draft = Self {
             board_id: entry.id.clone(),
             kind: MateKindChoice::Explicit,
-            origin_mm: ["0.0".into(), "0.0".into(), "0.0".into()],
-            rot_deg: ["0.0".into(), "0.0".into(), "0.0".into()],
+            origin_mm: [
+                format!("{:.3}", default_origin[0]),
+                format!("{:.3}", default_origin[1]),
+                format!("{:.3}", default_origin[2]),
+            ],
+            rot_deg: [
+                format!("{:.2}", default_rot[0]),
+                format!("{:.2}", default_rot[1]),
+                format!("{:.2}", default_rot[2]),
+            ],
             parent_board: default_parent,
             parent_connector: "J1".into(),
             child_connector: "J1".into(),
@@ -763,16 +782,44 @@ pub struct LoadedAssembly {
     pub spec: AssemblySpec,
     pub projects: BTreeMap<String, Project>,
     pub drafts: BTreeMap<String, Drafts>,
-    /// Canonical board revision hash per board ID (`board_id -> sha256`).
+    /// Canonical board revision hash per occurrence ID (`occurrence_id -> sha256`).
     pub board_revisions: BTreeMap<String, String>,
-    /// Per-board pinned reference status (`Current`, `Stale`, or `Missing`).
+    /// Per-occurrence pinned reference status (`Current`, `Stale`, or `Missing`).
     pub board_statuses: BTreeMap<String, BoardReferenceStatus>,
+    /// Explicit validation or 3D mate/ERC/BOM solver failure, if any.
+    /// Non-empty `solve_error` blocks BOM/panel/GLB/Hub release fail-closed.
+    pub solve_error: Option<String>,
     pub resolved: ResolvedAssembly,
     pub report: AssemblyCheckReport,
     pub unified_bom: UnifiedAssemblyBom,
 }
 
 impl LoadedAssembly {
+    /// Resolve an assembly placement's immutable `occurrence_id` (`BoardEntry::id`)
+    /// to its referenced workspace `board_id` via the typed [`BoardEntry::source_ref`].
+    pub fn resolve_occurrence_board_id(&self, occurrence_id: &str) -> Result<String, String> {
+        let entry = self
+            .spec
+            .board(occurrence_id)
+            .ok_or_else(|| format!("Assembly placement '{occurrence_id}' not found."))?;
+        match entry.source_ref() {
+            Some(sparksmith_assembly::BoardSourceRef::ContainerBoard { board_id }) => {
+                Ok(board_id.to_owned())
+            }
+            Some(sparksmith_assembly::BoardSourceRef::ExternalProject {
+                project_path,
+                board_id,
+            }) => board_id.map(str::to_owned).ok_or_else(|| {
+                format!(
+                    "Placement '{occurrence_id}' references external project '{project_path}', which is not a board in the active workspace."
+                )
+            }),
+            None => Err(format!(
+                "Placement '{occurrence_id}' does not declare a valid board source."
+            )),
+        }
+    }
+
     /// Return every board reference that is missing or stale (blocks release / Hub sync).
     pub fn missing_or_stale_boards(&self) -> Vec<(String, String)> {
         let mut issues = Vec::new();
@@ -812,6 +859,41 @@ impl LoadedAssembly {
         }
         issues
     }
+
+    /// Fail-closed release gate enforced before BOM export, panelization,
+    /// `.glb`/`.sc` export, and Hub sync. Refuses whenever boards are empty,
+    /// any pinned board is missing or stale, or validation/solving failed.
+    pub fn check_release_ready(&self) -> Result<(), String> {
+        if self.spec.boards.is_empty() {
+            return Err("Add at least one child board before exporting or releasing.".into());
+        }
+        let issues = self.missing_or_stale_boards();
+        if !issues.is_empty() {
+            let details: Vec<String> = issues.into_iter().map(|(_, msg)| msg).collect();
+            return Err(format!(
+                "Export blocked — missing or stale pinned board reference(s): {}",
+                details.join(" | ")
+            ));
+        }
+        if let Some(err) = &self.solve_error {
+            return Err(format!(
+                "Export blocked — assembly validation or solver failed: {err}"
+            ));
+        }
+        self.spec.validate()?;
+        if self.resolved.boards.len() != self.spec.boards.len() {
+            return Err("Export blocked — one or more boards could not be resolved in 3D.".into());
+        }
+        Ok(())
+    }
+}
+
+const MAX_ASSEMBLY_UNDO_STEPS: usize = 128;
+
+#[derive(Clone, Debug)]
+struct AssemblyUndoEntry {
+    label: String,
+    spec: AssemblySpec,
 }
 
 /// Persistent UI state for the Multi-Board Assembly Authoring & Inspector window
@@ -820,6 +902,8 @@ pub struct AssemblyInspectorState {
     pub open: bool,
     /// True when the full-window live 3D `Workspace::Assembly` mode is active.
     pub workspace_active: bool,
+    /// Selected workspace assembly manifest ID (`ProjectWorkspace::assemblies[i].id`).
+    pub active_assembly_id: Option<String>,
     pub tab: AssemblyTab,
     pub path_input: String,
     pub add_board_path_input: String,
@@ -849,11 +933,21 @@ pub struct AssemblyInspectorState {
     pub last_hub_assembly_rev: Option<u64>,
     pub hub_sync_busy: bool,
     pub hub_sync_stage: Option<String>,
+    /// Explicit non-fatal warning when an assembly snapshot committed on Hub
+    /// but follow-up BOM or 3D note retrieval failed.
+    pub hub_sync_warning: Option<String>,
     pub hub_project_input: String,
     pub draft_note_body: String,
     pub pending_actions: Vec<AssemblyUiAction>,
     gizmo_drag_prev: Option<egui::Pos2>,
-    workspace_synced_gen: u64,
+    gizmo_drag_undo_recorded: bool,
+    /// Cache key bound to `(document_epoch, workspace_generation, active_engine_rev, active_assembly_id)`.
+    workspace_synced_key: Option<(u64, u64, u64, Option<String>)>,
+    /// True when a workspace-backed assembly has edits waiting to be committed
+    /// into `ProjectWorkspace::extra_entries`.
+    pending_workspace_commit: bool,
+    undo_stack: Vec<AssemblyUndoEntry>,
+    redo_stack: Vec<AssemblyUndoEntry>,
     picking_file: Option<Receiver<Option<PathBuf>>>,
     picking_save_as: Option<Receiver<Option<PathBuf>>>,
     picking_add_board: Option<Receiver<Option<PathBuf>>>,
@@ -865,6 +959,7 @@ impl Default for AssemblyInspectorState {
         Self {
             open: false,
             workspace_active: false,
+            active_assembly_id: None,
             tab: AssemblyTab::BoardsMates,
             path_input: String::new(),
             add_board_path_input: String::new(),
@@ -893,11 +988,16 @@ impl Default for AssemblyInspectorState {
             last_hub_assembly_rev: None,
             hub_sync_busy: false,
             hub_sync_stage: None,
+            hub_sync_warning: None,
             hub_project_input: String::new(),
             draft_note_body: String::new(),
             pending_actions: Vec::new(),
             gizmo_drag_prev: None,
-            workspace_synced_gen: 0,
+            gizmo_drag_undo_recorded: false,
+            workspace_synced_key: None,
+            pending_workspace_commit: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             picking_file: None,
             picking_save_as: None,
             picking_add_board: None,
@@ -915,6 +1015,212 @@ impl AssemblyInspectorState {
         self.open = false;
     }
 
+    /// Completely reset all document-scoped assembly state when replacing or
+    /// opening another project so Project A's scene, notes, edits, and Hub
+    /// destination never leak into Project B.
+    pub fn reset_for_document(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Select a specific embedded workspace assembly by its manifest `id`
+    /// (e.g. clicking Assembly #2 in the Browser). Never falls back to index 0.
+    pub fn select_workspace_assembly(&mut self, assembly_id: &str) {
+        if self.active_assembly_id.as_deref() == Some(assembly_id)
+            && self.loaded.as_ref().is_some_and(|l| l.path.is_none())
+        {
+            return;
+        }
+        self.active_assembly_id = Some(assembly_id.to_owned());
+        self.loaded = None;
+        self.workspace_synced_key = None;
+        self.pending_workspace_commit = false;
+        self.panel_plan = None;
+        self.mate_editor = None;
+        self.ic_editor = None;
+        self.selected_member = None;
+        self.isolated_board = None;
+        self.snap_guide = None;
+        self.gizmo_active_axis = None;
+        self.gizmo_hovered_axis = None;
+        self.gizmo_drag_prev = None;
+        self.gizmo_drag_undo_recorded = false;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.hub_notes
+            .retain(|pin| pin.assembly_id.as_deref() == Some(assembly_id));
+        self.rolled_up_bom = None;
+        self.last_hub_assembly_rev = None;
+        self.hub_sync_warning = None;
+        self.error = None;
+        self.status_note = None;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn record_undo_snapshot(&mut self, label: impl Into<String>) {
+        if let Some(loaded) = &self.loaded {
+            if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(AssemblyUndoEntry {
+                label: label.into(),
+                spec: loaded.spec.clone(),
+            });
+            self.redo_stack.clear();
+        }
+    }
+
+    fn mark_mutated(&mut self) {
+        if let Some(loaded) = self.loaded.as_mut() {
+            loaded.dirty = true;
+            if loaded.path.is_none() {
+                self.pending_workspace_commit = true;
+            }
+        }
+    }
+
+    /// Clear workspace-backed dirty indicator once the enclosing `.sparksmith`
+    /// project finishes saving.
+    pub fn mark_workspace_saved(&mut self) {
+        if let Some(loaded) = self.loaded.as_mut()
+            && loaded.path.is_none()
+            && !self.pending_workspace_commit
+        {
+            loaded.dirty = false;
+        }
+    }
+
+    /// Undo the most recent assembly edit (board placement/mate, detach,
+    /// interconnect, or metadata edit) and re-solve live.
+    pub fn undo(&mut self) -> Result<Option<String>, String> {
+        let Some(prev) = self.undo_stack.pop() else {
+            return Ok(None);
+        };
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        let current_spec = loaded.spec.clone();
+        loaded.spec = prev.spec;
+        recompute_loaded(loaded)?;
+        self.redo_stack.push(AssemblyUndoEntry {
+            label: prev.label.clone(),
+            spec: current_spec,
+        });
+        self.panel_plan = None;
+        self.mate_editor = None;
+        self.ic_editor = None;
+        self.error = None;
+        self.status_note = Some(format!("Undid {}", prev.label));
+        self.mark_mutated();
+        Ok(Some(prev.label))
+    }
+
+    /// Redo the most recently undone assembly edit and re-solve live.
+    pub fn redo(&mut self) -> Result<Option<String>, String> {
+        let Some(next) = self.redo_stack.pop() else {
+            return Ok(None);
+        };
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        let current_spec = loaded.spec.clone();
+        loaded.spec = next.spec;
+        recompute_loaded(loaded)?;
+        self.undo_stack.push(AssemblyUndoEntry {
+            label: next.label.clone(),
+            spec: current_spec,
+        });
+        self.panel_plan = None;
+        self.mate_editor = None;
+        self.ic_editor = None;
+        self.error = None;
+        self.status_note = Some(format!("Redid {}", next.label));
+        self.mark_mutated();
+        Ok(Some(next.label))
+    }
+
+    /// Commit any pending edits to a workspace-backed assembly into
+    /// `ProjectWorkspace::assemblies` and `ProjectWorkspace::extra_entries`,
+    /// bumping `workspace.generation` and marking `workspace.structure_dirty`.
+    pub(crate) fn commit_to_workspace(
+        &mut self,
+        workspace: &mut crate::app::workspace::ProjectWorkspace,
+        active_engine: &sparksmith_core::Engine,
+        document_epoch: u64,
+    ) -> Result<bool, String> {
+        if !self.pending_workspace_commit {
+            return Ok(false);
+        }
+        let Some(loaded) = self.loaded.as_ref() else {
+            self.pending_workspace_commit = false;
+            return Ok(false);
+        };
+        if loaded.path.is_some() {
+            self.pending_workspace_commit = false;
+            return Ok(false);
+        }
+
+        let json = serde_json::to_vec_pretty(&loaded.spec)
+            .map_err(|e| format!("Could not serialize workspace assembly: {e}"))?;
+
+        let target_path = if let Some(active_id) = self.active_assembly_id.clone()
+            && let Some(entry) = workspace.assemblies.iter_mut().find(|a| a.id == active_id)
+        {
+            entry.name = loaded.spec.name.clone();
+            entry.path.clone()
+        } else {
+            let base_id = self
+                .active_assembly_id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| {
+                    let stem = sparksmith_core::fabrication::stem_of(&loaded.spec.name);
+                    if stem.is_empty() {
+                        "assembly".to_owned()
+                    } else {
+                        stem
+                    }
+                });
+            let mut candidate = base_id.clone();
+            let mut suffix = 2usize;
+            while workspace.assemblies.iter().any(|a| a.id == candidate) {
+                candidate = format!("{base_id}-{suffix}");
+                suffix += 1;
+            }
+            let path = format!("assemblies/{candidate}.sparksmith-asm.json");
+            workspace
+                .assemblies
+                .push(sparksmith_core::format::AssemblyManifestEntry {
+                    id: candidate.clone(),
+                    name: loaded.spec.name.clone(),
+                    path: path.clone(),
+                });
+            self.active_assembly_id = Some(candidate);
+            path
+        };
+
+        workspace.extra_entries.insert(
+            target_path,
+            sparksmith_core::format::PreservedEntry::Text(Arc::from(json)),
+        );
+        workspace.structure_dirty = true;
+        workspace.generation = workspace.generation.saturating_add(1);
+        self.pending_workspace_commit = false;
+        self.workspace_synced_key = Some((
+            document_epoch,
+            workspace.generation,
+            active_engine.revision(),
+            self.active_assembly_id.clone(),
+        ));
+        Ok(true)
+    }
+
     /// Create a brand-new empty Layout B assembly workspace ready for adding boards.
     pub fn new_assembly(&mut self, name: impl Into<String>) {
         let name = name.into();
@@ -927,10 +1233,16 @@ impl AssemblyInspectorState {
             drafts: BTreeMap::new(),
             board_revisions: BTreeMap::new(),
             board_statuses: BTreeMap::new(),
+            solve_error: None,
             resolved: empty_resolved_assembly(),
             report: empty_check_report(),
             unified_bom: empty_unified_bom(),
         });
+        self.active_assembly_id = None;
+        self.workspace_synced_key = None;
+        self.pending_workspace_commit = false;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.path_input.clear();
         self.panel_plan = None;
         self.mate_editor = None;
@@ -951,6 +1263,11 @@ impl AssemblyInspectorState {
         {
             self.export_dir_input = parent.join("assembly-out").display().to_string();
         }
+        self.active_assembly_id = None;
+        self.workspace_synced_key = None;
+        self.pending_workspace_commit = false;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.loaded = Some(loaded);
         self.panel_plan = None;
         self.mate_editor = None;
@@ -994,6 +1311,7 @@ impl AssemblyInspectorState {
         }
         let editor_file = sparksmith_io::persistence::read_project(&board_path)
             .map_err(|e| format!("Could not open '{}': {e}", board_path.display()))?;
+        self.record_undo_snapshot("add board");
         let Some(loaded) = self.loaded.as_mut() else {
             return Err("No active assembly".into());
         };
@@ -1063,6 +1381,7 @@ impl AssemblyInspectorState {
         );
         loaded.dirty = true;
         recompute_loaded(loaded)?;
+        self.mark_mutated();
         self.panel_plan = None;
         self.error = None;
         self.status_note = Some(format!("Added board '{id}'"));
@@ -1071,6 +1390,10 @@ impl AssemblyInspectorState {
 
     /// Remove a board by ID (pruning dangling mates/interconnects) and live re-solve.
     pub fn remove_board(&mut self, board_id: &str) -> Result<(), String> {
+        if self.loaded.is_none() {
+            return Err("No active assembly".into());
+        }
+        self.record_undo_snapshot(format!("remove board '{board_id}'"));
         let Some(loaded) = self.loaded.as_mut() else {
             return Err("No active assembly".into());
         };
@@ -1108,6 +1431,7 @@ impl AssemblyInspectorState {
             self.mate_editor = None;
         }
         recompute_loaded(loaded)?;
+        self.mark_mutated();
         self.panel_plan = None;
         self.error = None;
         self.status_note = Some(format!("Removed board '{board_id}'"));
@@ -1120,9 +1444,19 @@ impl AssemblyInspectorState {
         board_id: &str,
         placement: BoardPlacement,
     ) -> Result<(), String> {
+        self.apply_board_placement_inner(board_id, placement, true)
+    }
+
+    fn apply_board_placement_inner(
+        &mut self,
+        board_id: &str,
+        placement: BoardPlacement,
+        record_undo: bool,
+    ) -> Result<(), String> {
         let Some(loaded) = self.loaded.as_mut() else {
             return Err("No active assembly".into());
         };
+        let prev_spec = loaded.spec.clone();
         let mut candidate = loaded.spec.clone();
         let entry = candidate
             .boards
@@ -1143,10 +1477,62 @@ impl AssemblyInspectorState {
         loaded.resolved = resolved;
         loaded.report = report;
         loaded.unified_bom = unified_bom;
+        loaded.solve_error = None;
         loaded.dirty = true;
+        if record_undo {
+            if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(AssemblyUndoEntry {
+                label: format!("placement edit on '{board_id}'"),
+                spec: prev_spec,
+            });
+            self.redo_stack.clear();
+        }
+        self.mark_mutated();
         self.panel_plan = None;
         self.error = None;
         self.status_note = Some(format!("Updated mate for '{board_id}'"));
+        Ok(())
+    }
+
+    /// Explicitly detach a parametrically mated board into [`BoardPlacement::Explicit`]
+    /// while preserving its exact resolved 3D transform (both position AND rotation!).
+    pub fn detach_board_mate(&mut self, board_id: &str) -> Result<(), String> {
+        let Some(loaded) = &self.loaded else {
+            return Err("No active assembly".into());
+        };
+        let entry = loaded
+            .spec
+            .board(board_id)
+            .ok_or_else(|| format!("Board '{board_id}' not found"))?;
+        if matches!(entry.placement, BoardPlacement::Explicit { .. }) {
+            self.status_note = Some(format!(
+                "Board '{board_id}' already uses explicit placement."
+            ));
+            return Ok(());
+        }
+        let rb = loaded.resolved.boards.get(board_id).ok_or_else(|| {
+            format!("Board '{board_id}' transform is unresolved; cannot detach mate.")
+        })?;
+        let origin_mm = rb.transform.translation;
+        let rot_deg = transform3_to_intrinsic_xyz_deg(&rb.transform);
+        let placement = BoardPlacement::Explicit {
+            origin_nm: [
+                Nm::from_mm_f64_rounded(origin_mm[0]).map_err(|e| e.to_string())?,
+                Nm::from_mm_f64_rounded(origin_mm[1]).map_err(|e| e.to_string())?,
+                Nm::from_mm_f64_rounded(origin_mm[2]).map_err(|e| e.to_string())?,
+            ],
+            rotation_mdeg: [
+                Angle::from_degrees_f64_rounded(rot_deg[0]).map_err(|e| e.to_string())?,
+                Angle::from_degrees_f64_rounded(rot_deg[1]).map_err(|e| e.to_string())?,
+                Angle::from_degrees_f64_rounded(rot_deg[2]).map_err(|e| e.to_string())?,
+            ],
+        };
+        self.apply_board_placement(board_id, placement)?;
+        self.status_note = Some(format!(
+            "Detached mate for '{board_id}' (preserved resolved 3D transform)."
+        ));
         Ok(())
     }
 
@@ -1159,6 +1545,7 @@ impl AssemblyInspectorState {
         let Some(loaded) = self.loaded.as_mut() else {
             return Err("No active assembly".into());
         };
+        let prev_spec = loaded.spec.clone();
         let mut candidate = loaded.spec.clone();
         let ic_id = interconnect.id().to_owned();
         if let Some(orig) = editing_id {
@@ -1187,7 +1574,17 @@ impl AssemblyInspectorState {
         loaded.resolved = resolved;
         loaded.report = report;
         loaded.unified_bom = unified_bom;
+        loaded.solve_error = None;
         loaded.dirty = true;
+        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(AssemblyUndoEntry {
+            label: format!("interconnect '{ic_id}'"),
+            spec: prev_spec,
+        });
+        self.redo_stack.clear();
+        self.mark_mutated();
         self.error = None;
         self.status_note = Some(format!("Saved interconnect '{ic_id}'"));
         Ok(())
@@ -1195,12 +1592,17 @@ impl AssemblyInspectorState {
 
     /// Delete an interconnect by ID and live re-solve.
     pub fn remove_interconnect(&mut self, id: &str) -> Result<(), String> {
+        if self.loaded.is_none() {
+            return Err("No active assembly".into());
+        }
+        self.record_undo_snapshot(format!("remove interconnect '{id}'"));
         let Some(loaded) = self.loaded.as_mut() else {
             return Err("No active assembly".into());
         };
         loaded.spec.interconnects.retain(|ic| ic.id() != id);
         loaded.dirty = true;
         recompute_loaded(loaded)?;
+        self.mark_mutated();
         self.error = None;
         self.status_note = Some(format!("Removed interconnect '{id}'"));
         Ok(())
@@ -1208,10 +1610,13 @@ impl AssemblyInspectorState {
 
     /// Export unified BOM (`unified-bom.csv`) and wire harness cut-list
     /// (`harness-cut-list.csv`) into `out_dir`.
+    /// Refuses fail-closed if any board is missing/stale or if solving failed
+    /// (never emits an empty BOM or overwrites valid outputs on error).
     pub fn export_unified_bom(&mut self, out_dir: &Path) -> Result<Vec<String>, String> {
         let Some(loaded) = &self.loaded else {
             return Err("Open or create an assembly first".into());
         };
+        loaded.check_release_ready()?;
         std::fs::create_dir_all(out_dir)
             .map_err(|e| format!("Could not create '{}': {e}", out_dir.display()))?;
         let mut written = Vec::new();
@@ -1243,6 +1648,9 @@ impl AssemblyInspectorState {
         let (Some(loaded), Some(plan)) = (&self.loaded, &self.panel_plan) else {
             return false;
         };
+        if loaded.check_release_ready().is_err() {
+            return true;
+        }
         let Ok((boards, request)) = build_assembly_panel_inputs(loaded, self.panel_prefer) else {
             return true;
         };
@@ -1258,6 +1666,7 @@ impl AssemblyInspectorState {
         let Some(loaded) = &self.loaded else {
             return Err("Open or create an assembly first".into());
         };
+        loaded.check_release_ready()?;
         let (boards, req) = build_assembly_panel_inputs(loaded, self.panel_prefer)?;
         let plan = plan_mixed_panel(&boards, &req).map_err(|e| format!("{e}"))?;
         self.panel_plan = Some(plan);
@@ -1270,6 +1679,11 @@ impl AssemblyInspectorState {
     /// Atomically stage, preflight-check, readback-verify, and publish the
     /// assembly mixed-board panel via [`export_mixed_panel_staged`] (`M2`).
     pub fn export_mixed_panel(&mut self, out_dir: &Path) -> Result<Vec<String>, String> {
+        if let Some(loaded) = &self.loaded {
+            loaded.check_release_ready()?;
+        } else {
+            return Err("Open or create an assembly first".into());
+        }
         if self.panel_plan_is_stale() {
             return Err(
                 "Mixed-panel inputs or depanelization preference changed; click Preview Mixed Panel again before exporting."
@@ -1282,6 +1696,7 @@ impl AssemblyInspectorState {
         let Some(loaded) = &self.loaded else {
             return Err("Open or create an assembly first".into());
         };
+        loaded.check_release_ready()?;
         let Some(plan) = &self.panel_plan else {
             return Err("Run Preview Mixed Panel first".into());
         };
@@ -1327,9 +1742,7 @@ impl AssemblyInspectorState {
         let Some(loaded) = &self.loaded else {
             return Err("Open or create an assembly first".into());
         };
-        if loaded.spec.boards.is_empty() {
-            return Err("Add at least one board before exporting .glb".into());
-        }
+        loaded.check_release_ready()?;
         std::fs::create_dir_all(out_dir)
             .map_err(|e| format!("Could not create '{}': {e}", out_dir.display()))?;
         let scene = build_assembly_glb_scene(loaded)?;
@@ -1350,6 +1763,7 @@ impl AssemblyInspectorState {
         let Some(loaded) = &self.loaded else {
             return Err("Open or create an assembly first".into());
         };
+        loaded.check_release_ready()?;
         let specs = build_wire_harness_sc_specs(loaded)?;
         if specs.is_empty() {
             return Err("This assembly has no wire harnesses to export to .sc".into());
@@ -1594,23 +2008,67 @@ fn empty_unified_bom() -> UnifiedAssemblyBom {
     }
 }
 
+/// Decompose a rigid [`Transform3`] rotation matrix into intrinsic X → Y → Z
+/// Euler angles in degrees (`[0, 360)`), inverting `Transform3::intrinsic_xyz`
+/// (`Rx(a) · Ry(b) · Rz(c)`).
+pub(crate) fn transform3_to_intrinsic_xyz_deg(t: &Transform3) -> [f64; 3] {
+    let r = &t.rotation;
+    let sb = r[0][2].clamp(-1.0, 1.0);
+    let b = sb.asin();
+    let (a, c) = if sb.abs() < 0.999_999 {
+        ((-r[1][2]).atan2(r[2][2]), (-r[0][1]).atan2(r[0][0]))
+    } else if sb > 0.0 {
+        // Gimbal lock at +90°: sin(a + c) = r[1][0], cos(a + c) = r[1][1]
+        (r[1][0].atan2(r[1][1]), 0.0)
+    } else {
+        // Gimbal lock at -90°: -sin(a - c) = r[1][0], cos(a - c) = r[1][1]
+        ((-r[1][0]).atan2(r[1][1]), 0.0)
+    };
+    let norm = |rad: f64| {
+        let deg = rad.to_degrees().rem_euclid(360.0);
+        if (deg - 360.0).abs() < 1e-6 || deg.abs() < 1e-9 {
+            0.0
+        } else {
+            deg
+        }
+    };
+    [norm(a), norm(b), norm(c)]
+}
+
 fn recompute_loaded(loaded: &mut LoadedAssembly) -> Result<(), String> {
     if loaded.spec.boards.is_empty() {
         loaded.resolved = empty_resolved_assembly();
         loaded.report = empty_check_report();
         loaded.unified_bom = empty_unified_bom();
+        loaded.solve_error = None;
         return Ok(());
     }
-    loaded.spec.validate()?;
+    if let Err(err) = loaded.spec.validate() {
+        loaded.solve_error = Some(err.clone());
+        return Err(err);
+    }
     let refs: BTreeMap<String, &Project> = loaded
         .projects
         .iter()
         .map(|(k, v)| (k.clone(), v))
         .collect();
-    loaded.resolved = ResolvedAssembly::solve(&loaded.spec, &refs)?;
-    loaded.report = check_assembly(&loaded.spec, &refs)?;
-    loaded.unified_bom = build_unified_bom(&loaded.spec, &refs)?;
-    Ok(())
+    match (
+        ResolvedAssembly::solve(&loaded.spec, &refs),
+        check_assembly(&loaded.spec, &refs),
+        build_unified_bom(&loaded.spec, &refs),
+    ) {
+        (Ok(resolved), Ok(report), Ok(unified_bom)) => {
+            loaded.resolved = resolved;
+            loaded.report = report;
+            loaded.unified_bom = unified_bom;
+            loaded.solve_error = None;
+            Ok(())
+        }
+        (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+            loaded.solve_error = Some(err.clone());
+            Err(err)
+        }
+    }
 }
 
 /// Load a Layout B `.sparksmith-asm.json` manifest and solve all boards, mates,
@@ -1673,6 +2131,7 @@ pub fn load_assembly(asm_path: &Path) -> Result<LoadedAssembly, String> {
         drafts,
         board_revisions,
         board_statuses,
+        solve_error: None,
         resolved,
         report,
         unified_bom,
@@ -2169,6 +2628,7 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
                 l.report.passed(),
                 l.dirty,
                 l.missing_or_stale_boards(),
+                l.solve_error.clone(),
             )
         }) else {
             kit::note(
@@ -2178,11 +2638,13 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
             return;
         };
 
+        let mut meta_changed = false;
         if let Some(loaded) = state.loaded.as_mut() {
             let mut name = loaded.spec.name.clone();
             if kit::text_row(ui, "Assembly name", &mut name).changed() && name != loaded.spec.name {
                 loaded.spec.name = name;
                 loaded.dirty = true;
+                meta_changed = true;
             }
             let mut desc = loaded.spec.description.clone().unwrap_or_default();
             if kit::text_row(ui, "Description", &mut desc).changed() {
@@ -2190,24 +2652,40 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
                 if next != loaded.spec.description {
                     loaded.spec.description = next;
                     loaded.dirty = true;
+                    meta_changed = true;
                 }
             }
         }
+        if meta_changed {
+            state.mark_mutated();
+        }
 
-        let (board_count, ic_count, err_count, warn_count, passed, dirty, stale_or_missing) =
-            loaded_summary;
-        let total_errors = err_count + stale_or_missing.len();
+        let (
+            board_count,
+            ic_count,
+            err_count,
+            warn_count,
+            passed,
+            dirty,
+            stale_or_missing,
+            solve_error,
+        ) = loaded_summary;
+        let total_errors =
+            err_count + stale_or_missing.len() + usize::from(solve_error.is_some());
         let (pill_level, status_text) = verification_pill_status(
             board_count,
             total_errors,
             warn_count,
-            passed && stale_or_missing.is_empty(),
+            passed && stale_or_missing.is_empty() && solve_error.is_none(),
             dirty,
         );
         // Crisp red error status pill when assembly verification has errors (Pass 2 UX P2 #8).
         kit::row(ui, "Verification", |ui| {
             toast::state_chip(ui, pill_level, &status_text);
         });
+        if let Some(err) = &solve_error {
+            kit::refusal_wrapped(ui, err);
+        }
         for (_, reason) in &stale_or_missing {
             kit::refusal_wrapped(ui, reason);
         }
@@ -2353,6 +2831,7 @@ fn render_boards_tab(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut Assembl
     };
 
     let mut edit_board: Option<String> = None;
+    let mut detach_board: Option<String> = None;
     let mut remove_board_id: Option<String> = None;
 
     kit::section(
@@ -2455,6 +2934,11 @@ fn render_boards_tab(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut Assembl
                     {
                         edit_board = Some(entry.id.clone());
                     }
+                    if matches!(entry.placement, BoardPlacement::Mate(_))
+                        && ui_kit::button(ui, "Detach mate", Button::Small).clicked()
+                    {
+                        detach_board = Some(entry.id.clone());
+                    }
                     if ui_kit::button(ui, format!("Remove ({})", entry.id), Button::Small).clicked()
                     {
                         remove_board_id = Some(entry.id.clone());
@@ -2475,7 +2959,13 @@ fn render_boards_tab(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut Assembl
             .filter(|b| b.id != id)
             .map(|b| b.id.clone())
             .collect();
-        state.mate_editor = Some(MateEditorDraft::from_entry(entry, &others));
+        let resolved_tf = loaded.resolved.boards.get(&id).map(|rb| &rb.transform);
+        state.mate_editor = Some(MateEditorDraft::from_entry(entry, resolved_tf, &others));
+    }
+    if let Some(id) = detach_board
+        && let Err(e) = state.detach_board_mate(&id)
+    {
+        state.error = Some(e);
     }
     if let Some(id) = remove_board_id
         && let Err(e) = state.remove_board(&id)
@@ -3277,6 +3767,19 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly, actions: &mut Vec<
     let warnings: Vec<_> = loaded.report.warnings().collect();
     let stale_or_missing = loaded.missing_or_stale_boards();
 
+    if let Some(solve_err) = &loaded.solve_error {
+        kit::section(
+            ui,
+            "asm-solve-error",
+            "Validation & solver error",
+            true,
+            Some(1),
+            |ui| {
+                kit::refusal_wrapped(ui, solve_err);
+            },
+        );
+    }
+
     if !stale_or_missing.is_empty() {
         kit::section(
             ui,
@@ -3378,32 +3881,32 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly, actions: &mut Vec<
                 }
 
                 kit::actions(ui, |ui| {
-                    if let Some(board_a) = trace.boards.first()
-                        && ui_kit::button(ui, format!("Board A ({board_a})"), Button::Small)
-                            .clicked()
+                    if let Some(occ_a) = trace.boards.first()
+                        && let Ok(board_a) = loaded.resolve_occurrence_board_id(occ_a)
+                        && ui_kit::button(ui, format!("Board A ({occ_a})"), Button::Small).clicked()
                     {
                         let conn_a = trace
                             .hops
                             .first()
-                            .filter(|h| h.from_board == *board_a)
+                            .filter(|h| h.from_board == *occ_a)
                             .map(|h| h.from_connector.clone());
                         actions.push(AssemblyUiAction::JumpToBoard {
-                            board_id: board_a.clone(),
+                            board_id: board_a,
                             net_name: Some(trace.canonical_name.clone()),
                             connector: conn_a,
                         });
                     }
-                    if let Some(board_b) = trace.boards.get(1)
-                        && ui_kit::button(ui, format!("Board B ({board_b})"), Button::Small)
-                            .clicked()
+                    if let Some(occ_b) = trace.boards.get(1)
+                        && let Ok(board_b) = loaded.resolve_occurrence_board_id(occ_b)
+                        && ui_kit::button(ui, format!("Board B ({occ_b})"), Button::Small).clicked()
                     {
                         let conn_b = trace
                             .hops
                             .first()
-                            .filter(|h| h.to_board == *board_b)
+                            .filter(|h| h.to_board == *occ_b)
                             .map(|h| h.to_connector.clone());
                         actions.push(AssemblyUiAction::JumpToBoard {
-                            board_id: board_b.clone(),
+                            board_id: board_b,
                             net_name: Some(trace.canonical_name.clone()),
                             connector: conn_b,
                         });
@@ -3440,20 +3943,22 @@ fn render_finding_jump_actions(
         return;
     }
     kit::actions(ui, |ui| {
-        if let Some(board_a) = finding.boards.first()
-            && ui_kit::button(ui, format!("Open {board_a}"), Button::Small).clicked()
+        if let Some(occ_a) = finding.boards.first()
+            && let Ok(board_a) = loaded.resolve_occurrence_board_id(occ_a)
+            && ui_kit::button(ui, format!("Open {occ_a}"), Button::Small).clicked()
         {
             actions.push(AssemblyUiAction::JumpToBoard {
-                board_id: board_a.clone(),
+                board_id: board_a,
                 net_name: None,
                 connector: None,
             });
         }
-        if let Some(board_b) = finding.boards.get(1)
-            && ui_kit::button(ui, format!("Open {board_b}"), Button::Small).clicked()
+        if let Some(occ_b) = finding.boards.get(1)
+            && let Ok(board_b) = loaded.resolve_occurrence_board_id(occ_b)
+            && ui_kit::button(ui, format!("Open {occ_b}"), Button::Small).clicked()
         {
             actions.push(AssemblyUiAction::JumpToBoard {
-                board_id: board_b.clone(),
+                board_id: board_b,
                 net_name: None,
                 connector: None,
             });
@@ -3556,30 +4061,40 @@ fn render_bom_panel_tab(
         );
     }
 
+    let release_blocker = state
+        .loaded
+        .as_ref()
+        .and_then(|l| l.check_release_ready().err());
+    if let Some(reason) = &release_blocker {
+        kit::refusal_wrapped(ui, reason);
+    }
+
     kit::actions(ui, |ui| {
-        if ui_kit::button(ui, "Export Unified BOM & Cut-List", Button::Normal).clicked() {
-            let out_dir = PathBuf::from(state.export_dir_input.trim());
-            if out_dir.as_os_str().is_empty() {
-                state.error = Some("Choose an output folder first".into());
-            } else {
-                match state.export_unified_bom(&out_dir) {
-                    Ok(files) => {
-                        toast::post(
-                            ctx,
-                            Level::Ok,
-                            format!("Wrote {} assembly BOM file(s)", files.len()),
-                            Vec::new(),
-                        );
-                        state.status_note = Some(format!(
-                            "Exported {} BOM/cut-list file(s) to {}",
-                            files.len(),
-                            out_dir.display()
-                        ));
+        ui.add_enabled_ui(release_blocker.is_none(), |ui| {
+            if ui_kit::button(ui, "Export Unified BOM & Cut-List", Button::Normal).clicked() {
+                let out_dir = PathBuf::from(state.export_dir_input.trim());
+                if out_dir.as_os_str().is_empty() {
+                    state.error = Some("Choose an output folder first".into());
+                } else {
+                    match state.export_unified_bom(&out_dir) {
+                        Ok(files) => {
+                            toast::post(
+                                ctx,
+                                Level::Ok,
+                                format!("Wrote {} assembly BOM file(s)", files.len()),
+                                Vec::new(),
+                            );
+                            state.status_note = Some(format!(
+                                "Exported {} BOM/cut-list file(s) to {}",
+                                files.len(),
+                                out_dir.display()
+                            ));
+                        }
+                        Err(e) => state.error = Some(e),
                     }
-                    Err(e) => state.error = Some(e),
                 }
             }
-        }
+        });
     });
 
     let plan_stale = state.panel_plan_is_stale();
@@ -3626,13 +4141,15 @@ fn render_bom_panel_tab(
                     ),
                 );
             }
-            let can_panelize = !plan_stale;
+            let can_panelize = !plan_stale && release_blocker.is_none();
             kit::actions(ui, |ui| {
-                if ui_kit::button(ui, "Preview Mixed Panel", Button::Normal).clicked()
-                    && let Err(e) = state.preview_mixed_panel()
-                {
-                    state.error = Some(e);
-                }
+                ui.add_enabled_ui(release_blocker.is_none(), |ui| {
+                    if ui_kit::button(ui, "Preview Mixed Panel", Button::Normal).clicked()
+                        && let Err(e) = state.preview_mixed_panel()
+                    {
+                        state.error = Some(e);
+                    }
+                });
                 ui.add_enabled_ui(can_panelize, |ui| {
                     if ui_kit::button(ui, "Panelize Assembly (Mixed Panel)", Button::Primary)
                         .clicked()
@@ -3685,7 +4202,7 @@ fn render_bom_panel_tab(
                 "Export the full multi-board Studio PBR 3D assembly (.glb) or native parametric SolidCraft wire-harness routes (.sc).",
             );
             kit::actions(ui, |ui| {
-                ui.add_enabled_ui(has_boards, |ui| {
+                ui.add_enabled_ui(has_boards && release_blocker.is_none(), |ui| {
                     if ui_kit::button(ui, "Export Assembly .glb", Button::Normal).clicked() {
                         let out_dir = PathBuf::from(state.export_dir_input.trim());
                         if out_dir.as_os_str().is_empty() {
@@ -3707,7 +4224,7 @@ fn render_bom_panel_tab(
                         }
                     }
                 });
-                ui.add_enabled_ui(has_harnesses, |ui| {
+                ui.add_enabled_ui(has_harnesses && release_blocker.is_none(), |ui| {
                     if ui_kit::button(ui, "Export Wire Harness .sc", Button::Normal).clicked() {
                         let out_dir = PathBuf::from(state.export_dir_input.trim());
                         if out_dir.as_os_str().is_empty() {
@@ -3772,16 +4289,25 @@ impl AssemblyInspectorState {
     /// Synchronize the live assembly state with the open [`crate::app::workspace::ProjectWorkspace`]
     /// so every child PCB renders from the exact same board revisions used by clearance checks,
     /// fabrication, and export.
+    ///
+    /// Strictly honors [`Self::active_assembly_id`] and never silently falls back
+    /// to assembly index 0 when parsing fails or a selected assembly is missing.
     pub(crate) fn sync_from_workspace(
         &mut self,
         workspace: &crate::app::workspace::ProjectWorkspace,
         active_engine: &sparksmith_core::Engine,
+        document_epoch: u64,
     ) {
-        let sync_gen = workspace
-            .generation
-            .wrapping_mul(31)
-            .wrapping_add(active_engine.revision());
-        if self.loaded.is_some() && self.workspace_synced_gen == sync_gen {
+        let sync_key = (
+            document_epoch,
+            workspace.generation,
+            active_engine.revision(),
+            self.active_assembly_id.clone(),
+        );
+        if self.loaded.is_some()
+            && !self.pending_workspace_commit
+            && self.workspace_synced_key.as_ref() == Some(&sync_key)
+        {
             return;
         }
         // Only overwrite an externally opened `.sparksmith-asm.json` if none is loaded yet
@@ -3814,16 +4340,60 @@ impl AssemblyInspectorState {
             live_drafts.insert(id.clone(), drafts);
         }
 
-        // 2. Load embedded assembly manifest from container if present, otherwise synthesize
-        //    a default in-memory assembly placing all workspace boards cleanly side-by-side.
-        let embedded_spec: Option<AssemblySpec> = workspace
-            .assemblies
-            .first()
-            .and_then(|entry| workspace.extra_entries.get(&entry.path))
-            .and_then(|bytes| serde_json::from_slice::<AssemblySpec>(bytes.as_slice()).ok());
+        // 2. Load the selected embedded assembly manifest (strictly by `active_assembly_id`,
+        //    never silently falling back to index 0 on missing/corrupt manifest).
+        let selected_manifest = if let Some(selected_id) = self.active_assembly_id.as_deref() {
+            if let Some(entry) = workspace.assemblies.iter().find(|a| a.id == selected_id) {
+                Some(entry)
+            } else if !workspace.assemblies.is_empty() {
+                self.loaded = None;
+                self.error = Some(format!(
+                    "Assembly '{selected_id}' was not found in the open project."
+                ));
+                self.workspace_synced_key = Some(sync_key);
+                return;
+            } else {
+                None
+            }
+        } else if let Some(first) = workspace.assemblies.first() {
+            self.active_assembly_id = Some(first.id.clone());
+            Some(first)
+        } else {
+            None
+        };
 
-        let spec = if let Some(spec) = embedded_spec {
-            spec
+        let spec = if let Some(entry) = selected_manifest {
+            let Some(bytes) = workspace.extra_entries.get(&entry.path) else {
+                self.loaded = None;
+                self.error = Some(format!(
+                    "Embedded assembly '{}' ('{}') is missing its manifest payload.",
+                    entry.id, entry.path
+                ));
+                self.workspace_synced_key = Some((
+                    document_epoch,
+                    workspace.generation,
+                    active_engine.revision(),
+                    self.active_assembly_id.clone(),
+                ));
+                return;
+            };
+            match serde_json::from_slice::<AssemblySpec>(bytes.as_slice()) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.loaded = None;
+                    self.error = Some(format!(
+                        "Failed to parse assembly '{}' ('{}'): {err}",
+                        entry.id, entry.path
+                    ));
+                    self.workspace_synced_key = Some((
+                        document_epoch,
+                        workspace.generation,
+                        active_engine.revision(),
+                        self.active_assembly_id.clone(),
+                    ));
+                    return;
+                }
+            }
         } else if let Some(existing) = self.loaded.as_ref().filter(|l| l.path.is_none()) {
             let mut next = existing.spec.clone();
             // Ensure all workspace boards are present in the live spec.
@@ -3834,7 +4404,11 @@ impl AssemblyInspectorState {
                 .map(|rb| rb.substrate_aabb.max[0])
                 .fold(0.0_f64, f64::max);
             for (idx, id) in workspace.order.iter().enumerate() {
-                if !next.boards.iter().any(|b| b.id == *id) {
+                if !next
+                    .boards
+                    .iter()
+                    .any(|b| b.board_id.as_deref() == Some(id.as_str()) || b.id == *id)
+                {
                     let slot_name = workspace
                         .boards
                         .get(id)
@@ -3904,30 +4478,42 @@ impl AssemblyInspectorState {
             AssemblySpec::new(active_engine.project().name.clone(), entries)
         };
 
-        // 3. Map each spec board entry to its exact workspace board revision and flag any missing/stale ref.
+        // 3. Map each placement (`occurrence_id` = `entry.id`) to its referenced workspace board
+        //    (`board_id` via typed `BoardEntry::source_ref()`) and flag any missing/stale ref.
         let prev_revisions = self
             .loaded
             .as_ref()
             .map(|l| l.board_revisions.clone())
             .unwrap_or_default();
+        let prev_dirty = self.loaded.as_ref().is_some_and(|l| l.dirty);
         let mut projects = BTreeMap::new();
         let mut drafts = BTreeMap::new();
         let mut board_revisions = BTreeMap::new();
         let mut board_statuses = BTreeMap::new();
         for entry in &spec.boards {
-            let slug = entry.board_id.as_deref().unwrap_or(entry.id.as_str());
-            if let Some(proj) = live_projects.get(slug) {
+            let resolved_board_id = match entry.source_ref() {
+                Some(sparksmith_assembly::BoardSourceRef::ContainerBoard { board_id }) => {
+                    Some(board_id)
+                }
+                Some(sparksmith_assembly::BoardSourceRef::ExternalProject { board_id, .. }) => {
+                    board_id
+                }
+                None => None,
+            };
+            if let Some(board_id) = resolved_board_id
+                && let Some(proj) = live_projects.get(board_id)
+            {
                 let rev = live_revs
-                    .get(slug)
+                    .get(board_id)
                     .cloned()
                     .unwrap_or_else(|| hash_project_revision(proj));
                 projects.insert(entry.id.clone(), proj.clone());
-                if let Some(dr) = live_drafts.get(slug) {
+                if let Some(dr) = live_drafts.get(board_id) {
                     drafts.insert(entry.id.clone(), dr.clone());
                 }
                 board_revisions.insert(entry.id.clone(), rev.clone());
                 let status = if let Some(prev) = prev_revisions.get(&entry.id)
-                    && self.loaded.as_ref().is_some_and(|l| l.dirty)
+                    && prev_dirty
                     && prev != &rev
                 {
                     BoardReferenceStatus::Stale {
@@ -3939,11 +4525,14 @@ impl AssemblyInspectorState {
                 };
                 board_statuses.insert(entry.id.clone(), status);
             } else {
+                let target_desc = resolved_board_id
+                    .map(|b| format!("board '{b}'"))
+                    .unwrap_or_else(|| "an undeclared board source".to_owned());
                 board_statuses.insert(
                     entry.id.clone(),
                     BoardReferenceStatus::Missing {
                         reason: format!(
-                            "Pinned board '{}' (slug '{slug}') is missing from the open project workspace.",
+                            "Pinned placement '{}' ({target_desc}) is missing from the open project workspace.",
                             entry.id
                         ),
                     },
@@ -3951,46 +4540,71 @@ impl AssemblyInspectorState {
             }
         }
 
-        // Solve only across boards that exist; keep missing boards surfaced explicitly.
+        // Solve only when every referenced board is loaded and the spec is valid;
+        // surface any missing-board or solver error explicitly (never silently emit empty BOM).
         let refs: BTreeMap<String, &Project> =
             projects.iter().map(|(k, v)| (k.clone(), v)).collect();
-        let (resolved, report, unified_bom) = if projects.len() == spec.boards.len()
-            && !spec.boards.is_empty()
-            && spec.validate().is_ok()
-        {
+        let (resolved, report, unified_bom, solve_error) = if spec.boards.is_empty() {
+            (
+                empty_resolved_assembly(),
+                empty_check_report(),
+                empty_unified_bom(),
+                None,
+            )
+        } else if projects.len() != spec.boards.len() {
+            (
+                empty_resolved_assembly(),
+                empty_check_report(),
+                empty_unified_bom(),
+                Some(
+                    "One or more pinned boards referenced by this assembly are missing from the open workspace."
+                        .into(),
+                ),
+            )
+        } else if let Err(err) = spec.validate() {
+            (
+                empty_resolved_assembly(),
+                empty_check_report(),
+                empty_unified_bom(),
+                Some(err),
+            )
+        } else {
             match (
                 ResolvedAssembly::solve(&spec, &refs),
                 check_assembly(&spec, &refs),
                 build_unified_bom(&spec, &refs),
             ) {
-                (Ok(r), Ok(rep), Ok(bom)) => (r, rep, bom),
-                _ => (
+                (Ok(r), Ok(rep), Ok(bom)) => (r, rep, bom, None),
+                (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => (
                     empty_resolved_assembly(),
                     empty_check_report(),
                     empty_unified_bom(),
+                    Some(err),
                 ),
             }
-        } else {
-            (
-                empty_resolved_assembly(),
-                empty_check_report(),
-                empty_unified_bom(),
-            )
         };
 
+        let keep_dirty = workspace.structure_dirty && prev_dirty;
+        self.error = None;
         self.loaded = Some(LoadedAssembly {
             path: None,
-            dirty: false,
+            dirty: keep_dirty,
             spec,
             projects,
             drafts,
             board_revisions,
             board_statuses,
+            solve_error,
             resolved,
             report,
             unified_bom,
         });
-        self.workspace_synced_gen = sync_gen;
+        self.workspace_synced_key = Some((
+            document_epoch,
+            workspace.generation,
+            active_engine.revision(),
+            self.active_assembly_id.clone(),
+        ));
     }
 
     /// Build the live [`AssemblySceneInput`] for `Job::Assembly` from the currently loaded
@@ -4214,11 +4828,26 @@ impl AssemblyInspectorState {
 
     /// Apply an interactive gizmo translation (mm) or rotation (deg) delta to `board_id`,
     /// keeping `KeptBoard` caches warm (transform-only repack).
+    ///
+    /// Refuses fail-closed if `board_id` is currently positioned by a parametric
+    /// [`BoardPlacement::Mate`] — the user must click **Detach mate** first so a
+    /// rotated mated board can never be silently un-mated or have its rotation zeroed.
+    #[cfg(test)]
     pub fn apply_gizmo_delta(
         &mut self,
         board_id: &str,
         axis: GizmoAxis,
         delta: f64,
+    ) -> Result<(), String> {
+        self.apply_gizmo_delta_inner(board_id, axis, delta, true)
+    }
+
+    fn apply_gizmo_delta_inner(
+        &mut self,
+        board_id: &str,
+        axis: GizmoAxis,
+        delta: f64,
+        record_undo: bool,
     ) -> Result<(), String> {
         if !delta.is_finite() || delta.abs() < 1e-6 {
             return Ok(());
@@ -4230,7 +4859,7 @@ impl AssemblyInspectorState {
             .spec
             .board(board_id)
             .ok_or_else(|| format!("Board '{board_id}' not found"))?;
-        let rb = loaded
+        let _rb = loaded
             .resolved
             .boards
             .get(board_id)
@@ -4252,7 +4881,11 @@ impl AssemblyInspectorState {
                     rotation_mdeg[2].to_degrees_f64(),
                 ],
             ),
-            BoardPlacement::Mate(_) => (rb.transform.translation, [0.0, 0.0, 0.0]),
+            BoardPlacement::Mate(_) => {
+                return Err(format!(
+                    "Board '{board_id}' is positioned by a parametric mate. Click 'Detach mate' first to convert it to explicit placement before moving or rotating with the gizmo."
+                ));
+            }
         };
 
         let axis_idx = match axis {
@@ -4282,7 +4915,7 @@ impl AssemblyInspectorState {
                 Angle::from_degrees_f64_rounded(rot_deg[2]).map_err(|e| e.to_string())?,
             ],
         };
-        self.apply_board_placement(board_id, placement)?;
+        self.apply_board_placement_inner(board_id, placement, record_undo)?;
         self.update_connector_snap_preview(board_id);
         Ok(())
     }
@@ -4416,6 +5049,15 @@ impl AssemblyInspectorState {
             },
         ];
         let has_board_selected = matches!(self.selected_member, Some(AssemblyMemberRef::Board(_)));
+        let selected_board_is_mated =
+            if let Some(AssemblyMemberRef::Board(occ_id)) = &self.selected_member {
+                self.loaded
+                    .as_ref()
+                    .and_then(|l| l.spec.board(occ_id))
+                    .is_some_and(|e| matches!(e.placement, BoardPlacement::Mate(_)))
+            } else {
+                false
+            };
         let groups = vec![
             RibbonGroup {
                 label: "Transform",
@@ -4426,14 +5068,23 @@ impl AssemblyInspectorState {
                     RibbonTool::new("asm-translate", "move", "Move")
                         .selected(self.gizmo_mode == GizmoMode::Translate)
                         .enabled(has_board_selected)
-                        .tip("Drag selected board along X/Y/Z (transform-only repack)"),
+                        .tip("Drag selected board along X/Y/Z (detach mate first if mated)"),
                     RibbonTool::new("asm-rotate", "rotate", "Rotate")
                         .selected(self.gizmo_mode == GizmoMode::Rotate)
                         .enabled(has_board_selected)
-                        .tip("Rotate selected board around X/Y/Z"),
+                        .tip("Rotate selected board around X/Y/Z (detach mate first if mated)"),
                     RibbonTool::new("asm-snap", "component", "Snap")
                         .enabled(has_board_selected)
                         .tip("Snap selected board to nearest sibling connector pair"),
+                    RibbonTool::new("asm-detach-mate", "move", "Detach Mate")
+                        .enabled(selected_board_is_mated)
+                        .tip("Convert mated board to explicit placement preserving its 3D transform"),
+                    RibbonTool::new("asm-undo", "undo", "Undo")
+                        .enabled(self.can_undo())
+                        .tip("Undo last assembly edit"),
+                    RibbonTool::new("asm-redo", "redo", "Redo")
+                        .enabled(self.can_redo())
+                        .tip("Redo undone assembly edit"),
                 ],
             },
             RibbonGroup {
@@ -4509,6 +5160,23 @@ impl AssemblyInspectorState {
                     self.error = Some(e);
                 }
             }
+            "asm-detach-mate" => {
+                if let Some(AssemblyMemberRef::Board(occ_id)) = self.selected_member.clone()
+                    && let Err(e) = self.detach_board_mate(&occ_id)
+                {
+                    self.error = Some(e);
+                }
+            }
+            "asm-undo" => {
+                if let Err(e) = self.undo() {
+                    self.error = Some(e);
+                }
+            }
+            "asm-redo" => {
+                if let Err(e) = self.redo() {
+                    self.error = Some(e);
+                }
+            }
             "asm-xray" => {
                 self.mechanical_xray = !self.mechanical_xray;
             }
@@ -4526,9 +5194,21 @@ impl AssemblyInspectorState {
                 self.pending_actions.push(AssemblyUiAction::FitCamera);
             }
             "asm-edit-board" => {
-                if let Some(AssemblyMemberRef::Board(id)) = &self.selected_member {
-                    self.pending_actions
-                        .push(AssemblyUiAction::ReturnToBoard(id.clone()));
+                if let Some(AssemblyMemberRef::Board(occ_id)) = &self.selected_member {
+                    match self
+                        .loaded
+                        .as_ref()
+                        .ok_or_else(|| "No active assembly".to_owned())
+                        .and_then(|l| l.resolve_occurrence_board_id(occ_id))
+                    {
+                        Ok(board_id) => {
+                            self.pending_actions
+                                .push(AssemblyUiAction::ReturnToBoard(board_id));
+                        }
+                        Err(err) => {
+                            self.error = Some(err);
+                        }
+                    }
                 }
             }
             "asm-sync-hub" => {
@@ -4613,13 +5293,14 @@ pub fn assembly_workspace_canvas_ui(
             ui.horizontal(|ui| {
                 if let Some(loaded) = &state.loaded {
                     let stale_count = loaded.missing_or_stale_boards().len();
-                    let err_count = loaded.report.errors().count() + stale_count;
+                    let solve_err = usize::from(loaded.solve_error.is_some());
+                    let err_count = loaded.report.errors().count() + stale_count + solve_err;
                     let warn_count = loaded.report.warnings().count();
                     let (lvl, text) = verification_pill_status(
                         loaded.spec.boards.len(),
                         err_count,
                         warn_count,
-                        loaded.report.passed() && stale_count == 0,
+                        loaded.report.passed() && stale_count == 0 && solve_err == 0,
                         loaded.dirty,
                     );
                     toast::state_chip(ui, lvl, &text);
@@ -4718,6 +5399,7 @@ fn handle_gizmo_drag(
     if primary_pressed && let Some(axis) = state.gizmo_hovered_axis {
         state.gizmo_active_axis = Some(axis);
         state.gizmo_drag_prev = pointer_pos;
+        state.gizmo_drag_undo_recorded = false;
         return true;
     }
 
@@ -4743,8 +5425,16 @@ fn handle_gizmo_drag(
                     GizmoMode::Rotate => f64::from(proj_px) * 0.5,
                     GizmoMode::None => 0.0,
                 };
-                if let Err(e) = state.apply_gizmo_delta(&board_id, active, delta) {
-                    state.error = Some(e);
+                let record_undo = !state.gizmo_drag_undo_recorded;
+                match state.apply_gizmo_delta_inner(&board_id, active, delta, record_undo) {
+                    Ok(()) => {
+                        state.gizmo_drag_undo_recorded = true;
+                    }
+                    Err(e) => {
+                        state.error = Some(e);
+                        state.gizmo_active_axis = None;
+                        state.gizmo_drag_prev = None;
+                    }
                 }
             }
         }
@@ -4754,6 +5444,7 @@ fn handle_gizmo_drag(
     if !primary_down {
         state.gizmo_active_axis = None;
         state.gizmo_drag_prev = None;
+        state.gizmo_drag_undo_recorded = false;
     }
     false
 }
@@ -4776,6 +5467,16 @@ fn paint_3d_note_pins(ui: &mut egui::Ui, state: &AssemblyInspectorState, scene: 
     let explode = f64::from(state.explode_fraction.clamp(0.0, 1.0));
     let t = sparksmith_ui::theme::Tokens::get();
     for (idx, pin) in state.hub_notes.iter().enumerate() {
+        if let (Some(pin_asm), Some(active_asm)) = (&pin.assembly_id, &state.active_assembly_id)
+            && pin_asm != active_asm
+        {
+            continue;
+        }
+        if let (Some(pin_rev), Some(active_rev)) = (pin.assembly_rev, state.last_hub_assembly_rev)
+            && pin_rev != active_rev
+        {
+            continue;
+        }
         let world_mm = resolve_note_world_mm(loaded, pin, explode);
         let Some(pos) = scene.viewport.project_world_to_screen(world_mm) else {
             continue;
@@ -4837,6 +5538,9 @@ fn render_assembly_dock_inspector(
     if let Some(err) = &state.error {
         kit::refusal_wrapped(ui, err);
     }
+    if let Some(warn) = &state.hub_sync_warning {
+        kit::warning_row(ui, warn);
+    }
     if let Some(note) = &state.status_note {
         kit::note(ui, note);
     }
@@ -4866,30 +5570,66 @@ fn render_assembly_dock_inspector(
             ];
             kit::choice_row(ui, "Gizmo", &mut state.gizmo_mode, &gizmo_choices);
 
-            if let Some(AssemblyMemberRef::Board(board_id)) = state.selected_member.clone() {
+            if let Some(AssemblyMemberRef::Board(occ_id)) = state.selected_member.clone() {
+                let is_mated = state
+                    .loaded
+                    .as_ref()
+                    .and_then(|l| l.spec.board(&occ_id))
+                    .is_some_and(|e| matches!(e.placement, BoardPlacement::Mate(_)));
+                let resolved_board = state
+                    .loaded
+                    .as_ref()
+                    .and_then(|l| l.resolve_occurrence_board_id(&occ_id).ok());
+                if is_mated && state.gizmo_mode != GizmoMode::None {
+                    kit::warning_row(
+                        ui,
+                        "Selected board is parametrically mated. Click Detach mate before dragging with the gizmo.",
+                    );
+                }
                 kit::actions(ui, |ui| {
-                    let iso_label = if state.isolated_board.as_deref() == Some(board_id.as_str()) {
+                    let iso_label = if state.isolated_board.as_deref() == Some(occ_id.as_str()) {
                         "Show all"
                     } else {
                         "Isolate"
                     };
                     if ui_kit::button(ui, iso_label, Button::Small).clicked() {
-                        if state.isolated_board.as_deref() == Some(board_id.as_str()) {
+                        if state.isolated_board.as_deref() == Some(occ_id.as_str()) {
                             state.isolated_board = None;
                         } else {
-                            state.isolated_board = Some(board_id.clone());
+                            state.isolated_board = Some(occ_id.clone());
                         }
+                    }
+                    if is_mated
+                        && ui_kit::button(ui, "Detach mate", Button::Small).clicked()
+                        && let Err(e) = state.detach_board_mate(&occ_id)
+                    {
+                        state.error = Some(e);
                     }
                     if ui_kit::button(ui, "Snap Connectors", Button::Small).clicked()
                         && let Err(e) = state.snap_selected_board_connectors()
                     {
                         state.error = Some(e);
                     }
-                    if ui_kit::button(ui, format!("Return to {board_id}"), Button::Small).clicked()
-                    {
-                        state
-                            .pending_actions
-                            .push(AssemblyUiAction::ReturnToBoard(board_id));
+                    let return_label = match &resolved_board {
+                        Some(bid) if bid != &occ_id => format!("Return to {bid}"),
+                        _ => format!("Return to {occ_id}"),
+                    };
+                    if ui_kit::button(ui, return_label, Button::Small).clicked() {
+                        match state
+                            .loaded
+                            .as_ref()
+                            .ok_or_else(|| "No active assembly".to_owned())
+                            .and_then(|l| l.resolve_occurrence_board_id(&occ_id))
+                        {
+                            Ok(board_id) => {
+                                state
+                                    .pending_actions
+                                    .push(AssemblyUiAction::ReturnToBoard(board_id));
+                            }
+                            Err(err) => {
+                                state.error = Some(err);
+                            }
+                        }
                     }
                 });
             }
@@ -5332,6 +6072,8 @@ mod tests {
         let mut scene = SceneController::new(ctx.clone(), crate::viewport::Viewport::detached());
         state.hub_notes.push(AssemblyNotePin {
             note_id: 1,
+            assembly_id: None,
+            assembly_rev: None,
             node_key: format!("pcb__{b2}"),
             local_pos_mm: [5.0, 5.0, 1.0],
             normal_dir: [0.0, 0.0, 1.0],
@@ -5342,6 +6084,564 @@ mod tests {
         let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             assembly_workspace_canvas_ui(ui, &mut state, &mut scene);
         });
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_selection_persistence_undo_and_reopen_across_two_assemblies() -> TestResult {
+        use crate::app::workspace::ProjectWorkspace;
+        use sparksmith_core::format::{AssemblyManifestEntry, PreservedEntry};
+
+        let _standards = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let dir = tempfile::tempdir()?;
+        let saved_path = dir.path().join("dual-asm.sparksmith");
+
+        let mut engine = Engine::demo()?;
+        let mut ws = ProjectWorkspace::single_from_engine(&engine);
+        let (sensor_slug, _) = ws.add_board(
+            "Sensor Board",
+            Some("sensor"),
+            &mut engine,
+            Default::default(),
+        )?;
+        assert_eq!(sensor_slug, "sensor");
+
+        let asm1_spec = AssemblySpec::new(
+            "Assembly One",
+            vec![
+                BoardEntry {
+                    id: "main".into(),
+                    title: Some("Main".into()),
+                    prefix: Some("B1".into()),
+                    board_id: Some("main".into()),
+                    project_path: None,
+                    placement: BoardPlacement::Explicit {
+                        origin_nm: [Nm::ZERO; 3],
+                        rotation_mdeg: [Angle::ZERO; 3],
+                    },
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+                BoardEntry {
+                    id: "sensor-a".into(),
+                    title: Some("Sensor A".into()),
+                    prefix: Some("B2".into()),
+                    board_id: Some("sensor".into()),
+                    project_path: None,
+                    placement: BoardPlacement::Explicit {
+                        origin_nm: [Nm::new(80_000_000)?, Nm::ZERO, Nm::ZERO],
+                        rotation_mdeg: [Angle::ZERO; 3],
+                    },
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+            ],
+        );
+        let asm2_spec = AssemblySpec::new(
+            "Assembly Two",
+            vec![
+                BoardEntry {
+                    id: "main".into(),
+                    title: Some("Main".into()),
+                    prefix: Some("B1".into()),
+                    board_id: Some("main".into()),
+                    project_path: None,
+                    placement: BoardPlacement::Explicit {
+                        origin_nm: [Nm::ZERO; 3],
+                        rotation_mdeg: [Angle::ZERO; 3],
+                    },
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+                BoardEntry {
+                    id: "sensor-b".into(),
+                    title: Some("Sensor B".into()),
+                    prefix: Some("B2".into()),
+                    board_id: Some("sensor".into()),
+                    project_path: None,
+                    placement: BoardPlacement::Explicit {
+                        origin_nm: [Nm::new(120_000_000)?, Nm::ZERO, Nm::ZERO],
+                        rotation_mdeg: [Angle::ZERO; 3],
+                    },
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+            ],
+        );
+        ws.assemblies = vec![
+            AssemblyManifestEntry {
+                id: "asm-1".into(),
+                name: "Assembly One".into(),
+                path: "assemblies/asm-1.sparksmith-asm.json".into(),
+            },
+            AssemblyManifestEntry {
+                id: "asm-2".into(),
+                name: "Assembly Two".into(),
+                path: "assemblies/asm-2.sparksmith-asm.json".into(),
+            },
+        ];
+        ws.extra_entries.insert(
+            "assemblies/asm-1.sparksmith-asm.json".into(),
+            PreservedEntry::Text(Arc::from(serde_json::to_vec_pretty(&asm1_spec)?)),
+        );
+        ws.extra_entries.insert(
+            "assemblies/asm-2.sparksmith-asm.json".into(),
+            PreservedEntry::Text(Arc::from(serde_json::to_vec_pretty(&asm2_spec)?)),
+        );
+
+        // Select Assembly #2 of 2 -> must open Assembly #2, NOT Assembly #1!
+        let mut state = AssemblyInspectorState::default();
+        state.select_workspace_assembly("asm-2");
+        state.sync_from_workspace(&ws, &engine, 1);
+        let loaded = state.loaded.as_ref().ok_or("asm-2 not loaded")?;
+        assert_eq!(loaded.spec.name, "Assembly Two");
+        assert!(loaded.spec.board("sensor-b").is_some());
+        assert!(loaded.spec.board("sensor-a").is_none());
+
+        // Move sensor-b in Assembly #2, commit to workspace, verify undo/redo & view-switch persistence!
+        state.apply_board_placement(
+            "sensor-b",
+            BoardPlacement::Explicit {
+                origin_nm: [
+                    Nm::new(145_000_000)?,
+                    Nm::new(25_000_000)?,
+                    Nm::new(10_000_000)?,
+                ],
+                rotation_mdeg: [Angle::ZERO; 3],
+            },
+        )?;
+        assert!(state.can_undo());
+        assert!(state.commit_to_workspace(&mut ws, &engine, 1)?);
+        assert!(ws.structure_dirty);
+
+        // Undo -> returns to 120 mm; Redo -> returns to 145 mm!
+        assert!(state.undo()?.is_some());
+        let after_undo = state
+            .loaded
+            .as_ref()
+            .and_then(|l| l.resolved.boards.get("sensor-b"))
+            .ok_or("sensor-b after undo")?
+            .transform
+            .translation;
+        assert!((after_undo[0] - 120.0).abs() < 1e-3);
+
+        assert!(state.redo()?.is_some());
+        assert!(state.commit_to_workspace(&mut ws, &engine, 1)?);
+
+        // Simulate view switch (bump workspace generation and re-sync): edit MUST persist!
+        ws.generation += 1;
+        state.sync_from_workspace(&ws, &engine, 1);
+        let after_switch = state
+            .loaded
+            .as_ref()
+            .and_then(|l| l.resolved.boards.get("sensor-b"))
+            .ok_or("sensor-b after switch")?
+            .transform
+            .translation;
+        assert!((after_switch[0] - 145.0).abs() < 1e-3);
+        assert!((after_switch[1] - 25.0).abs() < 1e-3);
+        assert!((after_switch[2] - 10.0).abs() < 1e-3);
+
+        // Save multi-board file to disk and reopen -> BOTH assemblies preserve their exact state!
+        let multi = ws.to_multi_board_file(&engine);
+        sparksmith_io::persistence::write_multi_board_project(&saved_path, &multi)?;
+        let reopened = sparksmith_io::persistence::read_multi_board_project(&saved_path)?;
+        let dk = engine.project().stackup.dk_estimates.0.clone();
+        let (ws2, eng2) = ProjectWorkspace::from_multi_board(reopened, None, false, None, &dk)?;
+
+        let mut state2 = AssemblyInspectorState::default();
+        state2.select_workspace_assembly("asm-2");
+        state2.sync_from_workspace(&ws2, &eng2, 2);
+        let reopened_pos = state2
+            .loaded
+            .as_ref()
+            .and_then(|l| l.resolved.boards.get("sensor-b"))
+            .ok_or("reopened sensor-b")?
+            .transform
+            .translation;
+        assert!((reopened_pos[0] - 145.0).abs() < 1e-3);
+        assert!((reopened_pos[1] - 25.0).abs() < 1e-3);
+
+        // Assembly #1 must still be intact at 80 mm!
+        state2.select_workspace_assembly("asm-1");
+        state2.sync_from_workspace(&ws2, &eng2, 2);
+        let asm1_pos = state2
+            .loaded
+            .as_ref()
+            .and_then(|l| l.resolved.boards.get("sensor-a"))
+            .ok_or("reopened sensor-a")?
+            .transform
+            .translation;
+        assert!((asm1_pos[0] - 80.0).abs() < 1e-3);
+
+        // Corrupt asm-2 JSON must FAIL explicitly (NEVER silently fall back to asm-1!).
+        let mut corrupt_ws = ws2;
+        corrupt_ws.extra_entries.insert(
+            "assemblies/asm-2.sparksmith-asm.json".into(),
+            PreservedEntry::Text(Arc::from(b"{ not valid json".to_vec())),
+        );
+        let mut state3 = AssemblyInspectorState::default();
+        state3.select_workspace_assembly("asm-2");
+        state3.sync_from_workspace(&corrupt_ws, &eng2, 3);
+        assert!(state3.loaded.is_none());
+        assert!(
+            state3
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("asm-2") && e.contains("parse")),
+            "expected explicit parse error, got: {:?}",
+            state3.error
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn occurrence_to_board_return_and_multi_placement_move_isolation() -> TestResult {
+        use crate::app::workspace::ProjectWorkspace;
+        use sparksmith_core::format::{AssemblyManifestEntry, PreservedEntry};
+
+        let _standards = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let mut engine = Engine::demo()?;
+        let mut ws = ProjectWorkspace::single_from_engine(&engine);
+        let _ = ws.add_board("Sensor", Some("sensor"), &mut engine, Default::default())?;
+
+        // Two placements (`sensor-left`, `sensor-right`) referencing the SAME `board_id: "sensor"`.
+        let spec = AssemblySpec::new(
+            "multi-sensor",
+            vec![
+                BoardEntry {
+                    id: "ctrl".into(),
+                    title: Some("Controller".into()),
+                    prefix: Some("B1".into()),
+                    board_id: Some("main".into()),
+                    project_path: None,
+                    placement: BoardPlacement::Explicit {
+                        origin_nm: [Nm::ZERO; 3],
+                        rotation_mdeg: [Angle::ZERO; 3],
+                    },
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+                BoardEntry {
+                    id: "sensor-left".into(),
+                    title: Some("Sensor Left".into()),
+                    prefix: Some("S1".into()),
+                    board_id: Some("sensor".into()),
+                    project_path: None,
+                    placement: BoardPlacement::Explicit {
+                        origin_nm: [Nm::new(70_000_000)?, Nm::ZERO, Nm::ZERO],
+                        rotation_mdeg: [Angle::ZERO; 3],
+                    },
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+                BoardEntry {
+                    id: "sensor-right".into(),
+                    title: Some("Sensor Right".into()),
+                    prefix: Some("S2".into()),
+                    board_id: Some("sensor".into()),
+                    project_path: None,
+                    placement: BoardPlacement::Explicit {
+                        origin_nm: [Nm::new(140_000_000)?, Nm::ZERO, Nm::ZERO],
+                        rotation_mdeg: [Angle::ZERO; 3],
+                    },
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+            ],
+        );
+        ws.assemblies.push(AssemblyManifestEntry {
+            id: "multi-sensor".into(),
+            name: "Multi Sensor".into(),
+            path: "assemblies/multi-sensor.sparksmith-asm.json".into(),
+        });
+        ws.extra_entries.insert(
+            "assemblies/multi-sensor.sparksmith-asm.json".into(),
+            PreservedEntry::Text(Arc::from(serde_json::to_vec_pretty(&spec)?)),
+        );
+
+        let mut state = AssemblyInspectorState::default();
+        state.select_workspace_assembly("multi-sensor");
+        state.sync_from_workspace(&ws, &engine, 1);
+
+        // Return to board resolves `occurrence_id -> board_id` ("sensor-right" -> "sensor").
+        state.selected_member = Some(AssemblyMemberRef::Board("sensor-right".into()));
+        state.on_ribbon_tool("asm-edit-board");
+        let actions = state.take_actions();
+        assert_eq!(
+            actions,
+            vec![AssemblyUiAction::ReturnToBoard("sensor".into())]
+        );
+
+        // Pin a 3D note on `sensor-left`, move ONLY `sensor-right`, and verify `sensor-left`'s
+        // transform AND its 3D note world coordinates are completely untouched!
+        let note_on_left = AssemblyNotePin {
+            note_id: 42,
+            assembly_id: Some("multi-sensor".into()),
+            assembly_rev: Some(1),
+            node_key: "pcb__sensor-left".into(),
+            local_pos_mm: [5.0, 4.0, 1.6],
+            normal_dir: [0.0, 0.0, 1.0],
+            author: "alice@acme.com".into(),
+            body: "Check left sensor clearance".into(),
+            resolved: false,
+        };
+        let before_left_pos = state
+            .loaded
+            .as_ref()
+            .and_then(|l| l.resolved.boards.get("sensor-left"))
+            .ok_or("sensor-left")?
+            .transform;
+        let before_note_world =
+            resolve_note_world_mm(state.loaded.as_ref().ok_or("loaded")?, &note_on_left, 0.0);
+
+        state.gizmo_mode = GizmoMode::Translate;
+        state.apply_gizmo_delta("sensor-right", GizmoAxis::Y, 35.0)?;
+
+        let after_left_pos = state
+            .loaded
+            .as_ref()
+            .and_then(|l| l.resolved.boards.get("sensor-left"))
+            .ok_or("sensor-left after")?
+            .transform;
+        let after_right_pos = state
+            .loaded
+            .as_ref()
+            .and_then(|l| l.resolved.boards.get("sensor-right"))
+            .ok_or("sensor-right after")?
+            .transform;
+        let after_note_world = resolve_note_world_mm(
+            state.loaded.as_ref().ok_or("loaded after")?,
+            &note_on_left,
+            0.0,
+        );
+
+        assert_eq!(before_left_pos.translation, after_left_pos.translation);
+        assert_eq!(before_note_world, after_note_world);
+        assert!((after_right_pos.translation[1] - 35.0).abs() < 1e-3);
+        Ok(())
+    }
+
+    #[test]
+    fn mated_board_gizmo_requires_explicit_detach_and_preserves_3d_rotation() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let p1 = dir.path().join("base.sparksmith");
+        let p2 = dir.path().join("mezz.sparksmith");
+        write_demo_board(&p1, "Base", 50.0, 40.0)?;
+        write_demo_board(&p2, "Mezzanine", 30.0, 25.0)?;
+
+        let mut state = AssemblyInspectorState::default();
+        state.new_assembly("mated-rig");
+        let b1 = state.add_board_from_path(p1)?;
+        let b2 = state.add_board_from_path(p2)?;
+
+        let (conn1, conn2) = {
+            let loaded = state.loaded.as_ref().ok_or("loaded")?;
+            let c1 = board_connector_designators(loaded.projects.get(&b1))
+                .into_iter()
+                .next()
+                .ok_or("no conn1")?;
+            let c2 = board_connector_designators(loaded.projects.get(&b2))
+                .into_iter()
+                .next()
+                .ok_or("no conn2")?;
+            (c1, c2)
+        };
+
+        // Create a face-to-face stacked mate with 90° Z rotation (non-trivial 3D rotation!).
+        state.apply_board_placement(
+            &b2,
+            BoardPlacement::Mate(MateConstraint::StackedBoardToBoard {
+                parent_board: b1,
+                parent_connector: conn1,
+                child_connector: conn2,
+                mated_height_nm: Nm::new(10_000_000)?,
+                rotation_mdeg: Angle::from_degrees_f64_rounded(90.0)?,
+                face_to_face: true,
+            }),
+        )?;
+
+        let mated_tf = state
+            .loaded
+            .as_ref()
+            .and_then(|l| l.resolved.boards.get(&b2))
+            .ok_or("mated tf")?
+            .transform;
+
+        // Gizmo drag while mated MUST be refused without altering the mate or zeroing rotation!
+        state.gizmo_mode = GizmoMode::Translate;
+        let refused = state.apply_gizmo_delta(&b2, GizmoAxis::X, 5.0);
+        assert!(refused.is_err());
+        assert!(
+            refused.err().unwrap_or_default().contains("Detach mate"),
+            "refusal should instruct user to Detach mate"
+        );
+        assert!(matches!(
+            state
+                .loaded
+                .as_ref()
+                .and_then(|l| l.spec.board(&b2))
+                .map(|e| &e.placement),
+            Some(BoardPlacement::Mate(_))
+        ));
+
+        // Explicit Detach mate converts to Explicit preserving BOTH translation AND rotation matrix!
+        state.detach_board_mate(&b2)?;
+        assert!(matches!(
+            state
+                .loaded
+                .as_ref()
+                .and_then(|l| l.spec.board(&b2))
+                .map(|e| &e.placement),
+            Some(BoardPlacement::Explicit { .. })
+        ));
+        let detached_tf = state
+            .loaded
+            .as_ref()
+            .and_then(|l| l.resolved.boards.get(&b2))
+            .ok_or("detached tf")?
+            .transform;
+        for i in 0..3 {
+            assert!(
+                (mated_tf.translation[i] - detached_tf.translation[i]).abs() < 1e-3,
+                "translation mismatch axis {i}"
+            );
+            for j in 0..3 {
+                assert!(
+                    (mated_tf.rotation[i][j] - detached_tf.rotation[i][j]).abs() < 1e-4,
+                    "rotation mismatch [{i}][{j}]: before={} after={}",
+                    mated_tf.rotation[i][j],
+                    detached_tf.rotation[i][j]
+                );
+            }
+        }
+
+        // Now gizmo drag succeeds and preserves the detached 3D rotation!
+        state.apply_gizmo_delta(&b2, GizmoAxis::X, 5.0)?;
+        let moved_tf = state
+            .loaded
+            .as_ref()
+            .and_then(|l| l.resolved.boards.get(&b2))
+            .ok_or("moved tf")?
+            .transform;
+        assert!((moved_tf.translation[0] - (mated_tf.translation[0] + 5.0)).abs() < 1e-3);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!(
+                    (mated_tf.rotation[i][j] - moved_tf.rotation[i][j]).abs() < 1e-4,
+                    "rotation lost during translate [{i}][{j}]"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_board_and_solver_failure_refuse_bom_export_without_clobbering_existing_output()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let p1 = dir.path().join("main.sparksmith");
+        let p2 = dir.path().join("sub.sparksmith");
+        let out_dir = dir.path().join("out");
+        write_demo_board(&p1, "Main", 45.0, 35.0)?;
+        write_demo_board(&p2, "Sub", 30.0, 25.0)?;
+
+        let mut state = AssemblyInspectorState::default();
+        state.new_assembly("release-guard");
+        let b1 = state.add_board_from_path(p1)?;
+        let _b2 = state.add_board_from_path(p2)?;
+
+        // First produce a valid BOM output on disk.
+        let files = state.export_unified_bom(&out_dir)?;
+        assert!(!files.is_empty());
+        let bom_path = out_dir.join("unified-bom.csv");
+        let valid_bom_bytes = std::fs::read(&bom_path)?;
+        assert!(!valid_bom_bytes.is_empty());
+
+        // Mark b1 missing -> export_unified_bom, preview_mixed_panel, export_assembly_glb_to
+        // MUST all fail closed and leave the existing valid BOM on disk untouched!
+        if let Some(loaded) = state.loaded.as_mut() {
+            loaded.board_statuses.insert(
+                b1.clone(),
+                BoardReferenceStatus::Missing {
+                    reason: format!("Pinned board '{b1}' is missing."),
+                },
+            );
+            loaded.unified_bom = empty_unified_bom();
+        }
+        assert!(state.export_unified_bom(&out_dir).is_err());
+        assert!(state.preview_mixed_panel().is_err());
+        assert!(state.export_mixed_panel(&out_dir).is_err());
+        assert!(state.export_assembly_glb_to(&out_dir).is_err());
+        assert_eq!(
+            std::fs::read(&bom_path)?,
+            valid_bom_bytes,
+            "failed BOM export must never overwrite existing valid BOM"
+        );
+
+        // Also verify solver error blocks export even when board statuses are current.
+        if let Some(loaded) = state.loaded.as_mut() {
+            loaded.board_statuses.insert(
+                b1,
+                BoardReferenceStatus::Current {
+                    revision_hash: "ok".into(),
+                },
+            );
+            loaded.solve_error = Some("cyclic mate dependency".into());
+        }
+        let solve_err = state
+            .export_unified_bom(&out_dir)
+            .err()
+            .ok_or("expected solve_error refusal")?;
+        assert!(solve_err.contains("cyclic mate dependency"));
+        assert_eq!(std::fs::read(&bom_path)?, valid_bom_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn document_reset_clears_project_a_scene_notes_and_destination() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let p1 = dir.path().join("proj_a.sparksmith");
+        write_demo_board(&p1, "Project A", 40.0, 30.0)?;
+
+        let mut state = AssemblyInspectorState::default();
+        state.new_assembly("project-a-asm");
+        let _ = state.add_board_from_path(p1)?;
+        state.active_assembly_id = Some("asm-a".into());
+        state.workspace_active = true;
+        state.open = true;
+        state.hub_project_input = "acme/project-a".into();
+        state.last_hub_assembly_rev = Some(9);
+        state.hub_sync_warning = Some("old warning".into());
+        state.hub_notes.push(AssemblyNotePin {
+            note_id: 1,
+            assembly_id: Some("asm-a".into()),
+            assembly_rev: Some(9),
+            node_key: "pcb__board-1".into(),
+            local_pos_mm: [1.0, 2.0, 3.0],
+            normal_dir: [0.0, 0.0, 1.0],
+            author: "alice@acme.com".into(),
+            body: "Project A note".into(),
+            resolved: false,
+        });
+
+        state.reset_for_document();
+        assert!(state.loaded.is_none());
+        assert!(state.active_assembly_id.is_none());
+        assert!(!state.workspace_active);
+        assert!(!state.open);
+        assert!(state.hub_project_input.is_empty());
+        assert!(state.hub_notes.is_empty());
+        assert!(state.last_hub_assembly_rev.is_none());
+        assert!(state.hub_sync_warning.is_none());
+        assert!(!state.can_undo());
         Ok(())
     }
 }
