@@ -43,12 +43,17 @@ struct Reader {
 impl Person for Reader {
     fn show(&mut self, shown: &Shown<'_>) {
         match shown {
-            // A decision takes its first candidate.
-            Shown::Decision { id, decision, .. } => self.asked.push((
-                *id,
-                "choose".into(),
-                json!({"value": decision.candidates.first().map(|c| c.value.clone())}),
-            )),
+            // A decision takes its first candidate, except explicit approval
+            // on part/publish where part-design 0.51 puts "keep" first when
+            // non-blocking review warnings are present.
+            Shown::Decision { id, decision, .. } => {
+                let value = if decision.id == "part/publish" {
+                    Some("publish".to_owned())
+                } else {
+                    decision.candidates.first().map(|c| c.value.clone())
+                };
+                self.asked.push((*id, "choose".into(), json!({"value": value})));
+            }
             Shown::Item {
                 id, layout, data, ..
             } => {
@@ -676,8 +681,9 @@ fn sensor_answers() -> Vec<Value> {
                 row("6", "FB", "I", Some("input")),
             ], "peripherals": []}),
         ),
-        // The table states no defaults and no rules.
+        // The table states no defaults, no device modes and no rules.
         says("s6", "pin-defaults", json!({"defaults": []})),
+        says("sdm", "device-modes", json!({"modes": []})),
         says("s7", "pin-rules", json!({"rules": []})),
         says("s5", "marking-page", json!({"page": 0})),
     ]
