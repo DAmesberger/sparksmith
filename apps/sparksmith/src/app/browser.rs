@@ -6,10 +6,29 @@
 use crate::issues::{Badge, Badges};
 use crate::kit::{self, Row};
 use sparksmith_core::catalog::{MAX_QUERY, MAX_RESULTS, UpdateAvailable};
+use sparksmith_core::format::{AssemblyManifestEntry, MechanicalManifestEntry};
 use sparksmith_core::library::Definition;
 use sparksmith_core::model::sheet::SheetPath;
 use sparksmith_core::{DefinitionId, Engine, Id, Query, QueryResult, SheetId};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// One board listed in the Browser's **Boards** section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardRowInfo {
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+    pub dirty: bool,
+    pub size_label: String,
+}
+
+/// Multi-board project summary supplied by [`super::workspace::ProjectWorkspace`]
+/// to render **Boards**, **Assemblies**, and **Mechanical** in the Browser.
+pub struct WorkspaceSummary<'a> {
+    pub boards: &'a [BoardRowInfo],
+    pub assemblies: &'a [AssemblyManifestEntry],
+    pub mechanical: &'a [MechanicalManifestEntry],
+}
 
 /// What the Browser highlights: the active workspace's selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,14 +72,31 @@ pub enum Pick {
     /// Open the review that removes an instance, as its Delete… on the
     /// sheet does.
     Remove(Id),
+    /// Switch the active board in the multi-board workspace.
+    SelectBoard(String),
+    /// Open the "+ Add Board…" dialog.
+    AddBoard,
+    /// Open the rename dialog for a board.
+    RenameBoard(String),
+    /// Open the duplicate dialog for a board.
+    DuplicateBoard(String),
+    /// Open the removal impact preview dialog for a board.
+    RemoveBoard(String),
+    /// Open the multi-board assembly inspector for an assembly entry.
+    OpenAssembly(String),
 }
 
 /// What a Browser row's right-click menu is about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuTarget {
     Component(DefinitionId),
     /// An instance row, with its component lineage.
     Instance(Id, DefinitionId),
+    /// A board row in the multi-board project tree (slug, removable).
+    Board {
+        id: String,
+        can_remove: bool,
+    },
     /// A folder row, by its key.
     Folder(&'static str),
 }
@@ -69,7 +105,7 @@ pub enum MenuTarget {
 /// double-click picks, locates as Issues does, or runs what the same
 /// object's menu on the sheet runs. A folder offers the commands that add
 /// to it; a folder with none has no menu.
-pub fn menu_rows(ctx: &egui::Context, target: MenuTarget) -> crate::context_menu::Rows<Pick> {
+pub fn menu_rows(ctx: &egui::Context, target: &MenuTarget) -> crate::context_menu::Rows<Pick> {
     use crate::context_menu::Entry;
     let command = |id: &'static str, label: &str| {
         let mut entry = Entry::command(ctx, id, label, true);
@@ -80,26 +116,58 @@ pub fn menu_rows(ctx: &egui::Context, target: MenuTarget) -> crate::context_menu
         MenuTarget::Component(id) => vec![Some(Entry::act(
             "Edit component",
             "component",
-            Pick::EditComponent(id),
+            Pick::EditComponent(*id),
             true,
         ))],
         MenuTarget::Instance(id, component) => vec![
-            Some(Entry::act("Select", "select", Pick::Instance(id), true)),
-            Some(Entry::act("Locate", "zoom", Pick::Locate(id), true)),
+            Some(Entry::act("Select", "select", Pick::Instance(*id), true)),
+            Some(Entry::act("Locate", "zoom", Pick::Locate(*id), true)),
             None,
             Some(Entry::act(
                 "Edit component",
                 "component",
-                Pick::EditComponent(component),
+                Pick::EditComponent(*component),
                 true,
             )),
             None,
             Some(
-                Entry::act("Delete…", "delete", Pick::Remove(id), true)
+                Entry::act("Delete…", "delete", Pick::Remove(*id), true)
                     .key_of(ctx, "schematic.delete"),
             ),
         ],
-        MenuTarget::Folder(key) => match key {
+        MenuTarget::Board { id, can_remove } => vec![
+            Some(Entry::act(
+                "Switch to board",
+                "plane",
+                Pick::SelectBoard(id.clone()),
+                true,
+            )),
+            None,
+            Some(Entry::act(
+                "Rename board…",
+                "edit",
+                Pick::RenameBoard(id.clone()),
+                true,
+            )),
+            Some(Entry::act(
+                "Duplicate board…",
+                "copy",
+                Pick::DuplicateBoard(id.clone()),
+                true,
+            )),
+            None,
+            Some(Entry::act(
+                "Remove board…",
+                "delete",
+                Pick::RemoveBoard(id.clone()),
+                *can_remove,
+            )),
+        ],
+        MenuTarget::Folder(key) => match *key {
+            "boards" => vec![
+                Some(Entry::act("Add board…", "add", Pick::AddBoard, true)),
+                command("view.switch-board", "Switch board…"),
+            ],
             "components" => vec![command("component.new", "New component…")],
             "schematic" => vec![
                 command("schematic.place", "Place part"),
@@ -341,7 +409,7 @@ fn folder(
 ) -> bool {
     let (open, at) = folder_row(ui, key, depth, label, count, branch, default_open);
     if let Some(at) = at
-        && !menu_rows(ui.ctx(), MenuTarget::Folder(key)).is_empty()
+        && !menu_rows(ui.ctx(), &MenuTarget::Folder(key)).is_empty()
     {
         menu.open(at, MenuTarget::Folder(key));
     }
@@ -677,6 +745,7 @@ fn component_pick(response: &kit::RowResponse, id: DefinitionId) -> Option<Pick>
     }
 }
 
+#[cfg(test)]
 pub fn show(
     ui: &mut egui::Ui,
     engine: &Engine,
@@ -685,9 +754,24 @@ pub fn show(
     badges: &Badges,
     menu: &mut crate::context_menu::State<MenuTarget>,
 ) -> Option<Pick> {
+    show_with_workspace(ui, engine, lit, updates, badges, menu, None)
+}
+
+/// Draw the project Browser with optional multi-board [`WorkspaceSummary`]
+/// (**Boards**, **Assemblies**, and **Mechanical**).
+#[allow(clippy::too_many_arguments)]
+pub fn show_with_workspace(
+    ui: &mut egui::Ui,
+    engine: &Engine,
+    lit: Lit,
+    updates: &[UpdateAvailable],
+    badges: &Badges,
+    menu: &mut crate::context_menu::State<MenuTarget>,
+    workspace: Option<&WorkspaceSummary<'_>>,
+) -> Option<Pick> {
     // Up and Down step through the rows after one was clicked (S1-04).
     kit::TreeNav::begin(ui.ctx(), egui::Id::unique("project-browser-tree"));
-    let pick = tree(ui, engine, lit, updates, badges, menu);
+    let pick = tree(ui, engine, lit, updates, badges, menu, workspace);
     kit::TreeNav::end(ui.ctx());
     // The open row menu; a row gone from the project closes it.
     let rows = match menu.target() {
@@ -695,7 +779,12 @@ pub fn show(
             Vec::new()
         }
         Some(MenuTarget::Instance(id, _)) if engine.project().instance(*id).is_none() => Vec::new(),
-        Some(target) => menu_rows(ui.ctx(), *target),
+        Some(MenuTarget::Board { id, .. })
+            if workspace.is_none_or(|ws| !ws.boards.iter().any(|b| b.id == *id)) =>
+        {
+            Vec::new()
+        }
+        Some(target) => menu_rows(ui.ctx(), target),
         None => Vec::new(),
     };
     match menu.show(ui.ctx(), &rows) {
@@ -704,8 +793,9 @@ pub fn show(
     }
 }
 
-/// The tree's rows; a right-click on a component or instance row opens
+/// The tree's rows; a right-click on a component, board, or instance row opens
 /// its menu.
+#[allow(clippy::too_many_arguments)]
 fn tree(
     ui: &mut egui::Ui,
     engine: &Engine,
@@ -713,6 +803,7 @@ fn tree(
     updates: &[UpdateAvailable],
     badges: &Badges,
     menu: &mut crate::context_menu::State<MenuTarget>,
+    workspace: Option<&WorkspaceSummary<'_>>,
 ) -> Option<Pick> {
     let project = engine.project();
     let mut pick = None;
@@ -724,6 +815,149 @@ fn tree(
     ui.spacing_mut().item_spacing.y = 0.0;
     if !folder(ui, menu, "project", 0, &project.name, "", false, true) {
         return pick;
+    }
+
+    if let Some(ws) = workspace
+        && !ws.boards.is_empty()
+    {
+        let multi = ws.boards.len() > 1;
+        // Auto-expand Boards once a project becomes multi-board, while keeping
+        // single-board projects collapsed and unobtrusive by default.
+        let seen_multi_key = egui::Id::unique("browser-boards-seen-multi");
+        let was_multi = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(seen_multi_key))
+            .unwrap_or(false);
+        if multi && !was_multi {
+            set_open(ui, "boards", true);
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(seen_multi_key, multi));
+
+        let active_name = ws
+            .boards
+            .iter()
+            .find(|b| b.active)
+            .map(|b| b.name.as_str())
+            .unwrap_or("");
+        let boards_count = if multi {
+            format!("{} · {active_name}", ws.boards.len())
+        } else {
+            ws.boards.len().to_string()
+        };
+        if folder(ui, menu, "boards", 1, "Boards", &boards_count, multi, multi) {
+            let can_remove = ws.boards.len() > 1;
+            for board in ws.boards {
+                let secondary = if board.dirty {
+                    format!("{} · unsaved", board.size_label)
+                } else {
+                    board.size_label.clone()
+                };
+                let tip = if board.active {
+                    format!("Active board ({})", board.id)
+                } else {
+                    format!("Switch to board {} ({})", board.name, board.id)
+                };
+                let response = kit::tree_row(
+                    ui,
+                    egui::Id::unique(("browser-workspace-board", &board.id)),
+                    &Row {
+                        depth: 2,
+                        icon: "plane",
+                        label: &board.name,
+                        secondary: &secondary,
+                        selected: board.active,
+                        tip: &tip,
+                        ..Default::default()
+                    },
+                );
+                if response.clicked {
+                    pick = Some(Pick::SelectBoard(board.id.clone()));
+                }
+                if let Some(at) = response.menu {
+                    menu.open(
+                        at,
+                        MenuTarget::Board {
+                            id: board.id.clone(),
+                            can_remove,
+                        },
+                    );
+                }
+            }
+            if kit::tree_row(
+                ui,
+                egui::Id::unique("browser-add-board"),
+                &Row {
+                    depth: 2,
+                    icon: "add",
+                    label: "+ Add Board…",
+                    tip: "Add another PCB board to this project",
+                    ..Default::default()
+                },
+            )
+            .clicked
+            {
+                pick = Some(Pick::AddBoard);
+            }
+        }
+
+        if !ws.assemblies.is_empty()
+            && folder(
+                ui,
+                menu,
+                "assemblies",
+                1,
+                "Assemblies",
+                &ws.assemblies.len().to_string(),
+                false,
+                true,
+            )
+        {
+            for asm in ws.assemblies {
+                let resp = kit::tree_row(
+                    ui,
+                    egui::Id::unique(("browser-assembly", &asm.id)),
+                    &Row {
+                        depth: 2,
+                        icon: "component",
+                        label: &asm.name,
+                        secondary: &asm.id,
+                        tip: &asm.path,
+                        ..Default::default()
+                    },
+                );
+                if resp.clicked {
+                    pick = Some(Pick::OpenAssembly(asm.id.clone()));
+                }
+            }
+        }
+
+        if !ws.mechanical.is_empty()
+            && folder(
+                ui,
+                menu,
+                "mechanical",
+                1,
+                "Mechanical",
+                &ws.mechanical.len().to_string(),
+                false,
+                false,
+            )
+        {
+            for mech in ws.mechanical {
+                let _ = kit::tree_row(
+                    ui,
+                    egui::Id::unique(("browser-mechanical", &mech.id)),
+                    &Row {
+                        depth: 2,
+                        icon: "plane",
+                        label: &mech.id,
+                        secondary: &mech.path,
+                        tip: &mech.path,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
     }
 
     let all = components(engine);
@@ -1556,13 +1790,13 @@ mod tests {
         );
         assert!(!menu.is_open());
         // A component's row edits it.
-        let edit = menu_rows(&ctx, MenuTarget::Component(r1.component.id));
+        let edit = menu_rows(&ctx, &MenuTarget::Component(r1.component.id));
         let edit = edit.into_iter().flatten().next().ok_or("Edit component")?;
         assert_eq!(edit.label, "Edit component");
         assert_eq!(edit.run, Run::Act(Pick::EditComponent(r1.component.id)));
         // Run 3, finding 21: an instance row offers what its part's menu on
         // the sheet does: Edit component and Delete….
-        let rows: Vec<_> = menu_rows(&ctx, MenuTarget::Instance(r1.id, r1.component.id))
+        let rows: Vec<_> = menu_rows(&ctx, &MenuTarget::Instance(r1.id, r1.component.id))
             .into_iter()
             .flatten()
             .map(|e| (e.label, e.run))
@@ -1607,7 +1841,7 @@ mod tests {
             "placements",
             "tracks",
         ] {
-            let rows = menu_rows(&ctx, MenuTarget::Folder(key));
+            let rows = menu_rows(&ctx, &MenuTarget::Folder(key));
             assert!(!rows.is_empty(), "{key}");
             for entry in rows.into_iter().flatten() {
                 let Run::Act(Pick::Command(id)) = entry.run else {
@@ -1728,5 +1962,139 @@ mod tests {
             vec![Pick::Component(id), Pick::EditComponent(id)],
             "click selects, the second click of a double-click edits"
         );
+    }
+
+    #[test]
+    fn browser_boards_unobtrusive_on_single_and_expanded_on_multi_with_assemblies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let single_rows = vec![BoardRowInfo {
+            id: "main".into(),
+            name: "Main".into(),
+            active: true,
+            dirty: false,
+            size_label: "60 × 40 mm".into(),
+        }];
+        let single_ws = WorkspaceSummary {
+            boards: &single_rows,
+            assemblies: &[],
+            mechanical: &[],
+        };
+        let ctx = egui::Context::default();
+        let out_single = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 1400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let mut menu = crate::context_menu::State::default();
+                kit::form(ui, |ui| {
+                    let _ = show_with_workspace(
+                        ui,
+                        &engine,
+                        Lit::default(),
+                        &[],
+                        &Badges::default(),
+                        &mut menu,
+                        Some(&single_ws),
+                    );
+                });
+            },
+        );
+        let single_text = labels(&out_single);
+        assert!(single_text.iter().any(|l| l == "Boards"));
+        // Collapsed by default on 1-board projects so `+ Add Board…` stays unobtrusive.
+        assert!(!single_text.iter().any(|l| l == "+ Add Board…"));
+
+        // Multi-board project auto-expands Boards and renders Assemblies & Mechanical.
+        let multi_rows = vec![
+            BoardRowInfo {
+                id: "main".into(),
+                name: "Main".into(),
+                active: true,
+                dirty: true,
+                size_label: "60 × 40 mm".into(),
+            },
+            BoardRowInfo {
+                id: "sensor".into(),
+                name: "Sensor".into(),
+                active: false,
+                dirty: false,
+                size_label: "30 × 20 mm".into(),
+            },
+        ];
+        let assemblies = vec![AssemblyManifestEntry {
+            id: "sys".into(),
+            name: "System Assembly".into(),
+            path: "assemblies/system.json".into(),
+        }];
+        let mechanical = vec![MechanicalManifestEntry {
+            id: "frame".into(),
+            path: "mechanical/frame.sc".into(),
+        }];
+        let multi_ws = WorkspaceSummary {
+            boards: &multi_rows,
+            assemblies: &assemblies,
+            mechanical: &mechanical,
+        };
+        let out_multi = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 1400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let mut menu = crate::context_menu::State::default();
+                kit::form(ui, |ui| {
+                    let _ = show_with_workspace(
+                        ui,
+                        &engine,
+                        Lit::default(),
+                        &[],
+                        &Badges::default(),
+                        &mut menu,
+                        Some(&multi_ws),
+                    );
+                });
+            },
+        );
+        let multi_text = labels(&out_multi);
+        assert!(multi_text.iter().any(|l| l == "Boards"));
+        assert!(multi_text.iter().any(|l| l == "Main"));
+        assert!(multi_text.iter().any(|l| l == "Sensor"));
+        assert!(multi_text.iter().any(|l| l == "+ Add Board…"));
+        assert!(multi_text.iter().any(|l| l == "Assemblies"));
+        assert!(multi_text.iter().any(|l| l == "System Assembly"));
+        assert!(multi_text.iter().any(|l| l == "Mechanical"));
+
+        // Board right-click menu offers Switch, Rename, Duplicate, and Remove.
+        let rows = menu_rows(
+            &ctx,
+            &MenuTarget::Board {
+                id: "sensor".into(),
+                can_remove: true,
+            },
+        );
+        let menu_labels: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| r.as_ref().map(|e| e.label.as_str()))
+            .collect();
+        assert_eq!(
+            menu_labels,
+            vec![
+                "Switch to board",
+                "Rename board…",
+                "Duplicate board…",
+                "Remove board…",
+            ]
+        );
+        Ok(())
     }
 }

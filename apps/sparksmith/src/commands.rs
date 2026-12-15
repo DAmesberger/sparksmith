@@ -532,6 +532,8 @@ pub enum AppCommand {
     /// Everything on the sheet or, while typing, the field's own text.
     SelectAll,
     ToggleBrowser,
+    /// Open the quick multi-board switcher (`Cmd/Ctrl+Shift+B`).
+    SwitchBoard,
     ToggleIssues,
     /// The Parts and Vias band under the PCB canvas.
     ToggleParts,
@@ -735,7 +737,7 @@ impl Command {
                 A::Undo => "entry/project.undo",
                 A::Redo => "entry/project.redo",
                 A::ToggleIssues => "panel/issues",
-                A::ToggleBrowser => "panel/browser",
+                A::ToggleBrowser | A::SwitchBoard => "panel/browser",
                 A::Messages => "panel/messages",
                 A::LibrarySources => "panel/libraries",
                 A::Settings => "panel/settings",
@@ -1580,6 +1582,10 @@ fn defaults() -> Vec<Command> {
             .chord(Chord::cmd(K::B))
             .icon("list")
             .keywords("project tree sidebar panel"),
+        app("view.switch-board", "Switch board…", A::SwitchBoard)
+            .chord(Chord::cmd(K::B).with_shift())
+            .icon("plane")
+            .keywords("board multi-board workspace switcher"),
         app("view.issues", "Show or hide Issues", A::ToggleIssues)
             .chord(Chord::cmd(K::I).with_shift())
             .icon("list")

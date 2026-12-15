@@ -4,7 +4,7 @@
 //! file locked (on Windows: open) is not waited for and keeps its version in
 //! a copy beside it (`unsaved`).
 use crate::{Error, Result};
-use sparksmith_core::format::{self, EditorFile, MAX_FILE_BYTES};
+use sparksmith_core::format::{self, EditorFile, MAX_FILE_BYTES, MultiBoardFile};
 use sparksmith_core::{Document, FirstSave};
 use std::fs::File;
 use std::{
@@ -51,6 +51,90 @@ pub struct ProjectThumbnail {
 /// anything else is refused.
 pub fn read_project(path: &Path) -> Result<EditorFile> {
     Ok(open_project(path)?.0)
+}
+
+/// Read and validate ALL boards of a project (F3 ZIP or F4 folder).
+pub fn read_multi_board_project(path: &Path) -> Result<MultiBoardFile> {
+    Ok(open_multi_board_project(path)?.0)
+}
+
+/// Open and validate ALL boards of a project (F3 ZIP or F4 folder), returning
+/// the [`MultiBoardFile`] and its [`DiskIdentity`].
+pub fn open_multi_board_project(path: &Path) -> Result<(MultiBoardFile, DiskIdentity)> {
+    check_project_path(path)?;
+    if folder::is_folder(path) {
+        return folder::open_multi_board_folder(path);
+    }
+    let mut file = File::open(path)?;
+    let identity = identity_of(&mut file)?;
+    let read = container::read_multi_board_open(file)?;
+    Ok((read, identity))
+}
+
+/// Atomically write ALL boards of `multi` to a `.sparksmith` ZIP or folder.
+pub fn write_multi_board_project(path: &Path, multi: &MultiBoardFile) -> Result<()> {
+    save_multi_board_project(path, multi, None).map(|_| ())
+}
+
+/// Atomically save ALL boards of `multi` to a `.sparksmith` ZIP or folder with
+/// optional external-change detection (`expected`).
+pub fn save_multi_board_project(
+    path: &Path,
+    multi: &MultiBoardFile,
+    expected: Option<DiskIdentity>,
+) -> Result<DiskIdentity> {
+    save_multi_board_project_over(path, multi, expected, WriteProtected::Refuse)
+}
+
+/// Atomically save ALL boards of `multi` to a `.sparksmith` ZIP or folder,
+/// honoring `protected` on write-protected destinations.
+pub fn save_multi_board_project_over(
+    path: &Path,
+    multi: &MultiBoardFile,
+    expected: Option<DiskIdentity>,
+    protected: WriteProtected,
+) -> Result<DiskIdentity> {
+    check_project_path(path)?;
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => path.canonicalize()?,
+        Ok(_) => path.to_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+    let _allowed = allow(&[&target], protected)?;
+    if folder::is_folder(&target) {
+        return folder::save_multi_board_folder(&target, multi, expected);
+    }
+    container::save_multi_board_container(&target, multi, expected)
+}
+
+/// Write ALL boards of `multi` as an F4 folder project at `path`.
+pub fn write_multi_board_project_folder(
+    path: &Path,
+    multi: &MultiBoardFile,
+) -> Result<DiskIdentity> {
+    check_project_path(path)?;
+    folder::save_multi_board_folder(path, multi, None)
+}
+
+/// Save ALL boards of `multi` to an F4 folder project at `path` with optional
+/// external-change detection via `expected`.
+pub fn save_multi_board_project_folder(
+    path: &Path,
+    multi: &MultiBoardFile,
+    expected: Option<DiskIdentity>,
+) -> Result<DiskIdentity> {
+    check_project_path(path)?;
+    folder::save_multi_board_folder(path, multi, expected)
+}
+
+/// Create a brand-new multi-board F4 folder project at `path`.
+pub fn create_multi_board_project_folder(
+    path: &Path,
+    multi: &MultiBoardFile,
+) -> Result<DiskIdentity> {
+    check_project_path(path)?;
+    folder::create_multi_board_folder(path, multi)
 }
 
 /// Read a project (F3 ZIP or F4 folder) with forward-compatibility fallback
@@ -354,6 +438,140 @@ pub struct SavedDocument {
     /// What this save gave it, for the host's engine
     /// ([`sparksmith_core::Engine::adopt_first_save`]).
     pub first: FirstSave,
+}
+
+/// A multi-board project in its file ([`save_multi_board_document`]).
+#[derive(Debug)]
+pub struct SavedMultiBoardDocument {
+    /// The identity of the file or folder.
+    pub identity: DiskIdentity,
+    /// The multi-board container as written.
+    pub multi: MultiBoardFile,
+    /// What this save gave the project on first save (`project_id`, `name`).
+    pub first: FirstSave,
+}
+
+/// Atomically save ALL boards of `multi` with `first_save` identity
+/// assignment, external-change detection (`expected`), `InUse` fallback copy,
+/// and `WriteProtected` enforcement.
+pub fn save_multi_board_document(
+    path: &Path,
+    multi: &MultiBoardFile,
+    active_board_id: &str,
+    expected: Option<DiskIdentity>,
+    nonce: &str,
+    copy: Option<&UnsavedCopy>,
+    protected: WriteProtected,
+) -> Result<SavedMultiBoardDocument> {
+    let mut written = multi.clone();
+    let first = apply_first_save_multi_board(&mut written, active_board_id, path, nonce);
+    match save_multi_board_project_over(path, &written, expected, protected) {
+        Ok(identity) => {
+            unsaved::discard(copy, path);
+            Ok(SavedMultiBoardDocument {
+                identity,
+                multi: written,
+                first,
+            })
+        }
+        Err(Error::Conflict(mut conflict)) => {
+            if !first.is_empty()
+                && let Ok(identity) = save_multi_board_project_over(
+                    &conflict.kept,
+                    multi,
+                    Some(conflict.identity),
+                    WriteProtected::Refuse,
+                )
+            {
+                conflict.identity = identity;
+            }
+            unsaved::discard(copy, &conflict.kept);
+            Err(Error::Conflict(conflict))
+        }
+        Err(Error::InUse(mut in_use)) => {
+            keep_multi_board_copy(&mut in_use, multi, copy);
+            Err(Error::InUse(in_use))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn apply_first_save_multi_board(
+    multi: &mut MultiBoardFile,
+    active_board_id: &str,
+    path: &Path,
+    nonce: &str,
+) -> FirstSave {
+    let key = if multi.boards.contains_key(active_board_id) {
+        active_board_id.to_owned()
+    } else {
+        multi.primary_board_id().to_owned()
+    };
+    let Some(active_file) = multi.boards.get(&key) else {
+        return FirstSave::default();
+    };
+    let mut doc = active_file.clone().into_document();
+    let first = sparksmith_core::first_save(&mut doc, path, nonce);
+    if !first.is_empty() {
+        let new_name = doc.project.name.clone();
+        let new_project_id = doc.project.production.project_id.clone();
+        let was_single_default_name = multi.board_entries.len() == 1
+            && multi.board_entries[0].id == format::DEFAULT_BOARD_ID
+            && multi.board_entries[0].name == multi.name;
+        multi.name = new_name.clone();
+        multi.project_id = new_project_id.clone();
+        if was_single_default_name {
+            multi.board_entries[0].name = new_name.clone();
+        }
+        for board in multi.boards.values_mut() {
+            board.project.name = new_name.clone();
+            board.project.production.project_id = new_project_id.clone();
+        }
+    }
+    first
+}
+
+fn keep_multi_board_copy(
+    in_use: &mut InUse,
+    multi: &MultiBoardFile,
+    earlier: Option<&UnsavedCopy>,
+) {
+    let ours = earlier.filter(|c| {
+        File::open(&c.path)
+            .map_err(Error::Io)
+            .and_then(|mut f| identity_of(&mut f))
+            .is_ok_and(|id| id == c.identity)
+    });
+    let written = match ours {
+        Some(copy) => container::save_multi_board_container(&copy.path, multi, Some(copy.identity))
+            .map(|identity| UnsavedCopy {
+                path: copy.path.clone(),
+                identity,
+            }),
+        None => container::stage_multi_board(&in_use.path, multi).and_then(|mut temporary| {
+            let identity = identity_of(temporary.as_file_mut())?;
+            Ok(UnsavedCopy {
+                path: beside(temporary.into_temp_path(), &in_use.path, "unsaved")?,
+                identity,
+            })
+        }),
+    };
+    match written {
+        Ok(copy) => in_use.copy = Some(copy),
+        Err(Error::Conflict(conflict)) => {
+            in_use.copy = Some(UnsavedCopy {
+                path: conflict.kept,
+                identity: conflict.identity,
+            });
+        }
+        Err(error) => {
+            in_use.copy = ours.cloned();
+            in_use.copy_problem = Some(match error {
+                Error::InUse(copy) => copy.cause,
+                other => other.to_string(),
+            });
+        }
+    }
 }
 
 /// A host's save of its document: [`sparksmith_core::first_save`] on the

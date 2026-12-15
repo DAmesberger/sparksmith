@@ -27,10 +27,11 @@ pub use newer::{
 };
 pub use tree::{
     AssemblyManifestEntry, BoardManifestEntry, ContainerState, DEFAULT_BOARD_ID,
-    DEFAULT_BOARD_PREFIX, LoadMode, MANIFEST_PATH, MechanicalManifestEntry, PreservedEntry,
-    ProjectKind, SUPPORTED_REQUIRED_FEATURES, active_board_id, active_board_prefix,
-    check_single_board_sync, decode_board_from_tree, decode_tree, encode_tree,
-    encode_tree_with_board_id, referenced_asset_hashes, validate_board_path, validate_board_slug,
+    DEFAULT_BOARD_PREFIX, LoadMode, MANIFEST_PATH, MechanicalManifestEntry, MultiBoardFile,
+    PreservedEntry, ProjectKind, SUPPORTED_REQUIRED_FEATURES, active_board_id, active_board_prefix,
+    check_single_board_sync, decode_board_from_tree, decode_multi_board_tree, decode_tree,
+    encode_multi_board_tree, encode_tree, encode_tree_with_board_id, referenced_asset_hashes,
+    validate_board_path, validate_board_slug,
 };
 
 use crate::diagnostics::{Error, Result};
@@ -84,6 +85,17 @@ const _: () = assert!(crate::library::bundle::MAX_ASSETS + 2 <= CONTAINER_MAX_EN
 /// assets), refused if it exceeds `limit`. Used by [`room`].
 pub fn tree_document_len(file: &EditorFile, limit: usize) -> Result<usize> {
     let set = tree::encode_tree_unvalidated(file)?;
+    count_text_bytes(&set, limit)
+}
+
+/// Total text bytes of an encoded [`MultiBoardFile`] tree (excluding packed
+/// binary assets), refused if it exceeds `limit`. Used by [`room`].
+pub fn tree_multi_board_document_len(multi: &MultiBoardFile, limit: usize) -> Result<usize> {
+    let set = tree::encode_multi_board_tree_unvalidated(multi)?;
+    count_text_bytes(&set, limit)
+}
+
+fn count_text_bytes(set: &files::FileSet, limit: usize) -> Result<usize> {
     let mut total: usize = 0;
     for (_, bytes) in set.iter() {
         if let files::FileBytes::Text(slice) = bytes {

@@ -424,6 +424,7 @@ impl App {
             }
             AppCommand::SelectAll => self.schematic.select_all(&self.engine),
             AppCommand::ToggleBrowser => self.toggle_browser(),
+            AppCommand::SwitchBoard => self.open_board_switcher(),
             AppCommand::ToggleIssues => self.issues.toggle(),
             AppCommand::CheckBodies => self.check_bodies(),
             AppCommand::ToggleParts => self.parts_band = !self.parts_band,

@@ -3,11 +3,11 @@
 //! engine so CLI and Desktop share one E2EE/visibility/fab-zip sync path.
 //!
 //! Subcommands:
-//! - `sync push FILE.sparksmith [--project SLUG] [--visibility private|public|link | --public | --private]
+//! - `sync push FILE.sparksmith [--board SLUG] [--project SLUG] [--visibility private|public|link | --public | --private]
 //!   [--e2ee] [--licence SPDX] [--download | --no-download] [--registry URL]`
 //! - `sync list [--limit N] [--offset N] [--registry URL]`
-//! - `sync history <FILE.sparksmith | PUBLISHER/PROJECT> [--limit N] [--offset N] [--registry URL]`
-//! - `sync restore <PUBLISHER/PROJECT> <SHA256> --out NEW_FILE.sparksmith [--registry URL]`
+//! - `sync history <FILE.sparksmith | PUBLISHER/PROJECT> [--board SLUG] [--limit N] [--offset N] [--registry URL]`
+//! - `sync restore <PUBLISHER/PROJECT> <SHA256> --out NEW_FILE.sparksmith [--board SLUG] [--registry URL]`
 //! - `sync visibility <PUBLISHER/PROJECT> <private|public|link> [--licence SPDX] [--download | --no-download] [--registry URL]`
 use serde_json::{Value, json};
 use sparksmith_assist::e2ee::AccountKeypair;
@@ -18,27 +18,28 @@ use sparksmith_assist::project_sync::{
     SyncSpdx, SyncUpdateProjectRequest, SyncVisibility, build_contract_bom, parse_project_ref,
     suggest_project_slug,
 };
+use sparksmith_core::format::{EditorFile, MultiBoardFile};
 use sparksmith_core::rules::RuleProfile;
 use sparksmith_io::settings::DEFAULT_REGISTRY_URL;
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
-sync push FILE.sparksmith [--project SLUG] [--visibility private|public|link | --public | --private] [--e2ee] [--licence SPDX] [--download | --no-download] [--registry URL]
-                                   sync a saved project revision with your Sparksmith account
+sync push FILE.sparksmith [--board SLUG] [--project SLUG] [--visibility private|public|link | --public | --private] [--e2ee] [--licence SPDX] [--download | --no-download] [--registry URL]
+                                   sync a saved board revision with your Sparksmith account
   sync list [--limit N] [--offset N] [--registry URL]
                                    list projects synced to your Sparksmith account
-  sync history <FILE.sparksmith | PUBLISHER/PROJECT> [--limit N] [--offset N] [--registry URL]
-                                   list saved revisions of a synced project
-  sync restore <PUBLISHER/PROJECT> <SHA256> --out NEW_FILE.sparksmith [--registry URL]
-                                   download a verified revision as a new project file
+  sync history <FILE.sparksmith | PUBLISHER/PROJECT> [--board SLUG] [--limit N] [--offset N] [--registry URL]
+                                   list saved revisions of a synced board
+  sync restore <PUBLISHER/PROJECT> <SHA256> --out NEW_FILE.sparksmith [--board SLUG] [--registry URL]
+                                   download a verified board revision as a new project file
   sync visibility <PUBLISHER/PROJECT> <private|public|link> [--licence SPDX] [--download | --no-download] [--registry URL]
                                    change a synced project's visibility and sharing settings";
 
-pub const PUSH_USAGE: &str = "usage: sparksmith sync push FILE.sparksmith [--project SLUG] [--visibility private|public|link | --public | --private] [--e2ee] [--licence SPDX] [--download | --no-download] [--registry URL]";
+pub const PUSH_USAGE: &str = "usage: sparksmith sync push FILE.sparksmith [--board SLUG] [--project SLUG] [--visibility private|public|link | --public | --private] [--e2ee] [--licence SPDX] [--download | --no-download] [--registry URL]";
 pub const LIST_USAGE: &str =
     "usage: sparksmith sync list [--limit N] [--offset N] [--registry URL]";
-pub const HISTORY_USAGE: &str = "usage: sparksmith sync history <FILE.sparksmith | PUBLISHER/PROJECT> [--limit N] [--offset N] [--registry URL]";
-pub const RESTORE_USAGE: &str = "usage: sparksmith sync restore <PUBLISHER/PROJECT> <SHA256> --out NEW_FILE.sparksmith [--registry URL]";
+pub const HISTORY_USAGE: &str = "usage: sparksmith sync history <FILE.sparksmith | PUBLISHER/PROJECT> [--board SLUG] [--limit N] [--offset N] [--registry URL]";
+pub const RESTORE_USAGE: &str = "usage: sparksmith sync restore <PUBLISHER/PROJECT> <SHA256> --out NEW_FILE.sparksmith [--board SLUG] [--registry URL]";
 pub const VISIBILITY_USAGE: &str = "usage: sparksmith sync visibility <PUBLISHER/PROJECT> <private|public|link> [--licence SPDX] [--download | --no-download] [--registry URL]";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -113,6 +114,7 @@ fn visibility_name(v: SyncVisibility) -> &'static str {
 #[derive(Clone, Debug)]
 struct PushArgs {
     file: PathBuf,
+    board: Option<String>,
     project_slug: Option<String>,
     visibility: Option<SyncVisibility>,
     licence: Option<String>,
@@ -124,6 +126,7 @@ struct PushArgs {
 
 fn parse_push_args(args: &[String]) -> Result<PushArgs> {
     let mut file: Option<PathBuf> = None;
+    let mut board: Option<String> = None;
     let mut project_slug: Option<String> = None;
     let mut visibility: Option<SyncVisibility> = None;
     let mut licence: Option<String> = None;
@@ -140,6 +143,7 @@ fn parse_push_args(args: &[String]) -> Result<PushArgs> {
                 .ok_or_else(|| format!("{flag} requires a value").into())
         };
         match arg.as_str() {
+            "--board" => board = Some(next("--board")?),
             "--project" => project_slug = Some(next("--project")?),
             "--visibility" => visibility = Some(parse_visibility(&next("--visibility")?)?),
             "--public" => visibility = Some(SyncVisibility::Public),
@@ -159,6 +163,7 @@ fn parse_push_args(args: &[String]) -> Result<PushArgs> {
     let file = file.ok_or_else(|| format!("sync push requires FILE.sparksmith\n{PUSH_USAGE}"))?;
     Ok(PushArgs {
         file,
+        board,
         project_slug,
         visibility,
         licence,
@@ -167,6 +172,61 @@ fn parse_push_args(args: &[String]) -> Result<PushArgs> {
         allow_browser_preview,
         registry,
     })
+}
+
+fn parse_board_slug(raw: &str) -> Result<SyncBoardSlug> {
+    SyncBoardSlug::parse(raw).ok_or_else(|| {
+        format!(
+            "invalid board slug {raw:?} (use lowercase letters, digits, hyphens, and underscores)"
+        )
+        .into()
+    })
+}
+
+/// Resolve the target board for a local `.sparksmith` container.
+///
+/// - When `--board <slug>` is given, validates that the board exists in the
+///   container.
+/// - When `--board` is omitted on a single-board container, selects that sole
+///   board (whether `main` or a custom slug like `sensor`).
+/// - When `--board` is omitted on a multi-board container, refuses cleanly
+///   (never silently picking `boards[0]` or `main`).
+fn resolve_container_board<'a>(
+    multi: &'a MultiBoardFile,
+    requested: Option<&str>,
+) -> Result<(SyncBoardSlug, &'a EditorFile, bool)> {
+    let available: Vec<&str> = multi.board_ids();
+    let is_single_main = available.as_slice() == ["main"];
+    let slug_str = match requested {
+        Some(wanted) => {
+            if !multi.boards.contains_key(wanted) {
+                return Err(format!(
+                    "Board {wanted:?} was not found in this project (available boards: {}).",
+                    available.join(", ")
+                )
+                .into());
+            }
+            wanted
+        }
+        None => match available.as_slice() {
+            [only] => *only,
+            [] => {
+                return Err("Project container has no boards to sync.".into());
+            }
+            many => {
+                return Err(format!(
+                    "Refusing ambiguous sync for multi-board project ({}): pass --board <slug> to select which board to sync.",
+                    many.join(", ")
+                )
+                .into());
+            }
+        },
+    };
+    let board_slug = parse_board_slug(slug_str)?;
+    let board_file = multi.board(slug_str).ok_or_else(|| {
+        format!("Board {slug_str:?} is listed in the manifest but missing from the container.")
+    })?;
+    Ok((board_slug, board_file, is_single_main))
 }
 
 fn push(args: &[String]) -> Result<()> {
@@ -243,7 +303,7 @@ fn push_with_client(
     keypair: Option<&AccountKeypair>,
 ) -> Result<Value> {
     let abs = crate::normalize_absolute(&opts.file)?;
-    if !abs.is_file() {
+    if !abs.exists() {
         return Err(format!("file not found: {}", abs.display()).into());
     }
     if opts.e2ee && opts.visibility == Some(SyncVisibility::Public) {
@@ -253,12 +313,22 @@ fn push_with_client(
         );
     }
 
-    let editor_file = sparksmith_io::read_project(&abs)?;
-    sparksmith_io::check_single_board_sync(&editor_file)?;
+    let (multi, _) = sparksmith_io::open_multi_board_project(&abs)?;
+    let (board_slug, editor_file, is_single_main) =
+        resolve_container_board(&multi, opts.board.as_deref())?;
+    let is_multi_board = multi.board_entries.len() > 1;
 
     let existing = store.get(&abs).cloned();
     let (pref, parent, initial_settings) = match existing.as_ref() {
         Some(rec) => {
+            if rec.has_ambiguous_legacy_head(&board_slug, is_multi_board) {
+                return Err(format!(
+                    "Local sync record for {} predates per-board tracking and cannot be unambiguously mapped to board '{}'. Re-verify or resolve the board head before pushing.",
+                    abs.display(),
+                    board_slug.as_str()
+                )
+                .into());
+            }
             // S3: Explicit settings flags on an existing project call PATCH /v1/projects/...
             // via `update_project_settings(...)`; ordinary `sync push` without flags NEVER
             // overwrites server-side privacy/licence/download!
@@ -271,7 +341,8 @@ fn push_with_client(
                 };
                 let _ = client.update_project_settings(&rec.project, &update_req)?;
             }
-            (rec.project.clone(), Some(rec.last_sha256), None)
+            let board_parent = rec.parent_for_board(&board_slug, is_single_main);
+            (rec.project.clone(), board_parent, None)
         }
         None => {
             // Rule 1 of docs/projects.md: first sync MUST explicitly state visibility
@@ -311,16 +382,23 @@ fn push_with_client(
         }
     };
 
-    let file_bytes = std::fs::read(&abs)?;
+    let file_bytes = if !is_multi_board && abs.is_file() {
+        std::fs::read(&abs)?
+    } else {
+        sparksmith_io::encode_board_container_bytes(editor_file, board_slug.as_str())?
+    };
     let previews =
         sparksmith_solidcraft::project_preview::build_sync_previews(&editor_file.project, None)?;
     let bom = build_contract_bom(&editor_file.project)?;
-    let board_name = abs
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(pref.project.as_str())
-        .to_owned();
+    let board_name = if is_multi_board {
+        board_slug.as_str().to_owned()
+    } else {
+        abs.file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(pref.project.as_str())
+            .to_owned()
+    };
     let title = if editor_file.project.name.trim().is_empty() {
         board_name.as_str()
     } else {
@@ -330,7 +408,7 @@ fn push_with_client(
 
     match client.push_revision(PushRevisionRequest {
         project_ref: pref.clone(),
-        board: SyncBoardSlug::main(),
+        board: board_slug.clone(),
         title,
         parent,
         local_record: existing.as_ref(),
@@ -356,18 +434,29 @@ fn push_with_client(
     }) {
         Ok(pushed) => {
             store.clear_pending_remix(&abs);
-            store.set(
-                &abs,
-                LocalSyncRecord {
-                    project: pref.clone(),
-                    last_sha256: pushed.revision.revision.sha256,
-                    visibility: pushed.visibility,
-                    licence: pushed.licence.clone(),
-                    download: pushed.download,
-                    uploaded_at: pushed.revision.revision.uploaded_at,
-                    e2ee_enabled: pushed.e2ee_enabled,
-                },
+            let mut next_record = existing.unwrap_or_else(|| {
+                LocalSyncRecord::new_for_board(
+                    pref.clone(),
+                    board_slug.clone(),
+                    pushed.revision.revision.sha256,
+                    pushed.visibility,
+                    pushed.licence.clone(),
+                    pushed.download,
+                    pushed.revision.revision.uploaded_at,
+                    pushed.e2ee_enabled,
+                )
+            });
+            next_record.project = pref.clone();
+            next_record.visibility = pushed.visibility;
+            next_record.licence = pushed.licence.clone();
+            next_record.download = pushed.download;
+            next_record.e2ee_enabled = pushed.e2ee_enabled;
+            next_record.record_board_push(
+                board_slug.clone(),
+                pushed.revision.revision.sha256,
+                pushed.revision.revision.uploaded_at,
             );
+            store.set(&abs, next_record);
             store.save_to(store_path)?;
             let compat_providers: Vec<&str> = pushed
                 .compatible_fab_providers
@@ -377,6 +466,7 @@ fn push_with_client(
             Ok(json!({
                 "synced": true,
                 "project": format!("{}/{}", pref.publisher.as_str(), pref.project.as_str()),
+                "board": board_slug.as_str(),
                 "visibility": visibility_name(pushed.visibility),
                 "e2ee_enabled": pushed.e2ee_enabled,
                 "key_epoch": pushed.key_epoch,
@@ -387,6 +477,7 @@ fn push_with_client(
                 "share_url": (pushed.visibility != SyncVisibility::Private)
                     .then(|| client.share_url(&pref)),
                 "public_fab_zip_sha256": pushed.public_fab_zip_sha256.map(|h| h.to_string()),
+                "public_fab_zip_error": pushed.public_fab_zip_error,
                 "compatible_fab_providers": compat_providers,
             }))
         }
@@ -394,11 +485,11 @@ fn push_with_client(
             // Rule 3 of docs/projects.md: never overwrite or merge; fetch history
             // and download (decrypting transparently if E2EE) the account's latest
             // as a separate file beside `abs`.
-            let history = client.list_revisions(&pref, SyncPage::default())?;
+            let history = client.list_board_revisions(&pref, &board_slug, SyncPage::default())?;
             let account_copy = if let Some(latest) = history.revisions.first() {
                 let bytes = client.download_board_revision_decrypted(
                     &pref,
-                    &SyncBoardSlug::main(),
+                    &board_slug,
                     latest.revision.sha256,
                     None,
                     keypair,
@@ -415,6 +506,7 @@ fn push_with_client(
             crate::print(&json!({
                 "synced": false,
                 "diverged": true,
+                "board": board_slug.as_str(),
                 "message": err.to_string(),
                 "local_file": abs.display().to_string(),
                 "account_copy": account_copy.as_ref().map(|p| p.display().to_string()),
@@ -455,6 +547,7 @@ fn list(args: &[String]) -> Result<()> {
 
 fn history(args: &[String]) -> Result<()> {
     let mut target: Option<String> = None;
+    let mut board: Option<String> = None;
     let mut limit = None;
     let mut offset = None;
     let mut registry = DEFAULT_REGISTRY_URL.to_owned();
@@ -466,6 +559,7 @@ fn history(args: &[String]) -> Result<()> {
                 .ok_or_else(|| format!("{flag} requires a value").into())
         };
         match arg.as_str() {
+            "--board" => board = Some(next("--board")?),
             "--limit" => limit = Some(next("--limit")?.parse::<u64>()?),
             "--offset" => offset = Some(next("--offset")?.parse::<u64>()?),
             "--registry" => registry = next("--registry")?,
@@ -476,29 +570,37 @@ fn history(args: &[String]) -> Result<()> {
         }
     }
     let target = target.ok_or("sync history requires FILE.sparksmith or PUBLISHER/PROJECT")?;
-    let pref = if target.ends_with(".sparksmith") || Path::new(&target).is_file() {
+    let (pref, board_slug) = if target.ends_with(".sparksmith") || Path::new(&target).exists() {
         let abs = crate::normalize_absolute(Path::new(&target))?;
+        let (multi, _) = sparksmith_io::open_multi_board_project(&abs)?;
+        let (slug, _, _) = resolve_container_board(&multi, board.as_deref())?;
         let store = ProjectSyncStore::load_from(&ProjectSyncStore::default_path()?)?;
-        store
+        let pref = store
             .get(&abs)
             .ok_or_else(|| format!("{} has not been synced yet", abs.display()))?
             .project
-            .clone()
+            .clone();
+        (pref, slug)
     } else {
-        parse_project_ref(&target)?
+        let slug = match board.as_deref() {
+            Some(raw) => parse_board_slug(raw)?,
+            None => SyncBoardSlug::main(),
+        };
+        (parse_project_ref(&target)?, slug)
     };
     let page = SyncPage {
         limit: limit.unwrap_or(50),
         offset: offset.unwrap_or(0),
     };
     let client = ProjectSyncClient::from_keychain(&registry)?;
-    let list = client.list_revisions(&pref, page)?;
+    let list = client.list_board_revisions(&pref, &board_slug, page)?;
     crate::print(&serde_json::to_value(&list)?)
 }
 
 fn restore(args: &[String]) -> Result<()> {
     let mut project_spec: Option<String> = None;
     let mut sha_spec: Option<String> = None;
+    let mut board: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut registry = DEFAULT_REGISTRY_URL.to_owned();
     let mut it = args.iter();
@@ -509,6 +611,7 @@ fn restore(args: &[String]) -> Result<()> {
                 .ok_or_else(|| format!("{flag} requires a value").into())
         };
         match arg.as_str() {
+            "--board" => board = Some(next("--board")?),
             "--out" => out = Some(PathBuf::from(next("--out")?)),
             "--registry" => registry = next("--registry")?,
             other if other.starts_with("--") => {
@@ -526,15 +629,20 @@ fn restore(args: &[String]) -> Result<()> {
     )?;
     let sha = SyncHash::parse(sha_spec.as_deref().ok_or("sync restore requires SHA256")?)
         .ok_or("invalid SHA-256 hex digest")?;
+    let board_slug = match board.as_deref() {
+        Some(raw) => parse_board_slug(raw)?,
+        None => SyncBoardSlug::main(),
+    };
     let out = out.ok_or("sync restore requires --out NEW_FILE.sparksmith")?;
     let client = ProjectSyncClient::from_keychain(&registry)?;
-    let reply = restore_with_client(&client, &pref, sha, &out, None)?;
+    let reply = restore_with_client(&client, &pref, &board_slug, sha, &out, None)?;
     crate::print(&reply)
 }
 
 fn restore_with_client(
     client: &ProjectSyncClient,
     pref: &SyncProjectRef,
+    board: &SyncBoardSlug,
     sha: SyncHash,
     out: &Path,
     keypair: Option<&AccountKeypair>,
@@ -543,18 +651,12 @@ fn restore_with_client(
     // `restore_board_revision_to_path` queries `Route::BoardRevision` directly (works
     // for revision 51+), transparently decrypts E2EE revisions, and publishes atomically
     // without clobbering existing files.
-    let written = client.restore_board_revision_to_path(
-        pref,
-        &SyncBoardSlug::main(),
-        sha,
-        None,
-        keypair,
-        out,
-    )?;
+    let written = client.restore_board_revision_to_path(pref, board, sha, None, keypair, out)?;
     let bytes = std::fs::metadata(&written)?.len();
     Ok(json!({
         "restored": true,
         "project": format!("{}/{}", pref.publisher.as_str(), pref.project.as_str()),
+        "board": board.as_str(),
         "sha256": sha.to_string(),
         "bytes": bytes,
         "path": written.display().to_string(),
@@ -805,6 +907,7 @@ mod tests {
             LocalSyncRecord {
                 project: pref.clone(),
                 last_sha256: fake_hash,
+                boards: std::collections::BTreeMap::new(),
                 visibility: SyncVisibility::Public,
                 licence: Some("MIT".into()),
                 download: true,
@@ -927,6 +1030,7 @@ mod tests {
             LocalSyncRecord {
                 project: pref.clone(),
                 last_sha256: cipher_sha,
+                boards: std::collections::BTreeMap::new(),
                 visibility: SyncVisibility::Private,
                 licence: None,
                 download: false,
@@ -951,8 +1055,14 @@ mod tests {
 
         // Restore via Route::BoardRevision + E2EE decryption + atomic no-overwrite.
         let restored_path = dir.path().join("restored-secret.sparksmith");
-        let restore_reply =
-            restore_with_client(&client, &pref, cipher_sha, &restored_path, Some(&kp))?;
+        let restore_reply = restore_with_client(
+            &client,
+            &pref,
+            &SyncBoardSlug::main(),
+            cipher_sha,
+            &restored_path,
+            Some(&kp),
+        )?;
         assert_eq!(restore_reply["restored"], true);
         assert_eq!(std::fs::read(&restored_path)?, file_bytes);
 
@@ -1002,9 +1112,13 @@ mod tests {
                 Ok(())
             };
 
-        // 1. Single non-main board [sensor]
+        // 1. Single non-main board [sensor]: resolves cleanly without `--board`.
         let sensor_only = dir.path().join("sensor-only.sparksmith");
         write_zip(&sensor_only, &sensor_tree)?;
+        let sensor_multi = sparksmith_io::read_multi_board_project(&sensor_only)?;
+        let (resolved_slug, _, is_multi) = resolve_container_board(&sensor_multi, None)?;
+        assert_eq!(resolved_slug.as_str(), "sensor");
+        assert!(!is_multi);
 
         // 2. Multi-board [main, sensor] and [sensor, main]
         let mut combined = main_tree.clone();
@@ -1061,9 +1175,16 @@ mod tests {
         let mut store = ProjectSyncStore::default();
 
         for (case, path, expected_fragment) in [
-            ("sensor-only", &sensor_only, "non-default board 'sensor'"),
-            ("main-first", &main_first_path, "multi-board project"),
-            ("sensor-first", &sensor_first_path, "multi-board project"),
+            (
+                "main-first",
+                &main_first_path,
+                "ambiguous sync for multi-board project",
+            ),
+            (
+                "sensor-first",
+                &sensor_first_path,
+                "ambiguous sync for multi-board project",
+            ),
         ] {
             let opts = parse_push_args(&[
                 path.display().to_string(),
@@ -1091,6 +1212,223 @@ mod tests {
             reqs.is_empty(),
             "fail-closed sync must make zero HTTP requests, got: {reqs:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_sync_board_flag_pushes_restores_tracks_per_board_heads_and_surfaces_fab_error()
+    -> Result<()> {
+        use sparksmith_core::format::{
+            BoardManifestEntry, MANIFEST_PATH, encode_tree_with_board_id,
+        };
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let dir = tempfile::tempdir()?;
+        let store_path = dir.path().join("project-sync.json");
+
+        let engine = sparksmith_automation::session::showcase(
+            sparksmith_core::library::standards::Context::fixture()?,
+            &sparksmith_core::StackupPresets::fixture()?,
+            sparksmith_core::rules::fixtures::prototype()?,
+        )?;
+        let mut base_file = EditorFile {
+            version: FILE_VERSION,
+            project: engine.project().clone(),
+            drafts: Default::default(),
+        };
+        // Drop routed tracks so previews still render cleanly while public push
+        // deterministically fails preflight and surfaces `public_fab_zip_error`.
+        base_file.project.tracks.clear();
+
+        let main_tree = encode_tree_with_board_id(&base_file, "main")?;
+        let sensor_tree = encode_tree_with_board_id(&base_file, "sensor")?;
+        let mut combined = main_tree;
+        for (name, bytes) in sensor_tree.iter() {
+            if name.starts_with("boards/sensor/") {
+                combined.insert(name, bytes.clone())?;
+            }
+        }
+        let manifest_raw = combined
+            .get(MANIFEST_PATH)
+            .ok_or("manifest")?
+            .as_slice()
+            .to_vec();
+        let mut manifest_val: Value = serde_json::from_slice(&manifest_raw)?;
+        manifest_val["boards"] = json!([
+            BoardManifestEntry {
+                id: "main".into(),
+                name: "Main".into(),
+                path: "boards/main".into(),
+            },
+            BoardManifestEntry {
+                id: "sensor".into(),
+                name: "Sensor".into(),
+                path: "boards/sensor".into(),
+            }
+        ]);
+        if let Some(obj) = manifest_val.as_object_mut() {
+            obj.remove("format");
+            obj.remove("version");
+        }
+        let mbytes = sparksmith_core::format::layout::write_document(
+            &sparksmith_core::format::records::PROJECT_MANIFEST,
+            FILE_VERSION,
+            &manifest_val,
+        )?;
+        combined.insert_text(MANIFEST_PATH, mbytes)?;
+
+        let multi = sparksmith_core::format::decode_multi_board_tree(
+            &combined,
+            sparksmith_core::format::LoadMode::Full,
+        )?;
+        let multi_path = dir.path().join("dual.sparksmith");
+        sparksmith_io::write_multi_board_project(&multi_path, &multi)?;
+
+        let sensor_bytes = sparksmith_io::encode_board_container_bytes(
+            multi.board("sensor").ok_or("sensor")?,
+            "sensor",
+        )?;
+        let sensor_sha = SyncHash::parse(&sparksmith_io::odb_archive::sha256_hex(&sensor_bytes))
+            .ok_or("sensor sha")?;
+        let main_sha =
+            SyncHash::parse("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
+                .ok_or("main sha")?;
+
+        let account_json = serde_json::to_vec(&json!({
+            "id": "acct-alice",
+            "publisher": { "slug": "alice", "keys": [] }
+        }))?;
+        let not_found = serde_json::to_vec(&json!({
+            "error": { "code": "not_found", "message": "not found" }
+        }))?;
+        let policy_off = serde_json::to_vec(&json!({
+            "enabled": false,
+            "allow_browser_preview": false,
+            "key_epoch": 0
+        }))?;
+        let sensor_rev_reply = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": sensor_sha.to_string(),
+                "bytes": sensor_bytes.len(),
+                "uploaded_at": 1_765_003_000u64
+            },
+            "machine": "Sparksmith CLI"
+        }))?;
+        let main_rev_reply = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": main_sha.to_string(),
+                "bytes": 42,
+                "uploaded_at": 1_765_003_100u64
+            },
+            "machine": "Sparksmith CLI"
+        }))?;
+
+        let (url, seen, handle) = spawn_mock_hub(vec![
+            // Push 1 (--board sensor, public, new project): account, detail 404, policy 404, upload
+            (200, "application/json", account_json),
+            (404, "application/json", not_found.clone()),
+            (404, "application/json", not_found),
+            (200, "application/json", sensor_rev_reply.clone()),
+            // Push 2 (--board main, existing project): detail, policy, upload
+            (
+                200,
+                "application/json",
+                sample_detail("alice", "dual", "public", false)?,
+            ),
+            (200, "application/json", policy_off),
+            (200, "application/json", main_rev_reply),
+            // Restore (--board sensor): BoardRevision meta, BoardFile bytes
+            (200, "application/json", sensor_rev_reply),
+            (200, "application/octet-stream", sensor_bytes.clone()),
+        ])?;
+
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_multi").ok_or("tok")?)?;
+        let mut store = ProjectSyncStore::default();
+
+        // 1. Push `--board sensor` publicly -> hits `/boards/sensor/revisions` and surfaces `public_fab_zip_error`!
+        let opts_sensor = parse_push_args(&[
+            multi_path.display().to_string(),
+            "--board".into(),
+            "sensor".into(),
+            "--project".into(),
+            "dual".into(),
+            "--visibility".into(),
+            "public".into(),
+            "--licence".into(),
+            "MIT".into(),
+        ])?;
+        let reply_sensor = push_with_client(
+            &client,
+            &mut store,
+            &store_path,
+            &opts_sensor,
+            &[],
+            &FabProvidersManifest::builtin_defaults(),
+            None,
+        )?;
+        assert_eq!(reply_sensor["synced"], true);
+        assert_eq!(reply_sensor["board"], "sensor");
+        assert!(reply_sensor["public_fab_zip_sha256"].is_null());
+        assert!(
+            reply_sensor["public_fab_zip_error"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "expected public_fab_zip_error diagnostic in CLI JSON: {reply_sensor}"
+        );
+
+        // 2. Push `--board main` -> hits `/boards/main/revisions` with parent=None (independent of `sensor`!),
+        //    and preserves BOTH `sensor` and `main` heads in `LocalSyncRecord.boards`!
+        let opts_main = parse_push_args(&[
+            multi_path.display().to_string(),
+            "--board".into(),
+            "main".into(),
+        ])?;
+        let reply_main = push_with_client(
+            &client,
+            &mut store,
+            &store_path,
+            &opts_main,
+            &[],
+            &FabProvidersManifest::builtin_defaults(),
+            None,
+        )?;
+        assert_eq!(reply_main["synced"], true);
+        assert_eq!(reply_main["board"], "main");
+
+        let reloaded = ProjectSyncStore::load_from(&store_path)?;
+        let rec = reloaded.get(&multi_path).ok_or("saved sync record")?;
+        let sensor_slug = SyncBoardSlug::parse("sensor").ok_or("sensor slug")?;
+        assert_eq!(rec.parent_for_board(&sensor_slug, false), Some(sensor_sha));
+        assert_eq!(
+            rec.parent_for_board(&SyncBoardSlug::main(), false),
+            Some(main_sha)
+        );
+
+        // 3. Restore `--board sensor` -> hits `/boards/sensor/revisions/{sha}` and writes exact bytes!
+        let pref = parse_project_ref("alice/dual")?;
+        let restored_path = dir.path().join("restored-sensor.sparksmith");
+        let restore_reply = restore_with_client(
+            &client,
+            &pref,
+            &sensor_slug,
+            sensor_sha,
+            &restored_path,
+            None,
+        )?;
+        assert_eq!(restore_reply["restored"], true);
+        assert_eq!(restore_reply["board"], "sensor");
+        assert_eq!(std::fs::read(&restored_path)?, sensor_bytes);
+
+        let _ = handle.join();
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert!(reqs[3].starts_with("POST /v1/projects/alice/dual/boards/sensor/revisions "));
+        assert!(reqs[6].starts_with("POST /v1/projects/alice/dual/boards/main/revisions "));
+        assert!(
+            !http_body(&reqs[6]).contains(&sensor_sha.to_string()),
+            "main push must NOT inherit sensor's parent sha!"
+        );
+        assert!(reqs[7].starts_with(&format!(
+            "GET /v1/projects/alice/dual/boards/sensor/revisions/{sensor_sha} "
+        )));
         Ok(())
     }
 }

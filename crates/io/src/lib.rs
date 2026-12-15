@@ -33,14 +33,18 @@ pub mod standards;
 pub mod supply_cache;
 
 pub use persistence::container::{
-    check_single_board_sync, encode_container_bytes, encode_single_board_sync_bytes,
+    check_single_board_sync, encode_board_container_bytes, encode_container_bytes,
+    encode_multi_board_container_bytes, encode_single_board_sync_bytes,
 };
 pub use persistence::{
-    Conflict, DiskIdentity, InUse, ProjectThumbnail, SavedDocument, THUMBNAIL_JSON_PATH,
-    THUMBNAIL_PNG_PATH, UnsavedCopy, WriteProtected, create_project, create_project_folder,
-    open_project, open_project_compat, read_project, read_project_compat, read_project_thumbnail,
-    same_file, save_document, save_project, save_project_folder, write_project,
-    write_project_folder, write_project_thumbnail,
+    Conflict, DiskIdentity, InUse, ProjectThumbnail, SavedDocument, SavedMultiBoardDocument,
+    THUMBNAIL_JSON_PATH, THUMBNAIL_PNG_PATH, UnsavedCopy, WriteProtected,
+    create_multi_board_project_folder, create_project, create_project_folder,
+    open_multi_board_project, open_project, open_project_compat, read_multi_board_project,
+    read_project, read_project_compat, read_project_thumbnail, same_file, save_document,
+    save_multi_board_document, save_multi_board_project, save_multi_board_project_folder,
+    save_multi_board_project_over, save_project, save_project_folder, write_multi_board_project,
+    write_multi_board_project_folder, write_project, write_project_folder, write_project_thumbnail,
 };
 
 #[derive(Debug, thiserror::Error)]

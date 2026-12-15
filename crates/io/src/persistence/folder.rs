@@ -28,7 +28,7 @@ use sparksmith_core::format::files::{
 };
 use sparksmith_core::format::{
     self, CONTAINER_DOCUMENT, CONTAINER_MAX_ASSET_BYTES, CONTAINER_MAX_BYTES,
-    CONTAINER_MAX_DOCUMENT_BYTES, DecodedTree, EditorFile, LoadMode, MANIFEST_PATH,
+    CONTAINER_MAX_DOCUMENT_BYTES, DecodedTree, EditorFile, LoadMode, MANIFEST_PATH, MultiBoardFile,
 };
 use sparksmith_core::ids::ContentHash;
 use sparksmith_core::library::bundle::AssetBytes;
@@ -78,6 +78,43 @@ pub fn is_folder(path: &Path) -> bool {
 /// tree-digest [`DiskIdentity`].
 pub fn open_folder(path: &Path) -> Result<(EditorFile, DiskIdentity)> {
     read_folder(path, Load::Everything)
+}
+
+/// Open and validate ALL boards of a folder project, returning the
+/// [`MultiBoardFile`] and its tree-digest [`DiskIdentity`].
+pub fn open_multi_board_folder(path: &Path) -> Result<(MultiBoardFile, DiskIdentity)> {
+    if path.join(JOURNAL_FILE).exists() {
+        let _lock = acquire_exclusive_lock(path)?;
+        if path.join(JOURNAL_FILE).exists() {
+            replay_journal(path)?;
+        }
+    }
+
+    let _shared = try_shared_lock(path)?;
+    let (tree, mismatch) = read_fileset(path)?;
+    if tree.get(MANIFEST_PATH).is_none() {
+        return Err(Error::Invalid(format!(
+            "container.entry: the folder project has no {MANIFEST_PATH}"
+        )));
+    }
+    let identity = digest_identity(&tree)?;
+
+    if let Some((name, recorded, actual)) = mismatch {
+        let summary = format::decode_tree(&tree, LoadMode::Summary).ok();
+        return Err(container::changed_asset(
+            summary.as_ref(),
+            &name,
+            recorded,
+            actual,
+        ));
+    }
+
+    let multi = format::decode_multi_board_tree(&tree, LoadMode::Full)?;
+    if let Some(first_board) = multi.boards.values().next() {
+        crate::generated::verify(first_board)?;
+    }
+    container::admit_multi_board(&multi, CONTAINER_MAX_DOCUMENT_BYTES)?;
+    Ok((multi, identity))
 }
 
 /// Open a folder project with forward-compatibility fallback
@@ -157,16 +194,27 @@ pub(crate) fn read_unverified(path: &Path) -> Result<EditorFile> {
 /// Create a brand-new folder project without replacing an existing file or
 /// directory.
 pub fn create_folder(path: &Path, file: &EditorFile) -> Result<DiskIdentity> {
+    let tree = format::encode_tree(file)?;
+    create_folder_from_tree(path, &tree)
+}
+
+/// Create a brand-new multi-board folder project without replacing an existing
+/// file or directory.
+pub fn create_multi_board_folder(path: &Path, multi: &MultiBoardFile) -> Result<DiskIdentity> {
+    let tree = format::encode_multi_board_tree(multi)?;
+    create_folder_from_tree(path, &tree)
+}
+
+fn create_folder_from_tree(path: &Path, tree: &FileSet) -> Result<DiskIdentity> {
     if fs::symlink_metadata(path).is_ok() {
         return Err(std::io::Error::from(ErrorKind::AlreadyExists).into());
     }
-    let tree = format::encode_tree(file)?;
-    let identity = digest_identity(&tree)?;
+    let identity = digest_identity(tree)?;
     let parent = parent_of(path);
     let staging = tempfile::Builder::new()
         .prefix(".sparksmith-new-")
         .tempdir_in(parent)?;
-    write_fresh_tree(staging.path(), &tree)?;
+    write_fresh_tree(staging.path(), tree)?;
     let staged_path = staging.keep();
     if let Err(err) = fs::rename(&staged_path, path) {
         let _ = fs::remove_dir_all(&staged_path);
@@ -188,11 +236,33 @@ pub fn save_folder(
     expected: Option<DiskIdentity>,
 ) -> Result<DiskIdentity> {
     let tree = format::encode_tree(file)?;
-    let new_identity = digest_identity(&tree)?;
+    let active_board_prefix = format::active_board_prefix(file);
+    save_tree_to_folder(path, &tree, Some(active_board_prefix), expected)
+}
+
+/// Atomically save ALL boards of `multi` to a folder project at `path` via the
+/// SHA-256 verified save journal, removing any deleted or renamed boards while
+/// touching only changed files.
+pub fn save_multi_board_folder(
+    path: &Path,
+    multi: &MultiBoardFile,
+    expected: Option<DiskIdentity>,
+) -> Result<DiskIdentity> {
+    let tree = format::encode_multi_board_tree(multi)?;
+    save_tree_to_folder(path, &tree, None, expected)
+}
+
+fn save_tree_to_folder(
+    path: &Path,
+    tree: &FileSet,
+    single_board_preserve_prefix: Option<&str>,
+    expected: Option<DiskIdentity>,
+) -> Result<DiskIdentity> {
+    let new_identity = digest_identity(tree)?;
 
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            return create_folder(path, file);
+            return create_folder_from_tree(path, tree);
         }
         Ok(meta) if !meta.is_dir() => {
             return Err(Error::Invalid(format!(
@@ -214,10 +284,9 @@ pub fn save_folder(
     if let Some(expected) = expected
         && current_identity != expected
     {
-        return Err(keep_conflict_folder(path, &tree, new_identity));
+        return Err(keep_conflict_folder(path, tree, new_identity));
     }
 
-    let active_board_prefix = format::active_board_prefix(file);
     let mut to_write: Vec<(&str, &FileBytes, String)> = Vec::new();
     let mut final_hashes: BTreeMap<String, String> = BTreeMap::new();
     for (rel, bytes) in tree.iter() {
@@ -232,7 +301,13 @@ pub fn save_folder(
         if tree.get(rel).is_some() {
             continue;
         }
-        if container::is_preserved_container_entry(rel, active_board_prefix) {
+        let preserve = match single_board_preserve_prefix {
+            Some(active_board_prefix) => {
+                container::is_preserved_container_entry(rel, active_board_prefix)
+            }
+            None => rel.starts_with("cache/"),
+        };
+        if preserve {
             // Preserved on disk: include in final_hashes so the returned
             // DiskIdentity matches `scan_hashes(path)` on subsequent saves!
             final_hashes.insert(rel.clone(), hex.clone());

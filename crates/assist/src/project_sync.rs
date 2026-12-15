@@ -120,11 +120,26 @@ impl SyncError {
     }
 }
 
+/// Per-board revision head tracked locally for a synced project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardSyncHead {
+    pub last_sha256: ContentHash,
+    #[serde(default)]
+    pub uploaded_at: u64,
+}
+
 /// Sync metadata remembered per local `.sparksmith` file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalSyncRecord {
     pub project: ProjectRef,
+    /// Legacy single-hash head kept for backward compatibility with older
+    /// readers; board-aware callers MUST resolve parents via
+    /// [`Self::parent_for_board`].
     pub last_sha256: ContentHash,
+    /// Per-board revision heads (`board_slug -> BoardSyncHead`). Empty on
+    /// legacy single-hash records created before per-board tracking.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub boards: BTreeMap<BoardSlug, BoardSyncHead>,
     pub visibility: Visibility,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub licence: Option<String>,
@@ -135,6 +150,88 @@ pub struct LocalSyncRecord {
     /// Never stores any key material.
     #[serde(default)]
     pub e2ee_enabled: bool,
+}
+
+impl LocalSyncRecord {
+    /// Construct a board-scoped local sync record with an explicit initial
+    /// board head.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_board(
+        project: ProjectRef,
+        board: BoardSlug,
+        last_sha256: ContentHash,
+        visibility: Visibility,
+        licence: Option<String>,
+        download: bool,
+        uploaded_at: u64,
+        e2ee_enabled: bool,
+    ) -> Self {
+        let mut boards = BTreeMap::new();
+        boards.insert(
+            board,
+            BoardSyncHead {
+                last_sha256,
+                uploaded_at,
+            },
+        );
+        Self {
+            project,
+            last_sha256,
+            boards,
+            visibility,
+            licence,
+            download,
+            uploaded_at,
+            e2ee_enabled,
+        }
+    }
+
+    /// Return the explicitly recorded head for `board`, if any.
+    pub fn board_head(&self, board: &BoardSlug) -> Option<&BoardSyncHead> {
+        self.boards.get(board)
+    }
+
+    /// Resolve the parent revision hash for `board`.
+    ///
+    /// - If `self.boards` explicitly tracks `board`, returns that board's head.
+    /// - If `self.boards` is empty (legacy single-hash record) AND the local
+    ///   container is unambiguously a single-board `main` project, falls back
+    ///   to `self.last_sha256`.
+    /// - Otherwise returns `None` so an unrelated board or ambiguous legacy
+    ///   record is never misattributed.
+    pub fn parent_for_board(
+        &self,
+        board: &BoardSlug,
+        is_single_main_project: bool,
+    ) -> Option<ContentHash> {
+        if let Some(head) = self.boards.get(board) {
+            return Some(head.last_sha256);
+        }
+        if self.boards.is_empty() && is_single_main_project && board.as_str() == "main" {
+            return Some(self.last_sha256);
+        }
+        None
+    }
+
+    /// Whether this record came from a legacy single-hash store that cannot be
+    /// unambiguously assigned to `board` without explicit migration.
+    pub fn has_ambiguous_legacy_head(&self, board: &BoardSlug, is_multi_board: bool) -> bool {
+        self.boards.is_empty() && (is_multi_board || board.as_str() != "main")
+    }
+
+    /// Update the tracked head for `board` while preserving all sibling board
+    /// heads in `self.boards`.
+    pub fn record_board_push(&mut self, board: BoardSlug, sha256: ContentHash, uploaded_at: u64) {
+        self.boards.insert(
+            board,
+            BoardSyncHead {
+                last_sha256: sha256,
+                uploaded_at,
+            },
+        );
+        self.last_sha256 = sha256;
+        self.uploaded_at = uploaded_at;
+    }
 }
 
 /// Local per-file sync index (`<data>/project-sync.json`), keyed by canonical
@@ -594,6 +691,10 @@ pub struct PushRevisionResult {
     pub key_epoch: Option<u32>,
     pub created_project: bool,
     pub public_fab_zip_sha256: Option<ContentHash>,
+    /// Diagnostic reason if `build_public_hub_fab_zip` failed on a public
+    /// non-E2EE push (surfaced to CLI JSON & Desktop logs instead of silently
+    /// swallowed).
+    pub public_fab_zip_error: Option<String>,
     pub compatible_fab_providers: Vec<FabProviderId>,
 }
 
@@ -953,6 +1054,7 @@ impl ProjectSyncClient {
         }
 
         let mut created_project = false;
+        let mut public_fab_zip_error: Option<String> = None;
         let effective_visibility: Visibility;
         let effective_licence: Option<String>;
         let effective_download: bool;
@@ -1216,10 +1318,16 @@ impl ProjectSyncClient {
                     fab.manifest,
                     fab.shipped_profiles,
                 );
-                let zip_bytes =
-                    sparksmith_io::fab_order::build_public_hub_fab_zip(fab.project, fab.board_name)
-                        .ok()
-                        .map(|pkg| pkg.zip_bytes);
+                let zip_bytes = match sparksmith_io::fab_order::build_public_hub_fab_zip(
+                    fab.project,
+                    fab.board_name,
+                ) {
+                    Ok(pkg) => Some(pkg.zip_bytes),
+                    Err(err) => {
+                        public_fab_zip_error = Some(err.to_string());
+                        None
+                    }
+                };
                 (zip_bytes, compat)
             } else {
                 (None, Vec::new())
@@ -1263,6 +1371,7 @@ impl ProjectSyncClient {
             key_epoch,
             created_project,
             public_fab_zip_sha256,
+            public_fab_zip_error,
             compatible_fab_providers,
         })
     }
@@ -1371,7 +1480,30 @@ impl ProjectSyncClient {
         beside: &Path,
         tag: &str,
     ) -> Result<PathBuf, SyncError> {
-        let bytes = self.download_revision_decrypted(project, sha256, envelope)?;
+        self.download_board_as_separate_file_decrypted(
+            project,
+            &BoardSlug::main(),
+            sha256,
+            envelope,
+            beside,
+            tag,
+        )
+    }
+
+    /// Download a board-scoped revision (decrypting transparently if E2EE) and
+    /// publish it atomically as a brand-new sibling file (never overwriting
+    /// `beside` or any existing file, even under concurrent races, S4).
+    pub fn download_board_as_separate_file_decrypted(
+        &self,
+        project: &ProjectRef,
+        board: &BoardSlug,
+        sha256: ContentHash,
+        envelope: Option<&E2eeEnvelope>,
+        beside: &Path,
+        tag: &str,
+    ) -> Result<PathBuf, SyncError> {
+        let bytes =
+            self.download_board_revision_decrypted(project, board, sha256, envelope, None)?;
         write_unique_sibling_file(beside, tag, sha256, &bytes)
     }
 
@@ -2156,6 +2288,7 @@ mod tests {
             LocalSyncRecord {
                 project: pref.clone(),
                 last_sha256: rev1.revision.sha256,
+                boards: BTreeMap::new(),
                 visibility: Visibility::Private,
                 licence: None,
                 download: false,
@@ -2663,6 +2796,7 @@ mod tests {
         let stale_local = LocalSyncRecord {
             project: pref.clone(),
             last_sha256: sha,
+            boards: BTreeMap::new(),
             visibility: Visibility::Public,
             licence: Some("MIT".into()),
             download: true,
@@ -3201,6 +3335,143 @@ mod tests {
             "expected actionable invalid escrow key error, got: {err2}"
         );
         assert_eq!(seen2.lock().map_err(|_| "lock")?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn local_sync_record_tracks_per_board_heads_and_reads_legacy_safely()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let pref = parse_project_ref("alice/dual-system")?;
+        let sha_main =
+            ContentHash::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .ok_or("main sha")?;
+        let sha_sensor =
+            ContentHash::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                .ok_or("sensor sha")?;
+        let main_slug = BoardSlug::main();
+        let sensor_slug = BoardSlug::parse("sensor").ok_or("sensor slug")?;
+
+        // Legacy single-hash JSON without `boards` field deserializes cleanly.
+        let legacy_json = serde_json::json!({
+            "project": { "publisher": "alice", "project": "dual-system" },
+            "last_sha256": sha_main.to_string(),
+            "visibility": "private",
+            "download": false,
+            "uploaded_at": 1_765_000_000u64,
+            "e2ee_enabled": false
+        });
+        let legacy: LocalSyncRecord = serde_json::from_value(legacy_json)?;
+        assert!(legacy.boards.is_empty());
+        // Single-board `main` safely reads legacy `last_sha256`.
+        assert_eq!(legacy.parent_for_board(&main_slug, true), Some(sha_main));
+        assert!(!legacy.has_ambiguous_legacy_head(&main_slug, false));
+        // Multi-board or non-main refuses to silently attribute legacy hash!
+        assert_eq!(legacy.parent_for_board(&main_slug, false), None);
+        assert_eq!(legacy.parent_for_board(&sensor_slug, false), None);
+        assert!(legacy.has_ambiguous_legacy_head(&main_slug, true));
+        assert!(legacy.has_ambiguous_legacy_head(&sensor_slug, false));
+
+        // Board-aware record tracks independent heads per board and round-trips through JSON.
+        let mut rec = LocalSyncRecord::new_for_board(
+            pref,
+            main_slug.clone(),
+            sha_main,
+            Visibility::Private,
+            None,
+            false,
+            100,
+            false,
+        );
+        rec.record_board_push(sensor_slug.clone(), sha_sensor, 200);
+        let roundtrip: LocalSyncRecord = serde_json::from_slice(&serde_json::to_vec(&rec)?)?;
+        assert_eq!(
+            roundtrip.parent_for_board(&main_slug, false),
+            Some(sha_main)
+        );
+        assert_eq!(
+            roundtrip.parent_for_board(&sensor_slug, false),
+            Some(sha_sensor)
+        );
+        assert!(!roundtrip.has_ambiguous_legacy_head(&sensor_slug, true));
+        Ok(())
+    }
+
+    #[test]
+    fn public_push_surfaces_public_fab_zip_error_instead_of_swallowing()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let pref = parse_project_ref("alice/no-profile-public")?;
+        let sha =
+            ContentHash::parse("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+                .ok_or("sha")?;
+        let detail_public = serde_json::to_vec(&serde_json::json!({
+            "project": { "publisher": "alice", "project": "no-profile-public" },
+            "title": "Public Board",
+            "description": "",
+            "visibility": "public",
+            "licence": "MIT",
+            "role": "owner",
+            "e2ee_enabled": false,
+            "updated_at": 1_765_000_000u64
+        }))?;
+        let policy_off = serde_json::to_vec(&serde_json::json!({
+            "enabled": false,
+            "allow_browser_preview": false,
+            "key_epoch": 0
+        }))?;
+        let rev_reply = serde_json::to_vec(&serde_json::json!({
+            "revision": {
+                "sha256": sha.to_string(),
+                "bytes": 16,
+                "uploaded_at": 1_765_000_100u64
+            },
+            "machine": "test"
+        }))?;
+        let (url, _seen, handle) = spawn_fixture(vec![
+            (200, "application/json", detail_public),
+            (200, "application/json", policy_off),
+            (200, "application/json", rev_reply),
+        ])?;
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_fab_err").ok_or("tok")?)?;
+
+        // Build a project with NO fab profile so `build_public_hub_fab_zip` fails deterministically.
+        let mut engine = sparksmith_core::Engine::demo()?;
+        let mut file = engine.to_file();
+        file.project.rules.profile = None;
+        engine.replace_document(file)?;
+
+        let pushed = client.push_revision(PushRevisionRequest {
+            project_ref: pref,
+            board: BoardSlug::main(),
+            title: "Public Board",
+            parent: None,
+            local_record: None,
+            initial_settings: None,
+            request_e2ee: false,
+            allow_browser_preview: false,
+            file_bytes: b"PK\x03\x04public-board",
+            model_glb: b"glb",
+            top_png: b"top",
+            bottom_png: b"bot",
+            bom: empty_redacted_bom(),
+            remix_of: None,
+            eco: None,
+            public_fab: Some(PublicFabContext {
+                project: engine.project(),
+                board_name: "public-board",
+                shipped_profiles: &[],
+                manifest: &FabProvidersManifest::builtin_defaults(),
+            }),
+            keypair: None,
+            recipient_id: None,
+            org_escrow: None,
+        })?;
+        let _ = handle.join();
+        assert!(pushed.public_fab_zip_sha256.is_none());
+        let fab_err = pushed
+            .public_fab_zip_error
+            .as_deref()
+            .ok_or("expected public_fab_zip_error to be surfaced instead of swallowed")?;
+        assert!(!fab_err.trim().is_empty(), "diagnostic should be non-empty");
         Ok(())
     }
 }

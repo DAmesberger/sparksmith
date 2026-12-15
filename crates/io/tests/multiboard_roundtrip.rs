@@ -636,3 +636,339 @@ fn esp32_example_board_roundtrip_py_invariants_pass_for_both_orders() -> Fallibl
     }
     Ok(())
 }
+
+/// S1 multi-board container I/O: atomic ZIP & F4 folder save/reopen/Save As,
+/// simultaneous edits across ALL boards, multi-board recovery snapshot, and
+/// board removal pruning across `[main, sensor]`, `[sensor, main]`, single
+/// non-`main` `[sensor]`, and `[power, sensor]`.
+#[test]
+fn multi_board_file_zip_folder_save_reopen_save_as_recovery_and_prune() -> Fallible {
+    use sparksmith_io::{
+        open_multi_board_project, save_multi_board_project, save_multi_board_project_folder,
+        write_multi_board_project, write_multi_board_project_folder,
+    };
+
+    let cases: &[(&str, &[BoardSpec])] = &[
+        (
+            "main-sensor",
+            &[
+                BoardSpec {
+                    slug: "main",
+                    name: "Main",
+                    title: "Main Rev A",
+                    width_mm: 60,
+                    with_clearance_asset: true,
+                    with_board_text: true,
+                },
+                BoardSpec {
+                    slug: "sensor",
+                    name: "Sensor",
+                    title: "Sensor Rev A",
+                    width_mm: 30,
+                    with_clearance_asset: true,
+                    with_board_text: true,
+                },
+            ],
+        ),
+        (
+            "sensor-main",
+            &[
+                BoardSpec {
+                    slug: "sensor",
+                    name: "Sensor",
+                    title: "Sensor First",
+                    width_mm: 32,
+                    with_clearance_asset: false,
+                    with_board_text: true,
+                },
+                BoardSpec {
+                    slug: "main",
+                    name: "Main",
+                    title: "Main Second",
+                    width_mm: 64,
+                    with_clearance_asset: true,
+                    with_board_text: true,
+                },
+            ],
+        ),
+        (
+            "single-sensor",
+            &[BoardSpec {
+                slug: "sensor",
+                name: "Sensor Solo",
+                title: "Solo Sensor",
+                width_mm: 34,
+                with_clearance_asset: true,
+                with_board_text: true,
+            }],
+        ),
+        (
+            "power-sensor",
+            &[
+                BoardSpec {
+                    slug: "power",
+                    name: "Power",
+                    title: "Power Board",
+                    width_mm: 52,
+                    with_clearance_asset: true,
+                    with_board_text: true,
+                },
+                BoardSpec {
+                    slug: "sensor",
+                    name: "Sensor",
+                    title: "Sensor Board",
+                    width_mm: 28,
+                    with_clearance_asset: true,
+                    with_board_text: true,
+                },
+            ],
+        ),
+    ];
+
+    for &(case_name, specs) in cases {
+        let dir = tempfile::tempdir()?;
+        let zip_path = dir.path().join(format!("{case_name}.sparksmith"));
+        let initial_tree = build_multiboard_tree(specs)?;
+        write_raw_zip(&zip_path, &initial_tree)?;
+
+        // 1. Open ALL boards into MultiBoardFile, edit EVERY board simultaneously, Save in place (ZIP).
+        let (mut multi, id0) = open_multi_board_project(&zip_path)?;
+        assert_eq!(
+            multi.board_ids(),
+            specs.iter().map(|s| s.slug).collect::<Vec<_>>()
+        );
+        multi.name = format!("{case_name} Edited");
+        for spec in specs {
+            let b = multi.board_mut(spec.slug).ok_or("missing board")?;
+            b.project.properties.title = format!("{} v2", spec.title);
+            b.project.board_size = PointNm::new(
+                Nm::new((spec.width_mm + 5) * 1_000_000)?,
+                Nm::new(42_000_000)?,
+            );
+        }
+        let id1 = save_multi_board_project(&zip_path, &multi, Some(id0))?;
+        let (reopened_zip, id1_read) = open_multi_board_project(&zip_path)?;
+        assert_eq!(id1_read, id1);
+        assert_eq!(reopened_zip.name, format!("{case_name} Edited"));
+        assert_eq!(reopened_zip.assemblies.len(), 1);
+        assert_eq!(reopened_zip.mechanical.len(), 1);
+        assert!(
+            reopened_zip
+                .extensions
+                .contains_key("com.example.multiboard")
+        );
+        for spec in specs {
+            let b = reopened_zip.board(spec.slug).ok_or("reopened board")?;
+            assert_eq!(b.project.properties.title, format!("{} v2", spec.title));
+            assert_eq!(b.project.board_size_mm()[0], (spec.width_mm + 5) as f64);
+        }
+
+        // 2. Save As (brand-new ZIP) + F4 folder save + edit + save twice.
+        let copy_zip = dir.path().join(format!("{case_name}-save-as.sparksmith"));
+        write_multi_board_project(&copy_zip, &reopened_zip)?;
+        assert_eq!(std::fs::read(&copy_zip)?, std::fs::read(&zip_path)?);
+
+        let folder_path = dir.path().join(format!("{case_name}-folder.sparksmith"));
+        let fid1 = write_multi_board_project_folder(&folder_path, &reopened_zip)?;
+        let (mut folder_multi, fid1_read) = open_multi_board_project(&folder_path)?;
+        assert_eq!(fid1_read, fid1);
+        for spec in specs {
+            let b = folder_multi.board_mut(spec.slug).ok_or("folder board")?;
+            b.project.properties.title = format!("{} v3", spec.title);
+        }
+        let fid2 = save_multi_board_project_folder(&folder_path, &folder_multi, Some(fid1))?;
+        let (reopened_folder, fid2_read) = open_multi_board_project(&folder_path)?;
+        assert_eq!(fid2_read, fid2);
+        for spec in specs {
+            let b = reopened_folder.board(spec.slug).ok_or("folder board v3")?;
+            assert_eq!(b.project.properties.title, format!("{} v3", spec.title));
+        }
+
+        // 3. Multi-board recovery snapshot restores EVERY edited board + active board slug.
+        let rec_dir = dir.path().join("recovery");
+        {
+            let mut store = RecoveryStore::new(&rec_dir)?;
+            store.write_multi_board(&reopened_folder, specs[0].slug, Some(&zip_path))?;
+        }
+        let listing = recovery::list(&rec_dir)?;
+        assert_eq!(listing.entries.len(), 1);
+        let (rec, _) = recovery::restore_multi_board(&rec_dir, &listing.entries[0].snapshot)?;
+        assert_eq!(rec.active_board_id.as_deref(), Some(specs[0].slug));
+        assert_eq!(rec.multi.board_ids(), reopened_folder.board_ids());
+        for spec in specs {
+            assert_eq!(
+                rec.multi
+                    .board(spec.slug)
+                    .ok_or("rec board")?
+                    .project
+                    .properties
+                    .title,
+                format!("{} v3", spec.title)
+            );
+        }
+
+        // 4. Removing a board cleanly prunes `boards/<removed>/` from both ZIP and F4 folder!
+        if specs.len() > 1 {
+            let removed_slug = specs[1].slug;
+            let mut pruned = reopened_folder.clone();
+            pruned.board_entries.retain(|b| b.id != removed_slug);
+            pruned.boards.remove(removed_slug);
+
+            save_multi_board_project(&zip_path, &pruned, Some(id1))?;
+            let zip_entries = read_zip_entries(&zip_path)?;
+            let removed_prefix = format!("boards/{removed_slug}/");
+            assert!(
+                zip_entries.keys().all(|k| !k.starts_with(&removed_prefix)),
+                "{case_name}: removed board {removed_slug} must not linger in ZIP"
+            );
+
+            save_multi_board_project_folder(&folder_path, &pruned, Some(fid2))?;
+            let folder_entries = read_folder_entries(&folder_path)?;
+            assert!(
+                folder_entries
+                    .keys()
+                    .all(|k| !k.starts_with(&removed_prefix)),
+                "{case_name}: removed board {removed_slug} must not linger in folder"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// S6 regression: interrupting a multi-board folder save and damaging one staged
+/// file MUST refuse the transaction before mutating ANY board (`main` or
+/// `sensor`), manifest, assembly, or scheduled delete target — and repairing
+/// the staged file commits the multi-board update cleanly.
+#[test]
+fn s6_interrupted_multi_board_save_with_damaged_staged_file_recovers_all_originals() -> Fallible {
+    use sha2::{Digest, Sha256};
+    use sparksmith_io::{
+        open_multi_board_project, save_multi_board_project_folder, write_multi_board_project_folder,
+    };
+
+    let specs = &[
+        BoardSpec {
+            slug: "main",
+            name: "Main",
+            title: "Original Main",
+            width_mm: 60,
+            with_clearance_asset: false,
+            with_board_text: true,
+        },
+        BoardSpec {
+            slug: "sensor",
+            name: "Sensor",
+            title: "Original Sensor",
+            width_mm: 30,
+            with_clearance_asset: true,
+            with_board_text: true,
+        },
+    ];
+
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("s6-multiboard.sparksmith");
+    let tree = build_multiboard_tree(specs)?;
+    let multi = sparksmith_core::format::decode_multi_board_tree(&tree, LoadMode::Full)?;
+    write_multi_board_project_folder(&folder, &multi)?;
+
+    let before_entries = read_folder_entries(&folder)?;
+    let main_props_rel = "boards/main/properties.json";
+    let sensor_props_rel = "boards/sensor/properties.json";
+    let sensor_texts_rel = "boards/sensor/board-texts.jsonl";
+    let orig_main_props = std::fs::read(folder.join(main_props_rel))?;
+    let orig_sensor_props = std::fs::read(folder.join(sensor_props_rel))?;
+    let orig_sensor_texts = std::fs::read(folder.join(sensor_texts_rel))?;
+
+    // Prepare updated payloads for BOTH boards (as an interrupted multi-board save would stage).
+    let updated_main_props = String::from_utf8(orig_main_props.clone())?
+        .replace("Original Main", "Committed Main")
+        .into_bytes();
+    let updated_sensor_props = String::from_utf8(orig_sensor_props.clone())?
+        .replace("Original Sensor", "Committed Sensor")
+        .into_bytes();
+
+    let sha_hex = |bytes: &[u8]| -> String {
+        sparksmith_core::ids::ContentHash(Sha256::digest(bytes).into()).to_string()
+    };
+
+    let stage_dir = folder.join(".sparksmith-stage");
+    std::fs::create_dir_all(&stage_dir)?;
+    std::fs::write(stage_dir.join("f000000"), &updated_main_props)?;
+    // Corrupt the second board's staged file!
+    std::fs::write(stage_dir.join("f000001"), b"CORRUPTED MULTI-BOARD STAGE")?;
+
+    let journal = json!({
+        "version": 1,
+        "writes": [
+            {
+                "path": main_props_rel,
+                "staged": "f000000",
+                "sha256": sha_hex(&updated_main_props),
+            },
+            {
+                "path": sensor_props_rel,
+                "staged": "f000001",
+                "sha256": sha_hex(&updated_sensor_props),
+            }
+        ],
+        "deletes": [sensor_texts_rel]
+    });
+    std::fs::write(
+        folder.join(sparksmith_io::persistence::folder::JOURNAL_FILE),
+        serde_json::to_vec(&journal)?,
+    )?;
+
+    // Both open and subsequent save MUST refuse cleanly BEFORE mutating ANY file!
+    let open_err = open_multi_board_project(&folder)
+        .err()
+        .ok_or("expected open_multi_board_project to refuse damaged staged journal")?;
+    assert!(
+        open_err.to_string().contains("failed integrity check"),
+        "unexpected error: {open_err}"
+    );
+    let save_err = save_multi_board_project_folder(&folder, &multi, None)
+        .err()
+        .ok_or("expected save_multi_board_project_folder to refuse damaged staged journal")?;
+    assert!(
+        save_err.to_string().contains("failed integrity check"),
+        "unexpected save error: {save_err}"
+    );
+
+    // Every single original file across BOTH boards, manifest, assemblies, mechanical,
+    // and the scheduled delete target MUST remain 100% untouched!
+    assert_eq!(read_folder_entries(&folder)?, before_entries);
+    assert_eq!(std::fs::read(folder.join(main_props_rel))?, orig_main_props);
+    assert_eq!(
+        std::fs::read(folder.join(sensor_props_rel))?,
+        orig_sensor_props
+    );
+    assert_eq!(
+        std::fs::read(folder.join(sensor_texts_rel))?,
+        orig_sensor_texts
+    );
+
+    // Once the damaged staged file is restored to its valid bytes, opening replays
+    // the multi-board transaction cleanly and commits BOTH boards atomically.
+    std::fs::write(stage_dir.join("f000001"), &updated_sensor_props)?;
+    let (replayed, _) = open_multi_board_project(&folder)?;
+    assert_eq!(
+        replayed
+            .board("main")
+            .ok_or("main")?
+            .project
+            .properties
+            .title,
+        "Committed Main"
+    );
+    assert_eq!(
+        replayed
+            .board("sensor")
+            .ok_or("sensor")?
+            .project
+            .properties
+            .title,
+        "Committed Sensor"
+    );
+    assert!(!folder.join(sensor_texts_rel).exists());
+    Ok(())
+}

@@ -251,22 +251,493 @@ pub(super) fn encode_tree_unvalidated_with_board_id(
     encode_tree_inner(file, board_id, &board_prefix, None)
 }
 
-fn encode_tree_inner(
-    file: &EditorFile,
-    board_id: &str,
-    board_prefix: &str,
-    preserved: Option<&ContainerState>,
-) -> Result<FileSet> {
-    validate_board_slug(board_id)?;
-    let _ = validate_board_path(board_prefix)?;
-    let board_prefix = board_prefix.to_owned();
+/// Complete in-memory multi-board `.sparksmith` container holding all live
+/// boards, shared library/drafts, manifest metadata, assemblies, mechanical
+/// entries, unknown extensions, and preserved non-board files.
+///
+/// Single-board `[main]` containers encode byte-for-byte identically to
+/// [`encode_tree`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiBoardFile {
+    pub version: u32,
+    pub kind: ProjectKind,
+    pub name: String,
+    pub project_id: Option<String>,
+    pub min_reader_version: u32,
+    pub required_features: Vec<String>,
+    pub material_table: u16,
+    pub next_definition_id: Id,
+    pub library: Library,
+    pub drafts: Drafts,
+    /// Ordered manifest board table (`sparksmith-project.json`'s `boards`).
+    pub board_entries: Vec<BoardManifestEntry>,
+    /// Decoded live [`EditorFile`] per board slug (`boards/<slug>/`).
+    pub boards: BTreeMap<String, EditorFile>,
+    pub assemblies: Vec<AssemblyManifestEntry>,
+    pub mechanical: Vec<MechanicalManifestEntry>,
+    pub extensions: BTreeMap<String, Value>,
+    /// Preserved non-board container entries (`assemblies/*.json`,
+    /// `mechanical/*`, etc.) emitted verbatim on save.
+    pub extra_entries: BTreeMap<String, PreservedEntry>,
+}
 
-    let mut project = file.project.clone();
-    order::sort(&mut project);
-    let occurrence_parts = super::extract_occurrence_parts(&mut project);
+impl MultiBoardFile {
+    /// Wrap a single [`EditorFile`] as a [`MultiBoardFile`].
+    ///
+    /// If `file` carries preserved sibling boards in [`ContainerState`], every
+    /// sibling board is decoded so all boards become live entries in [`Self::boards`].
+    pub fn from_editor_file(file: EditorFile) -> Result<Self> {
+        if let Some(container) = file.project.container_state()
+            && container.is_multi_board()
+        {
+            let tree = encode_tree_unvalidated(&file)?;
+            return decode_multi_board_tree(&tree, LoadMode::Full);
+        }
+        let version = file.version;
+        let name = file.project.name.clone();
+        let project_id = file.project.production.project_id.clone();
+        let material_table = file.project.material_table;
+        let next_definition_id = file.project.next_definition_id;
+        let library = file.project.library.clone();
+        let drafts = file.drafts.clone();
+
+        let (
+            kind,
+            min_reader_version,
+            required_features,
+            board_entries,
+            assemblies,
+            mechanical,
+            extensions,
+            extra_entries,
+            active_id,
+        ) = if let Some(container) = file.project.container_state() {
+            let entries = if container.boards.is_empty() {
+                vec![BoardManifestEntry {
+                    id: container.active_board_id.clone(),
+                    name: name.clone(),
+                    path: container.active_board_path.clone(),
+                }]
+            } else {
+                container.boards.clone()
+            };
+            let extra = container
+                .preserved_entries
+                .iter()
+                .filter(|(p, _)| !p.starts_with("boards/") && !p.starts_with(ASSET_FOLDER))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            (
+                container.kind,
+                container.min_reader_version,
+                container.required_features.clone(),
+                entries,
+                container.assemblies.clone(),
+                container.mechanical.clone(),
+                container.extensions.clone(),
+                extra,
+                container.active_board_id.clone(),
+            )
+        } else {
+            (
+                ProjectKind::Project,
+                FILE_VERSION,
+                Vec::new(),
+                vec![BoardManifestEntry {
+                    id: DEFAULT_BOARD_ID.to_owned(),
+                    name: name.clone(),
+                    path: DEFAULT_BOARD_PREFIX.to_owned(),
+                }],
+                Vec::new(),
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                DEFAULT_BOARD_ID.to_owned(),
+            )
+        };
+
+        let mut boards = BTreeMap::new();
+        boards.insert(active_id, file);
+        Ok(Self {
+            version,
+            kind,
+            name,
+            project_id,
+            min_reader_version,
+            required_features,
+            material_table,
+            next_definition_id,
+            library,
+            drafts,
+            board_entries,
+            boards,
+            assemblies,
+            mechanical,
+            extensions,
+            extra_entries,
+        })
+    }
+
+    /// Primary board slug (`board_entries[0].id`, falling back to [`DEFAULT_BOARD_ID`]).
+    pub fn primary_board_id(&self) -> &str {
+        self.board_entries
+            .first()
+            .map_or(DEFAULT_BOARD_ID, |b| b.id.as_str())
+    }
+
+    /// Board slugs in manifest order.
+    pub fn board_ids(&self) -> Vec<&str> {
+        self.board_entries.iter().map(|b| b.id.as_str()).collect()
+    }
+
+    /// Look up one board's [`EditorFile`] by slug.
+    pub fn board(&self, board_id: &str) -> Option<&EditorFile> {
+        self.boards.get(board_id)
+    }
+
+    /// Look up one board's [`EditorFile`] mutably by slug.
+    pub fn board_mut(&mut self, board_id: &str) -> Option<&mut EditorFile> {
+        self.boards.get_mut(board_id)
+    }
+
+    /// Strictly monotonic `next_definition_id` across the container, all live
+    /// boards, shared library revisions, and shared drafts.
+    pub fn effective_next_definition_id(&self) -> Id {
+        let mut next = self.next_definition_id.max(first_definition_id());
+        for board in self.boards.values() {
+            next = next.max(board.project.next_definition_id);
+        }
+        next =
+            next.max(max_definition_id_in_library(&self.library, &self.drafts).saturating_add(1));
+        next
+    }
+
+    /// Whether this container represents the default single-board `[main]` layout.
+    pub fn is_default_single_board(&self) -> bool {
+        self.kind == ProjectKind::Project
+            && self.min_reader_version == FILE_VERSION
+            && self.required_features.is_empty()
+            && self.assemblies.is_empty()
+            && self.mechanical.is_empty()
+            && self.extensions.is_empty()
+            && self.extra_entries.is_empty()
+            && matches!(
+                self.board_entries.as_slice(),
+                [only]
+                    if only.id == DEFAULT_BOARD_ID
+                        && only.path == DEFAULT_BOARD_PREFIX
+                        && only.name == self.name
+            )
+    }
+
+    /// Validate manifest invariants and every live board against the shared
+    /// library and drafts.
+    pub fn validate(&self) -> Result<()> {
+        super::check_version(u64::from(self.version))?;
+        check_manifest_requirements(self.min_reader_version, &self.required_features)?;
+        if self.board_entries.is_empty() {
+            return Err(Error::Invalid(format!(
+                "{MANIFEST_PATH}: project must contain at least one board"
+            )));
+        }
+        validate_manifest_boards(&self.board_entries)?;
+        if self.boards.len() != self.board_entries.len() {
+            return Err(Error::Invalid(format!(
+                "{MANIFEST_PATH}: board table ({}) does not match live boards ({})",
+                self.board_entries.len(),
+                self.boards.len()
+            )));
+        }
+        let monotonic_def = self.effective_next_definition_id();
+        for entry in &self.board_entries {
+            let Some(board_file) = self.boards.get(&entry.id) else {
+                return Err(Error::Invalid(format!(
+                    "{MANIFEST_PATH}: board '{}' is listed in manifest but missing from container",
+                    entry.id
+                )));
+            };
+            super::check_version(u64::from(board_file.version))?;
+            let mut synced = board_file.project.clone();
+            synced.library = self.library.clone();
+            synced.next_definition_id = synced.next_definition_id.max(monotonic_def);
+            validate::document(&synced, &self.drafts)?;
+        }
+        Ok(())
+    }
+
+    /// Extract one board as a standalone single-board [`EditorFile`] (preserving
+    /// all sibling boards and container entries in its [`ContainerState`] if
+    /// this container is multi-board or non-default).
+    pub fn extract_board(&self, board_id: &str) -> Result<EditorFile> {
+        let tree = encode_multi_board_tree(self)?;
+        decode_board_from_tree(&tree, Some(board_id), LoadMode::Full)
+    }
+}
+
+fn max_definition_id_in_library(library: &Library, drafts: &Drafts) -> Id {
+    let mut max_id: Id = 0;
+    macro_rules! scan {
+        ($list:expr) => {
+            for item in $list.iter() {
+                max_id = max_id.max(item.id.0);
+            }
+        };
+    }
+    scan!(library.components);
+    scan!(library.symbols);
+    scan!(library.packages);
+    scan!(library.footprints);
+    scan!(library.bindings);
+    scan!(library.quantity_kinds);
+    scan!(library.fields);
+    scan!(library.parts);
+    scan!(library.models);
+    scan!(library.package_rows);
+    for draft in &drafts.items {
+        max_id = max_id.max(draft.id.0);
+    }
+    max_id
+}
+
+/// Validate `multi` and atomically encode ALL boards, shared `library/`,
+/// `drafts/`, `assemblies/*.json`, `mechanical/*`, unioned `assets/sha256/*`,
+/// unknown `extensions`, and monotonic `next_definition_id` into a
+/// deterministic [`FileSet`].
+///
+/// For default single-board `[main]` projects, the encoded [`FileSet`] is 100%
+/// byte-for-byte identical to [`encode_tree`].
+pub fn encode_multi_board_tree(multi: &MultiBoardFile) -> Result<FileSet> {
+    multi.validate()?;
+    encode_multi_board_tree_unvalidated(multi)
+}
+
+pub(super) fn encode_multi_board_tree_unvalidated(multi: &MultiBoardFile) -> Result<FileSet> {
+    if multi.board_entries.is_empty() {
+        return Err(Error::Invalid(format!(
+            "{MANIFEST_PATH}: project must contain at least one board"
+        )));
+    }
+    validate_manifest_boards(&multi.board_entries)?;
 
     let mut files = FileSet::new();
-    let version = file.version;
+    let version = multi.version;
+    let next_definition_id = multi.effective_next_definition_id();
+
+    // 1. Root manifest (single source of truth for board table, order, and metadata).
+    let manifest = ProjectManifest {
+        kind: multi.kind,
+        name: multi.name.clone(),
+        project_id: multi.project_id.clone(),
+        min_reader_version: multi.min_reader_version,
+        required_features: multi.required_features.clone(),
+        material_table: multi.material_table,
+        next_definition_id,
+        boards: multi.board_entries.clone(),
+        assemblies: multi.assemblies.clone(),
+        mechanical: multi.mechanical.clone(),
+        extensions: multi.extensions.clone(),
+    };
+    put_doc(
+        &mut files,
+        "",
+        &records::PROJECT_MANIFEST,
+        version,
+        &manifest,
+    )?;
+
+    // 2. Encode every live board subtree in manifest order (unions clearance-grid assets).
+    for entry in &multi.board_entries {
+        let Some(board_file) = multi.boards.get(&entry.id) else {
+            return Err(Error::Invalid(format!(
+                "{MANIFEST_PATH}: board '{}' is listed in manifest but missing from container",
+                entry.id
+            )));
+        };
+        let mut board_project = board_file.project.clone();
+        board_project.library = Library::default();
+        let _ = encode_board_subtree(&mut files, &entry.path, version, board_project)?;
+    }
+
+    // 3. Shared library snapshot + packed assets (sorted via canonical `order::sort`).
+    let mut lib_holder = Project {
+        library: multi.library.clone(),
+        ..Project::new(&crate::NewBoard::without_board())
+    };
+    order::sort(&mut lib_holder);
+    encode_library(&mut files, version, lib_holder.library)?;
+
+    // 4. Shared drafts.
+    encode_drafts(&mut files, version, &multi.drafts)?;
+
+    // 5. Preserved non-board entries (`assemblies/*.json`, `mechanical/*`, etc.).
+    for (path, entry) in &multi.extra_entries {
+        if path == MANIFEST_PATH
+            || path.starts_with("boards/")
+            || path.starts_with("library/")
+            || path.starts_with("drafts/")
+            || path.starts_with("cache/")
+            || path.starts_with(ASSET_FOLDER)
+        {
+            continue;
+        }
+        if files.get(path).is_none() {
+            files.insert(path, file_bytes_from_preserved(entry))?;
+        }
+    }
+
+    Ok(files)
+}
+
+/// Decode EVERY board, shared library/drafts, manifest metadata, assemblies,
+/// mechanical entries, and extensions from a project [`FileSet`].
+pub fn decode_multi_board_tree(files: &FileSet, mode: LoadMode) -> Result<MultiBoardFile> {
+    if files.get(super::CONTAINER_DOCUMENT).is_some() {
+        return Err(Error::Invalid(format!(
+            "legacy {} format is not supported; Sparksmith uses the version {FILE_VERSION} project tree ({MANIFEST_PATH})",
+            super::CONTAINER_DOCUMENT
+        )));
+    }
+    let mut remaining: BTreeSet<&str> = files.iter().map(|(path, _)| path).collect();
+
+    let manifest_bytes = take_required(files, &mut remaining, MANIFEST_PATH)?;
+    check_manifest_version(manifest_bytes)?;
+    let manifest: ProjectManifest = layout::read_document(
+        MANIFEST_PATH,
+        manifest_bytes,
+        &records::PROJECT_MANIFEST,
+        FILE_VERSION,
+    )?;
+    check_manifest_requirements(manifest.min_reader_version, &manifest.required_features)?;
+    validate_manifest_boards(&manifest.boards)?;
+
+    let board_entries = if manifest.boards.is_empty() {
+        vec![BoardManifestEntry {
+            id: DEFAULT_BOARD_ID.to_owned(),
+            name: manifest.name.clone(),
+            path: DEFAULT_BOARD_PREFIX.to_owned(),
+        }]
+    } else {
+        manifest.boards.clone()
+    };
+
+    // Decode every board subtree first so `used_assets` holds the union of all
+    // board clearance-grid assets before `decode_library` validates assets.
+    let mut used_assets: BTreeSet<ContentHash> = BTreeSet::new();
+    let mut raw_boards: Vec<(BoardManifestEntry, DecodedBoardSubtree)> =
+        Vec::with_capacity(board_entries.len());
+    for entry in &board_entries {
+        let decoded =
+            decode_board_subtree(files, &mut remaining, &mut used_assets, &entry.path, mode)?;
+        raw_boards.push((entry.clone(), decoded));
+    }
+
+    // Shared library & drafts.
+    let empty_siblings = BTreeSet::new();
+    let library = decode_library(
+        files,
+        &mut remaining,
+        &mut used_assets,
+        &empty_siblings,
+        FILE_VERSION,
+        mode,
+    )?;
+    let drafts = decode_drafts(files, &mut remaining, FILE_VERSION)?;
+
+    // Capture preserved non-board entries (`assemblies/*.json`, `mechanical/*`).
+    let mut extra_entries: BTreeMap<String, PreservedEntry> = BTreeMap::new();
+    for &path in &remaining {
+        if is_non_board_passthrough(path)
+            && !path.starts_with("cache/")
+            && let Some(bytes) = files.get(path)
+        {
+            extra_entries.insert(path.to_owned(), preserved_from_file_bytes(bytes));
+        }
+    }
+    remaining.retain(|path| !is_non_board_passthrough(path));
+
+    if let Some(extra) = remaining.iter().next() {
+        return Err(Error::Invalid(format!(
+            "container.entry: '{extra}' is not part of the project format"
+        )));
+    }
+
+    let mut boards = BTreeMap::new();
+    for (entry, decoded) in raw_boards {
+        let (mut project, occurrence_parts) = decoded.into_project(
+            manifest.name.clone(),
+            manifest.project_id.clone(),
+            manifest.material_table,
+            manifest.next_definition_id,
+            library.clone(),
+            None,
+        );
+        super::unpack_occurrence_parts(&mut project, occurrence_parts)?;
+        if mode == LoadMode::Full {
+            validate::adopt_single_use_sheets(&mut project)?;
+        }
+        order::sort(&mut project);
+        let file = EditorFile {
+            version: FILE_VERSION,
+            project,
+            drafts: drafts.clone(),
+        };
+        if mode == LoadMode::Full {
+            file.validate()?;
+        }
+        boards.insert(entry.id, file);
+    }
+
+    let mut lib_holder = Project {
+        library,
+        ..Project::new(&crate::NewBoard::without_board())
+    };
+    order::sort(&mut lib_holder);
+
+    Ok(MultiBoardFile {
+        version: FILE_VERSION,
+        kind: manifest.kind,
+        name: manifest.name,
+        project_id: manifest.project_id,
+        min_reader_version: manifest.min_reader_version,
+        required_features: manifest.required_features,
+        material_table: manifest.material_table,
+        next_definition_id: manifest.next_definition_id,
+        library: lib_holder.library,
+        drafts,
+        board_entries,
+        boards,
+        assemblies: manifest.assemblies,
+        mechanical: manifest.mechanical,
+        extensions: manifest.extensions,
+        extra_entries,
+    })
+}
+
+fn is_non_board_passthrough(path: &str) -> bool {
+    path.starts_with("cache/")
+        || (path.starts_with("assemblies/") && path.ends_with(".json"))
+        || matches!(file_kind(path), Ok(FileKind::Mechanical))
+}
+
+struct EncodedBoardHeader {
+    name: String,
+    project_id: Option<String>,
+    material_table: u16,
+    next_definition_id: Id,
+    library: Library,
+}
+
+/// Shared single-board subtree encoder used by BOTH [`encode_tree_inner`] and
+/// [`encode_multi_board_tree_unvalidated`] so single-board and multi-board
+/// writes never diverge.
+fn encode_board_subtree(
+    files: &mut FileSet,
+    board_prefix: &str,
+    version: u32,
+    mut project: Project,
+) -> Result<EncodedBoardHeader> {
+    order::sort(&mut project);
+    let occurrence_parts = super::extract_occurrence_parts(&mut project);
 
     // Destructure every field of Project so adding a new field is a compile
     // error until it is wired into the tree format.
@@ -323,6 +794,256 @@ fn encode_tree_inner(
         panel,
     } = production;
 
+    // 1b. Per-board title block
+    put_doc(
+        files,
+        board_prefix,
+        &records::PROPERTIES,
+        version,
+        &properties,
+    )?;
+
+    // 2. Circuit
+    put_col(
+        files,
+        board_prefix,
+        &records::INSTANCES,
+        version,
+        &instances[..],
+    )?;
+    if !occurrence_parts.is_empty() {
+        put_col(
+            files,
+            board_prefix,
+            &records::OCCURRENCE_PARTS,
+            version,
+            &occurrence_parts,
+        )?;
+    }
+    put_col(files, board_prefix, &records::NETS, version, &nets[..])?;
+
+    // 3. Schematic
+    let Sheets {
+        list: sheet_list,
+        next: next_sheet,
+        definitions: sheet_definitions,
+        uses: sheet_uses,
+        locals: sheet_locals,
+    } = sheets;
+    let sheets_doc = SheetsDocument {
+        sheets: sheet_list.clone(),
+        definitions: sheet_definitions,
+    };
+    put_doc(files, board_prefix, &records::SHEETS, version, &sheets_doc)?;
+    encode_sheets(
+        files,
+        board_prefix,
+        version,
+        &sheet_list,
+        &occurrences,
+        &wires,
+        &junctions,
+        &labels,
+        &sheet_symbols,
+        &drawings,
+        &buses,
+        &bus_entries,
+    )?;
+    if !sheet_uses.is_empty() {
+        put_col(
+            files,
+            board_prefix,
+            &records::SHEET_USES,
+            version,
+            &sheet_uses[..],
+        )?;
+    }
+    if !sheet_locals.is_empty() {
+        put_col(
+            files,
+            board_prefix,
+            &records::SHEET_LOCALS,
+            version,
+            &sheet_locals[..],
+        )?;
+    }
+    if !harnesses.is_empty() {
+        put_col(
+            files,
+            board_prefix,
+            &records::HARNESSES,
+            version,
+            &harnesses[..],
+        )?;
+    }
+
+    // 4. Board
+    let board_doc = BoardDocument {
+        board_id: prod_board_id,
+        size: board_size,
+        shape: board_shape,
+        stackup,
+        fabrication,
+        next: BoardIdCounters {
+            id: next_id,
+            net: next_net,
+            sheet: next_sheet,
+            assembly_link: next_assembly_link,
+        },
+    };
+    put_doc(files, board_prefix, &records::BOARD, version, &board_doc)?;
+    put_col(
+        files,
+        board_prefix,
+        &records::PLACEMENTS,
+        version,
+        &placements[..],
+    )?;
+    put_col(files, board_prefix, &records::TRACKS, version, &tracks[..])?;
+    put_col(files, board_prefix, &records::VIAS, version, &vias[..])?;
+    put_col(files, board_prefix, &records::FILLS, version, &fills[..])?;
+    put_col(
+        files,
+        board_prefix,
+        &records::KEEPOUTS,
+        version,
+        &keepouts[..],
+    )?;
+    put_col(files, board_prefix, &records::BLOCKS, version, &blocks[..])?;
+    if !board_texts.is_empty() {
+        put_col(
+            files,
+            board_prefix,
+            &records::BOARD_TEXTS,
+            version,
+            &board_texts[..],
+        )?;
+    }
+    if !part_dimensions.is_empty() {
+        let dims_doc = DimensionsDocument {
+            dimensions: (*part_dimensions).clone(),
+        };
+        put_doc(
+            files,
+            board_prefix,
+            &records::DIMENSIONS,
+            version,
+            &dims_doc,
+        )?;
+    }
+    if !model_traces.is_empty() {
+        put_col(
+            files,
+            board_prefix,
+            &records::MODEL_TRACES,
+            version,
+            &model_traces[..],
+        )?;
+    }
+    if !floorplan.is_empty() {
+        put_doc(
+            files,
+            board_prefix,
+            &records::FLOORPLAN,
+            version,
+            &*floorplan,
+        )?;
+    }
+    if !interface.is_empty() {
+        let meta = InterfaceMeta {
+            source_id: interface.source_id,
+            next_slot: interface.next_slot,
+            next_datum: interface.next_datum,
+            retired: interface.retired.clone(),
+            rules_off: interface.rules_off.clone(),
+            published: interface.published.clone(),
+        };
+        put_doc(
+            files,
+            board_prefix,
+            &records::INTERFACE_META,
+            version,
+            &meta,
+        )?;
+        if !interface.datums.is_empty() {
+            put_col(
+                files,
+                board_prefix,
+                &records::INTERFACE_DATUMS,
+                version,
+                &interface.datums,
+            )?;
+        }
+    }
+    if !assembly_links.is_empty() {
+        let mut stored = Vec::with_capacity(assembly_links.len());
+        for link in assembly_links.iter().cloned() {
+            stored.push(StoredAssemblyLink::from_link(link, files)?);
+        }
+        put_col(
+            files,
+            board_prefix,
+            &records::ASSEMBLY_LINKS,
+            version,
+            &stored,
+        )?;
+    }
+    if let Some(panel) = panel {
+        put_doc(files, board_prefix, &records::PANEL, version, &panel)?;
+    }
+    if !variants.is_default() {
+        put_doc(files, board_prefix, &records::VARIANTS, version, &variants)?;
+    }
+    if !net_disagreements.is_empty() || !refused_import_tracks.is_empty() {
+        let review = ImportReviewDocument {
+            net_disagreements,
+            refused_import_tracks,
+        };
+        put_doc(
+            files,
+            board_prefix,
+            &records::IMPORT_REVIEW,
+            version,
+            &review,
+        )?;
+    }
+
+    // 5. Rules & waivers
+    encode_rules(files, board_prefix, version, rules)?;
+    if !waivers.is_empty() {
+        put_col(files, board_prefix, &records::WAIVERS, version, &waivers)?;
+    }
+
+    Ok(EncodedBoardHeader {
+        name,
+        project_id,
+        material_table,
+        next_definition_id,
+        library,
+    })
+}
+
+fn encode_tree_inner(
+    file: &EditorFile,
+    board_id: &str,
+    board_prefix: &str,
+    preserved: Option<&ContainerState>,
+) -> Result<FileSet> {
+    validate_board_slug(board_id)?;
+    let _ = validate_board_path(board_prefix)?;
+    let board_prefix = board_prefix.to_owned();
+
+    let mut files = FileSet::new();
+    let version = file.version;
+
+    let EncodedBoardHeader {
+        name,
+        project_id,
+        material_table,
+        next_definition_id,
+        library,
+    } = encode_board_subtree(&mut files, &board_prefix, version, file.project.clone())?;
+
     // 1. Root manifest
     let manifest = match preserved {
         Some(container) => ProjectManifest {
@@ -363,280 +1084,6 @@ fn encode_tree_inner(
         version,
         &manifest,
     )?;
-
-    // 1b. Per-board title block
-    put_doc(
-        &mut files,
-        &board_prefix,
-        &records::PROPERTIES,
-        version,
-        &properties,
-    )?;
-
-    // 2. Circuit
-    put_col(
-        &mut files,
-        &board_prefix,
-        &records::INSTANCES,
-        version,
-        &instances[..],
-    )?;
-    if !occurrence_parts.is_empty() {
-        put_col(
-            &mut files,
-            &board_prefix,
-            &records::OCCURRENCE_PARTS,
-            version,
-            &occurrence_parts,
-        )?;
-    }
-    put_col(
-        &mut files,
-        &board_prefix,
-        &records::NETS,
-        version,
-        &nets[..],
-    )?;
-
-    // 3. Schematic
-    let Sheets {
-        list: sheet_list,
-        next: next_sheet,
-        definitions: sheet_definitions,
-        uses: sheet_uses,
-        locals: sheet_locals,
-    } = sheets;
-    let sheets_doc = SheetsDocument {
-        sheets: sheet_list.clone(),
-        definitions: sheet_definitions,
-    };
-    put_doc(
-        &mut files,
-        &board_prefix,
-        &records::SHEETS,
-        version,
-        &sheets_doc,
-    )?;
-    encode_sheets(
-        &mut files,
-        &board_prefix,
-        version,
-        &sheet_list,
-        &occurrences,
-        &wires,
-        &junctions,
-        &labels,
-        &sheet_symbols,
-        &drawings,
-        &buses,
-        &bus_entries,
-    )?;
-    if !sheet_uses.is_empty() {
-        put_col(
-            &mut files,
-            &board_prefix,
-            &records::SHEET_USES,
-            version,
-            &sheet_uses[..],
-        )?;
-    }
-    if !sheet_locals.is_empty() {
-        put_col(
-            &mut files,
-            &board_prefix,
-            &records::SHEET_LOCALS,
-            version,
-            &sheet_locals[..],
-        )?;
-    }
-    if !harnesses.is_empty() {
-        put_col(
-            &mut files,
-            &board_prefix,
-            &records::HARNESSES,
-            version,
-            &harnesses[..],
-        )?;
-    }
-
-    // 4. Board
-    let board_doc = BoardDocument {
-        board_id: prod_board_id,
-        size: board_size,
-        shape: board_shape,
-        stackup,
-        fabrication,
-        next: BoardIdCounters {
-            id: next_id,
-            net: next_net,
-            sheet: next_sheet,
-            assembly_link: next_assembly_link,
-        },
-    };
-    put_doc(
-        &mut files,
-        &board_prefix,
-        &records::BOARD,
-        version,
-        &board_doc,
-    )?;
-    put_col(
-        &mut files,
-        &board_prefix,
-        &records::PLACEMENTS,
-        version,
-        &placements[..],
-    )?;
-    put_col(
-        &mut files,
-        &board_prefix,
-        &records::TRACKS,
-        version,
-        &tracks[..],
-    )?;
-    put_col(
-        &mut files,
-        &board_prefix,
-        &records::VIAS,
-        version,
-        &vias[..],
-    )?;
-    put_col(
-        &mut files,
-        &board_prefix,
-        &records::FILLS,
-        version,
-        &fills[..],
-    )?;
-    put_col(
-        &mut files,
-        &board_prefix,
-        &records::KEEPOUTS,
-        version,
-        &keepouts[..],
-    )?;
-    put_col(
-        &mut files,
-        &board_prefix,
-        &records::BLOCKS,
-        version,
-        &blocks[..],
-    )?;
-    if !board_texts.is_empty() {
-        put_col(
-            &mut files,
-            &board_prefix,
-            &records::BOARD_TEXTS,
-            version,
-            &board_texts[..],
-        )?;
-    }
-    if !part_dimensions.is_empty() {
-        let dims_doc = DimensionsDocument {
-            dimensions: (*part_dimensions).clone(),
-        };
-        put_doc(
-            &mut files,
-            &board_prefix,
-            &records::DIMENSIONS,
-            version,
-            &dims_doc,
-        )?;
-    }
-    if !model_traces.is_empty() {
-        put_col(
-            &mut files,
-            &board_prefix,
-            &records::MODEL_TRACES,
-            version,
-            &model_traces[..],
-        )?;
-    }
-    if !floorplan.is_empty() {
-        put_doc(
-            &mut files,
-            &board_prefix,
-            &records::FLOORPLAN,
-            version,
-            &*floorplan,
-        )?;
-    }
-    if !interface.is_empty() {
-        let meta = InterfaceMeta {
-            source_id: interface.source_id,
-            next_slot: interface.next_slot,
-            next_datum: interface.next_datum,
-            retired: interface.retired.clone(),
-            rules_off: interface.rules_off.clone(),
-            published: interface.published.clone(),
-        };
-        put_doc(
-            &mut files,
-            &board_prefix,
-            &records::INTERFACE_META,
-            version,
-            &meta,
-        )?;
-        if !interface.datums.is_empty() {
-            put_col(
-                &mut files,
-                &board_prefix,
-                &records::INTERFACE_DATUMS,
-                version,
-                &interface.datums,
-            )?;
-        }
-    }
-    if !assembly_links.is_empty() {
-        let mut stored = Vec::with_capacity(assembly_links.len());
-        for link in assembly_links.iter().cloned() {
-            stored.push(StoredAssemblyLink::from_link(link, &mut files)?);
-        }
-        put_col(
-            &mut files,
-            &board_prefix,
-            &records::ASSEMBLY_LINKS,
-            version,
-            &stored,
-        )?;
-    }
-    if let Some(panel) = panel {
-        put_doc(&mut files, &board_prefix, &records::PANEL, version, &panel)?;
-    }
-    if !variants.is_default() {
-        put_doc(
-            &mut files,
-            &board_prefix,
-            &records::VARIANTS,
-            version,
-            &variants,
-        )?;
-    }
-    if !net_disagreements.is_empty() || !refused_import_tracks.is_empty() {
-        let review = ImportReviewDocument {
-            net_disagreements,
-            refused_import_tracks,
-        };
-        put_doc(
-            &mut files,
-            &board_prefix,
-            &records::IMPORT_REVIEW,
-            version,
-            &review,
-        )?;
-    }
-
-    // 5. Rules & waivers
-    encode_rules(&mut files, &board_prefix, version, rules)?;
-    if !waivers.is_empty() {
-        put_col(
-            &mut files,
-            &board_prefix,
-            &records::WAIVERS,
-            version,
-            &waivers,
-        )?;
-    }
 
     // 6. Library snapshot + assets
     encode_library(&mut files, version, library)?;
@@ -708,209 +1155,9 @@ pub fn decode_board_from_tree(
 
     let (active_board_id, board_prefix) = resolve_board_entry(&manifest.boards, board_id)?;
 
-    let properties: ProjectProperties = read_doc_required(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::PROPERTIES,
-        FILE_VERSION,
-    )?;
-
-    // Circuit
-    let instances: Vec<ComponentInstance> = read_col_required(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::INSTANCES,
-        FILE_VERSION,
-    )?;
-    let occurrence_parts: Vec<PhysicalPart> = read_col_optional(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::OCCURRENCE_PARTS,
-        FILE_VERSION,
-    )?;
-    let nets: Vec<Net> = read_col_required(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::NETS,
-        FILE_VERSION,
-    )?;
-
-    // Schematic
-    let sheets_doc: SheetsDocument = read_doc_required(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::SHEETS,
-        FILE_VERSION,
-    )?;
-    let sheet_items = decode_sheets(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &sheets_doc.sheets,
-        FILE_VERSION,
-    )?;
-    let sheet_uses: Vec<SheetUse> = read_col_optional(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::SHEET_USES,
-        FILE_VERSION,
-    )?;
-    let sheet_locals: Vec<ComponentInstance> = read_col_optional(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::SHEET_LOCALS,
-        FILE_VERSION,
-    )?;
-    let harnesses: Vec<HarnessDefinition> = read_col_optional(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::HARNESSES,
-        FILE_VERSION,
-    )?;
-
-    // Board
-    let board_doc: BoardDocument = read_doc_required(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::BOARD,
-        FILE_VERSION,
-    )?;
-    let placements: Vec<Placement> = read_col_required(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::PLACEMENTS,
-        FILE_VERSION,
-    )?;
-    let tracks: Vec<Track> = read_col_required(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::TRACKS,
-        FILE_VERSION,
-    )?;
-    let vias: Vec<Via> = read_col_required(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::VIAS,
-        FILE_VERSION,
-    )?;
-    let fills: Vec<Fill> = read_col_required(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::FILLS,
-        FILE_VERSION,
-    )?;
-    let keepouts: Vec<Keepout> = read_col_required(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::KEEPOUTS,
-        FILE_VERSION,
-    )?;
-    let blocks: Vec<Block> = read_col_required(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::BLOCKS,
-        FILE_VERSION,
-    )?;
-    let board_texts: Vec<BoardText> = read_col_optional(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::BOARD_TEXTS,
-        FILE_VERSION,
-    )?;
-    let part_dimensions: Vec<PartDimension> = read_doc_optional::<DimensionsDocument>(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::DIMENSIONS,
-        FILE_VERSION,
-    )?
-    .map(|d| d.dimensions)
-    .unwrap_or_default();
-    let model_traces: Vec<ModelTrace> = read_col_optional(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::MODEL_TRACES,
-        FILE_VERSION,
-    )?;
-    let floorplan: Floorplan = read_doc_optional(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::FLOORPLAN,
-        FILE_VERSION,
-    )?
-    .unwrap_or_default();
-    let interface = decode_interface(files, &mut remaining, &board_prefix, FILE_VERSION)?;
-
     let mut used_assets: BTreeSet<ContentHash> = BTreeSet::new();
-    let stored_links: Vec<StoredAssemblyLink> = read_col_optional(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::ASSEMBLY_LINKS,
-        FILE_VERSION,
-    )?;
-    let mut assembly_links = Vec::with_capacity(stored_links.len());
-    for stored in stored_links {
-        assembly_links.push(stored.into_link(
-            files,
-            &mut remaining,
-            &mut used_assets,
-            &board_prefix,
-            mode,
-        )?);
-    }
-
-    let panel: Option<PanelSpec> = read_doc_optional(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::PANEL,
-        FILE_VERSION,
-    )?;
-    let variants: AssemblyVariants = read_doc_optional(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::VARIANTS,
-        FILE_VERSION,
-    )?
-    .unwrap_or_default();
-    let import_review: ImportReviewDocument = read_doc_optional(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::IMPORT_REVIEW,
-        FILE_VERSION,
-    )?
-    .unwrap_or_default();
-
-    // Rules & waivers
-    let rules = decode_rules(files, &mut remaining, &board_prefix, FILE_VERSION)?;
-    let waivers: Vec<Waiver> = read_col_optional(
-        files,
-        &mut remaining,
-        &board_prefix,
-        &records::WAIVERS,
-        FILE_VERSION,
-    )?;
+    let decoded =
+        decode_board_subtree(files, &mut remaining, &mut used_assets, &board_prefix, mode)?;
 
     // Collect any clearance grid assets referenced by sibling boards so we
     // never reject valid sibling-board assets in multi-board containers.
@@ -999,62 +1246,14 @@ pub fn decode_board_from_tree(
         }))
     };
 
-    let mut project = Project {
-        name: manifest.name,
-        next_id: board_doc.next.id,
-        next_definition_id: manifest.next_definition_id,
+    let (mut project, occurrence_parts) = decoded.into_project(
+        manifest.name,
+        manifest.project_id,
+        manifest.material_table,
+        manifest.next_definition_id,
         library,
-        instances: Shared::new(instances),
-        occurrences: Shared::new(sheet_items.occurrences),
-        wires: Shared::new(sheet_items.wires),
-        junctions: Shared::new(sheet_items.junctions),
-        next_net: board_doc.next.net,
-        nets: Shared::new(nets),
-        placements: Shared::new(placements),
-        tracks: Shared::new(tracks),
-        vias: Shared::new(vias),
-        board_size: board_doc.size,
-        stackup: board_doc.stackup,
-        fabrication: board_doc.fabrication,
-        material_table: manifest.material_table,
-        rules,
-        board_shape: board_doc.shape,
-        part_dimensions: Shared::new(part_dimensions),
-        model_traces: Shared::new(model_traces),
-        fills: Shared::new(fills),
-        keepouts: Shared::new(keepouts),
-        board_texts: Shared::new(board_texts),
-        blocks: Shared::new(blocks),
-        sheets: Sheets {
-            list: sheets_doc.sheets,
-            next: board_doc.next.sheet,
-            definitions: sheets_doc.definitions,
-            uses: Shared::new(sheet_uses),
-            locals: Shared::new(sheet_locals),
-        },
-        properties,
-        labels: Shared::new(sheet_items.labels),
-        sheet_symbols: Shared::new(sheet_items.sheet_symbols),
-        drawings: Shared::new(sheet_items.drawings),
-        buses: Shared::new(sheet_items.buses),
-        bus_entries: Shared::new(sheet_items.bus_entries),
-        harnesses: Shared::new(harnesses),
-        production: Production {
-            project_id: manifest.project_id,
-            board_id: board_doc.board_id,
-            waivers,
-            panel,
-        },
-        interface: Shared::new(interface),
-        assembly_links: Shared::new(assembly_links),
-        next_assembly_link: board_doc.next.assembly_link,
-        net_disagreements: import_review.net_disagreements,
-        refused_import_tracks: import_review.refused_import_tracks,
-        variants,
-        floorplan: Shared::new(floorplan),
-        id_lease: Default::default(),
-        container: Unsaved(container),
-    };
+        container,
+    );
 
     super::unpack_occurrence_parts(&mut project, occurrence_parts)?;
     if mode == LoadMode::Full {
@@ -1071,6 +1270,333 @@ pub fn decode_board_from_tree(
         file.validate()?;
     }
     Ok(file)
+}
+
+struct DecodedBoardSubtree {
+    properties: ProjectProperties,
+    instances: Vec<ComponentInstance>,
+    occurrence_parts: Vec<PhysicalPart>,
+    nets: Vec<Net>,
+    sheets_doc: SheetsDocument,
+    sheet_items: SheetItems,
+    sheet_uses: Vec<SheetUse>,
+    sheet_locals: Vec<ComponentInstance>,
+    harnesses: Vec<HarnessDefinition>,
+    board_doc: BoardDocument,
+    placements: Vec<Placement>,
+    tracks: Vec<Track>,
+    vias: Vec<Via>,
+    fills: Vec<Fill>,
+    keepouts: Vec<Keepout>,
+    blocks: Vec<Block>,
+    board_texts: Vec<BoardText>,
+    part_dimensions: Vec<PartDimension>,
+    model_traces: Vec<ModelTrace>,
+    floorplan: Floorplan,
+    interface: InterfaceTable,
+    assembly_links: Vec<AssemblyLink>,
+    panel: Option<PanelSpec>,
+    variants: AssemblyVariants,
+    import_review: ImportReviewDocument,
+    rules: ProjectRules,
+    waivers: Vec<Waiver>,
+}
+
+impl DecodedBoardSubtree {
+    fn into_project(
+        self,
+        name: String,
+        project_id: Option<String>,
+        material_table: u16,
+        next_definition_id: Id,
+        library: Library,
+        container: Option<Arc<ContainerState>>,
+    ) -> (Project, Vec<PhysicalPart>) {
+        let project = Project {
+            name,
+            next_id: self.board_doc.next.id,
+            next_definition_id,
+            library,
+            instances: Shared::new(self.instances),
+            occurrences: Shared::new(self.sheet_items.occurrences),
+            wires: Shared::new(self.sheet_items.wires),
+            junctions: Shared::new(self.sheet_items.junctions),
+            next_net: self.board_doc.next.net,
+            nets: Shared::new(self.nets),
+            placements: Shared::new(self.placements),
+            tracks: Shared::new(self.tracks),
+            vias: Shared::new(self.vias),
+            board_size: self.board_doc.size,
+            stackup: self.board_doc.stackup,
+            fabrication: self.board_doc.fabrication,
+            material_table,
+            rules: self.rules,
+            board_shape: self.board_doc.shape,
+            part_dimensions: Shared::new(self.part_dimensions),
+            model_traces: Shared::new(self.model_traces),
+            fills: Shared::new(self.fills),
+            keepouts: Shared::new(self.keepouts),
+            board_texts: Shared::new(self.board_texts),
+            blocks: Shared::new(self.blocks),
+            sheets: Sheets {
+                list: self.sheets_doc.sheets,
+                next: self.board_doc.next.sheet,
+                definitions: self.sheets_doc.definitions,
+                uses: Shared::new(self.sheet_uses),
+                locals: Shared::new(self.sheet_locals),
+            },
+            properties: self.properties,
+            labels: Shared::new(self.sheet_items.labels),
+            sheet_symbols: Shared::new(self.sheet_items.sheet_symbols),
+            drawings: Shared::new(self.sheet_items.drawings),
+            buses: Shared::new(self.sheet_items.buses),
+            bus_entries: Shared::new(self.sheet_items.bus_entries),
+            harnesses: Shared::new(self.harnesses),
+            production: Production {
+                project_id,
+                board_id: self.board_doc.board_id,
+                waivers: self.waivers,
+                panel: self.panel,
+            },
+            interface: Shared::new(self.interface),
+            assembly_links: Shared::new(self.assembly_links),
+            next_assembly_link: self.board_doc.next.assembly_link,
+            net_disagreements: self.import_review.net_disagreements,
+            refused_import_tracks: self.import_review.refused_import_tracks,
+            variants: self.variants,
+            floorplan: Shared::new(self.floorplan),
+            id_lease: Default::default(),
+            container: Unsaved(container),
+        };
+        (project, self.occurrence_parts)
+    }
+}
+
+/// Shared single-board subtree decoder used by BOTH [`decode_board_from_tree`]
+/// and [`decode_multi_board_tree`].
+fn decode_board_subtree(
+    files: &FileSet,
+    remaining: &mut BTreeSet<&str>,
+    used_assets: &mut BTreeSet<ContentHash>,
+    board_prefix: &str,
+    mode: LoadMode,
+) -> Result<DecodedBoardSubtree> {
+    let properties: ProjectProperties = read_doc_required(
+        files,
+        remaining,
+        board_prefix,
+        &records::PROPERTIES,
+        FILE_VERSION,
+    )?;
+
+    // Circuit
+    let instances: Vec<ComponentInstance> = read_col_required(
+        files,
+        remaining,
+        board_prefix,
+        &records::INSTANCES,
+        FILE_VERSION,
+    )?;
+    let occurrence_parts: Vec<PhysicalPart> = read_col_optional(
+        files,
+        remaining,
+        board_prefix,
+        &records::OCCURRENCE_PARTS,
+        FILE_VERSION,
+    )?;
+    let nets: Vec<Net> =
+        read_col_required(files, remaining, board_prefix, &records::NETS, FILE_VERSION)?;
+
+    // Schematic
+    let sheets_doc: SheetsDocument = read_doc_required(
+        files,
+        remaining,
+        board_prefix,
+        &records::SHEETS,
+        FILE_VERSION,
+    )?;
+    let sheet_items = decode_sheets(
+        files,
+        remaining,
+        board_prefix,
+        &sheets_doc.sheets,
+        FILE_VERSION,
+    )?;
+    let sheet_uses: Vec<SheetUse> = read_col_optional(
+        files,
+        remaining,
+        board_prefix,
+        &records::SHEET_USES,
+        FILE_VERSION,
+    )?;
+    let sheet_locals: Vec<ComponentInstance> = read_col_optional(
+        files,
+        remaining,
+        board_prefix,
+        &records::SHEET_LOCALS,
+        FILE_VERSION,
+    )?;
+    let harnesses: Vec<HarnessDefinition> = read_col_optional(
+        files,
+        remaining,
+        board_prefix,
+        &records::HARNESSES,
+        FILE_VERSION,
+    )?;
+
+    // Board
+    let board_doc: BoardDocument = read_doc_required(
+        files,
+        remaining,
+        board_prefix,
+        &records::BOARD,
+        FILE_VERSION,
+    )?;
+    let placements: Vec<Placement> = read_col_required(
+        files,
+        remaining,
+        board_prefix,
+        &records::PLACEMENTS,
+        FILE_VERSION,
+    )?;
+    let tracks: Vec<Track> = read_col_required(
+        files,
+        remaining,
+        board_prefix,
+        &records::TRACKS,
+        FILE_VERSION,
+    )?;
+    let vias: Vec<Via> =
+        read_col_required(files, remaining, board_prefix, &records::VIAS, FILE_VERSION)?;
+    let fills: Vec<Fill> = read_col_required(
+        files,
+        remaining,
+        board_prefix,
+        &records::FILLS,
+        FILE_VERSION,
+    )?;
+    let keepouts: Vec<Keepout> = read_col_required(
+        files,
+        remaining,
+        board_prefix,
+        &records::KEEPOUTS,
+        FILE_VERSION,
+    )?;
+    let blocks: Vec<Block> = read_col_required(
+        files,
+        remaining,
+        board_prefix,
+        &records::BLOCKS,
+        FILE_VERSION,
+    )?;
+    let board_texts: Vec<BoardText> = read_col_optional(
+        files,
+        remaining,
+        board_prefix,
+        &records::BOARD_TEXTS,
+        FILE_VERSION,
+    )?;
+    let part_dimensions: Vec<PartDimension> = read_doc_optional::<DimensionsDocument>(
+        files,
+        remaining,
+        board_prefix,
+        &records::DIMENSIONS,
+        FILE_VERSION,
+    )?
+    .map(|d| d.dimensions)
+    .unwrap_or_default();
+    let model_traces: Vec<ModelTrace> = read_col_optional(
+        files,
+        remaining,
+        board_prefix,
+        &records::MODEL_TRACES,
+        FILE_VERSION,
+    )?;
+    let floorplan: Floorplan = read_doc_optional(
+        files,
+        remaining,
+        board_prefix,
+        &records::FLOORPLAN,
+        FILE_VERSION,
+    )?
+    .unwrap_or_default();
+    let interface = decode_interface(files, remaining, board_prefix, FILE_VERSION)?;
+
+    let stored_links: Vec<StoredAssemblyLink> = read_col_optional(
+        files,
+        remaining,
+        board_prefix,
+        &records::ASSEMBLY_LINKS,
+        FILE_VERSION,
+    )?;
+    let mut assembly_links = Vec::with_capacity(stored_links.len());
+    for stored in stored_links {
+        assembly_links.push(stored.into_link(files, remaining, used_assets, board_prefix, mode)?);
+    }
+
+    let panel: Option<PanelSpec> = read_doc_optional(
+        files,
+        remaining,
+        board_prefix,
+        &records::PANEL,
+        FILE_VERSION,
+    )?;
+    let variants: AssemblyVariants = read_doc_optional(
+        files,
+        remaining,
+        board_prefix,
+        &records::VARIANTS,
+        FILE_VERSION,
+    )?
+    .unwrap_or_default();
+    let import_review: ImportReviewDocument = read_doc_optional(
+        files,
+        remaining,
+        board_prefix,
+        &records::IMPORT_REVIEW,
+        FILE_VERSION,
+    )?
+    .unwrap_or_default();
+
+    // Rules & waivers
+    let rules = decode_rules(files, remaining, board_prefix, FILE_VERSION)?;
+    let waivers: Vec<Waiver> = read_col_optional(
+        files,
+        remaining,
+        board_prefix,
+        &records::WAIVERS,
+        FILE_VERSION,
+    )?;
+
+    Ok(DecodedBoardSubtree {
+        properties,
+        instances,
+        occurrence_parts,
+        nets,
+        sheets_doc,
+        sheet_items,
+        sheet_uses,
+        sheet_locals,
+        harnesses,
+        board_doc,
+        placements,
+        tracks,
+        vias,
+        fills,
+        keepouts,
+        blocks,
+        board_texts,
+        part_dimensions,
+        model_traces,
+        floorplan,
+        interface,
+        assembly_links,
+        panel,
+        variants,
+        import_review,
+        rules,
+        waivers,
+    })
 }
 
 /// Every asset hash referenced anywhere in a project tree (packed library

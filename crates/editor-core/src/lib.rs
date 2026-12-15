@@ -3400,6 +3400,47 @@ impl Engine {
         }
     }
 
+    /// Propagate shared project library, drafts, monotonic `next_definition_id`,
+    /// project name, and material table onto a sibling board's engine without
+    /// wiping its per-board undo/redo history.
+    pub fn adopt_shared_library(
+        &mut self,
+        library: &crate::library::Library,
+        drafts: &crate::library::Drafts,
+        next_definition_id: Id,
+        project_name: &str,
+        material_table: u16,
+    ) {
+        let mut taken: Vec<(Arc<Project>, Arc<Project>)> = Vec::new();
+        let new_drafts = Arc::new(drafts.clone());
+        let states = std::iter::once(&mut self.document)
+            .chain(self.undo.iter_mut().map(|(document, _)| document))
+            .chain(self.redo.iter_mut().map(|(document, _)| document));
+        for document in states {
+            document.drafts = Arc::clone(&new_drafts);
+            let known = taken
+                .iter()
+                .rev()
+                .find(|(was, _)| Arc::ptr_eq(was, &document.project))
+                .map(|(_, now)| Arc::clone(now));
+            if let Some(now) = known {
+                document.project = now;
+            } else {
+                let mut project = (*document.project).clone();
+                project.library = library.clone();
+                project.next_definition_id = project.next_definition_id.max(next_definition_id);
+                if !project_name.is_empty() {
+                    project.name = project_name.to_owned();
+                }
+                project.material_table = material_table;
+                let now = Arc::new(project);
+                let was = std::mem::replace(&mut document.project, Arc::clone(&now));
+                taken.push((was, now));
+            }
+        }
+        self.room.forget();
+    }
+
     /// Fold the latest undo step into the one before it, so one undo takes
     /// both back: a step that finishes the one before (placing the part a
     /// search or template has just created). `at` is the revision the
