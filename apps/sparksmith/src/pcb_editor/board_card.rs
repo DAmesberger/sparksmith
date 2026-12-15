@@ -7,13 +7,29 @@ use crate::kit::{
     dialog::{DialogAction, DialogPanel},
 };
 use crate::refusal::{self, Origin};
-use egui::{FontId, RichText, Sense, Stroke, Ui, pos2, vec2};
+use egui::{FontId, Sense, Ui, pos2, vec2};
 use sparksmith_core::{
     Engine, Fabrication, MaskColour, MaskFinish, Operation, PadFinish, Project, SilkscreenColour,
     layout::LayoutCommand, schematic::SchematicCommand,
 };
 use sparksmith_ui::theme::Tokens;
-use sparksmith_ui::ui_kit::type_face;
+use sparksmith_ui::ui_kit::{self, type_face};
+
+/// The Board Settings overview dialog's state (`pcb.board-settings`).
+pub(super) struct BoardSettings {
+    /// True until the dialog has drawn once (its body starts at the top).
+    opening: bool,
+}
+
+impl BoardSettings {
+    fn new() -> Self {
+        Self { opening: true }
+    }
+
+    fn id() -> egui::Id {
+        egui::Id::unique("pcb-board-settings")
+    }
+}
 
 /// The Board setup dialog's state: the fabrication choices being edited,
 /// and the revision its OK was sent at.
@@ -57,127 +73,203 @@ impl BoardSetup {
 }
 
 impl PcbEditor {
-    /// BOARD: project name, size, uniform full-width clickable rows for Copper,
-    /// Finish and Rules (plus any configured optional rows), and a quiet
-    /// `NOT SET YET` strip of `+ Net classes` / `+ Diff pairs` / `+ Variants`
-    /// chips for unset optional sections.
+    /// Compact read-only Board summary for the idle PCB Inspector, with a
+    /// single `Board Settings…` launcher into the full configuration dialog.
     pub(super) fn board_section(&mut self, ui: &mut Ui, project: &Project) -> Option<Operation> {
-        let mut renamed = None;
-        let mut setup = false;
-        let mut stackup = false;
-        let mut classes = false;
-        let mut rules = false;
-        let mut signals = false;
-        let mut variants = false;
-        let has_classes = !project.rules.net_classes.is_empty();
-        let has_signals =
-            !project.rules.diff_pairs.is_empty() || !project.rules.length_groups.is_empty();
-        let has_variants = !project.variants.list.is_empty();
-
+        let mut open_settings = false;
         kit::section(ui, "pcb-board", "Board", true, None, |ui| {
-            renamed = self.project_name_row(ui, project);
             let [bw, bh] = project.board_size_mm();
+            kit::value_row(ui, "Name", &project.name);
             kit::value_row(
                 ui,
                 "Size",
                 &format!("{} × {} mm", kit::number_text(bw), kit::number_text(bh)),
             );
-            stackup = board_action_row(
+            kit::value_row(
                 ui,
-                "Copper",
+                "Stackup",
                 &super::stackup_panel::stackup_summary(&project.stackup),
-                "Edit copper stackup",
             );
-            setup = board_action_row(
-                ui,
-                "Finish",
-                &finish_summary(&project.fabrication),
-                "Edit soldermask, pad finish and silkscreen",
-            );
-            rules = board_action_row(
+            kit::value_row(ui, "Finish", &finish_summary(&project.fabrication));
+            kit::value_row(
                 ui,
                 "Rules",
                 &super::rules_panel::rules_summary(&project.rules),
-                "Edit design rules",
             );
-            if has_classes {
-                let count = project.rules.net_classes.len();
-                let summary = match count {
-                    1 => "1 class".to_owned(),
-                    n => format!("{n} classes"),
-                };
-                classes = board_action_row(ui, "Net classes", &summary, "Edit net classes");
-            }
-            if has_signals {
-                let r = &project.rules;
-                let p = r.diff_pairs.len();
-                let g = r.length_groups.len();
-                let summary = format!(
-                    "{p} pair{} · {g} group{}",
-                    if p == 1 { "" } else { "s" },
-                    if g == 1 { "" } else { "s" }
-                );
-                signals = board_action_row(
-                    ui,
-                    "High speed",
-                    &summary,
-                    "Edit differential pairs and length groups",
-                );
-            }
-            if has_variants {
-                let n = project.variants.list.len();
-                let active = project.variants.active();
-                let summary = format!(
-                    "{n} variant{} · {} active",
-                    if n == 1 { "" } else { "s" },
-                    active.map_or("Default", |v| v.name.as_str())
-                );
-                variants = board_action_row(ui, "Variants", &summary, "Edit assembly variants");
-            }
-
-            if !has_classes || !has_signals || !has_variants {
-                let t = Tokens::get();
-                ui.add_space(t.space_6);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("NOT SET YET")
-                            .font(type_face::semibold(t.font_small))
-                            .color(t.form_dim),
-                    )
-                    .selectable(false),
-                );
-                ui.add_space(t.space_2);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(t.space_6, t.space_4);
-                    if !has_classes && board_add_chip(ui, "+ Net classes").clicked() {
-                        classes = true;
-                    }
-                    if !has_signals && board_add_chip(ui, "+ Diff pairs").clicked() {
-                        signals = true;
-                    }
-                    if !has_variants && board_add_chip(ui, "+ Variants").clicked() {
-                        variants = true;
-                    }
-                });
+            ui.add_space(Tokens::get().space_6);
+            if ui_kit::button(ui, "Board Settings…", ui_kit::Button::Enabled(true))
+                .on_hover_text(
+                    "Open board settings (name, stackup, finish, design rules, net classes, high speed, variants)",
+                )
+                .clicked()
+            {
+                open_settings = true;
             }
         });
-        if variants {
-            self.open_variants();
+        if open_settings {
+            self.open_board_settings();
         }
-        if signals {
-            self.open_signals();
-        }
-        if setup {
-            self.open_board_setup(project);
-        }
-        if stackup {
+        None
+    }
+
+    /// Open the full Board Settings overview dialog (`pcb.board-settings`).
+    pub fn open_board_settings(&mut self) {
+        self.production = None;
+        self.variants = None;
+        self.net_classes = None;
+        self.signals = None;
+        self.rules = None;
+        self.stackup = None;
+        self.setup = None;
+        self.end_route();
+        self.board_settings = Some(BoardSettings::new());
+    }
+
+    /// Dedicated Board Settings overview dialog showing the full board
+    /// configuration with direct transitions into each sub-editor.
+    pub(super) fn board_settings_dialog(
+        &mut self,
+        ui: &mut Ui,
+        engine: &Engine,
+    ) -> Option<Operation> {
+        let project = engine.project();
+        let opening = {
+            let settings = self.board_settings.as_mut()?;
+            let first = settings.opening;
+            settings.opening = false;
+            first
+        };
+        let mut dialog =
+            DialogPanel::new(BoardSettings::id(), "settings", "Board Settings", "Done");
+        dialog.kind = "Board";
+        dialog.body_rows = 18.0;
+        dialog.reset_scroll = opening;
+
+        let mut renamed = None;
+        let mut open_setup = false;
+        let mut open_stackup = false;
+        let mut open_rules = false;
+        let mut open_classes = false;
+        let mut open_signals = false;
+        let mut open_variants = false;
+
+        let action = dialog.show(ui, |ui| {
+            let [bw, bh] = project.board_size_mm();
+            kit::section(ui, "board-settings-general", "General", true, None, |ui| {
+                renamed = self.project_name_row(ui, project);
+                kit::value_row(
+                    ui,
+                    "Dimensions",
+                    &format!("{} × {} mm", kit::number_text(bw), kit::number_text(bh)),
+                );
+            });
+            kit::section(
+                ui,
+                "board-settings-fab",
+                "Fabrication & Stackup",
+                true,
+                None,
+                |ui| {
+                    open_stackup = board_action_row(
+                        ui,
+                        "Copper stackup",
+                        &super::stackup_panel::stackup_summary(&project.stackup),
+                        "Edit copper layers, dielectrics and thickness",
+                    );
+                    open_setup = board_action_row(
+                        ui,
+                        "Finish",
+                        &finish_summary(&project.fabrication),
+                        "Edit soldermask, pad finish and silkscreen",
+                    );
+                },
+            );
+            kit::section(
+                ui,
+                "board-settings-rules",
+                "Rules & Signals",
+                true,
+                None,
+                |ui| {
+                    open_rules = board_action_row(
+                        ui,
+                        "Design rules",
+                        &super::rules_panel::rules_summary(&project.rules),
+                        "Edit design rules and fabrication profile",
+                    );
+                    let class_count = project.rules.net_classes.len();
+                    let classes_summary = match class_count {
+                        0 => "None".to_owned(),
+                        1 => "1 class".to_owned(),
+                        n => format!("{n} classes"),
+                    };
+                    open_classes = board_action_row(
+                        ui,
+                        "Net classes",
+                        &classes_summary,
+                        "Edit net classes, widths, clearances and vias",
+                    );
+                    let pairs = project.rules.diff_pairs.len();
+                    let groups = project.rules.length_groups.len();
+                    let signals_summary = if pairs == 0 && groups == 0 {
+                        "None".to_owned()
+                    } else {
+                        format!(
+                            "{pairs} pair{} · {groups} group{}",
+                            if pairs == 1 { "" } else { "s" },
+                            if groups == 1 { "" } else { "s" }
+                        )
+                    };
+                    open_signals = board_action_row(
+                        ui,
+                        "High speed",
+                        &signals_summary,
+                        "Edit differential pairs and length-matching groups",
+                    );
+                },
+            );
+            kit::section(
+                ui,
+                "board-settings-assembly",
+                "Assembly",
+                true,
+                None,
+                |ui| {
+                    let count = project.variants.list.len();
+                    let variants_summary = if count == 0 {
+                        "Default only".to_owned()
+                    } else {
+                        let active = project.variants.active();
+                        format!(
+                            "{count} variant{} · {} active",
+                            if count == 1 { "" } else { "s" },
+                            active.map_or("Default", |v| v.name.as_str())
+                        )
+                    };
+                    open_variants = board_action_row(
+                        ui,
+                        "Variants",
+                        &variants_summary,
+                        "Edit assembly variants and DNP overrides",
+                    );
+                },
+            );
+        });
+
+        if open_stackup {
             self.open_stackup(project);
-        }
-        if rules {
+        } else if open_setup {
+            self.open_board_setup(project);
+        } else if open_rules {
             self.open_rules(None);
-        }
-        if classes {
+        } else if open_classes {
             self.open_net_classes(None);
+        } else if open_signals {
+            self.open_signals();
+        } else if open_variants {
+            self.open_variants();
+        } else if matches!(action, Some(DialogAction::Primary | DialogAction::Cancel)) {
+            self.board_settings = None;
         }
         renamed
     }
@@ -208,6 +300,7 @@ impl PcbEditor {
         use crate::commands::PcbDialog as D;
         self.production = None;
         match dialog {
+            D::BoardSettings => self.open_board_settings(),
             D::Rules => self.open_rules(None),
             D::Stackup => self.open_stackup(project),
             D::NetClasses => self.open_net_classes(None),
@@ -220,7 +313,9 @@ impl PcbEditor {
     #[cfg(test)]
     pub(crate) fn open_dialog_now(&self) -> Option<crate::commands::PcbDialog> {
         use crate::commands::PcbDialog as D;
-        if self.rules.is_some() {
+        if self.board_settings.is_some() {
+            Some(D::BoardSettings)
+        } else if self.rules.is_some() {
             Some(D::Rules)
         } else if self.stackup.is_some() {
             Some(D::Stackup)
@@ -236,6 +331,7 @@ impl PcbEditor {
     }
 
     pub(super) fn open_board_setup(&mut self, project: &Project) {
+        self.board_settings = None;
         self.variants = None;
         self.net_classes = None;
         self.signals = None;
@@ -524,39 +620,6 @@ fn board_action_row(ui: &mut Ui, label: &str, value: &str, hover_tip: &str) -> b
     clicked
 }
 
-/// Compact bordered add chip used under `NOT SET YET` for optional board features.
-fn board_add_chip(ui: &mut Ui, label: &str) -> egui::Response {
-    let t = Tokens::get();
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        FontId::proportional(t.font_small),
-        t.form_dim,
-    );
-    let size = vec2(
-        galley.size().x + t.space_14,
-        (t.control_height - 2.0).max(22.0),
-    );
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let hovered = response.hovered() || response.has_focus();
-    let fill = if hovered { t.hover } else { t.input_fill() };
-    let border = if hovered { t.form_primary } else { t.border };
-    let ink = if hovered { t.form_ink } else { t.form_dim };
-    ui.painter().rect(
-        rect,
-        t.radius_sm,
-        fill,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter()
-        .galley(rect.center() - galley.size() * 0.5, galley, ink);
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    response
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn board_card_collapses_unset_optional_rows_into_add_chips_and_opens_dialogs()
+    fn idle_board_card_is_compact_and_launches_board_settings_and_sub_editors()
     -> Result<(), Box<dyn std::error::Error>> {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let (engine, _) = crate::file_ui::new_project()?;
@@ -664,42 +727,47 @@ mod tests {
                 1,
                 "duplicate Board kind chip must be hidden: {texts:?}"
             );
-            // Unset optional rows collapse into NOT SET YET add chips.
-            assert!(texts.iter().any(|t| t == "NOT SET YET"), "{texts:?}");
-            assert!(texts.iter().any(|t| t == "+ Net classes"), "{texts:?}");
-            assert!(texts.iter().any(|t| t == "+ Diff pairs"), "{texts:?}");
-            assert!(texts.iter().any(|t| t == "+ Variants"), "{texts:?}");
-            assert!(!texts.iter().any(|t| t == "No pairs or groups"));
-            assert!(!texts.iter().any(|t| t == "Default only"));
-            // Ragged legacy buttons are gone.
-            assert!(!texts.iter().any(|t| t == "Stackup…"));
-            assert!(!texts.iter().any(|t| t == "Setup…"));
-            assert!(!texts.iter().any(|t| t == "Rules…"));
+            // Compact summary rows and single Board Settings… button; no NOT SET YET strip.
+            assert!(texts.iter().any(|t| t == "Name"), "{texts:?}");
+            assert!(texts.iter().any(|t| t == "Size"), "{texts:?}");
+            assert!(texts.iter().any(|t| t == "Stackup"), "{texts:?}");
+            assert!(texts.iter().any(|t| t == "Finish"), "{texts:?}");
+            assert!(texts.iter().any(|t| t == "Rules"), "{texts:?}");
+            assert!(texts.iter().any(|t| t == "Board Settings…"), "{texts:?}");
+            assert!(!texts.iter().any(|t| t == "NOT SET YET"), "{texts:?}");
+            assert!(!texts.iter().any(|t| t == "+ Net classes"), "{texts:?}");
+            assert!(!texts.iter().any(|t| t == "+ Diff pairs"), "{texts:?}");
+            assert!(!texts.iter().any(|t| t == "+ Variants"), "{texts:?}");
 
-            click_text(&mut editor, &engine, &ctx, "+ Net classes")?;
-            assert_eq!(editor.open_dialog_now(), Some(PcbDialog::NetClasses));
+            click_text(&mut editor, &engine, &ctx, "Board Settings…")?;
+            assert_eq!(editor.open_dialog_now(), Some(PcbDialog::BoardSettings));
 
+            // Inside Board Settings, every sub-editor transitions cleanly.
+            for (row, expected) in [
+                ("Copper stackup", PcbDialog::Stackup),
+                ("Design rules", PcbDialog::Rules),
+                ("Net classes", PcbDialog::NetClasses),
+                ("High speed", PcbDialog::HighSpeed),
+                ("Variants", PcbDialog::Variants),
+            ] {
+                let mut editor = PcbEditor::default();
+                editor.open_board_settings();
+                click_text(&mut editor, &engine, &ctx, row)?;
+                assert_eq!(editor.open_dialog_now(), Some(expected), "{row}");
+            }
+
+            // Finish transitions into Board setup dialog.
             let mut editor = PcbEditor::default();
-            click_text(&mut editor, &engine, &ctx, "+ Diff pairs")?;
-            assert_eq!(editor.open_dialog_now(), Some(PcbDialog::HighSpeed));
-
-            let mut editor = PcbEditor::default();
-            click_text(&mut editor, &engine, &ctx, "+ Variants")?;
-            assert_eq!(editor.open_dialog_now(), Some(PcbDialog::Variants));
-
-            let mut editor = PcbEditor::default();
-            click_text(&mut editor, &engine, &ctx, "Copper")?;
-            assert_eq!(editor.open_dialog_now(), Some(PcbDialog::Stackup));
-
-            let mut editor = PcbEditor::default();
-            click_text(&mut editor, &engine, &ctx, "Rules")?;
-            assert_eq!(editor.open_dialog_now(), Some(PcbDialog::Rules));
+            editor.open_board_settings();
+            click_text(&mut editor, &engine, &ctx, "Finish")?;
+            assert!(editor.setup.is_some(), "Finish opens Board setup");
+            assert!(editor.board_settings.is_none());
         }
         Ok(())
     }
 
     #[test]
-    fn board_card_shows_set_optional_rows_and_preserves_board_parameters()
+    fn board_settings_shows_configured_counts_and_idle_preserves_board_parameters()
     -> Result<(), Box<dyn std::error::Error>> {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let mut engine = Engine::demo()?;
@@ -717,15 +785,12 @@ mod tests {
         let ctx = egui::Context::default();
         sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
         let mut editor = PcbEditor::default();
+        editor.open_board_settings();
         let (out, _) = render_board_card(&mut editor, &engine, &ctx, Vec::new());
         let texts = painted_texts(&out);
+        assert!(texts.iter().any(|t| t == "Board Settings"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Net classes"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "1 class"), "{texts:?}");
-        assert!(
-            !texts.iter().any(|t| t == "+ Net classes"),
-            "set Net classes must not appear under NOT SET YET: {texts:?}"
-        );
-        assert!(texts.iter().any(|t| t == "+ Diff pairs"), "{texts:?}");
 
         // Verify parametric Board Parameters remain visible on the ESP32-S31 example.
         let example_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

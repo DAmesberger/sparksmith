@@ -79,7 +79,7 @@ pub(super) fn parts_band(canvas: Rect, height: f32) -> Band {
 /// Where the floating cards and canvas go inside the viewport.
 pub(super) struct Layout {
     pub canvas: Rect,
-    pub inspector: Rect,
+    pub inspector: Option<Rect>,
     pub browser: Option<Rect>,
     /// The widths the Browser may be dragged to in this window.
     pub browser_range: std::ops::RangeInclusive<f32>,
@@ -104,6 +104,27 @@ impl BrowserMode {
     }
 }
 
+/// Whether the right-side Inspector column shows, strictly user-controlled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum InspectorMode {
+    #[default]
+    Shown,
+    Hidden,
+}
+
+impl InspectorMode {
+    pub fn shown(self) -> bool {
+        matches!(self, Self::Shown)
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Shown => Self::Hidden,
+            Self::Hidden => Self::Shown,
+        }
+    }
+}
+
 /// Whether a viewport of `width` docks the Browser beside the canvas.
 fn docks(width: f32, card: f32) -> bool {
     width > card * BROWSER_MIN_VIEWPORT_CARDS
@@ -119,13 +140,25 @@ pub(super) fn browser_range(room: f32, overlay: bool) -> std::ops::RangeInclusiv
 }
 
 /// The cards and canvas for a Browser of the remembered `width` (clamped to
-/// what the window fits; a non-finite width is the default).
-pub(super) fn layout(area: Rect, mode: BrowserMode, width: f32) -> Layout {
+/// what the window fits; a non-finite width is the default) and the right-side
+/// [`InspectorMode`].
+pub(super) fn layout(
+    area: Rect,
+    mode: BrowserMode,
+    width: f32,
+    inspector_mode: InspectorMode,
+) -> Layout {
     let t = Tokens::get();
     let area = area.shrink(SHELL_GAP);
     let extra = ((area.width() - 1000.0) * 0.12).clamp(0.0, 56.0);
     let card = (t.form_card_width + extra).min(area.width() * 0.4).max(0.0);
-    let inspector = Rect::from_min_max(pos2(area.right() - card, area.top()), area.max);
+    let inspector = inspector_mode
+        .shown()
+        .then(|| Rect::from_min_max(pos2(area.right() - card, area.top()), area.max));
+    let right_edge = match inspector {
+        Some(rect) => rect.left() - SHELL_GAP,
+        None => area.right(),
+    };
     let docked = docks(area.width(), card);
     let shown = match mode {
         BrowserMode::Auto => docked,
@@ -135,7 +168,7 @@ pub(super) fn layout(area: Rect, mode: BrowserMode, width: f32) -> Layout {
     let overlay = shown && !docked;
     // Docked, it takes the canvas's left edge; as an overlay it floats over
     // the canvas at the same place, as wide as fits beside Properties.
-    let browser_range = browser_range(inspector.left() - SHELL_GAP - area.left(), overlay);
+    let browser_range = browser_range(right_edge - area.left(), overlay);
     let width = if width.is_finite() {
         width
     } else {
@@ -149,7 +182,7 @@ pub(super) fn layout(area: Rect, mode: BrowserMode, width: f32) -> Layout {
     };
     let canvas = Rect::from_min_max(
         pos2(left, area.top()),
-        pos2((inspector.left() - SHELL_GAP).max(left), area.bottom()),
+        pos2(right_edge.max(left), area.bottom()),
     );
     Layout {
         canvas,
@@ -454,34 +487,46 @@ impl App {
                 if self.in_home() {
                     self.browser_visible = false;
                     if self.help.open {
-                        let layout = layout(ui.max_rect(), BrowserMode::Hidden, self.browser_width);
+                        let layout = layout(
+                            ui.max_rect(),
+                            BrowserMode::Hidden,
+                            self.browser_width,
+                            InspectorMode::Shown,
+                        );
                         ui.scope_builder(egui::UiBuilder::new().max_rect(layout.canvas), |ui| {
                             ui.set_clip_rect(layout.canvas);
                             self.home_surface(ui);
                         });
-                        let active = self.workspace_contexts();
-                        let fix = shell::column_card(
-                            &ctx,
-                            "help",
-                            layout.inspector,
-                            shell::COLUMN_CARD_INSET,
-                            |ui| {
-                                super::help_sheet::region(ui, ui.max_rect(), "panel/help", 1);
-                                self.help.show(ui, &self.engine, &self.registry, &active)
-                            },
-                        )
-                        .flatten();
-                        if let Some(fix) = fix {
-                            self.help.close();
-                            self.enter_project();
-                            self.fix(&ctx, fix);
+                        if let Some(inspector_rect) = layout.inspector {
+                            let active = self.workspace_contexts();
+                            let fix = shell::column_card(
+                                &ctx,
+                                "help",
+                                inspector_rect,
+                                shell::COLUMN_CARD_INSET,
+                                |ui| {
+                                    super::help_sheet::region(ui, ui.max_rect(), "panel/help", 1);
+                                    self.help.show(ui, &self.engine, &self.registry, &active)
+                                },
+                            )
+                            .flatten();
+                            if let Some(fix) = fix {
+                                self.help.close();
+                                self.enter_project();
+                                self.fix(&ctx, fix);
+                            }
                         }
                     } else {
                         self.home_surface(ui);
                     }
                     return;
                 }
-                let mut layout = layout(ui.max_rect(), self.browser, self.browser_width);
+                let mut layout = layout(
+                    ui.max_rect(),
+                    self.browser,
+                    self.browser_width,
+                    self.inspector_mode,
+                );
                 self.browser_visible = layout.browser.is_some();
                 // The cross-highlight slot starts empty each frame.
                 if self.pcb.begin_hover() {
@@ -506,9 +551,12 @@ impl App {
                     self.canvas(ui);
                     // The canvas's overlays stay in the clear part.
                     ui.set_clip_rect(layout.canvas);
-                    let badge = self
-                        .issues
-                        .badge(ui, layout.canvas, &self.engine, self.workspace);
+                    let badge = if layout.inspector.is_some() {
+                        self.issues
+                            .badge(ui, layout.canvas, &self.engine, self.workspace)
+                    } else {
+                        Some(self.inspector_expand_pill(ui, layout.canvas))
+                    };
                     if let Some((area, failed)) = self.updating.take() {
                         super::updating_chip(ui, area, badge, failed.as_deref());
                     }
@@ -569,6 +617,7 @@ impl App {
                             super::help_sheet::region(ui, ui.max_rect(), "panel/browser", 1);
                             let board_rows = self.project_workspace.board_rows(&self.engine);
                             let ws_summary = self.project_workspace.browser_summary(&board_rows);
+                            let default_library_open = self.workspace == Workspace::Part;
                             pick = browser::show_with_workspace_and_assembly(
                                 ui,
                                 &self.engine,
@@ -578,8 +627,13 @@ impl App {
                                 &mut self.browser_menu,
                                 Some(&ws_summary),
                                 self.assembly.active_assembly_id.as_deref(),
+                                default_library_open,
                             );
-                            source_pick = browser::show_sources(ui, self.sources.sources());
+                            source_pick = browser::show_sources_with_default(
+                                ui,
+                                self.sources.sources(),
+                                default_library_open,
+                            );
                         },
                     );
                     if resized.changed {
@@ -615,8 +669,101 @@ impl App {
                 if let Some(band) = band {
                     self.parts_band_ui(ui, band);
                 }
-                self.column(&ctx, layout.inspector);
+                if let Some(inspector_rect) = layout.inspector {
+                    self.column(&ctx, inspector_rect);
+                }
             });
+    }
+
+    /// Slim floating top-right expand pill shown when the Inspector is hidden,
+    /// carrying a live Error/Warning dot & count so issues remain glanceable.
+    fn inspector_expand_pill(&mut self, ui: &mut egui::Ui, canvas: Rect) -> Rect {
+        let t = Tokens::get();
+        let counts = self.issues.pill_counts(&self.engine, self.workspace);
+        let (errors, warnings) = counts.map_or((0, 0), |c| (c.error, c.warning));
+        let issue_text = match (errors, warnings) {
+            (e, w) if e > 0 && w > 0 => Some((t.error, format!("{e} · {w}"))),
+            (e, 0) if e > 0 => Some((t.error, e.to_string())),
+            (0, w) if w > 0 => Some((t.warning, w.to_string())),
+            _ => None,
+        };
+        let label_galley = ui.painter().layout_no_wrap(
+            "Inspector".to_owned(),
+            type_face::medium(t.font_small),
+            t.form_ink,
+        );
+        let issue_galley = issue_text.as_ref().map(|(color, text)| {
+            (
+                *color,
+                ui.painter().layout_no_wrap(
+                    text.clone(),
+                    type_face::semibold(t.font_small),
+                    *color,
+                ),
+            )
+        });
+        let icon_w = t.space_14;
+        let issue_w = issue_galley
+            .as_ref()
+            .map_or(0.0, |(_, g)| t.space_8 + 6.0 + t.space_4 + g.size().x);
+        let width =
+            (t.space_10 + icon_w + t.space_6 + label_galley.size().x + issue_w + t.space_10)
+                .min((canvas.width() - 2.0 * t.space_8).max(40.0));
+        let height = t.control_height;
+        let rect = Rect::from_min_size(
+            pos2(canvas.right() - t.space_8 - width, canvas.top() + t.space_8),
+            vec2(width, height),
+        );
+        let tip = self.with_shortcut("Show Inspector", AppCommand::ToggleInspector);
+        let response = ui
+            .interact(
+                rect,
+                egui::Id::unique("inspector-expand-pill"),
+                egui::Sense::click(),
+            )
+            .on_hover_text(&tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Show Inspector"));
+        let bg = if response.hovered() || response.has_focus() {
+            t.hover
+        } else {
+            t.toolbar
+        };
+        ui.painter().rect(
+            rect,
+            t.radius_lg,
+            bg,
+            t.container_border(t.border),
+            egui::StrokeKind::Inside,
+        );
+        let mut x = rect.left() + t.space_10;
+        let cy = rect.center().y;
+        kit::icon(
+            ui.painter(),
+            pos2(x + icon_w * 0.5, cy),
+            icon_w,
+            "dock_right",
+            0.9,
+        );
+        x += icon_w + t.space_6;
+        ui.painter().galley(
+            pos2(x, cy - label_galley.size().y * 0.5),
+            label_galley.clone(),
+            t.form_ink,
+        );
+        x += label_galley.size().x;
+        if let Some((color, galley)) = issue_galley {
+            x += t.space_8;
+            ui.painter().circle_filled(pos2(x + 3.0, cy), 3.0, color);
+            x += 6.0 + t.space_4;
+            ui.painter()
+                .galley(pos2(x, cy - galley.size().y * 0.5), galley, color);
+        }
+        if response.clicked() {
+            self.inspector_mode = InspectorMode::Shown;
+        }
+        rect
     }
 
     /// Full-area Home start screen (`WorkspaceStage::Home`): renders only the
@@ -874,6 +1021,7 @@ impl App {
         let wants = kit::card::wants(ctx, 2.0 * f32::from(shell::COLUMN_CARD_INSET));
         let column = kit::card::column(rect, self.issues.expanded(), wants);
         if self.help.open {
+            kit::set_inspector_collapsible(ctx, false);
             let active = self.workspace_contexts();
             let fix = shell::column_card(
                 ctx,
@@ -893,6 +1041,7 @@ impl App {
             self.issues_column(ctx, column);
             return;
         }
+        kit::set_inspector_collapsible(ctx, true);
         let slot = shell::column_card(
             ctx,
             "properties",
@@ -907,6 +1056,10 @@ impl App {
                 }
             },
         );
+        kit::set_inspector_collapsible(ctx, false);
+        if kit::take_inspector_collapse(ctx) {
+            self.inspector_mode = InspectorMode::Hidden;
+        }
         if let Some(slot) = slot {
             if slot.show_issues {
                 self.issues.show_slot(slot.whole);
@@ -1088,12 +1241,13 @@ impl App {
                 component: self.browser_component,
                 instance: self.pcb.selected_instance(),
                 placement: self.pcb.selected_instance(),
-                track: self.pcb.selected_track(),
+                mounting_hole: self.pcb.selected_hole(),
                 block: self.pcb.selected_block(),
                 fill: self.pcb.selected_fill(),
                 net: self.pcb.highlighted_net(),
                 board: self.pcb.selected_instance().is_none()
                     && self.pcb.selected_track().is_none()
+                    && self.pcb.selected_hole().is_none()
                     && self.pcb.selected_block().is_none()
                     && self.pcb.selected_fill().is_none(),
                 ..Default::default()
@@ -1158,16 +1312,13 @@ impl App {
                 self.workspace = Workspace::Pcb;
                 self.pcb.set_selection(Some(id), None, None);
             }
-            Pick::Track(id) => {
+            Pick::MountingHole(id) => {
+                use crate::issues::Locate;
                 self.workspace = Workspace::Pcb;
-                let net = self
-                    .engine
-                    .project()
-                    .tracks
-                    .iter()
-                    .find(|t| t.id == id)
-                    .map(|t| t.net);
-                self.pcb.set_selection(None, Some(id), net);
+                self.pcb.locate(
+                    &self.engine,
+                    &[sparksmith_core::diagnostics::ObjectRef::BoardFeature { feature: id.0 }],
+                );
             }
             Pick::Fill(id) => {
                 self.workspace = Workspace::Pcb;
@@ -1186,9 +1337,18 @@ impl App {
                 }
                 self.last_pcb_block = Some(id);
             }
-            Pick::Board => {
+            Pick::BoardSettings => {
                 self.workspace = Workspace::Pcb;
-                self.pcb.set_selection(None, None, None);
+                self.inspector_mode = InspectorMode::Shown;
+                self.pcb.open_board_settings();
+            }
+            Pick::OpenBoardSettings(id) => {
+                if id != self.project_workspace.active_board_id() {
+                    self.switch_board(&id);
+                }
+                self.workspace = Workspace::Pcb;
+                self.inspector_mode = InspectorMode::Shown;
+                self.pcb.open_board_settings();
             }
             Pick::SheetOccurrence(sheet, path) => {
                 self.workspace = Workspace::Schematic;
@@ -1745,14 +1905,17 @@ mod tests {
             Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 900.0)),
             BrowserMode::Auto,
             BROWSER_WIDTH,
+            InspectorMode::Shown,
         );
         assert!(wide.browser.is_some());
+        let inspector = wide.inspector.unwrap_or(Rect::NOTHING);
         assert!(wide.canvas.left() >= wide.browser.map_or(0.0, |b| b.right()));
-        assert!(wide.canvas.right() <= wide.inspector.left());
+        assert!(wide.canvas.right() <= inspector.left());
         let narrow = layout(
             Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)),
             BrowserMode::Auto,
             BROWSER_WIDTH,
+            InspectorMode::Shown,
         );
         assert!(narrow.browser.is_none());
         assert!(narrow.canvas.width() > 0.0);
@@ -1760,8 +1923,30 @@ mod tests {
             Rect::from_min_size(pos2(0.0, 0.0), vec2(10.0, 10.0)),
             BrowserMode::Auto,
             BROWSER_WIDTH,
+            InspectorMode::Shown,
         );
         assert!(tiny.canvas.width() >= 0.0);
+    }
+
+    #[test]
+    fn hidden_inspector_expands_canvas_to_the_right_edge() {
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 900.0));
+        let shown = layout(area, BrowserMode::Auto, BROWSER_WIDTH, InspectorMode::Shown);
+        let hidden = layout(
+            area,
+            BrowserMode::Auto,
+            BROWSER_WIDTH,
+            InspectorMode::Hidden,
+        );
+        let inspector = shown.inspector.unwrap_or(Rect::NOTHING);
+        assert!(hidden.inspector.is_none());
+        assert_eq!(hidden.canvas.right(), area.right() - SHELL_GAP);
+        assert!(
+            hidden.canvas.width() > shown.canvas.width() + inspector.width() - 1.0,
+            "hidden canvas reclaims the inspector width"
+        );
+        assert_eq!(InspectorMode::Shown.toggled(), InspectorMode::Hidden);
+        assert_eq!(InspectorMode::Hidden.toggled(), InspectorMode::Shown);
     }
 
     /// At half a laptop screen the Browser is hidden by width, but the
@@ -1771,23 +1956,42 @@ mod tests {
     fn the_browser_toggle_overlays_it_when_narrow() {
         let half = Rect::from_min_size(pos2(0.0, 0.0), vec2(860.0, 900.0));
         assert!(
-            layout(half, BrowserMode::Auto, BROWSER_WIDTH)
+            layout(half, BrowserMode::Auto, BROWSER_WIDTH, InspectorMode::Shown)
                 .browser
                 .is_none()
         );
-        let shown = layout(half, BrowserMode::Shown, BROWSER_WIDTH);
+        let shown = layout(
+            half,
+            BrowserMode::Shown,
+            BROWSER_WIDTH,
+            InspectorMode::Shown,
+        );
         let browser = shown.browser.unwrap_or(Rect::NOTHING);
+        let inspector = shown.inspector.unwrap_or(Rect::NOTHING);
         assert!(shown.overlay);
         assert!(browser.width() > 100.0);
-        assert!(browser.right() <= shown.inspector.left());
+        assert!(browser.right() <= inspector.left());
         assert!(shown.canvas.width() > 0.0, "the canvas keeps its width");
         let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 900.0));
         assert!(
-            layout(wide, BrowserMode::Hidden, BROWSER_WIDTH)
-                .browser
-                .is_none()
+            layout(
+                wide,
+                BrowserMode::Hidden,
+                BROWSER_WIDTH,
+                InspectorMode::Shown
+            )
+            .browser
+            .is_none()
         );
-        assert!(!layout(wide, BrowserMode::Shown, BROWSER_WIDTH).overlay);
+        assert!(
+            !layout(
+                wide,
+                BrowserMode::Shown,
+                BROWSER_WIDTH,
+                InspectorMode::Shown
+            )
+            .overlay
+        );
         assert_eq!(BrowserMode::Auto.toggled(false), BrowserMode::Shown);
         assert_eq!(BrowserMode::Shown.toggled(true), BrowserMode::Hidden);
     }
@@ -1799,7 +2003,7 @@ mod tests {
     fn the_browser_width_stays_inside_its_range() {
         let huge = Rect::from_min_size(pos2(0.0, 0.0), vec2(2600.0, 900.0));
         let width = |area, w| {
-            layout(area, BrowserMode::Auto, w)
+            layout(area, BrowserMode::Auto, w, InspectorMode::Shown)
                 .browser
                 .map_or(0.0, |b| b.width())
         };
@@ -1808,16 +2012,17 @@ mod tests {
         assert_eq!(width(huge, 5000.0), MAX_BROWSER_WIDTH);
         assert_eq!(width(huge, f32::NAN), BROWSER_WIDTH);
         let laptop = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
-        let l = layout(laptop, BrowserMode::Auto, 5000.0);
+        let l = layout(laptop, BrowserMode::Auto, 5000.0, InspectorMode::Shown);
         let browser = l.browser.unwrap_or(Rect::NOTHING);
         assert!(browser.width() < MAX_BROWSER_WIDTH);
         assert_eq!(browser.width(), *l.browser_range.end());
         assert!(l.canvas.width() >= browser.width() - SHELL_GAP);
         // As an overlay it may cover the canvas, never Properties.
         let half = Rect::from_min_size(pos2(0.0, 0.0), vec2(860.0, 900.0));
-        let shown = layout(half, BrowserMode::Shown, 5000.0);
+        let shown = layout(half, BrowserMode::Shown, 5000.0, InspectorMode::Shown);
         let browser = shown.browser.unwrap_or(Rect::NOTHING);
-        assert!(browser.right() <= shown.inspector.left());
+        let inspector = shown.inspector.unwrap_or(Rect::NOTHING);
+        assert!(browser.right() <= inspector.left());
         let range = browser_range(0.0, false);
         assert!(range.start() <= range.end());
         assert_eq!(shell::resized_width(300.0, 1e9, &(170.0..=620.0)), 620.0);
@@ -1915,16 +2120,18 @@ mod tests {
                 Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h)),
                 BrowserMode::Auto,
                 BROWSER_WIDTH,
+                InspectorMode::Shown,
             );
+            let inspector = l.inspector.unwrap_or(Rect::NOTHING);
             for expanded in [false, true] {
-                let c = kit::card::column(l.inspector, expanded, Default::default());
+                let c = kit::card::column(inspector, expanded, Default::default());
                 assert!(
                     c.issues.height() >= kit::issues::ISSUES_BAR_HEIGHT,
                     "{w}x{h}"
                 );
-                assert_eq!(c.issues.bottom(), l.inspector.bottom());
+                assert_eq!(c.issues.bottom(), inspector.bottom());
                 assert!(c.subject.bottom() < c.issues.top());
-                assert_eq!(c.issues.x_range(), l.inspector.x_range());
+                assert_eq!(c.issues.x_range(), inspector.x_range());
             }
         }
     }

@@ -120,6 +120,7 @@ impl PcbEditor {
         self.signals = None;
         self.rules = None;
         self.setup = None;
+        self.board_settings = None;
         self.stackup = Some(StackupSetup::new(&project.stackup));
     }
 

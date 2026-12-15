@@ -52,6 +52,7 @@ impl PcbEditor {
     /// Open the High speed card.
     pub fn open_signals(&mut self) {
         self.setup = None;
+        self.board_settings = None;
         self.stackup = None;
         self.rules = None;
         self.net_classes = None;

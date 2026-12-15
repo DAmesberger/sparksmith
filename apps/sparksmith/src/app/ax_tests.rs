@@ -354,9 +354,44 @@ fn canvases_and_card_fields_have_names() -> Fallible {
     for field in ["Name", "Title", "Revision", "Author"] {
         ax.find(Role::TextInput, field)?;
     }
-    let ax = Ax::new(Workspace::Pcb)?;
+    let mut ax = Ax::new(Workspace::Pcb)?;
     ax.find(Role::Canvas, "Board")?;
+    ax.button("Board Settings…")?;
     ax.find(Role::TextInput, "Project")?;
+    Ok(())
+}
+
+#[test]
+fn inspector_collapses_via_header_stays_hidden_on_canvas_click_and_reopens_via_pill() -> Fallible {
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    let canvas = ax.find(Role::Canvas, "Board")?.rect;
+    let before_clear = crate::shell::canvas_clear(&ax.ctx, canvas);
+    assert!(ax.has(Role::Button, "Hide Inspector"), "{}", ax.dump());
+    ax.button("Hide Inspector")?;
+    assert!(
+        !ax.has(Role::Button, "Hide Inspector"),
+        "Inspector should be hidden"
+    );
+    assert!(
+        ax.has(Role::Button, "Show Inspector"),
+        "floating top-right expand pill should appear"
+    );
+    let hidden_clear = crate::shell::canvas_clear(&ax.ctx, canvas);
+    assert!(
+        hidden_clear.right() > before_clear.right() + 100.0,
+        "canvas clear rect should reclaim right column: before={before_clear:?}, hidden={hidden_clear:?}"
+    );
+    // Random canvas click must NOT auto-reopen a hidden Inspector.
+    ax.click_at(hidden_clear.center());
+    ax.settle();
+    assert!(
+        ax.has(Role::Button, "Show Inspector"),
+        "canvas click must not auto-reopen hidden Inspector"
+    );
+    // Clicking the floating expand pill reopens the Inspector.
+    ax.button("Show Inspector")?;
+    assert!(ax.has(Role::Button, "Hide Inspector"), "Inspector reopened");
+    assert!(!ax.has(Role::Button, "Show Inspector"));
     Ok(())
 }
 

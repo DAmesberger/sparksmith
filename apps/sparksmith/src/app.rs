@@ -201,6 +201,8 @@ pub struct App {
     browser: chrome::BrowserMode,
     /// Whether the last layout showed the Browser.
     browser_visible: bool,
+    /// Right-side Inspector column shown or hidden by the user (`view.inspector`).
+    inspector_mode: chrome::InspectorMode,
     /// The component row selected in the Browser (a click selects it; a
     /// double-click opens it for editing).
     browser_component: Option<sparksmith_core::DefinitionId>,
@@ -418,6 +420,7 @@ impl App {
                 typing: false,
                 recording: false,
                 browser_shown: true,
+                inspector_shown: true,
                 issues_shown: false,
                 assistant_shown: false,
                 available: &|_| true,
@@ -570,6 +573,7 @@ impl App {
             history_toast: None,
             browser: chrome::BrowserMode::Auto,
             browser_visible: false,
+            inspector_mode: chrome::InspectorMode::Shown,
             browser_component: None,
             browser_menu: Default::default(),
             browser_width,
@@ -1931,6 +1935,12 @@ impl App {
         self.browser = self.browser.toggled(self.browser_visible);
     }
 
+    /// Show or hide the right-side Inspector (`view.inspector`, ⌘I, View menu,
+    /// header collapse button, and top-right expand pill).
+    fn toggle_inspector(&mut self) {
+        self.inspector_mode = self.inspector_mode.toggled();
+    }
+
     /// Undo or redo one step (assembly undo/redo when in 3D Assembly mode,
     /// otherwise engine undo/redo with its history title).
     fn history(&mut self, redo: bool) {
@@ -2481,6 +2491,7 @@ impl App {
             system_fonts: _,
             browser: _,
             browser_visible: _,
+            inspector_mode: _,
             browser_width: _,
             parts_band: _,
             parts_height: _,
@@ -3471,6 +3482,7 @@ impl App {
             typing: ctx.text_edit_focused(),
             recording: self.settings_window.is_recording(),
             browser_shown: self.browser_visible,
+            inspector_shown: self.inspector_mode.shown(),
             issues_shown: self.issues.expanded(),
             assistant_shown: self.assistant.shown(),
             available: &available,

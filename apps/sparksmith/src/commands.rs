@@ -537,6 +537,8 @@ pub enum AppCommand {
     /// Everything on the sheet or, while typing, the field's own text.
     SelectAll,
     ToggleBrowser,
+    /// Show or hide the right-side Inspector column (`view.inspector`).
+    ToggleInspector,
     /// Open the quick multi-board switcher (`Cmd/Ctrl+Shift+B`).
     SwitchBoard,
     ToggleIssues,
@@ -642,6 +644,8 @@ pub enum Action {
 /// The PCB's docked setup dialogs the Board card opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PcbDialog {
+    /// Board Settings overview dialog (`pcb.board-settings`).
+    BoardSettings,
     /// Board card › Rules…
     Rules,
     /// Board card › Copper › Stackup…
@@ -746,6 +750,7 @@ impl Command {
                 A::Redo => "entry/project.redo",
                 A::ToggleIssues => "panel/issues",
                 A::ToggleBrowser | A::SwitchBoard => "panel/browser",
+                A::ToggleInspector => "panel/properties",
                 A::Messages => "panel/messages",
                 A::LibrarySources => "panel/libraries",
                 A::Settings => "panel/settings",
@@ -774,7 +779,7 @@ impl Command {
                 "via" => "entry/layout.add_via",
                 "tune" => "entry/layout.tune_length",
                 "dimension" => "entry/layout.dimension_add",
-                "place" => "entry/component.place_board_only",
+                "place" | "place-fiducial" => "entry/component.place_board_only",
                 "place-part" => "entry/layout.place_part_file",
                 "board-shape" => "entry/board.start_sketch",
                 "fill" => "entry/fill.add",
@@ -1590,6 +1595,14 @@ fn defaults() -> Vec<Command> {
             .chord(Chord::cmd(K::B))
             .icon("list")
             .keywords("project tree sidebar panel"),
+        app(
+            "view.inspector",
+            "Show or hide the Inspector",
+            A::ToggleInspector,
+        )
+        .chord(Chord::cmd(K::I))
+        .icon("dock_right")
+        .keywords("properties inspector sidebar right panel collapse hide show"),
         app("view.switch-board", "Switch board…", A::SwitchBoard)
             .chord(Chord::cmd(K::B).with_shift())
             .icon("plane")
@@ -2182,6 +2195,15 @@ fn defaults() -> Vec<Command> {
         .chord(Chord::key(K::C))
         .icon("component")
         .keywords("add part footprint fiducial mounting hole logo board-only palette"),
+        tool(
+            "pcb.place-fiducial",
+            "Place fiducial",
+            C::PcbLayout,
+            Workspace::Pcb,
+            "place-fiducial",
+        )
+        .icon("part_fiducial")
+        .keywords("fiducial alignment mark optical smt global target board-only"),
         tool("pcb.fill", "Fill", C::PcbLayout, Workspace::Pcb, "fill")
             .chord(Chord::key(K::P))
             .icon("polygon")
@@ -2311,6 +2333,13 @@ fn defaults() -> Vec<Command> {
         .chord(Chord::cmd(K::G))
         .icon("select")
         .keywords("block group module parts together layout block"),
+        dialog(
+            "pcb.board-settings",
+            "Board settings…",
+            PcbDialog::BoardSettings,
+        )
+        .icon("settings")
+        .keywords("board setup overview configuration stackup finish rules net classes impedance variants"),
         dialog("pcb.rules", "Design rules…", PcbDialog::Rules)
             .icon("params")
             .keywords("drc clearance checks track width annular ring profile"),

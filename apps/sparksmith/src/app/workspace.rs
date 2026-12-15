@@ -871,7 +871,12 @@ impl ProjectWorkspace {
                 continue;
             };
             let [w, h] = project.board_size_mm();
-            let size_label = format!("{} × {} mm", kit::number_text(w), kit::number_text(h));
+            let layers = project.stackup.layers().len();
+            let size_label = format!(
+                "{} × {} mm · {layers}L",
+                kit::number_text(w),
+                kit::number_text(h)
+            );
             let dirty = slot.is_dirty(active.then_some(active_rev));
             rows.push(BoardRowInfo {
                 id: slot.id.clone(),
