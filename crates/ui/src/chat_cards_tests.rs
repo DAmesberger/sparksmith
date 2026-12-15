@@ -318,7 +318,7 @@ fn run_block_shows_steps_meter_and_stop() {
     let steps = [
         StepLine { title: "Inputs", state: StepState::Done, summary: "tlv757p.pdf" },
         StepLine { title: "Read", state: StepState::Running, summary: "" },
-        StepLine { title: "Package", state: StepState::Waiting, summary: "" },
+        StepLine { title: "Package", state: StepState::Pending, summary: "" },
     ];
     let gauges = [
         GaugeRow { unit: "requests", used: 14, limit: Some(40) },

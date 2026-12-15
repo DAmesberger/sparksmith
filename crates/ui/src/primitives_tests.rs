@@ -135,7 +135,7 @@ fn collect_nodes(update: &TreeUpdate) -> Vec<Node> {
 
 #[test]
 fn step_state_canonical_mappings_and_conversions() {
-    assert_eq!(StepState::Waiting, StepState::Pending);
+    assert_eq!(StepState::Pending.label(), "Pending");
     assert_eq!(StepState::ALL.len(), 6);
     for state in StepState::ALL {
         assert!(!state.glyph().is_empty(), "{state:?} glyph");

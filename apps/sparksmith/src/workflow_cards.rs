@@ -987,7 +987,7 @@ impl WorkflowCards {
                         (
                             s.id.clone(),
                             s.title.clone(),
-                            cards::StepState::Waiting,
+                            cards::StepState::Pending,
                             String::new(),
                         )
                     })

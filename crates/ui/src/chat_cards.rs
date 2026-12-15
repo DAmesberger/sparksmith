@@ -1347,11 +1347,6 @@ pub enum StepState {
 }
 
 impl StepState {
-    /// Compatibility alias for [`Self::Pending`] so callers using the legacy `Waiting` name
-    /// compile unchanged.
-    #[allow(non_upper_case_globals)]
-    pub const Waiting: Self = Self::Pending;
-
     /// Every step state in canonical lifecycle order.
     pub const ALL: [Self; 6] = [Self::Pending, Self::Running, Self::Done, Self::Check, Self::Failed, Self::Skipped];
 

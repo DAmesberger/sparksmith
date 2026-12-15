@@ -485,38 +485,16 @@ pub fn write_plugin_interface(native: &mut Native, sidecar_text: &str) -> Result
     Ok(())
 }
 
-/// The sidecar a design holds, reading `plugins/sparksmith/interface.json`
-/// first and falling back to legacy chunked `org.sparksmith.electronics.interface`
-/// metadata for older `.solidcraft` files.
+/// The sidecar a design holds, strictly reading `plugins/sparksmith/interface.json`
+/// (zero legacy chunked metadata fallback).
 pub fn read_metadata(native: &Native) -> Result<Option<Sidecar>> {
-    if let Some(bytes) = native.plugin_file(PLUGIN_INTERFACE_KEY) {
-        let text = std::str::from_utf8(bytes).map_err(|e| {
-            Error::Verification(format!("plugins/{PLUGIN_INTERFACE_KEY} is not UTF-8: {e}"))
-        })?;
-        return Sidecar::read(text)
-            .map(Some)
-            .map_err(|e| Error::Verification(e.to_string()));
-    }
-    let metadata = &native.session().doc.metadata.0;
-    let Some(header) = metadata.get(METADATA_KEY) else {
+    let Some(bytes) = native.plugin_file(PLUGIN_INTERFACE_KEY) else {
         return Ok(None);
     };
-    let count = header
-        .get("chunks")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| Error::Verification("the interface metadata has no chunk count".into()))?;
-    let mut text = String::new();
-    for k in 0..count.min(1024) {
-        let chunk = metadata
-            .get(&format!("{METADATA_KEY}.{k}"))
-            .and_then(|v| v.get("text"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                Error::Verification(format!("interface metadata chunk {k} is missing"))
-            })?;
-        text.push_str(chunk);
-    }
-    Sidecar::read(&text)
+    let text = std::str::from_utf8(bytes).map_err(|e| {
+        Error::Verification(format!("plugins/{PLUGIN_INTERFACE_KEY} is not UTF-8: {e}"))
+    })?;
+    Sidecar::read(text)
         .map(Some)
         .map_err(|e| Error::Verification(e.to_string()))
 }

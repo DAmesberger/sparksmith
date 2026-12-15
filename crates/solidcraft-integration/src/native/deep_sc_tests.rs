@@ -73,7 +73,7 @@ fn sc_extension_default_legacy_read_and_container_generator_stamp() -> Result<()
 }
 
 #[test]
-fn plugin_slot_stores_large_interface_unchunked_with_legacy_fallback() -> Result<()> {
+fn plugin_slot_stores_large_interface_unchunked_without_legacy_fallback() -> Result<()> {
     let _context = crate::looks::test_context().map(|c| c.enter());
     let engine = Engine::demo().map_err(|e| Error::Verification(e.to_string()))?;
     let sidecar = sparksmith_core::interface::publish::candidate(
@@ -152,7 +152,7 @@ fn plugin_slot_stores_large_interface_unchunked_with_legacy_fallback() -> Result
         .map_err(|e| Error::Verification(e.to_string()))?;
     assert_eq!(read_metadata(&reopened_big)?, Some(big_sidecar));
 
-    // Verify legacy chunked metadata fallback still works when reading older .solidcraft files.
+    // Verify legacy chunked metadata keys are ignored (zero-ballast clean break).
     let mut legacy = Native::new("Legacy Chunked")?;
     let small_text = exported
         .sidecar
@@ -163,7 +163,7 @@ fn plugin_slot_stores_large_interface_unchunked_with_legacy_fallback() -> Result
         json!({"format": sparksmith_core::interface::FORMAT, "chunks": 1}),
     )?;
     legacy.set_metadata(&format!("{METADATA_KEY}.0"), json!({"text": small_text}))?;
-    assert_eq!(read_metadata(&legacy)?, Some(exported.sidecar));
+    assert_eq!(read_metadata(&legacy)?, None);
     Ok(())
 }
 
