@@ -1621,8 +1621,8 @@ fn derive_companions(
         let is_crystal = matches!(prefix.as_str(), "Y" | "XTAL" | "OSC")
             || inst.designator.to_ascii_uppercase().starts_with('Y')
             || has_any(&hay, &["crystal", "xtal", "oscillator", "resonator"]);
-        if is_crystal {
-            if let Some((parent, net_id)) = find_best_signal_parent(
+        if is_crystal
+            && let Some((parent, net_id)) = find_best_signal_parent(
                 project,
                 inst_id,
                 own_block,
@@ -1630,17 +1630,17 @@ fn derive_companions(
                 net_infos,
                 inst_nets,
                 &is_anchor,
-            ) {
-                links.push(CompanionLink {
-                    child: inst_id,
-                    parent,
-                    parent_terminal: None,
-                    shared_signal_net: Some(net_id),
-                    kind: CompanionKind::Crystal,
-                });
-                claimed.insert(inst_id);
-                continue;
-            }
+            )
+        {
+            links.push(CompanionLink {
+                child: inst_id,
+                parent,
+                parent_terminal: None,
+                shared_signal_net: Some(net_id),
+                kind: CompanionKind::Crystal,
+            });
+            claimed.insert(inst_id);
+            continue;
         }
 
         if !is_passive_two_pin(project, inst) {
@@ -2324,13 +2324,15 @@ fn cluster_remaining(
 /// - Companions glued beside their parent's matching pin(s) with canonical
 ///   2-pin passive orientation,
 /// - Zero overlapping bounding boxes guaranteed!
+type PlacementPoseMap = BTreeMap<Id, (PointNm, Rotation, bool)>;
+
 fn layout_flexible_cluster(
     project: &Project,
     sheet: SheetId,
     members: &BTreeSet<Id>,
     companion_by_child: &BTreeMap<Id, &CompanionLink>,
     net_infos: &[NetInfo],
-) -> Result<(BTreeMap<Id, (PointNm, Rotation, bool)>, Bounds)> {
+) -> Result<(PlacementPoseMap, Bounds)> {
     // Separate primary anchors from companions whose parent is also in `members`.
     let mut anchors: Vec<Id> = Vec::new();
     let mut children_of: BTreeMap<Id, Vec<&CompanionLink>> = BTreeMap::new();
@@ -3568,8 +3570,9 @@ fn find_orthogonal_path(
         }
     }
 
+    type WireRouteCandidate = ((usize, usize, usize, i64), Vec<Point>, usize);
     let max_path_len = (max_distance_mm * 1.5).max(manhattan(pa, pb) + 25.4);
-    let mut best: Option<((usize, usize, usize, i64), Vec<Point>, usize)> = None;
+    let mut best: Option<WireRouteCandidate> = None;
 
     for raw in candidates {
         let path = simplify_orthogonal(raw);
