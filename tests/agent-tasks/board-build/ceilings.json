@@ -31,6 +31,10 @@
     {
       "change": 2220,
       "paid_by": "v0.2.0-beta.1: assist.workflow_{start,submit,status} catalog entries and integer-nm schema fields (measured 423377 bytes, artifact verified)"
+    },
+    {
+      "change": 26,
+      "paid_by": "v0.2.0-beta.2: schematic.auto_layout catalog entry in find reply (measured 423403 bytes, artifact verified)"
     }
   ],
   "estimated_prompt_tokens": [
