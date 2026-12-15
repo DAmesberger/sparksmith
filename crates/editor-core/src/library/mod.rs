@@ -32,6 +32,7 @@ pub mod part_refs;
 pub mod pinout;
 mod publish;
 pub mod registry;
+pub mod rich_text;
 pub mod sample_parts;
 pub mod showcase_parts;
 pub mod standard_fields;
@@ -60,9 +61,9 @@ pub use footprint::{
 pub use footprint_source::{FootprintEvaluator, FootprintSource};
 pub use graphics::{
     Decorations, DrawingLayer, Fill, FootprintGraphic, Graphic, Grid, HAlign, Item, Justify, Pin,
-    PinDirection, PinText, PlacedText, Polarity, Rotation, ShapeNm, ShapeNmParams, Side, SymbolHit,
-    Text, TextContent, TextLine, TextMetric, TextSize, VAlign, designator_placeholder, lint,
-    lint_with,
+    PinDirection, PinDriveGlyph, PinFunctionDecor, PinText, PlacedText, Polarity, Rotation,
+    ShapeNm, ShapeNmParams, Side, SymbolHit, Text, TextContent, TextLine, TextMetric, TextSize,
+    VAlign, designator_placeholder, lint, lint_with, pin_function_decor,
 };
 pub use model3d::{LibraryModel, ModelDefinition};
 pub use package::{PackageDefinition, PackageJoints, PackageLead, PackageTerminal};
@@ -76,6 +77,12 @@ pub use part::{
 };
 pub use publish::{
     MAX_PUBLISH_SET, candidate, pending_revision, publish, publish_findings, publish_set, stageable,
+};
+pub use rich_text::{
+    OVERLINE_CLEARANCE_RATIO, OVERLINE_STROKE_RATIO, OverlineSpan, RichTextSpan, SCRIPT_SCALE,
+    SUBSCRIPT_SHIFT_RATIO, SUPERSCRIPT_SHIFT_RATIO, TextScript, has_overline_markup,
+    has_rich_text_markup, is_full_overline, parse_overline_spans, parse_rich_text,
+    plain_overline_text, plain_rich_text, visual_columns, visual_columns_ceil,
 };
 pub use symbol::{SymbolDefinition, Unit};
 

@@ -12,11 +12,17 @@
 //! draws. See docs/schematic-capture.md.
 use crate::diagnostics::{Error, Result};
 use crate::geometry::{Bounds, Point, Shape, Transform2, segment_distance};
-use crate::ids::{DefinitionId, Endpoint, GraphicId, Id, SheetId, TerminalId, UnitId};
+use crate::ids::{DefinitionId, Endpoint, FunctionId, GraphicId, Id, SheetId, TerminalId, UnitId};
 use crate::instances;
 pub use crate::library::graphics::PlacedText;
 use crate::library::graphics::{
     PIN_NUMBER_ADVANCE, PIN_NUMBER_CLEARANCE_MM, TEXT_LINE_SPACING, VALUE_TEXT_HEIGHT_MM,
+};
+pub use crate::library::rich_text::{
+    OVERLINE_CLEARANCE_RATIO, OVERLINE_STROKE_RATIO, OverlineSpan, RichTextSpan, SCRIPT_SCALE,
+    SUBSCRIPT_SHIFT_RATIO, SUPERSCRIPT_SHIFT_RATIO, TextScript, has_overline_markup,
+    has_rich_text_markup, is_full_overline, parse_overline_spans, parse_rich_text,
+    plain_overline_text, plain_rich_text, visual_columns, visual_columns_ceil,
 };
 use crate::library::{
     BindingDefinition, ComponentDefinition, Fill, HAlign, Item, Justify, Library,
@@ -32,7 +38,7 @@ use crate::nets;
 use crate::units::{Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Corners one wire's path may have.
 pub const MAX_CORNERS: usize = 256;
@@ -1687,6 +1693,9 @@ struct Resolution<'a> {
     mpn: Option<String>,
     /// Binding and package supplying pin numbers; none hides them.
     physical: Option<(&'a BindingDefinition, &'a PackageDefinition)>,
+    /// Active function per terminal on a placed instance (`(function_id, explicitly_selected)`).
+    /// `None` on definition/library previews.
+    active_functions: Option<BTreeMap<TerminalId, (FunctionId, bool)>>,
 }
 
 /// Designations of the package terminals `binding` maps `terminal` to,
@@ -1935,14 +1944,26 @@ fn draw(
         .pins
         .iter()
         .map(|pin| {
-            let [_, line_end] = pin.line();
-            let name = component
-                .terminal(pin.terminal)
-                .filter(|_| pin.name.visible)
-                .map(|terminal| {
-                    let (at, rotation, justify) = pin.name_anchor();
-                    place(None, terminal.name.clone(), at, height, rotation, justify)
-                });
+            let terminal = component.terminal(pin.terminal);
+            let decor = terminal
+                .map(|term| {
+                    let (active_fn, explicit) = r
+                        .active_functions
+                        .as_ref()
+                        .and_then(|map| map.get(&pin.terminal).copied())
+                        .map_or((None, false), |(fid, exp)| (Some(fid), exp));
+                    crate::library::pin_function_decor(component, term, active_fn, explicit)
+                })
+                .unwrap_or_default();
+            let [_, line_end] = pin.line_with(decor.inverted);
+            let name = terminal.filter(|_| pin.name.visible).map(|terminal| {
+                let (at, rotation, justify) = pin.name_anchor();
+                let display = match &decor.active_label {
+                    Some(label) => format!("{} · {label}", terminal.name),
+                    None => terminal.name.clone(),
+                };
+                place(None, display, at, height, rotation, justify)
+            });
             let number = r
                 .physical
                 .and_then(|(binding, package)| pin_numbers(binding, package, pin.terminal))
@@ -1962,7 +1983,7 @@ fn draw(
                 body_end: t.apply(pin.body_end()),
                 line_end: t.apply(line_end),
                 decorations: pin
-                    .decoration_shapes()
+                    .decoration_shapes_with(&decor)
                     .iter()
                     .map(|s| s.transformed(&t))
                     .collect(),
@@ -2047,6 +2068,19 @@ pub fn placed_unit_in(
             placeholder: false,
         })
         .collect();
+    let active_functions = instances::function_resolution(&project.library, instance)
+        .ok()
+        .map(|res| {
+            res.active
+                .into_iter()
+                .map(|a| {
+                    (
+                        a.terminal,
+                        (a.function, instance.functions.contains_key(&a.terminal)),
+                    )
+                })
+                .collect()
+        });
     let resolution = Resolution {
         designator: instances::display_label(project, instance, unit.id),
         component_name: &resolved.component.meta.name,
@@ -2059,6 +2093,7 @@ pub fn placed_unit_in(
         physical: resolved
             .physical
             .map(|p| (&p.binding.definition, &p.package.definition)),
+        active_functions,
     };
     let mut placed = draw(
         symbol,
@@ -2198,6 +2233,7 @@ pub fn definition_unit(library: &Library, d: DefinitionUnit<'_>) -> Result<Place
         fields,
         mpn: None,
         physical: d.physical,
+        active_functions: None,
     };
     Ok(draw(
         d.symbol,
@@ -2421,3 +2457,6 @@ pub fn net_places(project: &Project, net: Id) -> Result<NetPlaces> {
         places,
     })
 }
+
+#[cfg(test)]
+mod tests;

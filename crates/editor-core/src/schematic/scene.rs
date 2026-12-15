@@ -170,7 +170,7 @@ fn away(d: Point) -> Justify {
 }
 
 fn text_width(text: &str, height: f64) -> f64 {
-    LABEL_METRIC.advance * height * text.chars().count() as f64
+    LABEL_METRIC.advance * height * crate::library::rich_text::visual_columns(text)
 }
 
 /// A flag outline along +x from the origin, `length` long and `2 * half`
@@ -940,7 +940,9 @@ pub fn bus(bus: &Bus) -> Drawing {
             .as_deref()
             .filter(|s| !s.is_empty())
             .map_or_else(|| bus.kind.display_name(), str::to_owned);
-        let width = (badge.chars().count().max(2) as f64) * LABEL_TEXT_MM * LABEL_METRIC.advance
+        let width = crate::library::rich_text::visual_columns(&badge).max(2.0)
+            * LABEL_TEXT_MM
+            * LABEL_METRIC.advance
             + 2.0 * TAG_PAD_MM;
         let half_w = width * 0.5;
         let half_h = FLAG_HALF_MM;

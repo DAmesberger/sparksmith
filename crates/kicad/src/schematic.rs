@@ -832,4 +832,41 @@ mod tests {
         s.mirror_y = true;
         assert_eq!(pin_on_sheet(&s, [10, 0]), [90, 100]);
     }
+
+    #[test]
+    fn kicad_rich_text_pin_and_label_names_are_preserved_verbatim() -> Result<()> {
+        let sch = br#"(kicad_sch
+            (version 20231120)
+            (generator "eeschema")
+            (uuid "00000000-0000-0000-0000-000000000001")
+            (paper "A4")
+            (lib_symbols
+                (symbol "Logic:Buf"
+                    (symbol "Buf_1_1"
+                        (pin input line (at -5.08 2.54 0) (length 2.54) (name "~{OE}") (number "1"))
+                        (pin input line (at -5.08 0 0) (length 2.54) (name "R/~{W}") (number "2"))
+                        (pin power_in line (at 0 5.08 270) (length 2.54) (name "V_{CC}") (number "3"))
+                        (pin bidirectional line (at 5.08 0 180) (length 2.54) (name "D^{+}") (number "4"))
+                    )
+                )
+            )
+            (label "~{RESET}" (at 10 10 0))
+            (global_label "V_{DD}" (at 20 10 0))
+            (hierarchical_label "~{CS}/~{SS}" (at 30 10 0))
+        )"#;
+        let parsed = read_file(sch)?;
+        let lib = parsed
+            .lib
+            .get("Logic:Buf")
+            .ok_or(SchematicError::Value("missing Logic:Buf"))?;
+        let pin_names: Vec<&str> = lib.pins.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(pin_names, ["~{OE}", "R/~{W}", "V_{CC}", "D^{+}"]);
+        let label_names: Vec<&str> = parsed.labels.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(label_names, ["~{RESET}", "V_{DD}", "~{CS}/~{SS}"]);
+        // Label sanitization for Sparksmith nets also preserves KiCad rich-text markup.
+        for name in ["~{RESET}", "V_{DD}", "~{CS}/~{SS}", "R/~{W}", "D^{+}"] {
+            assert_eq!(crate::routing::label_name(name), name);
+        }
+        Ok(())
+    }
 }

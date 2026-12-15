@@ -6,7 +6,7 @@ use super::{Live, SchematicEditor, Tool, live, segment_distance, sheet_nm, snap}
 use crate::kit::{self, ItemRow, RowAction};
 use crate::refusal::{self, Origin};
 use crate::symbol_view::View;
-use egui::{Color32, FontId, Mesh, Pos2, Rect, Shape, Stroke, Ui, epaint::Vertex, pos2, vec2};
+use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, Ui, epaint::Vertex, pos2, vec2};
 use sparksmith_core::geometry::{Bounds, polygon_contains};
 use sparksmith_core::instances::blocks::{BlockCommand, block_of};
 use sparksmith_core::layout::blocks::classify_block_nets;
@@ -1062,7 +1062,7 @@ impl SchematicEditor {
                         .map(|bends| bends.iter().map(|b| b.at).collect())
                 },
             );
-            let port_font = FontId::proportional((t.font_small - 1.0).max(9.0));
+            let port_font_size = (t.font_small - 1.0).max(9.0);
             for crossing in crossings {
                 let p = view.screen(crossing.at);
                 // Crisp port dot with panel halo.
@@ -1071,9 +1071,16 @@ impl SchematicEditor {
                 painter.circle_stroke(p, 4.5, Stroke::new(1.0, border_color));
 
                 // Compact net-name pill offset slightly outward along the crossing.
-                let tag = painter.layout_no_wrap(crossing.net_name, port_font.clone(), t.text);
+                let Some(tag_layout) = crate::symbol_view::layout_rich_line(
+                    painter,
+                    &crossing.net_name,
+                    port_font_size,
+                    t.text,
+                ) else {
+                    continue;
+                };
                 let tag_pad = vec2(4.0, 1.5);
-                let tag_size = tag.size() + tag_pad * 2.0;
+                let tag_size = tag_layout.total_size + tag_pad * 2.0;
                 // Sheet y is up, screen y is down.
                 let out_screen = vec2(crossing.outward[0] as f32, -(crossing.outward[1] as f32));
                 let offset = if out_screen.length_sq() > 1e-4 {
@@ -1094,7 +1101,12 @@ impl SchematicEditor {
                     Stroke::new(0.8, t.accent.gamma_multiply(0.75)),
                     egui::StrokeKind::Inside,
                 );
-                painter.galley(tag_rect.min + tag_pad, tag, t.text);
+                crate::symbol_view::paint_rich_inline(
+                    painter,
+                    tag_rect.min + tag_pad,
+                    tag_layout,
+                    t.text,
+                );
             }
         }
     }
