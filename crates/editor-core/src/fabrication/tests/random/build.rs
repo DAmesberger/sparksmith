@@ -41,8 +41,11 @@ fn profile() -> Fallible<RuleProfile> {
              "order": {"told_by_size": true}}
         ]
     }]);
-    for (key, mm) in [("capped_drill_min", 0.2), ("capped_drill_max", 0.4)] {
-        p["rules"][key] = serde_json::json!({"value": mm, "source": "Test fixture."});
+    for (key, nm) in [
+        ("capped_drill_min", 200_000i64),
+        ("capped_drill_max", 400_000i64),
+    ] {
+        p["rules"][key] = serde_json::json!({"value": nm, "source": "Test fixture."});
     }
     Ok(fixtures::parse(&value.to_string())?)
 }

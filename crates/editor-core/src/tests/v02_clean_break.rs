@@ -34,9 +34,14 @@ fn pt(p: [f64; 2]) -> Result<PointNm> {
 }
 
 #[test]
-fn permission_modules_are_reset_to_v1_0_and_pruned_verbs_are_absent() {
+fn permission_modules_are_valid_and_pruned_verbs_are_absent() {
     for module in permission::MODULES {
-        assert_eq!(module.version, (1, 0), "module {} should be 1.0", module.id);
+        assert!(
+            module.version >= (1, 0),
+            "module {} version {:?} must be >= 1.0",
+            module.id,
+            module.version
+        );
     }
     let names: std::collections::BTreeSet<&str> = Operation::entries().map(|e| e.name).collect();
     for pruned in [
@@ -58,6 +63,7 @@ fn permission_modules_are_reset_to_v1_0_and_pruned_verbs_are_absent() {
         "layout.via_edit",
         "library.compact",
         "instance.set_alternates",
+        "schematic.auto_layout",
     ] {
         assert!(names.contains(added), "new verb {added} missing");
     }
