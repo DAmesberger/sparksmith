@@ -569,7 +569,7 @@ impl App {
                             super::help_sheet::region(ui, ui.max_rect(), "panel/browser", 1);
                             let board_rows = self.project_workspace.board_rows(&self.engine);
                             let ws_summary = self.project_workspace.browser_summary(&board_rows);
-                            pick = browser::show_with_workspace(
+                            pick = browser::show_with_workspace_and_assembly(
                                 ui,
                                 &self.engine,
                                 lit,
@@ -577,6 +577,7 @@ impl App {
                                 &badges,
                                 &mut self.browser_menu,
                                 Some(&ws_summary),
+                                self.assembly.active_assembly_id.as_deref(),
                             );
                             source_pick = browser::show_sources(ui, self.sources.sources());
                         },
@@ -635,6 +636,7 @@ impl App {
             self.toasts_above_navigation(ui, area);
             return;
         }
+        self.poll_home_attachments();
         self.ensure_featured_examples(&ctx);
         let featured_examples: Vec<super::welcome::FeaturedExampleCard> = self
             .project_sync
@@ -708,15 +710,49 @@ impl App {
                         self.enter_project();
                     }
                 }
-                super::welcome::Choice::BuildBoardWithAi { prompt }
-                | super::welcome::Choice::AttachReference { prompt } => {
+                super::welcome::Choice::AttachReference { prompt } => {
+                    // Restore the user's brief immediately (welcome::show clears its
+                    // temp slot on choice) so cancelling or picking files preserves it.
+                    ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::unique("sparksmith-welcome-prompt-text"), prompt);
+                    });
+                    if self.home_attach_picker.is_none() {
+                        self.home_attach_picker = Some(self.files.pick_files(&[]));
+                    }
+                    ctx.request_repaint();
+                }
+                super::welcome::Choice::BuildBoardWithAi { prompt } => {
                     self.files.keep_recoveries_for_later();
                     self.enter_project();
                     self.assistant.open = true;
                     self.assistant.folded = false;
+                    let attachments = std::mem::take(&mut self.home_attachments);
                     let mut inputs = serde_json::Map::new();
-                    if !prompt.is_empty() {
-                        inputs.insert("brief".to_owned(), serde_json::Value::String(prompt));
+                    let full_brief = if attachments.is_empty() {
+                        prompt
+                    } else {
+                        let names: Vec<String> = attachments
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect();
+                        inputs.insert(
+                            "attachments".to_owned(),
+                            serde_json::Value::Array(
+                                names
+                                    .iter()
+                                    .cloned()
+                                    .map(serde_json::Value::String)
+                                    .collect(),
+                            ),
+                        );
+                        if prompt.trim().is_empty() {
+                            format!("Attached references: {}", names.join(", "))
+                        } else {
+                            format!("{prompt}\n\nAttached references: {}", names.join(", "))
+                        }
+                    };
+                    if !full_brief.is_empty() {
+                        inputs.insert("brief".to_owned(), serde_json::Value::String(full_brief));
                     }
                     if let Err(why) = self.workflow_cards.offer("build-board", inputs, "") {
                         self.messages
@@ -757,6 +793,36 @@ impl App {
                     self.files.keep_recoveries_for_later();
                     self.open_recent(path);
                 }
+            }
+        }
+        if !self.home_attachments.is_empty() {
+            let t = Tokens::get();
+            let bar_rect = Rect::from_min_size(
+                pos2(area.left() + t.space_16, area.top() + t.space_10),
+                vec2((area.width() - 2.0 * t.space_16).max(120.0), 30.0),
+            );
+            let mut remove_idx: Option<usize> = None;
+            ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, path) in self.home_attachments.iter().enumerate() {
+                        let label = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        if crate::kit::toast::pill(
+                            ui,
+                            Some(crate::kit::severity::Level::Info),
+                            &label,
+                        )
+                        .closed
+                        {
+                            remove_idx = Some(idx);
+                        }
+                    }
+                });
+            });
+            if let Some(idx) = remove_idx {
+                self.home_attachments.remove(idx);
             }
         }
         self.toasts_above_navigation(ui, area);
@@ -1146,8 +1212,14 @@ impl App {
                     self.say(sparksmith_ui::severity::Level::Warning, err);
                 }
             }
-            Pick::OpenAssembly(_id) => {
+            Pick::OpenAssembly(id) => {
+                self.assembly.select_workspace_assembly(&id);
                 self.assembly.open = true;
+                self.assembly.sync_from_workspace(
+                    &self.project_workspace,
+                    &self.engine,
+                    self.document_epoch,
+                );
             }
             // Run where the context is at hand (the Browser's call site).
             Pick::Command(_) => {}

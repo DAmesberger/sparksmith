@@ -305,6 +305,13 @@ pub struct App {
     welcome: Option<u64>,
     /// Deterministic website media capture driver (`SPARKSMITH_CAPTURE_SPEC`).
     capture: Option<capture::CaptureDriver>,
+    /// Monotonic epoch bumped on every document open/replacement to bind
+    /// assembly/sync caches strictly to the current project opening.
+    document_epoch: u64,
+    /// Reference files attached from the Home composer (preserved across cancel).
+    home_attachments: Vec<std::path::PathBuf>,
+    /// Active off-thread picker for Home composer reference attachments.
+    home_attach_picker: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>>,
     /// Last PCB block selection seen, for bidirectional cross-probe sync with Schematic.
     last_pcb_block: Option<sparksmith_core::Id>,
     /// In-app UI theme preference (`System | Light | Dark`), persisted in `settings.json`.
@@ -615,6 +622,9 @@ impl App {
             stage: WorkspaceStage::Project,
             welcome: None,
             capture: capture::CaptureDriver::from_env(),
+            document_epoch: 1,
+            home_attachments: Vec::new(),
+            home_attach_picker: None,
             last_pcb_block: None,
             theme_preference: interface_settings.theme,
         }
@@ -1921,9 +1931,26 @@ impl App {
         self.browser = self.browser.toggled(self.browser_visible);
     }
 
-    /// Undo or redo one engine step and say which, by its history title.
-    /// Undoing an AI assistant's edit says so.
+    /// Undo or redo one step (assembly undo/redo when in 3D Assembly mode,
+    /// otherwise engine undo/redo with its history title).
     fn history(&mut self, redo: bool) {
+        if self.assembly.workspace_active {
+            let res = if redo {
+                self.assembly.redo()
+            } else {
+                self.assembly.undo()
+            };
+            match res {
+                Ok(Some(label)) => {
+                    self.commit_assembly_to_workspace();
+                    let verb = if redo { "Redid" } else { "Undid" };
+                    self.say(Level::Info, format!("{verb} assembly {label}"));
+                }
+                Ok(None) => {}
+                Err(err) => self.say(Level::Error, err),
+            }
+            return;
+        }
         let assistant = !redo && self.live_edit();
         let (step, result) = if redo {
             (self.engine.redo_step(), self.engine.redo())
@@ -2212,20 +2239,53 @@ impl App {
             .observe_workspace(&self.engine, &self.project_workspace, self.now);
     }
 
+    /// Cancel/leave any active or pending Co-op room and clear board-specific
+    /// transient state BEFORE swapping `self.engine` to another board.
+    fn prepare_board_switch(&mut self) {
+        self.leave_coop_room();
+        self.autoroute.cancel();
+        self.routing_tools.cancel();
+        self.pdn_heatmap.cancel_in_flight();
+        self.pdn_heatmap = crate::pdn_heatmap::PdnHeatmapState::default();
+        self.scene.viewport.set_pdn_heatmap(None);
+        self.last_autoroute_report = None;
+        self.engine_worker.cancel_all();
+        self.sheet_work = None;
+        self.preparing = None;
+        self.last_pcb_block = None;
+    }
+
+    /// Reset board-scoped caches after swapping `self.engine` and restore the
+    /// incoming board's preserved view state.
+    fn finish_board_switch(&mut self, incoming_view: workspace::BoardViewState) {
+        if !self.engine.has_generators() {
+            self.engine.set_generators(self.generators.runtime.clone());
+        }
+        self.resize_reroute.reset(&self.engine);
+        self.scene.document_opened();
+        self.issues.document_opened();
+        self.restore_board_view(incoming_view);
+    }
+
     pub(super) fn switch_board(&mut self, target_id: &str) {
         if target_id == self.project_workspace.active_board_id() {
             return;
         }
+        if !self.project_workspace.boards.contains_key(target_id) {
+            self.say(
+                Level::Error,
+                format!("Board '{target_id}' does not exist in this project."),
+            );
+            return;
+        }
+        self.prepare_board_switch();
         let outgoing_view = self.capture_board_view();
         match self
             .project_workspace
             .switch_to(target_id, &mut self.engine, outgoing_view)
         {
             Ok(incoming_view) => {
-                if !self.engine.has_generators() {
-                    self.engine.set_generators(self.generators.runtime.clone());
-                }
-                self.restore_board_view(incoming_view);
+                self.finish_board_switch(incoming_view);
                 self.say(
                     Level::Info,
                     format!(
@@ -2246,6 +2306,7 @@ impl App {
             workspace::DialogAction::Switch(id) => self.switch_board(&id),
             workspace::DialogAction::OpenAdd => self.project_workspace.open_add_dialog(),
             workspace::DialogAction::Add { name, slug } => {
+                self.prepare_board_switch();
                 let outgoing_view = self.capture_board_view();
                 let slug_opt = (!slug.trim().is_empty()).then_some(slug.as_str());
                 match self.project_workspace.add_board(
@@ -2255,11 +2316,8 @@ impl App {
                     outgoing_view,
                 ) {
                     Ok((new_slug, view)) => {
-                        if !self.engine.has_generators() {
-                            self.engine.set_generators(self.generators.runtime.clone());
-                        }
                         self.project_workspace.close_dialog();
-                        self.restore_board_view(view);
+                        self.finish_board_switch(view);
                         self.say(Level::Ok, format!("Added board “{name}” ({new_slug})"));
                     }
                     Err(err) => self.project_workspace.set_dialog_error(err),
@@ -2295,6 +2353,7 @@ impl App {
                 name,
                 slug,
             } => {
+                self.prepare_board_switch();
                 let outgoing_view = self.capture_board_view();
                 let slug_opt = (!slug.trim().is_empty()).then_some(slug.as_str());
                 match self.project_workspace.duplicate_board(
@@ -2305,17 +2364,18 @@ impl App {
                     outgoing_view,
                 ) {
                     Ok((new_slug, view)) => {
-                        if !self.engine.has_generators() {
-                            self.engine.set_generators(self.generators.runtime.clone());
-                        }
                         self.project_workspace.close_dialog();
-                        self.restore_board_view(view);
+                        self.finish_board_switch(view);
                         self.say(Level::Ok, format!("Duplicated board “{name}” ({new_slug})"));
                     }
                     Err(err) => self.project_workspace.set_dialog_error(err),
                 }
             }
             workspace::DialogAction::ConfirmRemove(board_id) => {
+                let switching = board_id == self.project_workspace.active_board_id();
+                if switching {
+                    self.prepare_board_switch();
+                }
                 let outgoing_view = self.capture_board_view();
                 match self.project_workspace.remove_board(
                     &board_id,
@@ -2324,10 +2384,7 @@ impl App {
                 ) {
                     Ok(switched_view) => {
                         if let Some(view) = switched_view {
-                            if !self.engine.has_generators() {
-                                self.engine.set_generators(self.generators.runtime.clone());
-                            }
-                            self.restore_board_view(view);
+                            self.finish_board_switch(view);
                         } else {
                             self.files.observe_workspace(
                                 &self.engine,
@@ -2441,8 +2498,8 @@ impl App {
             project_sync: _,
             part_publish,
             hardware_diff: _,
-            assembly: _,
-            assembly_sync: _,
+            assembly,
+            assembly_sync,
             reproducer: _,
             firmware_export,
             hub_part_publish,
@@ -2461,9 +2518,13 @@ impl App {
             recent_seen: _,
             thumbnails: _,
             capture: _,
+            document_epoch,
+            home_attachments,
+            home_attach_picker,
             last_pcb_block,
             theme_preference: _,
         } = self;
+        *document_epoch = document_epoch.saturating_add(1);
         *opening = engine.opening();
         autoroute.cancel();
         routing_tools.cancel();
@@ -2484,6 +2545,10 @@ impl App {
         *dialog_was_open = false;
         live.document_opened();
         part_publish.reset();
+        assembly.reset_for_document();
+        assembly_sync.reset_for_document(*document_epoch);
+        home_attachments.clear();
+        *home_attach_picker = None;
         firmware_export.reset();
         hub_part_publish.reset();
         // A sheet being expanded for the old document is cancelled.
@@ -2500,6 +2565,8 @@ impl App {
         #[cfg(target_os = "macos")]
         menu_runs.clear();
         forget_in_memory(ctx);
+        // Leave/cancel any active or pending Co-op room for the replaced document.
+        self.leave_coop_room();
     }
 
     /// Snapshot the current window context and begin pre-modal framebuffer
@@ -2777,6 +2844,7 @@ impl App {
                 ),
                 Effect::Saved => {
                     self.project_workspace.mark_all_saved(&self.engine);
+                    self.assembly.mark_workspace_saved();
                 }
                 Effect::Close => {
                     self.closing = true;
@@ -2928,6 +2996,47 @@ impl App {
             });
     }
 
+    /// Poll off-thread Home composer reference attachment picker.
+    pub(super) fn poll_home_attachments(&mut self) {
+        let Some(rx) = self.home_attach_picker.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(paths) => {
+                for path in paths {
+                    if !self.home_attachments.contains(&path) {
+                        self.home_attachments.push(path);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.home_attach_picker = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+
+    /// Persist any pending workspace-backed assembly edits into
+    /// `self.project_workspace` so switching views, saving, and reopening keep
+    /// every edit intact across multiple assemblies.
+    fn commit_assembly_to_workspace(&mut self) {
+        match self.assembly.commit_to_workspace(
+            &mut self.project_workspace,
+            &self.engine,
+            self.document_epoch,
+        ) {
+            Ok(true) => {
+                self.files
+                    .observe_workspace(&self.engine, &self.project_workspace, self.now);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.assembly.error = Some(err.clone());
+                self.say(Level::Error, err);
+            }
+        }
+    }
+
     /// Dispatch actions emitted by the Assembly Inspector / live 3D Assembly Workspace.
     fn handle_assembly_actions(&mut self, ctx: &egui::Context) {
         let actions = self.assembly.take_actions();
@@ -2943,8 +3052,11 @@ impl App {
             match action {
                 crate::assembly_ui::AssemblyUiAction::EnterWorkspace => {
                     self.assembly.workspace_active = true;
-                    self.assembly
-                        .sync_from_workspace(&self.project_workspace, &self.engine);
+                    self.assembly.sync_from_workspace(
+                        &self.project_workspace,
+                        &self.engine,
+                        self.document_epoch,
+                    );
                     ctx.request_repaint();
                 }
                 crate::assembly_ui::AssemblyUiAction::JumpToBoard {
@@ -2952,11 +3064,18 @@ impl App {
                     net_name,
                     connector,
                 } => {
+                    if !self.project_workspace.boards.contains_key(&board_id) {
+                        let msg = format!(
+                            "Cannot jump to board '{board_id}': board is not present in the open workspace."
+                        );
+                        self.assembly.error = Some(msg.clone());
+                        self.say(Level::Error, msg);
+                        continue;
+                    }
+                    self.commit_assembly_to_workspace();
                     self.assembly.workspace_active = false;
                     self.scene.viewport.set_assembly_overlay(None);
-                    if self.project_workspace.boards.contains_key(&board_id) {
-                        self.switch_board(&board_id);
-                    }
+                    self.switch_board(&board_id);
                     self.workspace = Workspace::Pcb;
                     let proj = self.engine.project();
                     if let Some(conn) = connector
@@ -2971,11 +3090,18 @@ impl App {
                     ctx.request_repaint();
                 }
                 crate::assembly_ui::AssemblyUiAction::ReturnToBoard(board_id) => {
+                    if !self.project_workspace.boards.contains_key(&board_id) {
+                        let msg = format!(
+                            "Cannot return to board '{board_id}': board is not present in the open workspace."
+                        );
+                        self.assembly.error = Some(msg.clone());
+                        self.say(Level::Error, msg);
+                        continue;
+                    }
+                    self.commit_assembly_to_workspace();
                     self.assembly.workspace_active = false;
                     self.scene.viewport.set_assembly_overlay(None);
-                    if self.project_workspace.boards.contains_key(&board_id) {
-                        self.switch_board(&board_id);
-                    }
+                    self.switch_board(&board_id);
                     self.workspace = Workspace::Pcb;
                     ctx.request_repaint();
                 }
@@ -3593,16 +3719,23 @@ impl eframe::App for App {
         self.app_bar(ui);
         if !self.in_home() {
             if self.assembly.workspace_active {
-                self.assembly
-                    .sync_from_workspace(&self.project_workspace, &self.engine);
+                self.assembly.sync_from_workspace(
+                    &self.project_workspace,
+                    &self.engine,
+                    self.document_epoch,
+                );
                 self.assembly_ribbon(ui);
+                self.commit_assembly_to_workspace();
                 self.assistant_column(ui);
             } else {
                 self.ribbon(ui);
                 if crate::shell::take_assembly_workspace_request(&ctx) {
                     self.assembly.workspace_active = true;
-                    self.assembly
-                        .sync_from_workspace(&self.project_workspace, &self.engine);
+                    self.assembly.sync_from_workspace(
+                        &self.project_workspace,
+                        &self.engine,
+                        self.document_epoch,
+                    );
                     ctx.request_repaint();
                 }
                 self.assistant_column(ui);
@@ -3610,6 +3743,7 @@ impl eframe::App for App {
         }
         if !self.in_home() && self.assembly.workspace_active {
             self.assembly_workspace_area(ui);
+            self.commit_assembly_to_workspace();
         } else {
             self.scene.viewport.set_assembly_overlay(None);
             self.workspace_area(ui);
@@ -3651,8 +3785,10 @@ impl eframe::App for App {
         self.part_publish_window(&ctx);
         self.hardware_diff_window(&ctx);
         crate::assembly_ui::assembly_window_ui(&ctx, &mut self.assembly);
+        self.commit_assembly_to_workspace();
         self.assembly_sync.poll(&ctx, &mut self.assembly);
         self.handle_assembly_actions(&ctx);
+        self.commit_assembly_to_workspace();
         self.reproducer_window(&ctx);
         self.firmware_export_window(&ctx);
         self.hub_part_publish_window(&ctx);
@@ -4220,6 +4356,190 @@ mod theme_tests {
 
         // Restore Dark so parallel tests in the same process aren't perturbed.
         super::follow_system_theme(&ctx, ThemePreference::Dark, true);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod r3_assembly_wiring_tests {
+    use super::ax_harness::{Ax, Fallible};
+    use super::*;
+    use crate::collab_ui::LiveSessionStatus;
+    use sparksmith_assembly::{AssemblySpec, BoardEntry, BoardPlacement, BoardSubstrate};
+    use sparksmith_core::format::{AssemblyManifestEntry, PreservedEntry};
+    use sparksmith_core::units::{Angle, Nm};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn pick_open_assembly_selects_clicked_id_and_return_to_board_refuses_unknown() -> Fallible {
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        let (sensor_slug, _) = ax.app.project_workspace.add_board(
+            "Sensor",
+            Some("sensor"),
+            &mut ax.app.engine,
+            Default::default(),
+        )?;
+        assert_eq!(sensor_slug, "sensor");
+
+        let asm1 = AssemblySpec::new(
+            "First Assembly",
+            vec![BoardEntry {
+                id: "main".into(),
+                title: Some("Main".into()),
+                prefix: Some("B1".into()),
+                board_id: Some("main".into()),
+                project_path: None,
+                placement: BoardPlacement::Explicit {
+                    origin_nm: [Nm::ZERO; 3],
+                    rotation_mdeg: [Angle::ZERO; 3],
+                },
+                thickness_override_nm: None,
+                substrate: BoardSubstrate::Rigid,
+                bend_angle_overrides_mdeg: BTreeMap::new(),
+            }],
+        );
+        let asm2 = AssemblySpec::new(
+            "Second Assembly",
+            vec![BoardEntry {
+                id: "sensor-occ".into(),
+                title: Some("Sensor Occurrence".into()),
+                prefix: Some("S1".into()),
+                board_id: Some("sensor".into()),
+                project_path: None,
+                placement: BoardPlacement::Explicit {
+                    origin_nm: [Nm::new(50_000_000)?, Nm::ZERO, Nm::ZERO],
+                    rotation_mdeg: [Angle::ZERO; 3],
+                },
+                thickness_override_nm: None,
+                substrate: BoardSubstrate::Rigid,
+                bend_angle_overrides_mdeg: BTreeMap::new(),
+            }],
+        );
+        ax.app.project_workspace.assemblies = vec![
+            AssemblyManifestEntry {
+                id: "asm-1".into(),
+                name: "First Assembly".into(),
+                path: "assemblies/asm-1.sparksmith-asm.json".into(),
+            },
+            AssemblyManifestEntry {
+                id: "asm-2".into(),
+                name: "Second Assembly".into(),
+                path: "assemblies/asm-2.sparksmith-asm.json".into(),
+            },
+        ];
+        ax.app.project_workspace.extra_entries.insert(
+            "assemblies/asm-1.sparksmith-asm.json".into(),
+            PreservedEntry::Text(Arc::from(serde_json::to_vec_pretty(&asm1)?)),
+        );
+        ax.app.project_workspace.extra_entries.insert(
+            "assemblies/asm-2.sparksmith-asm.json".into(),
+            PreservedEntry::Text(Arc::from(serde_json::to_vec_pretty(&asm2)?)),
+        );
+
+        // Clicking Assembly #2 in Browser opens Assembly #2 (NEVER Assembly #1).
+        ax.app.pick(browser::Pick::OpenAssembly("asm-2".into()));
+        assert!(ax.app.assembly.open);
+        assert_eq!(ax.app.assembly.active_assembly_id.as_deref(), Some("asm-2"));
+        assert_eq!(
+            ax.app
+                .assembly
+                .loaded
+                .as_ref()
+                .map(|l| l.spec.name.as_str()),
+            Some("Second Assembly")
+        );
+
+        // ReturnToBoard with an unknown board ID MUST refuse and stay in Assembly workspace!
+        ax.app.assembly.workspace_active = true;
+        ax.app
+            .assembly
+            .pending_actions
+            .push(crate::assembly_ui::AssemblyUiAction::ReturnToBoard(
+                "missing-board".into(),
+            ));
+        ax.app.handle_assembly_actions(&ax.ctx);
+        assert!(
+            ax.app.assembly.workspace_active,
+            "unknown board must not leave assembly workspace"
+        );
+        assert!(ax.app.assembly.error.is_some());
+
+        // ReturnToBoard with resolved valid board_id switches cleanly to that board!
+        ax.app.switch_board("main");
+        assert_eq!(ax.app.project_workspace.active_board_id(), "main");
+        ax.app.assembly.workspace_active = true;
+        ax.app
+            .assembly
+            .pending_actions
+            .push(crate::assembly_ui::AssemblyUiAction::ReturnToBoard(
+                "sensor".into(),
+            ));
+        ax.app.handle_assembly_actions(&ax.ctx);
+        assert!(!ax.app.assembly.workspace_active);
+        assert_eq!(ax.app.project_workspace.active_board_id(), "sensor");
+        Ok(())
+    }
+
+    #[test]
+    fn board_switch_and_document_replaced_disconnect_coop_and_reset_assembly_state() -> Fallible {
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        let _ = ax.app.project_workspace.add_board(
+            "Sensor",
+            Some("sensor"),
+            &mut ax.app.engine,
+            Default::default(),
+        )?;
+        assert_eq!(ax.app.project_workspace.active_board_id(), "sensor");
+
+        // Simulate active Co-op room on board `sensor`, then switch to `main`.
+        ax.app.project_sync.set_test_coop_session(
+            LiveSessionStatus::Connected {
+                room_id: "room-1".into(),
+                peer_count: 2,
+                role: sparksmith_hub_contract::collab::CollabRole::Editor,
+                pending_ops: 0,
+                server_seq: 1,
+            },
+            "sess-1".into(),
+            Vec::new(),
+            Some("https://hub.sparksmith.io/invite/test".into()),
+        );
+        ax.app.switch_board("main");
+        assert_eq!(ax.app.project_workspace.active_board_id(), "main");
+        assert!(
+            matches!(ax.app.project_sync.coop.status, LiveSessionStatus::Offline),
+            "switching boards must cleanly leave active Co-op room"
+        );
+
+        // Populate Project A assembly & Co-op state, then replace document -> Project B sees zero A state!
+        let prev_epoch = ax.app.document_epoch;
+        ax.app.assembly.hub_project_input = "acme/project-a".into();
+        ax.app.assembly.active_assembly_id = Some("asm-a".into());
+        ax.app.assembly.last_hub_assembly_rev = Some(5);
+        ax.app.project_sync.set_test_coop_session(
+            LiveSessionStatus::Connected {
+                room_id: "room-2".into(),
+                peer_count: 2,
+                role: sparksmith_hub_contract::collab::CollabRole::Editor,
+                pending_ops: 0,
+                server_seq: 3,
+            },
+            "sess-2".into(),
+            Vec::new(),
+            None,
+        );
+
+        ax.app.document_replaced();
+        assert!(ax.app.document_epoch > prev_epoch);
+        assert!(ax.app.assembly.hub_project_input.is_empty());
+        assert!(ax.app.assembly.active_assembly_id.is_none());
+        assert!(ax.app.assembly.last_hub_assembly_rev.is_none());
+        assert!(ax.app.assembly.loaded.is_none());
+        assert!(
+            matches!(ax.app.project_sync.coop.status, LiveSessionStatus::Offline),
+            "document replacement must leave any active Co-op room"
+        );
         Ok(())
     }
 }

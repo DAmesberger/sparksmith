@@ -761,6 +761,7 @@ pub fn show(
 
 /// Draw the project Browser with optional multi-board [`WorkspaceSummary`]
 /// (**Boards**, **Assemblies**, and **Mechanical**).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn show_with_workspace(
     ui: &mut egui::Ui,
@@ -771,9 +772,34 @@ pub fn show_with_workspace(
     menu: &mut crate::context_menu::State<MenuTarget>,
     workspace: Option<&WorkspaceSummary<'_>>,
 ) -> Option<Pick> {
+    show_with_workspace_and_assembly(ui, engine, lit, updates, badges, menu, workspace, None)
+}
+
+/// Draw the project Browser with multi-board [`WorkspaceSummary`] and optional
+/// active workspace assembly ID highlighting.
+#[allow(clippy::too_many_arguments)]
+pub fn show_with_workspace_and_assembly(
+    ui: &mut egui::Ui,
+    engine: &Engine,
+    lit: Lit,
+    updates: &[UpdateAvailable],
+    badges: &Badges,
+    menu: &mut crate::context_menu::State<MenuTarget>,
+    workspace: Option<&WorkspaceSummary<'_>>,
+    active_assembly_id: Option<&str>,
+) -> Option<Pick> {
     // Up and Down step through the rows after one was clicked (S1-04).
     kit::TreeNav::begin(ui.ctx(), egui::Id::unique("project-browser-tree"));
-    let pick = tree(ui, engine, lit, updates, badges, menu, workspace);
+    let pick = tree(
+        ui,
+        engine,
+        lit,
+        updates,
+        badges,
+        menu,
+        workspace,
+        active_assembly_id,
+    );
     kit::TreeNav::end(ui.ctx());
     // The open row menu; a row gone from the project closes it.
     let rows = match menu.target() {
@@ -806,6 +832,7 @@ fn tree(
     badges: &Badges,
     menu: &mut crate::context_menu::State<MenuTarget>,
     workspace: Option<&WorkspaceSummary<'_>>,
+    active_assembly_id: Option<&str>,
 ) -> Option<Pick> {
     let project = engine.project();
     let mut pick = None;
@@ -915,6 +942,7 @@ fn tree(
             )
         {
             for asm in ws.assemblies {
+                let selected = active_assembly_id == Some(asm.id.as_str());
                 let resp = kit::tree_row(
                     ui,
                     egui::Id::unique(("browser-assembly", &asm.id)),
@@ -923,6 +951,7 @@ fn tree(
                         icon: "component",
                         label: &asm.name,
                         secondary: &asm.id,
+                        selected,
                         tip: &asm.path,
                         ..Default::default()
                     },
