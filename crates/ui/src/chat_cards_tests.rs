@@ -500,3 +500,39 @@ fn several_choices_are_check_boxes() {
     h.find(Role::CheckBox, "Indoors");
     h.find(Role::CheckBox, "Outdoors");
 }
+
+/// Warning callout uses WCAG-AA contrast (>= 4.5:1) in both Dark and Light themes,
+/// wraps cleanly across all column sizes, and `FooterButton::caution` fits without clipping.
+#[test]
+fn warning_callout_meets_wcag_aa_and_fits_both_themes() {
+    for dark in [false, true] {
+        crate::tokens::set_dark(dark);
+        let t = crate::tokens::Tokens::get();
+        let style = WarningCalloutStyle::from_tokens(&t);
+        let heading_ratio = crate::tokens::contrast_ratio(style.heading_ink, style.fill);
+        let body_ratio = crate::tokens::contrast_ratio(style.body_ink, style.fill);
+        assert!(heading_ratio >= 4.5, "dark={dark}: heading contrast {heading_ratio:.2} < 4.5");
+        assert!(body_ratio >= 4.5, "dark={dark}: body contrast {body_ratio:.2} < 4.5");
+    }
+
+    let items = vec![
+        "Component draft: pinout.unreviewed (4) — e.g. PA9 not yet confirmed against datasheet".to_owned(),
+        "Footprint draft: mask_web (2) — e.g. solder mask web between pads 3 and 4 is 0.06 mm".to_owned(),
+    ];
+    every_size(|h| {
+        let clicked = Cell::new(None);
+        let mut draw = |ui: &mut Ui| {
+            card_with_variant(ui, CardVariant::Decision, "Publish EXR-16?", "", |ui| {
+                warning_callout(ui, "Unresolved review warnings", &items);
+                if let Some(i) = footer(ui, &[FooterButton::new("Review & Publish…"), FooterButton::caution("Choose")]) {
+                    clicked.set(Some(i));
+                }
+            });
+        };
+        h.settle(&mut draw);
+        h.buttons_fit();
+        h.click(Role::Button, "Choose", &mut draw);
+        assert_eq!(clicked.get(), Some(1));
+    });
+    crate::tokens::set_dark(false);
+}

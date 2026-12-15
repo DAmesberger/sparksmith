@@ -87,6 +87,27 @@ struct Shown {
     decision: bool,
     /// The decision's kind (e.g. `"part.publish"`); empty for non-decisions.
     decision_kind: String,
+    /// The recommended candidate value from `Request::Decide` (e.g. `"keep"` or `"publish"`).
+    recommended: String,
+}
+
+/// Summary and warning payload for a waiting `part.publish` gate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PublishGateInfo {
+    pub item_id: u32,
+    pub question: String,
+    pub publish_summary: String,
+    pub recommended: String,
+    pub warnings: Vec<String>,
+}
+
+/// Extracted unresolved review warnings for a `Request::Decide` card.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DecisionWarnings {
+    /// True when the decision carries unresolved warnings or recommends `"keep"`.
+    pub has_warnings: bool,
+    /// Formatted high-contrast warning lines (code, count, example per draft).
+    pub lines: Vec<String>,
 }
 
 /// One step of the run, in order.
@@ -424,6 +445,7 @@ impl RunBlock {
                                 closed: false,
                                 decision: false,
                                 decision_kind: String::new(),
+                                recommended: String::new(),
                             },
                         );
                         self.steps.push(Step::Item(*id));
@@ -455,6 +477,7 @@ impl RunBlock {
                         closed: false,
                         decision: true,
                         decision_kind: decision.kind.clone(),
+                        recommended: recommended.clone(),
                     },
                 );
                 self.steps.push(Step::Item(*id));
@@ -595,9 +618,9 @@ impl RunBlock {
             .collect()
     }
 
-    /// Details of a waiting `part.publish` decision item `id`: its question
-    /// and its `component.check` publish-set summary quote, if any.
-    pub fn publish_target(&self, id: u32) -> Option<(String, String)> {
+    /// Details of a waiting `part.publish` decision item `id`: its question,
+    /// publish-set summary quote, recommended option, and unresolved warnings.
+    pub fn publish_target(&self, id: u32) -> Option<PublishGateInfo> {
         if !self.live || !self.waiting.contains(&id) {
             return None;
         }
@@ -613,7 +636,7 @@ impl RunBlock {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let summary = item.data["candidates"]
+        let publish_summary = item.data["candidates"]
             .as_array()
             .into_iter()
             .flatten()
@@ -621,19 +644,43 @@ impl RunBlock {
             .and_then(|c| c["evidence"].as_array())
             .into_iter()
             .flatten()
-            .find(|e| e["reference"] == "component.check")
+            .find(|e| {
+                e["reference"] == "component.check"
+                    && e["quote"]
+                        .as_str()
+                        .is_some_and(|q| labels::summarize_publish_note(q).is_some())
+            })
+            .or_else(|| {
+                item.data["candidates"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c["value"] == "publish")
+                    .and_then(|c| c["evidence"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .find(|e| e["reference"] == "component.check")
+            })
             .and_then(|e| e["quote"].as_str())
             .unwrap_or_default()
             .to_owned();
-        Some((question, summary))
+        let extracted =
+            extract_decision_warnings(&item.decision_kind, &item.data, &item.recommended);
+        Some(PublishGateInfo {
+            item_id: id,
+            question,
+            publish_summary,
+            recommended: item.recommended.clone(),
+            warnings: extracted.lines,
+        })
     }
 
     /// The currently waiting `part.publish` decision item of this block, if any.
-    pub fn waiting_publish(&self) -> Option<(u32, String, String)> {
-        self.waiting.iter().rev().find_map(|&id| {
-            let (question, summary) = self.publish_target(id)?;
-            Some((id, question, summary))
-        })
+    pub fn waiting_publish(&self) -> Option<PublishGateInfo> {
+        self.waiting
+            .iter()
+            .rev()
+            .find_map(|&id| self.publish_target(id))
     }
 
     fn layout(&self, item: &Shown) -> Result<ItemLayout, String> {
@@ -1766,8 +1813,151 @@ fn expand_icon_button_at(
         .on_hover_text("Open larger")
 }
 
+/// Whether one evidence object represents a structured review warning that must
+/// be promoted into the high-contrast warning callout.
+///
+/// Locked `part.publish` contract:
+/// - `keep` candidate's `evidence` contains **warnings ONLY** (empty when clean).
+/// - `publish` candidate's `evidence` contains `component.check` summary and
+///   `library.review_check` accepted (**never** warnings).
+///
+/// On other decision kinds, explicit `severity` (`warning`/`warn`/`error`/`caution`),
+/// non-`"accepted"` `library.review_check`, or `check`/`rule` evidence when
+/// `recommended == "keep"` are treated as warnings.
+fn is_warning_evidence(
+    decision_kind: &str,
+    candidate_value: &str,
+    recommended: &str,
+    ev: &Value,
+) -> bool {
+    let is_publish = decision_kind == crate::app::part_publish_modal::KIND_PUBLISH;
+    if is_publish {
+        // Locked contract: on `part.publish`, warnings live EXCLUSIVELY on `keep`.
+        if candidate_value != "keep" {
+            return false;
+        }
+        let reference = ev["reference"].as_str().unwrap_or_default().trim();
+        let location = ev["location"].as_str().unwrap_or_default().trim();
+        let quote = ev["quote"].as_str().unwrap_or_default().trim();
+        return !reference.is_empty() || !location.is_empty() || !quote.is_empty();
+    }
+    let page = ev["page"].as_u64().unwrap_or(0);
+    let severity = ev["severity"].as_str().unwrap_or_default();
+    if matches!(
+        severity.to_ascii_lowercase().as_str(),
+        "warning" | "warn" | "error" | "caution"
+    ) {
+        return true;
+    }
+    if page > 0 {
+        return false;
+    }
+    let source = ev["source"].as_str().unwrap_or_default().trim();
+    let reference = ev["reference"].as_str().unwrap_or_default().trim();
+    let quote = ev["quote"].as_str().unwrap_or_default().trim();
+    if reference == "library.review_check" && quote.eq_ignore_ascii_case("accepted") {
+        return false;
+    }
+    if reference == "library.review_check" && !quote.is_empty() {
+        return true;
+    }
+    let is_check_or_rule =
+        source.eq_ignore_ascii_case("check") || source.eq_ignore_ascii_case("rule");
+    recommended == "keep" && is_check_or_rule && (!reference.is_empty() || !quote.is_empty())
+}
+
+/// Format one structured warning evidence object as `{reference} · {location} — {quote}`,
+/// omitting only empty fields and NEVER dropping `reference` (e.g. `footprint.mask_web`,
+/// `pin.electrical_conflict`).
+pub(crate) fn format_warning_evidence(ev: &Value) -> String {
+    let reference = ev["reference"].as_str().unwrap_or_default().trim();
+    let location = ev["location"].as_str().unwrap_or_default().trim();
+    let quote = ev["quote"].as_str().unwrap_or_default().trim();
+    let head = match (reference.is_empty(), location.is_empty()) {
+        (false, false) => format!("{reference} \u{00b7} {location}"),
+        (false, true) => reference.to_owned(),
+        (true, false) => location.to_owned(),
+        (true, true) => String::new(),
+    };
+    match (head.is_empty(), quote.is_empty()) {
+        (false, false) => format!("{head} \u{2014} {quote}"),
+        (false, true) => head,
+        (true, false) => quote.to_owned(),
+        (true, true) => sparksmith_items::evidence_line(ev),
+    }
+}
+
+/// Extract all unresolved review warning lines from a decision's payload (`data`),
+/// its `decision_kind`, and its `recommended` choice.
+///
+/// On `part.publish`, warnings come exclusively from the `keep` candidate's
+/// `evidence`; when `keep.evidence` is empty, `has_warnings` is `false` so clean
+/// publishes show no warning callout box.
+pub(crate) fn extract_decision_warnings(
+    decision_kind: &str,
+    data: &Value,
+    recommended: &str,
+) -> DecisionWarnings {
+    let is_publish = decision_kind == crate::app::part_publish_modal::KIND_PUBLISH;
+    let recommended_keep = recommended == "keep";
+    let mut lines: Vec<String> = Vec::new();
+    let mut push_unique = |line: String| {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !lines.iter().any(|existing| existing == trimmed) {
+            lines.push(trimmed.to_owned());
+        }
+    };
+
+    if !is_publish {
+        if let Some(summary) = data["summary"].as_str().map(str::trim)
+            && !summary.is_empty()
+            && recommended_keep
+        {
+            push_unique(summary.to_owned());
+        }
+        for entry in data["warnings"].as_array().into_iter().flatten() {
+            if let Some(text) = entry.as_str() {
+                push_unique(text.to_owned());
+            } else {
+                push_unique(format_warning_evidence(entry));
+            }
+        }
+        for ev in data["evidence"].as_array().into_iter().flatten() {
+            if is_warning_evidence(decision_kind, "", recommended, ev) {
+                push_unique(format_warning_evidence(ev));
+            }
+        }
+    }
+    for option in data["candidates"].as_array().into_iter().flatten() {
+        let candidate_value = sparksmith_items::shown(&option["value"]);
+        for ev in option["evidence"].as_array().into_iter().flatten() {
+            if is_warning_evidence(decision_kind, &candidate_value, recommended, ev) {
+                push_unique(format_warning_evidence(ev));
+            }
+        }
+    }
+
+    let has_warnings = if is_publish {
+        !lines.is_empty()
+    } else {
+        recommended_keep || !lines.is_empty()
+    };
+    if !is_publish && has_warnings && lines.is_empty() {
+        lines.push(
+            "Unresolved review warnings exist — keeping drafts for review is recommended before publishing."
+                .to_owned(),
+        );
+    }
+    DecisionWarnings {
+        has_warnings,
+        lines,
+    }
+}
+
 /// Render a plugin decision card on [`chat_cards::card_frame`] with:
 /// - Compact expand icon in the card header (no `"Larger"` button underneath),
+/// - High-contrast WCAG-AA warning callout when unresolved warnings exist,
+/// - Explicit `Recommended` badge and caution styling on `publish` under warnings,
 /// - Clearly visible datasheet page citations (`p. 4` verified badge + quote),
 /// - Concise human publish summary with full revision breakdown tucked inside `Details`.
 #[allow(clippy::too_many_arguments)]
@@ -1787,6 +1977,7 @@ fn draw_decision_card(
     let live = closed.is_none() && item.waits != Waits::No;
     let card_id = egui::Id::unique(("run-decision", key, id));
     let held = ui.memory(|m| m.focused().is_some());
+    let warnings = extract_decision_warnings(&item.decision_kind, &item.data, &item.recommended);
     let mut event = None;
 
     let _ = chat_cards::card_frame(ui, CardVariant::Decision, |ui| {
@@ -1829,6 +2020,16 @@ fn draw_decision_card(
                 chat_cards::note(ui, why);
             }
 
+            // High-contrast warning callout box whenever unresolved warnings exist.
+            if warnings.has_warnings {
+                let heading = if is_publish {
+                    "Unresolved review warnings"
+                } else {
+                    "Review warnings"
+                };
+                chat_cards::warning_callout(ui, heading, &warnings.lines);
+            }
+
             let chosen = item
                 .state
                 .answer
@@ -1850,36 +2051,64 @@ fn draw_decision_card(
                     let value = sparksmith_items::shown(&option["value"]);
                     let opt_title = sparksmith_items::shown(&option["title"]);
                     let selected = chosen.as_deref() == Some(value.as_str());
-                    let row_tone = if selected {
+                    let is_recommended = !item.recommended.is_empty() && value == item.recommended;
+                    let is_caution_option = warnings.has_warnings && value == "publish";
+                    let row_tone = if selected && is_caution_option {
+                        CardRowTone::Warning
+                    } else if selected {
                         CardRowTone::Accent
                     } else {
                         CardRowTone::Neutral
                     };
                     let inner = chat_cards::card_row(ui, row_tone, |ui| {
                         ui.spacing_mut().item_spacing.y = t.space_4;
-                        let resp = ui.add_enabled(
-                            live,
-                            egui::Button::selectable(
-                                selected,
-                                egui::RichText::new(&opt_title)
-                                    .font(type_face::semibold(t.font_label)),
-                            ),
-                        );
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::Role::RadioButton,
-                                live,
-                                selected,
-                                &opt_title,
-                            )
-                        });
+                        let resp = ui
+                            .horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_4);
+                                let resp = ui.add_enabled(
+                                    live,
+                                    egui::Button::selectable(
+                                        selected,
+                                        egui::RichText::new(&opt_title)
+                                            .font(type_face::semibold(t.font_label)),
+                                    ),
+                                );
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::Role::RadioButton,
+                                        live,
+                                        selected,
+                                        &opt_title,
+                                    )
+                                });
+                                if is_recommended {
+                                    let _ = chat_cards::chip(ui, "Recommended", ChipTone::Accent);
+                                } else if is_caution_option {
+                                    let _ = chat_cards::chip(
+                                        ui,
+                                        "Publishes with warnings",
+                                        ChipTone::Warning,
+                                    );
+                                }
+                                resp
+                            })
+                            .inner;
 
-                        // Render evidence lines:
+                        // Render non-warning evidence lines:
+                        // - Warning evidence lines were promoted into the high-contrast callout above.
                         // - Datasheet page citations (`page > 0`) ALWAYS stay clearly visible
                         //   with a verified page badge (never hidden inside `Details`!).
                         // - Verbose check / revision strings collapse cleanly into human summary +
                         //   `Details` disclosure.
                         for ev in option["evidence"].as_array().into_iter().flatten() {
+                            if is_warning_evidence(
+                                &item.decision_kind,
+                                &value,
+                                &item.recommended,
+                                ev,
+                            ) {
+                                continue;
+                            }
                             let page = ev["page"].as_u64().unwrap_or(0);
                             let reference = ev["reference"].as_str().unwrap_or_default();
                             let quote = ev["quote"].as_str().unwrap_or_default();
@@ -1938,10 +2167,15 @@ fn draw_decision_card(
                                     detail_lines.push(entry);
                                 }
                             } else if reference == "library.review_check" && quote == "accepted" {
-                                ui.horizontal_wrapped(|ui| {
-                                    let _ =
-                                        chat_cards::chip(ui, "Review accepted", ChipTone::Success);
-                                });
+                                if !warnings.has_warnings {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let _ = chat_cards::chip(
+                                            ui,
+                                            "Review accepted",
+                                            ChipTone::Success,
+                                        );
+                                    });
+                                }
                                 let entry = format!("{reference}: {quote}");
                                 if !detail_lines.contains(&entry) {
                                     detail_lines.push(entry);
@@ -1998,12 +2232,24 @@ fn draw_decision_card(
             }
 
             if live {
+                let active_choice = item
+                    .state
+                    .answer
+                    .chosen
+                    .get("choice")
+                    .and_then(|c| c.first())
+                    .map(String::as_str);
+                let chosen_is_caution = warnings.has_warnings && active_choice == Some("publish");
                 let mut buttons = Vec::new();
                 if is_publish {
                     buttons.push(FooterButton::new("Review & Publish…"));
                 }
                 let choose_idx = buttons.len();
-                buttons.push(FooterButton::primary("Choose"));
+                if chosen_is_caution {
+                    buttons.push(FooterButton::caution("Choose"));
+                } else {
+                    buttons.push(FooterButton::primary("Choose"));
+                }
                 let clicked = chat_cards::footer(ui, &buttons);
                 let entered =
                     !held && matches!(chat_cards::card_key(ui, active), Some(CardKey::Accept));

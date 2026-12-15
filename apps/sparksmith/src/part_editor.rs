@@ -48,6 +48,7 @@ mod model_props;
 mod model_tests;
 mod model_view;
 mod part_props;
+mod pin_metadata;
 mod pins_tab;
 mod pins_table;
 mod rules_editor;

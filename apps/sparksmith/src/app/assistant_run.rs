@@ -443,13 +443,15 @@ impl App {
                 } else {
                     None
                 };
-                if let Some((item_id, question, publish_summary)) = publish_gate {
+                if let Some(gate) = publish_gate {
                     self.part_publish
                         .maybe_auto_open(super::part_publish_modal::PublishTarget {
                             block_key: key,
-                            item_id,
-                            question,
-                            publish_summary,
+                            item_id: gate.item_id,
+                            question: gate.question,
+                            publish_summary: gate.publish_summary,
+                            recommended: gate.recommended,
+                            warnings: gate.warnings,
                         });
                 } else {
                     self.part_publish.close_if_block(key);
@@ -657,7 +659,7 @@ impl App {
                 }
                 RunAction::UndoRun { key } => self.undo_plugin_run(key),
                 RunAction::ReviewPublish { key, id } => {
-                    if let Some((question, publish_summary)) = self
+                    if let Some(gate) = self
                         .assistant
                         .blocks
                         .get(key)
@@ -666,9 +668,11 @@ impl App {
                         self.part_publish
                             .open_for(super::part_publish_modal::PublishTarget {
                                 block_key: key,
-                                item_id: id,
-                                question,
-                                publish_summary,
+                                item_id: gate.item_id,
+                                question: gate.question,
+                                publish_summary: gate.publish_summary,
+                                recommended: gate.recommended,
+                                warnings: gate.warnings,
                             });
                     }
                 }
