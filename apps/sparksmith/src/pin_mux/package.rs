@@ -145,6 +145,18 @@ pub fn show(
         (fill, ring)
     })?;
     for (pad, shape) in model.pads.iter().zip(&shapes) {
+        // P2-6: Paint a crisp Pin-1 orientation marker beside pad "1" / "A1".
+        if pad.number == "1" || pad.number.eq_ignore_ascii_case("A1") {
+            let dir = (shape.center() - area.center()).normalized();
+            let dir = if dir.length_sq() > 0.01 {
+                dir
+            } else {
+                egui::vec2(-1.0, -1.0).normalized()
+            };
+            let radius = 2.6_f32;
+            let dot_pos = shape.center() - dir * (shape.size().max_elem() * 0.5 + radius + 3.0);
+            painter.circle_filled(dot_pos, radius, t.form_primary);
+        }
         if pointer.is_some_and(|p| shape.expand(1.0).contains(p)) {
             hovered = Some(pad);
         }

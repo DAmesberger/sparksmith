@@ -1669,6 +1669,12 @@ impl Surface {
         engine: &Engine,
         workspace: Workspace,
     ) -> Option<Rect> {
+        // Deduplicate counters: when the Issues card is already expanded in
+        // the right sidebar (and the ribbon toggle also displays counts), do
+        // not paint a third identical counter pill over the canvas.
+        if self.expanded {
+            return None;
+        }
         let (counts, checking) = self.badge_counts(engine, workspace)?;
         if counts.error + counts.warning + counts.to_do == 0 {
             return None;

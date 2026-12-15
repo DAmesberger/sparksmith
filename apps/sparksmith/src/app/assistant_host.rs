@@ -843,6 +843,11 @@ impl App {
         }
         self.assistant.toggle();
         if self.assistant.shown() {
+            // Auto-collapse the opposing left Browser sidebar on narrower
+            // viewports so the Assistant and active CAD canvas have ample room.
+            if self.browser_visible && ctx.content_rect().width() < 1440.0 {
+                self.browser = super::chrome::BrowserMode::Hidden;
+            }
             self.assistant.setup_checked = false;
             ctx.memory_mut(|m| m.request_focus(assistant::Assistant::composer_id()));
         }
@@ -2711,6 +2716,47 @@ impl App {
         Some((pdfs, caps))
     }
 
+    /// Adopt a background worker's built [`sparksmith_core::Engine`] onto the
+    /// host engine while preserving turn undo-group continuation marks in
+    /// `self.assistant.session`.
+    ///
+    /// One uninterrupted assistant turn (mixing synchronous and background
+    /// worker tool calls) folds into a single undo step; an intervening user
+    /// edit advances the engine's history token so the continuation mark no
+    /// longer matches and subsequent assistant edits start a separate undo step.
+    pub(super) fn adopt_assistant_worker_edit(
+        &mut self,
+        base_revision: u64,
+        built: sparksmith_core::Engine,
+        title: &'static str,
+        turn_id: Option<&str>,
+        turn_label: Option<&str>,
+    ) -> sparksmith_core::Result<()> {
+        let (group_turn_id, grouped) = if let Some(turn_id) = turn_id
+            && let Some((label, mark)) = self.assistant.session.turn_group_state(turn_id)
+        {
+            let opened = match mark {
+                Some(mark) => self.engine.continue_group(&label, mark),
+                None => self.engine.begin_group(&label),
+            };
+            (Some(turn_id), opened.is_ok())
+        } else if let Some(label) = turn_label {
+            (None, self.engine.begin_group(label).is_ok())
+        } else {
+            (None, false)
+        };
+        let adopted = self.engine.adopt_built(base_revision, built, title);
+        if grouped {
+            let mark = self.engine.end_group();
+            if adopted.is_ok()
+                && let Some(turn_id) = group_turn_id
+            {
+                self.assistant.session.record_turn_group_mark(turn_id, mark);
+            }
+        }
+        adopted
+    }
+
     /// Poll all completed background [`crate::engine_worker::EngineWorker`]
     /// jobs and commit / deliver replies on the UI thread without stalling.
     pub(super) fn poll_engine_worker(&mut self, ctx: &egui::Context) {
@@ -2776,16 +2822,22 @@ impl App {
                         });
                     } else {
                         let from = (done.base_revision, done.base_document);
-                        let grouped = done
-                            .turn_label
-                            .as_deref()
-                            .is_some_and(|label| self.engine.begin_group(label).is_ok());
-                        let adopted =
-                            self.engine
-                                .adopt_built(done.base_revision, built, done.title);
-                        if grouped {
-                            let _ = self.engine.end_group();
-                        }
+                        let turn_id = if done.request.run.is_none() {
+                            self.assistant
+                                .turn
+                                .as_ref()
+                                .filter(|t| done.turn_label.as_deref() == Some(t.label.as_str()))
+                                .map(|t| t.id.clone())
+                        } else {
+                            None
+                        };
+                        let adopted = self.adopt_assistant_worker_edit(
+                            done.base_revision,
+                            built,
+                            done.title,
+                            turn_id.as_deref(),
+                            done.turn_label.as_deref(),
+                        );
                         match adopted {
                             Ok(()) => {
                                 let after = self.engine.revision();
@@ -4122,6 +4174,180 @@ mod tests {
             crate::spot_tool::reset_for_tests();
         }
         sparksmith_ui::theme::set_dark(false);
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_turn_undo_grouping_preserves_continuation_marks_and_splits_on_user_edit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_core::Operation;
+        use sparksmith_core::schematic::SchematicCommand;
+
+        let rename = |name: &str| {
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: name.to_owned(),
+            })
+        };
+
+        let mut ax = super::super::ax_harness::Ax::new(super::super::Workspace::Pcb)?;
+        let original_name = ax.app.engine.project().name.clone();
+        let grant = sparksmith_automation::Grant::default();
+
+        // Open an assistant turn via `project.turn_begin` on `assistant.session`.
+        let begin_turn =
+            |app: &mut App, label: &str| -> Result<String, Box<dyn std::error::Error>> {
+                let mut grant_all = grant.clone();
+                grant_all
+                    .modules
+                    .insert("project".into(), sparksmith_core::Class::Edit);
+                let reply = app
+                    .assistant
+                    .session
+                    .lend(&mut app.engine, None, |session| {
+                        front::envelope(session.call(
+                            CallCx {
+                                who: Principal::LocalAgent { grant: &grant_all },
+                                asker: &mut NoOne,
+                                verbose: false,
+                                window: None,
+                            },
+                            call("project.turn_begin", json!({"label": label})),
+                        ))
+                    });
+                reply["result"]["turn"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("turn_begin failed: {reply}").into())
+            };
+
+        // Case 1: Uninterrupted turn mixing synchronous session call + two
+        // background worker commits -> ALL fold into ONE undo step.
+        let turn1 = begin_turn(&mut ax.app, "AI turn 1")?;
+        {
+            let mut grant_edit = grant.clone();
+            grant_edit
+                .modules
+                .insert("project".into(), sparksmith_core::Class::Edit);
+            let rev = ax.app.engine.revision();
+            let mut sync_call = call(
+                "project.apply",
+                json!({
+                    "expected_revision": rev,
+                    "operation": rename("Step 1 (sync)")
+                }),
+            );
+            sync_call.turn = Some(turn1.clone());
+            let reply = ax
+                .app
+                .assistant
+                .session
+                .lend(&mut ax.app.engine, None, |session| {
+                    front::envelope(session.call(
+                        CallCx {
+                            who: Principal::LocalAgent { grant: &grant_edit },
+                            asker: &mut NoOne,
+                            verbose: false,
+                            window: None,
+                        },
+                        sync_call,
+                    ))
+                });
+            assert_eq!(reply["ok"], true, "sync step failed: {reply}");
+        }
+        // Worker commit #1 within the same uninterrupted turn.
+        let base_rev = ax.app.engine.revision();
+        let mut fork1 = ax.app.engine.fork();
+        fork1.apply(base_rev, rename("Step 2 (worker)"))?;
+        ax.app.adopt_assistant_worker_edit(
+            base_rev,
+            fork1,
+            "Rename project",
+            Some(&turn1),
+            Some("AI turn 1"),
+        )?;
+
+        // Worker commit #2 within the same uninterrupted turn.
+        let base_rev = ax.app.engine.revision();
+        let mut fork2 = ax.app.engine.fork();
+        fork2.apply(base_rev, rename("Step 3 (worker)"))?;
+        ax.app.adopt_assistant_worker_edit(
+            base_rev,
+            fork2,
+            "Rename project",
+            Some(&turn1),
+            Some("AI turn 1"),
+        )?;
+
+        assert_eq!(ax.app.engine.project().name, "Step 3 (worker)");
+        assert_eq!(ax.app.engine.undo_len(), 1);
+        assert_eq!(
+            ax.app.engine.undo_step().and_then(|s| s.label),
+            Some("AI turn 1".to_owned()),
+            "grouped turn must carry turn label"
+        );
+        // Single undo reverts ALL three tool calls in the uninterrupted turn.
+        ax.app.engine.undo()?;
+        assert_eq!(
+            ax.app.engine.project().name,
+            original_name,
+            "one undo must revert the entire uninterrupted assistant turn"
+        );
+        assert!(
+            !ax.app.engine.can_undo(),
+            "no leftover undo steps from the uninterrupted assistant turn"
+        );
+
+        // Case 2: Intervening user edit between two worker tool calls of the
+        // same turn breaks the continuation mark and stays a separate undo step.
+        let turn2 = begin_turn(&mut ax.app, "AI turn 2")?;
+        let base_rev = ax.app.engine.revision();
+        let mut fork_a = ax.app.engine.fork();
+        fork_a.apply(base_rev, rename("Turn 2 Part A"))?;
+        ax.app.adopt_assistant_worker_edit(
+            base_rev,
+            fork_a,
+            "Rename project",
+            Some(&turn2),
+            Some("AI turn 2"),
+        )?;
+        assert_eq!(ax.app.engine.project().name, "Turn 2 Part A");
+
+        // Intervening user edit directly on the engine.
+        let user_rev = ax.app.engine.revision();
+        ax.app.engine.apply(user_rev, rename("Manual User Edit"))?;
+        assert_eq!(ax.app.engine.project().name, "Manual User Edit");
+
+        // Second worker commit in turn 2 must NOT fold across the user edit.
+        let base_rev = ax.app.engine.revision();
+        let mut fork_b = ax.app.engine.fork();
+        fork_b.apply(base_rev, rename("Turn 2 Part B"))?;
+        ax.app.adopt_assistant_worker_edit(
+            base_rev,
+            fork_b,
+            "Rename project",
+            Some(&turn2),
+            Some("AI turn 2"),
+        )?;
+        assert_eq!(ax.app.engine.project().name, "Turn 2 Part B");
+
+        // Undo 1: reverts only Turn 2 Part B -> lands on Manual User Edit.
+        ax.app.engine.undo()?;
+        assert_eq!(
+            ax.app.engine.project().name,
+            "Manual User Edit",
+            "first undo must revert only the post-user-edit assistant call"
+        );
+        // Undo 2: reverts only Manual User Edit -> lands on Turn 2 Part A.
+        ax.app.engine.undo()?;
+        assert_eq!(
+            ax.app.engine.project().name,
+            "Turn 2 Part A",
+            "second undo must revert the intervening user edit as its own step"
+        );
+        // Undo 3: reverts Turn 2 Part A -> lands on original state.
+        ax.app.engine.undo()?;
+        assert_eq!(ax.app.engine.project().name, original_name);
+        assert!(!ax.app.engine.can_undo());
         Ok(())
     }
 }

@@ -30,30 +30,11 @@ pub const FRAME_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_mi
 
 /// Whether `entry` is a heavy operation that must run off the main UI thread.
 ///
-/// Note: `kicad.*` operations rely on stateful non-Clone KiCad attachments
-/// (`Session.kicad` and `Session.started`) owned by the live `Session` during
-/// a `kicad-import` workflow run, so they execute against the live session
-/// rather than a stateless worker `Session`.
+/// Derived directly from the authoritative registered command catalog in
+/// [`sparksmith_automation::session::is_worker_heavy_entry`] so worker
+/// scheduling can never drift from registered command names.
 pub fn is_heavy_entry(entry: &str) -> bool {
-    matches!(
-        entry,
-        "plan.sample_placements"
-            | "plan.place"
-            | "plan.suggest"
-            | "layout.autoroute"
-            | "layout.route_connect"
-            | "layout.route_report"
-            | "layout.tune_pairs"
-            | "layout.fanout"
-            | "fill.refill"
-            | "project.issues"
-            | "fabrication.preflight"
-            | "fabrication.generate"
-            | "export.native"
-            | "export.fabrication"
-            | "export.schematic_pdf"
-            | "view.render_snapshot"
-    )
+    sparksmith_automation::session::is_worker_heavy_entry(entry)
 }
 
 /// Resolve the catalog entry name(s) a [`ToolRequest`] targets.
@@ -117,13 +98,16 @@ pub fn label_for_entry(entry: &str) -> &'static str {
         "layout.route_report" => "Checking routes\u{2026}",
         "layout.tune_pairs" => "Tuning differential pairs\u{2026}",
         "layout.fanout" => "Generating fanout\u{2026}",
-        "fill.refill" => "Refilling copper pours\u{2026}",
+        "fill.refill" | "fill.store_all" => "Refilling copper pours\u{2026}",
+        "tie.list" => "Inspecting net ties\u{2026}",
+        "schematic.check_intent" => "Checking net intent\u{2026}",
         "project.issues" => "Checking DRC / ERC\u{2026}",
         "fabrication.preflight" => "Running fab preflight\u{2026}",
-        "fabrication.generate" => "Generating fabrication files\u{2026}",
-        "export.native" | "export.fabrication" | "export.schematic_pdf" => {
-            "Exporting files\u{2026}"
+        "fabrication.profile_suggestions" => "Checking fab profiles\u{2026}",
+        "project.export_fabrication" | "project.export_variants_archive" => {
+            "Generating fabrication files\u{2026}"
         }
+        "project.export_native" | "schematic.export_pdf" => "Exporting files\u{2026}",
         "view.render_snapshot" => "Rendering board snapshot\u{2026}",
         e if e.starts_with("kicad.") => "Importing KiCad project\u{2026}",
         _ => "Running engine task\u{2026}",
@@ -795,6 +779,25 @@ mod tests {
 
     #[test]
     fn heavy_entry_classifier_matches_all_offloaded_operations() {
+        let scheduled = sparksmith_automation::session::worker_heavy_entries();
+        assert!(
+            !scheduled.is_empty(),
+            "registered heavy worker entry set must not be empty"
+        );
+        // Every background-scheduled command MUST be a real registered command
+        // in automation/session.rs.
+        for &entry in &scheduled {
+            assert!(
+                sparksmith_automation::session::metadata::find(entry).is_some(),
+                "worker-scheduled entry '{entry}' is not registered in automation/session.rs"
+            );
+            assert!(is_heavy_entry(entry), "{entry} should be classified heavy");
+            assert_ne!(
+                label_for_entry(entry),
+                "Running engine task\u{2026}",
+                "registered heavy entry '{entry}' should have a specific UI activity label"
+            );
+        }
         for entry in [
             "plan.sample_placements",
             "plan.place",
@@ -807,18 +810,36 @@ mod tests {
             "fill.refill",
             "project.issues",
             "fabrication.preflight",
+            "project.export_native",
+            "project.export_fabrication",
+            "project.export_variants_archive",
+            "schematic.export_pdf",
+            "view.render_snapshot",
+        ] {
+            assert!(
+                sparksmith_automation::session::metadata::find(entry).is_some(),
+                "{entry} must exist in the registered catalog"
+            );
+            assert!(is_heavy_entry(entry), "{entry} should be classified heavy");
+        }
+        // Stale / phantom command names must never be scheduled.
+        for phantom in [
             "fabrication.generate",
             "export.native",
             "export.fabrication",
             "export.schematic_pdf",
-            "view.render_snapshot",
+            "kicad.import",
         ] {
-            assert!(is_heavy_entry(entry), "{entry} should be classified heavy");
+            assert!(
+                !is_heavy_entry(phantom),
+                "unregistered phantom entry '{phantom}' must not be scheduled"
+            );
         }
         assert!(!is_heavy_entry("project.inspect"));
         assert!(!is_heavy_entry("view.context"));
         assert!(!is_heavy_entry("schematic.add_wire"));
-        assert!(!is_heavy_entry("kicad.import"));
+        assert!(!is_heavy_entry("kicad.read"));
+        assert!(!is_heavy_entry("kicad.build"));
     }
 
     #[test]

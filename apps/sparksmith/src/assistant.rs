@@ -44,8 +44,7 @@ use sparksmith_ui::mission_cards;
 use sparksmith_ui::subagent_cards;
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{
-    self, Button, ModeTooltips, StageSegment, mode_segmented_control,
-    stage_progress_bar_with_states, starter_list_row, type_face,
+    self, Button, StageSegment, stage_progress_bar_with_states, starter_list_row, type_face,
 };
 use std::collections::HashSet;
 use worker::{ChatModel, Job, RunJob, ToolRequest};
@@ -2449,11 +2448,12 @@ impl Assistant {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = t.space_6;
                             let mut guided = self.conversation.mode.is_guided();
-                            let tooltips = ModeTooltips {
-                                guided: "Guided (default): pause at engineering checkpoints to inspect, drag parts, or steer",
-                                full_auto: "Full auto: flow end-to-end unless you click Pause or send a steering note",
-                            };
-                            if mode_segmented_control(ui, &mut guided, tooltips).changed() {
+                            if mode_pill(
+                                ui,
+                                &mut guided,
+                                "Guided (default): pause at engineering checkpoints to inspect, drag parts, or steer",
+                                "Full auto: flow end-to-end unless you click Pause or send a steering note",
+                            ) {
                                 let next = if guided {
                                     AssistantMode::Guided
                                 } else {
@@ -2491,6 +2491,119 @@ pub const CONTINUE_MESSAGE: &str =
 pub const TRY_AGAIN: &str = "Try again";
 pub const TRY_AGAIN_MESSAGE: &str =
     "The connection went silent before you were done. Continue where you stopped.";
+
+/// Compact single-border `Guided | Full auto` segmented pill (P2-4).
+///
+/// Uses a subtle filled track with a single outer stroke and a borderless
+/// filled active pill so there is never a cramped double-border effect, while
+/// keeping full WCAG-AA contrast and `Role::RadioButton` accessibility across
+/// both Dark and Light themes. Returns `true` when `guided` changed.
+pub(crate) fn mode_pill(
+    ui: &mut Ui,
+    guided: &mut bool,
+    guided_tip: &str,
+    full_auto_tip: &str,
+) -> bool {
+    let t = Tokens::get();
+    let dark = sparksmith_ui::theme::is_dark();
+    let well_fill = if dark {
+        t.field
+    } else {
+        egui::Color32::from_rgb(0xe8, 0xed, 0xf3)
+    };
+    let well_border = t.control_border;
+    let active_fill = if dark {
+        t.control_fill
+    } else {
+        egui::Color32::WHITE
+    };
+    let active_ink = t.form_ink;
+    let inactive_ink = t.form_dim;
+    let hover_fill = t.hover;
+    let pad = 2.0_f32;
+    let inner_h = (t.control_height - 2.0 * pad).max(20.0);
+    let active_font = type_face::semibold(t.font_small);
+    let inactive_font = egui::FontId::proportional(t.font_small);
+    let seg_pad_x = t.space_8;
+    let mut changed = false;
+
+    let frame = egui::Frame::NONE
+        .fill(well_fill)
+        .stroke(egui::Stroke::new(1.0, well_border))
+        .corner_radius(t.control_radius)
+        .inner_margin(egui::Margin::same(pad as i8));
+
+    ui_kit::Container::show_backing(ui, frame, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (is_guided, label, tip) in [
+                (true, "Guided", guided_tip),
+                (false, "Full auto", full_auto_tip),
+            ] {
+                let selected = *guided == is_guided;
+                let font = if selected {
+                    active_font.clone()
+                } else {
+                    inactive_font.clone()
+                };
+                let text_w = ui
+                    .painter()
+                    .layout_no_wrap(label.to_owned(), active_font.clone(), active_ink)
+                    .size()
+                    .x;
+                let size = vec2((text_w + 2.0 * seg_pad_x).ceil(), inner_h);
+                let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                if resp.clicked() && !selected {
+                    *guided = is_guided;
+                    changed = true;
+                }
+                let seg_radius = t.control_radius.saturating_sub(2).max(t.radius_sm);
+                if selected {
+                    // Filled pill with zero inner stroke (avoids double-border noise).
+                    ui.painter().rect_filled(rect, seg_radius, active_fill);
+                } else if resp.hovered() && ui.is_enabled() {
+                    ui.painter().rect_filled(rect, seg_radius, hover_fill);
+                }
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        rect,
+                        seg_radius,
+                        egui::Stroke::new(1.0, t.form_primary),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let ink = if !ui.is_enabled() {
+                    t.form_dim
+                } else if selected || resp.hovered() {
+                    active_ink
+                } else {
+                    inactive_ink
+                };
+                let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
+                let pos = egui::pos2(
+                    rect.center().x - galley.size().x * 0.5,
+                    rect.center().y - galley.size().y * 0.5,
+                );
+                ui.painter().galley(pos, galley, ink);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::RadioButton,
+                        ui.is_enabled(),
+                        selected,
+                        label,
+                    )
+                });
+                if ui.is_enabled() && resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if !tip.is_empty() {
+                    let _ = resp.on_hover_text(tip);
+                }
+            }
+        });
+    });
+    changed
+}
 
 /// Human-friendly stage title for Guided checkpoint banners.
 fn checkpoint_stage_label(step: &str) -> &'static str {

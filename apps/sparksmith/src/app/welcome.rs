@@ -15,9 +15,7 @@ use crate::recent_projects::{self, RecentItem};
 use egui::{CornerRadius, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::file_view::RecentRow;
-use sparksmith_ui::ui_kit::{
-    self, Button, Container, ModeTooltips, mode_segmented_control, type_face,
-};
+use sparksmith_ui::ui_kit::{self, Button, Container, type_face};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -409,9 +407,14 @@ fn render_composer(
                 });
             }
 
-            // Shared Guided | Full auto segmented control with hover tooltips.
+            // Shared single-border Guided | Full auto segmented pill (P2-4).
             let mut guided = mode == AssistantMode::Guided;
-            if mode_segmented_control(ui, &mut guided, ModeTooltips::default()).changed() {
+            if crate::assistant::mode_pill(
+                ui,
+                &mut guided,
+                "Guided (default): stops for your review after each engineering stage",
+                "Full auto: runs all stages end-to-end without pausing for review",
+            ) {
                 *choice = Some(Choice::SetMode(if guided {
                     AssistantMode::Guided
                 } else {
@@ -635,7 +638,7 @@ fn render_recent_column(
                     if recent_project_card(ui, card_w, item, &age, thumb, slot).clicked() {
                         *choice = Some(Choice::OpenRecent(item.path.clone()));
                     }
-                } else if open_another_project_card(ui, card_w).clicked() {
+                } else if open_another_project_card(ui, card_w, !visible.is_empty()).clicked() {
                     *choice = Some(Choice::OpenProject);
                 }
             }
@@ -660,7 +663,7 @@ fn render_recovery_row(
         .fill(t.panel_header)
         .stroke(Stroke::new(1.0, t.warning))
         .corner_radius(t.radius_md)
-        .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_8 as i8));
+        .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_10 as i8));
 
     let label_tag = if recovery.project_name.is_empty()
         || recovery.project_name.eq_ignore_ascii_case("Untitled")
@@ -737,11 +740,11 @@ fn render_recovery_row(
                         ui.spacing_mut().item_spacing.x = t.space_8;
                         let (icon_rect, _) =
                             ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                        sparksmith_ui::icons::paint_icon(
+                        crate::kit::severity_glyph(
                             ui.painter(),
-                            icon_rect,
-                            "status_warning",
-                            1.0,
+                            icon_rect.center(),
+                            15.0,
+                            crate::kit::severity::Level::Warning,
                         );
 
                         let title = if recovery.project_name.is_empty()
@@ -881,6 +884,25 @@ fn render_featured_examples_section(
     }
 }
 
+/// Compute cover-crop UV coordinates so a texture of `tex_size` fills
+/// `target_size` cleanly without stretching or black letterbox pillars.
+fn cover_uv(tex_size: egui::Vec2, target_size: egui::Vec2) -> Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    }
+    let tex_aspect = tex_size.x / tex_size.y;
+    let target_aspect = target_size.x / target_size.y;
+    if tex_aspect > target_aspect {
+        let keep_w = (target_aspect / tex_aspect).clamp(0.0, 1.0);
+        let pad = (1.0 - keep_w) * 0.5;
+        Rect::from_min_max(pos2(pad, 0.0), pos2(1.0 - pad, 1.0))
+    } else {
+        let keep_h = (tex_aspect / target_aspect).clamp(0.0, 1.0);
+        let pad = (1.0 - keep_h) * 0.5;
+        Rect::from_min_max(pos2(0.0, pad), pos2(1.0, 1.0 - pad))
+    }
+}
+
 fn featured_example_card(
     ui: &mut Ui,
     width: f32,
@@ -889,9 +911,8 @@ fn featured_example_card(
     seed: usize,
 ) -> egui::Response {
     let t = Tokens::get();
-    let thumb_h = t.file_sample_image_height;
-    let pad_x = t.space_10;
-    let pad_y = t.space_8;
+    let pad_x = t.space_12;
+    let pad_y = t.space_10;
     let title_font = type_face::semibold(t.font_label);
     let sub_font = egui::FontId::proportional(t.font_small);
     let badge = match (card.layers, card.part_count) {
@@ -905,6 +926,113 @@ fn featured_example_card(
     } else {
         badge.clone().unwrap_or_default()
     };
+
+    // P2-2: Landscape hero card when wide (e.g. single featured example),
+    // placing a crisp aspect-preserving thumbnail beside title/metadata
+    // instead of stretching into a letterboxed black strip.
+    if width >= 440.0 {
+        let hero_h = 108.0_f32;
+        let thumb_w = (width * 0.34).clamp(176.0, 240.0);
+        let (rect, response) = ui.allocate_exact_size(vec2(width, hero_h), Sense::click());
+        let hovered = response.hovered();
+        let border = if hovered || response.has_focus() {
+            t.form_primary
+        } else {
+            t.file_border
+        };
+        let fill = if hovered {
+            t.panel_header
+        } else {
+            t.file_surface
+        };
+        ui.painter().rect(
+            rect,
+            t.radius_md,
+            fill,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let thumb_rect = Rect::from_min_size(rect.min, vec2(thumb_w, hero_h));
+        let left_corners = CornerRadius {
+            nw: t.radius_md,
+            ne: 0,
+            sw: t.radius_md,
+            se: 0,
+        };
+        if let Some((tex_id, tex_size)) = thumbnail {
+            let inner = thumb_rect.shrink(1.0);
+            let uv = cover_uv(tex_size, inner.size());
+            ui.painter().image(tex_id, inner, uv, egui::Color32::WHITE);
+        } else {
+            project_thumbnails::paint_pcb_placeholder(
+                ui.painter(),
+                thumb_rect,
+                left_corners,
+                seed.wrapping_add(17),
+            );
+        }
+        ui.painter().line_segment(
+            [
+                pos2(thumb_rect.right(), rect.top() + 1.0),
+                pos2(thumb_rect.right(), rect.bottom() - 1.0),
+            ],
+            Stroke::new(1.0, t.border),
+        );
+
+        let text_left = thumb_rect.right() + pad_x;
+        let text_w = (rect.right() - text_left - pad_x).max(1.0);
+        let mut y = rect.top() + pad_y;
+        let title_galley =
+            crate::kit::text::one_line(ui, &card.title, title_font, t.form_ink, text_w);
+        let title_h = title_galley.size().y;
+        ui.painter()
+            .galley(pos2(text_left, y), title_galley, t.form_ink);
+        y += title_h;
+
+        if let Some(badge_text) = &badge
+            && !card.description.trim().is_empty()
+        {
+            y += t.space_4;
+            let badge_galley =
+                crate::kit::text::one_line(ui, badge_text, sub_font.clone(), t.accent, text_w);
+            let h = badge_galley.size().y;
+            ui.painter()
+                .galley(pos2(text_left, y), badge_galley, t.accent);
+            y += h;
+        }
+        if !subtitle.is_empty() {
+            y += t.space_4;
+            let sub_galley = ui
+                .painter()
+                .layout(subtitle.clone(), sub_font, t.form_dim, text_w);
+            let clip = Rect::from_min_max(
+                pos2(text_left, y),
+                pos2(rect.right() - pad_x, rect.bottom() - pad_y),
+            );
+            ui.painter()
+                .with_clip_rect(clip)
+                .galley(pos2(text_left, y), sub_galley, t.form_dim);
+        }
+
+        let accessible = card.title.clone();
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &accessible));
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let tip = match &badge {
+            Some(b) if !card.description.trim().is_empty() => {
+                format!("{} ({b})\n{}", card.title, card.description.trim())
+            }
+            Some(b) => format!("{} ({b})", card.title),
+            None => card.title.clone(),
+        };
+        return response.on_hover_text(tip);
+    }
+
+    let thumb_h = t.file_sample_image_height;
+    let pad_x = t.space_10;
+    let pad_y = t.space_8;
     let title_h = ui
         .painter()
         .layout_no_wrap(card.title.clone(), title_font.clone(), t.form_ink)
@@ -956,13 +1084,10 @@ fn featured_example_card(
         sw: 0,
         se: 0,
     };
-    if let Some((tex_id, _)) = thumbnail {
-        ui.painter().image(
-            tex_id,
-            thumb_rect.shrink(1.0),
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
+    if let Some((tex_id, tex_size)) = thumbnail {
+        let inner = thumb_rect.shrink(1.0);
+        let uv = cover_uv(tex_size, inner.size());
+        ui.painter().image(tex_id, inner, uv, egui::Color32::WHITE);
     } else {
         project_thumbnails::paint_pcb_placeholder(
             ui.painter(),
@@ -1136,7 +1261,7 @@ fn recent_project_card(
     response.on_hover_text(item.path.display().to_string())
 }
 
-fn open_another_project_card(ui: &mut Ui, width: f32) -> egui::Response {
+fn open_another_project_card(ui: &mut Ui, width: f32, has_recent: bool) -> egui::Response {
     let t = Tokens::get();
     let title_font = type_face::semibold(t.font_label);
     let sub_font = egui::FontId::proportional(t.font_small);
@@ -1178,7 +1303,11 @@ fn open_another_project_card(ui: &mut Ui, width: f32) -> egui::Response {
         if hovered { 1.0 } else { 0.7 },
     );
 
-    let label = "Open another project…";
+    let label = if has_recent {
+        "Open another project…"
+    } else {
+        "Open project…"
+    };
     let galley = crate::kit::text::one_line(
         ui,
         label,
