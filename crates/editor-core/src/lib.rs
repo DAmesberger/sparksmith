@@ -41,7 +41,12 @@ mod tests;
 pub mod units;
 pub mod updates;
 pub mod validate;
+pub use commands::spatial;
 pub use commands::{BoardPlace, InstanceCommand, LibraryCommand, OffGridPin, Outcome};
+pub use commands::{
+    SpatialFindingHit, SpatialHits, SpatialInstanceHit, SpatialLabelHit, SpatialNetHit,
+    SpatialPadHit, SpatialPinHit, SpatialQuery, SpatialView,
+};
 pub use completeness::bom;
 use completeness::{CheckTarget, DefinitionReport, InstanceReport};
 pub use diagnostics::{Diagnostic, Error, Finding, ObjectRef, Result, Stage};

@@ -69,6 +69,7 @@ mod scene;
 mod schematic_editor;
 mod shell;
 mod sketch_glyphs;
+mod spot_tool;
 mod symbol_view;
 #[cfg(test)]
 mod test_frame;

@@ -5151,6 +5151,30 @@
     }
   },
   {
+    "id": "command/spot.toggle",
+    "title": "Spot snapshot & review tool",
+    "summary": "Spot snapshot & review tool from any workspace.",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": "Shift+C",
+      "reaches": "panel/assistant"
+    },
+    "keywords": [
+      "spot",
+      "snapshot",
+      "ai",
+      "chat",
+      "capture",
+      "region",
+      "team",
+      "review",
+      "note",
+      "pin"
+    ]
+  },
+  {
     "id": "command/symbol.arrange-delete",
     "title": "Delete",
     "summary": "Remove the selected graphics and pins; terminals stay",

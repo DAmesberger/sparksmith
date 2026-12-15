@@ -12,9 +12,11 @@ use egui::{
     pos2, vec2,
 };
 use sparksmith_assist::hub_review::{
-    DocAsset, NoteStatus, NoteView, ProjectNote, ProjectReview, ResearchDoc, ResearchDocSummary,
-    ReviewDecision, ReviewDiscipline, WorkspaceRole, WorkspaceSummary,
+    CreateNoteRequest, DocAsset, NoteStatus, NoteView, ProjectNote, ProjectReview, ResearchDoc,
+    ResearchDocSummary, ReviewDecision, ReviewDiscipline, WorkspaceRole, WorkspaceSummary,
 };
+use sparksmith_core::ContentHash;
+use sparksmith_ui::chat_cards::{self, ChipTone};
 use sparksmith_ui::theme::{self, Tokens};
 use sparksmith_ui::ui_kit::{self, Button};
 use std::sync::{Mutex, PoisonError};
@@ -28,6 +30,7 @@ use std::sync::{Mutex, PoisonError};
 struct CanvasPinSnapshot {
     signed_in: bool,
     role: WorkspaceRole,
+    current_revision_sha: Option<ContentHash>,
     notes: Vec<ProjectNote>,
     selected_note_id: Option<u64>,
     reply_draft: String,
@@ -37,6 +40,7 @@ struct CanvasPinSnapshot {
 static CANVAS_PINS: Mutex<CanvasPinSnapshot> = Mutex::new(CanvasPinSnapshot {
     signed_in: false,
     role: WorkspaceRole::Viewer,
+    current_revision_sha: None,
     notes: Vec::new(),
     selected_note_id: None,
     reply_draft: String::new(),
@@ -65,6 +69,102 @@ pub fn sync_canvas_pins(
         guard.reply_draft.clear();
         guard.pending_actions.clear();
     }
+}
+
+/// Update the active board revision SHA used to flag outdated review notes.
+pub fn set_current_revision_sha(revision_sha: Option<ContentHash>) {
+    let mut guard = CANVAS_PINS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.current_revision_sha = revision_sha;
+}
+
+/// Whether `note` was authored against a different revision than `current_head`.
+pub fn is_note_outdated(note: &ProjectNote, current_head: Option<&ContentHash>) -> bool {
+    match (note.revision_sha.as_ref(), current_head) {
+        (Some(rev), Some(head)) => rev != head,
+        _ => false,
+    }
+}
+
+/// Human-readable `"Outdated"` badge text when a note's revision differs from
+/// `current_head` (e.g. `"Outdated · rev a1b2c3d"`).
+pub fn note_outdated_label(
+    note: &ProjectNote,
+    current_head: Option<&ContentHash>,
+) -> Option<String> {
+    let rev = note.revision_sha.as_ref()?;
+    let head = current_head?;
+    if rev == head {
+        return None;
+    }
+    let hex = rev.to_string();
+    let short: String = hex.chars().take(7).collect();
+    Some(format!("Outdated · rev {short}"))
+}
+
+/// Whether the user is currently signed into a Hub workspace that can submit
+/// persistent Team Notes.
+pub fn can_submit_team_notes() -> bool {
+    let guard = CANVAS_PINS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.signed_in && guard.role.can_review()
+}
+
+/// Build and validate a Hub [`CreateNoteRequest`] from a unified Spot Tool pick.
+#[allow(clippy::too_many_arguments)]
+pub fn build_team_note_request(
+    board: Option<sparksmith_hub_contract::ids::BoardSlug>,
+    revision_sha: Option<ContentHash>,
+    view: NoteView,
+    x_nm: Option<i64>,
+    y_nm: Option<i64>,
+    layer: Option<String>,
+    refdes: Option<String>,
+    node_key: Option<String>,
+    local_pos_mm: Option<[f64; 3]>,
+    normal_dir: Option<[f32; 3]>,
+    body: String,
+) -> Result<CreateNoteRequest, String> {
+    let req = CreateNoteRequest {
+        board,
+        revision_sha,
+        assembly_rev: None,
+        view,
+        x_nm,
+        y_nm,
+        layer: layer.filter(|s| !s.trim().is_empty()),
+        refdes: refdes.filter(|s| !s.trim().is_empty()),
+        node_key: node_key.filter(|s| !s.trim().is_empty()),
+        local_pos_mm,
+        normal_dir,
+        body: body.trim().to_owned(),
+    };
+    req.check().map_err(|e| e.to_string())?;
+    Ok(req)
+}
+
+/// Queue a validated Team Note creation through the shared canvas review action
+/// pipeline so `project_sync` commits it to Hub. Returns `true` when queued
+/// while signed in, or `false` when offline (still queuing the action if a
+/// caller wants to inspect pending actions in tests).
+pub fn enqueue_team_note(req: &CreateNoteRequest) -> bool {
+    let mut guard = CANVAS_PINS.lock().unwrap_or_else(PoisonError::into_inner);
+    let body = if let Some(node_key) = req.node_key.as_deref() {
+        if let Some([x, y, z]) = req.local_pos_mm {
+            format!("{} [3D {node_key} @ ({x:.2}, {y:.2}, {z:.2}) mm]", req.body)
+        } else {
+            format!("{} [3D {node_key}]", req.body)
+        }
+    } else {
+        req.body.clone()
+    };
+    guard.pending_actions.push(ReviewAction::CreateNote {
+        view: req.view,
+        x_nm: req.x_nm,
+        y_nm: req.y_nm,
+        layer: req.layer.clone(),
+        refdes: req.refdes.clone(),
+        body,
+    });
+    guard.signed_in && guard.role.can_review()
 }
 
 /// Clear all active canvas review pins (e.g. when closing a project or signing out).
@@ -180,6 +280,11 @@ impl ReviewWorkspaceState {
 
     /// Push this state's pins into the shared Schematic/Layout/3D canvas overlay.
     pub fn publish_to_canvas(&self) {
+        let head = self
+            .summary
+            .as_ref()
+            .and_then(|s| s.latest.as_ref().map(|r| r.revision.sha256));
+        set_current_revision_sha(head);
         sync_canvas_pins(
             self.signed_in,
             self.role(),
@@ -369,7 +474,11 @@ fn paint_pins_and_popover(
     let mut selected_anchor = None;
     for &(note, pos) in positioned {
         let selected = snapshot.selected_note_id == Some(note.id);
-        let (fill, ring) = pin_palette(note.status, selected);
+        let outdated = is_note_outdated(note, snapshot.current_revision_sha.as_ref());
+        let (mut fill, ring) = pin_palette(note.status, selected);
+        if outdated && !selected {
+            fill = fill.gamma_multiply(0.65);
+        }
         let radius = if selected { 11.5 } else { 9.5 };
 
         let hit_rect = Rect::from_center_size(pos, Vec2::splat(radius * 2.4));
@@ -459,6 +568,11 @@ fn paint_pins_and_popover(
                         });
                         if let Some(meta) = format_note_location(note) {
                             kit::note(ui, &meta);
+                        }
+                        if let Some(outdated) =
+                            note_outdated_label(note, snapshot.current_revision_sha.as_ref())
+                        {
+                            chat_cards::chip(ui, &outdated, ChipTone::Warning);
                         }
                         ui.label(format!("{}: {}", note.author_email, note.body));
                         if !note.replies.is_empty() {
@@ -932,6 +1046,13 @@ pub fn review_workspace_panel_ui(
                             state.selected_note_id = next;
                             actions.push(ReviewAction::SelectNote(next));
                         }
+                        let current_head = state
+                            .summary
+                            .as_ref()
+                            .and_then(|s| s.latest.as_ref().map(|r| r.revision.sha256));
+                        if let Some(outdated) = note_outdated_label(note, current_head.as_ref()) {
+                            chat_cards::chip(ui, &outdated, ChipTone::Warning);
+                        }
                         ui.label(&note.body);
                         for reply in &note.replies {
                             ui.small(format!("↳ {}: {}", reply.author_email, reply.body));
@@ -1189,6 +1310,77 @@ mod tests {
                 )
             });
         });
+        clear_canvas_pins();
+        Ok(())
+    }
+
+    #[test]
+    fn review_pins_outdated_badge_and_team_note_enqueue() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let rev_old = ContentHash::parse(SAMPLE_SHA).ok_or("old sha")?;
+        let rev_new =
+            ContentHash::parse("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+                .ok_or("new sha")?;
+        let mut note = sample_note(9, NoteView::Layout, NoteStatus::Open);
+        note.revision_sha = Some(rev_old);
+
+        assert!(!is_note_outdated(&note, Some(&rev_old)));
+        assert!(is_note_outdated(&note, Some(&rev_new)));
+        assert_eq!(
+            note_outdated_label(&note, Some(&rev_new)).as_deref(),
+            Some("Outdated · rev 0123456")
+        );
+
+        let req = build_team_note_request(
+            None,
+            Some(rev_new),
+            NoteView::Layout,
+            Some(12_500_000),
+            Some(8_000_000),
+            Some("Top".into()),
+            Some("U1".into()),
+            None,
+            None,
+            None,
+            "Tighten trace clearance".into(),
+        )?;
+        sync_canvas_pins(
+            true,
+            WorkspaceRole::Reviewer,
+            std::slice::from_ref(&note),
+            Some(9),
+        );
+        set_current_revision_sha(Some(rev_new));
+        assert!(enqueue_team_note(&req));
+        let drained = drain_canvas_actions();
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(
+            &drained[0],
+            ReviewAction::CreateNote {
+                view: NoteView::Layout,
+                x_nm: Some(12_500_000),
+                y_nm: Some(8_000_000),
+                refdes: Some(r),
+                body,
+                ..
+            } if r == "U1" && body == "Tighten trace clearance"
+        ));
+
+        for dark in [false, true] {
+            theme::set_dark(dark);
+            let ctx = egui::Context::default();
+            let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
+                let painter = ui.painter().clone();
+                paint_layout_review_pins(ui, &painter, rect, |x, y| {
+                    pos2(
+                        100.0 + (x as f32 / 1_000_000.0),
+                        100.0 + (y as f32 / 1_000_000.0),
+                    )
+                });
+            });
+        }
+        theme::set_dark(false);
         clear_canvas_pins();
         Ok(())
     }

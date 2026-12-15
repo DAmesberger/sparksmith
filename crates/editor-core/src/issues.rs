@@ -21,6 +21,11 @@ mod tests;
 pub use crate::diagnostics::KNOWN_CODES;
 pub use rules::group_title;
 
+/// Authoritative severity of one finding under `project`.
+pub fn finding_severity(project: &Project, finding: &Finding) -> Severity {
+    rules::severity(project, finding)
+}
+
 use crate::completeness;
 use crate::diagnostics::{Finding, ObjectRef, Result, Stage};
 use crate::erc;

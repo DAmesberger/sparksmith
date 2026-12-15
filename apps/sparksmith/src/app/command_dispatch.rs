@@ -462,6 +462,9 @@ impl App {
             AppCommand::View3d(view) => self.view_3d(view),
             AppCommand::ToggleRealistic => self.toggle_realistic(),
             AppCommand::ToggleFollowNet => self.toggle_follow_net(),
+            AppCommand::ToggleSpotTool => {
+                crate::spot_tool::toggle();
+            }
             // The same request as the window's close button.
             AppCommand::Quit | AppCommand::CloseWindow => {
                 self.files.request(file_ui::Action::Close)

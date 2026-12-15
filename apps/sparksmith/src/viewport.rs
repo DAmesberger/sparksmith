@@ -1405,6 +1405,14 @@ impl Viewport {
         if caps.cube {
             self.paint_cube(ui, rect);
         }
+        let painter = ui.painter_at(rect);
+        let spot_consumed =
+            crate::spot_tool::handle_3d_viewport(ui, &painter, rect, &view_proj, |at| {
+                self.spot_pick_3d(at)
+            });
+        if spot_consumed {
+            return None;
+        }
         // A press that ended as a click selects, Space or Cmd/Ctrl held or
         // not: navigation only begins once it is a drag.
         if response.clicked()
@@ -1416,6 +1424,55 @@ impl Viewport {
             return Some(self.pick(x, y, w, h));
         }
         None
+    }
+
+    /// Resolve a screen point into a 3D Spot Tool pick (`node_key`,
+    /// `local_pos_mm`, `normal_dir`) plus structured [`SpatialHits`].
+    pub fn spot_pick_3d(
+        &self,
+        at: egui::Pos2,
+    ) -> Option<(
+        sparksmith_assist::chat_snapshot::ThreeDSpatialPick,
+        sparksmith_core::SpatialHits,
+    )> {
+        let rect = self.rect?;
+        let (x, y) = (f64::from(at.x - rect.left()), f64::from(at.y - rect.top()));
+        let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
+        let (origin, direction) = self.camera.ray(x, y, w, h);
+        let (pos, node_key, active_layer) = if let Some((d, g)) = self.hit(x, y, w, h) {
+            let p = origin + direction * d;
+            let key = match g.item {
+                Some(id) => format!("ic__{id}"),
+                None => "pcb__board".to_owned(),
+            };
+            (p, key, g.layer)
+        } else {
+            let p = self.surface_point(x, y, w, h)?;
+            (p, "pcb__board".to_owned(), None)
+        };
+        let len = direction.x.hypot(direction.y).hypot(direction.z);
+        let normal_dir = if len.is_finite() && len > 1e-6 {
+            [
+                (-direction.x / len) as f32,
+                (-direction.y / len) as f32,
+                (-direction.z / len) as f32,
+            ]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let pos_nm = sparksmith_core::units::PointNm::from_mm_f64_rounded([pos.x, pos.y])
+            .unwrap_or(sparksmith_core::units::PointNm::ORIGIN);
+        let mut hits = sparksmith_core::SpatialHits::empty(
+            sparksmith_core::SpatialView::ThreeD,
+            sparksmith_core::SpatialQuery::Point(pos_nm),
+        );
+        hits.active_layer = active_layer;
+        let pick = sparksmith_assist::chat_snapshot::ThreeDSpatialPick {
+            node_key,
+            local_pos_mm: [pos.x, pos.y, pos.z],
+            normal_dir,
+        };
+        Some((pick, hits))
     }
 
     /// Where the click [`Self::show`] last reported landed.

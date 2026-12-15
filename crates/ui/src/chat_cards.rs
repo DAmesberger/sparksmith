@@ -1217,6 +1217,124 @@ pub fn file_chip(ui: &mut Ui, name: &str, removable: bool) -> bool {
     removed
 }
 
+/// Interaction outcome for [`snapshot_chip`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotChipEvent {
+    /// The user clicked the chip body (e.g. pan/focus canvas back to the spot).
+    pub clicked: bool,
+    /// The user pressed `×` to remove the snapshot from the composer queue.
+    pub removed: bool,
+}
+
+/// An ephemeral spatial spot snapshot chip (`#1 …`) for the Assistant composer
+/// (removable) and sent user turns (clickable to pan back to those coordinates).
+/// Uses WCAG-AA Dark + Light [`ChipTone::Accent`] tokens with guaranteed ≥4.5:1
+/// foreground/background contrast.
+pub fn snapshot_chip(ui: &mut Ui, index: u32, summary: &str, thumbnail: Option<egui::TextureId>, removable: bool, hover: &str) -> SnapshotChipEvent {
+    let t = Tokens::get();
+    let style = ChipTone::Accent.style(&t);
+    let frame = chip_frame(style, t.radius_lg);
+    let mut event = SnapshotChipEvent::default();
+    let badge = format!("#{index}");
+    let summary_text = if summary.trim().is_empty() { "Spot".to_owned() } else { summary.trim().to_owned() };
+    let accessible = format!("Snapshot {badge} {summary_text}");
+    let tooltip = if hover.trim().is_empty() { accessible.clone() } else { hover.to_owned() };
+
+    Container::show_backing(ui, frame, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_4;
+            if let Some(tex) = thumbnail {
+                let size = egui::vec2(18.0, 18.0);
+                let (rect, img_resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                ui.painter().image(tex, rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.0, style.border), egui::StrokeKind::Inside);
+                if img_resp.clicked() {
+                    event.clicked = true;
+                }
+            }
+
+            let mut job = egui::text::LayoutJob::default();
+            job.append(&badge, 0.0, egui::TextFormat::simple(type_face::semibold(t.font_small), style.ink));
+            job.append(" ", 0.0, egui::TextFormat::simple(egui::FontId::proportional(t.font_small), style.ink));
+            job.append(&summary_text, 0.0, egui::TextFormat::simple(egui::FontId::proportional(t.font_small), style.ink));
+
+            let body_resp = ui.add(egui::Label::new(job).truncate().selectable(false).sense(egui::Sense::click()));
+            body_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &accessible));
+            if body_resp.on_hover_text(&tooltip).clicked() {
+                event.clicked = true;
+            }
+
+            if removable {
+                let rm_resp =
+                    ui.add(egui::Label::new(RichText::new("×").size(t.font_small).color(style.ink)).selectable(false).sense(egui::Sense::click()));
+                let rm_label = format!("Remove snapshot {badge}");
+                rm_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &rm_label));
+                event.removed = rm_resp.on_hover_text(rm_label).clicked();
+            }
+        });
+    });
+    event
+}
+
+/// Compact two-way segmented toggle pill (`left_label | right_label`) sharing the
+/// exact single-border styling and WCAG-AA contrast of the Assistant mode switcher
+/// across Dark and Light themes. Returns `true` when the selection changed.
+pub fn segmented_pair(ui: &mut Ui, left_label: &str, right_label: &str, right_selected: &mut bool, left_tip: &str, right_tip: &str) -> bool {
+    let t = Tokens::get();
+    let style = crate::kit::assistant::mode_control_style(&t);
+    let pad = 2.0_f32;
+    let inner_h = (t.control_height - 2.0 * pad).max(20.0);
+    let active_font = type_face::semibold(t.font_small);
+    let inactive_font = egui::FontId::proportional(t.font_small);
+    let seg_pad_x = t.space_8;
+    let mut changed = false;
+
+    let frame = egui::Frame::NONE
+        .fill(style.well_fill)
+        .stroke(Stroke::new(1.0, style.well_border))
+        .corner_radius(t.control_radius)
+        .inner_margin(egui::Margin::same(pad as i8));
+
+    Container::show_backing(ui, frame, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (is_right, label, tip) in [(false, left_label, left_tip), (true, right_label, right_tip)] {
+                let selected = *right_selected == is_right;
+                let font = if selected { active_font.clone() } else { inactive_font.clone() };
+                let text_w = ui.painter().layout_no_wrap(label.to_owned(), active_font.clone(), style.active_ink).size().x;
+                let size = vec2((text_w + 2.0 * seg_pad_x).ceil(), inner_h);
+                let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                if resp.clicked() && !selected {
+                    *right_selected = is_right;
+                    changed = true;
+                }
+                let seg_radius = t.control_radius.saturating_sub(2).max(t.radius_sm);
+                if selected {
+                    ui.painter().rect(rect, seg_radius, style.active_fill, Stroke::new(1.0, style.active_border), egui::StrokeKind::Inside);
+                } else if resp.hovered() && ui.is_enabled() {
+                    ui.painter().rect_filled(rect, seg_radius, style.hover_fill);
+                }
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(rect, seg_radius, Stroke::new(1.0, t.form_primary), egui::StrokeKind::Inside);
+                }
+                let ink = if !ui.is_enabled() {
+                    t.form_dim
+                } else if selected || resp.hovered() {
+                    style.active_ink
+                } else {
+                    style.inactive_ink
+                };
+                crate::kit::text::paint_text(ui, rect, label, font, ink, true);
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, label));
+                if !tip.is_empty() {
+                    let _ = resp.on_hover_text(tip);
+                }
+            }
+        });
+    });
+    changed
+}
+
 /// Canonical execution state of a workflow step, stage, or specialist task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StepState {

@@ -129,6 +129,8 @@ pub enum Action {
     ConnectModel,
     /// Open Sparksmith account sign-in (enables Sparksmith AI & Hub libraries).
     SignInSparksmith,
+    /// Pan/focus the canvas back to an ephemeral spatial snapshot's captured spot.
+    JumpToSnapshot(sparksmith_assist::chat_snapshot::SnapshotTarget),
     /// What the person did on the question card `card`.
     Question {
         card: String,
@@ -329,6 +331,9 @@ pub struct Assistant {
     pub composer: String,
     /// The files the message being written carries, as chips.
     pub files: Vec<std::path::PathBuf>,
+    /// Ephemeral spatial spot snapshots queued for the next chat turn (session-only;
+    /// cleared on send and never written into `.sparksmith`).
+    pub snapshots: Vec<sparksmith_assist::chat_snapshot::ChatSnapshotAttachment>,
     /// The `@` list's highlighted row, and its candidates while it shows.
     mention: usize,
     mention_search: mentions::search::Search,
@@ -433,6 +438,7 @@ impl Default for Assistant {
             dock: Dock::Right,
             composer: String::new(),
             files: Vec::new(),
+            snapshots: Vec::new(),
             mention: 0,
             mention_search: mentions::search::Search::default(),
             conversation: {
@@ -568,6 +574,7 @@ impl Assistant {
     /// the old conversation's, its session and calls still waiting included.
     pub fn document_opened(&mut self) {
         self.stop();
+        crate::spot_tool::clear_overlay();
         let old = std::mem::take(self);
         *self = Self {
             open: old.open,
@@ -591,6 +598,7 @@ impl Assistant {
     /// provider/balance state, privacy policy, and Guided/Full auto preference.
     pub fn new_chat(&mut self) {
         self.stop();
+        crate::spot_tool::clear_overlay();
         let old = std::mem::take(self);
         let mut next = Self {
             open: old.open,
@@ -1557,7 +1565,8 @@ impl Assistant {
                     text,
                     context,
                     attachments,
-                } => you(ui, text, context, attachments),
+                    snapshots,
+                } => you(ui, text, context, attachments, snapshots, actions),
                 Item::Reply(text) => markdown(ui, text),
                 Item::Reasoning(text) => {
                     let first = text.lines().next().unwrap_or_default();
@@ -2250,9 +2259,10 @@ impl Assistant {
         // While a question card waits, a message answers it.
         let answering = self.asking.is_some();
         let has_text = !self.composer.trim().is_empty();
+        let has_snapshots = !self.snapshots.is_empty();
         let can_steer = busy && !answering && !stopping && has_text && can_pause_resume;
         let can_send = (!busy || answering)
-            && has_text
+            && (has_text || has_snapshots)
             && !matches!(self.conversation.state, State::NotSetUp(_));
         // While the `/` menu shows, Enter is its own (the `@` list took
         // its keys already).
@@ -2267,6 +2277,31 @@ impl Assistant {
                 actions.push(Action::Steer);
             } else if can_send {
                 actions.push(Action::Send);
+            }
+        }
+        if !self.snapshots.is_empty() {
+            let mut removed = None;
+            ui.horizontal_wrapped(|ui| {
+                for (index, snap) in self.snapshots.iter().enumerate() {
+                    let ev = chat_cards::snapshot_chip(
+                        ui,
+                        snap.id,
+                        &snap.query_summary,
+                        None,
+                        true,
+                        &snap.structured_context(),
+                    );
+                    if ev.clicked {
+                        actions.push(Action::JumpToSnapshot(snap.target.clone()));
+                    }
+                    if ev.removed {
+                        removed = Some(index);
+                    }
+                }
+            });
+            if let Some(index) = removed {
+                self.snapshots.remove(index);
+                crate::spot_tool::sync_queued_markers(&self.snapshots);
             }
         }
         if !self.files.is_empty() {
@@ -3168,11 +3203,35 @@ pub(crate) fn detail(ui: &mut Ui, text: &str) {
 }
 
 /// The person's message: the context line, attachment chips and the text.
-fn you(ui: &mut Ui, text: &str, context: &str, attachments: &[String]) {
+fn you(
+    ui: &mut Ui,
+    text: &str,
+    context: &str,
+    attachments: &[String],
+    snapshots: &[sparksmith_assist::chat_snapshot::ChatSnapshotAttachment],
+    actions: &mut Vec<Action>,
+) {
     let t = Tokens::get();
     let _ = chat_cards::card_frame(ui, CardVariant::Decision, |ui| {
         if !context.is_empty() {
             kit::note(ui, context);
+        }
+        if !snapshots.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for snap in snapshots {
+                    let ev = chat_cards::snapshot_chip(
+                        ui,
+                        snap.id,
+                        &snap.query_summary,
+                        None,
+                        false,
+                        "Click to jump back to this spot",
+                    );
+                    if ev.clicked {
+                        actions.push(Action::JumpToSnapshot(snap.target.clone()));
+                    }
+                }
+            });
         }
         if !attachments.is_empty() {
             ui.horizontal_wrapped(|ui| {
