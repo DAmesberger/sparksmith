@@ -2112,11 +2112,13 @@ impl App {
             .unwrap_or_else(|| multi.name.clone());
         let board_count = multi.board_entries.len();
         let context = self.engine.context().cloned();
+        let dk_estimates = self.engine.project().stackup.dk_estimates.0.clone();
         let (ws, mut active_engine) = match workspace::ProjectWorkspace::from_multi_board(
             multi,
             active_board_id.as_deref(),
             recovered,
             context,
+            &dk_estimates,
         ) {
             Ok(pair) => pair,
             Err(error) => {

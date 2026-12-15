@@ -260,6 +260,7 @@ impl ProjectWorkspace {
         preferred_active: Option<&str>,
         recovered: bool,
         context: Option<Arc<sparksmith_core::library::standards::Context>>,
+        dk_estimates: &sparksmith_core::model::GlassDk,
     ) -> sparksmith_core::Result<(Self, Engine)> {
         let active_id = preferred_active
             .filter(|id| multi.boards.contains_key(*id))
@@ -274,7 +275,7 @@ impl ProjectWorkspace {
             let Some(file) = multi.boards.get(&entry.id).cloned() else {
                 continue;
             };
-            let mut engine = Engine::from_file(file)?;
+            let mut engine = Engine::from_file_with(file, dk_estimates)?;
             if let Some(ctx) = context.as_ref() {
                 engine.set_context(Arc::clone(ctx));
             }
@@ -583,7 +584,8 @@ impl ProjectWorkspace {
         copy_file.drafts = active_engine.drafts().clone();
         copy_file.project.next_definition_id = self.max_definition_id(active_engine);
 
-        let mut dup_engine = Engine::from_file(copy_file)
+        let dk = &active_engine.project().stackup.dk_estimates.0;
+        let mut dup_engine = Engine::from_file_with(copy_file, dk)
             .map_err(|e| format!("Could not duplicate board '{source_id}': {e}"))?;
         if let Some(ctx) = active_engine.context() {
             dup_engine.set_context(Arc::clone(ctx));
@@ -1346,7 +1348,8 @@ fn build_blank_sibling_engine(active_engine: &Engine, board_name: &str) -> Resul
     file.project.stackup = src.stackup.clone();
     file.drafts = active_engine.drafts().clone();
 
-    let mut built = Engine::from_file(file)
+    let dk = &src.stackup.dk_estimates.0;
+    let mut built = Engine::from_file_with(file, dk)
         .map_err(|e| format!("Could not initialize board '{board_name}': {e}"))?;
     if let Some(ctx) = active_engine.context() {
         built.set_context(Arc::clone(ctx));

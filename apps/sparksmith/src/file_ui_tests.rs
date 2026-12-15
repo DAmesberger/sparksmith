@@ -1373,11 +1373,13 @@ fn multiboard_desktop_save_folder_share_and_recovery_preserve_sibling_boards() -
     else {
         return Err("expected ReplaceMultiBoard effect on open".into());
     };
+    let dk_estimates = h.engine.project().stackup.dk_estimates.0.clone();
     let (ws, next_engine) = crate::app::workspace::ProjectWorkspace::from_multi_board(
         *multi,
         active_board_id.as_deref(),
         recovered,
         h.engine.context().cloned(),
+        &dk_estimates,
     )?;
     h.engine = next_engine;
     h.workspace = Some(ws);
