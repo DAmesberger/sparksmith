@@ -273,8 +273,9 @@ pub fn widths(width: f32) -> [f32; 7] {
 }
 
 /// One cell's text on one line, cut with "…" and then shown in full on
-/// hover (`kit::text`).
-fn paint_cell(ui: &Ui, rect: Rect, text: &str, font: FontId, ink: Color32) {
+/// hover (`kit::text`), or with an explicit `tip` (never attaching two hover
+/// responses over the same rect).
+fn paint_cell_tip(ui: &Ui, rect: Rect, text: &str, font: FontId, ink: Color32, tip: Option<&str>) {
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let galley = crate::kit::text::one_line(ui, text, font, ink, rect.width());
     let cut = galley.elided;
@@ -283,15 +284,22 @@ fn paint_cell(ui: &Ui, rect: Rect, text: &str, font: FontId, ink: Color32) {
         galley,
         ink,
     );
-    if cut {
+    let hover = tip.or_else(|| cut.then_some(text));
+    if let Some(hover) = hover {
         let id = ui.scope_id().with((
             "pin-cell",
             text,
             rect.left().to_bits(),
             rect.top().to_bits(),
         ));
-        ui.interact(rect, id, Sense::hover()).on_hover_text(text);
+        ui.interact(rect, id, Sense::hover()).on_hover_text(hover);
     }
+}
+
+/// One cell's text on one line, cut with "…" and then shown in full on
+/// hover (`kit::text`).
+fn paint_cell(ui: &Ui, rect: Rect, text: &str, font: FontId, ink: Color32) {
+    paint_cell_tip(ui, rect, text, font, ink, None);
 }
 
 /// The pin table over `rows` (indices into the terminals), with a header
@@ -389,20 +397,43 @@ fn row(
         t.form_dim,
     );
     paint_cell(ui, cell(1), &terminal.name, font.clone(), t.form_ink);
-    paint_cell(ui, cell(2), &type_text(terminal), font.clone(), t.form_dim);
+    let type_ink = if matches!(terminal.class, TerminalClass::Reserved) {
+        t.warning
+    } else {
+        t.form_dim
+    };
+    paint_cell(ui, cell(2), &type_text(terminal), font.clone(), type_ink);
     paint_cell(ui, cell(3), &gpio_text(terminal), font.clone(), t.form_dim);
     let pad_text = pads
         .get(&terminal.id)
         .filter(|p| !p.is_empty())
         .map_or_else(|| "—".to_owned(), |p| p.join(", "));
     paint_cell(ui, cell(5), &pad_text, font.clone(), t.form_dim);
-    let source = terminal
+    let source_span = terminal
         .functions()
-        .and_then(|f| f.functions.iter().find_map(|f| f.source.as_ref()))
-        .and_then(|s| s.page)
-        .map_or_else(String::new, |page| format!("p.{page}"));
+        .and_then(|f| f.functions.iter().find_map(|f| f.source.as_ref()));
+    let source = source_span
+        .and_then(|s| {
+            s.page
+                .map(|page| format!("p.{page}"))
+                .or_else(|| s.table.clone())
+        })
+        .unwrap_or_default();
     let src = cell(6);
-    paint_cell(ui, src, &source, font.clone(), t.form_dim);
+    let src_tip = source_span.map(|span| {
+        format!(
+            "Datasheet source: {}",
+            super::pin_metadata::format_source_span(span)
+        )
+    });
+    paint_cell_tip(
+        ui,
+        src,
+        &source,
+        font.clone(),
+        t.form_dim,
+        src_tip.as_deref(),
+    );
     if let Some(review) = component.review.as_deref() {
         let ink = if review.uncertain.contains(&terminal.id) {
             Some(t.warning)
@@ -528,10 +559,23 @@ fn chip_tip(component: &ComponentDefinition, function: &Function, default: bool)
     let mut parts = vec![format!(
         "{} · {}",
         function.label,
-        super::sentence(function.direction.label())
+        kind_text(function.direction, function.signal)
     )];
+    if function.drive != Drive::None {
+        parts.push(super::pin_metadata::drive_label(function.drive).to_owned());
+    }
     if let Some((peripheral, role)) = peripheral_of(component, function) {
         parts.push(format!("{peripheral} {role}"));
+    }
+    if let Some(summary) = function
+        .electrical
+        .as_ref()
+        .and_then(super::pin_metadata::electrical_summary)
+    {
+        parts.push(summary);
+    }
+    if let Some(source) = function.source.as_ref() {
+        parts.push(super::pin_metadata::format_source_span(source));
     }
     if default {
         parts.push("design default".into());

@@ -630,3 +630,223 @@ fn read_picture_enforces_png_dimension_limits() -> Fallible {
     );
     Ok(())
 }
+
+/// Locked Partmaker `part.publish` contract:
+/// (a) Clean `part.publish` (`keep.evidence` empty, `publish.evidence` has
+///     `Source::Check` summary + `library.review_check` accepted) renders NO
+///     warning callout and shows `"Review accepted"` + `Recommended` on `publish`.
+/// (b) Warning `part.publish` (`keep.evidence` has `footprint.mask_web` and
+///     `pin.electrical_conflict`, `publish.evidence` has `Source::Check` summary)
+///     renders ONLY the `keep` warnings (with codes, locations, and quotes)
+///     inside a high-contrast warning callout, marks `keep` as `Recommended`,
+///     styles `publish` with caution, and never clips across narrow and wide
+///     columns in both Dark and Light themes.
+#[test]
+fn part_publish_decide_card_clean_and_warning_contract_in_both_themes() -> Fallible {
+    use crate::kit::text::tests::{Screen, painted};
+
+    let engine = sparksmith_core::Engine::default();
+
+    // (a) Clean part.publish: keep.evidence is empty; publish.evidence carries Source::Check summary.
+    let clean_decision: Decision = serde_json::from_value(json!({
+        "id": "part/publish",
+        "kind": "part.publish",
+        "question": "Publish EXR-8SOIC by Exemplar Devices to the project's library?",
+        "candidates": [
+            {
+                "value": "publish",
+                "title": "Ready to publish 5 new component revisions",
+                "evidence": [
+                    {
+                        "source": "check",
+                        "reference": "component.check",
+                        "page": 0,
+                        "location": "the publish set",
+                        "quote": "publishable: 5 new revisions — component r1, symbol r1, package r1, footprint r1, part r1"
+                    },
+                    {
+                        "source": "check",
+                        "reference": "library.review_check",
+                        "page": 0,
+                        "location": "",
+                        "quote": "accepted"
+                    }
+                ]
+            },
+            {
+                "value": "keep",
+                "title": "Keep as drafts, unpublished",
+                "evidence": []
+            }
+        ],
+        "status": "person"
+    }))?;
+    let mut clean_block = RunBlock::new("Part design");
+    clean_block.apply(&row(
+        1,
+        Event::Resume,
+        vec![Request::Decide {
+            id: 8,
+            decision: clean_decision,
+            recommended: "publish".into(),
+        }],
+    ));
+    clean_block.set_waiting(&[8]);
+    let clean_gate = clean_block
+        .waiting_publish()
+        .ok_or("clean waiting publish gate missing")?;
+    assert_eq!(clean_gate.recommended, "publish");
+    assert!(
+        clean_gate.warnings.is_empty(),
+        "clean part.publish with empty keep.evidence must produce zero warnings: {:?}",
+        clean_gate.warnings
+    );
+
+    let mut clean_blocks = RunBlocks::default();
+    let clean_key = clean_blocks.add(clean_block);
+    let screen = Screen::new(egui::vec2(360.0, 700.0));
+    let out = screen.run(vec![], |ui| {
+        clean_blocks.show_key(ui, clean_key, &engine);
+    });
+    let clean_texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
+    assert!(
+        !clean_texts
+            .iter()
+            .any(|t| t.contains("Unresolved review warnings")),
+        "clean part.publish must NOT render a warning callout: {clean_texts:?}"
+    );
+    assert!(
+        clean_texts.iter().any(|t| t.contains("Review accepted")),
+        "clean part.publish must show Review accepted: {clean_texts:?}"
+    );
+    assert!(
+        clean_texts.iter().any(|t| t.contains("Recommended")),
+        "clean part.publish must mark publish as Recommended: {clean_texts:?}"
+    );
+
+    // (b) Warning part.publish: keep.evidence has ONLY warnings; publish.evidence has Source::Check summary.
+    let warn_decision: Decision = serde_json::from_value(json!({
+        "id": "part/publish",
+        "kind": "part.publish",
+        "question": "Publish EXR-16QFN by Exemplar Devices to the project's library?",
+        "candidates": [
+            {
+                "value": "publish",
+                "title": "Publish with warnings",
+                "evidence": [
+                    {
+                        "source": "check",
+                        "reference": "component.check",
+                        "page": 0,
+                        "location": "the publish set",
+                        "quote": "publishable: 5 new revisions — component r1, symbol r1, package r1, footprint r1, part r1"
+                    },
+                    {
+                        "source": "check",
+                        "reference": "library.review_check",
+                        "page": 0,
+                        "location": "",
+                        "quote": "accepted"
+                    }
+                ]
+            },
+            {
+                "value": "keep",
+                "title": "Keep drafts for review",
+                "evidence": [
+                    {
+                        "source": "check",
+                        "reference": "footprint.mask_web",
+                        "page": 0,
+                        "location": "draft 26 (14 occurrences)",
+                        "quote": "solder mask web between pads 3 and 4 is 0.06 mm"
+                    },
+                    {
+                        "source": "rule",
+                        "reference": "pin.electrical_conflict",
+                        "page": 0,
+                        "location": "pin 7",
+                        "quote": "open-drain output paired with push-pull driver on net SDA"
+                    }
+                ]
+            }
+        ],
+        "status": "person"
+    }))?;
+
+    let mut warn_block = RunBlock::new("Part design");
+    warn_block.apply(&row(
+        1,
+        Event::Resume,
+        vec![Request::Decide {
+            id: 9,
+            decision: warn_decision,
+            recommended: "keep".into(),
+        }],
+    ));
+    warn_block.set_waiting(&[9]);
+
+    let gate = warn_block
+        .waiting_publish()
+        .ok_or("waiting publish gate missing")?;
+    assert_eq!(gate.recommended, "keep");
+    assert_eq!(
+        gate.warnings,
+        vec![
+            "footprint.mask_web \u{00b7} draft 26 (14 occurrences) \u{2014} solder mask web between pads 3 and 4 is 0.06 mm".to_owned(),
+            "pin.electrical_conflict \u{00b7} pin 7 \u{2014} open-drain output paired with push-pull driver on net SDA".to_owned(),
+        ],
+        "warning part.publish must extract ONLY keep.evidence preserving code, location, and quote"
+    );
+
+    let mut blocks = RunBlocks::default();
+    let key = blocks.add(warn_block);
+
+    // Verify both Dark and Light themes at narrow (1280x800 column = 320px)
+    // and desktop (1920x1080 column = 440px) widths with zero clipping.
+    for dark in [false, true] {
+        sparksmith_ui::theme::set_dark(dark);
+        for width in [320.0_f32, 440.0_f32] {
+            let screen = Screen::new(egui::vec2(width, 900.0));
+            let out = screen.run(vec![], |ui| {
+                blocks.show_key(ui, key, &engine);
+            });
+            let items = painted(&out);
+            let texts: Vec<String> = items.iter().map(|(t, ..)| t.clone()).collect();
+            for expected in [
+                "Unresolved review warnings",
+                "footprint.mask_web",
+                "draft 26 (14 occurrences)",
+                "solder mask web between pads 3 and 4 is 0.06 mm",
+                "pin.electrical_conflict",
+                "pin 7",
+                "open-drain output paired with push-pull driver on net SDA",
+                "Keep drafts for review",
+                "Recommended",
+                "Publishes with warnings",
+                "Review & Publish…",
+                "Choose",
+            ] {
+                assert!(
+                    texts.iter().any(|t| t.contains(expected)),
+                    "dark={dark} width={width}: missing {expected:?} in {texts:?}"
+                );
+            }
+            // No misleading green "Review accepted" badge when warnings exist.
+            assert!(
+                !texts.iter().any(|t| t.contains("Review accepted")),
+                "dark={dark} width={width}: must not show Review accepted alongside warnings"
+            );
+            // Zero horizontal clipping past the column right edge.
+            for (text, rect, ..) in &items {
+                assert!(
+                    rect.right() <= width + 1.0,
+                    "dark={dark} width={width}: clipped text {text:?} right={} > {width}",
+                    rect.right()
+                );
+            }
+        }
+    }
+    sparksmith_ui::theme::set_dark(false);
+    Ok(())
+}

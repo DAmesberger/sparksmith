@@ -9,11 +9,11 @@
 //! `library.pinout_preview` and applies with `library.pinout_apply`, the
 //! commands agents use. Confirming an imported row removes it from the
 //! component's import review (founder decision F8).
+use super::pin_metadata;
 use super::pins_table::{self, Filter, Lit, PasteFlow, PinsTable, TableEvent};
 use super::rules_editor::{self, RulesEditor, RulesEvent};
 use super::symbol_card::{
-    CLASS_CHOICES, ClassChoice, DIRECTIONS, DRIVES, SIGNALS, add_function, allocate_local,
-    set_class,
+    CLASS_CHOICES, ClassChoice, DIRECTIONS, SIGNALS, add_function, allocate_local, set_class,
 };
 use super::{PartEditor, sentence};
 use crate::kit::{self, severity::Level};
@@ -291,7 +291,7 @@ pub fn move_function(
 /// A text row whose value is stored only when `problem` finds none:
 /// invalid text stays in the field, marked, until fixed or Esc. Returns
 /// the new valid text when it differs from `current`.
-fn checked_row(
+pub(super) fn checked_row(
     ui: &mut Ui,
     label: &str,
     current: &str,
@@ -878,26 +878,46 @@ impl PartEditor {
     fn terminal_props(&mut self, ui: &mut Ui, terminal: TerminalId) {
         let mut refused = None;
         let mut confirm = false;
+        let editable = ui.is_enabled();
         let Some(set) = self.draft.as_mut() else {
             return;
         };
         let component = &mut set.component;
+        let control_pins = component.terminal_labels();
+        let terminal_source = component
+            .terminal(terminal)
+            .and_then(pin_metadata::terminal_source_summary);
         let review = component.review.as_deref().cloned().unwrap_or_default();
         kit::section(ui, "pins-terminal", "Terminal", true, None, |ui| {
             if let Some(t) = component.terminals.iter_mut().find(|t| t.id == terminal) {
-                kit::text_row(ui, "Name", &mut t.name)
-                    .on_hover_text("The terminal's name, shown at the pin");
+                if editable {
+                    kit::text_row(ui, "Name", &mut t.name)
+                        .on_hover_text("The terminal's name, shown at the pin");
+                } else {
+                    kit::value_row(ui, "Name", &t.name);
+                }
             }
             if let Some(mut class) = component.terminal(terminal).map(ClassChoice::of) {
-                let options: Vec<_> = CLASS_CHOICES
-                    .iter()
-                    .map(|(c, label)| (*c, (*label).to_owned()))
-                    .collect();
-                if kit::choice_row(ui, "Class", &mut class, &options)
-                    && let Err(message) = set_class(component, terminal, class)
-                {
-                    refused = Some(message);
+                if editable {
+                    let options: Vec<_> = CLASS_CHOICES
+                        .iter()
+                        .map(|(c, label)| (*c, (*label).to_owned()))
+                        .collect();
+                    if kit::choice_row(ui, "Class", &mut class, &options)
+                        && let Err(message) = set_class(component, terminal, class)
+                    {
+                        refused = Some(message);
+                    }
+                } else {
+                    let label = CLASS_CHOICES
+                        .iter()
+                        .find(|(c, _)| *c == class)
+                        .map_or("Electrical", |(_, l)| *l);
+                    kit::value_row(ui, "Class", label);
                 }
+            }
+            if let Some(t) = component.terminal(terminal) {
+                pin_metadata::class_audit_row(ui, t);
             }
             let Some(functions) = component
                 .terminals
@@ -910,6 +930,12 @@ impl PartEditor {
             else {
                 return;
             };
+            if let [only] = functions.functions.as_mut_slice() {
+                pin_metadata::direction_signal_drive_rows(ui, only, &control_pins, editable);
+                pin_metadata::source_span_rows(ui, &mut only.source, editable);
+            } else if let Some(source) = terminal_source.as_deref() {
+                kit::value_row(ui, "Source", source);
+            }
             if !has_gpio(functions) {
                 kit::hint(
                     ui,
@@ -918,31 +944,35 @@ impl PartEditor {
                 );
                 return;
             }
-            let port = functions
-                .gpio
-                .as_ref()
-                .map_or("", |g| g.port.as_str())
-                .to_owned();
-            let port_problem = |text: &str| {
-                (text.trim().len() > MAX_GPIO_PORT)
-                    .then(|| format!("A GPIO port has at most {MAX_GPIO_PORT} bytes"))
-            };
-            if let Some(port) = checked_row(ui, "GPIO port", &port, "A, P0", port_problem) {
-                let port = port.trim().to_owned();
-                functions.gpio = if port.is_empty() {
-                    None
-                } else {
-                    Some(GpioRef {
-                        port,
-                        index: functions.gpio.as_ref().map_or(0, |g| g.index),
-                    })
+            if editable {
+                let port = functions
+                    .gpio
+                    .as_ref()
+                    .map_or("", |g| g.port.as_str())
+                    .to_owned();
+                let port_problem = |text: &str| {
+                    (text.trim().len() > MAX_GPIO_PORT)
+                        .then(|| format!("A GPIO port has at most {MAX_GPIO_PORT} bytes"))
                 };
-            }
-            if let Some(gpio) = functions.gpio.as_mut() {
-                let mut index = f64::from(gpio.index);
-                if kit::number_row(ui, "GPIO index", &mut index, "", 0.0..=65535.0) {
-                    gpio.index = index.round().clamp(0.0, 65535.0) as u16;
+                if let Some(port) = checked_row(ui, "GPIO port", &port, "A, P0", port_problem) {
+                    let port = port.trim().to_owned();
+                    functions.gpio = if port.is_empty() {
+                        None
+                    } else {
+                        Some(GpioRef {
+                            port,
+                            index: functions.gpio.as_ref().map_or(0, |g| g.index),
+                        })
+                    };
                 }
+                if let Some(gpio) = functions.gpio.as_mut() {
+                    let mut index = f64::from(gpio.index);
+                    if kit::number_row(ui, "GPIO index", &mut index, "", 0.0..=65535.0) {
+                        gpio.index = index.round().clamp(0.0, 65535.0) as u16;
+                    }
+                }
+            } else if let Some(gpio) = functions.gpio.as_ref() {
+                kit::value_row(ui, "GPIO", &format!("{}·{}", gpio.port, gpio.index));
             }
             kit::hint(
                 ui,
@@ -950,6 +980,27 @@ impl PartEditor {
                 "The GPIO identity is stated here, never read from the name",
             );
         });
+        if let Some(sparksmith_core::library::TerminalClass::Electrical(functions)) = component
+            .terminals
+            .iter_mut()
+            .find(|t| t.id == terminal)
+            .map(|t| &mut t.class)
+            && let [only] = functions.functions.as_mut_slice()
+        {
+            let has_ratings = only.electrical.as_ref().is_some_and(|e| !e.is_empty());
+            if editable || has_ratings {
+                kit::section(
+                    ui,
+                    "pins-terminal-electrical",
+                    "Electrical ratings",
+                    has_ratings,
+                    None,
+                    |ui| {
+                        pin_metadata::electrical_ratings_rows(ui, only, editable);
+                    },
+                );
+            }
+        }
         if let Some(functions) = component
             .terminals
             .iter_mut()
@@ -990,10 +1041,12 @@ impl PartEditor {
 
     fn function_props(&mut self, ui: &mut Ui, terminal: TerminalId, function: FunctionId) {
         let mut action = None;
+        let editable = ui.is_enabled();
         let Some(set) = self.draft.as_mut() else {
             return;
         };
         let component = &mut set.component;
+        let control_pins = component.terminal_labels();
         let roles: Vec<(Option<ResourceRole>, String)> = std::iter::once((None, "None".to_owned()))
             .chain(component.resources.iter().flat_map(|r| {
                 r.roles.iter().map(move |role| {
@@ -1023,74 +1076,90 @@ impl PartEditor {
         let Some(f) = table.functions.iter_mut().find(|f| f.id == function) else {
             return;
         };
-        let directions: Vec<_> = DIRECTIONS
-            .iter()
-            .map(|d| (*d, sentence(d.label())))
-            .collect();
-        let signals: Vec<_> = SIGNALS.iter().map(|(s, l)| (*s, (*l).to_owned())).collect();
-        let drives: Vec<_> = DRIVES.iter().map(|(d, l)| (*d, (*l).to_owned())).collect();
         kit::section(ui, "pins-function", "Function", true, None, |ui| {
-            kit::text_row(ui, "Label", &mut f.label)
-                .on_hover_text("Function label, unique on this terminal");
-            kit::choice_row(ui, "Direction", &mut f.direction, &directions);
-            kit::choice_row(ui, "Signal", &mut f.signal, &signals);
-            kit::choice_row(ui, "Drive", &mut f.drive, &drives);
-            kit::choice_row(ui, "Peripheral", &mut f.resource_role, &roles);
-            let mux = f.mux.as_ref().map_or("", |m| m.0.as_str()).to_owned();
-            if let Some(mux) = checked_row(
-                ui,
-                "Mux code",
-                &mux,
-                "AF7, ALT2",
-                byte_limit(MAX_MUX_CODE, "A mux code"),
-            ) {
-                let mux = mux.trim().to_owned();
-                f.mux = (!mux.is_empty()).then_some(MuxCode(mux));
+            if editable {
+                kit::text_row(ui, "Label", &mut f.label)
+                    .on_hover_text("Function label, unique on this terminal");
+            } else {
+                kit::value_row(ui, "Label", &f.label);
             }
-            let table = f.mux_table.clone().unwrap_or_default();
-            if let Some(table) = checked_row(
-                ui,
-                "Mux table",
-                &table,
-                "LP IO MUX",
-                byte_limit(MAX_MUX_TABLE, "A mux table name"),
-            ) {
-                let table = table.trim().to_owned();
-                f.mux_table = (!table.is_empty()).then_some(table);
-            }
-            if let Some(source) = &f.source {
-                let text = match (source.page, &source.table) {
-                    (Some(page), Some(table)) => format!("p. {page} · {table}"),
-                    (Some(page), None) => format!("p. {page}"),
-                    (None, Some(table)) => table.clone(),
-                    (None, None) => "Imported".into(),
-                };
-                kit::value_row(ui, "Source", &text);
-            }
-            if count > 1 && kit::check_row(ui, "Design default", &mut default) {
-                action = Some(FunctionAction::Default(default));
-            }
-            kit::actions(ui, |ui| {
-                if ui_kit::button(ui, "Remove", Button::Enabled(count > 1))
-                    .on_hover_text("A terminal keeps at least one function")
-                    .clicked()
-                {
-                    action = Some(FunctionAction::Remove);
+            pin_metadata::direction_signal_drive_rows(ui, f, &control_pins, editable);
+            if editable {
+                kit::choice_row(ui, "Peripheral", &mut f.resource_role, &roles);
+                let mux = f.mux.as_ref().map_or("", |m| m.0.as_str()).to_owned();
+                if let Some(mux) = checked_row(
+                    ui,
+                    "Mux code",
+                    &mux,
+                    "AF7, ALT2",
+                    byte_limit(MAX_MUX_CODE, "A mux code"),
+                ) {
+                    let mux = mux.trim().to_owned();
+                    f.mux = (!mux.is_empty()).then_some(MuxCode(mux));
                 }
-                if ui_kit::button(ui, "Later", Button::Enabled(count > 1))
-                    .on_hover_text("Move the chip one place right")
-                    .clicked()
-                {
-                    action = Some(FunctionAction::Move(true));
+                let table_name = f.mux_table.clone().unwrap_or_default();
+                if let Some(table_name) = checked_row(
+                    ui,
+                    "Mux table",
+                    &table_name,
+                    "LP IO MUX",
+                    byte_limit(MAX_MUX_TABLE, "A mux table name"),
+                ) {
+                    let table_name = table_name.trim().to_owned();
+                    f.mux_table = (!table_name.is_empty()).then_some(table_name);
                 }
-                if ui_kit::button(ui, "Earlier", Button::Enabled(count > 1))
-                    .on_hover_text("Move the chip one place left")
-                    .clicked()
-                {
-                    action = Some(FunctionAction::Move(false));
+            } else {
+                let role_label = roles
+                    .iter()
+                    .find(|(r, _)| *r == f.resource_role)
+                    .map_or("None", |(_, l)| l.as_str());
+                kit::value_row(ui, "Peripheral", role_label);
+                if let Some(mux) = f.mux.as_ref() {
+                    kit::value_row(ui, "Mux code", &mux.0);
                 }
-            });
+                if let Some(table_name) = f.mux_table.as_deref() {
+                    kit::value_row(ui, "Mux table", table_name);
+                }
+            }
+            pin_metadata::source_span_rows(ui, &mut f.source, editable);
+            if editable {
+                if count > 1 && kit::check_row(ui, "Design default", &mut default) {
+                    action = Some(FunctionAction::Default(default));
+                }
+                kit::actions(ui, |ui| {
+                    if ui_kit::button(ui, "Remove", Button::Enabled(count > 1))
+                        .on_hover_text("A terminal keeps at least one function")
+                        .clicked()
+                    {
+                        action = Some(FunctionAction::Remove);
+                    }
+                    if ui_kit::button(ui, "Later", Button::Enabled(count > 1))
+                        .on_hover_text("Move the chip one place right")
+                        .clicked()
+                    {
+                        action = Some(FunctionAction::Move(true));
+                    }
+                    if ui_kit::button(ui, "Earlier", Button::Enabled(count > 1))
+                        .on_hover_text("Move the chip one place left")
+                        .clicked()
+                    {
+                        action = Some(FunctionAction::Move(false));
+                    }
+                });
+            } else if count > 1 && default {
+                kit::value_row(ui, "Design default", "Yes");
+            }
         });
+        kit::section(
+            ui,
+            "pins-electrical-ratings",
+            "Electrical ratings",
+            true,
+            None,
+            |ui| {
+                pin_metadata::electrical_ratings_rows(ui, f, editable);
+            },
+        );
         match action {
             None => {}
             Some(FunctionAction::Default(on)) => {

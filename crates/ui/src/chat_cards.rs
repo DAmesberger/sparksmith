@@ -29,6 +29,8 @@ pub struct Field<'a> {
 pub struct FooterButton<'a> {
     pub label: &'a str,
     pub primary: bool,
+    /// Secondary caution/warning styling (e.g. publishing over unresolved warnings).
+    pub caution: bool,
     pub enabled: bool,
     /// Why it is disabled, shown on hover.
     pub why_not: &'a str,
@@ -36,10 +38,14 @@ pub struct FooterButton<'a> {
 
 impl<'a> FooterButton<'a> {
     pub const fn new(label: &'a str) -> Self {
-        Self { label, primary: false, enabled: true, why_not: "" }
+        Self { label, primary: false, caution: false, enabled: true, why_not: "" }
     }
     pub const fn primary(label: &'a str) -> Self {
-        Self { label, primary: true, enabled: true, why_not: "" }
+        Self { label, primary: true, caution: false, enabled: true, why_not: "" }
+    }
+    /// Secondary caution action styled with an outlined warning/danger border rather than primary fill.
+    pub const fn caution(label: &'a str) -> Self {
+        Self { label, primary: false, caution: true, enabled: true, why_not: "" }
     }
     /// Disabled, saying why on hover, when `why_not` is not empty.
     pub const fn unless(mut self, why_not: &'a str) -> Self {
@@ -337,6 +343,61 @@ pub fn line(ui: &mut Ui, line: &str) -> Response {
     ui.add(egui::Label::new(RichText::new(line).size(t.font_label).color(t.form_ink)).wrap())
 }
 
+/// Resolved theme colours for a high-contrast [`warning_callout`] box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarningCalloutStyle {
+    pub fill: Color32,
+    pub border: Color32,
+    pub heading_ink: Color32,
+    pub body_ink: Color32,
+}
+
+impl WarningCalloutStyle {
+    /// Resolve WCAG-AA high-contrast warning callout colours from `t`
+    /// (Dark & Light theme aware, >= 4.5:1 for both heading and body text).
+    pub fn from_tokens(t: &Tokens) -> Self {
+        let fill = ensure_chip_fill(t.warning, t.pref_note_fill, t.input_fill());
+        let body_ink = if crate::tokens::contrast_ratio(t.form_ink, fill) >= 4.5 { t.form_ink } else { t.warning };
+        Self { fill, border: t.warning, heading_ink: t.warning, body_ink }
+    }
+}
+
+/// High-contrast warning callout box for unresolved review findings in chat cards.
+///
+/// Renders `heading` in semibold warning ink and every item in wrapped full-contrast
+/// body text so findings are never buried in dim helper text or clipped in narrow columns.
+pub fn warning_callout(ui: &mut Ui, heading: &str, items: &[String]) -> egui::InnerResponse<()> {
+    let t = Tokens::get();
+    let style = WarningCalloutStyle::from_tokens(&t);
+    let pad_x = t.space_8;
+    let pad_y = t.space_6;
+    let frame = egui::Frame::NONE
+        .fill(style.fill)
+        .stroke(Stroke::new(1.5, style.border))
+        .corner_radius(t.radius_sm)
+        .inner_margin(egui::Margin::symmetric(pad_x as i8, pad_y as i8));
+    let width = dimension(ui.available_width() - 2.0 * pad_x - 3.0);
+    Container::show_backing(ui, frame, |ui| {
+        ui.set_width(width);
+        ui.set_max_width(width);
+        ui.spacing_mut().item_spacing.y = t.space_4;
+        if !heading.is_empty() {
+            ui.add(
+                egui::Label::new(RichText::new(format!("\u{26a0} {heading}")).font(type_face::semibold(t.font_label)).color(style.heading_ink))
+                    .wrap(),
+            );
+        }
+        for item in items {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let text = if items.len() > 1 { format!("\u{2022} {trimmed}") } else { trimmed.to_owned() };
+            ui.add(egui::Label::new(RichText::new(text).size(t.font_label).color(style.body_ink)).wrap());
+        }
+    })
+}
+
 /// The footer: `buttons` right-aligned, in order, the primary last. Answers the index of the one
 /// clicked.
 pub fn footer(ui: &mut Ui, buttons: &[FooterButton<'_>]) -> Option<usize> {
@@ -348,10 +409,14 @@ pub fn footer(ui: &mut Ui, buttons: &[FooterButton<'_>]) -> Option<usize> {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true), |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         for (index, b) in buttons.iter().enumerate().rev() {
-            let style = match (b.primary, b.enabled) {
-                (_, false) => Button::Enabled(false),
-                (true, true) => Button::Primary,
-                (false, true) => Button::Normal,
+            let style = if !b.enabled {
+                Button::Enabled(false)
+            } else if b.caution {
+                Button::DangerOutlined
+            } else if b.primary {
+                Button::Primary
+            } else {
+                Button::Normal
             };
             let response = button(ui, b.label, style);
             let response = if b.enabled || b.why_not.is_empty() { response } else { response.backing_on_disabled_hover_text(b.why_not) };

@@ -1353,3 +1353,214 @@ fn the_preview_lists_its_findings_and_locates_one() -> TestResult {
     assert_eq!(h.editor.located().0, "details");
     Ok(())
 }
+
+/// Pure unit checks for pin electrical rating formatting, unit parsing and
+/// `PinElectrical::within_bounds()` validation.
+#[test]
+fn pin_metadata_formats_parses_and_validates_electrical_ratings() -> TestResult {
+    use super::super::pin_metadata;
+    use sparksmith_core::functions::{PinElectrical, SourceSpan};
+
+    assert_eq!(pin_metadata::format_voltage_mv(0), "0 V");
+    assert_eq!(pin_metadata::format_voltage_mv(1800), "1.8 V");
+    assert_eq!(pin_metadata::format_voltage_mv(-300), "-300 mV");
+    assert_eq!(
+        pin_metadata::format_voltage_range(Some(1800), Some(3600)).as_deref(),
+        Some("1.8 V \u{2013} 3.6 V")
+    );
+    assert_eq!(pin_metadata::format_current_ua(20_000), "20 mA");
+    assert_eq!(pin_metadata::format_current_ua(250), "250 \u{00b5}A");
+    assert_eq!(pin_metadata::format_rate_khz(50_000), "50 MHz");
+    assert_eq!(pin_metadata::format_rate_khz(400), "400 kHz");
+    assert_eq!(pin_metadata::format_edge_ps(500), "500 ps");
+    assert_eq!(
+        pin_metadata::format_source_span(&SourceSpan {
+            page: Some(14),
+            table: Some("Table 4".into()),
+        }),
+        "p. 14 \u{00b7} Table 4"
+    );
+
+    assert_eq!(pin_metadata::parse_voltage_mv("1.8 V")?, Some(1800));
+    assert_eq!(pin_metadata::parse_voltage_mv("-300 mV")?, Some(-300));
+    assert_eq!(pin_metadata::parse_voltage_mv("")?, None);
+    assert!(pin_metadata::parse_voltage_mv("5 ohms").is_err());
+
+    assert_eq!(pin_metadata::parse_current_ua("20 mA")?, Some(20_000));
+    assert_eq!(pin_metadata::parse_current_ua("500 µA")?, Some(500));
+    assert!(pin_metadata::parse_current_ua("-5 mA").is_err());
+
+    assert_eq!(pin_metadata::parse_rate_khz("50 MHz")?, Some(50_000));
+    assert_eq!(pin_metadata::parse_rate_khz("400 kHz")?, Some(400));
+    assert!(pin_metadata::parse_rate_khz("-1 MHz").is_err());
+
+    assert_eq!(pin_metadata::parse_edge_ps("500 ps")?, Some(500));
+    assert_eq!(pin_metadata::parse_edge_ps("2.5 ns")?, Some(2500));
+    assert!(pin_metadata::parse_edge_ps("-10 ps").is_err());
+
+    assert_eq!(pin_metadata::parse_source_page("p. 14")?, Some(14));
+    assert!(pin_metadata::parse_source_page("0").is_err());
+
+    let valid = PinElectrical {
+        voltage_min_mv: Some(1800),
+        voltage_max_mv: Some(3600),
+        current_max_ua: Some(20_000),
+        max_rate_khz: Some(50_000),
+        min_edge_ps: Some(500),
+        source: Some("Table 5, p. 18".into()),
+    };
+    assert!(valid.within_bounds());
+    let inverted = PinElectrical {
+        voltage_min_mv: Some(5000),
+        voltage_max_mv: Some(3300),
+        ..PinElectrical::default()
+    };
+    assert!(!inverted.within_bounds());
+    Ok(())
+}
+
+/// Pin metadata inspector renders `Open-drain`, `Analog`, `PinElectrical`
+/// ratings, `Reserved` vs `Device NC` audit status, and `SourceSpan`
+/// datasheet page provenance cleanly in both editable and read-only modes
+/// across Dark and Light themes.
+#[test]
+fn pin_metadata_inspector_renders_drive_signal_electrical_reserved_and_source_in_both_themes()
+-> TestResult {
+    use sparksmith_core::functions::{Direction, Drive, PinElectrical, SignalKind, SourceSpan};
+    use sparksmith_core::library::{Terminal, TerminalClass};
+
+    let mut h = Harness::new()?;
+    let (sda_id, sda_fn, reserved_id, nc_id) = {
+        let set = h.editor.draft.as_mut().ok_or("no draft")?;
+        let comp = &mut set.component;
+        let first = comp.terminals.first_mut().ok_or("no terminal")?;
+        first.name = "SDA_AIN".into();
+        let first_id = first.id;
+        let fn_id = match &mut first.class {
+            TerminalClass::Electrical(tf) => {
+                let func = tf.functions.first_mut().ok_or("no function")?;
+                func.label = "I2C_SDA".into();
+                func.direction = Direction::Bidirectional;
+                func.signal = SignalKind::Analog;
+                func.drive = Drive::OpenDrain;
+                func.source = Some(SourceSpan {
+                    page: Some(14),
+                    table: Some("Table 4".into()),
+                });
+                func.electrical = Some(PinElectrical {
+                    voltage_min_mv: Some(1800),
+                    voltage_max_mv: Some(3600),
+                    current_max_ua: Some(20_000),
+                    max_rate_khz: Some(400),
+                    min_edge_ps: Some(500),
+                    source: Some("Table 5, p. 18".into()),
+                });
+                func.id
+            }
+            _ => return Err("first terminal not electrical".into()),
+        };
+        let res_local = comp.next_local;
+        comp.next_local += 1;
+        let res_id = TerminalId(res_local);
+        comp.terminals.push(Terminal {
+            id: res_id,
+            name: "RSVD_1".into(),
+            class: TerminalClass::Reserved,
+        });
+        let nc_local = comp.next_local;
+        comp.next_local += 1;
+        let nc_id = TerminalId(nc_local);
+        comp.terminals.push(Terminal {
+            id: nc_id,
+            name: "NC_2".into(),
+            class: TerminalClass::DeviceNc,
+        });
+        (first_id, fn_id, res_id, nc_id)
+    };
+
+    for dark in [false, true] {
+        sparksmith_ui::theme::set_dark(dark);
+
+        // 1. Editable Function inspector: Open-drain, Analog, PinElectrical, SourceSpan.
+        h.editor.pins.subject = Some(Subject::Function(sda_id, sda_fn));
+        let shown = h.texts();
+        for needle in [
+            "Open-drain",
+            "Analog",
+            "p. 14 \u{00b7} Table 4",
+            "ELECTRICAL RATINGS",
+            "1.8 V",
+            "3.6 V",
+            "20 mA",
+            "400 kHz",
+            "500 ps",
+            "Table 5, p. 18",
+        ] {
+            assert!(
+                shown.iter().any(|t| t.contains(needle)),
+                "dark={dark} editable function card missing {needle:?} in {shown:?}"
+            );
+        }
+
+        // 2. Read-only Function inspector (full-contrast value_row display).
+        let ro_output = crate::test_frame::run(
+            &h.ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 1400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.visuals_mut().disabled_alpha = 0.92;
+                ui.disable();
+                h.editor.pins_card(ui, &h.engine);
+            },
+        );
+        let mut ro_texts = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        for shape in &ro_output.shapes {
+            collect(&shape.shape, &mut ro_texts);
+        }
+        for needle in [
+            "Open-drain",
+            "Analog",
+            "p. 14 \u{00b7} Table 4",
+            "1.8 V \u{2013} 3.6 V",
+            "20 mA",
+            "400 kHz",
+            "500 ps",
+            "Table 5, p. 18",
+        ] {
+            assert!(
+                ro_texts.iter().any(|t| t.contains(needle)),
+                "dark={dark} read-only function card missing {needle:?} in {ro_texts:?}"
+            );
+        }
+
+        // 3. Reserved vs Device NC audit visibility on Terminal card and Pins table.
+        h.editor.pins.subject = Some(Subject::Terminal(reserved_id));
+        let res_shown = h.texts();
+        assert!(
+            res_shown.iter().any(|t| t.contains("Reserved by device")),
+            "dark={dark} Reserved audit missing in {res_shown:?}"
+        );
+        assert!(
+            res_shown.iter().any(|t| t == "Reserved"),
+            "dark={dark} Reserved class missing in {res_shown:?}"
+        );
+
+        h.editor.pins.subject = Some(Subject::Terminal(nc_id));
+        let nc_shown = h.texts();
+        assert!(
+            nc_shown.iter().any(|t| t.contains("Device NC")),
+            "dark={dark} Device NC audit missing in {nc_shown:?}"
+        );
+    }
+    sparksmith_ui::theme::set_dark(false);
+    Ok(())
+}

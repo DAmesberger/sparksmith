@@ -2,7 +2,8 @@
 //! and terminal list), the PIN card of a selected pin (electrical, then
 //! graphic) and the TERMINAL card of a terminal without a pin on the drawn
 //! unit (docs/sidebar-ia.md, "Properties card by subject").
-use super::{PartEditor, Selected, sentence};
+use super::pin_metadata;
+use super::{PartEditor, Selected};
 use crate::kit::{self, severity::Level};
 use egui::Ui;
 use sparksmith_core::functions::{
@@ -36,28 +37,7 @@ pub(super) const CLASS_CHOICES: [(ClassChoice, &str); 3] = [
     (ClassChoice::Reserved, "Reserved"),
 ];
 
-pub(super) const DIRECTIONS: [Direction; 6] = [
-    Direction::Passive,
-    Direction::Input,
-    Direction::Output,
-    Direction::Bidirectional,
-    Direction::PowerInput,
-    Direction::PowerOutput,
-];
-
-pub(super) const SIGNALS: [(SignalKind, &str); 4] = [
-    (SignalKind::Unspecified, "Unspecified"),
-    (SignalKind::Digital, "Digital"),
-    (SignalKind::Analog, "Analog"),
-    (SignalKind::Power, "Power"),
-];
-
-pub(super) const DRIVES: [(Drive, &str); 4] = [
-    (Drive::None, "None"),
-    (Drive::PushPull, "Push-pull"),
-    (Drive::OpenDrain, "Open drain"),
-    (Drive::OpenSource, "Open source"),
-];
+pub(super) use super::pin_metadata::{DIRECTIONS, SIGNALS};
 
 impl PartEditor {
     /// The Symbol tab with nothing selected: SYMBOL, with the unit being
@@ -166,28 +146,66 @@ impl PartEditor {
         id: &str,
         title: &str,
     ) -> Option<&'static str> {
+        let editable = ui.is_enabled();
         let set = self.draft.as_mut()?;
         let component = &mut set.component;
         let mut refused = None;
         let mut hand_off = false;
         kit::section(ui, id, title, true, None, |ui| {
             if let Some(t) = component.terminals.iter_mut().find(|t| t.id == terminal) {
-                kit::text_row(ui, "Name", &mut t.name)
-                    .on_hover_text("The terminal's name, shown at the pin");
-            }
-            if let Some(mut class) = component.terminal(terminal).map(ClassChoice::of) {
-                let options: Vec<_> = CLASS_CHOICES
-                    .iter()
-                    .map(|(c, label)| (*c, (*label).to_owned()))
-                    .collect();
-                if kit::choice_row(ui, "Class", &mut class, &options)
-                    && let Err(message) = set_class(component, terminal, class)
-                {
-                    refused = Some(message);
+                if editable {
+                    kit::text_row(ui, "Name", &mut t.name)
+                        .on_hover_text("The terminal's name, shown at the pin");
+                } else {
+                    kit::value_row(ui, "Name", &t.name);
                 }
             }
-            hand_off = function_summary(ui, component, terminal);
+            if let Some(mut class) = component.terminal(terminal).map(ClassChoice::of) {
+                if editable {
+                    let options: Vec<_> = CLASS_CHOICES
+                        .iter()
+                        .map(|(c, label)| (*c, (*label).to_owned()))
+                        .collect();
+                    if kit::choice_row(ui, "Class", &mut class, &options)
+                        && let Err(message) = set_class(component, terminal, class)
+                    {
+                        refused = Some(message);
+                    }
+                } else {
+                    let label = CLASS_CHOICES
+                        .iter()
+                        .find(|(c, _)| *c == class)
+                        .map_or("Electrical", |(_, l)| *l);
+                    kit::value_row(ui, "Class", label);
+                }
+            }
+            if let Some(t) = component.terminal(terminal) {
+                pin_metadata::class_audit_row(ui, t);
+            }
+            hand_off = function_summary(ui, component, terminal, editable);
         });
+        // Show electrical ratings for a single-function electrical terminal.
+        if let Some(TerminalClass::Electrical(table)) = component
+            .terminals
+            .iter_mut()
+            .find(|t| t.id == terminal)
+            .map(|t| &mut t.class)
+            && let [only] = table.functions.as_mut_slice()
+        {
+            let has_ratings = only.electrical.as_ref().is_some_and(|e| !e.is_empty());
+            if editable || has_ratings {
+                kit::section(
+                    ui,
+                    "pin-electrical-ratings",
+                    "Electrical ratings",
+                    has_ratings,
+                    None,
+                    |ui| {
+                        pin_metadata::electrical_ratings_rows(ui, only, editable);
+                    },
+                );
+            }
+        }
         if hand_off {
             self.on_tab("pins");
             self.pins.show_terminal(terminal);
@@ -261,8 +279,8 @@ fn pin_summary(terminal: &Terminal) -> String {
             [only] => only.label.clone(),
             many => format!("{} functions", many.len()),
         },
-        TerminalClass::DeviceNc => "device NC".into(),
-        TerminalClass::Reserved => "reserved".into(),
+        TerminalClass::DeviceNc => "Device NC".into(),
+        TerminalClass::Reserved => "Reserved".into(),
     }
 }
 
@@ -347,7 +365,16 @@ pub(super) fn add_function(
 /// function's direction, signal and drive inline, then the function count
 /// with "Edit in Pins tab", where chips, peripherals and rules are edited
 /// (slice C5's terminal card hand-off). Returns whether it was clicked.
-fn function_summary(ui: &mut Ui, component: &mut ComponentDefinition, id: TerminalId) -> bool {
+fn function_summary(
+    ui: &mut Ui,
+    component: &mut ComponentDefinition,
+    id: TerminalId,
+    editable: bool,
+) -> bool {
+    let control_pins = component.terminal_labels();
+    let terminal_source = component
+        .terminal(id)
+        .and_then(pin_metadata::terminal_source_summary);
     let Some(TerminalClass::Electrical(table)) = component
         .terminals
         .iter_mut()
@@ -357,21 +384,18 @@ fn function_summary(ui: &mut Ui, component: &mut ComponentDefinition, id: Termin
         return false;
     };
     if let [only] = table.functions.as_mut_slice() {
-        let directions: Vec<_> = DIRECTIONS
-            .iter()
-            .map(|d| (*d, sentence(d.label())))
-            .collect();
-        let signals: Vec<_> = SIGNALS.iter().map(|(s, l)| (*s, (*l).to_owned())).collect();
-        let drives: Vec<_> = DRIVES.iter().map(|(d, l)| (*d, (*l).to_owned())).collect();
-        kit::choice_row(ui, "Direction", &mut only.direction, &directions);
-        kit::choice_row(ui, "Signal", &mut only.signal, &signals);
-        kit::choice_row(ui, "Drive", &mut only.drive, &drives);
+        pin_metadata::direction_signal_drive_rows(ui, only, &control_pins, editable);
+        if let Some(source) = &only.source {
+            kit::value_row(ui, "Source", &pin_metadata::format_source_span(source));
+        }
+    } else if let Some(source) = terminal_source {
+        kit::value_row(ui, "Source", &source);
     }
     let summary = match table.functions.as_slice() {
         [only] => format!("1 function · {}", only.label),
         many => format!("{} functions", many.len()),
     };
-    kit::summary_row(ui, &summary, Some("Edit in Pins tab"))
+    kit::summary_row(ui, &summary, editable.then_some("Edit in Pins tab"))
 }
 
 /// Take the next local ID of a component, with checked arithmetic.

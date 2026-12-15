@@ -46,6 +46,8 @@ pub(crate) struct PublishTarget {
     pub item_id: u32,
     pub question: String,
     pub publish_summary: String,
+    pub recommended: String,
+    pub warnings: Vec<String>,
 }
 
 /// One row of the modal's Pin Table (`Pin #`, `Name`, `Direction`, `Pad`).
@@ -431,6 +433,16 @@ impl App {
         .cards(2.5)
         .show_body(ctx, |ui| {
             let t = Tokens::get();
+            let has_warnings = !target.warnings.is_empty();
+            if has_warnings {
+                sparksmith_ui::chat_cards::warning_callout(
+                    ui,
+                    "Unresolved review warnings",
+                    &target.warnings,
+                );
+                ui.add_space(t.space_6);
+            }
+
             kit::section(ui, "publish-summary", "Part summary", true, None, |ui| {
                 kit::value_row(ui, "Manufacturer", &snapshot.manufacturer);
                 kit::value_row(ui, "MPN", &snapshot.mpn);
@@ -566,11 +578,23 @@ impl App {
                 if ui_kit::button(ui, "Back to chat", Button::Normal).clicked() {
                     want_back = true;
                 }
-                if ui_kit::button(ui, "Decline", Button::Normal).clicked() {
-                    want_decline = true;
-                }
-                if ui_kit::button(ui, "Approve & Publish", Button::Primary).clicked() {
-                    want_approve = true;
+                if has_warnings {
+                    if ui_kit::button(ui, "Approve & Publish", Button::DangerOutlined).clicked() {
+                        want_approve = true;
+                    }
+                    if ui_kit::button(ui, "Decline", Button::Primary)
+                        .on_hover_text("Recommended: keep drafts for review before publishing")
+                        .clicked()
+                    {
+                        want_decline = true;
+                    }
+                } else {
+                    if ui_kit::button(ui, "Decline", Button::Normal).clicked() {
+                        want_decline = true;
+                    }
+                    if ui_kit::button(ui, "Approve & Publish", Button::Primary).clicked() {
+                        want_approve = true;
+                    }
                 }
             });
         });
@@ -709,6 +733,8 @@ mod tests {
             item_id: 7,
             question: "Publish EXR-8SOIC by Exemplar Devices to the project's library?".into(),
             publish_summary: "publishable: 6 new revisions".into(),
+            recommended: "publish".into(),
+            warnings: Vec::new(),
         });
         Ok((key, 7))
     }
