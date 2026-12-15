@@ -1369,7 +1369,7 @@ mod tests {
         with_state_mut(|g| {
             g.mode = SpotMode::TeamNote;
             if let Some(cap) = g.captured.as_mut() {
-                cap.team_note_body = "Keep-out interference with enclosure rib".into();
+                cap.team_note_body = "Keep-out interference with linked design rib".into();
                 submit_captured_team_note(cap);
             }
         });
@@ -1384,7 +1384,7 @@ mod tests {
             let cap = g.captured.as_ref().ok_or("captured lost on refusal")?;
             assert_eq!(
                 cap.team_note_body,
-                "Keep-out interference with enclosure rib"
+                "Keep-out interference with linked design rib"
             );
             assert_eq!(cap.three_d_pick.as_ref(), Some(&pick));
             assert!(matches!(
@@ -1394,7 +1394,7 @@ mod tests {
             let copied = format_copyable_team_note(cap);
             assert!(copied.contains("board sensor"));
             assert!(copied.contains("pcb__sensor"));
-            assert!(copied.contains("Keep-out interference with enclosure rib"));
+            assert!(copied.contains("Keep-out interference with linked design rib"));
             Ok(())
         })?;
 
@@ -1429,7 +1429,7 @@ mod tests {
                 assert_eq!(request.node_key.as_deref(), Some("pcb__sensor"));
                 assert_eq!(request.local_pos_mm, Some([18.5, -3.25, 1.6]));
                 assert_eq!(request.normal_dir, Some([0.0, 0.0, 1.0]));
-                assert_eq!(request.body, "Keep-out interference with enclosure rib");
+                assert_eq!(request.body, "Keep-out interference with linked design rib");
                 *submission_id
             }
             other => return Err(format!("expected CreateNote, got {other:?}").into()),

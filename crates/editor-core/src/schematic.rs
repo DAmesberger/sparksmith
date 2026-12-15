@@ -637,7 +637,7 @@ declare_entries!(SchematicCommand in schematic {
     PlaceUnit "symbol.place_unit" Edit "Place a symbol unit" [returns(unit_placed)],
     MoveUnit "symbol.move_unit" Edit "Move a symbol unit",
     Arrange "schematic.arrange" Edit "Arrange symbols",
-    AutoLayout "schematic.auto_layout" Edit "Auto-layout schematic",
+    AutoLayout "schematic.auto_layout" Edit "Auto-layout schematic" [since(1, 1)],
     OrientUnit "symbol.orient_unit" Edit "Rotate or mirror a unit",
     UnplaceUnit "symbol.unplace_unit" Edit "Take a unit off the sheet",
     Connect "schematic.connect" Edit "Connect pins",

@@ -64,7 +64,7 @@ fn build_step_fixture_bundle(parent: &Path) -> Fallible<Bundle> {
                 "verify inverted workflow loop"
             ],
             "needs": [
-                {"module": "library", "major": 1, "minor": 0},
+                {"module": "library", "major": 2, "minor": 0},
                 {"module": "assist", "major": 1, "minor": 0}
             ],
             "inputs": {

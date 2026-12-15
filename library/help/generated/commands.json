@@ -1737,6 +1737,31 @@
     ]
   },
   {
+    "id": "command/pcb.board-settings",
+    "title": "Board settings…",
+    "summary": "PCB: Board settings.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB",
+      "default_key": null,
+      "reaches": "panel/layout"
+    },
+    "keywords": [
+      "board",
+      "setup",
+      "overview",
+      "configuration",
+      "stackup",
+      "finish",
+      "rules",
+      "net",
+      "classes",
+      "impedance",
+      "variants"
+    ]
+  },
+  {
     "id": "command/pcb.board-shape",
     "title": "Board shape",
     "summary": "Edit the board outline, cutouts and named edges as a sketch",
@@ -3781,6 +3806,28 @@
     ]
   },
   {
+    "id": "command/pcb.place-fiducial",
+    "title": "Place fiducial",
+    "summary": "Place a global SMT fiducial on the active board side",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB › Layout",
+      "default_key": null,
+      "reaches": "entry/component.place_board_only"
+    },
+    "keywords": [
+      "fiducial",
+      "alignment",
+      "mark",
+      "optical",
+      "smt",
+      "global",
+      "target",
+      "board-only"
+    ]
+  },
+  {
     "id": "command/pcb.place-part",
     "title": "Place 3D part…",
     "summary": "Place a parametric 3D part (nut, spacer, heatsink) from a part file",
@@ -4443,6 +4490,29 @@
       "default_key": "A",
       "reaches": "panel/schematic"
     }
+  },
+  {
+    "id": "command/schematic.auto-layout",
+    "title": "Auto-layout schematic",
+    "summary": "Deterministically group, orient, place, and hybrid-wire/label a schematic sheet left-to-right in one undo step while preserving 100% electri…",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Schematic",
+      "default_key": null,
+      "reaches": "entry/schematic.auto_layout"
+    },
+    "keywords": [
+      "auto",
+      "layout",
+      "schematic",
+      "arrange",
+      "wire",
+      "organize",
+      "readable",
+      "clean",
+      "blocks"
+    ]
   },
   {
     "id": "command/schematic.bus",
@@ -5602,6 +5672,28 @@
     ]
   },
   {
+    "id": "command/view.inspector",
+    "title": "Show or hide the Inspector",
+    "summary": "Show or hide the Inspector from any workspace.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": "Ctrl+I",
+      "reaches": "panel/properties"
+    },
+    "keywords": [
+      "properties",
+      "inspector",
+      "sidebar",
+      "right",
+      "panel",
+      "collapse",
+      "hide",
+      "show"
+    ]
+  },
+  {
     "id": "command/view.iso",
     "title": "Home view (isometric)",
     "summary": "PCB › 3D: Home view (isometric).",
@@ -5775,7 +5867,7 @@
     "facts": {
       "kind": "command",
       "context": "Everywhere",
-      "default_key": "Ctrl+Shift+B",
+      "default_key": "Ctrl+Shift+O",
       "reaches": "panel/browser"
     },
     "keywords": [

@@ -4062,7 +4062,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "a939bdb0879e0c09",
+      "schema_digest": "da7f683724082807",
       "examples": []
     }
   },
@@ -4076,7 +4076,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "4056cc25ad2be4e3",
+      "schema_digest": "6f7ac60f741f02d3",
       "examples": []
     }
   },
@@ -4090,7 +4090,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "007590aca327ce77",
+      "schema_digest": "fe8e8a18e72b39cb",
       "examples": []
     }
   },
@@ -4258,7 +4258,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "d8d7d083dbf4622e",
+      "schema_digest": "c4be1c303cfcd28d",
       "examples": []
     }
   },
@@ -4645,6 +4645,20 @@
       "class": "edit",
       "entry_kind": "operation",
       "schema_digest": "237d8966db6528a5",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/schematic.auto_layout",
+    "title": "Auto-layout schematic",
+    "summary": "Deterministically group, orient, place, and hybrid-wire/label a schematic sheet left-to-right in one undo step while preserving 100% electri…",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "entry",
+      "module": "schematic",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "9bcee19859580659",
       "examples": []
     }
   },
