@@ -217,7 +217,7 @@ pub fn save_folder(
         return Err(keep_conflict_folder(path, &tree, new_identity));
     }
 
-    let active_board_prefix = container::active_board_prefix(&tree);
+    let active_board_prefix = format::active_board_prefix(file);
     let mut to_write: Vec<(&str, &FileBytes, String)> = Vec::new();
     let mut final_hashes: BTreeMap<String, String> = BTreeMap::new();
     for (rel, bytes) in tree.iter() {
@@ -232,7 +232,7 @@ pub fn save_folder(
         if tree.get(rel).is_some() {
             continue;
         }
-        if container::is_preserved_container_entry(rel, &active_board_prefix) {
+        if container::is_preserved_container_entry(rel, active_board_prefix) {
             // Preserved on disk: include in final_hashes so the returned
             // DiskIdentity matches `scan_hashes(path)` on subsequent saves!
             final_hashes.insert(rel.clone(), hex.clone());

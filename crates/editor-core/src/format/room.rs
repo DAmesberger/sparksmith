@@ -85,12 +85,38 @@ fn too_large(limit: usize) -> Error {
 }
 
 fn asset_bytes(project: &Project) -> u64 {
-    project
+    let mut total: u64 = project
         .library
         .assets
         .iter()
         .map(|a| a.data.len() as u64)
-        .sum()
+        .sum();
+    if let Some(container) = project.container_state() {
+        for (path, entry) in &container.preserved_entries {
+            match entry {
+                crate::model::PreservedEntry::Text(_) => {}
+                crate::model::PreservedEntry::Binary(bytes) => {
+                    total = total.saturating_add(bytes.len() as u64);
+                }
+                crate::model::PreservedEntry::Asset(asset) => {
+                    let in_library = path
+                        .strip_prefix(super::files::ASSET_FOLDER)
+                        .and_then(crate::ids::ContentHash::parse)
+                        .is_some_and(|h| project.library.assets.iter().any(|a| a.hash == h));
+                    if !in_library {
+                        total = total.saturating_add(asset.len() as u64);
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+fn preserved_text_bytes(project: &Project) -> usize {
+    project
+        .container_state()
+        .map_or(0, crate::model::ContainerState::preserved_text_bytes)
 }
 
 /// Compact single-line JSON byte count of a value, matching the tree format's
@@ -238,7 +264,8 @@ impl Room {
             .sections
             .iter()
             .chain([&measured.assets, &measured.drafts, &measured.rest])
-            .fold(0usize, |sum, n| sum.saturating_add(*n));
+            .fold(0usize, |sum, n| sum.saturating_add(*n))
+            .saturating_add(preserved_text_bytes(&candidate.project));
         if candidate.project.production.project_id.is_none() {
             bound = bound.saturating_add(IDENTITY_SLACK);
         }

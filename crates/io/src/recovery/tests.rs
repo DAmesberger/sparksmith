@@ -116,6 +116,7 @@ fn corrupted_or_newer_records_do_not_hide_other_recoveries() -> Result<()> {
         version: 999,
         original_path: None,
         saved_unix_ms: 1,
+        active_board_id: None,
     };
     container::write(
         &newer,

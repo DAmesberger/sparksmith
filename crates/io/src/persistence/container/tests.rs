@@ -421,7 +421,14 @@ fn f3_zip_resave_reuses_unchanged_asset_blobs_deterministically() -> Result<()> 
     let tree = format::encode_tree(&file)?;
     let mut existing = open_verified_archive(File::open(&path)?)?;
     let mut out = std::io::Cursor::new(Vec::new());
-    let reused = fill_reusing(&mut out, &tree, None, Method::Deflated, Some(&mut existing))?;
+    let reused = fill_reusing(
+        &mut out,
+        &tree,
+        format::active_board_prefix(&file),
+        None,
+        Method::Deflated,
+        Some(&mut existing),
+    )?;
     assert_eq!(reused, 2, "expected both unchanged assets to be raw-copied");
     assert_eq!(
         out.into_inner(),

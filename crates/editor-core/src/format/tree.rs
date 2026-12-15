@@ -28,6 +28,10 @@ use crate::model::assembly_link::{
     Consumer, FollowedFace, MAX_CLEARANCE_CELLS, MAX_CLEARANCE_DIM, UnexportedUse,
 };
 use crate::model::board::BoardShape;
+pub use crate::model::container::{
+    AssemblyManifestEntry, BoardManifestEntry, ContainerState, MechanicalManifestEntry,
+    PreservedEntry, ProjectKind,
+};
 use crate::model::dimension::ModelTrace;
 use crate::model::import_review::{NetDisagreement, RefusedTrack};
 use crate::model::interface::{AutoRule, InterfaceDatum, InterfaceTable, PublishedRecord, Slot};
@@ -40,7 +44,7 @@ use crate::model::sheet::{
 use crate::model::{
     AssemblyVariants, Block, BoardText, ComponentInstance, Corner, Fabrication, Fill, Floorplan,
     Junction, Keepout, Label, Net, PartDimension, Placement, Project, SheetDrawing, SheetSymbol,
-    Stackup, SymbolOccurrence, Track, Via, ViaTenting, Wire, WireEnd,
+    Stackup, SymbolOccurrence, Track, Unsaved, Via, ViaTenting, Wire, WireEnd,
 };
 use crate::rules::current::CurrentRule;
 use crate::rules::netclass::{
@@ -57,6 +61,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
@@ -66,6 +71,64 @@ pub const MANIFEST_PATH: &str = "sparksmith-project.json";
 
 /// Default board identifier used by single-board [`encode_tree`].
 pub const DEFAULT_BOARD_ID: &str = "main";
+
+/// Default board directory prefix used by single-board [`encode_tree`].
+pub const DEFAULT_BOARD_PREFIX: &str = "boards/main";
+
+/// Active board slug decoded into `file` (defaults to [`DEFAULT_BOARD_ID`] for
+/// brand-new or default single-board projects).
+pub fn active_board_id(file: &EditorFile) -> &str {
+    file.project
+        .container_state()
+        .map_or(DEFAULT_BOARD_ID, |c| c.active_board_id.as_str())
+}
+
+/// Active board directory prefix (`boards/<slug>`) decoded into `file`
+/// (defaults to [`DEFAULT_BOARD_PREFIX`]).
+pub fn active_board_prefix(file: &EditorFile) -> &str {
+    file.project
+        .container_state()
+        .map_or(DEFAULT_BOARD_PREFIX, |c| c.active_board_path.as_str())
+}
+
+/// Fail closed when a caller attempts to sync/upload a multi-board or
+/// non-default-board container through a single-board `main` sync path without
+/// explicit board selection or multi-board sync support.
+pub fn check_single_board_sync(file: &EditorFile) -> Result<()> {
+    let Some(container) = file.project.container_state() else {
+        return Ok(());
+    };
+    let mut board_ids: Vec<&str> = container.boards.iter().map(|b| b.id.as_str()).collect();
+    let sibling_slugs = container.sibling_board_slugs();
+    for slug in &sibling_slugs {
+        if !board_ids.contains(&slug.as_str()) {
+            let all_ids = if board_ids.is_empty() {
+                slug.clone()
+            } else {
+                format!("{}, {slug}", board_ids.join(", "))
+            };
+            return Err(Error::Invalid(format!(
+                "Cannot sync multi-board project ({all_ids}) through the single-board '{DEFAULT_BOARD_ID}' sync path; explicit board-aware sync is required so sibling boards are not uploaded under the wrong board slug."
+            )));
+        }
+    }
+    if board_ids.len() > 1 {
+        board_ids.dedup();
+        return Err(Error::Invalid(format!(
+            "Cannot sync multi-board project ({}) through the single-board '{DEFAULT_BOARD_ID}' sync path; explicit board-aware sync is required so sibling boards are not uploaded under the wrong board slug.",
+            board_ids.join(", ")
+        )));
+    }
+    if container.active_board_id != DEFAULT_BOARD_ID
+        || container.active_board_path != DEFAULT_BOARD_PREFIX
+    {
+        return Err(Error::Invalid(format!(
+            "Cannot sync non-default board '{}' ({}) through the single-board '{DEFAULT_BOARD_ID}' sync path; explicit board-targeted sync is required so '{}' is not misattributed as '{DEFAULT_BOARD_ID}'.",
+            container.active_board_id, container.active_board_path, container.active_board_id
+        )));
+    }
+    Ok(())
+}
 
 /// Features required by newer files that this build understands.
 pub const SUPPORTED_REQUIRED_FEATURES: &[&str] = &[];
@@ -127,16 +190,29 @@ pub fn validate_board_path(path: &str) -> Result<&str> {
 }
 
 /// Validate `file` and encode the complete project tree into a deterministic
-/// [`FileSet`] under `boards/main/`.
+/// [`FileSet`].
 ///
-/// The returned `FileSet` is byte-identical across platforms and across
-/// repeated encode/decode cycles (`encode_tree(&decode_tree(&encode_tree(&f)))
-/// == encode_tree(&f)`).
+/// When `file` carries preserved container state from an opened multi-board or
+/// non-default-board container, the active board is written back to its exact
+/// `boards/<active_slug>/` directory, the full `ProjectManifest` (including all
+/// `boards` in original order, `assemblies`, `mechanical`, `extensions`,
+/// `min_reader_version`, and `required_features`) is preserved, and all
+/// untouched sibling board subtrees, assemblies, mechanical files, and
+/// sibling-referenced assets are emitted byte-for-byte.
+///
+/// For default single-board (`boards: [main]`) projects, the returned `FileSet`
+/// is byte-identical across platforms and across repeated encode/decode cycles
+/// (`encode_tree(&decode_tree(&encode_tree(&f))) == encode_tree(&f)`).
 pub fn encode_tree(file: &EditorFile) -> Result<FileSet> {
-    encode_tree_with_board_id(file, DEFAULT_BOARD_ID)
+    file.validate()?;
+    encode_tree_unvalidated(file)
 }
 
-/// Validate `file` and encode the complete project tree under `boards/<board_id>/`.
+/// Validate `file` and encode the project tree under `boards/<board_id>/`.
+///
+/// When `file` carries preserved container state whose `active_board_id`
+/// matches `board_id`, the full preserved container is emitted; otherwise
+/// `file` is encoded as a standalone single-board tree under `boards/<board_id>/`.
 pub fn encode_tree_with_board_id(file: &EditorFile, board_id: &str) -> Result<FileSet> {
     validate_board_slug(board_id)?;
     file.validate()?;
@@ -144,7 +220,16 @@ pub fn encode_tree_with_board_id(file: &EditorFile, board_id: &str) -> Result<Fi
 }
 
 pub(super) fn encode_tree_unvalidated(file: &EditorFile) -> Result<FileSet> {
-    encode_tree_unvalidated_with_board_id(file, DEFAULT_BOARD_ID)
+    if let Some(container) = file.project.container_state() {
+        encode_tree_inner(
+            file,
+            &container.active_board_id,
+            &container.active_board_path,
+            Some(container),
+        )
+    } else {
+        encode_tree_inner(file, DEFAULT_BOARD_ID, DEFAULT_BOARD_PREFIX, None)
+    }
 }
 
 pub(super) fn encode_tree_unvalidated_with_board_id(
@@ -152,7 +237,29 @@ pub(super) fn encode_tree_unvalidated_with_board_id(
     board_id: &str,
 ) -> Result<FileSet> {
     validate_board_slug(board_id)?;
+    if let Some(container) = file.project.container_state()
+        && container.active_board_id == board_id
+    {
+        return encode_tree_inner(
+            file,
+            &container.active_board_id,
+            &container.active_board_path,
+            Some(container),
+        );
+    }
     let board_prefix = format!("boards/{board_id}");
+    encode_tree_inner(file, board_id, &board_prefix, None)
+}
+
+fn encode_tree_inner(
+    file: &EditorFile,
+    board_id: &str,
+    board_prefix: &str,
+    preserved: Option<&ContainerState>,
+) -> Result<FileSet> {
+    validate_board_slug(board_id)?;
+    let _ = validate_board_path(board_prefix)?;
+    let board_prefix = board_prefix.to_owned();
 
     let mut project = file.project.clone();
     order::sort(&mut project);
@@ -206,6 +313,7 @@ pub(super) fn encode_tree_unvalidated_with_board_id(
         variants,
         floorplan,
         id_lease: _,
+        container: _,
     } = project;
 
     let Production {
@@ -216,23 +324,37 @@ pub(super) fn encode_tree_unvalidated_with_board_id(
     } = production;
 
     // 1. Root manifest
-    let boards = vec![BoardManifestEntry {
-        id: board_id.to_owned(),
-        name: name.clone(),
-        path: board_prefix.clone(),
-    }];
-    let manifest = ProjectManifest {
-        kind: ProjectKind::Project,
-        name,
-        project_id,
-        min_reader_version: FILE_VERSION,
-        required_features: Vec::new(),
-        material_table,
-        next_definition_id,
-        boards,
-        assemblies: Vec::new(),
-        mechanical: Vec::new(),
-        extensions: BTreeMap::new(),
+    let manifest = match preserved {
+        Some(container) => ProjectManifest {
+            kind: container.kind,
+            name,
+            project_id,
+            min_reader_version: container.min_reader_version,
+            required_features: container.required_features.clone(),
+            material_table,
+            next_definition_id,
+            boards: container.boards.clone(),
+            assemblies: container.assemblies.clone(),
+            mechanical: container.mechanical.clone(),
+            extensions: container.extensions.clone(),
+        },
+        None => ProjectManifest {
+            kind: ProjectKind::Project,
+            name: name.clone(),
+            project_id,
+            min_reader_version: FILE_VERSION,
+            required_features: Vec::new(),
+            material_table,
+            next_definition_id,
+            boards: vec![BoardManifestEntry {
+                id: board_id.to_owned(),
+                name,
+                path: board_prefix.clone(),
+            }],
+            assemblies: Vec::new(),
+            mechanical: Vec::new(),
+            extensions: BTreeMap::new(),
+        },
     };
     put_doc(
         &mut files,
@@ -522,6 +644,24 @@ pub(super) fn encode_tree_unvalidated_with_board_id(
     // 7. Drafts
     encode_drafts(&mut files, version, &file.drafts)?;
 
+    // 8. Preserved sibling boards, assemblies, mechanical files, and sibling assets
+    if let Some(container) = preserved {
+        let active_dir = format!("{board_prefix}/");
+        for (path, entry) in &container.preserved_entries {
+            if path == MANIFEST_PATH
+                || path.starts_with(&active_dir)
+                || path.starts_with("library/")
+                || path.starts_with("drafts/")
+                || path.starts_with("cache/")
+            {
+                continue;
+            }
+            if files.get(path).is_none() {
+                files.insert(path, file_bytes_from_preserved(entry))?;
+            }
+        }
+    }
+
     Ok(files)
 }
 
@@ -564,8 +704,9 @@ pub fn decode_board_from_tree(
         FILE_VERSION,
     )?;
     check_manifest_requirements(manifest.min_reader_version, &manifest.required_features)?;
+    validate_manifest_boards(&manifest.boards)?;
 
-    let board_prefix = resolve_board_prefix(&manifest.boards, board_id)?;
+    let (active_board_id, board_prefix) = resolve_board_entry(&manifest.boards, board_id)?;
 
     let properties: ProjectProperties = read_doc_required(
         files,
@@ -788,6 +929,32 @@ pub fn decode_board_from_tree(
     // Drafts
     let drafts = decode_drafts(files, &mut remaining, FILE_VERSION)?;
 
+    // Capture untouched sibling boards, assemblies, mechanical files, and
+    // sibling-referenced assets before dropping them from `remaining`.
+    let mut preserved_entries: BTreeMap<String, PreservedEntry> = BTreeMap::new();
+    for hash in &sibling_assets {
+        let asset_path = format!("{ASSET_FOLDER}{hash}");
+        match files.get(&asset_path) {
+            Some(bytes) => {
+                preserved_entries.insert(asset_path, preserved_from_file_bytes(bytes));
+            }
+            None if mode == LoadMode::Full => {
+                return Err(Error::Invalid(format!(
+                    "container.asset_missing: asset {hash} is missing from the container (expected entry {asset_path})"
+                )));
+            }
+            None => {}
+        }
+    }
+    for &path in &remaining {
+        if is_passthrough_path(path, &board_prefix)
+            && !path.starts_with("cache/")
+            && let Some(bytes) = files.get(path)
+        {
+            preserved_entries.insert(path.to_owned(), preserved_from_file_bytes(bytes));
+        }
+    }
+
     // Allow unified project-tree optional sections (multi-board assemblies,
     // linked mechanical designs, sibling boards, and disposable cache files).
     remaining.retain(|path| !is_passthrough_path(path, &board_prefix));
@@ -798,6 +965,39 @@ pub fn decode_board_from_tree(
             "container.entry: '{extra}' is not part of the project format"
         )));
     }
+
+    let is_default_single_board = manifest.kind == ProjectKind::Project
+        && manifest.min_reader_version == FILE_VERSION
+        && manifest.required_features.is_empty()
+        && manifest.assemblies.is_empty()
+        && manifest.mechanical.is_empty()
+        && manifest.extensions.is_empty()
+        && preserved_entries.is_empty()
+        && active_board_id == DEFAULT_BOARD_ID
+        && board_prefix == DEFAULT_BOARD_PREFIX
+        && matches!(
+            manifest.boards.as_slice(),
+            [only]
+                if only.id == DEFAULT_BOARD_ID
+                    && only.path == DEFAULT_BOARD_PREFIX
+                    && only.name == manifest.name
+        );
+    let container = if is_default_single_board {
+        None
+    } else {
+        Some(Arc::new(ContainerState {
+            active_board_id,
+            active_board_path: board_prefix,
+            kind: manifest.kind,
+            min_reader_version: manifest.min_reader_version,
+            required_features: manifest.required_features,
+            boards: manifest.boards,
+            assemblies: manifest.assemblies,
+            mechanical: manifest.mechanical,
+            extensions: manifest.extensions,
+            preserved_entries,
+        }))
+    };
 
     let mut project = Project {
         name: manifest.name,
@@ -853,6 +1053,7 @@ pub fn decode_board_from_tree(
         variants,
         floorplan: Shared::new(floorplan),
         id_lease: Default::default(),
+        container: Unsaved(container),
     };
 
     super::unpack_occurrence_parts(&mut project, occurrence_parts)?;
@@ -906,22 +1107,69 @@ pub fn referenced_asset_hashes(files: &FileSet) -> Result<BTreeSet<ContentHash>>
     Ok(hashes)
 }
 
-pub(super) fn resolve_board_prefix(
+fn preserved_from_file_bytes(bytes: &FileBytes) -> PreservedEntry {
+    match bytes {
+        FileBytes::Text(b) => PreservedEntry::Text(Arc::clone(b)),
+        FileBytes::Binary(b) => PreservedEntry::Binary(Arc::clone(b)),
+        FileBytes::Asset(a) => PreservedEntry::Asset(a.clone()),
+    }
+}
+
+fn file_bytes_from_preserved(entry: &PreservedEntry) -> FileBytes {
+    match entry {
+        PreservedEntry::Text(b) => FileBytes::Text(Arc::clone(b)),
+        PreservedEntry::Binary(b) => FileBytes::Binary(Arc::clone(b)),
+        PreservedEntry::Asset(a) => FileBytes::Asset(a.clone()),
+    }
+}
+
+fn validate_manifest_boards(boards: &[BoardManifestEntry]) -> Result<()> {
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    for entry in boards {
+        validate_board_slug(&entry.id)?;
+        let _ = validate_board_path(&entry.path)?;
+        if !seen_ids.insert(entry.id.as_str()) {
+            return Err(Error::Invalid(format!(
+                "{MANIFEST_PATH}: duplicate board id '{}'",
+                entry.id
+            )));
+        }
+        if !seen_paths.insert(entry.path.as_str()) {
+            return Err(Error::Invalid(format!(
+                "{MANIFEST_PATH}: duplicate board path '{}'",
+                entry.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_board_entry(
     boards: &[BoardManifestEntry],
     board_id: Option<&str>,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let entry = match board_id {
         Some(wanted) => boards.iter().find(|b| b.id == wanted).ok_or_else(|| {
             Error::NotFound(format!("board '{wanted}' is not listed in {MANIFEST_PATH}"))
         })?,
         None => match boards.first() {
             Some(first) => first,
-            None => return Ok(format!("boards/{DEFAULT_BOARD_ID}")),
+            None => {
+                return Ok((DEFAULT_BOARD_ID.to_owned(), DEFAULT_BOARD_PREFIX.to_owned()));
+            }
         },
     };
     validate_board_slug(&entry.id)?;
     let _slug = validate_board_path(&entry.path)?;
-    Ok(entry.path.clone())
+    Ok((entry.id.clone(), entry.path.clone()))
+}
+
+pub(super) fn resolve_board_prefix(
+    boards: &[BoardManifestEntry],
+    board_id: Option<&str>,
+) -> Result<String> {
+    resolve_board_entry(boards, board_id).map(|(_, path)| path)
 }
 
 pub(super) fn check_manifest_requirements(
@@ -1002,42 +1250,6 @@ fn collect_sibling_board_assets(
 // ---------------------------------------------------------------------------
 // Manifest, Board, Sheets, Interface, Import Review stored shapes
 // ---------------------------------------------------------------------------
-
-/// Whether the `.sparksmith` tree describes a full project (the default,
-/// with boards under `boards/<slug>/`) or a single standalone board manifest.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectKind {
-    #[default]
-    Project,
-    Board,
-}
-
-/// One board listed in `sparksmith-project.json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct BoardManifestEntry {
-    pub id: String,
-    pub name: String,
-    pub path: String,
-}
-
-/// One multi-board system assembly listed in `sparksmith-project.json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AssemblyManifestEntry {
-    pub id: String,
-    pub name: String,
-    pub path: String,
-}
-
-/// One linked mechanical design listed in `sparksmith-project.json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct MechanicalManifestEntry {
-    pub id: String,
-    pub path: String,
-}
 
 fn first_assembly_link_id() -> u32 {
     1

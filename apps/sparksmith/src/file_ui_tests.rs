@@ -1254,6 +1254,143 @@ fn save_as_folder_appends_the_project_extension_to_a_plain_name() -> Fallible {
     Ok(())
 }
 
+/// Wave 0A regression: Desktop FileUi open -> rename -> Save -> Save twice ->
+/// Save as Folder -> Share ZIP -> crash recovery + Restore -> Save preserves
+/// `[sensor, main]` manifest order, per-board titles, and every untouched
+/// `boards/main/**` file byte-for-byte.
+#[test]
+fn multiboard_desktop_save_folder_share_and_recovery_preserve_sibling_boards() -> Fallible {
+    use sparksmith_core::format::{
+        BoardManifestEntry, LoadMode, MANIFEST_PATH, active_board_id, decode_tree, encode_tree,
+        encode_tree_with_board_id,
+    };
+
+    let mut main_file = Engine::demo()?.to_file();
+    main_file.project.name = "Desktop Multi".into();
+    main_file.project.production.project_id = Some("dddddddd-dddd-4ddd-8ddd-dddddddddddd".into());
+    main_file.project.properties.title = "main unique title".into();
+    let mut sensor_file = Engine::demo()?.to_file();
+    sensor_file.project.name = "Desktop Multi".into();
+    sensor_file.project.production.project_id = Some("dddddddd-dddd-4ddd-8ddd-dddddddddddd".into());
+    sensor_file.project.properties.title = "sensor unique title".into();
+
+    let main_tree = encode_tree_with_board_id(&main_file, "main")?;
+    let sensor_tree = encode_tree_with_board_id(&sensor_file, "sensor")?;
+    let mut combined = sensor_tree.clone();
+    for (p, b) in main_tree.iter() {
+        if p.starts_with("boards/main/") {
+            combined.insert(p, b.clone())?;
+        }
+    }
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(combined.get(MANIFEST_PATH).ok_or("manifest")?.as_slice())?;
+    manifest["boards"] = serde_json::json!([
+        BoardManifestEntry {
+            id: "sensor".into(),
+            name: "Sensor".into(),
+            path: "boards/sensor".into(),
+        },
+        BoardManifestEntry {
+            id: "main".into(),
+            name: "Main".into(),
+            path: "boards/main".into(),
+        },
+    ]);
+    if let Some(obj) = manifest.as_object_mut() {
+        obj.remove("format");
+        obj.remove("version");
+    }
+    let mbytes = sparksmith_core::format::layout::write_document(
+        &sparksmith_core::format::records::PROJECT_MANIFEST,
+        sparksmith_core::format::FILE_VERSION,
+        &manifest,
+    )?;
+    combined.insert_text(MANIFEST_PATH, mbytes)?;
+
+    let seed = decode_tree(&combined, LoadMode::Full)?;
+    let before_tree = encode_tree(&seed)?;
+
+    let assert_preserved = |path: &Path, expected_name: &str| -> Fallible {
+        let reopened = sparksmith_io::read_project(path)?;
+        assert_eq!(reopened.project.name, expected_name);
+        assert_eq!(active_board_id(&reopened), "sensor");
+        let after = encode_tree(&reopened)?;
+        let m: serde_json::Value =
+            serde_json::from_slice(after.get(MANIFEST_PATH).ok_or("manifest")?.as_slice())?;
+        assert_eq!(m["boards"], manifest["boards"]);
+        for slug in ["sensor", "main"] {
+            let p = format!("boards/{slug}/properties.json");
+            let props: serde_json::Value =
+                serde_json::from_slice(after.get(&p).ok_or("props")?.as_slice())?;
+            assert_eq!(props["title"], format!("{slug} unique title"));
+        }
+        for (p, before_bytes) in before_tree.iter() {
+            if p.starts_with("boards/main/") {
+                assert_eq!(
+                    after.get(p).map(|b| b.as_slice()),
+                    Some(before_bytes.as_slice()),
+                    "untouched sibling {p} changed"
+                );
+            }
+        }
+        Ok(())
+    };
+
+    let dir = tempfile::tempdir()?;
+    let zip_path = dir.path().join("sensor-first.sparksmith");
+    sparksmith_io::write_project(&zip_path, &seed)?;
+
+    let mut h = Harness::in_dir(dir)?;
+    // Open sensor-first multi-board file through FileUi.
+    h.files.request(Action::OpenPath(zip_path.clone()));
+    h.until("open sensor-first", |h| !h.effects.is_empty())?;
+    let Some(Effect::Replace {
+        document,
+        path,
+        identity,
+        ..
+    }) = h.effects.pop()
+    else {
+        return Err("expected Replace effect on open".into());
+    };
+    h.engine.replace_document(*document)?;
+    h.files.adopt(&h.engine, path, identity, false)?;
+
+    // Edit (rename project) and Save in place twice.
+    h.edit("Desktop Renamed 1")?;
+    h.files.request(Action::Save);
+    h.until("save 1", |h| !h.files.busy() && !h.files.dirty())?;
+    assert_preserved(&zip_path, "Desktop Renamed 1")?;
+
+    h.edit("Desktop Renamed 2")?;
+    h.files.request(Action::Save);
+    h.until("save 2", |h| !h.files.busy() && !h.files.dirty())?;
+    assert_preserved(&zip_path, "Desktop Renamed 2")?;
+
+    // Save as Folder + Share ZIP copy.
+    let folder_path = h.dir.path().join("sensor-first-folder.sparksmith");
+    h.files.save_as_folder_to(folder_path.clone());
+    h.until("save as folder", |h| !h.files.busy())?;
+    assert_preserved(&folder_path, "Desktop Renamed 2")?;
+
+    let shared_zip = h.dir.path().join("sensor-first-shared.sparksmith");
+    h.files.share_zip_to(shared_zip.clone());
+    h.until("share zip", |h| !h.files.busy())?;
+    assert_preserved(&shared_zip, "Desktop Renamed 2")?;
+
+    // Unsaved edit -> crash recovery snapshot -> Restore in a fresh Harness -> Save.
+    h.edit("Desktop Unsaved Crash")?;
+    assert!(h.files.keep_for_recovery(&mut |_| {})?);
+    let rec_dir = h.dir.path().join("recovery");
+    let listing = recovery::list(&rec_dir)?;
+    assert_eq!(listing.entries.len(), 1);
+    let (record, _snap) = recovery::restore(&rec_dir, &listing.entries[0].snapshot)?;
+    let recovered_path = h.dir.path().join("sensor-first-recovered.sparksmith");
+    sparksmith_io::write_project(&recovered_path, &record.document)?;
+    assert_preserved(&recovered_path, "Desktop Unsaved Crash")?;
+    Ok(())
+}
+
 /// The extension is added once and never over a project that exists: a
 /// name whose extended form is taken is kept, so the save refuses it
 /// rather than replacing a project the panel never asked about.

@@ -253,6 +253,9 @@ fn push_with_client(
         );
     }
 
+    let editor_file = sparksmith_io::read_project(&abs)?;
+    sparksmith_io::check_single_board_sync(&editor_file)?;
+
     let existing = store.get(&abs).cloned();
     let (pref, parent, initial_settings) = match existing.as_ref() {
         Some(rec) => {
@@ -308,7 +311,6 @@ fn push_with_client(
         }
     };
 
-    let editor_file = sparksmith_io::read_project(&abs)?;
     let file_bytes = std::fs::read(&abs)?;
     let previews =
         sparksmith_solidcraft::project_preview::build_sync_previews(&editor_file.project, None)?;
@@ -965,6 +967,130 @@ mod tests {
         assert!(reqs[4].starts_with(&format!(
             "GET /v1/projects/alice/secret-board/boards/main/revisions/{cipher_sha} "
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_sync_push_fails_closed_on_multiboard_and_non_main_containers() -> Result<()> {
+        use sparksmith_core::format::{
+            BoardManifestEntry, MANIFEST_PATH, encode_tree_with_board_id,
+        };
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let dir = tempfile::tempdir()?;
+        let store_path = dir.path().join("project-sync.json");
+
+        let engine = sparksmith_automation::session::showcase(
+            sparksmith_core::library::standards::Context::fixture()?,
+            &sparksmith_core::StackupPresets::fixture()?,
+            sparksmith_core::rules::fixtures::prototype()?,
+        )?;
+        let base_file = EditorFile {
+            version: FILE_VERSION,
+            project: engine.project().clone(),
+            drafts: Default::default(),
+        };
+        let main_tree = encode_tree_with_board_id(&base_file, "main")?;
+        let sensor_tree = encode_tree_with_board_id(&base_file, "sensor")?;
+
+        let write_zip =
+            |path: &Path, tree: &sparksmith_core::format::files::FileSet| -> Result<()> {
+                let decoded = sparksmith_core::format::decode_tree(
+                    tree,
+                    sparksmith_core::format::LoadMode::Full,
+                )?;
+                sparksmith_io::write_project(path, &decoded)?;
+                Ok(())
+            };
+
+        // 1. Single non-main board [sensor]
+        let sensor_only = dir.path().join("sensor-only.sparksmith");
+        write_zip(&sensor_only, &sensor_tree)?;
+
+        // 2. Multi-board [main, sensor] and [sensor, main]
+        let mut combined = main_tree.clone();
+        for (name, bytes) in sensor_tree.iter() {
+            if name.starts_with("boards/sensor/") {
+                combined.insert(name, bytes.clone())?;
+            }
+        }
+        let manifest_raw = combined
+            .get(MANIFEST_PATH)
+            .ok_or("manifest")?
+            .as_slice()
+            .to_vec();
+        let mut manifest_val: Value = serde_json::from_slice(&manifest_raw)?;
+        let main_entry = serde_json::to_value(BoardManifestEntry {
+            id: "main".into(),
+            name: "Main".into(),
+            path: "boards/main".into(),
+        })?;
+        let sensor_entry = serde_json::to_value(BoardManifestEntry {
+            id: "sensor".into(),
+            name: "Sensor".into(),
+            path: "boards/sensor".into(),
+        })?;
+
+        let encode_manifest = |val: &Value| -> Result<Vec<u8>> {
+            let mut stripped = val.clone();
+            if let Some(obj) = stripped.as_object_mut() {
+                obj.remove("format");
+                obj.remove("version");
+            }
+            Ok(sparksmith_core::format::layout::write_document(
+                &sparksmith_core::format::records::PROJECT_MANIFEST,
+                FILE_VERSION,
+                &stripped,
+            )?)
+        };
+
+        let mut main_first = combined.clone();
+        manifest_val["boards"] = json!([main_entry.clone(), sensor_entry.clone()]);
+        main_first.insert_text(MANIFEST_PATH, encode_manifest(&manifest_val)?)?;
+        let main_first_path = dir.path().join("main-first.sparksmith");
+        write_zip(&main_first_path, &main_first)?;
+
+        let mut sensor_first = combined;
+        manifest_val["boards"] = json!([sensor_entry, main_entry]);
+        sensor_first.insert_text(MANIFEST_PATH, encode_manifest(&manifest_val)?)?;
+        let sensor_first_path = dir.path().join("sensor-first.sparksmith");
+        write_zip(&sensor_first_path, &sensor_first)?;
+
+        // Mock server accepts 0 responses — failing closed MUST make zero network requests.
+        let (url, seen, _handle) = spawn_mock_hub(Vec::new())?;
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_fail_closed").ok_or("tok")?)?;
+        let mut store = ProjectSyncStore::default();
+
+        for (case, path, expected_fragment) in [
+            ("sensor-only", &sensor_only, "non-default board 'sensor'"),
+            ("main-first", &main_first_path, "multi-board project"),
+            ("sensor-first", &sensor_first_path, "multi-board project"),
+        ] {
+            let opts = parse_push_args(&[
+                path.display().to_string(),
+                "--visibility".into(),
+                "private".into(),
+            ])?;
+            let err = push_with_client(
+                &client,
+                &mut store,
+                &store_path,
+                &opts,
+                &[],
+                &FabProvidersManifest::builtin_defaults(),
+                None,
+            )
+            .err()
+            .ok_or_else(|| format!("{case}: expected single-board sync refusal"))?;
+            assert!(
+                err.to_string().contains(expected_fragment),
+                "{case}: unexpected error: {err}"
+            );
+        }
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert!(
+            reqs.is_empty(),
+            "fail-closed sync must make zero HTTP requests, got: {reqs:?}"
+        );
         Ok(())
     }
 }
