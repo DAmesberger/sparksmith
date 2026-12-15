@@ -785,11 +785,11 @@ pub fn generation_leads(generation: &v1::Generation) -> Result<Vec<(String, Poin
         .collect()
 }
 
-/// Give the package of `definitions` its lead contacts, each on the
-/// package terminal its designation names, so the board check finds a
-/// lead off its land. Host data beside the expansion, as the fields are:
-/// [`compare`] keeps the stored ones, so a part made before packages
-/// carried them still opens.
+/// Give the package of `definitions` its generator-owned lead contacts, each on
+/// the package terminal its designation names, so the board check finds a lead
+/// off its land. [`compare`] derives expected lead contacts directly from the
+/// generator output (empty only for explicitly leadless models), so mutating or
+/// dropping any stored lead contact fails validation.
 pub fn set_leads(definitions: &mut [(DefinitionRef, Definition)], leads: &[(String, PointNm)]) {
     for (_, definition) in definitions {
         if let Definition::Package(package) = definition {
@@ -821,8 +821,10 @@ pub fn set_marking(
 }
 
 /// Host-side preset pinout enrichment (outside the generator WASM hash) for
-/// shipped MCU modules whose generator `pin_table` carries terminal names and
-/// directions but not GPIO indices, peripheral resources, or strapping rules.
+/// explicitly identified shipped MCU module presets whose generator `pin_table`
+/// carries terminal names and directions but not GPIO indices, peripheral
+/// resources, or strapping rules. Strictly gated by `(generator_id, preset)`
+/// identity — never inferred from loose terminal names or counts.
 pub fn enrich_preset_pinout(
     definitions: &mut [(DefinitionRef, Definition)],
     generator_id: &str,
@@ -831,10 +833,17 @@ pub fn enrich_preset_pinout(
     if generator_id != "module" {
         return;
     }
-    let preset_matches = preset.is_some_and(|p| {
-        let low = p.to_ascii_lowercase();
-        low.contains("esp32-s3-wroom-1")
-    });
+    let Some(preset) = preset else {
+        return;
+    };
+    let leaf = preset.rsplit('/').next().unwrap_or(preset);
+    let preset_matches = leaf.eq_ignore_ascii_case("module-esp32-s3-wroom-1")
+        || leaf.eq_ignore_ascii_case("module-esp32-s3-wroom-1u")
+        || leaf.eq_ignore_ascii_case("esp32-s3-wroom-1")
+        || leaf.eq_ignore_ascii_case("esp32-s3-wroom-1u");
+    if !preset_matches {
+        return;
+    }
     for (_, definition) in definitions {
         let Definition::Component(component) = definition else {
             continue;
@@ -842,14 +851,7 @@ pub fn enrich_preset_pinout(
         if !component.resources.is_empty() || !component.pin_rules.is_empty() {
             continue;
         }
-        let signature_matches = component.terminals.len() == 41
-            && component.terminals.iter().any(|t| t.name == "IO48")
-            && component.terminals.iter().any(|t| t.name == "TXD0")
-            && component.terminals.iter().any(|t| t.name == "RXD0")
-            && component.terminals.iter().any(|t| t.name == "EPAD");
-        if preset_matches || signature_matches {
-            enrich_esp32_s3_wroom_1(component);
-        }
+        enrich_esp32_s3_wroom_1(component);
     }
 }
 
@@ -1384,24 +1386,12 @@ pub fn expansion(library: &Library, check: &Check<'_>, generated: &Generated) ->
         .iter()
         .filter_map(|r| library.definition(*r).map(|(_, d)| (*r, d)))
         .collect();
-    // The fields the host selected are outside the generation
-    // ([`family_fields`]): the stored ones stand; so do the package's lead
-    // contacts ([`set_leads`]).
+    // Derive lead contacts strictly from generator output (omitted only when
+    // the generator produces a leadless model). Never copy stored leads into
+    // `expected`, so mutating or dropping a stored lead contact fails `compare`.
     let mut expected = expected;
-    if let Some(package) = stored.iter().find_map(|(_, d)| match d {
-        Definition::Package(p) => Some(p),
-        _ => None,
-    }) {
-        let leads: Vec<(String, PointNm)> = package
-            .leads
-            .iter()
-            .filter_map(|lead| {
-                let terminal = package.terminals.iter().find(|t| t.id == lead.terminal)?;
-                Some((terminal.designation.clone(), lead.contact))
-            })
-            .collect();
-        set_leads(&mut expected, &leads);
-    }
+    let leads = generation_leads(&generated.generation)?;
+    set_leads(&mut expected, &leads);
     if let Some(component) = stored.iter().find_map(|(_, d)| match d {
         Definition::Component(c) => Some(c),
         _ => None,
@@ -1412,14 +1402,12 @@ pub fn expansion(library: &Library, check: &Check<'_>, generated: &Generated) ->
             component.value_template.as_ref(),
         );
         set_marking(&mut expected, component.marking.as_deref());
-        if !component.resources.is_empty() || !component.pin_rules.is_empty() {
-            enrich_preset_pinout(
-                &mut expected,
-                &part.from.generator,
-                part.from.preset.as_deref(),
-            );
-        }
     }
+    enrich_preset_pinout(
+        &mut expected,
+        &part.from.generator,
+        part.from.preset.as_deref(),
+    );
     Ok(Expansion {
         name,
         stored,

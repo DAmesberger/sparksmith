@@ -274,9 +274,10 @@ pub struct Production {
     /// ([`project_id_for`]) and kept through renames, edits and undo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
-    /// Optional per-board identity, RFC 4122-shaped (`8-4-4-4-12` lower-case
-    /// hex), used in Gerber X2 `%TF.ProjectId` and fabrication job files in
-    /// multi-board projects; falls back to [`Self::project_id`] when unset.
+    /// Per-board immutable identity, RFC 4122-shaped (`8-4-4-4-12` lower-case
+    /// hex), used uniformly across `.sparksmith` manifests, Gerber X2
+    /// `%TF.ProjectId`, and fabrication job files. Never falls back to
+    /// [`Self::project_id`] so distinct boards never share a fabrication GUID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_id: Option<String>,
     /// In key order, keys unique.
@@ -293,12 +294,6 @@ impl Production {
             && self.board_id.is_none()
             && self.waivers.is_empty()
             && self.panel.is_none()
-    }
-
-    /// Effective board manufacturing GUID: [`Self::board_id`] when set,
-    /// falling back to [`Self::project_id`] for single-board projects.
-    pub fn effective_board_id(&self) -> Option<&str> {
-        self.board_id.as_deref().or(self.project_id.as_deref())
     }
 
     /// The waiver of `key`, by binary search: keys are sorted on a valid
@@ -444,5 +439,19 @@ pub fn project_id_for(salt: &str, document: &[u8]) -> String {
     hasher.update(salt.as_bytes());
     hasher.update(b"\0");
     hasher.update(document);
+    guid_of(&hasher.finalize())
+}
+
+/// Allocate a distinct RFC 4122-shaped (`8-4-4-4-12` lower-case hex) immutable
+/// board identity from `salt` (host nonce / counter) and `context`.
+/// Domain-separated from [`project_id_for`] so a board's identity never
+/// collides with its container's `project_id`.
+pub fn board_id_for(salt: &str, context: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"sparksmith board id 1\0");
+    hasher.update(salt.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(context);
     guid_of(&hasher.finalize())
 }

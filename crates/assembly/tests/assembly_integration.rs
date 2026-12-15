@@ -1935,7 +1935,7 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
         "linked_mechanicals": [
             {
                 "id": "body-shell",
-                "mechanical_id": "main_shell",
+                "mechanical_id": "main-shell",
                 "name": "Main Shell",
                 "default_opacity": 45
             }
@@ -1966,14 +1966,14 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
     assert_eq!(
         mech.source_ref(),
         Some(MechanicalSourceRef::ContainerMechanical {
-            mechanical_id: "main_shell"
+            mechanical_id: "main-shell"
         })
     );
     assert_eq!(
         mech.container_mechanical_path().as_deref(),
-        Some("mechanical/main_shell.sc")
+        Some("mechanical/main-shell.sc")
     );
-    assert_eq!(mech.source_key(), "mechanical/main_shell.sc");
+    assert_eq!(mech.source_key(), "mechanical/main-shell.sc");
 
     // Helper constructor `LinkedMechanicalRef::in_container`.
     let helper_mech = LinkedMechanicalRef::in_container("lid", "top-lid");
@@ -1997,7 +1997,7 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
     let solved = ResolvedAssembly::solve(&spec, &projects)?;
     assert_eq!(
         solved.mechanicals["body-shell"].mechanical_id.as_deref(),
-        Some("main_shell")
+        Some("main-shell")
     );
     assert_eq!(solved.mechanicals["body-shell"].design_path, None);
 
@@ -2011,7 +2011,7 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
         .find(|l| l.kind == BomItemKind::MechanicalPart)
         .ok_or("expected mechanical BOM row")?;
     assert_eq!(mech_row.package, "SolidCraft");
-    assert_eq!(mech_row.notes, "mechanical/main_shell.sc");
+    assert_eq!(mech_row.notes, "mechanical/main-shell.sc");
 
     let panel = suggest_assembly_panel(&spec, &projects, None)?;
     assert_eq!(panel.distinct_boards, 2);

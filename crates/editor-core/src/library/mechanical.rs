@@ -294,41 +294,100 @@ impl PartSpec {
 }
 
 /// The variant key of `spec` for the part file `asset`: SHA-256 of the
-/// canonical JSON below. Its lands are [`MechanicalLand`]'s wire form,
-/// millimetres and degrees under the names `at`, `diameter`, `hole`, `size`
-/// and `rotation_deg`, exactly as when lands were stored as f64
-/// millimetres: a key stored then still finds its variant for every spec
-/// whose lengths have at most six decimals and whose rotations are within
-/// 0–360° at three (pinned by a test).
+/// canonical integer physical representation below (nanometres, millidegrees,
+/// counts, and milli-units in deterministic `BTreeMap` order so input /
+/// serialization order never affects the key, and any 1 nm or 1 millidegree
+/// change produces a distinct key).
 pub fn variant_key(spec: &PartSpec, asset: ContentHash) -> Result<ContentHash> {
+    #[derive(Serialize)]
+    #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+    enum CanonicalValue {
+        Nm(i64),
+        Mdeg(i64),
+        Count(u32),
+        Milli(i64),
+    }
+
+    #[derive(Serialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum CanonicalShape {
+        Circle {
+            diameter_nm: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            hole_nm: Option<i64>,
+        },
+        Rect {
+            width_nm: i64,
+            height_nm: i64,
+            rotation_mdeg: i32,
+        },
+        Hole {
+            diameter_nm: i64,
+        },
+    }
+
+    #[derive(Serialize)]
+    struct CanonicalLand {
+        x_nm: i64,
+        y_nm: i64,
+        shape: CanonicalShape,
+    }
+
     #[derive(Serialize)]
     struct Canonical<'a> {
         asset: String,
-        values: BTreeMap<&'a str, serde_json::Value>,
-        lands: &'a [MechanicalLand],
+        values: BTreeMap<&'a str, CanonicalValue>,
+        lands: BTreeMap<&'a str, CanonicalLand>,
         pads: PadUse,
         bom: bool,
         pick_and_place: bool,
     }
-    // Values in their form before they were integers (file version 3), so
-    // a stored key still finds its variant.
+
     let values = spec
         .values
         .iter()
         .map(|(name, value)| {
-            let legacy = match *value {
-                PartValue::Nm(v) => serde_json::json!({"mm": v as f64 / 1_000_000.0}),
-                PartValue::Mdeg(v) => serde_json::json!({"deg": v as f64 / 1000.0}),
-                PartValue::Count(n) => serde_json::json!({"count": n}),
-                PartValue::Milli(v) => serde_json::json!({"number": v as f64 / 1000.0}),
+            let canonical = match *value {
+                PartValue::Nm(v) => CanonicalValue::Nm(v),
+                PartValue::Mdeg(v) => CanonicalValue::Mdeg(v),
+                PartValue::Count(n) => CanonicalValue::Count(n),
+                PartValue::Milli(v) => CanonicalValue::Milli(v),
             };
-            (name.as_str(), legacy)
+            (name.as_str(), canonical)
+        })
+        .collect();
+    let lands = spec
+        .lands
+        .iter()
+        .map(|land| {
+            let shape = match land.shape {
+                LandShape::Circle { diameter, hole } => CanonicalShape::Circle {
+                    diameter_nm: diameter.get(),
+                    hole_nm: hole.map(Nm::get),
+                },
+                LandShape::Rect { size, rotation_deg } => CanonicalShape::Rect {
+                    width_nm: size.x_nm.get(),
+                    height_nm: size.y_nm.get(),
+                    rotation_mdeg: rotation_deg.0.millidegrees(),
+                },
+                LandShape::Hole { diameter } => CanonicalShape::Hole {
+                    diameter_nm: diameter.get(),
+                },
+            };
+            (
+                land.name.as_str(),
+                CanonicalLand {
+                    x_nm: land.at.x_nm.get(),
+                    y_nm: land.at.y_nm.get(),
+                    shape,
+                },
+            )
         })
         .collect();
     let text = serde_json::to_vec(&Canonical {
         asset: asset.to_string(),
         values,
-        lands: &spec.lands,
+        lands,
         pads: spec.pads,
         bom: spec.bom,
         pick_and_place: spec.in_pick_and_place(),

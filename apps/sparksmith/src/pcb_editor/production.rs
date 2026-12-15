@@ -2532,7 +2532,7 @@ fn fab_order_project_key(
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         return format!("path:{}", canonical.display());
     }
-    if let Some(board_id) = project.production.effective_board_id() {
+    if let Some(board_id) = project.production.board_id.as_deref() {
         return format!("board:{board_id}");
     }
     format!("name:{}", project.name)

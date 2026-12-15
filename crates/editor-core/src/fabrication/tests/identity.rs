@@ -73,7 +73,7 @@ fn identity(set: &FabricationSet) -> Fallible<[String; 3]> {
 }
 
 fn with_id(mut project: Project, id: &str) -> Project {
-    project.production.project_id = Some(id.into());
+    project.production.board_id = Some(id.into());
     project
 }
 
@@ -273,5 +273,42 @@ fn the_revision_is_a_digest_of_the_delivered_bytes_only() -> Fallible<()> {
     )?;
     assert!(set.files.iter().any(|f| f.name.ends_with("-drawing.pdf")));
     assert_eq!(set.identity.revision, same.0);
+    Ok(())
+}
+
+#[test]
+fn two_boards_sharing_project_id_never_share_a_fabrication_guid() -> Fallible<()> {
+    let base = Engine::showcase()?.project().clone();
+    let shared_project_id = "a215ce2c-c314-8cde-97d8-4f17a34d5cfb";
+
+    let mut board_a = base.clone();
+    board_a.production.project_id = Some(shared_project_id.into());
+    board_a.production.board_id = None;
+
+    let mut board_b = base;
+    board_b.production.project_id = Some(shared_project_id.into());
+    board_b.production.board_id = None;
+    board_b.fabrication.pad_finish = PadFinish::Hasl;
+
+    let id_a = identity(&set(&board_a)?)?;
+    let id_b = identity(&set(&board_b)?)?;
+    assert_ne!(
+        id_a[1], shared_project_id,
+        "unset board_id must never fall back to shared project_id"
+    );
+    assert_ne!(
+        id_b[1], shared_project_id,
+        "unset board_id must never fall back to shared project_id"
+    );
+    assert_ne!(
+        id_a[1], id_b[1],
+        "distinct boards sharing a project_id must produce distinct fabrication GUIDs"
+    );
+
+    // Explicit per-board UUIDs are used directly and stay distinct.
+    board_a.production.board_id = Some(A.into());
+    board_b.production.board_id = Some(B.into());
+    assert_eq!(identity(&set(&board_a)?)?[1], A);
+    assert_eq!(identity(&set(&board_b)?)?[1], B);
     Ok(())
 }

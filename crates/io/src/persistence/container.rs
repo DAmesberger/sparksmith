@@ -776,21 +776,6 @@ fn check_total(tree: &FileSet, recovery: Option<&[u8]>) -> Result<()> {
     Ok(())
 }
 
-/// Fail closed if `file` came from a multi-board or non-default-board
-/// container and a caller attempts to sync/upload it through a single-board
-/// `main` sync path without explicit board selection or multi-board support.
-pub fn check_single_board_sync(file: &EditorFile) -> Result<()> {
-    format::check_single_board_sync(file).map_err(Into::into)
-}
-
-/// Validate single-board `main` sync eligibility and encode `file` into its
-/// deterministic `.sparksmith` ZIP container bytes. Fails closed on
-/// multi-board or non-default-board containers.
-pub fn encode_single_board_sync_bytes(file: &EditorFile) -> Result<Vec<u8>> {
-    check_single_board_sync(file)?;
-    encode_container_bytes(file)
-}
-
 /// Encode `file` into its deterministic `.sparksmith` ZIP container bytes in
 /// memory (identical byte-for-byte to [`write`]).
 pub fn encode_container_bytes(file: &EditorFile) -> Result<Vec<u8>> {

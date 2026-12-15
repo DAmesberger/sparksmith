@@ -91,45 +91,6 @@ pub fn active_board_prefix(file: &EditorFile) -> &str {
         .map_or(DEFAULT_BOARD_PREFIX, |c| c.active_board_path.as_str())
 }
 
-/// Fail closed when a caller attempts to sync/upload a multi-board or
-/// non-default-board container through a single-board `main` sync path without
-/// explicit board selection or multi-board sync support.
-pub fn check_single_board_sync(file: &EditorFile) -> Result<()> {
-    let Some(container) = file.project.container_state() else {
-        return Ok(());
-    };
-    let mut board_ids: Vec<&str> = container.boards.iter().map(|b| b.id.as_str()).collect();
-    let sibling_slugs = container.sibling_board_slugs();
-    for slug in &sibling_slugs {
-        if !board_ids.contains(&slug.as_str()) {
-            let all_ids = if board_ids.is_empty() {
-                slug.clone()
-            } else {
-                format!("{}, {slug}", board_ids.join(", "))
-            };
-            return Err(Error::Invalid(format!(
-                "Cannot sync multi-board project ({all_ids}) through the single-board '{DEFAULT_BOARD_ID}' sync path; explicit board-aware sync is required so sibling boards are not uploaded under the wrong board slug."
-            )));
-        }
-    }
-    if board_ids.len() > 1 {
-        board_ids.dedup();
-        return Err(Error::Invalid(format!(
-            "Cannot sync multi-board project ({}) through the single-board '{DEFAULT_BOARD_ID}' sync path; explicit board-aware sync is required so sibling boards are not uploaded under the wrong board slug.",
-            board_ids.join(", ")
-        )));
-    }
-    if container.active_board_id != DEFAULT_BOARD_ID
-        || container.active_board_path != DEFAULT_BOARD_PREFIX
-    {
-        return Err(Error::Invalid(format!(
-            "Cannot sync non-default board '{}' ({}) through the single-board '{DEFAULT_BOARD_ID}' sync path; explicit board-targeted sync is required so '{}' is not misattributed as '{DEFAULT_BOARD_ID}'.",
-            container.active_board_id, container.active_board_path, container.active_board_id
-        )));
-    }
-    Ok(())
-}
-
 /// Features required by newer files that this build understands.
 pub const SUPPORTED_REQUIRED_FEATURES: &[&str] = &[];
 
@@ -148,26 +109,22 @@ pub enum LoadMode {
     Summary,
 }
 
-/// Validate a board slug: `[a-z0-9][a-z0-9_-]{0,63}`.
+/// Validate a canonical board identifier (matching `sparksmith_hub_contract::ids::BoardSlug::parse`):
+/// 1–64 lower-case ASCII letters and digits in non-empty words separated by single `-`.
+/// Rejects underscores (`sensor_aux`), doubled hyphens (`a--b`), and leading/trailing hyphens (`a-`).
+/// Accepts lowercase hyphenated UUIDs (`8-4-4-4-12`, 36 chars) and canonical slugs.
 pub fn validate_board_slug(slug: &str) -> Result<()> {
-    let bytes = slug.as_bytes();
-    if bytes.is_empty() || bytes.len() > 64 {
+    let valid = !slug.is_empty()
+        && slug.len() <= 64
+        && slug.split('-').all(|word| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        });
+    if !valid {
         return Err(Error::Invalid(format!(
-            "invalid board id '{slug}': must be 1–64 characters matching [a-z0-9][a-z0-9_-]*"
-        )));
-    }
-    let first = bytes[0];
-    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-        return Err(Error::Invalid(format!(
-            "invalid board id '{slug}': must start with a lower-case ASCII letter or digit"
-        )));
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
-    {
-        return Err(Error::Invalid(format!(
-            "invalid board id '{slug}': may use only [a-z0-9_-]"
+            "invalid board id '{slug}': must be 1–64 lower-case ASCII letters and digits joined by single '-'"
         )));
     }
     Ok(())
@@ -610,15 +567,7 @@ pub fn decode_multi_board_tree(files: &FileSet, mode: LoadMode) -> Result<MultiB
     check_manifest_requirements(manifest.min_reader_version, &manifest.required_features)?;
     validate_manifest_boards(&manifest.boards)?;
 
-    let board_entries = if manifest.boards.is_empty() {
-        vec![BoardManifestEntry {
-            id: DEFAULT_BOARD_ID.to_owned(),
-            name: manifest.name.clone(),
-            path: DEFAULT_BOARD_PREFIX.to_owned(),
-        }]
-    } else {
-        manifest.boards.clone()
-    };
+    let board_entries = manifest.boards.clone();
 
     // Decode every board subtree first so `used_assets` holds the union of all
     // board clearance-grid assets before `decode_library` validates assets.
@@ -1159,9 +1108,9 @@ pub fn decode_board_from_tree(
     let decoded =
         decode_board_subtree(files, &mut remaining, &mut used_assets, &board_prefix, mode)?;
 
-    // Collect any clearance grid assets referenced by sibling boards so we
+    // Collect any clearance grid assets referenced by declared sibling boards so we
     // never reject valid sibling-board assets in multi-board containers.
-    let sibling_assets = collect_sibling_board_assets(files, &board_prefix);
+    let sibling_assets = collect_sibling_board_assets(files, &board_prefix, &manifest.boards);
 
     // Library & assets
     let library = decode_library(
@@ -1176,7 +1125,7 @@ pub fn decode_board_from_tree(
     // Drafts
     let drafts = decode_drafts(files, &mut remaining, FILE_VERSION)?;
 
-    // Capture untouched sibling boards, assemblies, mechanical files, and
+    // Capture untouched declared sibling boards, assemblies, mechanical files, and
     // sibling-referenced assets before dropping them from `remaining`.
     let mut preserved_entries: BTreeMap<String, PreservedEntry> = BTreeMap::new();
     for hash in &sibling_assets {
@@ -1194,7 +1143,7 @@ pub fn decode_board_from_tree(
         }
     }
     for &path in &remaining {
-        if is_passthrough_path(path, &board_prefix)
+        if is_listed_passthrough_path(path, &board_prefix, &manifest.boards)
             && !path.starts_with("cache/")
             && let Some(bytes) = files.get(path)
         {
@@ -1203,8 +1152,8 @@ pub fn decode_board_from_tree(
     }
 
     // Allow unified project-tree optional sections (multi-board assemblies,
-    // linked mechanical designs, sibling boards, and disposable cache files).
-    remaining.retain(|path| !is_passthrough_path(path, &board_prefix));
+    // linked mechanical designs, declared sibling boards, and disposable cache files).
+    remaining.retain(|path| !is_listed_passthrough_path(path, &board_prefix, &manifest.boards));
 
     // Refuse any remaining unknown file by name.
     if let Some(extra) = remaining.iter().next() {
@@ -1650,11 +1599,22 @@ fn file_bytes_from_preserved(entry: &PreservedEntry) -> FileBytes {
 }
 
 fn validate_manifest_boards(boards: &[BoardManifestEntry]) -> Result<()> {
+    if boards.is_empty() {
+        return Err(Error::Invalid(format!(
+            "{MANIFEST_PATH}: project manifest must list at least one board"
+        )));
+    }
     let mut seen_ids = BTreeSet::new();
     let mut seen_paths = BTreeSet::new();
     for entry in boards {
         validate_board_slug(&entry.id)?;
-        let _ = validate_board_path(&entry.path)?;
+        let path_slug = validate_board_path(&entry.path)?;
+        if path_slug != entry.id {
+            return Err(Error::Invalid(format!(
+                "{MANIFEST_PATH}: board '{}' path '{}' does not match 'boards/{}'",
+                entry.id, entry.path, entry.id
+            )));
+        }
         if !seen_ids.insert(entry.id.as_str()) {
             return Err(Error::Invalid(format!(
                 "{MANIFEST_PATH}: duplicate board id '{}'",
@@ -1679,15 +1639,20 @@ pub(super) fn resolve_board_entry(
         Some(wanted) => boards.iter().find(|b| b.id == wanted).ok_or_else(|| {
             Error::NotFound(format!("board '{wanted}' is not listed in {MANIFEST_PATH}"))
         })?,
-        None => match boards.first() {
-            Some(first) => first,
-            None => {
-                return Ok((DEFAULT_BOARD_ID.to_owned(), DEFAULT_BOARD_PREFIX.to_owned()));
-            }
-        },
+        None => boards.first().ok_or_else(|| {
+            Error::Invalid(format!(
+                "{MANIFEST_PATH}: project manifest must list at least one board"
+            ))
+        })?,
     };
     validate_board_slug(&entry.id)?;
-    let _slug = validate_board_path(&entry.path)?;
+    let path_slug = validate_board_path(&entry.path)?;
+    if path_slug != entry.id {
+        return Err(Error::Invalid(format!(
+            "{MANIFEST_PATH}: board '{}' path '{}' does not match 'boards/{}'",
+            entry.id, entry.path, entry.id
+        )));
+    }
     Ok((entry.id.clone(), entry.path.clone()))
 }
 
@@ -1723,16 +1688,36 @@ pub(super) fn check_manifest_requirements(
     Ok(())
 }
 
+/// Whether `path` belongs to an optional or declared sibling-board section that
+/// decoding one board leaves untouched. Unlisted `boards/<other>/` subtrees are
+/// explicitly rejected (never passed through).
+fn is_listed_passthrough_path(
+    path: &str,
+    active_board_prefix: &str,
+    declared_boards: &[BoardManifestEntry],
+) -> bool {
+    if is_non_board_passthrough(path) {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("boards/")
+        && let Some((slug, _)) = rest.split_once('/')
+    {
+        let prefix = format!("boards/{slug}");
+        if prefix != active_board_prefix
+            && validate_board_slug(slug).is_ok()
+            && declared_boards.iter().any(|b| b.path == prefix)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether `path` belongs to an optional or sibling-board unified-container
-/// section that decoding one board leaves untouched.
+/// section (used by forward-compat sanitizer in `newer.rs` before strict
+/// `decode_board_from_tree` validates declared boards).
 pub(super) fn is_passthrough_path(path: &str, active_board_prefix: &str) -> bool {
-    if path.starts_with("cache/") {
-        return true;
-    }
-    if path.starts_with("assemblies/") && path.ends_with(".json") {
-        return true;
-    }
-    if matches!(file_kind(path), Ok(FileKind::Mechanical)) {
+    if is_non_board_passthrough(path) {
         return true;
     }
     if let Some(rest) = path.strip_prefix("boards/")
@@ -1749,13 +1734,14 @@ pub(super) fn is_passthrough_path(path: &str, active_board_prefix: &str) -> bool
 fn collect_sibling_board_assets(
     files: &FileSet,
     active_board_prefix: &str,
+    declared_boards: &[BoardManifestEntry],
 ) -> BTreeSet<ContentHash> {
     let mut out = BTreeSet::new();
     let active_links = format!("{active_board_prefix}/{}", records::ASSEMBLY_LINKS.path);
     for (path, bytes) in files.iter() {
         if path != active_links
-            && path.starts_with("boards/")
-            && path.ends_with("/assembly-links.jsonl")
+            && let Some(board_prefix) = path.strip_suffix("/assembly-links.jsonl")
+            && declared_boards.iter().any(|b| b.path == board_prefix)
             && let Ok(parsed) = layout::read_collection::<StoredAssemblyLink>(
                 path,
                 bytes.as_slice(),

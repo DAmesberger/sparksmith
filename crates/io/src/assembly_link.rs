@@ -228,8 +228,9 @@ impl WatchEntry {
         match self.pending {
             Some((stamp, first_seen)) if stamp == current => {
                 if now.saturating_duration_since(first_seen) >= debounce {
-                    self.applied_stamp = Some(current);
-                    self.pending = None;
+                    // Do NOT mark `current` consumed during polling: the caller
+                    // must explicitly acknowledge the stamp once reviewed so
+                    // concurrent multi-link edits are never dropped.
                     WatchEvent::Changed(current)
                 } else {
                     WatchEvent::Debouncing
@@ -238,8 +239,6 @@ impl WatchEntry {
             _ => {
                 self.pending = Some((current, now));
                 if debounce.is_zero() {
-                    self.applied_stamp = Some(current);
-                    self.pending = None;
                     WatchEvent::Changed(current)
                 } else {
                     WatchEvent::Debouncing
@@ -358,6 +357,28 @@ impl LinkedDesignWatch {
         self.entries.entry(id).or_default().mark_synced(path);
     }
 
+    /// Acknowledge a reviewed `stamp` on the default single-link slot so
+    /// subsequent polls stop emitting `WatchEvent::Changed(stamp)`.
+    pub fn acknowledge(&mut self, stamp: FileStamp) {
+        self.acknowledge_link(DEFAULT_WATCH_LINK, stamp);
+    }
+
+    /// Acknowledge a reviewed `stamp` for a specific link `id` so subsequent
+    /// polls return `WatchEvent::Idle` until the file changes again.
+    pub fn acknowledge_link(&mut self, id: AssemblyLinkId, stamp: FileStamp) {
+        if id != DEFAULT_WATCH_LINK
+            && self.entries.len() >= MAX_ASSEMBLY_LINKS
+            && !self.entries.contains_key(&id)
+        {
+            return;
+        }
+        let entry = self.entries.entry(id).or_default();
+        entry.applied_stamp = Some(stamp);
+        if entry.pending.is_some_and(|(s, _)| s == stamp) {
+            entry.pending = None;
+        }
+    }
+
     /// Poll `path` at monotonic instant `now` on the default single-link slot.
     pub fn poll_at(&mut self, path: &Path, now: std::time::Instant) -> WatchEvent {
         self.poll_link_at(DEFAULT_WATCH_LINK, path, now)
@@ -452,13 +473,24 @@ mod watch_tests {
             WatchEvent::Debouncing
         );
 
-        // After debounce window with stable metadata -> emits Changed once!
+        // After debounce window with stable metadata -> emits Changed without consuming it.
         let ev = watch.poll_at(&path, t1 + Duration::from_millis(350));
-        assert!(matches!(ev, WatchEvent::Changed(_)), "got {ev:?}");
+        let WatchEvent::Changed(stamp_v2) = ev else {
+            return Err(std::io::Error::other(format!(
+                "expected Changed, got {ev:?}"
+            )));
+        };
 
-        // Subsequent poll without further edits -> Idle.
+        // Polling again BEFORE explicit acknowledgement still reports Changed (never dropped!).
         assert_eq!(
             watch.poll_at(&path, t1 + Duration::from_secs(2)),
+            WatchEvent::Changed(stamp_v2)
+        );
+
+        // Once explicitly acknowledged after review -> Idle.
+        watch.acknowledge(stamp_v2);
+        assert_eq!(
+            watch.poll_at(&path, t1 + Duration::from_secs(3)),
             WatchEvent::Idle
         );
 
@@ -544,11 +576,13 @@ mod watch_tests {
             ]
         );
         let ev2 = watch.poll_links_at(&links, t1 + Duration::from_millis(250));
-        assert!(matches!(
-            ev2[0],
-            (AssemblyLinkId(1), WatchEvent::Changed(_))
-        ));
+        let WatchEvent::Changed(stamp_a) = ev2[0].1 else {
+            return Err(std::io::Error::other(format!(
+                "expected link_a Changed, got {ev2:?}"
+            )));
+        };
         assert_eq!(ev2[1], (AssemblyLinkId(2), WatchEvent::Idle));
+        watch.acknowledge_link(AssemblyLinkId(1), stamp_a);
 
         // Pause only link_b -> editing link_b stays Idle while link_a still watches.
         watch.set_link_paused(AssemblyLinkId(2), true);
@@ -559,21 +593,48 @@ mod watch_tests {
         let ev3 = watch.poll_links_at(&links, t2);
         assert_eq!(ev3[1], (AssemblyLinkId(2), WatchEvent::Idle));
 
-        // Resume link_b -> change detected cleanly.
+        // Resume link_b AND edit link_a in the same debounce window -> BOTH emit Changed
+        // and acknowledging link_a leaves link_b unacknowledged until reviewed!
         watch.set_link_paused(AssemblyLinkId(2), false);
+        std::fs::write(&link_a.1, b"a-v3-simultaneous-edit-bytes")?;
         let t3 = t2 + Duration::from_secs(1);
         assert_eq!(
-            watch.poll_links_at(&links, t3)[1],
-            (AssemblyLinkId(2), WatchEvent::Debouncing)
+            watch.poll_links_at(&links, t3),
+            vec![
+                (AssemblyLinkId(1), WatchEvent::Debouncing),
+                (AssemblyLinkId(2), WatchEvent::Debouncing),
+            ]
         );
-        assert!(matches!(
-            watch.poll_links_at(&links, t3 + Duration::from_millis(250))[1],
-            (AssemblyLinkId(2), WatchEvent::Changed(_))
-        ));
+        let ev4 = watch.poll_links_at(&links, t3 + Duration::from_millis(250));
+        let (WatchEvent::Changed(stamp_a3), WatchEvent::Changed(stamp_b2)) = (ev4[0].1, ev4[1].1)
+        else {
+            return Err(std::io::Error::other(format!(
+                "expected both links Changed, got {ev4:?}"
+            )));
+        };
+        // Acknowledge only link_a -> link_a goes Idle while link_b stays Changed!
+        watch.acknowledge_link(AssemblyLinkId(1), stamp_a3);
+        let ev5 = watch.poll_links_at(&links, t3 + Duration::from_secs(2));
+        assert_eq!(
+            ev5,
+            vec![
+                (AssemblyLinkId(1), WatchEvent::Idle),
+                (AssemblyLinkId(2), WatchEvent::Changed(stamp_b2)),
+            ]
+        );
+        // Acknowledge link_b -> both Idle.
+        watch.acknowledge_link(AssemblyLinkId(2), stamp_b2);
+        assert_eq!(
+            watch.poll_links_at(&links, t3 + Duration::from_secs(4)),
+            vec![
+                (AssemblyLinkId(1), WatchEvent::Idle),
+                (AssemblyLinkId(2), WatchEvent::Idle),
+            ]
+        );
 
         // Removing link_a from active list prunes its WatchEntry.
         let remaining = vec![link_b];
-        let _ = watch.poll_links_at(&remaining, t3 + Duration::from_secs(2));
+        let _ = watch.poll_links_at(&remaining, t3 + Duration::from_secs(6));
         assert_eq!(watch.tracked_count(), 1);
         Ok(())
     }

@@ -29,9 +29,9 @@ pub use tree::{
     AssemblyManifestEntry, BoardManifestEntry, ContainerState, DEFAULT_BOARD_ID,
     DEFAULT_BOARD_PREFIX, LoadMode, MANIFEST_PATH, MechanicalManifestEntry, MultiBoardFile,
     PreservedEntry, ProjectKind, SUPPORTED_REQUIRED_FEATURES, active_board_id, active_board_prefix,
-    check_single_board_sync, decode_board_from_tree, decode_multi_board_tree, decode_tree,
-    encode_multi_board_tree, encode_tree, encode_tree_with_board_id, referenced_asset_hashes,
-    validate_board_path, validate_board_slug,
+    decode_board_from_tree, decode_multi_board_tree, decode_tree, encode_multi_board_tree,
+    encode_tree, encode_tree_with_board_id, referenced_asset_hashes, validate_board_path,
+    validate_board_slug,
 };
 
 use crate::diagnostics::{Error, Result};

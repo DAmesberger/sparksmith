@@ -66,6 +66,7 @@ fn activity_text(work: &str, path: &Path, elapsed: f64) -> (String, Option<Durat
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamp {
     epoch: u64,
+    workspace_generation: u64,
     revision: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,7 +123,11 @@ struct Controller {
 }
 impl Controller {
     fn new(revision: u64) -> Self {
-        let current = Stamp { epoch: 0, revision };
+        let current = Stamp {
+            epoch: 0,
+            workspace_generation: 0,
+            revision,
+        };
         Self {
             saved: Some(current.clone()),
             current,
@@ -155,6 +160,7 @@ impl Controller {
     fn observe(&mut self, revision: u64) -> bool {
         let next = Stamp {
             epoch: self.current.epoch,
+            workspace_generation: self.current.workspace_generation,
             revision,
         };
         let changed = next != self.current;
@@ -255,7 +261,11 @@ impl Controller {
             .epoch
             .checked_add(1)
             .ok_or("Document identity exhausted")?;
-        self.current = Stamp { epoch, revision };
+        self.current = Stamp {
+            epoch,
+            workspace_generation: 0,
+            revision,
+        };
         self.saved = if recovered {
             None
         } else {
@@ -773,11 +783,16 @@ pub struct FileUi {
     /// The current document; cloning shares its data.
     document: Document,
     captured: Option<Document>,
-    /// Multi-board snapshot cached for multi-board / non-default saves & recovery.
+    /// Multi-board snapshot cached for multi-board / non-default saves & recovery,
+    /// bound strictly to `(document_epoch, workspace_generation, active_revision)`.
     multi_snapshot: Option<(MultiBoardFile, String)>,
     captured_multi: Option<(MultiBoardFile, String)>,
-    multi_generation: u64,
+    multi_snapshot_key: Option<(u64, u64, u64)>,
+    /// Document epoch whose workspace generation has been aligned on initial adoption.
+    workspace_epoch_observed: Option<u64>,
     workspace_dirty: bool,
+    /// Quitting a clean document while a 3D model or studio render export is running.
+    quit_export_prompt: bool,
     /// The content last saved (or opened). Undo and redo restore shared
     /// snapshots, so returning to it is seen by identity, not by revision.
     saved_document: Option<Document>,
@@ -906,8 +921,10 @@ impl FileUi {
             captured: None,
             multi_snapshot: None,
             captured_multi: None,
-            multi_generation: 0,
+            multi_snapshot_key: None,
+            workspace_epoch_observed: None,
             workspace_dirty: false,
+            quit_export_prompt: false,
             saved_document: Some(engine.document().clone()),
             picker,
             folder: home_directory(),
@@ -987,7 +1004,8 @@ impl FileUi {
     }
     /// Observe the active board engine alongside the multi-board
     /// [`crate::app::workspace::ProjectWorkspace`], keeping dirty state and
-    /// multi-board save/recovery snapshots synchronized across board switches.
+    /// multi-board save/recovery snapshots synchronized across board switches
+    /// and strictly bound to `(document_epoch, workspace_generation, active_revision)`.
     pub(crate) fn observe_workspace(
         &mut self,
         engine: &Engine,
@@ -995,9 +1013,25 @@ impl FileUi {
         now: f64,
     ) {
         self.observe(engine, now);
+        let epoch = self.controller.current.epoch;
+        let first_for_epoch = self.workspace_epoch_observed != Some(epoch);
+        self.workspace_epoch_observed = Some(epoch);
+        let dirty_now = workspace.is_any_dirty(engine);
+
+        if self.controller.current.workspace_generation != workspace.generation {
+            self.controller.current.workspace_generation = workspace.generation;
+            if first_for_epoch
+                && !dirty_now
+                && self.controller.saved.as_ref().is_some_and(|s| {
+                    s.epoch == epoch && s.revision == self.controller.current.revision
+                })
+            {
+                self.controller.back_at_saved();
+            }
+        }
+
         let needs_multi = workspace.needs_multi_board_io(engine);
         if needs_multi {
-            let dirty_now = workspace.is_any_dirty(engine);
             if dirty_now && !self.controller.dirty() {
                 self.controller.saved = None;
                 self.changed_at = now;
@@ -1007,18 +1041,44 @@ impl FileUi {
                 self.clear_recovery(false);
             }
             self.workspace_dirty = dirty_now;
-            if self.multi_snapshot.is_none() || self.multi_generation != workspace.generation {
+            let snapshot_key = (epoch, workspace.generation, engine.revision());
+            if self.multi_snapshot.is_none() || self.multi_snapshot_key != Some(snapshot_key) {
                 self.multi_snapshot = Some((
                     workspace.to_multi_board_file(engine),
                     workspace.active_board_id().to_owned(),
                 ));
-                self.multi_generation = workspace.generation;
+                self.multi_snapshot_key = Some(snapshot_key);
             }
         } else {
+            if !dirty_now
+                && self.controller.dirty()
+                && self.controller.saved.as_ref().is_some_and(|s| {
+                    s.epoch == epoch && s.revision == self.controller.current.revision
+                })
+            {
+                self.controller.back_at_saved();
+            }
             self.workspace_dirty = false;
             self.multi_snapshot = None;
-            self.multi_generation = 0;
+            self.multi_snapshot_key = None;
         }
+    }
+
+    /// Return the cached multi-board snapshot only if it belongs to the active
+    /// document epoch (preventing cross-project snapshot reuse).
+    fn current_epoch_multi_snapshot(&self) -> Option<(MultiBoardFile, String)> {
+        let epoch = self.controller.current.epoch;
+        if self.multi_snapshot_key.is_some_and(|(e, _, _)| e == epoch) {
+            self.multi_snapshot.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Whether an independent export job (3D model or studio render) that
+    /// quitting would abort is currently running.
+    pub fn export_running(&self) -> bool {
+        self.model_export.busy() || self.studio_render_export.busy()
     }
 
     pub fn dirty(&self) -> bool {
@@ -1147,7 +1207,10 @@ impl FileUi {
         let flight = self.controller.flight.as_ref().is_some_and(|f| {
             f.kind == Kind::Close || matches!(f.continuation, Some(Transition::Close))
         });
-        if self.close_pending || flight || matches!(self.controller.prompt, Some(Transition::Close))
+        if self.close_pending
+            || self.quit_export_prompt
+            || flight
+            || matches!(self.controller.prompt, Some(Transition::Close))
         {
             Quitting::Asking
         } else {
@@ -1155,11 +1218,14 @@ impl FileUi {
         }
     }
     pub fn prompting(&self) -> bool {
-        self.controller.prompt.is_some() || self.not_saved.is_some() || !self.recoveries.is_empty()
+        self.controller.prompt.is_some()
+            || self.not_saved.is_some()
+            || self.quit_export_prompt
+            || !self.recoveries.is_empty()
     }
-    /// Whether a non-recovery modal prompt (unsaved-changes or save-refused) is active.
+    /// Whether a non-recovery modal prompt (unsaved-changes, quit-export, or save-refused) is active.
     pub fn has_blocking_prompt(&self) -> bool {
-        self.controller.prompt.is_some() || self.not_saved.is_some()
+        self.controller.prompt.is_some() || self.not_saved.is_some() || self.quit_export_prompt
     }
     /// Take the path of a just-completed save so async thumbnail refresh can
     /// run off the save critical path.
@@ -1253,6 +1319,13 @@ impl FileUi {
             self.restored_origin = None;
         }
         self.not_saved = None;
+        self.quit_export_prompt = false;
+        self.captured = None;
+        self.multi_snapshot = None;
+        self.captured_multi = None;
+        self.multi_snapshot_key = None;
+        self.workspace_epoch_observed = None;
+        self.workspace_dirty = false;
         self.document = engine.document().clone();
         self.saved_document = (!recovered).then(|| self.document.clone());
         self.model_export.document_opened();
@@ -1301,6 +1374,7 @@ impl FileUi {
                 } => {
                     let stamp = Stamp {
                         epoch: self.controller.current.epoch,
+                        workspace_generation: self.controller.current.workspace_generation,
                         revision,
                     };
                     self.controller.path = Some(path);
@@ -1326,6 +1400,13 @@ impl FileUi {
     fn adopted(&mut self, engine: &Engine, revision: u64) {
         self.restored_origin = None;
         self.restored_source = None;
+        self.quit_export_prompt = false;
+        self.captured = None;
+        self.multi_snapshot = None;
+        self.captured_multi = None;
+        self.multi_snapshot_key = None;
+        self.workspace_epoch_observed = None;
+        self.workspace_dirty = false;
         self.document = engine.document().clone();
         self.saved_document = (revision == engine.revision()).then(|| self.document.clone());
         self.model_export.document_opened();
@@ -1349,12 +1430,9 @@ impl FileUi {
             return Ok(true);
         }
         let origin = self.controller.path.clone();
-        self.recovery.end_with(
-            &self.document,
-            self.multi_snapshot.as_ref(),
-            origin.as_deref(),
-            say,
-        )?;
+        let multi = self.current_epoch_multi_snapshot();
+        self.recovery
+            .end_with(&self.document, multi.as_ref(), origin.as_deref(), say)?;
         self.controller.recovered = Some(self.controller.current.clone());
         // This session holds the restored work in its own snapshot now.
         let epoch = self.controller.current.epoch;
@@ -1384,7 +1462,7 @@ impl FileUi {
         match self.controller.start(kind, continuation) {
             Ok(ticket) => {
                 self.captured = Some(self.document.clone());
-                self.captured_multi = self.multi_snapshot.clone();
+                self.captured_multi = self.current_epoch_multi_snapshot();
                 Some(ticket)
             }
             Err(error) => {
@@ -1420,6 +1498,12 @@ impl FileUi {
             // launch, as "Keep for later" does.
             self.recoveries.clear();
             self.older_recoveries.clear();
+            if !self.dirty() && self.export_running() {
+                // Quitting would abort a running 3D/studio export on a clean board:
+                // confirm with the person before stopping it.
+                self.quit_export_prompt = true;
+                return;
+            }
         }
         if self.busy() || self.prompting() {
             return;
@@ -1735,6 +1819,17 @@ impl FileUi {
         }));
         receiver
     }
+    /// Save As directly to `path` without opening the native picker (used by tests).
+    #[cfg(test)]
+    pub(crate) fn save_as_to(&mut self, path: PathBuf) {
+        if self.busy() || self.prompting() {
+            return;
+        }
+        if let Some(ticket) = self.begin(Kind::Save, None) {
+            let expected = self.expected_at(&path);
+            self.write(ticket, path, expected, WriteProtected::Refuse);
+        }
+    }
     /// Save as an F4 git-friendly folder project directly to `path` (used by tests).
     #[cfg(test)]
     pub(crate) fn save_as_folder_to(&mut self, path: PathBuf) {
@@ -1879,6 +1974,10 @@ impl FileUi {
             self.close_pending = false;
             self.request(Action::Close);
         }
+        if self.quit_export_prompt && !self.export_running() {
+            self.quit_export_prompt = false;
+            self.request(Action::Close);
+        }
         // Once closing (Don't Save), no new snapshot brings the work back.
         if self.controller.dirty()
             && !self.closed
@@ -1898,10 +1997,11 @@ impl FileUi {
                 if let Ok(ticket) = self.controller.allocate() {
                     self.unkept_since = None;
                     self.controller.recovery_flight = Some(ticket.clone());
+                    let multi = self.current_epoch_multi_snapshot();
                     self.send(Job::Recover(
                         ticket,
                         self.document.clone(),
-                        self.multi_snapshot.clone(),
+                        multi,
                         self.controller.path.clone(),
                     ));
                 }
@@ -2409,6 +2509,42 @@ impl FileUi {
             self.not_saved_dialog(ctx, refused);
             return;
         }
+        if self.quit_export_prompt {
+            let mut stop_and_quit = false;
+            let mut keep_waiting = false;
+            ui_kit::Window::new(
+                egui::Id::unique("file-quit-export"),
+                "status_warning",
+                "Export in progress — quit anyway?",
+            )
+            .required()
+            .show_body(ctx, |ui| {
+                dialog_body(ui, |ui| {
+                    crate::kit::status(
+                        ui,
+                        "A 3D model or studio render export is still running. Quitting now will stop it and discard its output.",
+                        crate::kit::Tone::Dim,
+                    );
+                    crate::kit::actions(ui, |ui| {
+                        if crate::kit::primary(ui, "Keep waiting", true).clicked() {
+                            keep_waiting = true;
+                        }
+                        if ui_kit::button(ui, "Stop export and quit", Button::DangerOutlined)
+                            .clicked()
+                        {
+                            stop_and_quit = true;
+                        }
+                    });
+                });
+            });
+            if keep_waiting {
+                self.quit_export_prompt = false;
+            } else if stop_and_quit {
+                self.quit_export_prompt = false;
+                self.proceed(Transition::Close);
+            }
+            return;
+        }
         if let Some(transition) = &self.controller.prompt {
             let title = match transition {
                 Transition::Close => "Save changes before quitting?",
@@ -2416,6 +2552,7 @@ impl FileUi {
                     "Save changes before continuing?"
                 }
             };
+            let warn_export = matches!(transition, Transition::Close) && self.export_running();
             let mut choice = None;
             ui_kit::Window::new(egui::Id::unique("file-unsaved"), "status_warning", title)
                 .required()
@@ -2426,6 +2563,12 @@ impl FileUi {
                             "The project or component draft has unsaved changes.",
                             crate::kit::Tone::Dim,
                         );
+                        if warn_export {
+                            crate::kit::note(
+                                ui,
+                                "A running export will be stopped if you quit before it finishes.",
+                            );
+                        }
                         if let Some((_, status)) = &self.status {
                             crate::kit::note(ui, status);
                         }
