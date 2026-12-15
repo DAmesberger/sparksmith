@@ -136,6 +136,9 @@ pub struct Function {
     /// P1: optional electrical characteristics declared for this function.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub electrical: Option<PinElectrical>,
+    /// Optional output-enable control terminal and polarity (valid only with `Drive::TriState`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_enable: Option<OutputEnable>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -166,6 +169,24 @@ pub enum Drive {
     PushPull,
     OpenDrain,
     OpenSource,
+    TriState,
+    Unspecified,
+}
+
+/// Active polarity of a tri-state output-enable control terminal.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EnablePolarity {
+    ActiveHigh,
+    ActiveLow,
+}
+
+/// Output-enable control terminal and polarity governing a `Drive::TriState` function.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OutputEnable {
+    pub control: TerminalId,
+    pub polarity: EnablePolarity,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -266,6 +287,8 @@ pub struct ActiveFunction {
     pub signal: SignalKind,
     pub drive: Drive,
     pub origin: ActiveOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_enable: Option<OutputEnable>,
 }
 
 /// A state that is never allowed: rejected by direct commands and blocking
@@ -437,20 +460,24 @@ impl Drive {
             Self::PushPull => "push-pull",
             Self::OpenDrain => "open-drain",
             Self::OpenSource => "open-source",
+            Self::TriState => "tri-state",
+            Self::Unspecified => "unspecified",
         }
     }
 }
 
 impl Function {
-    /// Direction, signal and drive form a valid combination: only outputs and
-    /// bidirectional functions drive, and only power directions carry power.
+    /// Direction, signal, drive and output-enable form a valid combination:
+    /// only outputs and bidirectional functions drive, only power directions
+    /// carry power, and `output_enable` requires `Drive::TriState`.
     pub fn combination_valid(&self) -> bool {
         let drive_ok = if self.direction.drives() {
             self.drive != Drive::None
         } else {
             self.drive == Drive::None
         };
-        drive_ok && (self.signal == SignalKind::Power) == self.direction.is_power()
+        let oe_ok = self.output_enable.is_none() || self.drive == Drive::TriState;
+        drive_ok && oe_ok && (self.signal == SignalKind::Power) == self.direction.is_power()
     }
 
     /// The valid combinations nearest an invalid one, in the wire's words:
@@ -458,6 +485,9 @@ impl Function {
     /// fits the signal and drive given.
     pub fn combination_alternatives(&self) -> String {
         let direction = self.direction.wire();
+        if self.output_enable.is_some() && self.drive != Drive::TriState {
+            return "An output_enable requires drive tri_state; either set drive to tri_state or remove output_enable.".into();
+        }
         if self.signal == SignalKind::Power && !self.direction.is_power() {
             return format!(
                 "A power signal needs direction power_input or power_output with drive none; a {direction} function takes signal digital, analog or unspecified."
@@ -468,7 +498,7 @@ impl Function {
         }
         if self.direction.drives() {
             return format!(
-                "A {direction} function drives: give it drive push_pull, open_drain or open_source, or make it passive (an analog pin that neither only reads nor drives) or input, with drive none."
+                "A {direction} function drives: give it drive push_pull, open_drain, open_source, tri_state or unspecified, or make it passive (an analog pin that neither only reads nor drives) or input, with drive none."
             );
         }
         format!(
@@ -532,6 +562,7 @@ impl TerminalFunctions {
                 mux_table: None,
                 source: None,
                 electrical: None,
+                output_enable: None,
             }],
             design_default: None,
             gpio: None,
@@ -676,6 +707,42 @@ fn unique_label(seen: &mut BTreeSet<String>, label: &str) -> bool {
     printable(label) && seen.insert(label.trim().to_lowercase())
 }
 
+/// The blocking `function.combination` finding for a function whose
+/// direction/signal/drive/output-enable combination is invalid.
+pub(crate) fn combination_finding(
+    component: DefinitionId,
+    terminal: TerminalId,
+    pin_name: &str,
+    function: &Function,
+) -> Finding {
+    // Lead with the pin, as ERC rows do, so truncated rows differ.
+    let pin = Some(pin_name.trim())
+        .filter(|n| !n.is_empty())
+        .map_or_else(|| terminal.to_string(), str::to_owned);
+    let message = if function.output_enable.is_some() && function.drive != Drive::TriState {
+        format!(
+            "{pin}: function ‘{}’ declares an output enable with {} drive, which requires tri-state drive. {}",
+            function.label,
+            function.drive.label(),
+            function.combination_alternatives()
+        )
+    } else {
+        format!(
+            "{pin}: function ‘{}’ is {} with {} signal and {} drive, not a valid combination. {}",
+            function.label,
+            function.direction.label(),
+            function.signal.label(),
+            function.drive.label(),
+            function.combination_alternatives()
+        )
+    };
+    publish_issue(
+        FindingCode::FunctionCombination,
+        message,
+        vec![local(component, function.id.0)],
+    )
+}
+
 /// Publication findings of a component's function declarations: function
 /// counts, labels and combinations; design defaults in their own list;
 /// resources and roles well formed and referenced correctly; constraint keys
@@ -713,22 +780,59 @@ pub fn declaration_findings(
                 ));
             }
             if !function.combination_valid() {
-                // Lead with the pin, as ERC rows do, so truncated rows differ.
+                out.push(combination_finding(
+                    component,
+                    terminal,
+                    declaration.name,
+                    function,
+                ));
+            } else if function.drive == Drive::Unspecified {
                 let pin = Some(declaration.name.trim())
                     .filter(|n| !n.is_empty())
                     .map_or_else(|| terminal.to_string(), str::to_owned);
-                out.push(publish_issue(
-                    FindingCode::FunctionCombination,
+                out.push(Finding::new(
+                    FindingCode::FunctionDriveUnspecified,
                     format!(
-                        "{pin}: function ‘{}’ is {} with {} signal and {} drive, not a valid combination. {}",
-                        function.label,
-                        function.direction.label(),
-                        function.signal.label(),
-                        function.drive.label(),
-                        function.combination_alternatives()
+                        "{pin}: function ‘{}’ has unspecified drive; verify push-pull, open-drain, open-source or tri-state against the datasheet.",
+                        function.label
                     ),
                     at.clone(),
                 ));
+            }
+            if let Some(oe) = function.output_enable {
+                let pin = Some(declaration.name.trim())
+                    .filter(|n| !n.is_empty())
+                    .map_or_else(|| terminal.to_string(), str::to_owned);
+                if oe.control == terminal {
+                    out.push(publish_issue(
+                        FindingCode::FunctionOutputEnable,
+                        format!(
+                            "{pin}: function ‘{}’ cannot use its own terminal as its output enable control.",
+                            function.label
+                        ),
+                        at.clone(),
+                    ));
+                } else {
+                    let target = terminals.iter().find(|t| t.terminal == oe.control);
+                    if target.and_then(|t| t.functions).is_none() {
+                        let detail = if target.is_some() {
+                            format!(
+                                "terminal {} is not electrical",
+                                terminal_name(terminals, oe.control)
+                            )
+                        } else {
+                            "the referenced control terminal does not exist".into()
+                        };
+                        out.push(publish_issue(
+                            FindingCode::FunctionOutputEnable,
+                            format!(
+                                "{pin}: function ‘{}’ has an invalid output enable control ({detail}).",
+                                function.label
+                            ),
+                            at.clone(),
+                        ));
+                    }
+                }
             }
             if let Some(rr) = function.resource_role {
                 let known = resources
@@ -983,6 +1087,7 @@ pub fn resolve(
             signal: function.signal,
             drive: function.drive,
             origin,
+            output_enable: function.output_enable,
         });
     }
     let label = |key: FunctionKey| {
@@ -1194,6 +1299,7 @@ mod combination_tests {
             mux_table: None,
             source: None,
             electrical: None,
+            output_enable: None,
         }
     }
 
@@ -1241,5 +1347,239 @@ mod combination_tests {
                 .combination_alternatives()
                 .contains("signal power and drive none")
         );
+    }
+
+    #[test]
+    fn tristate_unspecified_and_output_enable_declarations_validate_and_roundtrip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            EnablePolarity, FunctionSelections, OutputEnable, TerminalDeclaration,
+            TerminalFunctions, declaration_findings, resolve,
+        };
+        use crate::diagnostics::{FindingCode, Severity, Stage};
+        use crate::ids::{DefinitionId, TerminalId};
+
+        // Serde wire names match the locked schema byte-for-byte.
+        assert_eq!(serde_json::to_string(&Drive::TriState)?, r#""tri_state""#);
+        assert_eq!(
+            serde_json::to_string(&Drive::Unspecified)?,
+            r#""unspecified""#
+        );
+        assert_eq!(
+            serde_json::to_string(&EnablePolarity::ActiveHigh)?,
+            r#""active_high""#
+        );
+        assert_eq!(
+            serde_json::to_string(&EnablePolarity::ActiveLow)?,
+            r#""active_low""#
+        );
+
+        let mut qa_fn = function(Direction::Output, SignalKind::Digital, Drive::TriState);
+        qa_fn.id = FunctionId(10);
+        qa_fn.label = "qa".into();
+        qa_fn.output_enable = Some(OutputEnable {
+            control: TerminalId(2),
+            polarity: EnablePolarity::ActiveLow,
+        });
+        assert!(qa_fn.combination_valid());
+
+        // Roundtrip with output_enable present, and omitted when None.
+        let json_with_oe = serde_json::to_string(&qa_fn)?;
+        assert!(json_with_oe.contains(r#""drive":"tri_state""#));
+        assert!(
+            json_with_oe.contains(r#""output_enable":{"control":2,"polarity":"active_low"}"#),
+            "{json_with_oe}"
+        );
+        let decoded: Function = serde_json::from_str(&json_with_oe)?;
+        assert_eq!(decoded, qa_fn);
+
+        let plain_fn = function(Direction::Output, SignalKind::Digital, Drive::PushPull);
+        let json_plain = serde_json::to_string(&plain_fn)?;
+        assert!(!json_plain.contains("output_enable"), "{json_plain}");
+
+        // Valid TriState without output_enable (internal/register-controlled) and with valid control.
+        let qa_tf = TerminalFunctions {
+            functions: vec![qa_fn.clone()],
+            design_default: None,
+            gpio: None,
+            options: Vec::new(),
+        };
+        let oe_tf = TerminalFunctions::fixed(FunctionId(11), Direction::Input);
+        let reg_ts = TerminalFunctions {
+            functions: vec![function(
+                Direction::Bidirectional,
+                SignalKind::Digital,
+                Drive::TriState,
+            )],
+            design_default: None,
+            gpio: None,
+            options: Vec::new(),
+        };
+        let decls = vec![
+            TerminalDeclaration {
+                terminal: TerminalId(1),
+                name: "QA",
+                functions: Some(&qa_tf),
+            },
+            TerminalDeclaration {
+                terminal: TerminalId(2),
+                name: "OE#",
+                functions: Some(&oe_tf),
+            },
+            TerminalDeclaration {
+                terminal: TerminalId(3),
+                name: "GPIO0",
+                functions: Some(&reg_ts),
+            },
+            TerminalDeclaration {
+                terminal: TerminalId(4),
+                name: "RSVD",
+                functions: None,
+            },
+        ];
+        let findings = declaration_findings(DefinitionId(1), &decls, &[], &[]);
+        assert!(findings.is_empty(), "{findings:?}");
+
+        // ActiveFunction propagates output_enable during resolution.
+        let res = resolve(&decls, &[], &[], None, &FunctionSelections::new())?;
+        let active_qa = res.active(TerminalId(1)).ok_or("active QA")?;
+        assert_eq!(active_qa.drive, Drive::TriState);
+        assert_eq!(active_qa.output_enable, qa_fn.output_enable);
+
+        // Output + Drive::Unspecified is valid (publishable) with a non-blocking Warning.
+        let mut unspec_out = function(Direction::Output, SignalKind::Digital, Drive::Unspecified);
+        unspec_out.id = FunctionId(20);
+        assert!(unspec_out.combination_valid());
+        let unspec_tf = TerminalFunctions {
+            functions: vec![unspec_out],
+            design_default: None,
+            gpio: None,
+            options: Vec::new(),
+        };
+        let unspec_findings = declaration_findings(
+            DefinitionId(1),
+            &[TerminalDeclaration {
+                terminal: TerminalId(1),
+                name: "OUT",
+                functions: Some(&unspec_tf),
+            }],
+            &[],
+            &[],
+        );
+        assert_eq!(unspec_findings.len(), 1, "{unspec_findings:?}");
+        assert_eq!(
+            unspec_findings[0].code,
+            FindingCode::FunctionDriveUnspecified
+        );
+        assert_eq!(unspec_findings[0].blocks, None);
+        assert_eq!(unspec_findings[0].code.severity(), Severity::Warning);
+
+        // Input + Drive::Unspecified blocks with FunctionCombination.
+        let bad_input = function(Direction::Input, SignalKind::Digital, Drive::Unspecified);
+        assert!(!bad_input.combination_valid());
+        let bad_input_tf = TerminalFunctions {
+            functions: vec![bad_input],
+            design_default: None,
+            gpio: None,
+            options: Vec::new(),
+        };
+        let bad_input_findings = declaration_findings(
+            DefinitionId(1),
+            &[TerminalDeclaration {
+                terminal: TerminalId(1),
+                name: "IN",
+                functions: Some(&bad_input_tf),
+            }],
+            &[],
+            &[],
+        );
+        assert!(
+            bad_input_findings
+                .iter()
+                .any(|f| f.code == FindingCode::FunctionCombination
+                    && f.blocks_stage(Stage::Publish)),
+            "{bad_input_findings:?}"
+        );
+
+        // output_enable on non-TriState (PushPull or Unspecified) blocks with FunctionCombination.
+        for bad_drive in [Drive::PushPull, Drive::Unspecified] {
+            let mut bad_oe = function(Direction::Output, SignalKind::Digital, bad_drive);
+            bad_oe.output_enable = Some(OutputEnable {
+                control: TerminalId(2),
+                polarity: EnablePolarity::ActiveLow,
+            });
+            assert!(!bad_oe.combination_valid());
+            let bad_tf = TerminalFunctions {
+                functions: vec![bad_oe],
+                design_default: None,
+                gpio: None,
+                options: Vec::new(),
+            };
+            let found = declaration_findings(
+                DefinitionId(1),
+                &[
+                    TerminalDeclaration {
+                        terminal: TerminalId(1),
+                        name: "Q",
+                        functions: Some(&bad_tf),
+                    },
+                    TerminalDeclaration {
+                        terminal: TerminalId(2),
+                        name: "OE#",
+                        functions: Some(&oe_tf),
+                    },
+                ],
+                &[],
+                &[],
+            );
+            assert!(
+                found
+                    .iter()
+                    .any(|f| f.code == FindingCode::FunctionCombination
+                        && f.blocks_stage(Stage::Publish)),
+                "{bad_drive:?}: {found:?}"
+            );
+        }
+
+        // Invalid output_enable control (self, non-electrical, missing) blocks with FunctionOutputEnable.
+        for bad_control in [TerminalId(1), TerminalId(4), TerminalId(99)] {
+            let mut bad_ctrl = function(Direction::Output, SignalKind::Digital, Drive::TriState);
+            bad_ctrl.output_enable = Some(OutputEnable {
+                control: bad_control,
+                polarity: EnablePolarity::ActiveHigh,
+            });
+            let bad_tf = TerminalFunctions {
+                functions: vec![bad_ctrl],
+                design_default: None,
+                gpio: None,
+                options: Vec::new(),
+            };
+            let found = declaration_findings(
+                DefinitionId(1),
+                &[
+                    TerminalDeclaration {
+                        terminal: TerminalId(1),
+                        name: "QA",
+                        functions: Some(&bad_tf),
+                    },
+                    TerminalDeclaration {
+                        terminal: TerminalId(4),
+                        name: "RSVD",
+                        functions: None,
+                    },
+                ],
+                &[],
+                &[],
+            );
+            assert!(
+                found
+                    .iter()
+                    .any(|f| f.code == FindingCode::FunctionOutputEnable
+                        && f.blocks_stage(Stage::Publish)),
+                "control {bad_control}: {found:?}"
+            );
+        }
+
+        Ok(())
     }
 }

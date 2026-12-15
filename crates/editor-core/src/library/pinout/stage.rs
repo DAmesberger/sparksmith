@@ -10,8 +10,8 @@ use crate::diagnostics::FindingCode;
 use crate::diagnostics::{Error, Finding, ObjectRef, Result, Stage};
 use crate::functions::rules::{MAX_RULE_SOURCE, PinRule, PinRuleScript};
 use crate::functions::{
-    Function, MAX_FUNCTIONS, MAX_INTERFACE_ID, MAX_ROLES, MuxCode, PinElectrical, PinOption,
-    Resource, ResourceRole, Role, TerminalFunctions,
+    Drive, Function, MAX_FUNCTIONS, MAX_INTERFACE_ID, MAX_ROLES, MuxCode, OutputEnable,
+    PinElectrical, PinOption, Resource, ResourceRole, Role, TerminalFunctions,
 };
 use crate::ids::{
     BindingRef, DefinitionId, FunctionId, MAX_LABEL, PackageRef, PackageTerminalId, ResourceId,
@@ -562,6 +562,7 @@ impl Builder<'_> {
                         mux_table: f.mux_table.clone(),
                         source: pin.source.clone(),
                         electrical,
+                        output_enable: None,
                     });
                 }
                 let design_default = match &pin.default {
@@ -779,7 +780,12 @@ fn build_component(
         findings: Vec::new(),
     };
     let mut resources = builder.resources()?;
-    let mut terminals = Vec::new();
+    struct BuiltRow<'a> {
+        pin: Option<&'a PinoutPin>,
+        old: Option<&'a Terminal>,
+        terminal: Terminal,
+    }
+    let mut built: Vec<BuiltRow<'_>> = Vec::new();
     let mut review = existing
         .and_then(|c| c.review.as_deref().cloned())
         .unwrap_or_default();
@@ -792,7 +798,13 @@ fn build_component(
             .and_then(|t| existing.and_then(|c| c.terminal(*t)));
         if !accepted(accept, &pin.row) {
             // An excluded row keeps what the draft had.
-            terminals.extend(old.cloned());
+            if let Some(old) = old {
+                built.push(BuiltRow {
+                    pin: None,
+                    old: Some(old),
+                    terminal: old.clone(),
+                });
+            }
             continue;
         }
         let mut terminal = builder.terminal(pin, old, &resources)?;
@@ -804,54 +816,157 @@ fn build_component(
         {
             terminal.name.clone_from(&old.name);
         }
-        let mut written = false;
-        match old {
-            None => {
-                out.changes.push(change(
-                    ChangeKind::Added,
-                    "terminal",
-                    Some(&pin.row),
-                    Some(terminal.id),
-                    format!("Terminal ‘{}’ added", terminal.name),
-                ));
-                written = true;
-            }
-            Some(old) => {
-                if terminal_differs(old, &terminal) {
-                    out.changes.push(change(
-                        ChangeKind::Changed,
-                        "terminal",
-                        Some(&pin.row),
-                        Some(terminal.id),
-                        format!("Terminal ‘{}’ changed", terminal.name),
-                    ));
-                    written = true;
-                }
-                if old.name != terminal.name
-                    || class_kind(&old.class) != class_kind(&terminal.class)
-                {
-                    out.review.push(ReviewItem {
-                        row: pin.row.clone(),
-                        reason: ReviewReason::ContradictsDraft,
-                        message: format!(
-                            "The draft's terminal ‘{}’ has this row's number but a different name or class (‘{}’).",
-                            old.name, terminal.name
+        built.push(BuiltRow {
+            pin: Some(pin),
+            old,
+            terminal,
+        });
+    }
+    // Resolve `PinoutOutputEnable::control` by exact pin name against the
+    // component's terminals now that every terminal has its final ID.
+    let mut by_name: BTreeMap<String, (TerminalId, bool)> = BTreeMap::new();
+    for row in &built {
+        let is_electrical = row.terminal.functions().is_some();
+        by_name
+            .entry(row.terminal.name.clone())
+            .or_insert((row.terminal.id, is_electrical));
+        if let Some(pin) = row.pin {
+            by_name
+                .entry(pin.name.clone())
+                .or_insert((row.terminal.id, is_electrical));
+        }
+    }
+    for row in &mut built {
+        let Some(pin) = row.pin else {
+            continue;
+        };
+        let term_id = row.terminal.id;
+        let term_name = row.terminal.name.clone();
+        let TerminalClass::Electrical(tf) = &mut row.terminal.class else {
+            continue;
+        };
+        for (pin_fn, func) in pin.functions.iter().zip(tf.functions.iter_mut()) {
+            let Some(oe) = &pin_fn.output_enable else {
+                continue;
+            };
+            match by_name.get(&oe.control) {
+                None => {
+                    builder.findings.push(Finding::blocking(
+                        FindingCode::FunctionOutputEnable,
+                        format!(
+                            "Function ‘{}’ of row ‘{}’ names output enable control ‘{}’, which no pin on this device has.",
+                            pin_fn.label, pin.row, oe.control
                         ),
+                        vec![local(id, func.id.0), local(id, term_id.0)],
+                        Stage::Publish,
+                    ));
+                }
+                Some(&(control_id, _)) if control_id == term_id => {
+                    builder.findings.push(Finding::blocking(
+                        FindingCode::FunctionOutputEnable,
+                        format!(
+                            "Function ‘{}’ of row ‘{}’ cannot use its own pin ‘{}’ as its output enable control.",
+                            pin_fn.label, pin.row, oe.control
+                        ),
+                        vec![local(id, func.id.0), local(id, term_id.0)],
+                        Stage::Publish,
+                    ));
+                }
+                Some(&(control_id, false)) => {
+                    builder.findings.push(Finding::blocking(
+                        FindingCode::FunctionOutputEnable,
+                        format!(
+                            "Function ‘{}’ of row ‘{}’ names output enable control ‘{}’, which is not an electrical pin.",
+                            pin_fn.label, pin.row, oe.control
+                        ),
+                        vec![
+                            local(id, func.id.0),
+                            local(id, term_id.0),
+                            local(id, control_id.0),
+                        ],
+                        Stage::Publish,
+                    ));
+                }
+                Some(&(control_id, true)) => {
+                    func.output_enable = Some(OutputEnable {
+                        control: control_id,
+                        polarity: oe.polarity,
                     });
                 }
             }
+            if func.drive != Drive::TriState {
+                if func.output_enable.is_some() {
+                    builder.findings.push(crate::functions::combination_finding(
+                        id, term_id, &term_name, func,
+                    ));
+                } else {
+                    let mut preview_fn = func.clone();
+                    preview_fn.output_enable = Some(OutputEnable {
+                        control: term_id,
+                        polarity: oe.polarity,
+                    });
+                    builder.findings.push(crate::functions::combination_finding(
+                        id,
+                        term_id,
+                        &term_name,
+                        &preview_fn,
+                    ));
+                }
+            }
         }
-        written |= function_changes(&pin.row, old, &terminal, &mut out.changes);
-        if written {
-            review.unreviewed.insert(terminal.id);
-            out.written.push(pin.row.clone());
-        }
-        // An accepted row states the row's certainty afresh: a corrected
-        // re-import that no longer flags it clears the flag (F8).
-        if pin.uncertain {
-            review.uncertain.insert(terminal.id);
-        } else {
-            review.uncertain.remove(&terminal.id);
+    }
+    let mut terminals = Vec::with_capacity(built.len());
+    for BuiltRow { pin, old, terminal } in built {
+        if let Some(pin) = pin {
+            let mut written = false;
+            match old {
+                None => {
+                    out.changes.push(change(
+                        ChangeKind::Added,
+                        "terminal",
+                        Some(&pin.row),
+                        Some(terminal.id),
+                        format!("Terminal ‘{}’ added", terminal.name),
+                    ));
+                    written = true;
+                }
+                Some(old) => {
+                    if terminal_differs(old, &terminal) {
+                        out.changes.push(change(
+                            ChangeKind::Changed,
+                            "terminal",
+                            Some(&pin.row),
+                            Some(terminal.id),
+                            format!("Terminal ‘{}’ changed", terminal.name),
+                        ));
+                        written = true;
+                    }
+                    if old.name != terminal.name
+                        || class_kind(&old.class) != class_kind(&terminal.class)
+                    {
+                        out.review.push(ReviewItem {
+                            row: pin.row.clone(),
+                            reason: ReviewReason::ContradictsDraft,
+                            message: format!(
+                                "The draft's terminal ‘{}’ has this row's number but a different name or class (‘{}’).",
+                                old.name, terminal.name
+                            ),
+                        });
+                    }
+                }
+            }
+            written |= function_changes(&pin.row, old, &terminal, &mut out.changes);
+            if written {
+                review.unreviewed.insert(terminal.id);
+                out.written.push(pin.row.clone());
+            }
+            // An accepted row states the row's certainty afresh: a corrected
+            // re-import that no longer flags it clears the flag (F8).
+            if pin.uncertain {
+                review.uncertain.insert(terminal.id);
+            } else {
+                review.uncertain.remove(&terminal.id);
+            }
         }
         terminals.push(terminal);
     }

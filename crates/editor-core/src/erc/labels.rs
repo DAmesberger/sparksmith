@@ -659,6 +659,25 @@ pub(super) fn grounded(project: &Project) -> BTreeSet<Id> {
         .collect()
 }
 
+/// Nets a supply-style (`Bar` or `Arrow`) power port names.
+pub(super) fn supply_ports(project: &Project) -> BTreeSet<Id> {
+    nets::name_sources(project)
+        .into_iter()
+        .filter(|(_, sources)| {
+            sources.iter().any(|s| match s.end {
+                WireEnd::Label(l) => matches!(
+                    project.label(l.label).map(|l| &l.kind),
+                    Some(LabelKind::Power {
+                        style: PowerStyle::Bar | PowerStyle::Arrow
+                    })
+                ),
+                _ => false,
+            })
+        })
+        .map(|(net, _)| net)
+        .collect()
+}
+
 fn power(
     project: &Project,
     resolutions: &BTreeMap<Id, Resolution>,

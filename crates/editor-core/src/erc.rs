@@ -10,8 +10,8 @@
 //! electrical resolution and are completeness findings.
 use crate::diagnostics::FindingCode;
 use crate::diagnostics::{Finding, ObjectRef};
-use crate::functions::{ActiveFunction, Direction, Drive, Resolution};
-use crate::ids::{Endpoint, Id};
+use crate::functions::{ActiveFunction, Direction, Drive, EnablePolarity, Resolution};
+use crate::ids::{Endpoint, FunctionId, Id};
 use crate::instances;
 use crate::model::{ComponentInstance, Net, Project};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,11 +55,147 @@ fn behavior<'a>(
         .then_some(Behavior::Unresolved)
 }
 
+/// A terminal's quoted name in its instance's component revision, or its
+/// terminal number when unavailable.
+fn terminal_short_name(project: &Project, endpoint: Endpoint) -> String {
+    project
+        .instance(endpoint.instance)
+        .and_then(|instance| project.library.component(instance.component))
+        .and_then(|c| c.definition.terminal(endpoint.terminal))
+        .map_or_else(
+            || endpoint.terminal.to_string(),
+            |t| format!("‘{}’", t.name),
+        )
+}
+
+/// Static logic level of a power rail for output-enable strapping analysis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RailLevel {
+    Low,
+    High,
+}
+
+/// How an output-enable control terminal's net is driven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlState {
+    /// Unconnected or connected only to inputs/undriven power inputs with no rail.
+    Floating,
+    /// Statically strapped to a low (GND/0V) or high (positive supply) rail.
+    Rail(RailLevel),
+    /// Dynamically driven by a logic output/bidirectional pin or passive pull/header.
+    Dynamic,
+}
+
+struct ControlContext {
+    states: BTreeMap<Endpoint, ControlState>,
+    grounded_nets: BTreeSet<Id>,
+}
+
+impl ControlContext {
+    fn state(&self, endpoint: Endpoint) -> ControlState {
+        self.states
+            .get(&endpoint)
+            .copied()
+            .unwrap_or(ControlState::Floating)
+    }
+}
+
+fn is_ground_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "GND" | "AGND" | "DGND" | "PGND" | "GNDA" | "GNDD" | "VSS" | "AVSS" | "DVSS" | "0V"
+    )
+}
+
+fn power_output_level(
+    project: &Project,
+    endpoint: Endpoint,
+    function_id: FunctionId,
+    net_name: &str,
+) -> RailLevel {
+    if let Some(instance) = project.instance(endpoint.instance)
+        && let Some(component) = project.library.component(instance.component)
+        && let Some(term) = component.definition.terminal(endpoint.terminal)
+    {
+        if let Some(elec) = term
+            .functions()
+            .and_then(|tf| tf.function(function_id))
+            .and_then(|f| f.electrical.as_ref())
+        {
+            if elec.voltage_min_mv.is_some_and(|v| v > 0)
+                || elec.voltage_max_mv.is_some_and(|v| v > 0)
+            {
+                return RailLevel::High;
+            }
+            if elec.voltage_max_mv == Some(0) && elec.voltage_min_mv.is_none_or(|v| v == 0) {
+                return RailLevel::Low;
+            }
+        }
+        if is_ground_name(&term.name) {
+            return RailLevel::Low;
+        }
+    }
+    if is_ground_name(net_name) {
+        RailLevel::Low
+    } else {
+        RailLevel::High
+    }
+}
+
+fn classify_control_net(
+    project: &Project,
+    net: &Net,
+    member_ids: &[Id],
+    resolutions: &BTreeMap<Id, Resolution>,
+    grounded: &BTreeSet<Id>,
+    supply_ports: &BTreeSet<Id>,
+) -> ControlState {
+    let mut has_logic_driver = false;
+    let mut has_passive = false;
+    let mut has_low_supply = false;
+    let mut has_high_supply = false;
+    for endpoint in &net.terminals {
+        let Some(Behavior::Active(f)) = behavior(resolutions, *endpoint) else {
+            continue;
+        };
+        match f.direction {
+            Direction::Output | Direction::Bidirectional => has_logic_driver = true,
+            Direction::Passive => has_passive = true,
+            Direction::PowerOutput => {
+                match power_output_level(project, *endpoint, f.function, &net.name) {
+                    RailLevel::Low => has_low_supply = true,
+                    RailLevel::High => has_high_supply = true,
+                }
+            }
+            Direction::Input | Direction::PowerInput => {}
+        }
+    }
+    if has_logic_driver {
+        return ControlState::Dynamic;
+    }
+    let is_low = member_ids.iter().any(|id| grounded.contains(id)) || has_low_supply;
+    let is_high = member_ids.iter().any(|id| supply_ports.contains(id)) || has_high_supply;
+    match (is_low, is_high) {
+        (true, false) => ControlState::Rail(RailLevel::Low),
+        (false, true) => ControlState::Rail(RailLevel::High),
+        (true, true) => ControlState::Dynamic,
+        (false, false) => {
+            if has_passive {
+                ControlState::Dynamic
+            } else {
+                ControlState::Floating
+            }
+        }
+    }
+}
+
 fn net_checks(
     project: &Project,
     net: &Net,
     resolutions: &BTreeMap<Id, Resolution>,
     power_nets: &BTreeSet<Id>,
+    control: &ControlContext,
     out: &mut Vec<Finding>,
 ) {
     let this = ObjectRef::Net { id: net.id };
@@ -93,16 +229,59 @@ fn net_checks(
         // Every pair of drivers, logic outputs and power outputs alike,
         // judged by the one matrix; each kind of fight is reported once per
         // net.
-        let drivers: Vec<(Id, Driver)> = active
-            .iter()
-            .filter_map(|(e, f)| match f.direction {
+        let mut drivers: Vec<(Id, Driver)> = Vec::new();
+        for (endpoint, f) in &active {
+            match f.direction {
                 Direction::Output | Direction::Bidirectional => {
-                    Some((e.instance, Driver::Logic(f.drive)))
+                    let effective = if f.drive == Drive::TriState
+                        && let Some(oe) = f.output_enable
+                    {
+                        let control_ep = Endpoint {
+                            instance: endpoint.instance,
+                            terminal: oe.control,
+                        };
+                        match control.state(control_ep) {
+                            ControlState::Floating => {
+                                out.push(Finding::new(
+                                    FindingCode::ErcFloatingOutputEnable,
+                                    format!(
+                                        "{}: output enable {} is floating.",
+                                        terminal(project, *endpoint),
+                                        terminal_short_name(project, control_ep),
+                                    ),
+                                    vec![
+                                        this,
+                                        ObjectRef::Terminal {
+                                            endpoint: *endpoint,
+                                        },
+                                        ObjectRef::Terminal {
+                                            endpoint: control_ep,
+                                        },
+                                    ],
+                                ));
+                                Some(Drive::TriState)
+                            }
+                            ControlState::Rail(level) => {
+                                let enabled = matches!(
+                                    (oe.polarity, level),
+                                    (EnablePolarity::ActiveHigh, RailLevel::High)
+                                        | (EnablePolarity::ActiveLow, RailLevel::Low)
+                                );
+                                enabled.then_some(Drive::PushPull)
+                            }
+                            ControlState::Dynamic => Some(Drive::TriState),
+                        }
+                    } else {
+                        Some(f.drive)
+                    };
+                    if let Some(drive) = effective {
+                        drivers.push((endpoint.instance, Driver::Logic(drive)));
+                    }
                 }
-                Direction::PowerOutput => Some((e.instance, Driver::Supply)),
-                _ => None,
-            })
-            .collect();
+                Direction::PowerOutput => drivers.push((endpoint.instance, Driver::Supply)),
+                _ => {}
+            }
+        }
         let mut fights = BTreeSet::new();
         for (i, (part_a, a)) in drivers.iter().enumerate() {
             for (part_b, b) in drivers.get(i + 1..).unwrap_or_default() {
@@ -124,15 +303,14 @@ fn net_checks(
                 vec![this],
             ));
         }
-        let has = |direction: Direction| active.iter().any(|(_, f)| f.direction == direction);
-        // A power output drives its net: an enable strapped to a rail is
-        // driven.
-        if has(Direction::Input)
-            && !has(Direction::Output)
-            && !has(Direction::Bidirectional)
-            && !has(Direction::Passive)
-            && !has(Direction::PowerOutput)
-        {
+        let has_input = active.iter().any(|(_, f)| f.direction == Direction::Input);
+        let has_passive = active
+            .iter()
+            .any(|(_, f)| f.direction == Direction::Passive);
+        let is_grounded = control.grounded_nets.contains(&net.id);
+        // A power output or ground rail drives its net: an enable strapped
+        // to a rail is driven.
+        if has_input && drivers.is_empty() && !has_passive && !is_grounded {
             out.push(Finding::new(
                 FindingCode::ErcInputOnlyNet,
                 format!("{}: inputs are connected with no driver.", net.name),
@@ -229,16 +407,26 @@ impl Contention {
 }
 
 /// The drive compatibility matrix, the one place that says which drivers
-/// may share a net: open drains wire-AND, open sources wire-OR, and every
-/// pair that can drive the net high and low at once fights. A drive of
-/// `None` drives nothing. Symmetric.
+/// may share a net: open drains wire-AND, open sources wire-OR, tri-state
+/// outputs may share a bus with each other, unspecified drive is treated
+/// conservatively as a strong push-pull driver, and every pair that can
+/// drive the net high and low at once fights. A drive of `None` drives
+/// nothing. Symmetric.
 pub fn contention(a: Drive, b: Drive) -> Option<Contention> {
-    use Drive::{None, OpenDrain, OpenSource, PushPull};
+    use Drive::{None, OpenDrain, OpenSource, PushPull, TriState, Unspecified};
     match (a, b) {
-        (None, _) | (_, None) | (OpenDrain, OpenDrain) | (OpenSource, OpenSource) => Option::None,
-        (PushPull, PushPull) => Some(Contention::PushPull),
-        (PushPull, OpenDrain) | (OpenDrain, PushPull) => Some(Contention::OpenDrain),
-        (OpenSource, PushPull | OpenDrain) | (PushPull | OpenDrain, OpenSource) => {
+        (None, _)
+        | (_, None)
+        | (OpenDrain, OpenDrain)
+        | (OpenSource, OpenSource)
+        | (TriState, TriState) => Option::None,
+        (PushPull | Unspecified, PushPull | Unspecified)
+        | (TriState, PushPull | Unspecified)
+        | (PushPull | Unspecified, TriState) => Some(Contention::PushPull),
+        (PushPull | Unspecified | TriState, OpenDrain)
+        | (OpenDrain, PushPull | Unspecified | TriState) => Some(Contention::OpenDrain),
+        (OpenSource, PushPull | Unspecified | OpenDrain | TriState)
+        | (PushPull | Unspecified | OpenDrain | TriState, OpenSource) => {
             Some(Contention::OpenSource)
         }
     }
@@ -268,6 +456,8 @@ pub fn checks(project: &Project) -> Vec<Finding> {
     let network = instances::ties::Network::of(&ties);
     let mut out = instances::ties::findings(project, &ties, &network);
     let named_power = labels::power_nets(project);
+    let grounded = labels::grounded(project);
+    let supply_ports = labels::supply_ports(project);
     let mut power_nets = named_power.clone();
     let mut driven = std::collections::BTreeSet::new();
     let tie_pins: BTreeSet<Endpoint> = ties
@@ -281,7 +471,7 @@ pub fn checks(project: &Project) -> Vec<Finding> {
         })
         .collect();
     if !ties.is_empty() {
-        driven.extend(labels::grounded(project).iter().map(|n| network.group(*n)));
+        driven.extend(grounded.iter().map(|n| network.group(*n)));
         for net in &project.nets {
             if net.terminals.iter().any(|e| {
                 !tie_pins.contains(e)
@@ -299,8 +489,25 @@ pub fn checks(project: &Project) -> Vec<Finding> {
         );
     }
     if ties.is_empty() {
+        let mut control = ControlContext {
+            states: BTreeMap::new(),
+            grounded_nets: grounded.clone(),
+        };
         for net in &project.nets {
-            net_checks(project, net, &resolutions, &power_nets, &mut out);
+            let state = classify_control_net(
+                project,
+                net,
+                &[net.id],
+                &resolutions,
+                &grounded,
+                &supply_ports,
+            );
+            for endpoint in &net.terminals {
+                control.states.insert(*endpoint, state);
+            }
+        }
+        for net in &project.nets {
+            net_checks(project, net, &resolutions, &power_nets, &control, &mut out);
         }
     } else {
         // ERC sees the combined terminals, while the stored netlist, class
@@ -309,7 +516,13 @@ pub fn checks(project: &Project) -> Vec<Finding> {
         for net in &project.nets {
             groups.entry(network.group(net.id)).or_default().push(net);
         }
+        let mut combined: Vec<(Net, Vec<Id>)> = Vec::with_capacity(groups.len());
+        let mut control = ControlContext {
+            states: BTreeMap::new(),
+            grounded_nets: BTreeSet::new(),
+        };
         for (id, members) in groups {
+            let member_ids: Vec<Id> = members.iter().map(|n| n.id).collect();
             let group = Net {
                 id,
                 name: members
@@ -324,18 +537,42 @@ pub fn checks(project: &Project) -> Vec<Finding> {
                     .copied()
                     .collect(),
             };
-            if members.iter().any(|n| power_nets.contains(&n.id)) {
+            if member_ids.iter().any(|n| power_nets.contains(n)) {
                 power_nets.insert(id);
             }
+            if member_ids.iter().any(|n| grounded.contains(n)) {
+                control.grounded_nets.insert(id);
+            }
+            let state = classify_control_net(
+                project,
+                &group,
+                &member_ids,
+                &resolutions,
+                &grounded,
+                &supply_ports,
+            );
+            for endpoint in &group.terminals {
+                control.states.insert(*endpoint, state);
+            }
+            combined.push((group, member_ids));
+        }
+        for (group, member_ids) in &combined {
             let start = out.len();
-            net_checks(project, &group, &resolutions, &power_nets, &mut out);
+            net_checks(
+                project,
+                group,
+                &resolutions,
+                &power_nets,
+                &control,
+                &mut out,
+            );
             for finding in &mut out[start..] {
-                if finding.objects.contains(&ObjectRef::Net { id }) {
+                if finding.objects.contains(&ObjectRef::Net { id: group.id }) {
                     finding.objects.extend(
-                        members
+                        member_ids
                             .iter()
-                            .filter(|n| n.id != id)
-                            .map(|n| ObjectRef::Net { id: n.id }),
+                            .filter(|&&n| n != group.id)
+                            .map(|&n| ObjectRef::Net { id: n }),
                     );
                 }
             }

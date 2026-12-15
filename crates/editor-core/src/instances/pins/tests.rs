@@ -69,6 +69,7 @@ fn f(id: u32, label: &str, direction: Direction, role: Option<(u32, u32)>, mux: 
         mux_table: None,
         source: None,
         electrical: None,
+        output_enable: None,
     }
 }
 

@@ -52,11 +52,13 @@ pub(super) const SIGNALS: [(SignalKind, &str); 4] = [
     (SignalKind::Power, "Power"),
 ];
 
-pub(super) const DRIVES: [(Drive, &str); 4] = [
+pub(super) const DRIVES: [(Drive, &str); 6] = [
     (Drive::None, "None"),
     (Drive::PushPull, "Push-pull"),
     (Drive::OpenDrain, "Open drain"),
     (Drive::OpenSource, "Open source"),
+    (Drive::TriState, "Tri-state"),
+    (Drive::Unspecified, "Unspecified"),
 ];
 
 impl PartEditor {
@@ -339,6 +341,7 @@ pub(super) fn add_function(
         mux_table: None,
         source: None,
         electrical: None,
+        output_enable: None,
     });
     Ok(function)
 }

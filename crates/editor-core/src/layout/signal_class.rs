@@ -434,6 +434,7 @@ mod tests {
             mux_table: None,
             source: None,
             electrical,
+            output_enable: None,
         }
     }
 
