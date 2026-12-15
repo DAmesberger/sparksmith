@@ -74,7 +74,9 @@ commands = [
     "list.up",
     "view.browser",
     "view.fit",
+    "view.inspector",
     "view.messages",
+    "view.switch-board",
     "workspace.component",
     "workspace.pcb",
     "workspace.schematic",
@@ -149,6 +151,7 @@ workspace = "schematic"
 unique_differentiator = false
 commands = [
     "schematic.arc-corner",
+    "schematic.auto-layout",
     "schematic.cancel",
     "schematic.delete",
     "schematic.junction",
@@ -475,6 +478,7 @@ commands = [
     "pcb.delete",
     "pcb.layout",
     "pcb.place",
+    "pcb.place-fiducial",
     "pcb.rotate",
     "pcb.select",
     "pcb.update",
@@ -804,6 +808,7 @@ title = "Design Rules, Fab Profiles, Stackups & Net Classes"
 workspace = "pcb"
 unique_differentiator = false
 commands = [
+    "pcb.board-settings",
     "pcb.net-classes",
     "pcb.rules",
     "pcb.stackup",
@@ -975,6 +980,7 @@ unique_differentiator = true
 commands = [
     "part.publish-hub",
     "project.sync",
+    "spot.toggle",
 ]
 panels = []
 generators = []
