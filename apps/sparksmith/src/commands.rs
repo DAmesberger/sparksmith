@@ -1607,7 +1607,7 @@ fn defaults() -> Vec<Command> {
         .icon("dock_right")
         .keywords("properties inspector sidebar right panel collapse hide show"),
         app("view.switch-board", "Switch board…", A::SwitchBoard)
-            .chord(Chord::cmd(K::O).with_shift())
+            .chord(Chord::cmd(K::J).with_shift())
             .icon("plane")
             .keywords("board multi-board workspace switcher"),
         app("view.issues", "Show or hide Issues", A::ToggleIssues)

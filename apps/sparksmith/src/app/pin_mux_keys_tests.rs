@@ -47,7 +47,7 @@ fn panel_shown(ax: &Ax) -> bool {
 #[test]
 fn the_open_pin_mux_panel_owns_the_keys_and_closes_on_escape() -> Fallible {
     let (mut ax, u1) = with_the_panel_open()?;
-    let revision = ax.app.engine.revision();
+    let revision = ax.app.engine.content_revision();
     let undo = ax.app.engine.undo_len();
     ax.command_key(Key::Z);
     ax.key_with(
@@ -61,7 +61,7 @@ fn the_open_pin_mux_panel_owns_the_keys_and_closes_on_escape() -> Fallible {
     ax.command_key(Key::R);
     ax.settle();
     assert_eq!(
-        ax.app.engine.revision(),
+        ax.app.engine.content_revision(),
         revision,
         "nothing changed under the panel"
     );
@@ -77,7 +77,11 @@ fn the_open_pin_mux_panel_owns_the_keys_and_closes_on_escape() -> Fallible {
     ax.settle();
     assert!(!panel_shown(&ax), "Esc closes the panel");
     assert!(!crate::pin_mux::is_open(&ax.ctx, u1));
-    assert_eq!(ax.app.engine.revision(), revision, "Esc changed nothing");
+    assert_eq!(
+        ax.app.engine.content_revision(),
+        revision,
+        "Esc changed nothing"
+    );
 
     // With the panel closed, Ctrl+Z undoes again.
     ax.command_key(Key::Z);

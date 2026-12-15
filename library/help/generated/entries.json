@@ -4651,7 +4651,7 @@
   {
     "id": "entry/schematic.auto_layout",
     "title": "Auto-layout schematic",
-    "summary": "Deterministically group, orient, place, and hybrid-wire/label a schematic sheet left-to-right in one undo step while preserving 100% electri…",
+    "summary": "Arrange a schematic sheet left-to-right with hybrid wires and net labels.",
     "since": "0.2.0-beta.2",
     "facts": {
       "kind": "entry",

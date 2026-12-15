@@ -97,8 +97,12 @@ pub fn export_assembly_glb(scene: &AssemblyGlbScene<'_>) -> Result<Vec<u8>> {
     let mut builder = GlbBuilder::default();
     let cache = SourceCache::default();
 
+    let mut markings = crate::marking::board::BoardMarkings::default();
     for (board_idx, board) in scene.boards.iter().enumerate() {
-        let model = project::build_flat(board.project, &cache, None, Flat::Meshed)?;
+        let mut model = project::build_flat(board.project, &cache, None, Flat::Meshed)?;
+        model
+            .geometry
+            .extend(markings.decals(board.project, &model.geometry, &model.sources));
         append_board_to_builder(&mut builder, board_idx, board, &model.geometry)?;
     }
 
@@ -1155,6 +1159,106 @@ mod tests {
         assert!((y - 0.020).abs() < 1e-6, "y={y}");
         assert!((z - (-0.040)).abs() < 1e-6, "z={z}");
 
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_glb_emits_ic_laser_marking_decals_for_bound_parts() -> Result<()> {
+        use sparksmith_core::library::marking::{
+            Align, AreaChoice, InstanceMarking, MarkingItem, MarkingSpec, Template,
+        };
+        use sparksmith_core::{InstanceCommand, Operation};
+
+        let _context = crate::looks::test_context().map(|c| c.enter());
+        let mut engine = Engine::demo().map_err(|e| Error::Verification(e.to_string()))?;
+        let instance = engine
+            .project()
+            .placements
+            .first()
+            .map(|p| p.instance)
+            .ok_or_else(|| Error::Verification("demo has no placement".into()))?;
+        let spec = MarkingSpec {
+            items: vec![MarkingItem::Text {
+                template: Template("{designator}".into()),
+                height_nm: None,
+                align: Align::Centre,
+            }],
+            area: AreaChoice::Explicit {
+                centre: crate::test_units::pt([0.0, 0.0]),
+                size_nm: crate::test_units::nm2([1.2, 0.6]),
+            },
+            ..Default::default()
+        };
+        engine
+            .apply(
+                engine.revision(),
+                Operation::Instance(InstanceCommand::SetMarking {
+                    instance,
+                    marking: InstanceMarking {
+                        replace: Some(spec),
+                        ..Default::default()
+                    },
+                }),
+            )
+            .map_err(|e| Error::Verification(e.to_string()))?;
+
+        let proj = engine.project();
+        let cache = SourceCache::default();
+        let model = project::build_flat(proj, &cache, None, Flat::Meshed)?;
+        let decals = crate::marking::board::BoardMarkings::default().decals(
+            proj,
+            &model.geometry,
+            &model.sources,
+        );
+        assert!(
+            !decals.is_empty(),
+            "marked demo project should produce at least one laser-marking decal"
+        );
+        let decal_tris: usize = decals.iter().map(|g| g.mesh.triangles.len()).sum();
+        assert!(
+            decal_tris > 0,
+            "marking decals should contain triangulated glyphs"
+        );
+
+        let scene = AssemblyGlbScene {
+            boards: vec![AssemblyGlbBoard {
+                id: "showcase".into(),
+                label: "Showcase".into(),
+                project: proj,
+                transform_mm: identity_4x4(),
+                explode_axis_mm: [0.0, 0.0, 1.0],
+                explode_distance_mm: 0.0,
+                flex_bends: Vec::new(),
+            }],
+            parts: Vec::new(),
+        };
+        let glb = export_assembly_glb(&scene)?;
+        let (doc, _bin) = parse_glb(&glb)?;
+
+        // Also build a GLB directly from model.geometry (without decals) and
+        // confirm the exported assembly GLB carries the extra marking triangles.
+        let mut without_builder = GlbBuilder::default();
+        append_board_to_builder(&mut without_builder, 0, &scene.boards[0], &model.geometry)?;
+        let without_glb = without_builder.finish()?;
+        let (without_doc, _) = parse_glb(&without_glb)?;
+
+        let total_indices = |d: &Value| -> usize {
+            d["meshes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|m| m["primitives"].as_array().into_iter().flatten())
+                .filter_map(|p| p["indices"].as_u64())
+                .filter_map(|acc| d["accessors"][acc as usize]["count"].as_u64())
+                .map(|c| c as usize)
+                .sum()
+        };
+        let with_count = total_indices(&doc);
+        let without_count = total_indices(&without_doc);
+        assert!(
+            with_count > without_count,
+            "assembly GLB should include IC laser-marking decal triangles: with={with_count}, without={without_count}, decal_tris={decal_tris}"
+        );
         Ok(())
     }
 }

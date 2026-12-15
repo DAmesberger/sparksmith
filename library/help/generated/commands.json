@@ -4494,7 +4494,7 @@
   {
     "id": "command/schematic.auto-layout",
     "title": "Auto-layout schematic",
-    "summary": "Deterministically group, orient, place, and hybrid-wire/label a schematic sheet left-to-right in one undo step while preserving 100% electri…",
+    "summary": "Arrange a schematic sheet left-to-right with hybrid wires and net labels.",
     "since": "0.2.0-beta.2",
     "facts": {
       "kind": "command",
@@ -5867,7 +5867,7 @@
     "facts": {
       "kind": "command",
       "context": "Everywhere",
-      "default_key": "Ctrl+Shift+O",
+      "default_key": "Ctrl+Shift+J",
       "reaches": "panel/browser"
     },
     "keywords": [

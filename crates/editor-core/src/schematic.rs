@@ -107,9 +107,7 @@ pub enum SchematicCommand {
         objects: Vec<ClipObject>,
         action: Arrangement,
     },
-    /// Deterministically group, orient, place, and hybrid-wire/label a schematic
-    /// sheet left-to-right in one undo step while preserving 100% electrical
-    /// netlist equivalence.
+    /// Arrange a schematic sheet left-to-right with hybrid wires and net labels.
     #[serde(rename = "schematic.auto_layout")]
     AutoLayout {
         /// Target sheet; the first sheet when omitted.

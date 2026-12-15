@@ -414,6 +414,14 @@ fn an_ask_request_waits_for_the_person() -> Fallible {
     let asked = std::thread::spawn(move || client.call(live::CALL, export));
     h.until_held(&asked)?;
     h.app.live_answer(true);
+    let started = std::time::Instant::now();
+    while !asked.is_finished() {
+        if started.elapsed() >= HUNG {
+            return Err(hung("live_answer(true) reply"));
+        }
+        h.frame(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let allowed = asked.join().map_err(|_| "client thread")??;
     assert_eq!(allowed["ok"], true, "{allowed}");
     assert_eq!(allowed["result"]["tier"], "full", "{allowed}");
@@ -501,6 +509,14 @@ fn live_mcp_runs_a_path_read_on_allow() -> Fallible {
     h.until_held(&asked)?;
     assert_eq!(h.app.live_held(), Some("library.check_part_file"));
     h.app.live_answer(true);
+    let started = std::time::Instant::now();
+    while !asked.is_finished() {
+        if started.elapsed() >= HUNG {
+            return Err(hung("live_answer(true) reply"));
+        }
+        h.frame(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let reply = asked.join().map_err(|_| "client thread")??;
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["result"]["report"]["ok"], true, "{reply}");

@@ -2797,15 +2797,30 @@ impl App {
             FileChange::New { .. } => Some(None),
             FileChange::Saved { .. } | FileChange::Refused { .. } => None,
         });
+        let saved = changes
+            .iter()
+            .any(|c| matches!(c, FileChange::Saved { .. }));
         match opened {
-            Some(_) if own => self.editors_replaced(),
-            Some(_) => self.document_replaced(),
+            Some(_) => {
+                self.project_workspace =
+                    workspace::ProjectWorkspace::single_from_engine(&self.engine);
+                if own {
+                    self.editors_replaced();
+                } else {
+                    self.document_replaced();
+                }
+            }
+            None if saved => {
+                self.project_workspace.mark_all_saved(&self.engine);
+            }
             None => {}
         }
         if let Err(error) = self.files.hosted(&self.engine, changes) {
             self.say(Level::Error, error);
             return;
         }
+        self.files
+            .observe_workspace(&self.engine, &self.project_workspace, self.now);
         if let Some(opened) = opened {
             let name =
                 opened.map_or_else(|| "a new project".to_owned(), |p| p.display().to_string());

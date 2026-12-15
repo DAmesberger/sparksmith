@@ -56,11 +56,6 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "the fill card counts the computed regions and removed islands; it draws nothing",
     ),
     (
-        "apps/sparksmith/src/pcb_editor/via_card.rs",
-        "via_section",
-        "the via card shows the via's pad size as a value",
-    ),
-    (
         "apps/sparksmith/src/pcb_editor/route_tool.rs",
         "paint_plan",
         "a route step's preview draws copper the step would add, not yet in the document or the plan",

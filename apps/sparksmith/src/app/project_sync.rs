@@ -7196,13 +7196,21 @@ mod tests {
             false,
         ));
         let outgoing = ax.app.capture_board_view();
-        let (_, view) = ax.app.project_workspace.add_board(
-            "Sensor Aux",
-            Some("sensor_aux"),
-            &mut ax.app.engine,
-            outgoing,
-        )?;
-        ax.app.restore_board_view(view);
+        assert!(
+            ax.app
+                .project_workspace
+                .add_board(
+                    "Sensor Aux",
+                    Some("sensor_aux"),
+                    &mut ax.app.engine,
+                    outgoing,
+                )
+                .is_err(),
+            "add_board must reject invalid non-UUID board IDs"
+        );
+        // Even if a corrupt workspace carries an invalid active board ID,
+        // sync/co-op MUST fail closed — NEVER silently become `main`!
+        ax.app.project_workspace.active_board = "sensor_aux".to_owned();
 
         // `sensor_aux` MUST fail closed — NEVER silently become `main`!
         let err = ax

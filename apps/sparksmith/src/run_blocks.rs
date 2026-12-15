@@ -2062,25 +2062,26 @@ fn draw_decision_card(
                     };
                     let inner = chat_cards::card_row(ui, row_tone, |ui| {
                         ui.spacing_mut().item_spacing.y = t.space_4;
-                        let resp = ui
-                            .horizontal_wrapped(|ui| {
+                        let resp = ui.add_enabled(
+                            live,
+                            egui::Button::selectable(
+                                selected,
+                                egui::RichText::new(&opt_title)
+                                    .font(type_face::semibold(t.font_label)),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::RadioButton,
+                                live,
+                                selected,
+                                &opt_title,
+                            )
+                        });
+                        if is_recommended || is_caution_option {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_4);
-                                let resp = ui.add_enabled(
-                                    live,
-                                    egui::Button::selectable(
-                                        selected,
-                                        egui::RichText::new(&opt_title)
-                                            .font(type_face::semibold(t.font_label)),
-                                    ),
-                                );
-                                resp.widget_info(|| {
-                                    egui::WidgetInfo::selected(
-                                        egui::Role::RadioButton,
-                                        live,
-                                        selected,
-                                        &opt_title,
-                                    )
-                                });
                                 if is_recommended {
                                     let _ = chat_cards::chip(ui, "Recommended", ChipTone::Accent);
                                 } else if is_caution_option {
@@ -2090,9 +2091,8 @@ fn draw_decision_card(
                                         ChipTone::Warning,
                                     );
                                 }
-                                resp
-                            })
-                            .inner;
+                            });
+                        }
 
                         // Render non-warning evidence lines:
                         // - Warning evidence lines were promoted into the high-contrast callout above.

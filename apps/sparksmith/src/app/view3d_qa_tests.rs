@@ -138,14 +138,18 @@ fn the_explode_slider_spreads_the_layers_without_a_rebuild() -> Fallible {
     ax.settle();
     let slider = ax.find(Role::Slider, "Explode")?;
     ax.drag(
-        slider.rect.left_center(),
+        slider.rect.left_center() + egui::vec2(8.0, 0.0),
         slider.rect.right_center() + egui::vec2(40.0, 0.0),
     );
     ax.settle();
+    let view = ax.app.scene.viewport.rect();
     assert!(
         ax.app.scene.viewport.explode() > 0.99,
-        "explode {} after the drag",
-        ax.app.scene.viewport.explode()
+        "explode {} after the drag (slider={:?}, view={:?}, open={})",
+        ax.app.scene.viewport.explode(),
+        slider.rect,
+        view,
+        ax.has(Role::Slider, "Explode"),
     );
     ax.until("the exploded view", |ax| {
         let b = ax.app.scene.viewport.scene_bounds();

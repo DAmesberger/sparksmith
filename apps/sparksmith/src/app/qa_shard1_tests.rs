@@ -234,7 +234,7 @@ fn double_clicking_production_path_focuses_and_blocks_canvas_hotkeys() -> Fallib
     let mut ax = Ax::new(Workspace::Pcb)?;
     ax.button("Production")?;
     ax.settle();
-    let path = ax.find(Role::TextInput, "Path")?;
+    let path = ax.find(Role::TextInput, "Save to")?;
     ax.click_at(path.center());
     ax.click_at(path.center());
     ax.frame(vec![

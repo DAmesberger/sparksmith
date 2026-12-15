@@ -246,6 +246,18 @@ fn a_dropped_kicad_project_is_imported_with_its_parts_made_by_children() -> Fall
         if ax.has(Role::Button, "Allow once") {
             ax.chat_button("Allow once")?;
         } else if ax.has(Role::Button, "Choose") {
+            // A warning puts "Keep as drafts..." first on a child part's publish card;
+            // explicitly choose "Publish ..." so the imported board binds the made part.
+            if ax.has(Role::Button, "Review & Publish…")
+                && let Some(opt_name) = ax
+                    .all_prefix(Role::RadioButton, "Publish ")
+                    .into_iter()
+                    .next()
+                    .map(|opt| opt.name.clone())
+            {
+                ax.chat_click(Role::RadioButton, &opt_name)?;
+                ax.settle();
+            }
             ax.chat_button("Choose")?;
         } else {
             ax.chat_button("Continue")?;

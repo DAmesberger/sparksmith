@@ -846,7 +846,10 @@ fn a_3d_click_selects_after_a_space_was_typed_into_a_field() -> Fallible {
                     .is_some_and(|s| s.instance == Some(u1))
             })
             .ok_or("U1 is not on screen")?;
-        // "1 mm" typed into the first field, its Space never let go.
+        // Open Board Settings to expose the Project name text field, then type
+        // "1 mm" into it with its Space never let go.
+        ax.button("Board Settings…")?;
+        ax.settle();
         let field = ax.find_prefix(Role::TextInput, "")?;
         ax.click_at(field.center());
         assert!(
@@ -870,6 +873,16 @@ fn a_3d_click_selects_after_a_space_was_typed_into_a_field() -> Fallible {
             !ax.ctx.egui_wants_keyboard_input(),
             "Enter leaves the field"
         );
+        // If renaming the project triggered a 3D model rebuild, wait for it
+        // to become Current again (Space stays held across idle frames).
+        for _ in 0..24_000 {
+            if shown(&ax) {
+                break;
+            }
+            ax.frame(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(shown(&ax), "3D model should be current before click");
         assert!(ax.ctx.input(|i| i.key_down(egui::Key::Space)));
         assert_eq!(ax.app.pcb.selected_instance(), None);
         // The pointer comes to the view; the first click leaves the field.

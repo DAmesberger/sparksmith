@@ -459,7 +459,12 @@ impl Ax {
             }]);
             self.settle();
         }
-        Err(format!("{name} does not come into the chat's view").into())
+        let shown = self.app.assistant.transcript_rect;
+        let last = self.find(role, name).ok().map(|b| b.rect);
+        Err(
+            format!("{name} does not come into the chat's view (shown={shown:?}, rect={last:?})")
+                .into(),
+        )
     }
 
     /// One key press and release with `modifiers`.

@@ -276,11 +276,16 @@ impl PcbEditor {
             return;
         };
         let last_of = |net: Id, end: Point| {
+            let target = sparksmith_core::units::PointNm::from_mm_f64_rounded(end).ok()?;
             project
                 .tracks
                 .iter()
                 .filter(|t| tracks.contains(&t.id))
-                .find(|t| t.net == net && geometry::distance(t.end_mm(), end) < 2e-6)
+                .find(|t| {
+                    t.net == net
+                        && (t.end.x_nm.get() - target.x_nm.get()).abs() <= 2
+                        && (t.end.y_nm.get() - target.y_nm.get()).abs() <= 2
+                })
                 .map(|t| t.id)
         };
         route.last = after.coupled.and_then(|_| {

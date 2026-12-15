@@ -203,14 +203,15 @@ impl Catalog for Fake {
 fn availability_names_versions_entries_and_reach() -> Fallible {
     let mut workflow = shipped()?;
     assert_eq!(workflow.availability(&Fake), Vec::<String>::new());
-    workflow.needs[0].major = 2;
+    let (major, minor) = HostCatalog.module_version("library").ok_or("no library")?;
+    let too_new = major + 1;
+    workflow.needs[0].major = too_new;
     let needed = workflow.needs[0].minor;
     workflow.reach.insert("library".into(), Class::Read);
     let why = workflow.availability(&Fake);
-    let (major, minor) = HostCatalog.module_version("library").ok_or("no library")?;
     assert!(
         why.contains(&format!(
-            "needs library 2.{needed}; this host has library {major}.{minor}"
+            "needs library {too_new}.{needed}; this host has library {major}.{minor}"
         )),
         "{why:?}"
     );

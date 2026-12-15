@@ -349,6 +349,7 @@ pub fn button(
             ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
             egui::ScrollArea::vertical()
                 .id_salt("layer-popover")
+                .min_scrolled_height(scroll_max_h)
                 .max_height(scroll_max_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {

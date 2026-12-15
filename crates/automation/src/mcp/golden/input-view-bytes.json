@@ -324,6 +324,7 @@
   "rules.set_tie_current": 835,
   "schematic.annotate": 1080,
   "schematic.arrange": 1114,
+  "schematic.auto_layout": 1460,
   "schematic.check_intent": 829,
   "schematic.connect": 987,
   "schematic.connect_bus_member": 994,

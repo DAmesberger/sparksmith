@@ -5051,7 +5051,11 @@ mod tests {
                 .iter()
                 .any(|t| t == "10 kΩ · ±1% · 0603 · project r1")
         );
-        assert!(labels.iter().any(|t| t == "—MPN"), "{labels:?}");
+        assert!(
+            labels.iter().any(|t| t == "sym · fp · 3D · no MPN"),
+            "{labels:?}"
+        );
+        assert!(!labels.iter().any(|t| t == "—MPN"), "{labels:?}");
         assert!(
             labels.iter().any(|t| t == "Resistance ≥ 10 kΩ"),
             "{labels:?}"

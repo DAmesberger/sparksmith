@@ -92,7 +92,11 @@ pub fn build_sync_previews(
     project: &Project,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<SyncPreviews> {
-    let model = project::build_flat(project, &SourceCache::default(), cancel, Flat::Meshed)?;
+    let mut model = project::build_flat(project, &SourceCache::default(), cancel, Flat::Meshed)?;
+    let mut markings = crate::marking::board::BoardMarkings::default();
+    model
+        .geometry
+        .extend(markings.decals(project, &model.geometry, &model.sources));
     let model_glb = geometry_to_glb(&model.geometry)?;
     let (top_png, bottom_png) = render_top_bottom_pngs(&model.geometry)?;
     Ok(SyncPreviews {

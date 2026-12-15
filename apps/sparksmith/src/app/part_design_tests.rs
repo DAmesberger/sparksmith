@@ -474,6 +474,18 @@ fn to_the_end(ax: &mut Ax) -> Fallible {
         if ax.has(Role::Button, "Allow once") {
             ax.chat_button("Allow once")?;
         } else {
+            // A warning puts "Keep as drafts..." first on the publish card;
+            // explicitly choose "Publish ..." to exercise the full publish flow.
+            if ax.has(Role::Button, "Review & Publish…")
+                && let Some(opt_name) = ax
+                    .all_prefix(Role::RadioButton, "Publish ")
+                    .into_iter()
+                    .next()
+                    .map(|opt| opt.name.clone())
+            {
+                ax.chat_click(Role::RadioButton, &opt_name)?;
+                ax.settle();
+            }
             ax.chat_button("Choose")?;
         }
         ax.settle();
@@ -710,6 +722,18 @@ fn the_part_plugin_runs_every_stage_in_the_chat() -> Fallible {
             ax.chat_button("Write the accepted rules")?;
             answered.push("rules");
         } else {
+            // A warning puts "Keep as drafts..." first on the publish card;
+            // explicitly choose "Publish ..." to exercise the full publish flow.
+            if ax.has(Role::Button, "Review & Publish…")
+                && let Some(opt_name) = ax
+                    .all_prefix(Role::RadioButton, "Publish ")
+                    .into_iter()
+                    .next()
+                    .map(|opt| opt.name.clone())
+            {
+                ax.chat_click(Role::RadioButton, &opt_name)?;
+                ax.settle();
+            }
             ax.chat_button("Choose")?;
             answered.push("choose");
         }
