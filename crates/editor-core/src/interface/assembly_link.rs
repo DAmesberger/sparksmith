@@ -37,6 +37,7 @@
 //! agreed, an update is not refused: the preview lists both sides'
 //! changes ([`conflicts`], [`board_changes`]) and the update says, per
 //! item both changed, which side wins ([`Resolution`]).
+use super::copper_impact;
 use super::findings;
 use crate::diagnostics::FindingCode;
 use crate::diagnostics::{Error, Finding, ObjectRef, Result};
@@ -54,10 +55,18 @@ use crate::model::dimension::{
 };
 use crate::model::interface::{DatumId, PublishedDatum};
 use crate::model::{BoardShape, Project};
-use crate::units::{Nm, PointNm};
+use crate::units::{Angle, Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+pub use super::copper_impact::{
+    CopperImpact, MAJOR_RESIZE_MM, ResizeImpact, analyze_copper_impact, analyze_resize,
+    board_bounds, bounds_shift, is_major_outline_resize, outline_shift,
+};
+
+/// Maximum connector/part poses read back in one [`AssemblyRead`].
+pub const MAX_CONNECTOR_POSES: usize = 256;
 
 /// The SHA-256 of a linked design file's bytes, as the link keeps it.
 pub fn file_hash(bytes: &[u8]) -> ContentHash {
@@ -120,6 +129,45 @@ pub struct AssemblyRead {
     /// non-board solid bodies in the linked design.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearance: Option<ClearanceEnvelope>,
+    /// Board part / connector poses driven by flexible subassembly constraints
+    /// (`LinkTree` / `PlacedPose` / parent `Constraint::{Distance,Mate,Flush}`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connector_poses: Vec<ConnectorPoseRead>,
+    /// Board parameter overrides set on the linked design's `DesignLink::parameters`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_parameters: Vec<LinkParamRead>,
+}
+
+/// One board part or connector pose read back from a flexible subassembly
+/// (`LinkTree` / `PlacedPose` / parent constraint) in the linked design.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorPoseRead {
+    /// Stable Sparksmith instance ID when carried in component metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Id>,
+    /// Part designator on the board (e.g. `"J1"`).
+    pub designator: String,
+    /// Target placement position in board mm.
+    pub position_mm: Point,
+    /// Target placement rotation in board degrees.
+    pub rotation_deg: f64,
+    /// Human-readable source description (e.g. `"Distance constraint ‘PortGap’"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+}
+
+/// One board parameter override read back from SolidCraft's `DesignLink::parameters`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LinkParamRead {
+    /// Parameter name on the linked board design (e.g. `"width"` or `"board_width"`).
+    pub name: ParamName,
+    /// Evaluated length in mm.
+    pub value_mm: f64,
+    /// Original expression stored on `DesignLink::parameters`, if any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expression: String,
 }
 
 /// One followed face as the host found it.
@@ -375,6 +423,45 @@ fn check_read(read: &AssemblyRead) -> Result<()> {
         return Err(bad(
             "assembly.read: the clearance envelope grid is out of bounds or malformed",
         ));
+    }
+    if read.connector_poses.len() > MAX_CONNECTOR_POSES {
+        return Err(Error::Limit(format!(
+            "assembly.limit: at most {MAX_CONNECTOR_POSES} connector poses"
+        )));
+    }
+    for pose in &read.connector_poses {
+        if !name_ok(&pose.designator)
+            || (!pose.source.is_empty() && !name_ok(&pose.source))
+            || !pose
+                .position_mm
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= 10_000.0)
+            || !pose.rotation_deg.is_finite()
+            || pose.rotation_deg.abs() > 1e6
+        {
+            return Err(bad(format!(
+                "assembly.read: connector pose for `{}` is out of range or malformed",
+                pose.designator
+            )));
+        }
+    }
+    if read.link_parameters.len() > MAX_ASSEMBLY_BINDINGS {
+        return Err(Error::Limit(format!(
+            "assembly.limit: at most {MAX_ASSEMBLY_BINDINGS} link parameters"
+        )));
+    }
+    for lp in &read.link_parameters {
+        if !lp.name.valid()
+            || !lp.value_mm.is_finite()
+            || lp.value_mm.abs() > 10_000.0
+            || lp.expression.len() > 1024
+            || lp.expression.chars().any(char::is_control)
+        {
+            return Err(bad(format!(
+                "assembly.read: link parameter `{}` is out of range or malformed",
+                lp.name.0
+            )));
+        }
     }
     Ok(())
 }
@@ -1068,6 +1155,9 @@ fn update(
     for (name, value) in &set {
         reshaped |= set_parameter(project, name, *value)?;
     }
+    for lp in &read.link_parameters {
+        reshaped |= apply_link_parameter(project, lp)?;
+    }
     if !moves.is_empty() {
         let evaluator = evaluator(board)?;
         let edits: Vec<FixedEdit<'_>> = moves
@@ -1078,10 +1168,90 @@ fn update(
     } else if reshaped {
         resolve_board(project, board)?;
     }
+    for pose in &read.connector_poses {
+        apply_connector_pose(project, pose)?;
+    }
     if let Some(slot) = project.assembly_link_mut(link_id) {
         *slot = next;
     }
     refresh_agreed(project, link_id);
+    Ok(())
+}
+
+/// Apply one `DesignLink::parameters` override onto a sketched board parameter
+/// or rectangular board dimension. Returns `true` when a board sketch needs
+/// re-solving.
+fn apply_link_parameter(project: &mut Project, lp: &LinkParamRead) -> Result<bool> {
+    match &project.board_shape {
+        BoardShape::Sketch(sketch) => {
+            let target = if sketch.parameters.iter().any(|p| p.name == lp.name) {
+                Some(lp.name.clone())
+            } else if lp.name.0 == "board_width"
+                && sketch.parameters.iter().any(|p| p.name.0 == "width")
+            {
+                Some(ParamName("width".into()))
+            } else if lp.name.0 == "board_depth"
+                && sketch.parameters.iter().any(|p| p.name.0 == "height")
+            {
+                Some(ParamName("height".into()))
+            } else {
+                None
+            };
+            if let Some(name) = target {
+                let is_mm = sketch
+                    .parameters
+                    .iter()
+                    .find(|p| p.name == name)
+                    .is_some_and(|p| p.unit == ParamUnit::Mm);
+                if is_mm {
+                    return set_parameter(project, &name, lp.value_mm);
+                }
+            }
+            Ok(false)
+        }
+        BoardShape::Rectangle => {
+            if lp.value_mm <= 0.0 {
+                return Ok(false);
+            }
+            let val_nm = Nm::from_mm_f64_rounded(lp.value_mm)?;
+            if lp.name.0 == "board_width" || lp.name.0 == "width" {
+                project.board_size.x_nm = val_nm;
+            } else if lp.name.0 == "board_depth" || lp.name.0 == "height" {
+                project.board_size.y_nm = val_nm;
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Apply one flexible-subassembly connector pose onto the matching board
+/// placement (matching by stable `instance` ID first, then by designator).
+fn apply_connector_pose(project: &mut Project, pose: &ConnectorPoseRead) -> Result<()> {
+    let target_instance = pose
+        .instance
+        .filter(|id| project.placement_of(*id).is_some())
+        .or_else(|| {
+            let mut matches = project
+                .instances
+                .iter()
+                .filter(|i| i.designator == pose.designator && project.placement_of(i.id).is_some())
+                .map(|i| i.id);
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
+        });
+    let Some(instance) = target_instance else {
+        return Ok(());
+    };
+    let target_pos = PointNm::from_mm_f64_rounded(pose.position_mm)?;
+    let target_rot = Angle::from_degrees_f64_rounded(pose.rotation_deg)?;
+    if let Some(placement) = project
+        .placements
+        .iter_mut()
+        .find(|p| p.instance == instance)
+    {
+        placement.position = target_pos;
+        placement.rotation_mdeg = target_rot;
+    }
     Ok(())
 }
 
@@ -1672,6 +1842,10 @@ pub struct AssemblyPreview {
     /// then keeps its last valid shape, which `objects` compares.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<Finding>,
+    /// Impact on routed copper, pours, airwires, and DRC findings. `None` when
+    /// the update leaves copper unaffected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copper_impact: Option<CopperImpact>,
 }
 
 fn offset_words(name: &str, d: Point) -> String {
@@ -1817,6 +1991,36 @@ pub fn diff(
                 });
             }
         }
+    } else if before.board_shape.is_rectangle()
+        && after.board_shape.is_rectangle()
+        && before.board_size != after.board_size
+    {
+        let [bw0, bh0] = before.board_size.to_mm_f64();
+        let [bw1, bh1] = after.board_size.to_mm_f64();
+        if (bw1 - bw0).abs() > SAME_MM {
+            objects.push(ObjectChange {
+                kind: ObjectKind::Edge,
+                name: "right".into(),
+                motion: Motion::Moved {
+                    offset: [bw1 - bw0, 0.0],
+                    turn_deg: 0.0,
+                },
+                summary: offset_words("Board edge right", [bw1 - bw0, 0.0]),
+                objects: vec![ObjectRef::Board],
+            });
+        }
+        if (bh1 - bh0).abs() > SAME_MM {
+            objects.push(ObjectChange {
+                kind: ObjectKind::Edge,
+                name: "top".into(),
+                motion: Motion::Moved {
+                    offset: [0.0, bh1 - bh0],
+                    turn_deg: 0.0,
+                },
+                summary: offset_words("Board edge top", [0.0, bh1 - bh0]),
+                objects: vec![ObjectRef::Board],
+            });
+        }
     }
     let mut references = Vec::new();
     let mut consumers = Vec::new();
@@ -1868,10 +2072,12 @@ pub fn diff(
     if after.board_shape.invalid().is_some() {
         findings.extend(crate::layout::outline::checks(after));
     }
+    let impact = copper_impact::analyze_copper_impact(before, after);
+    let copper_impact = (!impact.is_empty()).then_some(impact);
     AssemblyPreview {
         document_revision,
         expect_hash,
-        changed,
+        changed: changed || !objects.is_empty(),
         references,
         objects,
         consumers,
@@ -1879,6 +2085,7 @@ pub fn diff(
         conflicts: Vec::new(),
         refused: None,
         findings,
+        copper_impact,
     }
 }
 
@@ -1903,6 +2110,7 @@ pub fn refused(
         conflicts: Vec::new(),
         findings: Vec::new(),
         refused: Some(error.to_string()),
+        copper_impact: None,
     }
 }
 
@@ -1957,6 +2165,8 @@ pub fn check_link(link: &AssemblyLink) -> Result<()> {
         board_sha256: link.board_sha256,
         unexported: link.unexported.clone(),
         clearance: link.clearance.clone(),
+        connector_poses: Vec::new(),
+        link_parameters: Vec::new(),
     };
     check_read(&read)?;
     if link.cycles.len() > MAX_BUILT_ON

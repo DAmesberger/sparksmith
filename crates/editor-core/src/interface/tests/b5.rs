@@ -68,6 +68,8 @@ fn read(file_sha256: ContentHash, board: Option<ContentHash>) -> AssemblyRead {
         board_sha256: board,
         unexported: Vec::new(),
         clearance: None,
+        connector_poses: Vec::new(),
+        link_parameters: Vec::new(),
     }
 }
 

@@ -4,6 +4,8 @@
 //! read; the dry run and every read work on the copy.
 use crate::{Error, Result};
 use sparksmith_core::ids::ContentHash;
+use sparksmith_core::model::assembly_link::{AssemblyLinkId, MAX_ASSEMBLY_LINKS};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -30,16 +32,37 @@ impl LinkedDesignCopy {
     }
 }
 
-/// An linked design is a `.solidcraft` file.
-pub fn check_path(path: &Path) -> Result<()> {
-    let ok = path
+/// Default SolidCraft native design extension (without dot).
+pub const DEFAULT_DESIGN_EXTENSION: &str = "sc";
+/// Legacy SolidCraft native design extension still accepted everywhere (without dot).
+pub const LEGACY_DESIGN_EXTENSION: &str = "solidcraft";
+
+/// Whether `ext` is a supported SolidCraft design extension (`.sc` or `.solidcraft`).
+pub fn is_supported_extension(ext: &std::ffi::OsStr) -> bool {
+    ext.eq_ignore_ascii_case(DEFAULT_DESIGN_EXTENSION)
+        || ext.eq_ignore_ascii_case(LEGACY_DESIGN_EXTENSION)
+}
+
+/// Canonical lowercase extension for a validated design path (defaults to `"sc"`).
+pub(crate) fn normalized_extension(path: &Path) -> &'static str {
+    if path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("solidcraft"));
+        .is_some_and(|e| e.eq_ignore_ascii_case(LEGACY_DESIGN_EXTENSION))
+    {
+        LEGACY_DESIGN_EXTENSION
+    } else {
+        DEFAULT_DESIGN_EXTENSION
+    }
+}
+
+/// A linked design is a `.sc` (default) or `.solidcraft` (legacy) file.
+pub fn check_path(path: &Path) -> Result<()> {
+    let ok = path.extension().is_some_and(is_supported_extension);
     if ok {
         Ok(())
     } else {
         Err(Error::Invalid(
-            "assembly.path: the linked design is a .solidcraft design".into(),
+            "assembly.path: the linked design is a .sc or .solidcraft design".into(),
         ))
     }
 }
@@ -101,7 +124,8 @@ pub fn copy(path: &Path) -> Result<LinkedDesignCopy> {
     let dir = tempfile::Builder::new()
         .prefix("sparksmith-linked-design-")
         .tempdir()?;
-    let copy = dir.path().join("linked.solidcraft");
+    let ext = normalized_extension(path);
+    let copy = dir.path().join(format!("linked.{ext}"));
     std::fs::write(&copy, &bytes)?;
     let folder = path
         .parent()
@@ -151,7 +175,85 @@ pub enum WatchEvent {
     Changed(FileStamp),
 }
 
-/// Lightweight, debounced mtime/size watcher for a linked `.solidcraft` design.
+/// Per-link polling and debounce state inside [`LinkedDesignWatch`].
+#[derive(Clone, Debug, Default)]
+pub struct WatchEntry {
+    paused: bool,
+    watched_path: Option<PathBuf>,
+    last_poll: Option<std::time::Instant>,
+    applied_stamp: Option<FileStamp>,
+    pending: Option<(FileStamp, std::time::Instant)>,
+}
+
+impl WatchEntry {
+    fn mark_synced(&mut self, path: &Path) {
+        self.watched_path = Some(path.to_path_buf());
+        self.applied_stamp = FileStamp::of(path);
+        self.pending = None;
+    }
+
+    fn poll_at(
+        &mut self,
+        path: &Path,
+        now: std::time::Instant,
+        poll_interval: std::time::Duration,
+        debounce: std::time::Duration,
+    ) -> WatchEvent {
+        if self.paused {
+            return WatchEvent::Idle;
+        }
+        if self.watched_path.as_deref() != Some(path) {
+            self.watched_path = Some(path.to_path_buf());
+            self.applied_stamp = FileStamp::of(path);
+            self.pending = None;
+            self.last_poll = Some(now);
+            return WatchEvent::Idle;
+        }
+        if self.pending.is_none()
+            && self
+                .last_poll
+                .is_some_and(|last| now.saturating_duration_since(last) < poll_interval)
+        {
+            return WatchEvent::Idle;
+        }
+        self.last_poll = Some(now);
+        let Some(current) = FileStamp::of(path) else {
+            self.pending = None;
+            return WatchEvent::Idle;
+        };
+        if self.applied_stamp == Some(current) {
+            self.pending = None;
+            return WatchEvent::Idle;
+        }
+        match self.pending {
+            Some((stamp, first_seen)) if stamp == current => {
+                if now.saturating_duration_since(first_seen) >= debounce {
+                    self.applied_stamp = Some(current);
+                    self.pending = None;
+                    WatchEvent::Changed(current)
+                } else {
+                    WatchEvent::Debouncing
+                }
+            }
+            _ => {
+                self.pending = Some((current, now));
+                if debounce.is_zero() {
+                    self.applied_stamp = Some(current);
+                    self.pending = None;
+                    WatchEvent::Changed(current)
+                } else {
+                    WatchEvent::Debouncing
+                }
+            }
+        }
+    }
+}
+
+/// Sentinel key used by the single-path convenience methods (`poll_at`, `mark_synced`).
+const DEFAULT_WATCH_LINK: AssemblyLinkId = AssemblyLinkId(0);
+
+/// Lightweight, debounced mtime/size watcher for up to [`MAX_ASSEMBLY_LINKS`]
+/// linked `.sc` / `.solidcraft` designs simultaneously.
 ///
 /// Uses standard `std::fs::metadata` polling at a gentle ~1 Hz cadence with a
 /// short debounce window (default 350 ms) so partial writes never trigger
@@ -161,10 +263,7 @@ pub struct LinkedDesignWatch {
     poll_interval: std::time::Duration,
     debounce: std::time::Duration,
     paused: bool,
-    watched_path: Option<PathBuf>,
-    last_poll: Option<std::time::Instant>,
-    applied_stamp: Option<FileStamp>,
-    pending: Option<(FileStamp, std::time::Instant)>,
+    entries: BTreeMap<AssemblyLinkId, WatchEntry>,
 }
 
 impl Default for LinkedDesignWatch {
@@ -183,93 +282,137 @@ impl LinkedDesignWatch {
             poll_interval,
             debounce,
             paused: false,
-            watched_path: None,
-            last_poll: None,
-            applied_stamp: None,
-            pending: None,
+            entries: BTreeMap::new(),
         }
     }
 
-    /// Whether auto-reload watching is currently paused.
+    /// Whether auto-reload watching is currently paused globally.
     pub fn is_paused(&self) -> bool {
         self.paused
     }
 
-    /// Pause or resume watching. Resuming resets the baseline stamp to the
-    /// current on-disk file only if no file was previously tracked; if the file
-    /// changed while paused, the next poll detects it cleanly.
+    /// Pause or resume watching across all links. Resuming keeps previously
+    /// applied baseline stamps so files changed while paused are detected on
+    /// the next poll.
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         if paused {
-            self.pending = None;
+            for entry in self.entries.values_mut() {
+                entry.pending = None;
+            }
         }
     }
 
-    /// Reset all tracked state (e.g. when unlinked).
+    /// Whether a specific link is paused (either globally or individually).
+    pub fn is_link_paused(&self, id: AssemblyLinkId) -> bool {
+        self.paused || self.entries.get(&id).is_some_and(|e| e.paused)
+    }
+
+    /// Pause or resume watching for a specific link `id`.
+    pub fn set_link_paused(&mut self, id: AssemblyLinkId, paused: bool) {
+        if self.entries.len() >= MAX_ASSEMBLY_LINKS && !self.entries.contains_key(&id) {
+            return;
+        }
+        let entry = self.entries.entry(id).or_default();
+        entry.paused = paused;
+        if paused {
+            entry.pending = None;
+        }
+    }
+
+    /// Reset all tracked state (e.g. when all links are removed).
     pub fn clear(&mut self) {
-        self.watched_path = None;
-        self.last_poll = None;
-        self.applied_stamp = None;
-        self.pending = None;
+        self.entries.clear();
     }
 
-    /// Record the current on-disk stamp of `path` as already synced so a manual
-    /// link or update does not immediately trigger a redundant auto-reload.
+    /// Drop tracked state for one link `id`.
+    pub fn remove_link(&mut self, id: AssemblyLinkId) {
+        self.entries.remove(&id);
+    }
+
+    /// Keep only entries whose link ids appear in `active`.
+    pub fn retain_links(&mut self, active: &BTreeSet<AssemblyLinkId>) {
+        self.entries.retain(|id, _| active.contains(id));
+    }
+
+    /// Number of currently tracked link entries.
+    pub fn tracked_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Record the current on-disk stamp of `path` as already synced on the
+    /// default single-link slot.
     pub fn mark_synced(&mut self, path: &Path) {
-        self.watched_path = Some(path.to_path_buf());
-        self.applied_stamp = FileStamp::of(path);
-        self.pending = None;
+        self.mark_link_synced(DEFAULT_WATCH_LINK, path);
     }
 
-    /// Poll `path` at monotonic instant `now`.
+    /// Record the current on-disk stamp of `path` as already synced for `id`
+    /// so a manual link or update does not immediately trigger a redundant reload.
+    pub fn mark_link_synced(&mut self, id: AssemblyLinkId, path: &Path) {
+        if id != DEFAULT_WATCH_LINK
+            && self.entries.len() >= MAX_ASSEMBLY_LINKS
+            && !self.entries.contains_key(&id)
+        {
+            return;
+        }
+        self.entries.entry(id).or_default().mark_synced(path);
+    }
+
+    /// Poll `path` at monotonic instant `now` on the default single-link slot.
     pub fn poll_at(&mut self, path: &Path, now: std::time::Instant) -> WatchEvent {
+        self.poll_link_at(DEFAULT_WATCH_LINK, path, now)
+    }
+
+    /// Poll a specific link `id` at `path` at monotonic instant `now`.
+    pub fn poll_link_at(
+        &mut self,
+        id: AssemblyLinkId,
+        path: &Path,
+        now: std::time::Instant,
+    ) -> WatchEvent {
         if self.paused {
             return WatchEvent::Idle;
         }
-        if self.watched_path.as_deref() != Some(path) {
-            self.watched_path = Some(path.to_path_buf());
-            self.applied_stamp = FileStamp::of(path);
-            self.pending = None;
-            self.last_poll = Some(now);
-            return WatchEvent::Idle;
-        }
-        if self.pending.is_none()
-            && self
-                .last_poll
-                .is_some_and(|last| now.saturating_duration_since(last) < self.poll_interval)
+        if id != DEFAULT_WATCH_LINK
+            && self.entries.len() >= MAX_ASSEMBLY_LINKS
+            && !self.entries.contains_key(&id)
         {
             return WatchEvent::Idle;
         }
-        self.last_poll = Some(now);
-        let Some(current) = FileStamp::of(path) else {
-            self.pending = None;
-            return WatchEvent::Idle;
-        };
-        if self.applied_stamp == Some(current) {
-            self.pending = None;
-            return WatchEvent::Idle;
+        let poll_interval = self.poll_interval;
+        let debounce = self.debounce;
+        self.entries
+            .entry(id)
+            .or_default()
+            .poll_at(path, now, poll_interval, debounce)
+    }
+
+    /// Poll a batch of `(AssemblyLinkId, PathBuf)` pairs (bounded to
+    /// [`MAX_ASSEMBLY_LINKS`]), pruning stale entries for unlinked designs.
+    pub fn poll_links_at(
+        &mut self,
+        links: &[(AssemblyLinkId, PathBuf)],
+        now: std::time::Instant,
+    ) -> Vec<(AssemblyLinkId, WatchEvent)> {
+        let active: BTreeSet<AssemblyLinkId> = links
+            .iter()
+            .take(MAX_ASSEMBLY_LINKS)
+            .map(|(id, _)| *id)
+            .collect();
+        self.retain_links(&active);
+        if self.paused {
+            return links
+                .iter()
+                .take(MAX_ASSEMBLY_LINKS)
+                .map(|(id, _)| (*id, WatchEvent::Idle))
+                .collect();
         }
-        match self.pending {
-            Some((stamp, first_seen)) if stamp == current => {
-                if now.saturating_duration_since(first_seen) >= self.debounce {
-                    self.applied_stamp = Some(current);
-                    self.pending = None;
-                    WatchEvent::Changed(current)
-                } else {
-                    WatchEvent::Debouncing
-                }
-            }
-            _ => {
-                self.pending = Some((current, now));
-                if self.debounce.is_zero() {
-                    self.applied_stamp = Some(current);
-                    self.pending = None;
-                    WatchEvent::Changed(current)
-                } else {
-                    WatchEvent::Debouncing
-                }
-            }
+        let mut out = Vec::with_capacity(active.len());
+        for (id, path) in links.iter().take(MAX_ASSEMBLY_LINKS) {
+            let ev = self.poll_link_at(*id, path, now);
+            out.push((*id, ev));
         }
+        out
     }
 }
 
@@ -333,6 +476,105 @@ mod watch_tests {
             watch.poll_at(&path, t2 + Duration::from_millis(350)),
             WatchEvent::Changed(_)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn check_path_and_copy_accept_sc_and_legacy_solidcraft() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sc = dir.path().join("chassis.sc");
+        let legacy = dir.path().join("chassis.solidcraft");
+        let upper = dir.path().join("CHASSIS.SC");
+        let invalid = dir.path().join("chassis.step");
+
+        std::fs::write(&sc, b"sc-bytes")?;
+        std::fs::write(&legacy, b"legacy-bytes")?;
+        std::fs::write(&upper, b"upper-bytes")?;
+
+        check_path(&sc)?;
+        check_path(&legacy)?;
+        check_path(&upper)?;
+        assert!(check_path(&invalid).is_err());
+
+        let copied_sc = copy(&sc)?;
+        assert_eq!(
+            copied_sc.path.extension().and_then(|e| e.to_str()),
+            Some("sc")
+        );
+        let copied_legacy = copy(&legacy)?;
+        assert_eq!(
+            copied_legacy.path.extension().and_then(|e| e.to_str()),
+            Some("solidcraft")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_link_watch_tracks_independent_sc_and_solidcraft_links() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let link_a = (AssemblyLinkId(1), dir.path().join("frame.sc"));
+        let link_b = (AssemblyLinkId(2), dir.path().join("heatsink.solidcraft"));
+        std::fs::write(&link_a.1, b"a-v1")?;
+        std::fs::write(&link_b.1, b"b-v1")?;
+
+        let t0 = Instant::now();
+        let mut watch = LinkedDesignWatch::new(Duration::from_secs(1), Duration::from_millis(200));
+        let links = vec![link_a.clone(), link_b.clone()];
+
+        // Baseline poll records both without firing.
+        let init = watch.poll_links_at(&links, t0);
+        assert_eq!(
+            init,
+            vec![
+                (AssemblyLinkId(1), WatchEvent::Idle),
+                (AssemblyLinkId(2), WatchEvent::Idle),
+            ]
+        );
+        assert_eq!(watch.tracked_count(), 2);
+
+        // Edit only link_a (.sc) -> link_a debounces and fires, link_b stays Idle.
+        std::fs::write(&link_a.1, b"a-v2-modified-bytes")?;
+        let t1 = t0 + Duration::from_secs(1);
+        let ev1 = watch.poll_links_at(&links, t1);
+        assert_eq!(
+            ev1,
+            vec![
+                (AssemblyLinkId(1), WatchEvent::Debouncing),
+                (AssemblyLinkId(2), WatchEvent::Idle),
+            ]
+        );
+        let ev2 = watch.poll_links_at(&links, t1 + Duration::from_millis(250));
+        assert!(matches!(
+            ev2[0],
+            (AssemblyLinkId(1), WatchEvent::Changed(_))
+        ));
+        assert_eq!(ev2[1], (AssemblyLinkId(2), WatchEvent::Idle));
+
+        // Pause only link_b -> editing link_b stays Idle while link_a still watches.
+        watch.set_link_paused(AssemblyLinkId(2), true);
+        assert!(watch.is_link_paused(AssemblyLinkId(2)));
+        assert!(!watch.is_link_paused(AssemblyLinkId(1)));
+        std::fs::write(&link_b.1, b"b-v2-paused-bytes")?;
+        let t2 = t1 + Duration::from_secs(2);
+        let ev3 = watch.poll_links_at(&links, t2);
+        assert_eq!(ev3[1], (AssemblyLinkId(2), WatchEvent::Idle));
+
+        // Resume link_b -> change detected cleanly.
+        watch.set_link_paused(AssemblyLinkId(2), false);
+        let t3 = t2 + Duration::from_secs(1);
+        assert_eq!(
+            watch.poll_links_at(&links, t3)[1],
+            (AssemblyLinkId(2), WatchEvent::Debouncing)
+        );
+        assert!(matches!(
+            watch.poll_links_at(&links, t3 + Duration::from_millis(250))[1],
+            (AssemblyLinkId(2), WatchEvent::Changed(_))
+        ));
+
+        // Removing link_a from active list prunes its WatchEntry.
+        let remaining = vec![link_b];
+        let _ = watch.poll_links_at(&remaining, t3 + Duration::from_secs(2));
+        assert_eq!(watch.tracked_count(), 1);
         Ok(())
     }
 }

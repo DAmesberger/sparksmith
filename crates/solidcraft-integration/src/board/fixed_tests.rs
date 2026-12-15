@@ -41,6 +41,8 @@ fn read(references: Vec<ReferenceRead>) -> AssemblyRead {
         board_sha256: None,
         unexported: Vec::new(),
         clearance: None,
+        connector_poses: Vec::new(),
+        link_parameters: Vec::new(),
     }
 }
 

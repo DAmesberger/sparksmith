@@ -11,19 +11,19 @@ use std::path::{Path, PathBuf};
 /// The sidecar's file name ending.
 pub const SIDECAR_SUFFIX: &str = ".interface.json";
 
-/// A published design is a `.solidcraft` file with a name.
+/// A published design is a `.sc` (default) or `.solidcraft` (legacy) file with a name.
 pub fn check_design_path(path: &Path) -> Result<()> {
     let named = path
         .file_stem()
         .is_some_and(|stem| !stem.is_empty() && !stem.to_string_lossy().starts_with('.'));
     let extension = path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("solidcraft"));
+        .is_some_and(crate::assembly_link::is_supported_extension);
     if named && extension {
         Ok(())
     } else {
         Err(Error::Invalid(
-            "interface.path: publish the interface to a named .solidcraft file".into(),
+            "interface.path: publish the interface to a named .sc or .solidcraft file".into(),
         ))
     }
 }
@@ -72,5 +72,33 @@ pub fn temporary_design(design: &Path) -> Result<PathBuf> {
     getrandom::fill(&mut bytes)
         .map_err(|e| Error::Invalid(format!("the system random source failed: {e}")))?;
     let tag: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(design.with_file_name(format!(".interface-native-{tag}.solidcraft")))
+    let ext = crate::assembly_link::normalized_extension(design);
+    Ok(design.with_file_name(format!(".interface-native-{tag}.{ext}")))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_sc_and_legacy_solidcraft_design_paths() -> Result<()> {
+        check_design_path(Path::new("board.sc"))?;
+        check_design_path(Path::new("board.SC"))?;
+        check_design_path(Path::new("board.solidcraft"))?;
+        assert!(check_design_path(Path::new(".sc")).is_err());
+        assert!(check_design_path(Path::new("board.step")).is_err());
+
+        assert_eq!(
+            sidecar_path(Path::new("/tmp/board.sc")),
+            PathBuf::from("/tmp/board.interface.json")
+        );
+        let temp_sc = temporary_design(Path::new("/tmp/board.sc"))?;
+        assert_eq!(temp_sc.extension().and_then(|e| e.to_str()), Some("sc"));
+        let temp_legacy = temporary_design(Path::new("/tmp/board.solidcraft"))?;
+        assert_eq!(
+            temp_legacy.extension().and_then(|e| e.to_str()),
+            Some("solidcraft")
+        );
+        Ok(())
+    }
 }

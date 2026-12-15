@@ -1319,9 +1319,36 @@ fn inner_base(stackup: &Stackup, layer: CopperLayer) -> Result<String> {
     ))
 }
 
+/// Export every evaluated parameter of a sketched board (`BoardShape::Sketch`)
+/// into `native`, skipping any name already defined (such as stackup parameters).
+pub(crate) fn export_sketched_board_params(native: &mut Native, project: &Project) -> Result<()> {
+    let sparksmith_core::model::BoardShape::Sketch(sketch) = &project.board_shape else {
+        return Ok(());
+    };
+    let existing: BTreeSet<String> = native.session().doc.param_values().0.into_keys().collect();
+    for entry in &sketch.solved.values {
+        if !entry.name.valid() || existing.contains(&entry.name.0) {
+            continue;
+        }
+        match entry.value {
+            sparksmith_core::library::footprint_source::ParamValue::Length(v) if v.is_finite() => {
+                native.parameter(&entry.name.0, native::mm(v))?;
+            }
+            sparksmith_core::library::footprint_source::ParamValue::Angle(v) if v.is_finite() => {
+                native.parameter(&entry.name.0, format!("{} deg", v + 0.0))?;
+            }
+            sparksmith_core::library::footprint_source::ParamValue::Count(n) => {
+                native.count_parameter(&entry.name.0, n)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// The stackup's parameters: each dielectric and foil thickness, the board
 /// (laminate) thickness as the dielectrics and inner foils added, and the
-/// board outline.
+/// board outline (plus sketched board parameters when sketched).
 fn stackup_params(b: &mut Builder, project: &Project) -> Result<()> {
     let stackup = &project.stackup;
     stackup.check().map_err(|e| Error::Invalid(e.to_string()))?;
@@ -1329,9 +1356,22 @@ fn stackup_params(b: &mut Builder, project: &Project) -> Result<()> {
         "org.sparksmith.electronics.barrel_plating",
         serde_json::to_value(&stackup.barrel_plating)?,
     )?;
-    let [bw, bd] = project.board_size.to_mm_f64();
+    let [bw, bd] = match &project.board_shape {
+        sparksmith_core::model::BoardShape::Sketch(sketch) => {
+            let bounds = sketch.solved.bounds();
+            let w = bounds.max[0] - bounds.min[0];
+            let d = bounds.max[1] - bounds.min[1];
+            if w.is_finite() && d.is_finite() && w > 0.0 && d > 0.0 {
+                [w, d]
+            } else {
+                project.board_size.to_mm_f64()
+            }
+        }
+        sparksmith_core::model::BoardShape::Rectangle => project.board_size.to_mm_f64(),
+    };
     b.param("board_width", bw, "mm")?;
     b.param("board_depth", bd, "mm")?;
+    export_sketched_board_params(&mut b.native, project)?;
     if let [only] = stackup.dielectrics.as_slice() {
         b.param("board_thickness", only.thickness_mm(), "mm")?;
     } else {
@@ -2218,12 +2258,15 @@ pub fn sparksmith_component_metadata(
         Layer::Bottom => "bottom",
     };
     serde_json::json!({
+        "instance_id": instance.id,
         "refdes": instance.designator,
         "value": value,
         "mpn": mpn,
         "footprint": footprint,
         "side": side,
         "dnp": !fitted.populated(),
+        "placement_mm": placement.position.to_mm_f64(),
+        "rotation_deg": placement.rotation_deg(),
     })
 }
 
@@ -2254,8 +2297,10 @@ fn attach_component_metadata(
                 .iter()
                 .map(|p| p.instance.designator.as_str())
                 .collect();
+            let instance_ids: Vec<Id> = parts.iter().map(|p| p.instance.id).collect();
             obj.insert("refdes".into(), serde_json::json!(refdes_list.join(", ")));
             obj.insert("refdes_list".into(), serde_json::json!(refdes_list));
+            obj.insert("instance_ids".into(), serde_json::json!(instance_ids));
         }
         native.set_component_metadata(component, crate::native::COMPONENT_METADATA_KEY, meta)?;
     }
