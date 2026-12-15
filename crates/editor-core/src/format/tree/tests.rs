@@ -1258,8 +1258,8 @@ fn multiboard_preserve_across_orders_non_main_and_assets() -> Fallible {
                 };
                 f.project.assembly_links.push(AssemblyLink {
                     id: link_id,
-                    label: format!("enclosure-{slug}"),
-                    assembly_hint: "enclosure.solidcraft".into(),
+                    label: format!("linked-design-{slug}"),
+                    assembly_hint: "linked-design.solidcraft".into(),
                     design_hint: "board.solidcraft".into(),
                     component: "pcb".into(),
                     file_sha256: ContentHash([0x11; 32]),

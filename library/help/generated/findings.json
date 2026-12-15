@@ -1800,6 +1800,21 @@
     }
   },
   {
+    "id": "finding/erc.floating_output_enable",
+    "title": "Floating output enable",
+    "summary": "Floating output enable",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "warning",
+      "blocks": null,
+      "group": "Floating output enable",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
     "id": "finding/erc.global_label_single",
     "title": "Global labels used once",
     "summary": "Global labels used once",
@@ -3060,6 +3075,21 @@
     }
   },
   {
+    "id": "finding/function.drive_unspecified",
+    "title": "Unspecified output drive",
+    "summary": "Unspecified output drive",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "warning",
+      "blocks": null,
+      "group": "Unspecified output drive",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
     "id": "finding/function.gpio",
     "title": "Gpio",
     "summary": "Gpio",
@@ -3114,6 +3144,21 @@
       "severity": "error",
       "blocks": "publish",
       "group": "Mux table",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/function.output_enable",
+    "title": "Output enable",
+    "summary": "Output enable",
+    "since": "0.2.0-beta.1",
+    "facts": {
+      "kind": "finding",
+      "severity": "error",
+      "blocks": "publish",
+      "group": "Output enable",
       "fix": "",
       "fixed_by": [],
       "checks": null

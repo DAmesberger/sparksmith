@@ -2,8 +2,8 @@
 {
   "covers": {
     "entry/library.assign_terminals": "5c64246ba0ee3906",
-    "entry/library.pinout_apply": "238df6d0b0f7ff8f",
-    "entry/library.pinout_preview": "c53ae68642105c9a"
+    "entry/library.pinout_apply": "e66ac93643754a6d",
+    "entry/library.pinout_preview": "b3c75d152a380053"
   },
   "id": "guide/pinout-editor",
   "keywords": [

@@ -79,8 +79,8 @@ fn build_board(spec: &BoardSpec) -> Fallible<EditorFile> {
         };
         file.project.assembly_links.push(AssemblyLink {
             id: link_id,
-            label: format!("housing-{}", spec.slug),
-            assembly_hint: "housing.solidcraft".into(),
+            label: format!("linked-design-{}", spec.slug),
+            assembly_hint: "linked-design.solidcraft".into(),
             design_hint: "board.solidcraft".into(),
             component: "pcb".into(),
             file_sha256: sparksmith_core::ids::ContentHash([0xAA; 32]),
