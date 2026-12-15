@@ -511,10 +511,42 @@ fn split_button(ui: &mut Ui, rect: Rect, tool: &Tool) -> Option<&'static str> {
     clicked
 }
 
+/// Label, icon and summary for the live multi-board 3D Assembly workspace.
+pub const ASSEMBLY_WORKSPACE_LABEL: &str = "Assembly";
+pub const ASSEMBLY_WORKSPACE_ICON: &str = "component";
+pub const ASSEMBLY_WORKSPACE_SUMMARY: &str =
+    "Multi-board 3D assembly, interconnects, ERC and Hub sync";
+
+const ENTER_ASSEMBLY_ID: &str = "shell-enter-assembly-workspace";
+
+/// Consume any pending click on "Assembly" from the workspace switcher popup.
+pub fn take_assembly_workspace_request(ctx: &egui::Context) -> bool {
+    let id = egui::Id::unique(ENTER_ASSEMBLY_ID);
+    let requested = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    if requested {
+        ctx.data_mut(|d| d.remove::<bool>(id));
+    }
+    requested
+}
+
 /// The workspace switcher card and the ribbon card.
 pub fn ribbon(
     ui: &mut Ui,
     workspace: Workspace,
+    ribbon: &Ribbon,
+    issues: &IssuesToggle,
+) -> Option<RibbonEvent> {
+    ribbon_inner(ui, Some(workspace), ribbon, issues)
+}
+
+/// The workspace switcher card and ribbon card when `Workspace::Assembly` is active.
+pub fn assembly_ribbon(ui: &mut Ui, ribbon: &Ribbon, issues: &IssuesToggle) -> Option<RibbonEvent> {
+    ribbon_inner(ui, None, ribbon, issues)
+}
+
+fn ribbon_inner(
+    ui: &mut Ui,
+    workspace: Option<Workspace>,
     ribbon: &Ribbon,
     issues: &IssuesToggle,
 ) -> Option<RibbonEvent> {
@@ -643,7 +675,7 @@ fn issues_toggle(ui: &mut Ui, slot: Rect, toggle: &IssuesToggle) -> bool {
     response.on_hover_text(format!("{label}\n{tip}")).clicked() || badge_clicked
 }
 
-fn workspace_switcher(ui: &mut Ui, tile: Rect, workspace: Workspace) -> Option<Workspace> {
+fn workspace_switcher(ui: &mut Ui, tile: Rect, workspace: Option<Workspace>) -> Option<Workspace> {
     let ctx = ui.ctx().clone();
     let t = Tokens::get();
     let response = ui
@@ -665,16 +697,18 @@ fn workspace_switcher(ui: &mut Ui, tile: Rect, workspace: Workspace) -> Option<W
         t.radius_sm,
         t.accent,
     );
+    let active_icon = workspace.map_or(ASSEMBLY_WORKSPACE_ICON, Workspace::icon);
+    let active_label = workspace.map_or(ASSEMBLY_WORKSPACE_LABEL, Workspace::label);
     icons::paint_icon(
         ui.painter(),
         Rect::from_center_size(pos2(tile.center().x, tile.top() + 39.0), vec2(30.0, 30.0)),
-        workspace.icon(),
+        active_icon,
         1.0,
     );
     ui.painter().text(
         pos2(tile.center().x, tile.top() + 69.0),
         Align2::CENTER_CENTER,
-        workspace.label(),
+        active_label,
         type_face::semibold(t.font_button),
         t.text,
     );
@@ -702,6 +736,7 @@ fn workspace_switcher(ui: &mut Ui, tile: Rect, workspace: Workspace) -> Option<W
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Change workspace"));
     let mut chosen = None;
+    let in_assembly = workspace.is_none();
     Container::new(&ctx, Surface::Popup)
         .menu(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
@@ -709,19 +744,47 @@ fn workspace_switcher(ui: &mut Ui, tile: Rect, workspace: Workspace) -> Option<W
             crate::kit::form(ui, |ui| {
                 ui.set_width(WORKSPACE_MENU_WIDTH);
                 for item in Workspace::ALL {
-                    if workspace_item(ui, item, item == workspace).clicked() {
+                    if workspace_item_row(
+                        ui,
+                        item.icon(),
+                        item.label(),
+                        item.summary(),
+                        workspace == Some(item),
+                    )
+                    .clicked()
+                    {
                         chosen = Some(item);
                         // Also when the item is pressed without a pointer
                         // click (keyboard, accessibility).
                         ui.close();
                     }
                 }
+                if workspace_item_row(
+                    ui,
+                    ASSEMBLY_WORKSPACE_ICON,
+                    ASSEMBLY_WORKSPACE_LABEL,
+                    ASSEMBLY_WORKSPACE_SUMMARY,
+                    in_assembly,
+                )
+                .clicked()
+                {
+                    if !in_assembly {
+                        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(ENTER_ASSEMBLY_ID), true));
+                    }
+                    ui.close();
+                }
             });
         });
-    chosen.filter(|c| *c != workspace)
+    chosen.filter(|c| workspace != Some(*c))
 }
 
-fn workspace_item(ui: &mut Ui, workspace: Workspace, current: bool) -> Response {
+fn workspace_item_row(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    summary: &str,
+    current: bool,
+) -> Response {
     let t = Tokens::get();
     let (rect, response) = ui.allocate_exact_size(vec2(WORKSPACE_MENU_WIDTH, 44.0), Sense::click());
     if current {
@@ -732,27 +795,25 @@ fn workspace_item(ui: &mut Ui, workspace: Workspace, current: bool) -> Response 
     icons::paint_icon(
         ui.painter(),
         Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(24.0, 24.0)),
-        workspace.icon(),
+        icon,
         1.0,
     );
     let ink = if current { t.selected_ink } else { t.text };
     ui.painter().text(
         pos2(rect.left() + 44.0, rect.center().y - 8.0),
         Align2::LEFT_CENTER,
-        workspace.label(),
+        label,
         type_face::semibold(t.font_label),
         ink,
     );
     ui.painter().text(
         pos2(rect.left() + 44.0, rect.center().y + 9.0),
         Align2::LEFT_CENTER,
-        workspace.summary(),
+        summary,
         FontId::proportional(t.font_small),
         t.text_dim,
     );
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, true, current, workspace.label())
-    });
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, label));
     response
 }
 

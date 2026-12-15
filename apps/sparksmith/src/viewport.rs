@@ -148,6 +148,8 @@ pub struct Viewport {
     pcb_key: u64,
     pdn_heatmap_slot: PdnHeatmapSlot,
     pdn_heatmap_key: u64,
+    assembly_overlay_slot: SceneSlot,
+    assembly_overlay_key: u64,
     sketch_key: u64,
     sketch_slot: SceneSlot,
     hl_slot: SceneSlot,
@@ -386,6 +388,8 @@ impl Viewport {
             pcb_key: next_key(),
             pdn_heatmap_slot: Arc::new(Mutex::new(None)),
             pdn_heatmap_key: 0,
+            assembly_overlay_slot: Arc::new(Mutex::new(None)),
+            assembly_overlay_key: 0,
             sketch_slot: Arc::new(Mutex::new(None)),
             sketch_key: next_key(),
             hl_slot: Arc::new(Mutex::new(None)),
@@ -1324,6 +1328,49 @@ impl Viewport {
         self.pdn_heatmap_key != 0
     }
 
+    /// Publish or clear display-only 3D assembly overlays (collision AABB wireframes,
+    /// translate/rotate gizmo axes, connector-pair snap guides) without rebuilding geometry.
+    pub fn set_assembly_overlay(&mut self, overlay: Option<&crate::pcb_renderer::AssemblyOverlay>) {
+        match overlay {
+            Some(ov) if !ov.is_empty() => {
+                Self::publish(
+                    &self.assembly_overlay_slot,
+                    &mut self.assembly_overlay_key,
+                    ov.to_gpu_scene(),
+                );
+            }
+            _ => {
+                if self.assembly_overlay_key != 0 {
+                    Self::publish(
+                        &self.assembly_overlay_slot,
+                        &mut self.assembly_overlay_key,
+                        GpuScene::default(),
+                    );
+                    self.assembly_overlay_key = 0;
+                }
+            }
+        }
+    }
+
+    /// Project a 3D world point (mm) into egui screen coordinates inside the last drawn viewport.
+    pub fn project_world_to_screen(&self, pt_mm: [f64; 3]) -> Option<egui::Pos2> {
+        let rect = self.rect?;
+        if rect.width() < 1.0 || rect.height() < 1.0 {
+            return None;
+        }
+        let radius = self.bounds.diagonal().max(1.0);
+        let (sx, sy, depth) = self.camera.to_screen(
+            Vec3::new(pt_mm[0], pt_mm[1], pt_mm[2]),
+            f64::from(rect.width()),
+            f64::from(rect.height()),
+            radius,
+        )?;
+        if !sx.is_finite() || !sy.is_finite() || !depth.is_finite() {
+            return None;
+        }
+        Some(egui::pos2(rect.left() + sx as f32, rect.top() + sy as f32))
+    }
+
     /// Realistic PCB frame drawn by Sparksmith's [`PcbRenderer`].
     pub(crate) fn pcb_frame(
         &self,
@@ -1337,6 +1384,8 @@ impl Viewport {
             pcb_slot: self.pcb_slot.clone(),
             pdn_heatmap_key: self.pdn_heatmap_key,
             pdn_heatmap_slot: self.pdn_heatmap_slot.clone(),
+            assembly_overlay_key: self.assembly_overlay_key,
+            assembly_overlay_slot: self.assembly_overlay_slot.clone(),
             product_look: lighting::look_for(self.studio_preset, Some(&self.bounds)),
             units_per_mm: 1.0,
             backdrop: self.backdrop,
