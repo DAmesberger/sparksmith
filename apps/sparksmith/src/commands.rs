@@ -541,7 +541,7 @@ pub enum AppCommand {
     ToggleBrowser,
     /// Show or hide the right-side Inspector column (`view.inspector`).
     ToggleInspector,
-    /// Open the quick multi-board switcher (`Cmd/Ctrl+Shift+B`).
+    /// Open the quick multi-board switcher (`Cmd/Ctrl+Shift+O`).
     SwitchBoard,
     ToggleIssues,
     /// The Parts and Vias band under the PCB canvas.
@@ -1607,7 +1607,7 @@ fn defaults() -> Vec<Command> {
         .icon("dock_right")
         .keywords("properties inspector sidebar right panel collapse hide show"),
         app("view.switch-board", "Switch board…", A::SwitchBoard)
-            .chord(Chord::cmd(K::B).with_shift())
+            .chord(Chord::cmd(K::O).with_shift())
             .icon("plane")
             .keywords("board multi-board workspace switcher"),
         app("view.issues", "Show or hide Issues", A::ToggleIssues)
