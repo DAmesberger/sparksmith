@@ -16,7 +16,8 @@ use crate::program_hub_ui::{self, ProgramHubAction, ProgramHubState};
 use crate::review_pins_ui::{self, ReviewAction, ReviewWorkspaceState};
 use egui::vec2;
 use sparksmith_assist::collab_client::{
-    CollabError, CollabEvent, CollabHttpClient, CollabJoinRequest, CollabSessionHandle, CollabToken,
+    CollabError, CollabEvent, CollabHttpClient, CollabJoinRequest, CollabSessionHandle,
+    CollabToken, E2EE_COLLAB_UNSUPPORTED_MESSAGE,
 };
 use sparksmith_assist::e2ee::{
     AccountKeypair, HubE2eeClient, HubE2eeEnvelope, HubMilestoneTag, HubProjectE2eePolicy,
@@ -32,13 +33,13 @@ use sparksmith_assist::hub_review::{
     ResearchDocSummary, WorkspaceSummary,
 };
 use sparksmith_assist::project_sync::{
-    DownloadedRemix, InitialProjectSettings, LocalSyncRecord, ProjectSyncClient, ProjectSyncStore,
-    PublicFabContext, PushRevisionRequest, SyncBoardSlug, SyncEntryName, SyncError, SyncHash,
-    SyncOwnerRevision, SyncPage, SyncProjectRef, SyncProjectRow, SyncProjectSort,
-    SyncPublicProjectRow, SyncPublicProjectsQuery, SyncRemixOf, SyncSpdx, SyncUpdateProjectRequest,
-    SyncVisibility, build_contract_bom, default_hub_downloads_dir, default_remix_dir,
-    download_public_project, fetch_public_projects, fetch_share_top_preview, format_bytes,
-    suggest_project_slug,
+    DownloadedRemix, InitialProjectSettings, LocalSyncRecord, OrgEscrowConfig, ProjectSyncClient,
+    ProjectSyncStore, PublicFabContext, PushRevisionRequest, SyncBoardSlug, SyncEntryName,
+    SyncError, SyncHash, SyncOwnerRevision, SyncPage, SyncProjectRef, SyncProjectRow,
+    SyncProjectSort, SyncPublicProjectRow, SyncPublicProjectsQuery, SyncRemixOf, SyncSpdx,
+    SyncUpdateProjectRequest, SyncVisibility, build_contract_bom, default_hub_downloads_dir,
+    default_remix_dir, download_public_project, fetch_public_projects, fetch_share_top_preview,
+    format_bytes, suggest_project_slug,
 };
 use sparksmith_core::collab::CollabPresence;
 use sparksmith_core::format::EditorFile;
@@ -553,6 +554,7 @@ enum CoopConnectResult {
         invite_url: String,
     },
     PlanRequired(String),
+    E2eeUnsupported(String),
     Failed(String),
 }
 
@@ -617,6 +619,7 @@ fn show_coop_room_section(
     coop: &mut CoopRoomState,
     signed_in: bool,
     has_synced_record: bool,
+    e2ee_enabled: bool,
 ) -> CoopSectionAction {
     let mut action = CoopSectionAction::None;
     let peer_badge = match &coop.status {
@@ -637,8 +640,10 @@ fn show_coop_room_section(
                     "Work live with teammates: shared peer cursors, selection halos, and role-based room access (Owner / Editor / Viewer). Local offline CAD needs no room.",
                 );
                 kit::text_row(ui, "Invite token", &mut coop.invite_token);
-                let can_join = signed_in && has_synced_record && !coop.busy;
-                if !signed_in {
+                let can_join = signed_in && has_synced_record && !e2ee_enabled && !coop.busy;
+                if e2ee_enabled {
+                    kit::note(ui, E2EE_COLLAB_UNSUPPORTED_MESSAGE);
+                } else if !signed_in {
                     kit::note(
                         ui,
                         "Sign in and sync this project once to start or join a Co-op Room.",
@@ -863,6 +868,12 @@ impl ProjectSyncWindow {
 
     pub(super) fn is_signed_in(&self) -> bool {
         self.program_state.signed_in
+    }
+
+    pub(super) fn is_e2ee_active(&self) -> bool {
+        self.e2ee_enabled
+            || self.org_require_e2ee
+            || self.record.as_ref().is_some_and(|r| r.e2ee_enabled)
     }
 
     pub(super) fn show_recovery_modal(&mut self, modal: RecoveryKeyModal) {
@@ -1567,11 +1578,13 @@ impl App {
                         }
                     }
                 });
+                let e2ee_active = self.project_sync.is_e2ee_active();
                 coop_action = show_coop_room_section(
                     ui,
                     &mut self.project_sync.coop,
                     false,
                     false,
+                    e2ee_active,
                 );
                 return;
             }
@@ -1588,11 +1601,13 @@ impl App {
                         }
                     });
                 });
+                let e2ee_active = self.project_sync.is_e2ee_active();
                 coop_action = show_coop_room_section(
                     ui,
                     &mut self.project_sync.coop,
                     signed_in,
                     false,
+                    e2ee_active,
                 );
                 return;
             };
@@ -1902,13 +1917,17 @@ impl App {
                     );
                 }
             }
+            let e2ee_active = self.project_sync.is_e2ee_active();
             coop_action = show_coop_room_section(
                 ui,
                 &mut self.project_sync.coop,
                 signed_in,
                 self.project_sync.record.is_some(),
+                e2ee_active,
             );
         });
+
+        self.enforce_e2ee_coop_disconnect();
 
         if closed {
             self.project_sync.close();
@@ -2791,6 +2810,7 @@ impl App {
                     self.project_sync.revisions = revisions;
                     self.project_sync.share_url = share_url;
                     self.project_sync.error = error;
+                    self.enforce_e2ee_coop_disconnect();
                 }
                 JobDone::Uploaded {
                     record,
@@ -2816,6 +2836,7 @@ impl App {
                     if let Some(modal) = generated_recovery {
                         self.project_sync.show_recovery_modal(modal);
                     }
+                    self.enforce_e2ee_coop_disconnect();
                 }
                 JobDone::MilestoneCreated(tag) => {
                     self.project_sync.status = Some(format!(
@@ -3295,9 +3316,30 @@ impl App {
         }
     }
 
+    /// Immediately disconnect any active or connecting Co-op Room when E2EE is
+    /// enabled on the project so zero subsequent plaintext operations can be
+    /// transmitted.
+    fn enforce_e2ee_coop_disconnect(&mut self) {
+        if !self.project_sync.is_e2ee_active() {
+            return;
+        }
+        let was_open_or_connecting = self.project_sync.coop.handle.is_some()
+            || self.project_sync.coop.connecting.is_some()
+            || !matches!(self.project_sync.coop.status, LiveSessionStatus::Offline);
+        if was_open_or_connecting {
+            self.leave_coop_room();
+            self.project_sync.coop.error = Some(E2EE_COLLAB_UNSUPPORTED_MESSAGE.into());
+        }
+    }
+
     /// Start or join a Co-op Room off the UI thread via [`CollabSessionHandle`]
     /// (C1: live WebSocket frame relay bridged directly onto the visible `Engine`).
     fn start_coop_room(&mut self, ctx: &egui::Context) {
+        if self.project_sync.is_e2ee_active() {
+            self.leave_coop_room();
+            self.project_sync.coop.error = Some(E2EE_COLLAB_UNSUPPORTED_MESSAGE.into());
+            return;
+        }
         #[cfg(test)]
         if self.project_sync.is_test_offline_override() {
             return;
@@ -3366,6 +3408,9 @@ impl App {
                     Err(CollabError::PlanRequired { message }) => {
                         let _ = tx.send(CoopConnectResult::PlanRequired(message));
                     }
+                    Err(CollabError::E2eeUnsupported { message }) => {
+                        let _ = tx.send(CoopConnectResult::E2eeUnsupported(message));
+                    }
                     Err(err) => {
                         let _ = tx.send(CoopConnectResult::Failed(err.to_string()));
                     }
@@ -3384,6 +3429,10 @@ impl App {
     /// Forward a locally committed user [`sparksmith_core::Operation`] to the
     /// live Co-op Room via [`CollabSessionHandle::send_op`].
     pub(super) fn forward_coop_local_op(&mut self, operation: sparksmith_core::Operation) {
+        if self.project_sync.is_e2ee_active() {
+            self.enforce_e2ee_coop_disconnect();
+            return;
+        }
         let Some(handle) = &self.project_sync.coop.handle else {
             return;
         };
@@ -3393,14 +3442,29 @@ impl App {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        if let Err(err) = handle.send_op(operation, Vec::new(), now_unix) {
-            self.project_sync.coop.error = Some(err.to_string());
+        match handle.send_op(operation, Vec::new(), now_unix) {
+            Ok(_) => {}
+            Err(CollabError::E2eeUnsupported { message }) => {
+                self.project_sync.e2ee_enabled = true;
+                if let Some(rec) = &mut self.project_sync.record {
+                    rec.e2ee_enabled = true;
+                }
+                self.leave_coop_room();
+                self.project_sync.coop.error = Some(message);
+            }
+            Err(err) => {
+                self.project_sync.coop.error = Some(err.to_string());
+            }
         }
     }
 
     /// Poll non-blocking Co-op Room connection, remote peer ops (applying them
     /// directly onto the visible `self.engine`), and presence/lifecycle events.
     fn poll_coop_room(&mut self, ctx: &egui::Context) {
+        if self.project_sync.is_e2ee_active() {
+            self.enforce_e2ee_coop_disconnect();
+            return;
+        }
         if let Some(rx) = &self.project_sync.coop.connecting {
             match rx.try_recv() {
                 Ok(CoopConnectResult::Connected { handle, invite_url }) => {
@@ -3433,6 +3497,14 @@ impl App {
                     self.project_sync.coop.status = LiveSessionStatus::PlanNotice { message };
                     self.project_sync.coop.sync_canvas();
                 }
+                Ok(CoopConnectResult::E2eeUnsupported(message)) => {
+                    self.project_sync.e2ee_enabled = true;
+                    if let Some(rec) = &mut self.project_sync.record {
+                        rec.e2ee_enabled = true;
+                    }
+                    self.project_sync.coop.reset();
+                    self.project_sync.coop.error = Some(message);
+                }
                 Ok(CoopConnectResult::Failed(why)) => {
                     self.project_sync.coop.reset();
                     self.project_sync.coop.error = Some(why);
@@ -3445,7 +3517,14 @@ impl App {
             }
         }
 
-        let (incoming_ops, events, latest_peers, latest_seq) = {
+        let (
+            incoming_ops,
+            events,
+            latest_peers,
+            latest_seq,
+            handle_e2ee_revoked,
+            handle_disconnected,
+        ) = {
             let Some(handle) = &self.project_sync.coop.handle else {
                 return;
             };
@@ -3453,7 +3532,9 @@ impl App {
             let evts = handle.poll_events();
             let peers = handle.peers().into_values().collect::<Vec<_>>();
             let seq = handle.last_server_seq();
-            (ops, evts, peers, seq)
+            let e2ee_revoked = handle.is_e2ee_revoked();
+            let disconnected = handle.is_disconnected();
+            (ops, evts, peers, seq, e2ee_revoked, disconnected)
         };
 
         // Keep polling smoothly while connected to a live room.
@@ -3479,6 +3560,7 @@ impl App {
         }
 
         let mut closed_reason: Option<Option<String>> = None;
+        let mut e2ee_discovered = handle_e2ee_revoked;
         let mut updated = false;
         for event in events {
             match event {
@@ -3490,18 +3572,42 @@ impl App {
                 }
                 CollabEvent::LeaseRenewed(_) => {}
                 CollabEvent::ServerError { code, message } => {
-                    self.project_sync.coop.error = Some(format!("{code}: {message}"));
+                    if code == sparksmith_hub_contract::status::codes::E2EE_COLLAB_UNSUPPORTED {
+                        e2ee_discovered = true;
+                        closed_reason = Some(Some(message));
+                    } else {
+                        self.project_sync.coop.error = Some(format!("{code}: {message}"));
+                    }
                 }
-                CollabEvent::Closed { reason, .. } => {
+                CollabEvent::Closed { code, reason } => {
+                    if code == 1008
+                        || reason.to_ascii_lowercase().contains(
+                            sparksmith_hub_contract::status::codes::E2EE_COLLAB_UNSUPPORTED,
+                        )
+                    {
+                        e2ee_discovered = true;
+                    }
                     closed_reason = Some((!reason.is_empty()).then_some(reason));
                 }
             }
         }
 
+        if handle_disconnected && closed_reason.is_none() {
+            closed_reason = Some(None);
+        }
+
         if let Some(reason) = closed_reason {
+            if e2ee_discovered {
+                self.project_sync.e2ee_enabled = true;
+                if let Some(rec) = &mut self.project_sync.record {
+                    rec.e2ee_enabled = true;
+                }
+            }
             self.project_sync.coop.reset();
             if let Some(msg) = reason {
                 self.project_sync.coop.error = Some(msg);
+            } else if e2ee_discovered {
+                self.project_sync.coop.error = Some(E2EE_COLLAB_UNSUPPORTED_MESSAGE.into());
             }
             return;
         }
@@ -3825,7 +3931,7 @@ fn run_upload_job(
     licence: Option<String>,
     download: bool,
     e2ee_requested: bool,
-    _org_escrow_pubkey: Option<String>,
+    org_escrow_pubkey: Option<String>,
 ) -> JobDone {
     let client = match ProjectSyncClient::from_keychain(registry_url) {
         Ok(c) => c,
@@ -3924,6 +4030,12 @@ fn run_upload_job(
         download,
     });
 
+    let org_escrow = org_escrow_pubkey.as_deref().map(|pubkey| OrgEscrowConfig {
+        org_id: Some(pref.publisher.as_str()),
+        pubkey_b64: Some(pubkey),
+        required: true,
+    });
+
     let push_req = PushRevisionRequest {
         project_ref: pref.clone(),
         board: SyncBoardSlug::main(),
@@ -3948,6 +4060,7 @@ fn run_upload_job(
         }),
         keypair: provisioned_keypair.as_ref(),
         recipient_id: None,
+        org_escrow,
     };
 
     match client.push_revision(push_req) {
@@ -4508,6 +4621,149 @@ mod tests {
                 .any(|t| t.contains("HTTP 503 Service Unavailable")),
             "expected actionable error message: {:?}",
             ax.texts
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn coop_room_ui_and_start_refuse_e2ee_projects_and_disconnect_when_e2ee_enabled() -> Fallible {
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@alice".into()));
+        let sha = SyncHash::parse(SAMPLE_SHA).ok_or("valid sample sha")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("secret-board").ok_or("proj")?,
+        };
+        ax.app.open_project_sync(&ax.ctx);
+        ax.app.project_sync.record = Some(LocalSyncRecord {
+            project: pref.clone(),
+            last_sha256: sha,
+            visibility: SyncVisibility::Private,
+            licence: None,
+            download: false,
+            uploaded_at: 1_765_000_000,
+            e2ee_enabled: false,
+        });
+        ax.app.project_sync.e2ee_enabled = false;
+        ax.settle();
+
+        // Baseline: non-E2EE synced project has `Join Co-op Room` enabled.
+        let join_btn_plain = ax.find(Role::Button, "Join Co-op Room")?;
+        assert!(
+            !join_btn_plain.disabled,
+            "Join Co-op Room should be enabled for a synced non-E2EE project"
+        );
+
+        // 1. Enabling E2EE disables `Join Co-op Room` and renders the inline explanation.
+        if let Some(rec) = &mut ax.app.project_sync.record {
+            rec.e2ee_enabled = true;
+        }
+        ax.app.project_sync.e2ee_enabled = true;
+        ax.settle();
+
+        let join_btn = ax.find(Role::Button, "Join Co-op Room")?;
+        assert!(
+            join_btn.disabled,
+            "Join Co-op Room must be disabled for E2EE projects"
+        );
+        assert!(
+            ax.texts.iter().any(|t| t
+                .contains("Live Co-op Rooms are unavailable for end-to-end encrypted projects")),
+            "expected inline E2EE explanation in Co-op Room section: {:?}",
+            ax.texts
+        );
+
+        // 2. Direct call to `start_coop_room` refuses cleanly without starting a room.
+        ax.app.start_coop_room(&ax.ctx);
+        assert!(!ax.app.project_sync.coop.busy);
+        assert!(ax.app.project_sync.coop.connecting.is_none());
+        assert_eq!(ax.app.project_sync.coop.status, LiveSessionStatus::Offline);
+        assert_eq!(
+            ax.app.project_sync.coop.error.as_deref(),
+            Some(E2EE_COLLAB_UNSUPPORTED_MESSAGE)
+        );
+
+        // 3. When a non-E2EE room is active and E2EE becomes enabled (e.g. via
+        //    project policy refresh), the active room disconnects immediately!
+        ax.app.project_sync.e2ee_enabled = false;
+        if let Some(rec) = &mut ax.app.project_sync.record {
+            rec.e2ee_enabled = false;
+        }
+        ax.app.project_sync.coop.error = None;
+        ax.app.project_sync.set_test_coop_session(
+            LiveSessionStatus::Connected {
+                room_id: "room-live".into(),
+                role: sparksmith_core::collab::CollabRole::Owner,
+                peer_count: 2,
+                pending_ops: 0,
+                server_seq: 4,
+            },
+            "sess-alice".into(),
+            Vec::new(),
+            Some("sparksmith://open/project/alice/secret-board?room=room-live".into()),
+        );
+        ax.settle();
+        assert!(matches!(
+            ax.app.project_sync.coop.status,
+            LiveSessionStatus::Connected { .. }
+        ));
+
+        let (tx, rx) = mpsc::channel();
+        ax.app.project_sync.job = Some(("Refreshing…".into(), rx));
+        tx.send(JobDone::Refreshed {
+            record: None,
+            revisions: Vec::new(),
+            share_url: None,
+            e2ee_policy: Some(HubProjectE2eePolicy {
+                enabled: true,
+                allow_browser_preview: false,
+                key_epoch: 1,
+                org_escrow_pubkey_b64: None,
+                expected_epoch: None,
+            }),
+            milestones: Vec::new(),
+            org_policy: None,
+            error: None,
+        })?;
+        ax.settle();
+        assert!(ax.app.project_sync.e2ee_enabled);
+        assert_eq!(
+            ax.app.project_sync.coop.status,
+            LiveSessionStatus::Offline,
+            "active Co-op Room must immediately disconnect when E2EE becomes enabled"
+        );
+        assert_eq!(
+            ax.app.project_sync.coop.error.as_deref(),
+            Some(E2EE_COLLAB_UNSUPPORTED_MESSAGE)
+        );
+
+        // 4. Server-side `CoopConnectResult::E2eeUnsupported` also closes and marks E2EE active.
+        ax.app.project_sync.e2ee_enabled = false;
+        if let Some(rec) = &mut ax.app.project_sync.record {
+            rec.e2ee_enabled = false;
+        }
+        let (ctx_tx, ctx_rx) = mpsc::channel();
+        ax.app.project_sync.coop.busy = true;
+        ax.app.project_sync.coop.connecting = Some(ctx_rx);
+        ctx_tx.send(CoopConnectResult::E2eeUnsupported(
+            E2EE_COLLAB_UNSUPPORTED_MESSAGE.into(),
+        ))?;
+        ax.settle();
+        assert!(!ax.app.project_sync.coop.busy);
+        assert!(ax.app.project_sync.e2ee_enabled);
+        assert!(
+            ax.app
+                .project_sync
+                .record
+                .as_ref()
+                .is_some_and(|r| r.e2ee_enabled)
+        );
+        assert_eq!(ax.app.project_sync.coop.status, LiveSessionStatus::Offline);
+        assert_eq!(
+            ax.app.project_sync.coop.error.as_deref(),
+            Some(E2EE_COLLAB_UNSUPPORTED_MESSAGE)
         );
         Ok(())
     }

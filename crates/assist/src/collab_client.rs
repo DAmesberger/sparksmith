@@ -23,6 +23,7 @@ pub use sparksmith_hub_contract::account::Token as CollabToken;
 pub use sparksmith_hub_contract::collab::{
     COLLAB_WS_TOKEN_HEADER, CollabAssetReceipt, CollabJoinReply, CollabJoinRequest, CollabWsFrame,
 };
+use sparksmith_hub_contract::e2ee::ProjectE2eePolicy;
 use sparksmith_hub_contract::hash::bytes_hash;
 use sparksmith_hub_contract::ids::{BoardSlug, ContentHash};
 use sparksmith_hub_contract::limits::MAX_COLLAB_ASSET_BYTES;
@@ -43,6 +44,9 @@ pub const LEASE_RENEW_LOW_WATER: u64 = 64;
 const MAX_COLLAB_JSON_BYTES: u64 = 2 * 1024 * 1024;
 /// Default HTTP timeout for room join and CAS asset transfers.
 pub const DEFAULT_COLLAB_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Canonical user-facing explanation when live Co-op Rooms are refused for
+/// end-to-end encrypted projects (single source of truth shared with Desktop).
+pub const E2EE_COLLAB_UNSUPPORTED_MESSAGE: &str = "Live Co-op Rooms are unavailable for end-to-end encrypted projects. Ordinary encrypted revision sync continues to work.";
 
 /// Cooperative editing client errors, preserving contract error codes cleanly.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +58,13 @@ pub enum CollabError {
     /// Non-blocking Team-tier entitlement notice (`collab.plan`).
     #[error("{message}")]
     PlanRequired { message: String },
+    /// Live Co-op Rooms are disabled for end-to-end encrypted projects
+    /// (`e2ee.collab_unsupported`).
+    #[error("{message}")]
+    E2eeUnsupported { message: String },
+    /// Authoritative project E2EE policy lookup failed (fail-closed refusal).
+    #[error("{message}")]
+    PolicyCheckFailed { message: String },
     /// Viewer attempted a mutation or asset upload (`collab.read_only`).
     #[error("{message}")]
     ReadOnly { message: String },
@@ -90,6 +101,14 @@ impl CollabError {
         matches!(self, Self::PlanRequired { .. })
     }
 
+    pub fn is_e2ee_unsupported(&self) -> bool {
+        matches!(self, Self::E2eeUnsupported { .. })
+    }
+
+    pub fn is_policy_check_failed(&self) -> bool {
+        matches!(self, Self::PolicyCheckFailed { .. })
+    }
+
     pub fn is_read_only(&self) -> bool {
         matches!(self, Self::ReadOnly { .. })
     }
@@ -97,6 +116,7 @@ impl CollabError {
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::PlanRequired { .. } => Some(codes::COLLAB_PLAN),
+            Self::E2eeUnsupported { .. } => Some(codes::E2EE_COLLAB_UNSUPPORTED),
             Self::ReadOnly { .. } => Some(codes::COLLAB_READ_ONLY),
             Self::RoomFull { .. } => Some(codes::COLLAB_ROOM_FULL),
             Self::BaseMismatch { .. } => Some(codes::COLLAB_BASE_MISMATCH),
@@ -173,6 +193,37 @@ impl CollabHttpClient {
         self.endpoint.base()
     }
 
+    /// Query Hub's authoritative E2EE policy (`Route::ProjectE2eePolicy`) for
+    /// `project` and refuse live Co-op Rooms fail-closed whenever E2EE is
+    /// enabled or the policy cannot be verified. Never trusts any local cache.
+    pub fn ensure_collab_allowed(&self, project: &ProjectRef) -> Result<(), CollabError> {
+        let path = Route::ProjectE2eePolicy(project.clone()).path();
+        let raw = match self.request("GET", &path, None, MAX_COLLAB_JSON_BYTES) {
+            Ok(bytes) => bytes,
+            Err(err @ CollabError::E2eeUnsupported { .. }) => return Err(err),
+            Err(err) => {
+                return Err(CollabError::PolicyCheckFailed {
+                    message: format!(
+                        "Could not verify the project's E2EE policy with Sparksmith Hub ({err}). Refusing to open a live Co-op Room until encryption policy can be confirmed."
+                    ),
+                });
+            }
+        };
+        let policy: ProjectE2eePolicy = serde_json::from_slice(&raw).map_err(|e| {
+            CollabError::PolicyCheckFailed {
+                message: format!(
+                    "Could not parse the project's E2EE policy from Sparksmith Hub ({e}). Refusing to open a live Co-op Room."
+                ),
+            }
+        })?;
+        if policy.enabled {
+            return Err(CollabError::E2eeUnsupported {
+                message: E2EE_COLLAB_UNSUPPORTED_MESSAGE.into(),
+            });
+        }
+        Ok(())
+    }
+
     /// `POST /v1/projects/{publisher}/{project}/boards/main/collab/join` (`Route::BoardCollabJoin`).
     pub fn join_room(
         &self,
@@ -183,12 +234,15 @@ impl CollabHttpClient {
     }
 
     /// `POST /v1/projects/{publisher}/{project}/boards/{board}/collab/join` (`Route::BoardCollabJoin`).
+    ///
+    /// Always checks Hub's authoritative E2EE policy first (fail-closed).
     pub fn join_board_room(
         &self,
         project: &ProjectRef,
         board: &BoardSlug,
         request: &CollabJoinRequest,
     ) -> Result<CollabJoinReply, CollabError> {
+        self.ensure_collab_allowed(project)?;
         let body = serde_json::to_vec(request)
             .map_err(|e| CollabError::Config(format!("could not encode room join request: {e}")))?;
         let raw = self.request(
@@ -452,16 +506,23 @@ fn send_http(
 fn map_api_error(status: u16, raw: &[u8]) -> CollabError {
     let parsed = ErrorBody::read(raw);
     let code = (!parsed.error.code.is_empty()).then_some(parsed.error.code);
-    let message = parsed.error.message.unwrap_or_else(|| {
-        if code.as_deref() == Some(codes::COLLAB_PLAN) {
-            "Live cooperative editing requires a Team plan. Local editing remains available offline."
-                .into()
-        } else {
-            format!("Server returned HTTP {status}.")
-        }
-    });
+    let message = parsed
+        .error
+        .message
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| {
+            if code.as_deref() == Some(codes::COLLAB_PLAN) {
+                "Live cooperative editing requires a Team plan. Local editing remains available offline."
+                    .into()
+            } else if code.as_deref() == Some(codes::E2EE_COLLAB_UNSUPPORTED) {
+                E2EE_COLLAB_UNSUPPORTED_MESSAGE.into()
+            } else {
+                format!("Server returned HTTP {status}.")
+            }
+        });
     match code.as_deref() {
         Some(codes::COLLAB_PLAN) => CollabError::PlanRequired { message },
+        Some(codes::E2EE_COLLAB_UNSUPPORTED) => CollabError::E2eeUnsupported { message },
         Some(codes::COLLAB_READ_ONLY) => CollabError::ReadOnly { message },
         Some(codes::COLLAB_ROOM_FULL) => CollabError::RoomFull { message },
         Some(codes::COLLAB_BASE_MISMATCH) => CollabError::BaseMismatch { message },
@@ -472,6 +533,21 @@ fn map_api_error(status: u16, raw: &[u8]) -> CollabError {
             code,
             message,
         },
+    }
+}
+
+fn is_e2ee_policy_close(code: u16, reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains(codes::E2EE_COLLAB_UNSUPPORTED)
+        || (code == 1008 && (lower.contains("e2ee") || lower.contains("encrypt")))
+}
+
+fn normalize_e2ee_reason(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() || trimmed == codes::E2EE_COLLAB_UNSUPPORTED {
+        E2EE_COLLAB_UNSUPPORTED_MESSAGE.to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -486,6 +562,8 @@ pub struct CollabRoomClient {
     ws: WsConnection,
     session: CollabSession,
     peers: BTreeMap<String, CollabPresence>,
+    closed: bool,
+    e2ee_revoked_message: Option<String>,
 }
 
 impl CollabRoomClient {
@@ -545,7 +623,31 @@ impl CollabRoomClient {
             ws,
             session,
             peers,
+            closed: false,
+            e2ee_revoked_message: None,
         })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed || self.ws.is_closed()
+    }
+
+    pub fn is_e2ee_revoked(&self) -> bool {
+        self.e2ee_revoked_message.is_some()
+    }
+
+    fn ensure_session_open(&self) -> Result<(), CollabError> {
+        if let Some(message) = &self.e2ee_revoked_message {
+            return Err(CollabError::E2eeUnsupported {
+                message: message.clone(),
+            });
+        }
+        if self.closed || self.ws.is_closed() {
+            return Err(CollabError::Offline(
+                "cooperative editing session is disconnected".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn session(&self) -> &CollabSession {
@@ -567,6 +669,7 @@ impl CollabRoomClient {
     /// Pre-upload one or more binary blobs to the room's CAS store
     /// (`Route::BoardCollabAssetPut`) before submitting an op that references them.
     pub fn pre_upload_assets(&self, blobs: &[&[u8]]) -> Result<Vec<ContentHash>, CollabError> {
+        self.ensure_session_open()?;
         if !self.session.role().can_edit() {
             return Err(CollabError::ReadOnly {
                 message: "Viewers cannot upload assets to a cooperative editing room.".into(),
@@ -597,6 +700,7 @@ impl CollabRoomClient {
         assets: Vec<ContentHash>,
         now_unix: u64,
     ) -> Result<Outcome, CollabError> {
+        self.ensure_session_open()?;
         let applied = self
             .session
             .apply_local_with_assets(operation, assets, now_unix)
@@ -610,6 +714,7 @@ impl CollabRoomClient {
     /// Per-user compensating undo: applies inverse domain commands and
     /// broadcasts them without clobbering concurrent edits from peers.
     pub fn undo_local(&mut self, now_unix: u64) -> Result<usize, CollabError> {
+        self.ensure_session_open()?;
         let envelopes = self.session.undo_local(now_unix).map_err(map_core_error)?;
         let count = envelopes.len();
         for env in envelopes {
@@ -620,6 +725,7 @@ impl CollabRoomClient {
 
     /// Per-user compensating redo.
     pub fn redo_local(&mut self, now_unix: u64) -> Result<usize, CollabError> {
+        self.ensure_session_open()?;
         let envelopes = self.session.redo_local(now_unix).map_err(map_core_error)?;
         let count = envelopes.len();
         for env in envelopes {
@@ -630,6 +736,7 @@ impl CollabRoomClient {
 
     /// Broadcast this client's live cursor, workspace, and selection state.
     pub fn send_presence(&mut self, mut presence: CollabPresence) -> Result<(), CollabError> {
+        self.ensure_session_open()?;
         presence.session_id = self.session.session_id().to_owned();
         presence.role = self.session.role();
         self.send_frame(&CollabWsFrame::Presence(presence))
@@ -637,8 +744,15 @@ impl CollabRoomClient {
 
     /// Re-open the WebSocket connection with `after_seq = last_server_seq` so
     /// Hub replays missed frames, and re-send any still-unconfirmed local
-    /// pending operations.
+    /// pending operations. Re-checks Hub's authoritative E2EE policy first
+    /// (fail-closed).
     pub fn reconnect(&mut self) -> Result<(), CollabError> {
+        if let Some(message) = &self.e2ee_revoked_message {
+            return Err(CollabError::E2eeUnsupported {
+                message: message.clone(),
+            });
+        }
+        self.http.ensure_collab_allowed(&self.project)?;
         let after_seq = self.session.last_server_seq();
         let new_ws = self.http.connect_ws(
             &self.project,
@@ -650,6 +764,7 @@ impl CollabRoomClient {
         )?;
         let old_ws = std::mem::replace(&mut self.ws, new_ws);
         old_ws.close();
+        self.closed = false;
 
         for env in self.session.pending_envelopes() {
             self.send_frame(&CollabWsFrame::Op(env))?;
@@ -704,12 +819,35 @@ impl CollabRoomClient {
                             events.push(CollabEvent::PeerLeft { session_id });
                         }
                         CollabWsFrame::Error { code, message } => {
+                            if code == codes::E2EE_COLLAB_UNSUPPORTED {
+                                let reason = normalize_e2ee_reason(&message);
+                                self.e2ee_revoked_message = Some(reason.clone());
+                                self.closed = true;
+                                let _ = self.ws.send_close(1008, codes::E2EE_COLLAB_UNSUPPORTED);
+                                events.push(CollabEvent::ServerError {
+                                    code,
+                                    message: reason.clone(),
+                                });
+                                events.push(CollabEvent::Closed { code: 1008, reason });
+                                break;
+                            }
                             events.push(CollabEvent::ServerError { code, message });
                         }
                     }
                 }
                 Some(WsMessage::Close { code, reason }) => {
-                    events.push(CollabEvent::Closed { code, reason });
+                    self.closed = true;
+                    let final_reason = if is_e2ee_policy_close(code, &reason) {
+                        let normalized = normalize_e2ee_reason(&reason);
+                        self.e2ee_revoked_message = Some(normalized.clone());
+                        normalized
+                    } else {
+                        reason
+                    };
+                    events.push(CollabEvent::Closed {
+                        code,
+                        reason: final_reason,
+                    });
                     break;
                 }
                 Some(WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Binary(_)) => {}
@@ -781,6 +919,8 @@ pub struct CollabSessionHandle {
     in_ops_rx: Mutex<Receiver<CollabIncomingOp>>,
     in_events_rx: Mutex<Receiver<CollabEvent>>,
     stop: Arc<AtomicBool>,
+    e2ee_revoked: Arc<AtomicBool>,
+    revoked_message: Arc<Mutex<Option<String>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -817,6 +957,8 @@ impl CollabSessionHandle {
         let last_server_seq = Arc::new(AtomicU64::new(reply.seq));
         let seen_local_ops = Arc::new(Mutex::new(BTreeSet::<String>::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let e2ee_revoked = Arc::new(AtomicBool::new(false));
+        let revoked_message = Arc::new(Mutex::new(None::<String>));
         let (out_tx, out_rx) = mpsc::channel::<CollabWsFrame<CollabOpPayload>>();
         let (in_ops_tx, in_ops_rx) = mpsc::channel::<CollabIncomingOp>();
         let (in_events_tx, in_events_rx) = mpsc::channel::<CollabEvent>();
@@ -826,12 +968,19 @@ impl CollabSessionHandle {
         let seq_bg = Arc::clone(&last_server_seq);
         let seen_bg = Arc::clone(&seen_local_ops);
         let stop_bg = Arc::clone(&stop);
+        let e2ee_revoked_bg = Arc::clone(&e2ee_revoked);
+        let revoked_msg_bg = Arc::clone(&revoked_message);
 
         let worker = std::thread::Builder::new()
             .name("sparksmith-collab-ws".into())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Acquire) && !ws.is_closed() {
                     while let Ok(frame) = out_rx.try_recv() {
+                        if stop_bg.load(Ordering::Acquire)
+                            || e2ee_revoked_bg.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
                         if let Ok(json) = serde_json::to_string(&frame)
                             && ws.send_text(&json).is_err()
                         {
@@ -888,19 +1037,52 @@ impl CollabSessionHandle {
                                     let _ = in_events_tx.send(CollabEvent::PeerLeft { session_id });
                                 }
                                 CollabWsFrame::Error { code, message } => {
+                                    if code == codes::E2EE_COLLAB_UNSUPPORTED {
+                                        let reason = normalize_e2ee_reason(&message);
+                                        *revoked_msg_bg
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner) =
+                                            Some(reason.clone());
+                                        e2ee_revoked_bg.store(true, Ordering::Release);
+                                        stop_bg.store(true, Ordering::Release);
+                                        let _ = ws.send_close(1008, codes::E2EE_COLLAB_UNSUPPORTED);
+                                        let _ = in_events_tx.send(CollabEvent::ServerError {
+                                            code,
+                                            message: reason.clone(),
+                                        });
+                                        let _ = in_events_tx
+                                            .send(CollabEvent::Closed { code: 1008, reason });
+                                        break;
+                                    }
                                     let _ = in_events_tx
                                         .send(CollabEvent::ServerError { code, message });
                                 }
                             }
                         }
                         Ok(Some(WsMessage::Close { code, reason })) => {
-                            let _ = in_events_tx.send(CollabEvent::Closed { code, reason });
+                            let final_reason = if is_e2ee_policy_close(code, &reason) {
+                                let normalized = normalize_e2ee_reason(&reason);
+                                *revoked_msg_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner) =
+                                    Some(normalized.clone());
+                                e2ee_revoked_bg.store(true, Ordering::Release);
+                                normalized
+                            } else {
+                                reason
+                            };
+                            stop_bg.store(true, Ordering::Release);
+                            let _ = in_events_tx.send(CollabEvent::Closed {
+                                code,
+                                reason: final_reason,
+                            });
                             break;
                         }
                         Ok(Some(
                             WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Binary(_),
                         )) => {}
                         Err(_) => {
+                            stop_bg.store(true, Ordering::Release);
                             let _ = in_events_tx.send(CollabEvent::Closed {
                                 code: 1006,
                                 reason: "connection lost".into(),
@@ -927,6 +1109,8 @@ impl CollabSessionHandle {
             in_ops_rx: Mutex::new(in_ops_rx),
             in_events_rx: Mutex::new(in_events_rx),
             stop,
+            e2ee_revoked,
+            revoked_message,
             worker: Some(worker),
         })
     }
@@ -955,6 +1139,34 @@ impl CollabSessionHandle {
         self.last_server_seq.load(Ordering::Acquire)
     }
 
+    /// Whether the room WebSocket session has stopped or been closed.
+    pub fn is_disconnected(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// Whether the room was revoked mid-session because E2EE became enabled.
+    pub fn is_e2ee_revoked(&self) -> bool {
+        self.e2ee_revoked.load(Ordering::Acquire)
+    }
+
+    fn ensure_outbound_allowed(&self) -> Result<(), CollabError> {
+        if self.e2ee_revoked.load(Ordering::Acquire) {
+            let message = self
+                .revoked_message
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .unwrap_or_else(|| E2EE_COLLAB_UNSUPPORTED_MESSAGE.to_owned());
+            return Err(CollabError::E2eeUnsupported { message });
+        }
+        if self.stop.load(Ordering::Acquire) {
+            return Err(CollabError::Offline(
+                "collab WebSocket worker stopped".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn peers(&self) -> BTreeMap<String, CollabPresence> {
         self.peers
             .lock()
@@ -970,6 +1182,7 @@ impl CollabSessionHandle {
         assets: Vec<ContentHash>,
         now_unix: u64,
     ) -> Result<String, CollabError> {
+        self.ensure_outbound_allowed()?;
         if !self.role.can_edit() {
             return Err(CollabError::ReadOnly {
                 message: "Viewers cannot submit editing operations.".into(),
@@ -1005,6 +1218,7 @@ impl CollabSessionHandle {
 
     /// Broadcast this client's live presence (cursor, selection, workspace).
     pub fn send_presence(&self, mut presence: CollabPresence) -> Result<(), CollabError> {
+        self.ensure_outbound_allowed()?;
         presence.session_id = self.session_id.clone();
         presence.role = self.role;
         self.out_tx
@@ -1103,6 +1317,7 @@ mod tests {
     /// `CollabAssetPut`, `CollabAssetGet`).
     struct MockRelay {
         base_url: String,
+        state: Arc<Mutex<RelayState>>,
         stop: Arc<AtomicBool>,
         accept_handle: Option<JoinHandle<()>>,
     }
@@ -1112,6 +1327,11 @@ mod tests {
         project: ProjectRef,
         base_revision: ContentHash,
         plan_denied: bool,
+        e2ee_enabled: bool,
+        policy_fail_status: Option<u16>,
+        join_e2ee_refusal_status: Option<u16>,
+        join_requests_received: usize,
+        ops_received: usize,
         lease_stride: u64,
         next_lease_start: u64,
         next_session_num: u64,
@@ -1144,6 +1364,11 @@ mod tests {
                 project,
                 base_revision,
                 plan_denied,
+                e2ee_enabled: false,
+                policy_fail_status: None,
+                join_e2ee_refusal_status: None,
+                join_requests_received: 0,
+                ops_received: 0,
                 lease_stride,
                 next_lease_start: 10_000,
                 next_session_num: 1,
@@ -1157,12 +1382,13 @@ mod tests {
                 subscribers: HashMap::new(),
             }));
 
+            let state_bg = Arc::clone(&state);
             let stop_bg = Arc::clone(&stop);
             let accept_handle = std::thread::spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let state_conn = Arc::clone(&state);
+                            let state_conn = Arc::clone(&state_bg);
                             let stop_conn = Arc::clone(&stop_bg);
                             let _ = std::thread::spawn(move || {
                                 handle_connection(stream, state_conn, stop_conn);
@@ -1178,9 +1404,53 @@ mod tests {
 
             Ok(Self {
                 base_url: format!("http://{addr}"),
+                state,
                 stop,
                 accept_handle: Some(accept_handle),
             })
+        }
+
+        fn set_e2ee_enabled(&self, enabled: bool) {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.e2ee_enabled = enabled;
+        }
+
+        fn set_policy_fail_status(&self, status: Option<u16>) {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.policy_fail_status = status;
+        }
+
+        fn set_join_e2ee_refusal_status(&self, status: Option<u16>) {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.join_e2ee_refusal_status = status;
+        }
+
+        fn join_requests_received(&self) -> usize {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .join_requests_received
+        }
+
+        fn ops_received(&self) -> usize {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ops_received
+        }
+
+        fn broadcast_e2ee_revocation(&self, message: &str) {
+            let recipients: Vec<Sender<CollabWsFrame<CollabOpPayload>>> = {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.e2ee_enabled = true;
+                guard.subscribers.values().cloned().collect()
+            };
+            for sub in recipients {
+                let _ = sub.send(CollabWsFrame::Error {
+                    code: codes::E2EE_COLLAB_UNSUPPORTED.into(),
+                    message: message.into(),
+                });
+            }
         }
     }
 
@@ -1341,9 +1611,58 @@ mod tests {
         }
         leftover.truncate(content_len);
 
+        // GET /v1/projects/{pub}/{proj}/e2ee/policy
+        if method == "GET" && path.ends_with("/e2ee/policy") {
+            let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(fail_status) = guard.policy_fail_status {
+                write_http_json(
+                    &mut stream,
+                    fail_status,
+                    &ErrorBody::new("internal", "policy lookup failed").bytes(),
+                );
+                return;
+            }
+            if !guard.token_roles.contains_key(&bearer) {
+                write_http_json(
+                    &mut stream,
+                    401,
+                    &ErrorBody::new(codes::AUTH_REQUIRED, "unknown bearer token").bytes(),
+                );
+                return;
+            }
+            let policy = ProjectE2eePolicy {
+                enabled: guard.e2ee_enabled,
+                allow_browser_preview: false,
+                key_epoch: if guard.e2ee_enabled { 1 } else { 0 },
+                org_escrow_pubkey_b64: None,
+                expected_epoch: None,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&policy) {
+                write_http_json(&mut stream, 200, &bytes);
+            }
+            return;
+        }
+
         // POST /v1/projects/{pub}/{proj}/boards/{board}/collab/join
         if method == "POST" && path.ends_with("/collab/join") {
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.join_requests_received += 1;
+            if let Some(status) = guard.join_e2ee_refusal_status {
+                let body = ErrorBody::new(
+                    codes::E2EE_COLLAB_UNSUPPORTED,
+                    E2EE_COLLAB_UNSUPPORTED_MESSAGE,
+                );
+                write_http_json(&mut stream, status, &body.bytes());
+                return;
+            }
+            if guard.e2ee_enabled {
+                let body = ErrorBody::new(
+                    codes::E2EE_COLLAB_UNSUPPORTED,
+                    E2EE_COLLAB_UNSUPPORTED_MESSAGE,
+                );
+                write_http_json(&mut stream, 403, &body.bytes());
+                return;
+            }
             if guard.plan_denied {
                 let body = ErrorBody::new(
                     codes::COLLAB_PLAN,
@@ -1534,6 +1853,7 @@ mod tests {
                             let recipients: Vec<Sender<CollabWsFrame<CollabOpPayload>>> = {
                                 let mut guard =
                                     state.lock().unwrap_or_else(PoisonError::into_inner);
+                                guard.ops_received += 1;
                                 if !guard.seen_client_ops.insert(envelope.client_op_id.clone()) {
                                     Vec::new()
                                 } else {
@@ -2041,6 +2361,271 @@ mod tests {
             "peer B must receive CollabWsFrame::Leave when peer A disconnects"
         );
         handle_b.disconnect();
+        Ok(())
+    }
+
+    #[test]
+    fn e2ee_project_refused_on_join_by_policy_and_by_server_403_409()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = Engine::demo()?;
+        let base_hash = canonical_project_sha256(base.project())?;
+        let project_ref = test_project_ref()?;
+        let mut tokens = HashMap::new();
+        tokens.insert("tok-a".into(), CollabRole::Owner);
+        let relay = MockRelay::start(project_ref.clone(), base_hash, tokens, false, 1_000)?;
+        let secret = |s: &str| Secret::new(s).ok_or("invalid test secret");
+
+        // 1. Authoritative GET .../e2ee/policy reports enabled = true -> refused BEFORE /collab/join!
+        relay.set_e2ee_enabled(true);
+        let err_handle = CollabSessionHandle::connect(
+            CollabHttpClient::new(&relay.base_url, secret("tok-a")?)?,
+            project_ref.clone(),
+            BoardSlug::main(),
+            CollabJoinRequest::default(),
+        );
+        let Err(err) = err_handle else {
+            return Err("expected E2EE project join to be refused".into());
+        };
+        assert!(
+            err.is_e2ee_unsupported(),
+            "expected E2eeUnsupported, got {err:?}"
+        );
+        assert_eq!(err.code(), Some(codes::E2EE_COLLAB_UNSUPPORTED));
+        assert!(
+            err.to_string().contains("encrypted revision sync"),
+            "error must clarify encrypted revision sync remains active: {err}"
+        );
+        assert_eq!(
+            relay.join_requests_received(),
+            0,
+            "client must refuse via authoritative policy check before posting /collab/join"
+        );
+
+        let err_room = CollabRoomClient::connect(
+            CollabHttpClient::new(&relay.base_url, secret("tok-a")?)?,
+            project_ref.clone(),
+            base.fork(),
+            CollabJoinRequest::default(),
+        );
+        assert!(err_room.is_err_and(|e| e.is_e2ee_unsupported()));
+        assert_eq!(relay.join_requests_received(), 0);
+
+        // 2. Server-side 403 and 409 `e2ee.collab_unsupported` on /collab/join (e.g. policy race).
+        relay.set_e2ee_enabled(false);
+        for status in [403u16, 409u16] {
+            relay.set_join_e2ee_refusal_status(Some(status));
+            let err_join = CollabSessionHandle::connect(
+                CollabHttpClient::new(&relay.base_url, secret("tok-a")?)?,
+                project_ref.clone(),
+                BoardSlug::main(),
+                CollabJoinRequest::default(),
+            );
+            let Err(err) = err_join else {
+                return Err(
+                    format!("expected HTTP {status} e2ee.collab_unsupported refusal").into(),
+                );
+            };
+            assert!(
+                err.is_e2ee_unsupported(),
+                "HTTP {status} e2ee.collab_unsupported must map to E2eeUnsupported, got {err:?}"
+            );
+            assert_eq!(err.code(), Some(codes::E2EE_COLLAB_UNSUPPORTED));
+        }
+        assert_eq!(relay.join_requests_received(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn policy_lookup_failure_fails_closed_and_refuses_coop_join()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = Engine::demo()?;
+        let base_hash = canonical_project_sha256(base.project())?;
+        let project_ref = test_project_ref()?;
+        let mut tokens = HashMap::new();
+        tokens.insert("tok-a".into(), CollabRole::Owner);
+        let relay = MockRelay::start(project_ref.clone(), base_hash, tokens, false, 1_000)?;
+        let secret = |s: &str| Secret::new(s).ok_or("invalid test secret");
+
+        for fail_status in [500u16, 503u16, 404u16] {
+            relay.set_policy_fail_status(Some(fail_status));
+            let res = CollabSessionHandle::connect(
+                CollabHttpClient::new(&relay.base_url, secret("tok-a")?)?,
+                project_ref.clone(),
+                BoardSlug::main(),
+                CollabJoinRequest::default(),
+            );
+            let Err(err) = res else {
+                return Err(format!("policy HTTP {fail_status} must fail closed").into());
+            };
+            assert!(
+                err.is_policy_check_failed(),
+                "expected PolicyCheckFailed on HTTP {fail_status}, got {err:?}"
+            );
+        }
+        assert_eq!(
+            relay.join_requests_received(),
+            0,
+            "failed policy checks must never proceed to /collab/join"
+        );
+
+        // Network/unreachable endpoint must also fail closed.
+        let closed_listener = TcpListener::bind("127.0.0.1:0")?;
+        let unreachable_url = format!("http://{}", closed_listener.local_addr()?);
+        drop(closed_listener);
+        let res_net = CollabRoomClient::connect(
+            CollabHttpClient::new(&unreachable_url, secret("tok-a")?)?
+                .with_timeout(Duration::from_secs(2)),
+            project_ref,
+            base,
+            CollabJoinRequest::default(),
+        );
+        assert!(res_net.is_err_and(|e| e.is_policy_check_failed()));
+        Ok(())
+    }
+
+    #[test]
+    fn mid_session_e2ee_collab_unsupported_halts_outbound_ops_and_closes_room()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = Engine::demo()?;
+        let base_hash = canonical_project_sha256(base.project())?;
+        let project_ref = test_project_ref()?;
+        let mut tokens = HashMap::new();
+        tokens.insert("tok-a".into(), CollabRole::Owner);
+        tokens.insert("tok-b".into(), CollabRole::Editor);
+        let relay = MockRelay::start(project_ref.clone(), base_hash, tokens, false, 1_000)?;
+        let secret = |s: &str| Secret::new(s).ok_or("invalid test secret");
+
+        // A. Test CollabSessionHandle (Desktop transport).
+        let handle = CollabSessionHandle::connect(
+            CollabHttpClient::new(&relay.base_url, secret("tok-a")?)?,
+            project_ref.clone(),
+            BoardSlug::main(),
+            CollabJoinRequest {
+                base_revision: Some(base_hash),
+                client_name: "Alice".into(),
+                ..Default::default()
+            },
+        )?;
+
+        // B. Test CollabRoomClient in parallel.
+        let mut room_client = CollabRoomClient::connect(
+            CollabHttpClient::new(&relay.base_url, secret("tok-b")?)?,
+            project_ref.clone(),
+            base.fork(),
+            CollabJoinRequest {
+                base_revision: Some(base_hash),
+                client_name: "Bob".into(),
+                ..Default::default()
+            },
+        )?;
+
+        // Send one normal op while plaintext room is permitted.
+        handle.send_op(
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Before E2EE".into(),
+            }),
+            Vec::new(),
+            4000,
+        )?;
+        let op_deadline = Instant::now() + Duration::from_secs(2);
+        while relay.ops_received() < 1 && Instant::now() < op_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(relay.ops_received(), 1);
+
+        // Hub flips E2EE on mid-session and broadcasts `CollabWsFrame::Error { code: "e2ee.collab_unsupported" }`.
+        relay.broadcast_e2ee_revocation(E2EE_COLLAB_UNSUPPORTED_MESSAGE);
+
+        // 1. CollabSessionHandle immediately marks itself revoked & disconnected and emits ServerError + Closed.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_error = false;
+        let mut saw_closed = false;
+        while (!handle.is_disconnected() || !saw_error || !saw_closed) && Instant::now() < deadline
+        {
+            for ev in handle.poll_events() {
+                match ev {
+                    CollabEvent::ServerError { ref code, .. }
+                        if code == codes::E2EE_COLLAB_UNSUPPORTED =>
+                    {
+                        saw_error = true;
+                    }
+                    CollabEvent::Closed { code: 1008, .. } => {
+                        saw_closed = true;
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            handle.is_disconnected(),
+            "handle must disconnect immediately"
+        );
+        assert!(
+            handle.is_e2ee_revoked(),
+            "handle must record E2EE revocation"
+        );
+        assert!(
+            saw_error,
+            "must emit ServerError for e2ee.collab_unsupported"
+        );
+        assert!(
+            saw_closed,
+            "must emit Closed (1008) so Desktop closes the room"
+        );
+
+        // Subsequent outbound op & presence attempts MUST fail immediately with E2eeUnsupported.
+        let blocked_op = handle.send_op(
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Leaked Plaintext".into(),
+            }),
+            Vec::new(),
+            4001,
+        );
+        assert!(
+            blocked_op.is_err_and(|e| e.is_e2ee_unsupported()),
+            "outbound ops after E2EE revocation must fail with E2eeUnsupported"
+        );
+        let blocked_presence = handle.send_presence(CollabPresence::default());
+        assert!(blocked_presence.is_err_and(|e| e.is_e2ee_unsupported()));
+
+        // 2. CollabRoomClient also halts immediately and refuses submit_local & reconnect.
+        let client_events = room_client.poll_incoming(Duration::from_millis(500))?;
+        assert!(room_client.is_closed());
+        assert!(room_client.is_e2ee_revoked());
+        assert!(client_events.iter().any(|ev| matches!(
+            ev,
+            CollabEvent::ServerError { code, .. } if code == codes::E2EE_COLLAB_UNSUPPORTED
+        )));
+        assert!(
+            client_events
+                .iter()
+                .any(|ev| matches!(ev, CollabEvent::Closed { code: 1008, .. }))
+        );
+        let blocked_submit = room_client.submit_local(
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Also Blocked".into(),
+            }),
+            Vec::new(),
+            4002,
+        );
+        assert!(blocked_submit.is_err_and(|e| e.is_e2ee_unsupported()));
+        assert!(
+            room_client
+                .reconnect()
+                .is_err_and(|e| e.is_e2ee_unsupported())
+        );
+
+        // Wait briefly and verify ZERO additional ops ever reached the relay.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            relay.ops_received(),
+            1,
+            "zero subsequent plaintext ops may reach the relay after E2EE revocation"
+        );
+
+        handle.disconnect();
+        room_client.disconnect();
         Ok(())
     }
 }

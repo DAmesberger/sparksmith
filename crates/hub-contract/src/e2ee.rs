@@ -515,6 +515,17 @@ impl E2eeProjectInit {
                 self.policy.key_epoch
             )));
         }
+        if self.policy.org_escrow_pubkey_b64.is_some()
+            && !self
+                .deks
+                .for_epoch(self.policy.key_epoch)
+                .any(|d| d.recipient_kind == RecipientKind::OrgEscrow)
+        {
+            return Err(Error::Invalid(format!(
+                "e2ee_init with org_escrow_pubkey_b64 must include an org_escrow wrapped DEK for key_epoch {}",
+                self.policy.key_epoch
+            )));
+        }
         Ok(())
     }
 }

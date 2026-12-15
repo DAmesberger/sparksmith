@@ -2474,6 +2474,7 @@ fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
     assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 14));
     assert_eq!(codes::E2EE_EPOCH_CONFLICT, "e2ee.epoch_conflict");
     assert_eq!(codes::E2EE_REQUIRED, "e2ee.required");
+    assert_eq!(codes::E2EE_COLLAB_UNSUPPORTED, "e2ee.collab_unsupported");
     assert_eq!(E2EE_REVISION_SCOPE, "revision");
     assert_eq!(E2EE_ENVELOPE_HEADER, "x-sparksmith-e2ee-envelope");
     assert_eq!(COLLAB_WS_TOKEN_HEADER, "x-sparksmith-ws-token");
@@ -2552,12 +2553,27 @@ fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
     empty_deks_init.deks.deks.clear();
     assert!(matches!(empty_deks_init.check(), Err(Error::Invalid(_))));
 
-    let mut mismatched_epoch_init = init;
+    let mut mismatched_epoch_init = init.clone();
     mismatched_epoch_init.policy.key_epoch = 2;
     assert!(matches!(
         mismatched_epoch_init.check(),
         Err(Error::Invalid(_))
     ));
+
+    // When policy specifies org_escrow_pubkey_b64, deks MUST include an OrgEscrow entry for key_epoch.
+    let mut missing_escrow_dek = init;
+    missing_escrow_dek.policy.org_escrow_pubkey_b64 =
+        Some("BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=".into());
+    assert!(matches!(missing_escrow_dek.check(), Err(Error::Invalid(_))));
+    missing_escrow_dek.deks.deks.push(WrappedDek {
+        recipient_kind: RecipientKind::OrgEscrow,
+        recipient_id: "acme-hw".into(),
+        key_epoch: 1,
+        ephemeral_x25519_pub_b64: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into(),
+        nonce_b64: "BQUFBQUFBQUFBQUF".into(),
+        wrapped_key_b64: "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYG".into(),
+    });
+    missing_escrow_dek.check()?;
 
     // 3. S3: ProjectUpload omits visibility/licence/download by default;
     // UpdateProjectRequest carries explicit download toggle.

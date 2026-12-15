@@ -165,6 +165,10 @@ pub mod codes {
     /// 409: plaintext revision upload refused because the project or
     /// organization requires Zero-Knowledge E2EE.
     pub const E2EE_REQUIRED: &str = "e2ee.required";
+    /// 403/409 (and WS `CollabWsFrame::Error`): live cooperative editing is
+    /// unavailable for end-to-end encrypted projects because co-op frames are
+    /// relayed in plaintext; ordinary encrypted revision sync remains active.
+    pub const E2EE_COLLAB_UNSUPPORTED: &str = "e2ee.collab_unsupported";
 }
 
 impl ErrorBody {

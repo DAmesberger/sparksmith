@@ -810,6 +810,12 @@ fn decode_x25519_pub(b64: &str) -> Result<PublicKey, E2eeError> {
     Ok(PublicKey::from(bytes))
 }
 
+/// Validate that `b64` decodes to a well-formed 32-byte X25519 public key.
+pub fn validate_x25519_public_key_b64(b64: &str) -> Result<(), E2eeError> {
+    let _ = decode_x25519_pub(b64)?;
+    Ok(())
+}
+
 /// Wrap `dek` for a single recipient using ephemeral `X25519` ECDH +
 /// `HKDF-SHA256` + `AES-256-GCM`.
 pub fn wrap_dek(

@@ -8,10 +8,11 @@
 //! [`crate::model::keys::account_token_get`].
 use crate::e2ee::{
     AccountKeypair, DekRecipient, HubE2eeClient, ProjectDek, decrypt_revision_asset,
-    encrypt_revision_bundle, project_aad_id, unwrap_project_dek,
+    encrypt_revision_bundle, project_aad_id, unwrap_project_dek, validate_x25519_public_key_b64,
     wrap_dek_for_recipients_with_expected_epoch,
 };
 use crate::http::{Agents, Next, Silence};
+use crate::hub_org::HubOrgClient;
 use crate::hub_review::HubError;
 use crate::model::Endpoint;
 use crate::model::keys::Secret;
@@ -527,6 +528,20 @@ pub struct PublicFabContext<'a> {
     pub manifest: &'a FabProvidersManifest,
 }
 
+/// Organization escrow requirement & offline X25519 recipient public key used
+/// when initializing E2EE (`RecipientKind::OrgEscrow`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrgEscrowConfig<'a> {
+    /// Organization slug / recipient ID bound into the `OrgEscrow` wrapped DEK
+    /// (defaults to `project_detail.org_slug` or `project_ref.publisher`).
+    pub org_id: Option<&'a str>,
+    /// Base64-encoded 32-byte X25519 public key held offline by the organization.
+    pub pubkey_b64: Option<&'a str>,
+    /// When `true`, E2EE initialization fails closed if `pubkey_b64` is absent,
+    /// empty, or not a valid 32-byte X25519 public key.
+    pub required: bool,
+}
+
 /// Inputs to the single shared policy-aware sync entrypoint
 /// ([`ProjectSyncClient::push_revision`]), used by BOTH Desktop and CLI.
 pub struct PushRevisionRequest<'a> {
@@ -563,6 +578,9 @@ pub struct PushRevisionRequest<'a> {
     pub keypair: Option<&'a AccountKeypair>,
     /// Optional explicit recipient ID for initial DEK wrapping (defaults to `project_ref.publisher`).
     pub recipient_id: Option<&'a str>,
+    /// Optional organization escrow policy & public key for wrapping the DEK to
+    /// `RecipientKind::OrgEscrow` alongside the user's account key.
+    pub org_escrow: Option<OrgEscrowConfig<'a>>,
 }
 
 /// Outcome of a shared policy-aware [`ProjectSyncClient::push_revision`] call.
@@ -577,6 +595,85 @@ pub struct PushRevisionResult {
     pub created_project: bool,
     pub public_fab_zip_sha256: Option<ContentHash>,
     pub compatible_fab_providers: Vec<FabProviderId>,
+}
+
+fn build_initial_e2ee_recipients(
+    project_ref: &ProjectRef,
+    project_detail: Option<&ProjectDetail>,
+    server_policy: Option<&ProjectE2eePolicy>,
+    caller_escrow: Option<&OrgEscrowConfig<'_>>,
+    org_policy_escrow: Option<(&str, &str)>,
+    recipient_id: &str,
+    keypair: &AccountKeypair,
+) -> Result<(Vec<DekRecipient>, Option<String>), SyncError> {
+    let caller_key = caller_escrow
+        .and_then(|c| c.pubkey_b64)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let server_key = server_policy
+        .and_then(|p| p.org_escrow_pubkey_b64.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let fetched_org_key = org_policy_escrow
+        .map(|(_, k)| k.trim())
+        .filter(|s| !s.is_empty());
+
+    if let (Some(ck), Some(sk)) = (caller_key, server_key)
+        && ck != sk
+    {
+        return Err(SyncError::Config(
+            "Organization escrow public key does not match the project's server E2EE policy. Refresh project sync settings before initializing E2EE."
+                .into(),
+        ));
+    }
+
+    let effective_key = server_key.or(fetched_org_key).or(caller_key);
+    let escrow_required = caller_escrow.is_some_and(|c| c.required)
+        || server_key.is_some()
+        || fetched_org_key.is_some();
+
+    if escrow_required && effective_key.is_none() {
+        return Err(SyncError::Config(
+            "Organization policy requires an escrow public key for E2EE projects, but no escrow public key is configured. Ask an organization admin to configure the offline escrow X25519 public key before initializing E2EE."
+                .into(),
+        ));
+    }
+
+    let mut recipients = Vec::with_capacity(2);
+    recipients.push(DekRecipient {
+        kind: RecipientKind::Account,
+        id: recipient_id.to_owned(),
+        x25519_pub_b64: keypair.public_key_b64(),
+    });
+
+    let org_escrow_pubkey_b64 = if let Some(key_b64) = effective_key {
+        validate_x25519_public_key_b64(key_b64).map_err(|e| {
+            SyncError::Config(format!(
+                "Invalid organization escrow X25519 public key: {e}"
+            ))
+        })?;
+        let org_id = caller_escrow
+            .and_then(|c| c.org_id)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| org_policy_escrow.map(|(slug, _)| slug))
+            .or_else(|| {
+                project_detail
+                    .and_then(|d| d.org_slug.as_ref())
+                    .map(|s| s.as_str())
+            })
+            .unwrap_or_else(|| project_ref.publisher.as_str());
+        recipients.push(DekRecipient {
+            kind: RecipientKind::OrgEscrow,
+            id: org_id.to_owned(),
+            x25519_pub_b64: key_b64.to_owned(),
+        });
+        Some(key_b64.to_owned())
+    } else {
+        None
+    };
+
+    Ok((recipients, org_escrow_pubkey_b64))
 }
 
 fn map_hub_err(err: HubError) -> SyncError {
@@ -883,15 +980,19 @@ impl ProjectSyncClient {
 
             let (dek, key_epoch) = if project_detail.is_none() {
                 // S2: Brand-new encrypted slug — atomically create private project + policy + epoch 1 DEKs.
+                let (recipients, org_escrow_pubkey_b64) = build_initial_e2ee_recipients(
+                    &req.project_ref,
+                    None,
+                    server_policy.as_ref(),
+                    req.org_escrow.as_ref(),
+                    None,
+                    recipient_id,
+                    keypair,
+                )?;
                 let dek = ProjectDek::generate().map_err(|e| {
                     SyncError::Config(format!("could not generate project DEK: {e}"))
                 })?;
                 let epoch = 1u32;
-                let recipients = [DekRecipient {
-                    kind: RecipientKind::Account,
-                    id: recipient_id.to_owned(),
-                    x25519_pub_b64: keypair.public_key_b64(),
-                }];
                 let deks = wrap_dek_for_recipients_with_expected_epoch(
                     &dek,
                     &project_id,
@@ -906,7 +1007,7 @@ impl ProjectSyncClient {
                     enabled: true,
                     allow_browser_preview: req.allow_browser_preview,
                     key_epoch: epoch,
-                    org_escrow_pubkey_b64: None,
+                    org_escrow_pubkey_b64,
                     expected_epoch: Some(0),
                 };
                 let init_licence = req
@@ -980,15 +1081,43 @@ impl ProjectSyncClient {
                             .into(),
                     ));
                 }
+
+                // If this project belongs to an organization and the caller did not
+                // pass an explicit escrow config, query Hub's authoritative org policy
+                // fail-closed so configured org escrow keys are never silently omitted.
+                let fetched_org_escrow: Option<(String, String)> = if req.org_escrow.is_none()
+                    && let Some(org_slug) = detail.org_slug.as_ref()
+                {
+                    let org_client = HubOrgClient::new(self.base_url(), self.token.clone())
+                        .map_err(|e| SyncError::Config(e.to_string()))?;
+                    let org_pol = org_client.get_org_policy(org_slug).map_err(|e| {
+                        SyncError::Http(format!(
+                            "Could not verify organization '{}' E2EE escrow policy ({e}). Refusing to initialize E2EE until policy can be confirmed.",
+                            org_slug.as_str()
+                        ))
+                    })?;
+                    org_pol
+                        .escrow_pubkey_b64
+                        .map(|k| (org_slug.as_str().to_owned(), k))
+                } else {
+                    None
+                };
+
+                let (recipients, org_escrow_pubkey_b64) = build_initial_e2ee_recipients(
+                    &req.project_ref,
+                    Some(detail),
+                    server_policy.as_ref(),
+                    req.org_escrow.as_ref(),
+                    fetched_org_escrow
+                        .as_ref()
+                        .map(|(s, k)| (s.as_str(), k.as_str())),
+                    recipient_id,
+                    keypair,
+                )?;
                 let next_epoch = current_epoch.saturating_add(1);
                 let dek = ProjectDek::generate().map_err(|e| {
                     SyncError::Config(format!("could not generate project DEK: {e}"))
                 })?;
-                let recipients = [DekRecipient {
-                    kind: RecipientKind::Account,
-                    id: recipient_id.to_owned(),
-                    x25519_pub_b64: keypair.public_key_b64(),
-                }];
                 let deks = wrap_dek_for_recipients_with_expected_epoch(
                     &dek,
                     &project_id,
@@ -1004,7 +1133,7 @@ impl ProjectSyncClient {
                     enabled: true,
                     allow_browser_preview: req.allow_browser_preview,
                     key_epoch: next_epoch,
-                    org_escrow_pubkey_b64: None,
+                    org_escrow_pubkey_b64,
                     expected_epoch: Some(current_epoch),
                 };
                 let _ = e2ee_client
@@ -2316,6 +2445,7 @@ mod tests {
             public_fab: None,
             keypair: Some(&kp),
             recipient_id: None,
+            org_escrow: None,
         });
         let _ = handle.join();
         assert!(res.is_err(), "transient 500 on policy GET must abort sync");
@@ -2357,6 +2487,7 @@ mod tests {
             public_fab: None,
             keypair: Some(&kp),
             recipient_id: None,
+            org_escrow: None,
         });
         let _ = handle2.join();
         assert!(res2.as_ref().is_err_and(SyncError::is_epoch_conflict));
@@ -2413,6 +2544,7 @@ mod tests {
             public_fab: None,
             keypair: Some(&kp),
             recipient_id: None,
+            org_escrow: None,
         })?;
         let _ = handle.join();
 
@@ -2560,6 +2692,7 @@ mod tests {
             public_fab: None,
             keypair: None,
             recipient_id: None,
+            org_escrow: None,
         })?;
         assert_eq!(pushed.visibility, Visibility::Private);
 
@@ -2759,6 +2892,7 @@ mod tests {
             }),
             keypair: None,
             recipient_id: None,
+            org_escrow: None,
         })?;
         let _ = handle.join();
         assert!(pushed.public_fab_zip_sha256.is_none());
@@ -2768,6 +2902,305 @@ mod tests {
         assert!(upload.fab_zip.is_none());
         assert!(upload.public_fab_zip_sha256.is_none());
         assert!(upload.compatible_fab_providers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn org_escrow_pubkey_wraps_dek_for_account_and_escrow_and_escrow_decrypts_revision()
+    -> TestResult {
+        let user_kp = AccountKeypair::generate()?;
+        let escrow_kp = AccountKeypair::generate()?;
+        let escrow_pub_b64 = escrow_kp.public_key_b64();
+        let pref = parse_project_ref("acme/escrowed-ctrl")?;
+
+        let not_found = serde_json::to_vec(&json!({
+            "error": { "code": "registry.not_found", "message": "not found" }
+        }))?;
+        let created_detail = sample_project_detail_json("acme", "escrowed-ctrl", "private", true)?;
+        let dummy_sha = bytes_hash(b"cipher-escrow");
+        let rev_reply = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": dummy_sha.to_string(),
+                "bytes": 64,
+                "uploaded_at": 1_765_003_000u64
+            },
+            "machine": "Sparksmith on workstation"
+        }))?;
+
+        // 1. Brand-new encrypted project with org escrow key supplied -> atomic E2eeProjectInit.
+        let (url, seen, handle) = spawn_fixture(vec![
+            (404, "application/json", not_found.clone()),
+            (404, "application/json", not_found),
+            (200, "application/json", created_detail),
+            (200, "application/json", rev_reply.clone()),
+        ])?;
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_escrow").ok_or("tok")?)?;
+        let out = client.push_revision(PushRevisionRequest {
+            project_ref: pref.clone(),
+            board: BoardSlug::main(),
+            title: "Escrowed Controller",
+            parent: None,
+            local_record: None,
+            initial_settings: None,
+            request_e2ee: true,
+            allow_browser_preview: false,
+            file_bytes: b"PK\x03\x04escrow-recoverable-board",
+            model_glb: b"glTF-escrow-model",
+            top_png: b"\x89PNG-escrow-top",
+            bottom_png: b"\x89PNG-escrow-bottom",
+            bom: empty_redacted_bom(),
+            remix_of: None,
+            eco: None,
+            public_fab: None,
+            keypair: Some(&user_kp),
+            recipient_id: Some("acct-alice"),
+            org_escrow: Some(OrgEscrowConfig {
+                org_id: Some("acme-hw"),
+                pubkey_b64: Some(&escrow_pub_b64),
+                required: true,
+            }),
+        })?;
+        let _ = handle.join();
+        assert!(out.created_project);
+        assert!(out.e2ee_enabled);
+
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert_eq!(reqs.len(), 4);
+        let create_req: CreateProjectRequest = serde_json::from_str(extract_http_body(&reqs[2]))?;
+        create_req.check()?;
+        let init = create_req.e2ee_init.ok_or("expected e2ee_init")?;
+        assert_eq!(
+            init.policy.org_escrow_pubkey_b64.as_deref(),
+            Some(escrow_pub_b64.as_str())
+        );
+        assert_eq!(init.deks.deks.len(), 2);
+        assert!(init.deks.deks.iter().any(|d| {
+            d.recipient_kind == RecipientKind::Account && d.recipient_id == "acct-alice"
+        }));
+        assert!(init.deks.deks.iter().any(|d| {
+            d.recipient_kind == RecipientKind::OrgEscrow && d.recipient_id == "acme-hw"
+        }));
+
+        // Prove the user AND the offline org escrow private key unwrap the EXACT same DEK,
+        // and the escrow key decrypts the pushed revision payload cleanly!
+        let user_dek = unwrap_project_dek(&user_kp, &init.deks, "acme/escrowed-ctrl", 1)?;
+        let escrow_dek = unwrap_project_dek(&escrow_kp, &init.deks, "acme/escrowed-ctrl", 1)?;
+        assert_eq!(user_dek.as_bytes(), escrow_dek.as_bytes());
+
+        let upload: ProjectUpload = serde_json::from_str(extract_http_body(&reqs[3]))?;
+        let assets = upload.e2ee_assets.as_deref().ok_or("missing e2ee_assets")?;
+        let decoded = upload.decode()?;
+        assert_eq!(
+            decrypt_revision_asset(
+                &escrow_dek,
+                "acme",
+                "escrowed-ctrl",
+                E2eeBlobAsset::File,
+                &assets.project,
+                &decoded.file
+            )?,
+            b"PK\x03\x04escrow-recoverable-board"
+        );
+        assert_eq!(
+            decrypt_revision_asset(
+                &escrow_dek,
+                "acme",
+                "escrowed-ctrl",
+                E2eeBlobAsset::Model,
+                assets.model.as_ref().ok_or("model env")?,
+                &decoded.model
+            )?,
+            b"glTF-escrow-model"
+        );
+
+        // 2. Existing private org-owned project enabling E2EE without caller_escrow
+        //    automatically fetches authoritative GET /v1/orgs/{org}/policy and wraps OrgEscrow!
+        let org_project_detail = serde_json::to_vec(&json!({
+            "project": { "publisher": "acme", "project": "escrowed-ctrl" },
+            "title": "Escrowed Controller",
+            "description": "",
+            "visibility": "private",
+            "org_slug": "acme-hw",
+            "role": "owner",
+            "e2ee_enabled": false,
+            "updated_at": 1_765_003_100u64
+        }))?;
+        let policy_disabled = serde_json::to_vec(&ProjectE2eePolicy::default())?;
+        let org_policy_with_escrow = serde_json::to_vec(&json!({
+            "require_e2ee": true,
+            "escrow_pubkey_b64": escrow_pub_b64
+        }))?;
+        let deks_ack =
+            serde_json::to_vec(&sparksmith_hub_contract::e2ee::WrappedDekList::default())?;
+        let policy_ack = serde_json::to_vec(&ProjectE2eePolicy {
+            enabled: true,
+            allow_browser_preview: false,
+            key_epoch: 1,
+            org_escrow_pubkey_b64: Some(escrow_pub_b64.clone()),
+            expected_epoch: Some(0),
+        })?;
+        let (url2, seen2, handle2) = spawn_fixture(vec![
+            (200, "application/json", org_project_detail),
+            (200, "application/json", policy_disabled),
+            (200, "application/json", org_policy_with_escrow),
+            (200, "application/json", deks_ack),
+            (200, "application/json", policy_ack),
+            (200, "application/json", rev_reply),
+        ])?;
+        let client2 = ProjectSyncClient::new(&url2, Secret::new("tok_escrow2").ok_or("tok")?)?;
+        let out2 = client2.push_revision(PushRevisionRequest {
+            project_ref: pref,
+            board: BoardSlug::main(),
+            title: "Escrowed Controller",
+            parent: None,
+            local_record: None,
+            initial_settings: None,
+            request_e2ee: true,
+            allow_browser_preview: false,
+            file_bytes: b"PK\x03\x04org-policy-escrow-board",
+            model_glb: b"glb",
+            top_png: b"top",
+            bottom_png: b"bot",
+            bom: empty_redacted_bom(),
+            remix_of: None,
+            eco: None,
+            public_fab: None,
+            keypair: Some(&user_kp),
+            recipient_id: Some("acct-alice"),
+            org_escrow: None,
+        })?;
+        let _ = handle2.join();
+        assert!(out2.e2ee_enabled);
+
+        let reqs2 = seen2.lock().map_err(|_| "lock")?;
+        assert_eq!(reqs2.len(), 6);
+        assert!(reqs2[2].starts_with("GET /v1/orgs/acme-hw/policy "));
+        assert!(reqs2[3].starts_with("PUT /v1/projects/acme/escrowed-ctrl/e2ee/deks "));
+        let put_deks: sparksmith_hub_contract::e2ee::WrappedDekList =
+            serde_json::from_str(extract_http_body(&reqs2[3]))?;
+        assert_eq!(put_deks.deks.len(), 2);
+        assert!(put_deks.deks.iter().any(|d| {
+            d.recipient_kind == RecipientKind::OrgEscrow && d.recipient_id == "acme-hw"
+        }));
+        let put_policy: ProjectE2eePolicy = serde_json::from_str(extract_http_body(&reqs2[4]))?;
+        assert_eq!(
+            put_policy.org_escrow_pubkey_b64.as_deref(),
+            Some(escrow_pub_b64.as_str())
+        );
+        let escrow_dek2 = unwrap_project_dek(&escrow_kp, &put_deks, "acme/escrowed-ctrl", 1)?;
+        let upload2: ProjectUpload = serde_json::from_str(extract_http_body(&reqs2[5]))?;
+        let assets2 = upload2
+            .e2ee_assets
+            .as_deref()
+            .ok_or("missing e2ee_assets")?;
+        let decoded2 = upload2.decode()?;
+        assert_eq!(
+            decrypt_revision_asset(
+                &escrow_dek2,
+                "acme",
+                "escrowed-ctrl",
+                E2eeBlobAsset::File,
+                &assets2.project,
+                &decoded2.file
+            )?,
+            b"PK\x03\x04org-policy-escrow-board"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn required_org_escrow_missing_or_invalid_pubkey_fails_closed() -> TestResult {
+        let user_kp = AccountKeypair::generate()?;
+        let pref = parse_project_ref("acme/escrow-required")?;
+        let not_found = serde_json::to_vec(&json!({
+            "error": { "code": "registry.not_found", "message": "not found" }
+        }))?;
+
+        // A. Required escrow with None pubkey fails closed before POST /v1/projects.
+        let (url, seen, handle) = spawn_fixture(vec![
+            (404, "application/json", not_found.clone()),
+            (404, "application/json", not_found.clone()),
+        ])?;
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_req").ok_or("tok")?)?;
+        let res = client.push_revision(PushRevisionRequest {
+            project_ref: pref.clone(),
+            board: BoardSlug::main(),
+            title: "Escrow Required",
+            parent: None,
+            local_record: None,
+            initial_settings: None,
+            request_e2ee: true,
+            allow_browser_preview: false,
+            file_bytes: b"PK\x03\x04secret",
+            model_glb: b"glb",
+            top_png: b"top",
+            bottom_png: b"bot",
+            bom: empty_redacted_bom(),
+            remix_of: None,
+            eco: None,
+            public_fab: None,
+            keypair: Some(&user_kp),
+            recipient_id: None,
+            org_escrow: Some(OrgEscrowConfig {
+                org_id: Some("acme-hw"),
+                pubkey_b64: None,
+                required: true,
+            }),
+        });
+        let _ = handle.join();
+        let Err(err) = res else {
+            return Err("expected missing required escrow key to fail closed".into());
+        };
+        assert!(
+            err.to_string().contains("escrow public key"),
+            "expected actionable escrow error, got: {err}"
+        );
+        assert_eq!(
+            seen.lock().map_err(|_| "lock")?.len(),
+            2,
+            "must fail closed before POST /v1/projects or revision upload"
+        );
+
+        // B. Malformed escrow public key also fails closed before POST /v1/projects.
+        let (url2, seen2, handle2) = spawn_fixture(vec![
+            (404, "application/json", not_found.clone()),
+            (404, "application/json", not_found),
+        ])?;
+        let client2 = ProjectSyncClient::new(&url2, Secret::new("tok_bad").ok_or("tok")?)?;
+        let res2 = client2.push_revision(PushRevisionRequest {
+            project_ref: pref,
+            board: BoardSlug::main(),
+            title: "Escrow Invalid",
+            parent: None,
+            local_record: None,
+            initial_settings: None,
+            request_e2ee: true,
+            allow_browser_preview: false,
+            file_bytes: b"PK\x03\x04secret",
+            model_glb: b"glb",
+            top_png: b"top",
+            bottom_png: b"bot",
+            bom: empty_redacted_bom(),
+            remix_of: None,
+            eco: None,
+            public_fab: None,
+            keypair: Some(&user_kp),
+            recipient_id: None,
+            org_escrow: Some(OrgEscrowConfig {
+                org_id: Some("acme-hw"),
+                pubkey_b64: Some("not-valid-base64!!!"),
+                required: true,
+            }),
+        });
+        let _ = handle2.join();
+        let Err(err2) = res2 else {
+            return Err("expected invalid escrow key to fail closed".into());
+        };
+        assert!(
+            err2.to_string().contains("Invalid organization escrow"),
+            "expected actionable invalid escrow key error, got: {err2}"
+        );
+        assert_eq!(seen2.lock().map_err(|_| "lock")?.len(), 2);
         Ok(())
     }
 }
