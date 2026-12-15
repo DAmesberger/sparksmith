@@ -138,6 +138,7 @@ pub const VIEW: &[Entry] = &[
     C("view.fit", "Fit View"),
     Sep,
     C(BROWSER, "Show Browser"),
+    C(INSPECTOR, "Show Inspector"),
     C(ISSUES, "Show Issues"),
     C(ASSISTANT, "Show Assistant"),
     Sep,
@@ -211,6 +212,7 @@ pub const IN_WINDOW_FILE: &[Entry] = &[
 ];
 
 const BROWSER: &str = "view.browser";
+const INSPECTOR: &str = "view.inspector";
 const ISSUES: &str = "view.issues";
 const ASSISTANT: &str = "assistant.toggle";
 
@@ -224,6 +226,7 @@ pub struct Now<'a> {
     /// Settings › Keyboard is recording a key: every key goes to it.
     pub recording: bool,
     pub browser_shown: bool,
+    pub inspector_shown: bool,
     pub issues_shown: bool,
     pub assistant_shown: bool,
     /// Whether the command can run now (the dispatcher's availability).
@@ -346,6 +349,7 @@ fn label(now: &Now, id: &str, label: &str) -> String {
     };
     match id {
         BROWSER => toggle(now.browser_shown, "Browser"),
+        INSPECTOR => toggle(now.inspector_shown, "Inspector"),
         ISSUES => toggle(now.issues_shown, "Issues"),
         ASSISTANT => toggle(now.assistant_shown, "Assistant"),
         _ if label.is_empty() => now

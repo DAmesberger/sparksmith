@@ -17,18 +17,34 @@
 use super::PcbEditor;
 use crate::kit;
 use crate::part_chooser::{ChooserMode, ChooserPick, Evaluator, PartSource, values_form};
+use crate::refusal::{self, Origin};
 use egui::Ui;
 use sparksmith_automation::session::mechanical_parts::{
     self as parts, PartFileSource, PlacePartFileParams, SetPartFileValuesParams,
 };
 use sparksmith_core::layout::LayoutCommand;
+use sparksmith_core::library::generated::GeneratorScope;
 use sparksmith_core::library::mechanical::PadUse;
+use sparksmith_core::library::{FiducialRole, PadKind};
 use sparksmith_core::model::Layer;
 use sparksmith_core::model::PhysicalChoice;
 use sparksmith_core::{
     BoardPlace, ComponentRef, DefinitionId, Engine, Id, InstanceCommand, Operation, Point, Project,
 };
 use sparksmith_solidcraft::models::part_file::PartValues;
+
+const FIDUCIAL_REFUSAL_ID: &str = "pcb-place-fiducial";
+const FIDUCIAL_GENERATOR: &str = "fiducial";
+const FIDUCIAL_PRESET: &str = "fiducial-global-1mm";
+
+/// In-flight state for `pcb.place-fiducial` when the project library does not
+/// yet contain a global fiducial component and one must be generated off-thread.
+#[derive(Default)]
+pub(super) struct FiducialPlace {
+    pending: bool,
+    making: Option<crate::generators::Making>,
+    sent: Option<(u64, Vec<DefinitionId>)>,
+}
 
 /// The 3D part section's state: the instance it shows, the values being
 /// edited and the evaluation that lists the part's parameters.
@@ -101,7 +117,196 @@ pub fn board_part(
     Some((first.representation, chosen))
 }
 
+/// Find an existing global fiducial component in `project.library`: zero
+/// electrical terminals, and a footprint whose pads are all global fiducials.
+pub fn find_global_fiducial(project: &Project) -> Option<ComponentRef> {
+    for comp in project.library.latest_components() {
+        if !comp.definition.terminals.is_empty() {
+            continue;
+        }
+        let comp_ref = ComponentRef::new(comp.id, comp.revision);
+        let Some((_, physical)) = board_part(project, comp_ref, None) else {
+            continue;
+        };
+        let Some(binding_ref) = comp.definition.implementation(physical.binding) else {
+            continue;
+        };
+        let Some(binding) = project.library.binding(binding_ref) else {
+            continue;
+        };
+        let Some(fp_ref) = binding.definition.footprint(physical.footprint) else {
+            continue;
+        };
+        let Some(fp) = project.library.footprint(fp_ref) else {
+            continue;
+        };
+        if !fp.definition.pads.is_empty()
+            && fp.definition.pads.iter().all(|pad| {
+                pad.kind == PadKind::Fiducial
+                    && pad.fiducial_role.unwrap_or(FiducialRole::Global) == FiducialRole::Global
+            })
+        {
+            return Some(comp_ref);
+        }
+    }
+    None
+}
+
+/// Request that generates the standard 1 mm global SMT fiducial component.
+fn fiducial_make_request() -> crate::generators::MakeRequest {
+    crate::generators::MakeRequest {
+        generator: FIDUCIAL_GENERATOR.to_owned(),
+        preset: Some(FIDUCIAL_PRESET.to_owned()),
+        params: Default::default(),
+        name: Some(FIDUCIAL_PRESET.to_owned()),
+        values: Vec::new(),
+    }
+}
+
 impl PcbEditor {
+    /// Handle `pcb.place-fiducial`: reuse an existing global fiducial
+    /// component in the project library immediately, or queue off-thread
+    /// generation of `fiducial-global-1mm` on the next frame.
+    pub(super) fn request_place_fiducial(&mut self, engine: &Engine) -> Option<Operation> {
+        self.end_route();
+        if let Some(component) = find_global_fiducial(engine.project()) {
+            return self.place_fiducial_component(engine, component, false);
+        }
+        if self.fiducial_place.making.is_none() && self.fiducial_place.sent.is_none() {
+            self.fiducial_place.pending = true;
+        }
+        None
+    }
+
+    /// Build the `component.place_board_only` operation for a global fiducial
+    /// at the current view centre on the active viewing side (`Top`/`Bottom`).
+    pub(super) fn place_fiducial_component(
+        &mut self,
+        engine: &Engine,
+        component: ComponentRef,
+        created: bool,
+    ) -> Option<Operation> {
+        let project = engine.project();
+        let Some((representation, physical)) = board_part(project, component, None) else {
+            self.tool_refused =
+                Some("Can't place fiducial: fiducial component has no board footprint".to_owned());
+            return None;
+        };
+        let [bw, bh] = project.board_size_mm();
+        let centre = self.view_centre.unwrap_or([bw / 2.0, bh / 2.0]);
+        let layer = if self.from_bottom {
+            Layer::Bottom
+        } else {
+            Layer::Top
+        };
+        self.select_placed = Some(engine.revision());
+        self.place_join = created.then(|| engine.revision());
+        Some(Operation::Instance(InstanceCommand::PlaceBoardOnly {
+            component,
+            representation,
+            physical,
+            designator: None,
+            at: Some(BoardPlace {
+                position: centre.map(|v| (v * 2.0).round() / 2.0),
+                rotation_deg: 0.0,
+                layer,
+            }),
+        }))
+    }
+
+    /// Advance an in-flight `pcb.place-fiducial` generation & placement step.
+    pub(super) fn poll_fiducial_place(
+        &mut self,
+        ctx: &egui::Context,
+        engine: &Engine,
+    ) -> Option<Operation> {
+        let refusal_origin = Origin::Dialog(egui::Id::unique(FIDUCIAL_REFUSAL_ID));
+        if self.fiducial_place.pending {
+            self.fiducial_place.pending = false;
+            if let Some(component) = find_global_fiducial(engine.project()) {
+                return self.place_fiducial_component(engine, component, false);
+            }
+            match crate::generators::make(
+                ctx,
+                engine,
+                fiducial_make_request(),
+                crate::generators::Into::Part(GeneratorScope::Component),
+            ) {
+                Some(making) => {
+                    self.fiducial_place.making = Some(making);
+                }
+                None => {
+                    kit::toast::post(
+                        ctx,
+                        crate::kit::severity::Level::Warning,
+                        "Couldn't start fiducial generator",
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+        if let Some(done) = self
+            .fiducial_place
+            .making
+            .as_mut()
+            .and_then(|making| making.poll(engine))
+        {
+            self.fiducial_place.making = None;
+            match done {
+                Ok(operation) => {
+                    refusal::mark(ctx, refusal_origin);
+                    self.fiducial_place.sent = Some((
+                        engine.revision(),
+                        crate::generators::published_components(engine),
+                    ));
+                    return Some(operation);
+                }
+                Err(why) => {
+                    kit::toast::post(
+                        ctx,
+                        crate::kit::severity::Level::Warning,
+                        format!("Couldn't generate fiducial: {why}"),
+                        Vec::new(),
+                    );
+                    return None;
+                }
+            }
+        }
+        if let Some((revision, before)) = self.fiducial_place.sent.clone() {
+            if let Some(why) = refusal::claim(ctx, refusal_origin) {
+                self.fiducial_place.sent = None;
+                kit::toast::post(
+                    ctx,
+                    crate::kit::severity::Level::Warning,
+                    format!("Couldn't generate fiducial: {why}"),
+                    Vec::new(),
+                );
+            } else if !engine.still_at(revision) {
+                self.fiducial_place.sent = None;
+                let created = crate::generators::new_component(engine, &before)
+                    .or_else(|| find_global_fiducial(engine.project()));
+                if let Some(component) = created {
+                    return self.place_fiducial_component(engine, component, true);
+                }
+            }
+        }
+        None
+    }
+
+    /// Select the just-placed board part once the engine has applied its
+    /// placement, and schedule courtyard clearance nudging on the next frame.
+    pub(super) fn settle_select_placed(&mut self, engine: &Engine) {
+        if let Some(before) = self.select_placed
+            && !engine.still_at(before)
+        {
+            self.select_placed = None;
+            if let Some(last) = engine.project().instances.last() {
+                self.set_selection(Some(last.id), None, None);
+                self.clear_placed = Some((last.id, engine.revision()));
+            }
+        }
+    }
+
     /// Place component was chosen since the last call: open the Place
     /// palette over the board.
     pub fn take_place_request(&mut self) -> bool {
@@ -229,15 +434,7 @@ impl PcbEditor {
         ctx: &egui::Context,
         engine: &Engine,
     ) -> Option<Operation> {
-        if let Some(before) = self.select_placed
-            && !engine.still_at(before)
-        {
-            self.select_placed = None;
-            if let Some(last) = engine.project().instances.last() {
-                self.instance = Some(last.id);
-                self.clear_placed = Some((last.id, engine.revision()));
-            }
-        }
+        self.settle_select_placed(engine);
         let pick = self.part_chooser.show(ctx, engine)?;
         let project = engine.project();
         let [bw, bh] = project.board_size_mm();
@@ -377,5 +574,129 @@ impl PcbEditor {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fiducial_tests {
+    use super::*;
+    use sparksmith_core::layout::fiducial::placed_fiducials;
+    use std::time::{Duration, Instant};
+
+    fn apply_hosted(engine: &mut Engine, op: Operation) -> Result<(), Box<dyn std::error::Error>> {
+        let rev = engine.revision();
+        let evaluators = sparksmith_core::Evaluators {
+            footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
+            board: crate::pcb_editor::board_shape::host_evaluator(),
+        };
+        engine.apply_hosted(rev, op, evaluators)?;
+        Ok(())
+    }
+
+    #[test]
+    fn place_fiducial_generates_once_reuses_nudges_clear_and_undoes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut engine = Engine::demo()?;
+        engine.set_generators(sparksmith_automation::session::generators::fixture_runtime());
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+
+        let before_components = engine.project().library.latest_components().len();
+        let before_instances = engine.project().instances.len();
+        assert!(find_global_fiducial(engine.project()).is_none());
+
+        let mut editor = PcbEditor::default();
+        // Aim view centre directly onto an existing placement so clearance nudge triggers.
+        let occupied = engine
+            .project()
+            .placements
+            .first()
+            .ok_or("demo has a placement")?
+            .position_mm();
+        editor.view_centre = Some(occupied);
+
+        // First call: no fiducial in library -> queues generation.
+        let first_op = editor.on_tool("place-fiducial", &engine);
+        assert!(first_op.is_none(), "queues off-thread generation");
+
+        // Poll until generator produces `library.generate`, apply, then poll placement.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut generated = false;
+        let mut placed = false;
+        while Instant::now() < deadline && !placed {
+            if let Some(op) = editor.poll_fiducial_place(&ctx, &engine) {
+                let is_gen = matches!(
+                    op,
+                    Operation::Library(sparksmith_core::LibraryCommand::Generate(_))
+                );
+                apply_hosted(&mut engine, op)?;
+                if let Some(join_rev) = editor.take_place_join() {
+                    let _ = engine.join_last_step(join_rev);
+                }
+                if is_gen {
+                    generated = true;
+                } else {
+                    placed = true;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(generated, "fiducial-global-1mm should be generated");
+        assert!(placed, "fiducial should be placed on the board");
+        assert_eq!(
+            engine.project().library.latest_components().len(),
+            before_components + 1
+        );
+        assert_eq!(engine.project().instances.len(), before_instances + 1);
+
+        // Settle selection + clear_placed nudge.
+        editor.settle_select_placed(&engine);
+        let fid1 = engine
+            .project()
+            .instances
+            .last()
+            .ok_or("placed fiducial")?
+            .id;
+        assert_eq!(editor.selected_instance(), Some(fid1));
+        if let Some(move_op) = editor.clear_placed_move(&engine) {
+            apply_hosted(&mut engine, move_op)?;
+            if let Some(join_rev) = editor.take_place_join() {
+                let _ = engine.join_last_step(join_rev);
+            }
+        }
+        let placed_marks = placed_fiducials(engine.project());
+        assert_eq!(placed_marks.len(), 1);
+        assert_eq!(placed_marks[0].role, FiducialRole::Global);
+        assert_eq!(placed_marks[0].layer, Layer::Top);
+
+        // Second call: reuses the existing global fiducial immediately without
+        // creating another library component.
+        let second_op = editor
+            .on_tool("place-fiducial", &engine)
+            .ok_or("reuses existing fiducial synchronously")?;
+        apply_hosted(&mut engine, second_op)?;
+        assert_eq!(
+            engine.project().library.latest_components().len(),
+            before_components + 1,
+            "must not duplicate fiducial component"
+        );
+        assert_eq!(engine.project().instances.len(), before_instances + 2);
+
+        // Undo second placement, then undo first (generate + place + move) in one step.
+        engine.undo()?;
+        assert_eq!(engine.project().instances.len(), before_instances + 1);
+        engine.undo()?;
+        assert_eq!(
+            engine.project().instances.len(),
+            before_instances,
+            "single undo removes generated component, placement, and clearance move"
+        );
+        assert_eq!(
+            engine.project().library.latest_components().len(),
+            before_components
+        );
+        Ok(())
     }
 }

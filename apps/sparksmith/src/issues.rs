@@ -1657,6 +1657,12 @@ impl Surface {
         Some((counts, checking))
     }
 
+    /// Non-blocking live issue counts for the collapsed Inspector expand pill.
+    pub fn pill_counts(&mut self, engine: &Engine, workspace: Workspace) -> Option<IssueCounts> {
+        self.badge_counts(engine, workspace)
+            .map(|(counts, _)| counts)
+    }
+
     /// The canvas count badge, top right: the workspace's counts (with
     /// project-wide blocking errors included so it never undercounts
     /// Production), To do hidden while errors exist. A click expands or

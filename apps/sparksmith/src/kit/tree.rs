@@ -433,6 +433,26 @@ pub fn card_title(ui: &mut Ui, title: &str, summary: &str) {
     super::text::hover(response, &full, "", cut);
 }
 
+const INSPECTOR_COLLAPSIBLE_KEY: &str = "kit-inspector-collapsible";
+const INSPECTOR_COLLAPSE_CLICKED_KEY: &str = "kit-inspector-collapse-clicked";
+
+/// Enable or disable the subtle collapse button inside [`inspector_header`]
+/// for the current frame.
+pub fn set_inspector_collapsible(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique(INSPECTOR_COLLAPSIBLE_KEY), enabled);
+    });
+}
+
+/// Whether the Inspector header collapse button was clicked this frame (clears
+/// the flag on read).
+pub fn take_inspector_collapse(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| {
+        d.remove_temp::<bool>(egui::Id::unique(INSPECTOR_COLLAPSE_CLICKED_KEY))
+            .unwrap_or(false)
+    })
+}
+
 /// Inspector header: icon, the inspected object's name and a kind chip
 /// (upstream `inspector_header` and `workspace_chip`).
 pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str) {
@@ -447,6 +467,46 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str) {
     );
     super::icon(ui.painter(), icon_center, t.form_icon_size, icon, 1.0);
     let mut name_right = rect.right() - t.space_12;
+    let collapsible = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::unique(INSPECTOR_COLLAPSIBLE_KEY)))
+        .unwrap_or(false);
+    if collapsible {
+        let btn_size = t.form_close_size;
+        let btn_rect = Rect::from_center_size(
+            pos2(
+                (rect.right() - t.space_8 - btn_size / 2.0).max(rect.left()),
+                rect.center().y,
+            ),
+            vec2(btn_size, btn_size),
+        );
+        let tip = crate::keys::labelled(ui.ctx(), "Hide Inspector", "view.inspector");
+        let btn = ui
+            .interact(
+                btn_rect,
+                ui.scope_id().with("inspector_collapse"),
+                Sense::click(),
+            )
+            .on_hover_text(&tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        btn.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Hide Inspector"));
+        if btn.hovered() || btn.has_focus() {
+            ui.painter().rect_filled(btn_rect, t.radius_sm, t.hover);
+        }
+        super::icon(
+            ui.painter(),
+            btn_rect.center(),
+            t.space_14,
+            "dock_right",
+            if btn.hovered() { 1.0 } else { 0.72 },
+        );
+        if btn.clicked() {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::unique(INSPECTOR_COLLAPSE_CLICKED_KEY), true);
+            });
+        }
+        name_right = btn_rect.left() - t.space_6;
+    }
     if !kind.is_empty() && !kind.eq_ignore_ascii_case(title.trim()) {
         let galley = ui.painter().layout_no_wrap(
             kind.to_owned(),

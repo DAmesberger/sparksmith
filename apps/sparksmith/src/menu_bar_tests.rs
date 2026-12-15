@@ -16,6 +16,7 @@ fn now<'a>(
         typing,
         recording: false,
         browser_shown: true,
+        inspector_shown: true,
         issues_shown: false,
         assistant_shown: false,
         available,
@@ -87,6 +88,7 @@ fn every_item_is_a_registry_command_with_its_key() -> TestResult {
         ("workspace.schematic", Chord::cmd(K::Num2)),
         ("workspace.pcb", Chord::cmd(K::Num3)),
         ("view.browser", Chord::cmd(K::B)),
+        ("view.inspector", Chord::cmd(K::I)),
         ("view.issues", Chord::cmd(K::I).with_shift()),
         ("view.messages", Chord::cmd(K::M).with_shift()),
         ("app.palette", Chord::cmd(K::P)),
@@ -137,6 +139,7 @@ fn menus_are_grouped_like_a_mac_app() {
     assert_eq!(menu_of("file.save"), Some("File"));
     assert_eq!(menu_of("edit.undo"), Some("Edit"));
     assert_eq!(menu_of("view.browser"), Some("View"));
+    assert_eq!(menu_of("view.inspector"), Some("View"));
     assert_eq!(menu_of("app.palette"), Some("View"));
     assert_eq!(menu_of("view.messages"), Some("Window"));
     assert_eq!(menu_of("app.shortcuts"), Some("Help"));
@@ -281,7 +284,13 @@ fn keys_follow_the_keymap_and_the_context() -> TestResult {
     );
     let shown = now(&registry, &active, false, &all);
     assert_eq!(item(&shown, "view.browser")?.label, "Hide Browser");
+    assert_eq!(item(&shown, "view.inspector")?.label, "Hide Inspector");
     assert_eq!(item(&shown, "view.issues")?.label, "Show Issues");
+    let hidden = Now {
+        inspector_shown: false,
+        ..now(&registry, &active, false, &all)
+    };
+    assert_eq!(item(&hidden, "view.inspector")?.label, "Show Inspector");
     Ok(())
 }
 

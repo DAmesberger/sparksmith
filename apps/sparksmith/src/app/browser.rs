@@ -7,9 +7,15 @@ use crate::issues::{Badge, Badges};
 use crate::kit::{self, Row};
 use sparksmith_core::catalog::{MAX_QUERY, MAX_RESULTS, UpdateAvailable};
 use sparksmith_core::format::{AssemblyManifestEntry, MechanicalManifestEntry};
-use sparksmith_core::library::Definition;
+use sparksmith_core::layout::fiducial::placed_fiducials;
+use sparksmith_core::layout::signal_class::classify_all_nets;
+use sparksmith_core::library::{Definition, FiducialRole, PadKind};
+use sparksmith_core::model::board::BoardFeatureId;
 use sparksmith_core::model::sheet::SheetPath;
-use sparksmith_core::{DefinitionId, Engine, Id, Query, QueryResult, SheetId};
+use sparksmith_core::rules::signal::SignalClass;
+use sparksmith_core::{DefinitionId, Engine, Id, Layer, Query, QueryResult, SheetId};
+use sparksmith_ui::theme::Tokens;
+use sparksmith_ui::ui_kit::type_face;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One board listed in the Browser's **Boards** section.
@@ -37,7 +43,7 @@ pub struct Lit {
     pub instance: Option<Id>,
     pub placement: Option<Id>,
     pub net: Option<Id>,
-    pub track: Option<Id>,
+    pub mounting_hole: Option<BoardFeatureId>,
     pub block: Option<Id>,
     pub fill: Option<Id>,
     pub board: bool,
@@ -58,12 +64,16 @@ pub enum Pick {
     Locate(Id),
     Net(Id),
     Placement(Id),
-    Track(Id),
+    /// A parametric mounting hole on the board: locate and select it in PCB.
+    MountingHole(BoardFeatureId),
     /// A copper fill: select it in PCB.
     Fill(Id),
     /// A layout block: select it and bring it into view.
     Block(Id),
-    Board,
+    /// Open Board Settings for the active board.
+    BoardSettings,
+    /// Switch to `board_id` (if needed) and open its Board Settings.
+    OpenBoardSettings(String),
     /// A schematic sheet: show it.
     Sheet(SheetId),
     SheetOccurrence(SheetId, SheetPath),
@@ -142,6 +152,12 @@ pub fn menu_rows(ctx: &egui::Context, target: &MenuTarget) -> crate::context_men
                 Pick::SelectBoard(id.clone()),
                 true,
             )),
+            Some(Entry::act(
+                "Board settings…",
+                "settings",
+                Pick::OpenBoardSettings(id.clone()),
+                true,
+            )),
             None,
             Some(Entry::act(
                 "Rename board…",
@@ -165,7 +181,7 @@ pub fn menu_rows(ctx: &egui::Context, target: &MenuTarget) -> crate::context_men
         ],
         MenuTarget::Folder(key) => match *key {
             "boards" => vec![
-                Some(Entry::act("Add board…", "add", Pick::AddBoard, true)),
+                Some(Entry::act("Add board…", "plus", Pick::AddBoard, true)),
                 command("view.switch-board", "Switch board…"),
             ],
             "components" => vec![command("component.new", "New component…")],
@@ -183,11 +199,16 @@ pub fn menu_rows(ctx: &egui::Context, target: &MenuTarget) -> crate::context_men
                 command("schematic.label", "Label"),
             ],
             "pcb" => vec![
+                command("pcb.board-settings", "Board settings…"),
+                command("pcb.place-fiducial", "Place fiducial"),
                 command("pcb.update", "Update PCB"),
                 command("pcb.production", "Production files…"),
             ],
             "placements" => vec![command("pcb.update", "Update PCB")],
-            "tracks" => vec![command("pcb.route", "Route")],
+            "fiducials" => vec![
+                command("pcb.place-fiducial", "Place fiducial"),
+                command("pcb.place", "Place from library…"),
+            ],
             "fills" => vec![command("pcb.fill", "Fill"), command("pcb.refill", "Refill")],
             _ => Vec::new(),
         },
@@ -288,6 +309,75 @@ fn grouping(ctx: &egui::Context) -> bool {
 
 /// The Components filter text, kept in egui memory.
 const FILTER: &str = "browser-component-filter";
+
+/// The Nets filter text, kept in egui memory separately from [`FILTER`].
+const NET_FILTER: &str = "browser-net-filter";
+
+/// Canonical folder key slug, display title, and icon for each [`SignalClass`].
+fn signal_class_meta(class: SignalClass) -> (&'static str, &'static str, &'static str) {
+    match class {
+        SignalClass::PowerGround => ("power-ground", "Power & Ground", "ground"),
+        SignalClass::Rf => ("rf", "RF", "part_antenna"),
+        SignalClass::HighSpeedDiff => ("high-speed", "High-Speed & Diff Pairs", "trace"),
+        SignalClass::FastDigitalClock => ("clocks-fast", "Clocks & Fast Digital", "part_crystal"),
+        SignalClass::SensitiveAnalog => ("analog", "Sensitive Analog", "spline"),
+        SignalClass::SlowDigital => ("general", "General Signals", "line"),
+    }
+}
+
+/// Whether the active board carries any surface-mount pad on a fitted part,
+/// used to keep the `Fiducials` folder visible (`Fiducials · 0`) on SMD boards.
+fn board_has_smd_parts(project: &sparksmith_core::Project) -> bool {
+    for placement in &project.placements {
+        let Some(instance) = project.instance(placement.instance) else {
+            continue;
+        };
+        let fitted = sparksmith_core::instances::variants::fitted(project, instance);
+        if !fitted.populated() {
+            continue;
+        }
+        let Some(physical) = fitted.physical else {
+            continue;
+        };
+        if physical
+            .footprint
+            .definition
+            .pads
+            .iter()
+            .any(|pad| pad.kind == PadKind::Smd)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Subtle horizontal section divider separating Design and Library branches.
+fn section_divider(ui: &mut egui::Ui, label: &str) {
+    let t = Tokens::get();
+    ui.add_space(t.space_8);
+    let width = ui.available_width().max(0.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, t.space_16), egui::Sense::hover());
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        type_face::semibold(t.font_small),
+        t.form_dim,
+    );
+    let label_x = rect.left() + t.space_6;
+    let cy = rect.center().y;
+    ui.painter().galley(
+        egui::pos2(label_x, cy - galley.size().y * 0.5),
+        galley.clone(),
+        t.form_dim,
+    );
+    let rule_left = label_x + galley.size().x + t.space_8;
+    let rule_right = rect.right() - t.space_6;
+    if rule_right > rule_left + 4.0 {
+        ui.painter()
+            .hline(rule_left..=rule_right, cy, t.tertiary_border(t.dialog_rule));
+    }
+    ui.add_space(t.space_2);
+}
 
 /// The lineages one filter text keeps, in rank order, and how many matched
 /// in all (the list holds at most [`MAX_RESULTS`]).
@@ -772,11 +862,14 @@ pub fn show_with_workspace(
     menu: &mut crate::context_menu::State<MenuTarget>,
     workspace: Option<&WorkspaceSummary<'_>>,
 ) -> Option<Pick> {
-    show_with_workspace_and_assembly(ui, engine, lit, updates, badges, menu, workspace, None)
+    show_with_workspace_and_assembly(
+        ui, engine, lit, updates, badges, menu, workspace, None, true,
+    )
 }
 
-/// Draw the project Browser with multi-board [`WorkspaceSummary`] and optional
-/// active workspace assembly ID highlighting.
+/// Draw the project Browser with multi-board [`WorkspaceSummary`], optional
+/// active workspace assembly ID highlighting, and whether the Library branches
+/// (`Project Components` and `Library Sources`) default expanded.
 #[allow(clippy::too_many_arguments)]
 pub fn show_with_workspace_and_assembly(
     ui: &mut egui::Ui,
@@ -787,6 +880,7 @@ pub fn show_with_workspace_and_assembly(
     menu: &mut crate::context_menu::State<MenuTarget>,
     workspace: Option<&WorkspaceSummary<'_>>,
     active_assembly_id: Option<&str>,
+    default_library_open: bool,
 ) -> Option<Pick> {
     // Up and Down step through the rows after one was clicked (S1-04).
     kit::TreeNav::begin(ui.ctx(), egui::Id::unique("project-browser-tree"));
@@ -799,6 +893,7 @@ pub fn show_with_workspace_and_assembly(
         menu,
         workspace,
         active_assembly_id,
+        default_library_open,
     );
     kit::TreeNav::end(ui.ctx());
     // The open row menu; a row gone from the project closes it.
@@ -833,6 +928,7 @@ fn tree(
     menu: &mut crate::context_menu::State<MenuTarget>,
     workspace: Option<&WorkspaceSummary<'_>>,
     active_assembly_id: Option<&str>,
+    default_library_open: bool,
 ) -> Option<Pick> {
     let project = engine.project();
     let mut pick = None;
@@ -842,154 +938,162 @@ fn tree(
         return pick;
     }
     ui.spacing_mut().item_spacing.y = 0.0;
-    if !folder(ui, menu, "project", 0, &project.name, "", false, true) {
-        return pick;
-    }
-
-    if let Some(ws) = workspace
-        && !ws.boards.is_empty()
-    {
-        let multi = ws.boards.len() > 1;
-        // Auto-expand Boards once a project becomes multi-board, while keeping
-        // single-board projects collapsed and unobtrusive by default.
-        let seen_multi_key = egui::Id::unique("browser-boards-seen-multi");
-        let was_multi = ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(seen_multi_key))
-            .unwrap_or(false);
-        if multi && !was_multi {
-            set_open(ui, "boards", true);
-        }
-        ui.ctx().data_mut(|d| d.insert_temp(seen_multi_key, multi));
-
-        let active_name = ws
-            .boards
-            .iter()
-            .find(|b| b.active)
-            .map(|b| b.name.as_str())
-            .unwrap_or("");
-        let boards_count = if multi {
-            format!("{} · {active_name}", ws.boards.len())
-        } else {
-            ws.boards.len().to_string()
-        };
-        if folder(ui, menu, "boards", 1, "Boards", &boards_count, multi, multi) {
-            let can_remove = ws.boards.len() > 1;
-            for board in ws.boards {
-                let secondary = if board.dirty {
-                    format!("{} · unsaved", board.size_label)
-                } else {
-                    board.size_label.clone()
-                };
-                let tip = if board.active {
-                    format!("Active board ({})", board.id)
-                } else {
-                    format!("Switch to board {} ({})", board.name, board.id)
-                };
-                let response = kit::tree_row(
+    if folder(ui, menu, "project", 0, &project.name, "", false, true) {
+        if let Some(ws) = workspace
+            && !ws.boards.is_empty()
+        {
+            let boards_count = ws.boards.len().to_string();
+            let boards_branch = lit.instance.is_some()
+                || lit.net.is_some()
+                || lit.board
+                || lit.placement.is_some()
+                || lit.mounting_hole.is_some()
+                || lit.block.is_some()
+                || lit.fill.is_some();
+            if folder(
+                ui,
+                menu,
+                "boards",
+                1,
+                "Boards",
+                &boards_count,
+                boards_branch,
+                true,
+            ) {
+                let can_remove = ws.boards.len() > 1;
+                for board in ws.boards {
+                    let secondary = if board.dirty {
+                        format!("{} · unsaved", board.size_label)
+                    } else {
+                        board.size_label.clone()
+                    };
+                    let tip = if board.active {
+                        format!("Active board ({})", board.id)
+                    } else {
+                        format!("Switch to board {} ({})", board.name, board.id)
+                    };
+                    let fold_key = format!("board/{}", board.id);
+                    let open = board.active && folded(ui, &fold_key, true);
+                    let response = kit::tree_row(
+                        ui,
+                        egui::Id::unique(("browser-workspace-board", &board.id)),
+                        &Row {
+                            depth: 2,
+                            fold: Some(open),
+                            icon: "plane",
+                            label: &board.name,
+                            secondary: &secondary,
+                            selected: board.active,
+                            modified: board.dirty,
+                            tip: &tip,
+                            ..Default::default()
+                        },
+                    );
+                    if let Some(at) = response.menu {
+                        menu.open(
+                            at,
+                            MenuTarget::Board {
+                                id: board.id.clone(),
+                                can_remove,
+                            },
+                        );
+                    }
+                    if board.active {
+                        if response.fold || response.clicked {
+                            set_open(ui, &fold_key, !open);
+                        }
+                        if folded(ui, &fold_key, true) {
+                            board_contents(ui, engine, lit, updates, badges, menu, 3, &mut pick);
+                        }
+                    } else if response.clicked || response.fold {
+                        set_open(ui, &fold_key, true);
+                        pick = Some(Pick::SelectBoard(board.id.clone()));
+                    }
+                }
+                if kit::tree_row(
                     ui,
-                    egui::Id::unique(("browser-workspace-board", &board.id)),
+                    egui::Id::unique("browser-add-board"),
                     &Row {
                         depth: 2,
-                        icon: "plane",
-                        label: &board.name,
-                        secondary: &secondary,
-                        selected: board.active,
-                        tip: &tip,
+                        icon: "plus",
+                        label: "+ Add Board…",
+                        tip: "Add another PCB board to this project",
                         ..Default::default()
                     },
-                );
-                if response.clicked {
-                    pick = Some(Pick::SelectBoard(board.id.clone()));
+                )
+                .clicked
+                {
+                    pick = Some(Pick::AddBoard);
                 }
-                if let Some(at) = response.menu {
-                    menu.open(
-                        at,
-                        MenuTarget::Board {
-                            id: board.id.clone(),
-                            can_remove,
+            }
+
+            if !ws.assemblies.is_empty()
+                && folder(
+                    ui,
+                    menu,
+                    "assemblies",
+                    1,
+                    "Assemblies",
+                    &ws.assemblies.len().to_string(),
+                    active_assembly_id.is_some(),
+                    true,
+                )
+            {
+                for asm in ws.assemblies {
+                    let selected = active_assembly_id == Some(asm.id.as_str());
+                    let resp = kit::tree_row(
+                        ui,
+                        egui::Id::unique(("browser-assembly", &asm.id)),
+                        &Row {
+                            depth: 2,
+                            icon: "component",
+                            label: &asm.name,
+                            secondary: &asm.id,
+                            selected,
+                            tip: &asm.path,
+                            ..Default::default()
+                        },
+                    );
+                    if resp.clicked {
+                        pick = Some(Pick::OpenAssembly(asm.id.clone()));
+                    }
+                }
+            }
+
+            if !ws.mechanical.is_empty()
+                && folder(
+                    ui,
+                    menu,
+                    "mechanical",
+                    1,
+                    "Mechanical",
+                    &ws.mechanical.len().to_string(),
+                    false,
+                    false,
+                )
+            {
+                for mech in ws.mechanical {
+                    let _ = kit::tree_row(
+                        ui,
+                        egui::Id::unique(("browser-mechanical", &mech.id)),
+                        &Row {
+                            depth: 2,
+                            icon: "plane",
+                            label: &mech.id,
+                            secondary: &mech.path,
+                            tip: &mech.path,
+                            ..Default::default()
                         },
                     );
                 }
             }
-            if kit::tree_row(
-                ui,
-                egui::Id::unique("browser-add-board"),
-                &Row {
-                    depth: 2,
-                    icon: "add",
-                    label: "+ Add Board…",
-                    tip: "Add another PCB board to this project",
-                    ..Default::default()
-                },
-            )
-            .clicked
-            {
-                pick = Some(Pick::AddBoard);
-            }
-        }
-
-        if !ws.assemblies.is_empty()
-            && folder(
-                ui,
-                menu,
-                "assemblies",
-                1,
-                "Assemblies",
-                &ws.assemblies.len().to_string(),
-                false,
-                true,
-            )
-        {
-            for asm in ws.assemblies {
-                let selected = active_assembly_id == Some(asm.id.as_str());
-                let resp = kit::tree_row(
-                    ui,
-                    egui::Id::unique(("browser-assembly", &asm.id)),
-                    &Row {
-                        depth: 2,
-                        icon: "component",
-                        label: &asm.name,
-                        secondary: &asm.id,
-                        selected,
-                        tip: &asm.path,
-                        ..Default::default()
-                    },
-                );
-                if resp.clicked {
-                    pick = Some(Pick::OpenAssembly(asm.id.clone()));
-                }
-            }
-        }
-
-        if !ws.mechanical.is_empty()
-            && folder(
-                ui,
-                menu,
-                "mechanical",
-                1,
-                "Mechanical",
-                &ws.mechanical.len().to_string(),
-                false,
-                false,
-            )
-        {
-            for mech in ws.mechanical {
-                let _ = kit::tree_row(
-                    ui,
-                    egui::Id::unique(("browser-mechanical", &mech.id)),
-                    &Row {
-                        depth: 2,
-                        icon: "plane",
-                        label: &mech.id,
-                        secondary: &mech.path,
-                        tip: &mech.path,
-                        ..Default::default()
-                    },
-                );
-            }
+        } else {
+            board_contents(ui, engine, lit, updates, badges, menu, 1, &mut pick);
         }
     }
+
+    // Visual LIBRARY section below the Design tree.
+    section_divider(ui, "LIBRARY");
 
     let all = components(engine);
     let mut filter = ui
@@ -1020,11 +1124,11 @@ fn tree(
     let (open, at) = folder_row(
         ui,
         "components",
-        1,
-        "Components",
+        0,
+        "Project Components",
         &count,
         lit.component.is_some(),
-        true,
+        default_library_open || lit.component.is_some(),
     );
     if let Some(at) = at {
         menu.open(at, MenuTarget::Folder("components"));
@@ -1085,7 +1189,7 @@ fn tree(
                     ui,
                     &standards.categories.categories,
                     "",
-                    2,
+                    1,
                     &components,
                     filter,
                     &rows,
@@ -1094,32 +1198,51 @@ fn tree(
             }
             None => {
                 for component in components {
-                    component_row(ui, &rows, component, 2, &mut out);
+                    component_row(ui, &rows, component, 1, &mut out);
                 }
             }
         }
         pick = out.pick.or(pick);
     }
 
-    let schematic_lit = lit.instance.is_some() || lit.net.is_some();
+    pick
+}
+
+/// The active board's Design branches: `Schematic`, shared categorized `Nets`,
+/// and `PCB` (`Board Settings…`, `Placements`, `Fiducials`, `Mounting Holes`,
+/// `Blocks`, `Fills`).
+#[allow(clippy::too_many_arguments)]
+fn board_contents(
+    ui: &mut egui::Ui,
+    engine: &Engine,
+    lit: Lit,
+    updates: &[UpdateAvailable],
+    badges: &Badges,
+    menu: &mut crate::context_menu::State<MenuTarget>,
+    base_depth: usize,
+    pick: &mut Option<Pick>,
+) {
+    let project = engine.project();
+
+    // 1. Schematic (Sheets + Instances)
     if folder(
         ui,
         menu,
         "schematic",
-        1,
+        base_depth,
         "Schematic",
         "",
-        schematic_lit,
+        lit.instance.is_some(),
         true,
     ) {
-        if let Some(sheet) = sheets(ui, engine, lit, menu) {
-            pick = Some(sheet);
+        if let Some(sheet) = sheets(ui, engine, lit, menu, base_depth + 1) {
+            *pick = Some(sheet);
         }
         if folder(
             ui,
             menu,
             "instances",
-            2,
+            base_depth + 1,
             "Instances",
             &project.instances.len().to_string(),
             lit.instance.is_some(),
@@ -1149,7 +1272,7 @@ fn tree(
                     ui,
                     egui::Id::unique(("browser-instance", instance.id)),
                     &Row {
-                        depth: 3,
+                        depth: base_depth + 2,
                         icon: if stale.is_some() {
                             "update"
                         } else {
@@ -1164,69 +1287,43 @@ fn tree(
                     },
                 );
                 if response.clicked {
-                    pick = Some(Pick::Instance(instance.id));
+                    *pick = Some(Pick::Instance(instance.id));
                 }
                 if let Some(at) = response.menu {
                     menu.open(at, MenuTarget::Instance(instance.id, instance.component.id));
                 }
             }
         }
-        if folder(
-            ui,
-            menu,
-            "nets",
-            2,
-            "Nets",
-            &nets_count(&project.nets),
-            lit.net.is_some(),
-            false,
-        ) {
-            // Connected nets first, single-pin nets last, each in file order.
-            let mut nets: Vec<_> = project.nets.iter().collect();
-            nets.sort_by_key(|n| n.terminals.len() < 2);
-            for net in nets {
-                let members = match net.terminals.len() {
-                    1 => "1 pin".to_owned(),
-                    n => format!("{n} pins"),
-                };
-                let (issue, tip) = issue_mark(badges.nets.get(&net.id), "");
-                let response = kit::tree_row(
-                    ui,
-                    egui::Id::unique(("browser-net", net.id)),
-                    &Row {
-                        depth: 3,
-                        icon: "line",
-                        label: &net.name,
-                        secondary: &members,
-                        selected: lit.net == Some(net.id),
-                        issue,
-                        tip: &tip,
-                        ..Default::default()
-                    },
-                );
-                if response.clicked {
-                    pick = Some(Pick::Net(net.id));
-                }
-            }
-        }
     }
 
+    // 2. Shared Categorized & Searchable Nets (sibling of Schematic and PCB)
+    nets_section(ui, project, lit, badges, menu, base_depth, pick);
+
+    // 3. PCB (Board Settings…, Placements, Fiducials, Mounting Holes, Blocks, Fills)
     let pcb_lit = lit.board
-        || lit.track.is_some()
         || lit.placement.is_some()
+        || lit.mounting_hole.is_some()
         || lit.block.is_some()
         || lit.fill.is_some();
-    if folder(ui, menu, "pcb", 1, "PCB", "", pcb_lit, true) {
+    if folder(ui, menu, "pcb", base_depth, "PCB", "", pcb_lit, true) {
         let [bw, bh] = project.board_size_mm();
-        let size = format!("{} × {} mm", kit::number_text(bw), kit::number_text(bh));
-        let (issue, tip) = issue_mark(badges.board.as_ref(), "");
+        let layers = project.stackup.layers().len();
+        let size = format!(
+            "{} × {} mm · {layers}L",
+            kit::number_text(bw),
+            kit::number_text(bh)
+        );
+        let (issue, tip) = issue_mark(
+            badges.board.as_ref(),
+            "Open board settings (stackup, finish, rules, net classes, variants)",
+        );
         if kit::tree_row(
             ui,
-            egui::Id::unique("browser-board"),
+            egui::Id::unique("browser-board-settings"),
             &Row {
-                depth: 2,
-                icon: "plane",
-                label: "Board",
+                depth: base_depth + 1,
+                icon: "settings",
+                label: "Board Settings",
                 secondary: &size,
                 selected: lit.board,
                 issue,
@@ -1236,25 +1333,54 @@ fn tree(
         )
         .clicked
         {
-            pick = Some(Pick::Board);
+            *pick = Some(Pick::BoardSettings);
         }
+
+        // Partition fiducial instances via the engine's Single Source of Truth.
+        let mut fiducial_info: BTreeMap<Id, (FiducialRole, bool, bool)> = BTreeMap::new();
+        for mark in placed_fiducials(project) {
+            let entry = fiducial_info
+                .entry(mark.instance)
+                .or_insert((mark.role, false, false));
+            if mark.role == FiducialRole::Global {
+                entry.0 = FiducialRole::Global;
+            }
+            match mark.layer {
+                Layer::Top => entry.1 = true,
+                Layer::Bottom => entry.2 = true,
+            }
+        }
+        let regular_placements: Vec<_> = project
+            .placements
+            .iter()
+            .filter(|p| !fiducial_info.contains_key(&p.instance))
+            .collect();
+        let fiducial_placements: Vec<_> = project
+            .placements
+            .iter()
+            .filter(|p| fiducial_info.contains_key(&p.instance))
+            .collect();
+
+        let regular_lit = lit
+            .placement
+            .is_some_and(|id| !fiducial_info.contains_key(&id));
         if folder(
             ui,
             menu,
             "placements",
-            2,
+            base_depth + 1,
             "Placements",
-            &project.placements.len().to_string(),
-            lit.placement.is_some(),
-            lit.placement.is_some(),
+            &regular_placements.len().to_string(),
+            regular_lit,
+            regular_lit,
         ) {
-            for placement in &project.placements {
+            for placement in regular_placements {
                 let label = project
                     .instance(placement.instance)
                     .map_or("Component", |i| i.designator.as_str());
                 let side = match placement.layer {
-                    sparksmith_core::Layer::Top => "Top",
-                    sparksmith_core::Layer::Bottom => "Bottom",
+                    Layer::Top => "Top",
+                    Layer::Bottom => "Bottom",
                 };
                 let (issue, tip) = issue_mark(
                     badges.placements.get(&placement.instance),
@@ -1264,7 +1390,7 @@ fn tree(
                     ui,
                     egui::Id::unique(("browser-placement", placement.instance)),
                     &Row {
-                        depth: 3,
+                        depth: base_depth + 2,
                         icon: "component",
                         label,
                         secondary: side,
@@ -1277,17 +1403,125 @@ fn tree(
                 )
                 .clicked
                 {
-                    pick = Some(Pick::Placement(placement.instance));
+                    *pick = Some(Pick::Placement(placement.instance));
                 }
             }
         }
+
+        // Dedicated Fiducials folder whenever placed fiducials exist OR the
+        // board carries any fitted SMD pads (so `Fiducials · 0` is visible on
+        // SMD boards with its right-click `Place fiducial` menu).
+        let show_fiducials = !fiducial_placements.is_empty() || board_has_smd_parts(project);
+        let fiducials_lit = lit
+            .placement
+            .is_some_and(|id| fiducial_info.contains_key(&id));
+        if show_fiducials
+            && folder(
+                ui,
+                menu,
+                "fiducials",
+                base_depth + 1,
+                "Fiducials",
+                &fiducial_placements.len().to_string(),
+                fiducials_lit,
+                fiducials_lit,
+            )
+        {
+            for placement in fiducial_placements {
+                let label = project
+                    .instance(placement.instance)
+                    .map_or("FID", |i| i.designator.as_str());
+                let (role, has_top, has_bottom) =
+                    fiducial_info.get(&placement.instance).copied().unwrap_or((
+                        FiducialRole::Global,
+                        placement.layer == Layer::Top,
+                        placement.layer == Layer::Bottom,
+                    ));
+                let role_str = match role {
+                    FiducialRole::Global => "Global",
+                    FiducialRole::Local => "Local",
+                };
+                let side_str = match (has_top, has_bottom) {
+                    (true, true) => "Both",
+                    (true, false) => "Top",
+                    (false, true) => "Bottom",
+                    (false, false) => match placement.layer {
+                        Layer::Top => "Top",
+                        Layer::Bottom => "Bottom",
+                    },
+                };
+                let secondary = format!("{role_str} · {side_str}");
+                let (issue, tip) = issue_mark(
+                    badges.placements.get(&placement.instance),
+                    if placement.locked { "Locked" } else { "" },
+                );
+                if kit::tree_row(
+                    ui,
+                    egui::Id::unique(("browser-fiducial", placement.instance)),
+                    &Row {
+                        depth: base_depth + 2,
+                        icon: "part_fiducial",
+                        label,
+                        secondary: &secondary,
+                        selected: lit.placement == Some(placement.instance),
+                        dim: placement.locked,
+                        issue,
+                        tip: &tip,
+                        ..Default::default()
+                    },
+                )
+                .clicked
+                {
+                    *pick = Some(Pick::Placement(placement.instance));
+                }
+            }
+        }
+
+        // Dedicated Mounting Holes folder (hidden when board has no parametric holes).
+        let holes = &project.board().holes;
+        if !holes.is_empty()
+            && folder(
+                ui,
+                menu,
+                "mounting-holes",
+                base_depth + 1,
+                "Mounting Holes",
+                &holes.len().to_string(),
+                lit.mounting_hole.is_some(),
+                lit.mounting_hole.is_some(),
+            )
+        {
+            for (index, hole) in holes.iter().enumerate() {
+                let label = format!("Hole {}", index + 1);
+                let kind = if hole.plated { "PTH" } else { "NPTH" };
+                let secondary = format!("Ø{} mm · {kind}", kit::number_text(hole.drill_mm()));
+                if kit::tree_row(
+                    ui,
+                    egui::Id::unique(("browser-mounting-hole", hole.id.0)),
+                    &Row {
+                        depth: base_depth + 2,
+                        icon: "hole",
+                        label: &label,
+                        secondary: &secondary,
+                        selected: lit.mounting_hole == Some(hole.id),
+                        tip: "Select and frame mounting hole",
+                        ..Default::default()
+                    },
+                )
+                .clicked
+                {
+                    *pick = Some(Pick::MountingHole(hole.id));
+                }
+            }
+        }
+
         // Only a design with blocks has the folder.
         if !project.blocks.is_empty()
             && folder(
                 ui,
                 menu,
                 "blocks",
-                2,
+                base_depth + 1,
                 "Blocks",
                 &project.blocks.len().to_string(),
                 lit.block.is_some(),
@@ -1303,7 +1537,7 @@ fn tree(
                     ui,
                     egui::Id::unique(("browser-block", block.id)),
                     &Row {
-                        depth: 3,
+                        depth: base_depth + 2,
                         icon: "select",
                         label: &block.name,
                         secondary: &parts,
@@ -1315,51 +1549,18 @@ fn tree(
                 )
                 .clicked
                 {
-                    pick = Some(Pick::Block(block.id));
+                    *pick = Some(Pick::Block(block.id));
                 }
             }
         }
-        if folder(
-            ui,
-            menu,
-            "tracks",
-            2,
-            "Tracks",
-            &project.tracks.len().to_string(),
-            lit.track.is_some(),
-            lit.track.is_some(),
-        ) {
-            for track in &project.tracks {
-                let label = format!("Track {}", track.id);
-                let (issue, tip) = issue_mark(badges.tracks.get(&track.id), "");
-                if kit::tree_row(
-                    ui,
-                    egui::Id::unique(("browser-track", track.id)),
-                    &Row {
-                        depth: 3,
-                        icon: "line",
-                        label: &label,
-                        secondary: project.net_name(track.net),
-                        selected: lit.track == Some(track.id),
-                        issue,
-                        tip: &tip,
-                        ..Default::default()
-                    },
-                )
-                .clicked
-                {
-                    pick = Some(Pick::Track(track.id));
-                }
-            }
-        }
-        // Beta.2 QA (shard 4): fills were not listed. Only a design with
-        // fills has the folder.
+
+        // Only a design with fills has the folder.
         if !project.fills.is_empty()
             && folder(
                 ui,
                 menu,
                 "fills",
-                2,
+                base_depth + 1,
                 "Fills",
                 &project.fills.len().to_string(),
                 lit.fill.is_some(),
@@ -1378,7 +1579,7 @@ fn tree(
                     ui,
                     egui::Id::unique(("browser-fill", fill.id)),
                     &Row {
-                        depth: 3,
+                        depth: base_depth + 2,
                         icon: "plane",
                         label: &label,
                         secondary: &secondary,
@@ -1390,12 +1591,173 @@ fn tree(
                 )
                 .clicked
                 {
-                    pick = Some(Pick::Fill(fill.id));
+                    *pick = Some(Pick::Fill(fill.id));
                 }
             }
         }
     }
-    pick
+}
+
+/// Shared categorized & searchable `Nets` folder directly under the active
+/// board, grouped strictly by [`classify_all_nets`].
+fn nets_section(
+    ui: &mut egui::Ui,
+    project: &sparksmith_core::Project,
+    lit: Lit,
+    badges: &Badges,
+    menu: &mut crate::context_menu::State<MenuTarget>,
+    base_depth: usize,
+    pick: &mut Option<Pick>,
+) {
+    let mut net_filter = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(egui::Id::unique(NET_FILTER)))
+        .unwrap_or_default();
+    let query = net_filter.trim().to_lowercase();
+    let filtering = !query.is_empty();
+
+    let classes = classify_all_nets(project);
+    let mut by_class: BTreeMap<SignalClass, Vec<&sparksmith_core::Net>> = BTreeMap::new();
+    let mut shown_total = 0usize;
+    for net in &project.nets {
+        let class = classes
+            .get(&net.id)
+            .copied()
+            .unwrap_or(SignalClass::SlowDigital);
+        let (_, cat_title, _) = signal_class_meta(class);
+        let net_class_name = project
+            .rules
+            .class_of(net.id, &net.name)
+            .and_then(|cid| project.rules.class(cid))
+            .map(|c| c.name.as_str());
+        let matches = !filtering
+            || net.name.to_lowercase().contains(&query)
+            || net_class_name.is_some_and(|n| n.to_lowercase().contains(&query))
+            || cat_title.to_lowercase().contains(&query);
+        if matches {
+            by_class.entry(class).or_default().push(net);
+            shown_total += 1;
+        }
+    }
+
+    let count = if filtering {
+        format!("{shown_total} of {}", project.nets.len())
+    } else {
+        nets_count(&project.nets)
+    };
+    if !folder(
+        ui,
+        menu,
+        "nets",
+        base_depth,
+        "Nets",
+        &count,
+        lit.net.is_some(),
+        lit.net.is_some() || filtering,
+    ) {
+        return;
+    }
+
+    ui.add_space(2.0);
+    let field = kit::filter_field(
+        ui,
+        egui::Id::unique((NET_FILTER, "field")),
+        &mut net_filter,
+        "Filter nets: GND, USB, SPI…",
+        false,
+        MAX_QUERY,
+    );
+    if field.changed {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::unique(NET_FILTER), net_filter.clone()));
+    }
+    ui.add_space(2.0);
+
+    if filtering && shown_total == 0 {
+        kit::search_message(ui, "No nets match.", false);
+        return;
+    }
+
+    for class in SignalClass::ALL {
+        let Some(mut nets) = by_class.remove(&class) else {
+            continue;
+        };
+        if nets.is_empty() {
+            continue;
+        }
+        // Connected nets first, single-pin nets last, preserving file order in each bucket.
+        nets.sort_by_key(|n| n.terminals.len() < 2);
+        let (slug, title, icon) = signal_class_meta(class);
+        let cat_branch = lit.net.is_some_and(|id| nets.iter().any(|n| n.id == id));
+        let cat_key = format!("nets/{slug}");
+        let filtered_id = filtering
+            .then(|| egui::Id::unique(("browser-net-category-filtered", query.as_str(), slug)));
+        let open = match filtered_id {
+            Some(id) => ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(true),
+            None => folded(ui, &cat_key, cat_branch),
+        };
+        let cat_resp = kit::tree_row(
+            ui,
+            egui::Id::unique(("browser-net-category", slug)),
+            &Row {
+                depth: base_depth + 1,
+                fold: Some(open),
+                icon,
+                label: title,
+                secondary: &nets.len().to_string(),
+                branch: cat_branch,
+                ..Default::default()
+            },
+        );
+        let cat_open = if cat_resp.fold || cat_resp.clicked {
+            let next = !open;
+            match filtered_id {
+                Some(id) => ui.ctx().data_mut(|d| {
+                    d.insert_temp(id, next);
+                }),
+                None => set_open(ui, &cat_key, next),
+            }
+            next
+        } else {
+            open
+        };
+        if !cat_open {
+            continue;
+        }
+        for net in nets {
+            let members = match net.terminals.len() {
+                1 => "1 pin".to_owned(),
+                n => format!("{n} pins"),
+            };
+            let net_class_name = project
+                .rules
+                .class_of(net.id, &net.name)
+                .and_then(|cid| project.rules.class(cid))
+                .map(|c| c.name.as_str());
+            let secondary = match net_class_name {
+                Some(cls) => format!("{cls} · {members}"),
+                None => members,
+            };
+            let (issue, tip) = issue_mark(badges.nets.get(&net.id), "");
+            let response = kit::tree_row(
+                ui,
+                egui::Id::unique(("browser-net", net.id)),
+                &Row {
+                    depth: base_depth + 2,
+                    icon: "line",
+                    label: &net.name,
+                    secondary: &secondary,
+                    selected: lit.net == Some(net.id),
+                    issue,
+                    tip: &tip,
+                    ..Default::default()
+                },
+            );
+            if response.clicked {
+                *pick = Some(Pick::Net(net.id));
+            }
+        }
+    }
 }
 
 /// A library-sources row the user picked: both open the sources card.
@@ -1405,12 +1767,23 @@ pub enum SourcePick {
     Manage,
 }
 
-/// The Library sources branch under the project (S3): every configured
-/// folder, a disabled one dimmed with its reason instead of left out, and
-/// a row to manage them.
+/// The Library Sources branch under the `LIBRARY` divider (S3): every
+/// configured folder, a disabled one dimmed with its reason instead of left
+/// out, and a row to manage them.
+#[cfg(test)]
 pub fn show_sources(
     ui: &mut egui::Ui,
     sources: &[crate::library_sources::SourceView],
+) -> Option<SourcePick> {
+    show_sources_with_default(ui, sources, true)
+}
+
+/// [`show_sources`] with explicit default expansion (`true` in Component
+/// workspace, `false` in Schematic/PCB).
+pub fn show_sources_with_default(
+    ui: &mut egui::Ui,
+    sources: &[crate::library_sources::SourceView],
+    default_open: bool,
 ) -> Option<SourcePick> {
     let mut pick = None;
     // The catalog lists the sources with their items in the Component
@@ -1429,10 +1802,10 @@ pub fn show_sources(
         ui,
         "library-sources",
         0,
-        "Library sources",
+        "Library Sources",
         &count,
         false,
-        true,
+        default_open,
     ) {
         return pick;
     }
@@ -1490,6 +1863,7 @@ fn sheets(
     engine: &Engine,
     lit: Lit,
     menu: &mut crate::context_menu::State<MenuTarget>,
+    depth: usize,
 ) -> Option<Pick> {
     let project = engine.project();
     let rows = project.sheet_pages();
@@ -1497,7 +1871,7 @@ fn sheets(
         ui,
         menu,
         "sheets",
-        2,
+        depth,
         "Sheets",
         &rows.len().to_string(),
         false,
@@ -1528,7 +1902,7 @@ fn sheets(
             ui,
             egui::Id::unique(("browser-sheet", sheet.id, path)),
             &Row {
-                depth: 3 + path.map_or(0, |p| p.symbols.len().min(8)),
+                depth: depth + 1 + path.map_or(0, |p| p.symbols.len().min(8)),
                 icon: "sketch",
                 label: &name,
                 secondary: &secondary,
@@ -1705,7 +2079,7 @@ mod tests {
         });
         let shown = labels(&output);
         for text in [
-            "Library sources",
+            "Library Sources",
             "0 of 4",
             "Team parts",
             "loading…",
@@ -1870,7 +2244,7 @@ mod tests {
             "nets",
             "pcb",
             "placements",
-            "tracks",
+            "fiducials",
         ] {
             let rows = menu_rows(&ctx, &MenuTarget::Folder(key));
             assert!(!rows.is_empty(), "{key}");
@@ -1924,10 +2298,14 @@ mod tests {
         assert!(!single.is_empty() && !connected.is_empty(), "{nets:?}");
         let ctx = egui::Context::default();
         sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
-        ctx.data_mut(|d| d.insert_persisted(egui::Id::unique(("browser-open", "nets")), true));
+        ctx.data_mut(|d| {
+            d.insert_persisted(egui::Id::unique(("browser-open", "nets")), true);
+            d.insert_persisted(egui::Id::unique(("browser-open", "nets/general")), true);
+        });
         let shown = frame(&ctx, &engine, vec![]);
         let count = format!("{} · {} single-pin", nets.len(), single.len());
         assert!(shown.contains(&count), "{count}: {shown:?}");
+        assert!(shown.iter().any(|t| t == "General Signals"), "{shown:?}");
         let at = shown.iter().position(|t| t == "Nets").ok_or("no Nets")?;
         let listed: Vec<&str> = shown
             .iter()
@@ -1996,7 +2374,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_boards_unobtrusive_on_single_and_expanded_on_multi_with_assemblies()
+    fn browser_nests_active_board_inline_and_shows_assemblies_and_mechanical()
     -> Result<(), Box<dyn std::error::Error>> {
         let engine = Engine::demo()?;
         let single_rows = vec![BoardRowInfo {
@@ -2004,7 +2382,7 @@ mod tests {
             name: "Main".into(),
             active: true,
             dirty: false,
-            size_label: "60 × 40 mm".into(),
+            size_label: "60 × 40 mm · 2L".into(),
         }];
         let single_ws = WorkspaceSummary {
             boards: &single_rows,
@@ -2012,6 +2390,7 @@ mod tests {
             mechanical: &[],
         };
         let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
         let out_single = crate::test_frame::run(
             &ctx,
             egui::RawInput {
@@ -2038,24 +2417,32 @@ mod tests {
         );
         let single_text = labels(&out_single);
         assert!(single_text.iter().any(|l| l == "Boards"));
-        // Collapsed by default on 1-board projects so `+ Add Board…` stays unobtrusive.
-        assert!(!single_text.iter().any(|l| l == "+ Add Board…"));
+        assert!(single_text.iter().any(|l| l == "Main"));
+        assert!(single_text.iter().any(|l| l == "Schematic"));
+        assert!(single_text.iter().any(|l| l == "Nets"));
+        assert!(single_text.iter().any(|l| l == "PCB"));
+        assert!(single_text.iter().any(|l| l == "Board Settings"));
+        assert!(single_text.iter().any(|l| l == "+ Add Board…"));
+        assert!(single_text.iter().any(|l| l == "LIBRARY"));
+        assert!(single_text.iter().any(|l| l == "Project Components"));
+        assert!(!single_text.iter().any(|l| l == "Tracks"));
 
-        // Multi-board project auto-expands Boards and renders Assemblies & Mechanical.
+        // Multi-board project expands active board inline, keeps inactive board
+        // collapsed, and renders Assemblies & Mechanical alongside Boards.
         let multi_rows = vec![
             BoardRowInfo {
                 id: "main".into(),
                 name: "Main".into(),
                 active: true,
                 dirty: true,
-                size_label: "60 × 40 mm".into(),
+                size_label: "60 × 40 mm · 4L".into(),
             },
             BoardRowInfo {
                 id: "sensor".into(),
                 name: "Sensor".into(),
                 active: false,
                 dirty: false,
-                size_label: "30 × 20 mm".into(),
+                size_label: "30 × 20 mm · 2L".into(),
             },
         ];
         let assemblies = vec![AssemblyManifestEntry {
@@ -2097,15 +2484,28 @@ mod tests {
             },
         );
         let multi_text = labels(&out_multi);
-        assert!(multi_text.iter().any(|l| l == "Boards"));
-        assert!(multi_text.iter().any(|l| l == "Main"));
-        assert!(multi_text.iter().any(|l| l == "Sensor"));
+        let main_idx = multi_text
+            .iter()
+            .position(|l| l == "Main")
+            .ok_or("Main row")?;
+        let pcb_idx = multi_text
+            .iter()
+            .position(|l| l == "PCB")
+            .ok_or("PCB row")?;
+        let sensor_idx = multi_text
+            .iter()
+            .position(|l| l == "Sensor")
+            .ok_or("Sensor row")?;
+        assert!(
+            main_idx < pcb_idx && pcb_idx < sensor_idx,
+            "active board expands inline before inactive board: {multi_text:?}"
+        );
         assert!(multi_text.iter().any(|l| l == "+ Add Board…"));
         assert!(multi_text.iter().any(|l| l == "Assemblies"));
         assert!(multi_text.iter().any(|l| l == "System Assembly"));
         assert!(multi_text.iter().any(|l| l == "Mechanical"));
 
-        // Board right-click menu offers Switch, Rename, Duplicate, and Remove.
+        // Board right-click menu offers Switch, Board settings…, Rename, Duplicate, and Remove.
         let rows = menu_rows(
             &ctx,
             &MenuTarget::Board {
@@ -2121,11 +2521,263 @@ mod tests {
             menu_labels,
             vec![
                 "Switch to board",
+                "Board settings…",
                 "Rename board…",
                 "Duplicate board…",
                 "Remove board…",
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nets_classify_and_filter_independently_of_components()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_core::rules::{NetClassSpec, RulesCommand};
+        use sparksmith_core::schematic::SchematicCommand;
+        let mut engine = Engine::demo()?;
+        let net_ids: Vec<Id> = engine.project().nets.iter().map(|n| n.id).collect();
+        assert!(net_ids.len() >= 2);
+        engine.apply(
+            engine.revision(),
+            sparksmith_core::Operation::Schematic(SchematicCommand::RenameNet {
+                net: net_ids[0],
+                name: "USB_DP".into(),
+            }),
+        )?;
+        engine.apply(
+            engine.revision(),
+            sparksmith_core::Operation::Schematic(SchematicCommand::RenameNet {
+                net: net_ids[1],
+                name: "USB_DN".into(),
+            }),
+        )?;
+        // Pair them so classify_all_nets puts them into High-Speed & Diff Pairs.
+        engine.apply(
+            engine.revision(),
+            sparksmith_core::Operation::Rules(RulesCommand::AddDiffPair {
+                pair: sparksmith_core::rules::signal::DiffPairSpec {
+                    name: "USB".into(),
+                    positive: net_ids[0],
+                    negative: net_ids[1],
+                    target: None,
+                },
+            }),
+        )?;
+        // Add a custom net class for the first net so filtering by net class name works too.
+        engine.apply(
+            engine.revision(),
+            sparksmith_core::Operation::Rules(RulesCommand::AddNetClass {
+                class: NetClassSpec {
+                    name: "HighSpeedBus".into(),
+                    ..Default::default()
+                },
+            }),
+        )?;
+        let class_id = engine.project().rules.net_classes[0].id;
+        engine.apply(
+            engine.revision(),
+            sparksmith_core::Operation::Rules(RulesCommand::AssignNets {
+                nets: vec![net_ids[0]],
+                class: Some(class_id),
+            }),
+        )?;
+
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        ctx.data_mut(|d| {
+            d.insert_persisted(egui::Id::unique(("browser-open", "nets")), true);
+            // Independent component filter must not interfere with Nets.
+            d.insert_temp(egui::Id::unique(FILTER), "does-not-exist".to_owned());
+            d.insert_temp(egui::Id::unique(NET_FILTER), "highspeedbus".to_owned());
+        });
+        let shown = frame(&ctx, &engine, vec![]);
+        assert!(
+            shown.iter().any(|t| t == "High-Speed & Diff Pairs"),
+            "{shown:?}"
+        );
+        assert!(
+            shown.iter().any(|t| t == "USB_DP"),
+            "filter auto-expands matching category: {shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == &format!("1 of {}", net_ids.len())),
+            "{shown:?}"
+        );
+        assert!(shown.iter().any(|t| t == "No components match."));
+
+        // Category title match also works case-insensitively.
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique(NET_FILTER), "diff pairs".to_owned());
+        });
+        let shown = frame(&ctx, &engine, vec![]);
+        assert!(shown.iter().any(|t| t == "USB_DP"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == "USB_DN"), "{shown:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn pcb_separates_fiducials_and_lists_mounting_holes_without_tracks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_core::model::board::{
+            BoardFeatureId, BoardShape, BoardSketch, SolvedBoard, SolvedMountingHole,
+        };
+        use sparksmith_core::units::{Nm, PointNm};
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut engine = Engine::demo()?;
+        // Add a parametric mounting hole directly to the solved board for tree verification.
+        let mut file = engine.to_file();
+        let hole_id = BoardFeatureId(42);
+        let mut solved = SolvedBoard::rectangle(file.project.board_size);
+        solved.holes.push(SolvedMountingHole {
+            id: hole_id,
+            at: PointNm::from_mm_f64_rounded([5.0, 5.0])?,
+            drill_nm: Nm::from_mm_f64_rounded(3.2)?,
+            plated: false,
+            pad_diameter_nm: None,
+        });
+        file.project.board_shape = BoardShape::Sketch(Box::new(BoardSketch {
+            evaluator: Default::default(),
+            sketch: Default::default(),
+            parameters: vec![],
+            cutouts: vec![],
+            holes: vec![],
+            edges: vec![],
+            next_feature: 43,
+            solve: Default::default(),
+            solved,
+            current: true,
+            outline_fit_nm: Nm::const_new(10_000),
+            fault: None,
+            idle: vec![],
+        }));
+        engine = Engine::from_file(file)?;
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        ctx.data_mut(|d| {
+            d.insert_persisted(egui::Id::unique(("browser-open", "mounting-holes")), true);
+            d.insert_persisted(egui::Id::unique(("browser-open", "fiducials")), true);
+        });
+        let mut menu = crate::context_menu::State::default();
+        let mut pick = None;
+        let output = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 1400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                pick = kit::form(ui, |ui| {
+                    show_with_workspace_and_assembly(
+                        ui,
+                        &engine,
+                        Lit::default(),
+                        &[],
+                        &Badges::default(),
+                        &mut menu,
+                        None,
+                        None,
+                        false,
+                    )
+                });
+            },
+        );
+        let texts = labels(&output);
+        assert!(texts.iter().any(|t| t == "Board Settings"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Fiducials"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Mounting Holes"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Hole 1"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Ø3.2 mm · NPTH"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Tracks"), "{texts:?}");
+        // Project Components starts collapsed when default_library_open = false.
+        assert!(
+            !texts.iter().any(|t| t.starts_with("Filter: name")),
+            "component filter hidden when collapsed: {texts:?}"
+        );
+        assert_eq!(pick, None);
+
+        // Clicking Hole 1 emits Pick::MountingHole(hole_id).
+        let painted = crate::kit::text::tests::painted(&output);
+        let hole_pos = painted
+            .iter()
+            .find(|(t, ..)| t == "Hole 1")
+            .map(|(_, rect, ..)| rect.center())
+            .ok_or("Hole 1 row")?;
+        for pressed in [true, false] {
+            crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(320.0, 1400.0),
+                    )),
+                    events: vec![
+                        egui::Event::PointerMoved(hole_pos),
+                        egui::Event::PointerButton {
+                            pos: hole_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    pick = kit::form(ui, |ui| {
+                        show_with_workspace_and_assembly(
+                            ui,
+                            &engine,
+                            Lit::default(),
+                            &[],
+                            &Badges::default(),
+                            &mut menu,
+                            None,
+                            None,
+                            false,
+                        )
+                    });
+                },
+            );
+        }
+        assert_eq!(pick, Some(Pick::MountingHole(hole_id)));
+
+        // Verify fiducials are separated from Placements on the ESP32-S31 example (which has FID1..).
+        let example_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+        if example_path.is_file() {
+            let loaded = sparksmith_io::read_project(&example_path)?;
+            let ex_engine = Engine::from_file(loaded)?;
+            let fid_marks = placed_fiducials(ex_engine.project());
+            if !fid_marks.is_empty() {
+                let fid_ids: BTreeSet<Id> = fid_marks.iter().map(|m| m.instance).collect();
+                let ex_ctx = egui::Context::default();
+                sparksmith_ui::fonts::setup_bundled_fonts(&ex_ctx);
+                ex_ctx.data_mut(|d| {
+                    d.insert_persisted(egui::Id::unique(("browser-open", "fiducials")), true);
+                    d.insert_persisted(egui::Id::unique(("browser-open", "placements")), true);
+                });
+                let ex_texts = frame(&ex_ctx, &ex_engine, vec![]);
+                let non_fid_count = ex_engine
+                    .project()
+                    .placements
+                    .iter()
+                    .filter(|p| !fid_ids.contains(&p.instance))
+                    .count();
+                assert!(
+                    ex_texts.iter().any(|t| t == &non_fid_count.to_string()),
+                    "Placements excludes fiducials: {ex_texts:?}"
+                );
+                assert!(
+                    ex_texts.iter().any(|t| t.starts_with("Global · ")),
+                    "Fiducials shows role and side: {ex_texts:?}"
+                );
+            }
+        }
         Ok(())
     }
 }

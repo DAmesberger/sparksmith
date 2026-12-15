@@ -76,6 +76,7 @@ pub(super) fn dispatchable(command: &Command, chord: Chord, typing: bool, popup:
                     | AppCommand::Paste
                     | AppCommand::SelectAll
                     | AppCommand::ToggleBrowser
+                    | AppCommand::ToggleInspector
             )
         ))
 }
@@ -321,6 +322,7 @@ impl App {
             }
             Action::PcbDialog(dialog) => {
                 self.enter(Workspace::Pcb);
+                self.inspector_mode = super::chrome::InspectorMode::Shown;
                 self.pcb.open_dialog(dialog, self.engine.project());
             }
             Action::PcbArrange(how) => {
@@ -370,10 +372,12 @@ impl App {
                 self.palette.toggle();
             }
             AppCommand::Help => {
+                self.inspector_mode = super::chrome::InspectorMode::Shown;
                 self.help.pending_context = true;
                 ctx.data_mut(|d| d.insert_temp(egui::Id::unique("issue-context-help"), true));
             }
             AppCommand::Shortcuts => {
+                self.inspector_mode = super::chrome::InspectorMode::Shown;
                 self.palette.close();
                 self.help.shortcuts();
             }
@@ -440,8 +444,16 @@ impl App {
             }
             AppCommand::SelectAll => self.schematic.select_all(&self.engine),
             AppCommand::ToggleBrowser => self.toggle_browser(),
+            AppCommand::ToggleInspector => self.toggle_inspector(),
             AppCommand::SwitchBoard => self.open_board_switcher(),
-            AppCommand::ToggleIssues => self.issues.toggle(),
+            AppCommand::ToggleIssues => {
+                if !self.inspector_mode.shown() {
+                    self.inspector_mode = super::chrome::InspectorMode::Shown;
+                    self.issues.open();
+                } else {
+                    self.issues.toggle();
+                }
+            }
             AppCommand::CheckBodies => self.check_bodies(),
             AppCommand::ToggleParts => self.parts_band = !self.parts_band,
             AppCommand::Messages => self.messages_open = true,

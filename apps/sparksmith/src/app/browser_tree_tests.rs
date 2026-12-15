@@ -59,7 +59,39 @@ fn browser(size: egui::Vec2) -> Fallible<Ax> {
     ax.window = size;
     ax.app.browser_visible = true;
     ax.settle();
+    // Collapse Design branches so the LIBRARY section's 8 category rows all
+    // fit in the 1024×640 viewport without scrolling, then expand Project Components.
+    ax.click(Role::Button, "Boards")?;
+    ax.click(Role::Button, "Project Components")?;
+    ax.settle();
     Ok(ax)
+}
+
+#[test]
+fn library_branches_default_collapsed_in_design_workspaces() -> Fallible {
+    for workspace in [Workspace::Schematic, Workspace::Pcb] {
+        let mut ax = Ax::with_engine(imported()?, workspace)?;
+        ax.window = egui::vec2(1280.0, 900.0);
+        ax.app.browser_visible = true;
+        ax.settle();
+        assert!(
+            shown(&ax, "Project Components"),
+            "Project Components header visible in {workspace:?}"
+        );
+        assert!(
+            shown(&ax, "Library Sources"),
+            "Library Sources header visible in {workspace:?}"
+        );
+        assert!(
+            !shown(&ax, "Passives"),
+            "Project Components starts collapsed in {workspace:?}"
+        );
+        assert!(
+            !shown(&ax, "Manage sources…"),
+            "Library Sources starts collapsed in {workspace:?}"
+        );
+    }
+    Ok(())
 }
 
 /// The dim count painted on `row`'s line.

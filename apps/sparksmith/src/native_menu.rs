@@ -314,6 +314,7 @@ mod tests {
             typing: false,
             recording: false,
             browser_shown: true,
+            inspector_shown: true,
             issues_shown: false,
             assistant_shown: false,
             available: &|_| true,

@@ -563,12 +563,16 @@ pub struct PcbEditor {
     /// Esc this frame, for the Placement card's sections below its own.
     card_escape: bool,
     errors: FieldErrors,
+    /// The Board Settings overview dialog while it is open.
+    board_settings: Option<board_card::BoardSettings>,
     /// The Board setup dialog while it is open.
     setup: Option<board_card::BoardSetup>,
     /// Place 3D part…: the part-file chooser in Place mode.
     part_chooser: crate::part_chooser::PartChooser,
     /// The 3D part section of a selected mechanical part.
     part_section: part_place::PartSection,
+    /// Off-thread generation & placement state for `pcb.place-fiducial`.
+    fiducial_place: part_place::FiducialPlace,
     /// The revision before a 3D part was placed: the new part is selected
     /// once the engine is past it.
     select_placed: Option<u64>,
@@ -788,9 +792,11 @@ impl Default for PcbEditor {
             text_editing: None,
             card_escape: false,
             errors: FieldErrors::default(),
+            board_settings: None,
             setup: None,
             part_chooser: Default::default(),
             part_section: Default::default(),
+            fiducial_place: Default::default(),
             select_placed: None,
             clear_placed: None,
             place_request: false,
@@ -1731,16 +1737,34 @@ impl PcbEditor {
                                 } else {
                                     "Edit the board outline, cutouts and named edges as a sketch"
                                 }),
-                            Button::new("place", "component", "Place")
-                                .enabled(!not_layout)
-                                .tip(if not_layout {
-                                    "Place a part without pins (fiducial, mounting hole, logo) on the board; switch to Layout to place"
-                                } else {
-                                    "Place a part without pins (fiducial, mounting hole, logo) on the board"
-                                }),
-                            Button::new("place-part", "component", "3D part")
-                                .selected(self.part_chooser.is_open())
-                                .tip("Place a parametric 3D part (nut, spacer, heatsink) from a part file"),
+                            Button::family(
+                                Button::new("place", "component", "Place")
+                                    .enabled(!not_layout)
+                                    .tip(if not_layout {
+                                        "Place a part without pins (fiducial, mounting hole, logo) on the board; switch to Layout to place"
+                                    } else {
+                                        "Place a part without pins (fiducial, mounting hole, logo) on the board"
+                                    }),
+                                vec![
+                                    Button::new("place", "component", "Place")
+                                        .enabled(!not_layout)
+                                        .tip(if not_layout {
+                                            "Place a part without pins (fiducial, mounting hole, logo) on the board; switch to Layout to place"
+                                        } else {
+                                            "Place a part without pins (fiducial, mounting hole, logo) on the board"
+                                        }),
+                                    Button::new("place-fiducial", "part_fiducial", "Place fiducial")
+                                        .enabled(!not_layout)
+                                        .tip(if not_layout {
+                                            "Place a global SMT fiducial on the board; switch to Layout to place"
+                                        } else {
+                                            "Place a global SMT fiducial on the active board side"
+                                        }),
+                                    Button::new("place-part", "component", "3D part")
+                                        .selected(self.part_chooser.is_open())
+                                        .tip("Place a parametric 3D part (nut, spacer, heatsink) from a part file"),
+                                ],
+                            ),
                             Button::new("make-block", "polygon", "Block")
                                 .enabled(!not_layout && self.make_block().is_ok())
                                 .tip(if not_layout {
@@ -1975,6 +1999,9 @@ impl PcbEditor {
                 self.end_route();
                 self.place_request = true;
             }
+            "place-fiducial" if !self.view_3d => {
+                return self.request_place_fiducial(engine);
+            }
             "make-block" => {
                 if let Ok(op) = self.make_block() {
                     return Some(op);
@@ -2136,7 +2163,8 @@ impl PcbEditor {
             subject
         } else if self.interface.review.is_some() {
             Subject::Review
-        } else if self.setup.is_some()
+        } else if self.board_settings.is_some()
+            || self.setup.is_some()
             || self.stackup.is_some()
             || self.net_classes.is_some()
             || self.signals.is_some()
@@ -2225,6 +2253,9 @@ impl PcbEditor {
                 CardResponse::output(None)
             }
             Subject::Tool => CardResponse::output(self.route_card(ui, engine.project())),
+            Subject::Dialog if self.board_settings.is_some() => {
+                CardResponse::output(self.board_settings_dialog(ui, engine))
+            }
             Subject::Dialog if self.stackup.is_some() => {
                 CardResponse::output(self.stackup_setup(ui, engine))
             }
@@ -2578,6 +2609,10 @@ impl PcbEditor {
 
     fn board_canvas(&mut self, ui: &mut Ui, engine: &Engine) -> Option<Operation> {
         self.sync(engine);
+        self.settle_select_placed(engine);
+        if let Some(operation) = self.poll_fiducial_place(ui.ctx(), engine) {
+            return Some(operation);
+        }
         if let Some(operation) = self.clear_placed_move(engine) {
             return Some(operation);
         }

@@ -121,6 +121,7 @@ impl PcbEditor {
     /// Open the Assembly variants card.
     pub fn open_variants(&mut self) {
         self.setup = None;
+        self.board_settings = None;
         self.stackup = None;
         self.rules = None;
         self.signals = None;
