@@ -1852,6 +1852,24 @@ impl Session {
         self.path.as_deref()
     }
 
+    /// Look up the `(label, mark)` for an open turn `id`, so an off-thread
+    /// worker commit on the host engine can continue the same undo group.
+    pub fn turn_group_state(
+        &self,
+        id: &str,
+    ) -> Option<(String, Option<sparksmith_core::GroupMark>)> {
+        self.turns
+            .admit(id, "project.apply")
+            .ok()
+            .map(|admitted| (admitted.label, admitted.mark))
+    }
+
+    /// Record the updated [`sparksmith_core::GroupMark`] for an open turn `id`
+    /// after an off-thread worker commit closed its undo group on the host engine.
+    pub fn record_turn_group_mark(&mut self, id: &str, mark: Option<sparksmith_core::GroupMark>) {
+        self.turns.ran(id, mark);
+    }
+
     /// Run `f` on this session over a host's own engine (a fork, for
     /// work that never touches the host's file), then hand the engine back,
     /// its revision and undo history moved on by whatever `f` did. `path`
@@ -3146,6 +3164,56 @@ mod interface;
 pub mod kicad;
 mod marking;
 pub mod mechanical_parts;
+/// Additional stateless compute/export catalog entries that should execute off
+/// the desktop UI thread in addition to stateless `long` requests.
+/// Every name listed here is validated against [`metadata::find`].
+const EXTRA_WORKER_HEAVY_ENTRIES: &[&str] = &[
+    "plan.sample_placements",
+    "plan.place",
+    "plan.suggest",
+    "layout.route_connect",
+    "layout.route_report",
+    "layout.tune_pairs",
+    "layout.fanout",
+    "fill.refill",
+    "project.issues",
+    "fabrication.preflight",
+    "schematic.export_pdf",
+    "view.render_snapshot",
+];
+
+/// Whether registered catalog entry `name` is eligible for stateless
+/// off-thread execution in a background engine worker.
+///
+/// Derived directly from the authoritative registered catalog ([`metadata::find`]):
+/// - Unregistered names always return `false` (preventing stale name drift).
+/// - Stateless `long` commands (those outside `kicad`, `library`, and `assist`)
+///   are scheduled automatically, including `project.export_fabrication`,
+///   `project.export_native`, `project.export_variants_archive`, and
+///   `layout.autoroute`.
+/// - Additional heavy stateless compute/export entries in
+///   [`EXTRA_WORKER_HEAVY_ENTRIES`] are also included once verified against the
+///   catalog.
+pub fn is_worker_heavy_entry(name: &str) -> bool {
+    let Some(meta) = metadata::find(name) else {
+        return false;
+    };
+    if meta.long && !matches!(meta.module, "kicad" | "library" | "assist") {
+        return true;
+    }
+    EXTRA_WORKER_HEAVY_ENTRIES.contains(&meta.name.as_str())
+}
+
+/// Every registered catalog entry eligible for stateless off-thread execution,
+/// in catalog order.
+pub fn worker_heavy_entries() -> Vec<&'static str> {
+    metadata::entries()
+        .iter()
+        .filter(|meta| is_worker_heavy_entry(&meta.name))
+        .map(|meta| meta.name.as_str())
+        .collect()
+}
+
 pub mod metadata;
 mod models;
 pub mod online;

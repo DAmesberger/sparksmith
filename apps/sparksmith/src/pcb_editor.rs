@@ -1625,27 +1625,34 @@ impl PcbEditor {
                 },
                 Group {
                     label: "Edit",
-                    tools: vec![
-                        Button::new("select", "move", "Select")
-                            .selected(self.tool == Tool::Select)
-                            .tip("Select and move placements"),
-                        Button::new("route", "trace", "Route")
-                            .enabled(!not_layout)
-                            .selected(self.tool == Tool::Route)
-                            .tip(if not_layout {
-                                "Route copper from a pad; switch to Layout to route"
-                            } else {
-                                "Route copper from a pad"
-                            }),
-                        Button::family(
-                            Button::new("autoroute", "trace", "Autoroute")
-                                .enabled(!self.is_3d() && !project.placements.is_empty())
-                                .tip(if self.is_3d() {
-                                    "Autoroute all open connections on the board; switch to Layout to autoroute"
+                    tools: if self.is_3d() {
+                        // Declutter 3D workspace ribbon: show only 3D-applicable tools
+                        // instead of a row of disabled 2D layout tools.
+                        vec![
+                            Button::new("select", "move", "Select")
+                                .selected(self.tool == Tool::Select)
+                                .tip("Select and inspect parts in 3D"),
+                            Button::new("dimension", "dimension", "Dimension")
+                                .selected(self.tool == Tool::Dimension)
+                                .tip("Dimension a part to a face, edge, hole or board edge"),
+                            Button::new("place-part", "component", "3D part")
+                                .selected(self.part_chooser.is_open())
+                                .tip("Place a parametric 3D part (nut, spacer, heatsink) from a part file"),
+                        ]
+                    } else {
+                        vec![
+                            Button::new("select", "move", "Select")
+                                .selected(self.tool == Tool::Select)
+                                .tip("Select and move placements"),
+                            Button::new("route", "trace", "Route")
+                                .enabled(!not_layout)
+                                .selected(self.tool == Tool::Route)
+                                .tip(if not_layout {
+                                    "Route copper from a pad; switch to Layout to route"
                                 } else {
-                                    "Autoroute all open connections on the board; one undo step"
+                                    "Route copper from a pad"
                                 }),
-                            vec![
+                            Button::family(
                                 Button::new("autoroute", "trace", "Autoroute")
                                     .enabled(!self.is_3d() && !project.placements.is_empty())
                                     .tip(if self.is_3d() {
@@ -1653,121 +1660,138 @@ impl PcbEditor {
                                     } else {
                                         "Autoroute all open connections on the board; one undo step"
                                     }),
-                                Button::new("fanout", "trace", "Fanout")
-                                    .enabled(!not_layout && !project.placements.is_empty())
-                                    .tip(if not_layout {
-                                        "Escape BGA and fine-pitch SMD pads to planes; switch to Layout to run fanout"
-                                    } else if project.placements.is_empty() {
-                                        "Place components on the board before running fanout"
-                                    } else {
-                                        "Escape the selected BGA or fine-pitch part's pads to planes off-thread; one undo step"
-                                    }),
-                                Button::new("tune-pairs", "dimension", "Tune pairs")
-                                    .enabled(
-                                        !not_layout
-                                            && !project.tracks.is_empty()
-                                            && has_pairs_or_groups,
-                                    )
-                                    .tip(if not_layout {
-                                        "Match differential-pair skew and length groups; switch to Layout first"
-                                    } else if !has_pairs_or_groups {
-                                        "Define a differential pair or length group in High speed rules first"
-                                    } else if project.tracks.is_empty() {
-                                        "Route differential-pair tracks before tuning pairs"
-                                    } else {
-                                        "Automatically match differential-pair skew and length groups off-thread; one undo step"
-                                    }),
-                                Button::new("unroute-board", "close", "Unroute")
-                                    .enabled(!not_layout && has_unlocked_copper)
-                                    .tip(if not_layout {
-                                        "Rip up the selected tracks' nets, or the whole board; switch to Layout first"
-                                    } else if !has_unlocked_copper {
-                                        "No unlocked tracks or vias to unroute"
-                                    } else {
-                                        "Rip up the unlocked copper of the selected tracks' and vias' nets; with none selected, the whole board after you confirm; one undo step"
-                                    }),
-                            ],
-                        ),
-                        Button::new("via", "circle", "Via")
-                            .enabled(!not_layout)
-                            .selected(self.tool == Tool::Via)
-                            .tip(if not_layout {
-                                "Place a through via on a net; switch to Layout to place"
-                            } else {
-                                "Place a through via on a net"
-                            }),
-                        Button::new("tune", "dimension", "Tune")
-                            .enabled(!not_layout && !project.tracks.is_empty())
-                            .selected(self.tool == Tool::Tune)
-                            .tip(if not_layout {
-                                "Meander a track to its length target; switch to Layout to tune"
-                            } else if project.tracks.is_empty() {
-                                "Meander a track to its length target; route a track first"
-                            } else {
-                                "Meander a track to its length target"
-                            }),
-                        Button::new("dimension", "dimension", "Dimension")
-                            .selected(self.tool == Tool::Dimension)
-                            .tip("Dimension a part to a face, edge, hole or board edge"),
-                        Button::new("board-shape", "sketch", "Shape")
-                            .enabled(!not_layout)
-                            .tip(if not_layout {
-                                "Edit the board outline, cutouts and named edges as a sketch; switch to Layout to edit"
-                            } else {
-                                "Edit the board outline, cutouts and named edges as a sketch"
-                            }),
-                        Button::new("place", "component", "Place")
-                            .enabled(!not_layout)
-                            .tip(if not_layout {
-                                "Place a part without pins (fiducial, mounting hole, logo) on the board; switch to Layout to place"
-                            } else {
-                                "Place a part without pins (fiducial, mounting hole, logo) on the board"
-                            }),
-                        Button::new("place-part", "component", "3D part")
-                            .selected(self.part_chooser.is_open())
-                            .tip("Place a parametric 3D part (nut, spacer, heatsink) from a part file"),
-                        Button::new("make-block", "polygon", "Block")
-                            .enabled(!not_layout && self.make_block().is_ok())
-                            .tip(if not_layout {
-                                "Group selected parts into a block; switch to Layout to group"
-                            } else if self.make_block().is_err() {
-                                "Select one or more parts to group into a block"
-                            } else {
-                                "Group the selected parts into a dashed-border block"
-                            }),
-                    ],
+                                vec![
+                                    Button::new("autoroute", "trace", "Autoroute")
+                                        .enabled(!self.is_3d() && !project.placements.is_empty())
+                                        .tip(if self.is_3d() {
+                                            "Autoroute all open connections on the board; switch to Layout to autoroute"
+                                        } else {
+                                            "Autoroute all open connections on the board; one undo step"
+                                        }),
+                                    Button::new("fanout", "trace", "Fanout")
+                                        .enabled(!not_layout && !project.placements.is_empty())
+                                        .tip(if not_layout {
+                                            "Escape BGA and fine-pitch SMD pads to planes; switch to Layout to run fanout"
+                                        } else if project.placements.is_empty() {
+                                            "Place components on the board before running fanout"
+                                        } else {
+                                            "Escape the selected BGA or fine-pitch part's pads to planes off-thread; one undo step"
+                                        }),
+                                    Button::new("tune-pairs", "dimension", "Tune pairs")
+                                        .enabled(
+                                            !not_layout
+                                                && !project.tracks.is_empty()
+                                                && has_pairs_or_groups,
+                                        )
+                                        .tip(if not_layout {
+                                            "Match differential-pair skew and length groups; switch to Layout first"
+                                        } else if !has_pairs_or_groups {
+                                            "Define a differential pair or length group in High speed rules first"
+                                        } else if project.tracks.is_empty() {
+                                            "Route differential-pair tracks before tuning pairs"
+                                        } else {
+                                            "Automatically match differential-pair skew and length groups off-thread; one undo step"
+                                        }),
+                                    Button::new("unroute-board", "close", "Unroute")
+                                        .enabled(!not_layout && has_unlocked_copper)
+                                        .tip(if not_layout {
+                                            "Rip up the selected tracks' nets, or the whole board; switch to Layout first"
+                                        } else if !has_unlocked_copper {
+                                            "No unlocked tracks or vias to unroute"
+                                        } else {
+                                            "Rip up the unlocked copper of the selected tracks' and vias' nets; with none selected, the whole board after you confirm; one undo step"
+                                        }),
+                                ],
+                            ),
+                            Button::new("via", "circle", "Via")
+                                .enabled(!not_layout)
+                                .selected(self.tool == Tool::Via)
+                                .tip(if not_layout {
+                                    "Place a through via on a net; switch to Layout to place"
+                                } else {
+                                    "Place a through via on a net"
+                                }),
+                            Button::new("tune", "dimension", "Tune")
+                                .enabled(!not_layout && !project.tracks.is_empty())
+                                .selected(self.tool == Tool::Tune)
+                                .tip(if not_layout {
+                                    "Meander a track to its length target; switch to Layout to tune"
+                                } else if project.tracks.is_empty() {
+                                    "Meander a track to its length target; route a track first"
+                                } else {
+                                    "Meander a track to its length target"
+                                }),
+                            Button::new("dimension", "dimension", "Dimension")
+                                .selected(self.tool == Tool::Dimension)
+                                .tip("Dimension a part to a face, edge, hole or board edge"),
+                            Button::new("board-shape", "sketch", "Shape")
+                                .enabled(!not_layout)
+                                .tip(if not_layout {
+                                    "Edit the board outline, cutouts and named edges as a sketch; switch to Layout to edit"
+                                } else {
+                                    "Edit the board outline, cutouts and named edges as a sketch"
+                                }),
+                            Button::new("place", "component", "Place")
+                                .enabled(!not_layout)
+                                .tip(if not_layout {
+                                    "Place a part without pins (fiducial, mounting hole, logo) on the board; switch to Layout to place"
+                                } else {
+                                    "Place a part without pins (fiducial, mounting hole, logo) on the board"
+                                }),
+                            Button::new("place-part", "component", "3D part")
+                                .selected(self.part_chooser.is_open())
+                                .tip("Place a parametric 3D part (nut, spacer, heatsink) from a part file"),
+                            Button::new("make-block", "polygon", "Block")
+                                .enabled(!not_layout && self.make_block().is_ok())
+                                .tip(if not_layout {
+                                    "Group selected parts into a block; switch to Layout to group"
+                                } else if self.make_block().is_err() {
+                                    "Select one or more parts to group into a block"
+                                } else {
+                                    "Group the selected parts into a dashed-border block"
+                                }),
+                        ]
+                    },
                 },
                 Group {
                     label: "Fills",
-                    tools: vec![
-                        Button::new("fill", "polygon", "Fill")
-                            .enabled(!not_layout)
-                            .selected(self.tool == Tool::Fill)
-                            .tip(if not_layout {
-                                "Draw a copper fill outline; switch to Layout to draw"
-                            } else {
-                                "Draw a copper fill outline"
-                            }),
-                        Button::new("keepout", "suppress", "Keepout")
-                            .enabled(!not_layout)
-                            .selected(self.tool == Tool::Keepout)
-                            .tip(if not_layout {
-                                "Draw an area copper may not enter; switch to Layout to draw"
-                            } else {
-                                "Draw an area copper may not enter"
-                            }),
-                        Button::new("text", "list", "Text")
-                            .enabled(!not_layout)
-                            .selected(self.tool == Tool::Text)
-                            .tip(if not_layout {
-                                "Write text on the top or bottom silkscreen; switch to Layout to place"
-                            } else {
-                                "Write text on the top or bottom silkscreen"
-                            }),
-                        Button::new("refill", "update", "Refill")
-                            .enabled(!project.fills.is_empty())
-                            .tip("Compute the copper of every fill from the board as it is now"),
-                    ],
+                    tools: if self.is_3d() {
+                        vec![
+                            Button::new("refill", "update", "Refill")
+                                .enabled(!project.fills.is_empty())
+                                .tip("Compute the copper of every fill from the board as it is now"),
+                        ]
+                    } else {
+                        vec![
+                            Button::new("fill", "polygon", "Fill")
+                                .enabled(!not_layout)
+                                .selected(self.tool == Tool::Fill)
+                                .tip(if not_layout {
+                                    "Draw a copper fill outline; switch to Layout to draw"
+                                } else {
+                                    "Draw a copper fill outline"
+                                }),
+                            Button::new("keepout", "suppress", "Keepout")
+                                .enabled(!not_layout)
+                                .selected(self.tool == Tool::Keepout)
+                                .tip(if not_layout {
+                                    "Draw an area copper may not enter; switch to Layout to draw"
+                                } else {
+                                    "Draw an area copper may not enter"
+                                }),
+                            Button::new("text", "list", "Text")
+                                .enabled(!not_layout)
+                                .selected(self.tool == Tool::Text)
+                                .tip(if not_layout {
+                                    "Write text on the top or bottom silkscreen; switch to Layout to place"
+                                } else {
+                                    "Write text on the top or bottom silkscreen"
+                                }),
+                            Button::new("refill", "update", "Refill")
+                                .enabled(!project.fills.is_empty())
+                                .tip("Compute the copper of every fill from the board as it is now"),
+                        ]
+                    },
                 },
                 Group {
                     label: "Output",
@@ -1804,16 +1828,7 @@ impl PcbEditor {
                                 "Cycle 3D PDN / IR-drop GPU heatmap overlay (Off / Voltage drop / Current density)",
                             );
                             if self.is_3d() {
-                                Button::family(
-                                    Button::new(
-                                        "pdn-heatmap",
-                                        "render_scene",
-                                        self.pdn_mode_mirror.ribbon_label(),
-                                    )
-                                    .enabled(!project.nets.is_empty())
-                                    .tip("Cycle 3D PDN / IR-drop GPU heatmap overlay (Off / Voltage drop / Current density)"),
-                                    vec![pdn_btn, plan_btn],
-                                )
+                                pdn_btn
                             } else {
                                 Button::family(
                                     Button::new(

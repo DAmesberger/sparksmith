@@ -463,14 +463,26 @@ impl PcbEditor {
         let summary = match board {
             None => "Rectangle".to_owned(),
             Some(b) => {
+                // P2-8: Keep the Outline summary concise so "Sketch · 2 cutouts"
+                // does not truncate next to the "Edit shape…" button.
                 let mut parts = vec!["Sketch".to_owned()];
                 if !b.solved.cutouts.is_empty() {
-                    parts.push(format!("{} cutouts", b.solved.cutouts.len()));
+                    let n = b.solved.cutouts.len();
+                    parts.push(if n == 1 {
+                        "1 cutout".to_owned()
+                    } else {
+                        format!("{n} cutouts")
+                    });
+                } else if !b.holes.is_empty() {
+                    let n = b.holes.len();
+                    parts.push(if n == 1 {
+                        "1 hole".to_owned()
+                    } else {
+                        format!("{n} holes")
+                    });
+                } else if !b.edges.is_empty() {
+                    parts.push(format!("{} edges", b.edges.len()));
                 }
-                if !b.holes.is_empty() {
-                    parts.push(format!("{} holes", b.holes.len()));
-                }
-                parts.push(format!("{} named edges", b.edges.len()));
                 parts.join(" · ")
             }
         };

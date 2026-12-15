@@ -39,8 +39,45 @@ pub(super) fn plugins(ui: &mut egui::Ui, state: &mut State) {
             kit::rule(ui);
         }
         ui.push_id(("plugin", listed.id.as_str()), |ui| {
-            let (title, status, notes) = row(listed);
-            kit::value_row(ui, &title, &status);
+            let (_full_title, status, notes) = row(listed);
+            let t = sparksmith_ui::theme::Tokens::get();
+            let (name, version) = match &listed.loaded {
+                Some(l) => (l.workflow.title.as_str(), Some(l.workflow.version.as_str())),
+                None => (listed.id.as_str(), None),
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = t.space_8;
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    name,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: sparksmith_ui::ui_kit::type_face::semibold(t.font_label),
+                        color: t.form_ink,
+                        ..Default::default()
+                    },
+                );
+                if let Some(ver) = version {
+                    job.append(
+                        &format!(" v{ver}"),
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(t.font_small),
+                            color: t.form_dim,
+                            background: t.panel_header,
+                            ..Default::default()
+                        },
+                    );
+                }
+                ui.add(egui::Label::new(job).truncate());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(&status)
+                            .size(t.font_small)
+                            .color(t.form_dim),
+                    );
+                });
+            });
             for note in &notes {
                 kit::note(ui, note);
             }

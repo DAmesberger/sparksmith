@@ -411,7 +411,14 @@ impl Catalog {
                 continue;
             };
             let items = group(found, Some(library));
-            let secondary = format!("{} · {}", source.state, items.len());
+            // P2-11: Distinguish writable library folder metadata from the
+            // read-only preview state of an opened library item.
+            let mode_label = match source.state.as_str() {
+                "rw" => "writable",
+                "ro" => "read-only",
+                other => other,
+            };
+            let secondary = format!("{mode_label} · {}", items.len());
             let lit = feed
                 .folder
                 .as_ref()

@@ -1532,22 +1532,39 @@ fn body(
             dialog.picker_note = None;
         }
         let shown = output.map_or_else(|| "Not chosen".to_owned(), |p| p.display().to_string());
-        let mut choose = false;
-        kit::row(ui, "Save to", |ui| {
-            choose = kit::summary_row(ui, &shown, Some("Choose…"));
-        });
         let path_hint = match dialog.format {
             Format::Folder => "Folder path",
             Format::Zip => "ZIP file path",
         };
-        let path_response = kit::row(ui, "Path", |ui| {
-            kit::text_field(
-                ui,
-                "production-path",
-                &mut dialog.location_input,
-                path_hint,
-                false,
-            )
+        // P2-7: Single merged output path row combining editable path input + Choose… CTA.
+        let mut choose = false;
+        let path_response = kit::row(ui, "Save to", |ui| {
+            ui.horizontal(|ui| {
+                let t = Tokens::get();
+                let btn_w = 68.0_f32;
+                let field_w = (ui.available_width() - btn_w - t.space_4).max(72.0);
+                let field = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2(field_w, t.control_height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            kit::text_field(
+                                ui,
+                                "production-path",
+                                &mut dialog.location_input,
+                                path_hint,
+                                false,
+                            )
+                        },
+                    )
+                    .inner
+                    .on_hover_text(&shown);
+                if ui_kit::button(ui, "Choose…", Button::Small).clicked() {
+                    choose = true;
+                }
+                field
+            })
+            .inner
         });
         if path_response.changed() {
             let trimmed = dialog.location_input.trim();
@@ -1702,6 +1719,8 @@ fn body(
             }
         },
     );
+    // P2-7: Bottom breathing room so the FIRMWARE section is never clipped at the scroll edge.
+    ui.add_space(Tokens::get().space_12);
     if let Some(written) = &dialog.written {
         let output = PathBuf::from(&written.output);
         kit::section(
@@ -2558,6 +2577,75 @@ fn save_aisler_project_id(key: &str, project_id: &str) -> Result<(), String> {
     sparksmith_io::persistence::atomic_write(&store_path, &bytes).map_err(|e| e.to_string())
 }
 
+/// Clean up fabricator surcharge copy (`P2-9`), extract any parenthetical
+/// `https://…` capabilities URL into a clickable link, and paint a top-aligned
+/// warning icon beside wrapped prose.
+fn render_order_warning_row(ui: &mut egui::Ui, provider_name: &str, raw: &str) {
+    let (body, url) = parse_order_warning(raw);
+    let t = Tokens::get();
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = t.space_6;
+        let (icon_rect, _) = ui.allocate_exact_size(
+            egui::vec2(t.font_label, t.font_label + 2.0),
+            egui::Sense::hover(),
+        );
+        // Top-align the unified warning icon with the first line of text.
+        crate::kit::severity_glyph(
+            ui.painter(),
+            icon_rect.center(),
+            t.font_label,
+            crate::kit::severity::Level::Warning,
+        );
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = t.space_2;
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&body)
+                        .size(t.font_small)
+                        .color(t.warning),
+                )
+                .wrap(),
+            );
+            if let Some(href) = url {
+                let link_label = format!("{provider_name} capabilities ↗");
+                if ui_kit::button(ui, &link_label, Button::Small)
+                    .on_hover_text(&href)
+                    .clicked()
+                {
+                    let _ = crate::online_library::open_in_browser(&href);
+                }
+            }
+        });
+    });
+}
+
+/// Strip raw parenthetical URLs (returning the URL separately) and soften stiff
+/// surcharge wording (`"No amount is published."`).
+fn parse_order_warning(raw: &str) -> (String, Option<String>) {
+    let mut url: Option<String> = None;
+    let mut cleaned = raw.to_owned();
+    if let Some(start) = cleaned.find("(https://")
+        && let Some(end_rel) = cleaned[start..].find(')')
+    {
+        let end = start + end_rel;
+        let extracted = cleaned[start + 1..end].trim().to_owned();
+        if !extracted.is_empty() {
+            url = Some(extracted);
+            cleaned.replace_range(start..=end, "");
+        }
+    }
+    cleaned = cleaned.replace(
+        "No amount is published.",
+        "Additional surcharge may apply — confirm pricing at checkout.",
+    );
+    let collapsed = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" .", ".");
+    (collapsed, url)
+}
+
 fn fab_gate_status_label(status: FabGateStatus) -> &'static str {
     match status {
         FabGateStatus::Compatible => "Compatible — ready to order",
@@ -2594,6 +2682,19 @@ impl ProductionDialog {
         let mut close_clicked = false;
         let profiles = &self.user_profiles;
 
+        // Subtle modal backdrop scrim behind the Order PCB dialog.
+        {
+            let scrim = if sparksmith_ui::theme::is_dark() {
+                egui::Color32::from_black_alpha(96)
+            } else {
+                egui::Color32::from_black_alpha(44)
+            };
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique("order-pcb-backdrop-scrim"),
+            ))
+            .rect_filled(ctx.content_rect(), 0.0, scrim);
+        }
         let closed = ui_kit::Window::new(order_dialog_id(), "export", "Order PCB")
             .cards(2.0)
             .show_body(ctx, |ui| {
@@ -2652,7 +2753,7 @@ impl ProductionDialog {
                                     kit::refusal_wrapped(ui, &text);
                                 }
                                 for w in &report.warnings {
-                                    kit::warning_row(ui, &w.message);
+                                    render_order_warning_row(ui, &cfg.name, &w.message);
                                 }
                                 if report.status == FabGateStatus::Incompatible
                                     && let Some(profile_id) = &report.matched_profile_id

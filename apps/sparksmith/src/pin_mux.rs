@@ -306,6 +306,19 @@ pub fn entry(ui: &mut Ui, engine: &Engine, instance: &ComponentInstance) -> Opti
         .clamp(1.5, 3.5);
     let title = format!("{} · Pin assignment", model.designator);
     let mut action = None;
+    // Subtle modal backdrop scrim behind the Pin-Mux dialog.
+    {
+        let scrim = if sparksmith_ui::theme::is_dark() {
+            egui::Color32::from_black_alpha(96)
+        } else {
+            egui::Color32::from_black_alpha(44)
+        };
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::unique("pin-mux-backdrop-scrim"),
+        ))
+        .rect_filled(ctx.content_rect(), 0.0, scrim);
+    }
     let closed = ui_kit::Window::new(panel_id(), "component", &title)
         .cards(cards)
         .show_body(&ctx, |ui| {
@@ -611,6 +624,9 @@ fn body(
     // height never depends on the content: at most 16 rows, and no more
     // than the window's body shows (its clip, which the window bounds).
     // A refusal row takes its height from the parts, never adds to it.
+    // P2-6: Taller scrollable pane aligned to whole row multiples with an
+    // always-visible scrollbar so bottom rows are never sliced mid-line
+    // without a scroll cue.
     let row = t.control_height + t.form_gap_y;
     let refused = if state.refusal.is_some() { row } else { 0.0 };
     let reserve = row * 4.0 + t.space_8 + t.space_4;
@@ -619,11 +635,13 @@ fn body(
         - t.form_header_height
         - t.form_footer_height
         - t.space_24 * 2.0;
-    let room = ((shown.min(body) - reserve).min(row * 16.0) - refused).max(t.control_height * 4.0);
+    let raw_room = ((shown.min(body) - reserve).min(row * 20.0) - refused).max(row * 6.0);
+    let room = ((raw_room / row).floor().max(6.0)) * row;
     let action = egui::ScrollArea::vertical()
         .id_salt("pin-mux-parts")
         .max_height(room)
         .min_scrolled_height(room)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .auto_shrink([false, false])
         .show(ui, |ui| parts(ui, engine, instance, model, preview, state))
         .inner;

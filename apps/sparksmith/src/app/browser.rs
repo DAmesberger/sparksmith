@@ -701,7 +701,9 @@ pub fn component_summary(engine: &Engine) -> String {
         .filter(|d| matches!(d.definition, Definition::Component(_)) && !published.contains(&d.id))
         .count();
     let count = published.len() + draft_only;
-    format!("{count} component{}", if count == 1 { "" } else { "s" })
+    // P2-11: Clarify that this header counts project components (distinct from
+    // external library folders listed below).
+    format!("{count} in project")
 }
 
 /// Whether an instance pins an older revision than the newest one it

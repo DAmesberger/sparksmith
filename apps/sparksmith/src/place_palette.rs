@@ -2690,13 +2690,36 @@ fn template_preview(ui: &mut Ui, hit: &PresetHit) {
     });
 }
 
-/// The badges a row shows, always all four.
+/// The badges a row shows, always all four (with clear semantic tooltips).
 fn badges(entry: &CatalogEntry) -> [kit::SearchBadge<'static>; 4] {
-    catalog::Badge::ALL.map(|badge| kit::SearchBadge {
-        label: badge.label(),
-        present: entry.badges.get(badge),
-        tip: "",
+    catalog::Badge::ALL.map(|badge| {
+        let present = entry.badges.get(badge);
+        let tip = match (badge, present) {
+            (catalog::Badge::Symbol, true) => "Has schematic symbol",
+            (catalog::Badge::Symbol, false) => "Missing schematic symbol",
+            (catalog::Badge::Footprint, true) => "Has PCB footprint",
+            (catalog::Badge::Footprint, false) => "Missing PCB footprint",
+            (catalog::Badge::Model, true) => "Has 3D package model",
+            (catalog::Badge::Model, false) => "Missing 3D package model",
+            (catalog::Badge::Mpn, true) => "Orderable manufacturer part number",
+            (catalog::Badge::Mpn, false) => "Generic component (no MPN assigned)",
+        };
+        kit::SearchBadge {
+            label: badge.label(),
+            present,
+            tip,
+        }
     })
+}
+
+/// Badges displayed in the Place palette row list: omit the absent `MPN` chip
+/// on generic components so it never visually mimics an active orderable MPN
+/// badge in Light mode (P1-8 / P2 polish).
+fn visible_row_badges(entry: &CatalogEntry) -> Vec<kit::SearchBadge<'static>> {
+    badges(entry)
+        .into_iter()
+        .filter(|b| !(b.label == "MPN" && !b.present && entry.kind == DefinitionKind::Component))
+        .collect()
 }
 
 fn detail(entry: &CatalogEntry, rows: &RowContext) -> String {
@@ -3062,7 +3085,7 @@ fn row(
     rows: &RowContext,
 ) -> egui::Response {
     let entry = &hit.entry;
-    let badges = badges(entry);
+    let badges = visible_row_badges(entry);
     let mut detail = detail(entry, rows);
     if let Some(newer) = newer_than(entry, targets) {
         detail = format!("needs update to {} · {detail}", newer.revision);
@@ -3155,7 +3178,7 @@ fn online_row(
     rows: &RowContext,
 ) -> egui::Response {
     let entry = &online.hit.entry;
-    let badges = badges(entry);
+    let badges = visible_row_badges(entry);
     let detail = detail(entry, rows);
     let chip = format!("online · {}", online.review_label());
     let id = egui::Id::unique(("place-palette-online", entry.key()));

@@ -6,7 +6,7 @@
 //! Display state only: nothing here changes the document or rebuilds the
 //! cached board. The paint order is in docs/pcb-realism.md (PCB 2D).
 use super::{BoardView, Layers, MAX_INNER, PcbEditor};
-use egui::{Align2, Color32, FontId, Pos2, Shape, Stroke};
+use egui::{Color32, FontId, Pos2, Shape, Stroke};
 use sparksmith_core::model::fill::KeepoutLayers;
 use sparksmith_core::{CopperLayer, Id, Layer, Point, Project};
 use sparksmith_ui::theme::{self as theme, Tokens};
@@ -274,19 +274,33 @@ impl PcbEditor {
             } else {
                 painter.extend(Shape::dashed_line(&closed, line, 6.0, 4.0));
             }
-            // The label just inside the topmost corner.
-            if let Some(corner) = ring.iter().copied().min_by(|a, b| {
-                (a.y, a.x)
-                    .partial_cmp(&(b.y, b.x))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }) {
-                painter.text(
-                    corner + egui::vec2(t.space_4, t.space_4),
-                    Align2::LEFT_TOP,
-                    &keepout.label,
-                    FontId::proportional(t.font_small),
-                    color,
-                );
+            // P2-8: Anchor keepout labels cleanly inside the keepout bounds so
+            // small footprint keepouts (like `FID1 clear area · Top`) never bleed
+            // past the PCB outline; show footprint keepout text only when the
+            // footprint is selected or the keepout box is wide enough on screen.
+            let bounds = ring.iter().copied().fold(egui::Rect::NOTHING, |acc, p| {
+                acc.union(egui::Rect::from_pos(p))
+            });
+            let font = FontId::proportional(t.font_small);
+            let galley = painter.layout_no_wrap(keepout.label.clone(), font, color);
+            let text_w = galley.size().x;
+            let fits_inside = bounds.width() >= text_w + 2.0 * t.space_4;
+            let selected = keepout.instance.is_some_and(|inst| self.is_selected(inst));
+            let show_label = keepout.instance.is_none() || selected || fits_inside;
+            if show_label {
+                let text_pos = if fits_inside {
+                    egui::pos2(bounds.left() + t.space_4, bounds.top() + t.space_4)
+                } else {
+                    // Anchor inward toward the canvas center so the label never bleeds past the edge.
+                    let canvas_center = painter.clip_rect().center();
+                    let x = if bounds.center().x > canvas_center.x {
+                        (bounds.right() - text_w - t.space_4).max(bounds.left() - text_w)
+                    } else {
+                        bounds.left() + t.space_4
+                    };
+                    egui::pos2(x, bounds.top() + t.space_4)
+                };
+                painter.galley(text_pos, galley, color);
             }
         }
     }

@@ -1892,3 +1892,344 @@ fn making_a_part_again_from_another_part_s_parameters_is_refused_naming_it() -> 
     assert_eq!(engine.to_file(), before, "nothing changed");
     Ok(())
 }
+
+/// Build a synthetic 41-pin ESP32-S3-WROOM-1/1U component definition matching
+/// the module generator's pin table and enrich it with `preset`.
+fn esp32_s3_wroom_1_component(preset: Option<&str>) -> crate::library::ComponentDefinition {
+    use crate::functions::{Direction, Drive, Function, SignalKind, TerminalFunctions};
+    use crate::ids::{
+        DefinitionId, DefinitionKind, DefinitionRef, FunctionId, Revision, TerminalId,
+    };
+    use crate::library::{ComponentDefinition, Definition, Terminal, TerminalClass};
+
+    let mut next = 1u32;
+    let mut alloc = || {
+        let id = next;
+        next += 1;
+        id
+    };
+    let names = [
+        "GND", "3V3", "EN", "IO4", "IO5", "IO6", "IO7", "IO15", "IO16", "IO17", "IO18", "IO8",
+        "IO19", "IO20", "IO3", "IO46", "IO9", "IO10", "IO11", "IO12", "IO13", "IO14", "IO21",
+        "IO47", "IO48", "IO45", "IO0", "IO35", "IO36", "IO37", "IO38", "IO39", "IO40", "IO41",
+        "IO42", "RXD0", "TXD0", "IO2", "IO1", "GND", "EPAD",
+    ];
+    let terminals = names
+        .iter()
+        .map(|name| {
+            let tid = TerminalId(alloc());
+            let fid = FunctionId(alloc());
+            Terminal {
+                id: tid,
+                name: (*name).to_owned(),
+                class: TerminalClass::Electrical(TerminalFunctions {
+                    functions: vec![Function {
+                        id: fid,
+                        label: (*name).to_ascii_lowercase(),
+                        direction: Direction::Bidirectional,
+                        signal: SignalKind::Digital,
+                        drive: Drive::PushPull,
+                        resource_role: None,
+                        mux: None,
+                        mux_table: None,
+                        source: None,
+                        electrical: None,
+                        output_enable: None,
+                    }],
+                    design_default: None,
+                    gpio: None,
+                    options: Vec::new(),
+                }),
+            }
+        })
+        .collect();
+    let component = ComponentDefinition {
+        terminals,
+        next_local: next,
+        ..ComponentDefinition::default()
+    };
+    let mut defs = vec![(
+        DefinitionRef {
+            kind: DefinitionKind::Component,
+            id: DefinitionId(1),
+            revision: Revision(1),
+        },
+        Definition::Component(component),
+    )];
+    generated::enrich_preset_pinout(&mut defs, "module", preset);
+    match defs.into_iter().next().map(|(_, d)| d) {
+        Some(Definition::Component(c)) => c,
+        _ => ComponentDefinition::default(),
+    }
+}
+
+fn eval_component_rules(
+    component: &crate::library::ComponentDefinition,
+    pulls: &[(&str, crate::functions::pin_config::Pull)],
+    select_first_fn: &[&str],
+) -> TestResult<crate::functions::rules::RuleEvaluation> {
+    use crate::functions::pin_config::{PinConfig, PinConfigs};
+    use crate::functions::rules::{RuleBudget, compile, evaluate, view};
+    use crate::functions::{FunctionSelections, TerminalDeclaration, resolve};
+    use crate::library::TerminalClass;
+
+    let decls: Vec<TerminalDeclaration<'_>> = component
+        .terminals
+        .iter()
+        .map(|t| TerminalDeclaration {
+            terminal: t.id,
+            name: &t.name,
+            functions: match &t.class {
+                TerminalClass::Electrical(tf) => Some(tf),
+                _ => None,
+            },
+        })
+        .collect();
+    let mut selections = FunctionSelections::new();
+    for name in select_first_fn {
+        let term = component
+            .terminals
+            .iter()
+            .find(|t| t.name == *name)
+            .ok_or_else(|| format!("missing terminal {name}"))?;
+        if let TerminalClass::Electrical(tf) = &term.class
+            && let Some(first) = tf.functions.first()
+        {
+            selections.insert(term.id, first.id);
+        }
+    }
+    let resolution = resolve(&decls, &component.resources, &[], None, &selections)?;
+    let mut configs = PinConfigs::new();
+    for (name, pull) in pulls {
+        let term = component
+            .terminals
+            .iter()
+            .find(|t| t.name == *name)
+            .ok_or_else(|| format!("missing terminal {name}"))?;
+        configs.insert(
+            term.id,
+            PinConfig {
+                pull: Some(*pull),
+                ..PinConfig::default()
+            },
+        );
+    }
+    let rule_view = view(&decls, &component.resources, &resolution, &configs);
+    let compiled = compile(&component.pin_rules)?;
+    Ok(evaluate(&compiled, &rule_view, RuleBudget::default())?)
+}
+
+#[test]
+fn esp32_s3_wroom_1_v18_rhai_rules_gpio0_gpio46_gpio45_and_octal_pins() -> TestResult {
+    use crate::functions::pin_config::Pull;
+    use crate::functions::rules::RuleVerdict as Verdict;
+    use crate::library::TerminalClass;
+
+    let generic = esp32_s3_wroom_1_component(Some("esp32-s3-wroom-1"));
+    let tid = |comp: &crate::library::ComponentDefinition, name: &str| {
+        comp.terminals
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| t.id)
+            .ok_or_else(|| format!("missing terminal {name}"))
+    };
+    let io0 = tid(&generic, "IO0")?;
+    let io45 = tid(&generic, "IO45")?;
+    let io46 = tid(&generic, "IO46")?;
+    let io35 = tid(&generic, "IO35")?;
+
+    // 1. Clean default generic module: zero rule failures, all rules Ok, IO35/36/37 NOT reserved.
+    let clean = eval_component_rules(&generic, &[], &[])?;
+    assert!(clean.failures.is_empty(), "{:?}", clean.failures);
+    assert!(
+        clean
+            .outcomes
+            .iter()
+            .all(|o| matches!(o.verdict, Verdict::Ok)),
+        "untouched generic module should emit Ok: {:?}",
+        clean.outcomes
+    );
+    for pin in ["IO35", "IO36", "IO37"] {
+        let term = generic
+            .terminals
+            .iter()
+            .find(|t| t.name == pin)
+            .ok_or("missing pin")?;
+        if let TerminalClass::Electrical(tf) = &term.class {
+            assert!(
+                tf.design_default.is_some(),
+                "generic preset must not reserve {pin} by clearing design_default"
+            );
+        }
+    }
+
+    // 2. GPIO0 + GPIO46 joint download boot checks (Espressif WROOM-1/1U v1.8 pp. 14 & 39).
+    let both_low =
+        eval_component_rules(&generic, &[("IO0", Pull::Down), ("IO46", Pull::Down)], &[])?;
+    assert!(both_low.failures.is_empty(), "{:?}", both_low.failures);
+    assert!(
+        both_low.outcomes.iter().any(|o| match &o.verdict {
+            Verdict::Warn { message, terminals } => {
+                message.contains("GPIO0")
+                    && message.contains("GPIO46")
+                    && message.to_ascii_lowercase().contains("joint download boot")
+                    && terminals.contains(&io0)
+                    && terminals.contains(&io46)
+            }
+            _ => false,
+        }),
+        "GPIO0+GPIO46 both low must warn about joint download boot on both pins: {:?}",
+        both_low.outcomes
+    );
+
+    let invalid_strap =
+        eval_component_rules(&generic, &[("IO0", Pull::Down), ("IO46", Pull::Up)], &[])?;
+    assert!(
+        invalid_strap.failures.is_empty(),
+        "{:?}",
+        invalid_strap.failures
+    );
+    assert!(
+        invalid_strap.outcomes.iter().any(|o| match &o.verdict {
+            Verdict::Warn { message, terminals } => {
+                message.to_ascii_lowercase().contains("invalid")
+                    && message.contains("GPIO0")
+                    && message.contains("GPIO46")
+                    && terminals.contains(&io0)
+                    && terminals.contains(&io46)
+            }
+            _ => false,
+        }),
+        "GPIO0 low + GPIO46 high must flag invalid boot-mode strap: {:?}",
+        invalid_strap.outcomes
+    );
+
+    let io0_only = eval_component_rules(&generic, &[("IO0", Pull::Down)], &[])?;
+    assert!(io0_only.failures.is_empty(), "{:?}", io0_only.failures);
+    assert!(
+        io0_only.outcomes.iter().any(|o| match &o.verdict {
+            Verdict::Warn { message, terminals } => {
+                message.contains("GPIO0")
+                    && message.contains("GPIO46")
+                    && terminals.contains(&io0)
+                    && terminals.contains(&io46)
+            }
+            _ => false,
+        }),
+        "GPIO0 low alone must still reference GPIO46 for joint download boot: {:?}",
+        io0_only.outcomes
+    );
+
+    let io46_high = eval_component_rules(&generic, &[("IO46", Pull::Up)], &[])?;
+    assert!(io46_high.failures.is_empty(), "{:?}", io46_high.failures);
+    assert!(
+        io46_high.outcomes.iter().any(|o| match &o.verdict {
+            Verdict::Warn { message, terminals } => {
+                message.contains("GPIO46") && terminals.contains(&io46)
+            }
+            _ => false,
+        }),
+        "GPIO46 high must warn on IO46: {:?}",
+        io46_high.outcomes
+    );
+
+    // 3. GPIO45 VDD_SPI strapping note must qualify eFuse / PSRAM SKU dependency.
+    let io45_high = eval_component_rules(&generic, &[("IO45", Pull::Up)], &[])?;
+    assert!(io45_high.failures.is_empty(), "{:?}", io45_high.failures);
+    assert!(
+        io45_high.outcomes.iter().any(|o| match &o.verdict {
+            Verdict::Warn { message, terminals } => {
+                message.contains("VDD_SPI")
+                    && message.contains("eFuse")
+                    && message.contains("PSRAM")
+                    && terminals.contains(&io45)
+            }
+            _ => false,
+        }),
+        "GPIO45 warning must qualify PSRAM eFuse override: {:?}",
+        io45_high.outcomes
+    );
+
+    // 4. Generic preset: configuring IO35 emits a qualified Warn (never Forbid).
+    let generic_io35 = eval_component_rules(&generic, &[("IO35", Pull::Up)], &[])?;
+    assert!(
+        generic_io35.failures.is_empty(),
+        "{:?}",
+        generic_io35.failures
+    );
+    assert!(
+        generic_io35.outcomes.iter().any(|o| match &o.verdict {
+            Verdict::Warn { message, terminals } => {
+                message.contains("IO35")
+                    && message.to_ascii_lowercase().contains("octal")
+                    && message.to_ascii_lowercase().contains("sku")
+                    && terminals.contains(&io35)
+            }
+            _ => false,
+        }),
+        "generic preset IO35 pull must emit qualified warning, not forbid: {:?}",
+        generic_io35.outcomes
+    );
+    assert!(
+        generic_io35
+            .outcomes
+            .iter()
+            .all(|o| !matches!(o.verdict, Verdict::Forbid { .. })),
+        "generic preset must never forbid IO35/36/37: {:?}",
+        generic_io35.outcomes
+    );
+
+    // 5. Verified octal preset (N16R8): IO35/36/37 default to `ospi_reserved`
+    //    and activating `gpio35` or pulling `IO36` returns Forbid.
+    let octal = esp32_s3_wroom_1_component(Some("esp32-s3-wroom-1-n16r8"));
+    let octal_io35 = tid(&octal, "IO35")?;
+    let octal_io36 = tid(&octal, "IO36")?;
+    for pin in ["IO35", "IO36", "IO37"] {
+        let term = octal
+            .terminals
+            .iter()
+            .find(|t| t.name == pin)
+            .ok_or("missing pin")?;
+        if let TerminalClass::Electrical(tf) = &term.class {
+            let default_label = tf
+                .design_default
+                .and_then(|id| tf.functions.iter().find(|f| f.id == id))
+                .map(|f| f.label.as_str());
+            assert_eq!(
+                default_label,
+                Some("ospi_reserved"),
+                "verified octal preset must default {pin} to ospi_reserved"
+            );
+        }
+    }
+    let octal_clean = eval_component_rules(&octal, &[], &[])?;
+    assert!(
+        octal_clean.failures.is_empty(),
+        "{:?}",
+        octal_clean.failures
+    );
+    assert!(
+        octal_clean
+            .outcomes
+            .iter()
+            .all(|o| matches!(o.verdict, Verdict::Ok)),
+        "untouched octal variant should be Ok: {:?}",
+        octal_clean.outcomes
+    );
+    let octal_used = eval_component_rules(&octal, &[("IO36", Pull::Up)], &["IO35"])?;
+    assert!(octal_used.failures.is_empty(), "{:?}", octal_used.failures);
+    assert!(
+        octal_used.outcomes.iter().any(|o| match &o.verdict {
+            Verdict::Forbid { message, terminals } => {
+                message.contains("IO35")
+                    && message.to_ascii_lowercase().contains("octal")
+                    && terminals.contains(&octal_io35)
+                    && terminals.contains(&octal_io36)
+            }
+            _ => false,
+        }),
+        "verified octal preset must forbid active/pulled IO35/IO36/IO37: {:?}",
+        octal_used.outcomes
+    );
+    Ok(())
+}

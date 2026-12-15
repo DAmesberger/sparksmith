@@ -2312,7 +2312,19 @@ impl SchematicEditor {
         let world = |p: Pos2| snap(view.world(p), grid);
         self.pointer = response.hover_pos().map(world);
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0, t.viewport_bottom);
+        let dark = sparksmith_ui::theme::is_dark();
+        // P2-5: Crisp #f8fafc drafting sheet surface in Light mode for strong symbol/wire contrast.
+        let sheet_bg = if dark {
+            t.viewport_bottom
+        } else {
+            egui::Color32::from_rgb(0xf8, 0xfa, 0xfc)
+        };
+        let dot_color = if dark {
+            t.grid
+        } else {
+            egui::Color32::from_rgb(0xd4, 0xdc, 0xe6)
+        };
+        painter.rect_filled(rect, 0, sheet_bg);
         let mut step = 5.0 * scale;
         if step.is_finite() && step > 0.0 {
             const GRID_MIN_PX: f32 = 10.0;
@@ -2331,7 +2343,7 @@ impl SchematicEditor {
                 while x < rect.right() {
                     let mut y = start.y;
                     while y < rect.bottom() {
-                        painter.circle_filled(pos2(x, y), 0.8, t.grid);
+                        painter.circle_filled(pos2(x, y), 0.8, dot_color);
                         y += step;
                     }
                     x += step;

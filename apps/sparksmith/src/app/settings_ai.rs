@@ -2057,7 +2057,19 @@ fn model_choice_card(
             if let Some(why) = missing {
                 response.on_disabled_hover_text(why);
             }
-            let dirty = !active || !quick.key.is_empty() || quick.replacing;
+            let untouched_preset = settings.connection.is_none()
+                && quick.at.is_none()
+                && quick.key.is_empty()
+                && !quick.replacing
+                && matches!(
+                    quick.choice,
+                    Choice::Model(i)
+                        if shipped
+                            .endpoint_presets
+                            .get(i)
+                            .is_some_and(|p| p.endpoint == quick.draft)
+                );
+            let dirty = (!active && !untouched_preset) || !quick.key.is_empty() || quick.replacing;
             if ui_kit::button(ui, "Cancel", Button::Enabled(dirty))
                 .on_hover_text("Discard unsaved connection edits")
                 .clicked()
@@ -2232,13 +2244,24 @@ fn key_card_row(ui: &mut egui::Ui, quick: &mut Quick, focus: bool) {
                     let shown = if quick.show { "Hide" } else { "Show" };
                     let buttons = 2.0 * (t.control_height * 2.2) + t.space_8;
                     let width = (ui.available_width() - buttons).max(t.control_height);
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut quick.key)
-                            .id(id)
-                            .password(!quick.show)
-                            .hint_text(key_hint(ui, width))
-                            .desired_width(width),
-                    );
+                    // Match `kit::text_field` unified input border & radius across Settings › AI.
+                    let field_frame = egui::Frame::NONE
+                        .fill(t.field)
+                        .stroke(egui::Stroke::new(1.0, t.control_border))
+                        .corner_radius(t.control_radius)
+                        .inner_margin(egui::Margin::symmetric(t.space_8 as i8, 4));
+                    let response = field_frame
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut quick.key)
+                                    .id(id)
+                                    .frame(egui::Frame::NONE)
+                                    .password(!quick.show)
+                                    .hint_text(key_hint(ui, width))
+                                    .desired_width((width - 2.0 * t.space_8).max(40.0)),
+                            )
+                        })
+                        .inner;
                     let response = kit::named_by_row(ui, response);
                     if focus {
                         response.request_focus();

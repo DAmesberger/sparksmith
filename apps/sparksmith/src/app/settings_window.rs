@@ -395,7 +395,7 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry {
         page: SettingsPage::AccountLibraries,
         label: "X25519 key",
-        description: "Zero-knowledge E2EE keypair and Recovery Key in the OS keychain",
+        description: "End-to-end encryption keypair and Recovery Key stored in your OS keychain",
         keywords: &[
             "e2ee",
             "recovery key",
@@ -1021,18 +1021,41 @@ impl SettingsWindow {
         let mut waiver_changed = false;
         let mut profile_changed = false;
         let profiles = self.profiles.get_or_insert_with(profile_choices).clone();
+        // Subtle modal backdrop scrim so underlying canvas copper and CTAs recede cleanly.
+        {
+            let scrim = if sparksmith_ui::theme::is_dark() {
+                egui::Color32::from_black_alpha(96)
+            } else {
+                egui::Color32::from_black_alpha(44)
+            };
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique("settings-backdrop-scrim"),
+            ))
+            .rect_filled(ctx.content_rect(), 0.0, scrim);
+        }
+        let compact_page = self.search.trim().is_empty()
+            && matches!(
+                self.page,
+                SettingsPage::RulesFab | SettingsPage::Updates | SettingsPage::About
+            );
         let closed = ui_kit::Window::new(egui::Id::unique("app-settings"), "settings", "Settings")
             .cards(3.15)
             .show_body(ctx, |ui| {
                 super::help_sheet::region(ui, ui.max_rect(), "panel/settings", 2);
                 let t = Tokens::get();
                 let total_w = ui.available_width().max(320.0);
-                let pane_h = (ui.ctx().content_rect().height()
+                // Keep Settings vertically centered below the top application bar
+                // (never flush to y=0) and compact on lighter tabs (Rules & fab / Updates / About).
+                let max_h = (ui.ctx().content_rect().height()
+                    - sparksmith_ui::toolbar::APP_BAR_HEIGHT
                     - t.form_header_height
                     - t.form_footer_height
-                    - t.space_24 * 2.0
+                    - t.space_24 * 3.0
                     - t.space_12 * 2.0)
                     .max(320.0);
+                let target_cap = if compact_page { 480.0_f32 } else { 740.0_f32 };
+                let pane_h = max_h.min(target_cap);
                 let (full_rect, _) =
                     ui.allocate_exact_size(egui::vec2(total_w, pane_h), egui::Sense::hover());
                 let rail_w =
@@ -2617,7 +2640,7 @@ fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
     kit::section(
         ui,
         "settings-e2ee-keys",
-        "Zero-Knowledge E2EE Keys (OS Keychain)",
+        "End-to-End Encryption Keys",
         false,
         None,
         |ui| {
