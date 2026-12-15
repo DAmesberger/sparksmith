@@ -738,10 +738,50 @@ impl App {
                     if cancelled {
                         let _ = done.send(());
                     } else {
+                        let coop_active = self.is_coop_room_active();
+                        let multi_board = self.project_workspace.is_multi_board();
+                        let pre_rev = self.engine.revision();
+                        let pre_snapshot =
+                            (coop_active || multi_board).then(|| self.engine.to_file());
                         let host = self.files.host_file();
                         let (_, engine, assistant) = self.window_for_assistant(None);
                         let ((), changes) = assistant.session.lend_file(engine, &host, work);
-                        self.file_changes(changes, true);
+                        let has_file_open_or_new = changes.iter().any(|c| {
+                            matches!(
+                                c,
+                                sparksmith_automation::FileChange::Opened { .. }
+                                    | sparksmith_automation::FileChange::New { .. }
+                            )
+                        });
+                        let has_file_save = changes
+                            .iter()
+                            .any(|c| matches!(c, sparksmith_automation::FileChange::Saved { .. }));
+                        if coop_active
+                            && (has_file_open_or_new
+                                || has_file_save
+                                || self.engine.revision() != pre_rev)
+                        {
+                            if let Some(snapshot) = pre_snapshot {
+                                let _ = self.engine.replace_document(snapshot);
+                                self.note_coop_engine_sync();
+                            }
+                            self.say(
+                                crate::kit::severity::Level::Warning,
+                                "Refused unguarded workflow mutation/file operation while a Co-op Room is active.",
+                            );
+                        } else if multi_board && (has_file_open_or_new || has_file_save) {
+                            if has_file_open_or_new {
+                                if let Some(snapshot) = pre_snapshot {
+                                    let _ = self.engine.replace_document(snapshot);
+                                }
+                            }
+                            self.say(
+                                crate::kit::severity::Level::Warning,
+                                "Refused whole-file workflow open/save while a multi-board project is active.",
+                            );
+                        } else {
+                            self.file_changes(changes, true);
+                        }
                         let _ = done.send(());
                     }
                 }
@@ -805,7 +845,7 @@ impl App {
     /// Run a call of the run, or, for the one entry made ready off the
     /// UI thread ([`run_calls::ROUTED`]), start making it ready on a fork;
     /// the call then runs on this thread with it ([`Self::serve_preparing`]).
-    fn run_or_prepare(
+    pub(super) fn run_or_prepare(
         &mut self,
         ctx: &egui::Context,
         request: crate::assistant::worker::ToolRequest,

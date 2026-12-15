@@ -18,7 +18,7 @@ use crate::report::{RequestFacts, RunFacts};
 use crate::settings::PluginLimits;
 use crate::usage::Tally;
 use crate::verbs;
-use crate::{CallState, Error, Event, Result, Stop, legacy};
+use crate::{CallState, Error, Event, Result, Stop};
 use serde_json::{Value, json};
 use sparksmith_automation::Grant;
 use std::collections::{BTreeMap, HashMap};
@@ -290,8 +290,6 @@ pub(crate) struct ToolContext<'a> {
     pub(crate) grant: Grant,
     /// The open turn every call joins (a workflow run's).
     pub(crate) turn: Option<String>,
-    /// The replies call the tools of before the verbs ([`legacy`]).
-    pub(crate) legacy: bool,
     /// Reported in the review: which document's pages the model looked at.
     pub(crate) facts: Vec<documents::DocumentFacts>,
 
@@ -326,25 +324,8 @@ fn dispatch_tool_call(
     let (verb, arguments, label) = if verbs::NAMES.contains(&name) {
         (name, input.clone(), label(name, input))
     } else {
-        let translated = if context.legacy {
-            let (name, input) = (name.to_owned(), input.clone());
-            desk::with(context.desk, move |session| {
-                legacy::translate(session, &name, &input)
-            })
-            .flatten()
-        } else {
-            None
-        };
-        match translated {
-            Some(Ok((verb, arguments))) => (verb, arguments, name.to_owned()),
-            Some(Err(why)) => {
-                return (name.to_owned(), reply(json!({"refused": why}), true, None));
-            }
-            None => {
-                let refused = verb_call(context, name, input.clone()).envelope;
-                return (name.to_owned(), reply(refused["error"].clone(), true, None));
-            }
-        }
+        let refused = verb_call(context, name, input.clone()).envelope;
+        return (name.to_owned(), reply(refused["error"].clone(), true, None));
     };
     if inspect_dedupe.has_candidate(verb, &arguments) {
         let live_rev = desk::with(context.desk, |session| session.engine().revision());
@@ -1513,7 +1494,6 @@ mod control_tests {
             desk: &mut session,
             grant: Grant::default(),
             turn: None,
-            legacy: false,
             facts: Vec::new(),
             pages: None,
         };
@@ -1666,7 +1646,6 @@ mod control_tests {
             desk: &mut session,
             grant: Grant::default(),
             turn: None,
-            legacy: false,
             facts: Vec::new(),
             pages: None,
         };

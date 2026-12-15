@@ -29,9 +29,9 @@ use sparksmith_assist::hub_org::{
     HubOrgClient, OrgDetailReply, OrgPolicy, OrgSlug, OrgSummary, ProjectDetail, RolledUpBom,
 };
 use sparksmith_assist::hub_review::{
-    AiPrivacyMode, CreateNoteRequest, CreateReviewRequest, DocSlug, HubReviewClient,
-    NoteStatusFilter, ProjectAiPreferences, ProjectNote, ProjectReviewsReply, ResearchDoc,
-    ResearchDocSummary, WorkspaceSummary,
+    AiPrivacyMode, CreateReviewRequest, DocSlug, HubReviewClient, NoteStatusFilter,
+    ProjectAiPreferences, ProjectNote, ProjectReviewsReply, ResearchDoc, ResearchDocSummary,
+    WorkspaceSummary,
 };
 use sparksmith_assist::project_sync::{
     DownloadedRemix, InitialProjectSettings, LocalSyncRecord, OrgEscrowConfig, ProjectSyncClient,
@@ -418,18 +418,42 @@ struct SpatialJumpTarget {
     refdes: Option<String>,
 }
 
-/// Result of a background Phase B review workspace job.
+/// Result of a background Phase B review workspace job, strictly bound to its
+/// originating `(project, board, opening_epoch)` so delayed responses can never
+/// overwrite another board's state.
 enum ReviewJobDone {
     LoadedWorkspace {
+        target_project: SyncProjectRef,
+        target_board: SyncBoardSlug,
+        target_revision: SyncHash,
+        opening_epoch: u64,
         summary: Box<WorkspaceSummary>,
         notes: Vec<ProjectNote>,
         reviews: Option<ProjectReviewsReply>,
         docs: Vec<ResearchDocSummary>,
     },
-    LoadedDoc(ResearchDoc),
-    SavedDoc(ResearchDoc),
-    DeletedDoc(String),
+    LoadedDoc {
+        target_project: SyncProjectRef,
+        target_board: SyncBoardSlug,
+        opening_epoch: u64,
+        doc: ResearchDoc,
+    },
+    SavedDoc {
+        target_project: SyncProjectRef,
+        target_board: SyncBoardSlug,
+        opening_epoch: u64,
+        doc: ResearchDoc,
+    },
+    DeletedDoc {
+        target_project: SyncProjectRef,
+        target_board: SyncBoardSlug,
+        opening_epoch: u64,
+        slug: String,
+    },
     UploadedAsset {
+        target_project: SyncProjectRef,
+        target_board: SyncBoardSlug,
+        opening_epoch: u64,
         slug: String,
         filename: String,
     },
@@ -437,8 +461,30 @@ enum ReviewJobDone {
         filename: String,
         path: PathBuf,
     },
-    Mutated(String),
-    Failed(String),
+    NoteCreated {
+        submission_id: u64,
+        target_project: SyncProjectRef,
+        target_board: SyncBoardSlug,
+        target_revision: SyncHash,
+        opening_epoch: u64,
+        note_id: u64,
+    },
+    NoteFailed {
+        submission_id: u64,
+        error: String,
+    },
+    Mutated {
+        target_project: SyncProjectRef,
+        target_board: SyncBoardSlug,
+        opening_epoch: u64,
+        message: String,
+    },
+    Failed {
+        target_project: SyncProjectRef,
+        target_board: SyncBoardSlug,
+        opening_epoch: u64,
+        error: String,
+    },
 }
 
 /// Result of a background Phase C org / program / AI privacy job.
@@ -473,6 +519,9 @@ pub(super) struct RecoveryKeyModal {
 /// Result of a background current-project sync worker job.
 enum JobDone {
     Refreshed {
+        target_project: SyncProjectRef,
+        target_board: SyncBoardSlug,
+        opening_epoch: u64,
         record: Option<LocalSyncRecord>,
         revisions: Vec<SyncOwnerRevision>,
         share_url: Option<String>,
@@ -482,7 +531,9 @@ enum JobDone {
         error: Option<String>,
     },
     Uploaded {
+        target_project: SyncProjectRef,
         board: SyncBoardSlug,
+        opening_epoch: u64,
         record: LocalSyncRecord,
         revisions: Vec<SyncOwnerRevision>,
         share_url: Option<String>,
@@ -490,6 +541,9 @@ enum JobDone {
         public_fab_zip_error: Option<String>,
     },
     Diverged {
+        target_project: SyncProjectRef,
+        target_board: SyncBoardSlug,
+        opening_epoch: u64,
         message: String,
         revisions: Vec<SyncOwnerRevision>,
         account_copy: Option<PathBuf>,
@@ -502,7 +556,12 @@ enum JobDone {
         visibility: SyncVisibility,
         share_url: Option<String>,
     },
-    MilestoneCreated(HubMilestoneTag),
+    MilestoneCreated {
+        target_project: SyncProjectRef,
+        target_board: SyncBoardSlug,
+        opening_epoch: u64,
+        tag: HubMilestoneTag,
+    },
     Failed(String),
 }
 
@@ -550,16 +609,42 @@ impl VisibilityChoice {
 
 const MAX_PREVIEW_TEXTURES: usize = 48;
 
+/// Identity binding a Co-op Room connection, pending join, or remote op stream
+/// strictly to one `(project_epoch, project, board_id, engine_generation,
+/// base_revision)`. Any mismatch causes the stale room or join to be dropped
+/// without touching the active board's `Engine`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CoopBoardBinding {
+    pub project_epoch: u64,
+    pub project: SyncProjectRef,
+    pub board_id: SyncBoardSlug,
+    pub engine_generation: u64,
+    pub base_revision: SyncHash,
+}
+
 /// Result sent back from the off-thread Co-op Room connection task.
 enum CoopConnectResult {
     Connected {
         handle: Box<CollabSessionHandle>,
         invite_url: String,
+        binding: CoopBoardBinding,
     },
-    PlanRequired(String),
-    E2eeUnsupported(String),
-    ResyncRequired(String),
-    Failed(String),
+    PlanRequired {
+        binding: CoopBoardBinding,
+        message: String,
+    },
+    E2eeUnsupported {
+        binding: CoopBoardBinding,
+        message: String,
+    },
+    ResyncRequired {
+        binding: CoopBoardBinding,
+        message: String,
+    },
+    Failed {
+        binding: CoopBoardBinding,
+        message: String,
+    },
 }
 
 /// UI actions emitted by the `Co-op Room (Experimental)` section inside `Project Sync…`.
@@ -589,6 +674,8 @@ pub(super) struct CoopRoomState {
     pub(super) pending_resync_pull: bool,
     pub(super) note: Option<String>,
     pub(super) busy: bool,
+    pending_binding: Option<CoopBoardBinding>,
+    active_binding: Option<CoopBoardBinding>,
     connecting: Option<Receiver<CoopConnectResult>>,
     handle: Option<CollabSessionHandle>,
     reconciler: Option<CollabReconciler>,
@@ -607,6 +694,12 @@ impl CoopRoomState {
         })
     }
 
+    pub(super) fn is_active_or_connecting(&self) -> bool {
+        self.handle.is_some()
+            || self.connecting.is_some()
+            || !matches!(self.status, LiveSessionStatus::Offline)
+    }
+
     fn sync_canvas(&self) {
         if matches!(self.status, LiveSessionStatus::Connected { .. }) {
             collab_ui::sync_canvas_presence(self.local_session_id.clone(), self.peers.clone());
@@ -616,6 +709,8 @@ impl CoopRoomState {
     }
 
     fn reset(&mut self) {
+        self.pending_binding = None;
+        self.active_binding = None;
         self.connecting = None;
         self.reconciler = None;
         if let Some(handle) = self.handle.take() {
@@ -831,8 +926,15 @@ pub(super) struct ProjectSyncWindow {
     /// Path of the open file this window was opened for (resets state if the
     /// user opens a different project).
     for_path: Option<PathBuf>,
+    /// Monotonic epoch incremented whenever the active document or active board
+    /// switches, invalidating stale async sync/review/co-op callbacks.
+    project_epoch: u64,
+    /// Last active board ID observed for this project (triggers board-switch isolation).
+    last_observed_board_id: String,
+    /// Last `Engine::opening()` observed outside Co-op's own reconciler updates.
+    last_observed_opening: u64,
     /// Local sync state for the open file, if already synced once.
-    record: Option<LocalSyncRecord>,
+    pub(super) record: Option<LocalSyncRecord>,
     /// Pending `remix_of` attribution for an unsynced remixed project.
     pending_remix: Option<SyncRemixOf>,
     /// Project slug input (first sync).
@@ -1012,7 +1114,14 @@ impl ProjectSyncWindow {
         self.new_milestone_name = "Rev A".into();
         self.new_milestone_stage = Some(MilestoneStage::Proto);
         if !same_project {
+            self.project_epoch = self.project_epoch.saturating_add(1);
             self.coop.reset();
+            self.review_state.summary = None;
+            self.review_state.notes.clear();
+            self.review_state.reviews.clear();
+            self.review_state.approved_count = 0;
+            self.review_state.changes_requested_count = 0;
+            self.review_job = None;
         }
 
         if let Some(p) = &path
@@ -1815,10 +1924,19 @@ impl App {
                     });
                 }
                 Some(rec) => {
-                    let board_slug = self.active_sync_board_slug();
-                    let is_single_main =
-                        !self.project_workspace.is_multi_board() && board_slug.as_str() == "main";
-                    let board_head = rec.parent_for_board(&board_slug, is_single_main);
+                    let active_board_res = self.active_sync_board_slug();
+                    let board_head = active_board_res
+                        .as_ref()
+                        .ok()
+                        .and_then(|slug| rec.parent_for_board(slug));
+                    let board_label = match &active_board_res {
+                        Ok(slug) => slug.as_str().to_owned(),
+                        Err(_) => format!(
+                            "{} (invalid Hub board slug)",
+                            self.project_workspace.active_board_id()
+                        ),
+                    };
+                    let board_valid = active_board_res.is_ok();
                     let slug = format!(
                         "{}/{}",
                         rec.project.publisher.as_str(),
@@ -1829,7 +1947,10 @@ impl App {
                         .unwrap_or_else(|| "Not synced yet".to_owned());
                     kit::section(ui, "sync-status", "Synced project", true, None, |ui| {
                         kit::value_row(ui, "Project", &slug);
-                        kit::value_row(ui, "Board", board_slug.as_str());
+                        kit::value_row(ui, "Board", &board_label);
+                        if let Err(err) = &active_board_res {
+                            kit::refusal(ui, err);
+                        }
                         kit::value_row(ui, "Last synced", &short_sha);
                         kit::value_row(ui, "Local file", &path.display().to_string());
                         if let Some(url) = &self.project_sync.share_url {
@@ -1881,14 +2002,18 @@ impl App {
                             if ui_kit::button(
                                 ui,
                                 "Sync now",
-                                Button::Enabled(!busy && !dirty),
+                                Button::Enabled(!busy && !dirty && board_valid),
                             )
                             .clicked()
                             {
                                 want_upload = true;
                             }
-                            if ui_kit::button(ui, "Refresh history", Button::Enabled(!busy))
-                                .clicked()
+                            if ui_kit::button(
+                                ui,
+                                "Refresh history",
+                                Button::Enabled(!busy && board_valid),
+                            )
+                            .clicked()
                             {
                                 want_refresh = true;
                             }
@@ -1914,7 +2039,7 @@ impl App {
                                     } else {
                                         ""
                                     };
-                                    let e2ee_mark = if rev.revision.e2ee.is_some() {
+                                    let e2ee_mark = if rev.revision.is_e2ee() {
                                         " · E2EE"
                                     } else {
                                         ""
@@ -1924,7 +2049,7 @@ impl App {
                                         format_bytes(rev.revision.bytes),
                                         rev.machine.as_str()
                                     );
-                                    let env = rev.revision.e2ee.as_deref().cloned();
+                                    let env = rev.revision.project_e2ee().cloned();
                                     ui.push_id(sha.to_string(), |ui| {
                                         if kit::summary_row(
                                             ui,
@@ -2029,11 +2154,15 @@ impl App {
                 return;
             }
             CoopSectionAction::UndoLocal => {
-                let _ = self.coop_undo_local();
+                if let Err(err) = self.coop_undo_local() {
+                    self.say(Level::Warning, format!("Co-op undo refused: {err}"));
+                }
                 return;
             }
             CoopSectionAction::RedoLocal => {
-                let _ = self.coop_redo_local();
+                if let Err(err) = self.coop_redo_local() {
+                    self.say(Level::Warning, format!("Co-op redo refused: {err}"));
+                }
                 return;
             }
             CoopSectionAction::ResyncFromHub => {
@@ -2108,7 +2237,10 @@ impl App {
         if let Some((sha, env)) = want_compare_rev
             && let Some(rec) = self.project_sync.record.clone()
         {
-            self.compare_with_hub_revision(ctx, rec.project, sha, env);
+            match self.active_sync_board_slug() {
+                Ok(board) => self.compare_with_hub_revision(ctx, rec.project, board, sha, env),
+                Err(msg) => self.project_sync.error = Some(msg),
+            }
             return;
         }
         if want_create_milestone && let Some(rec) = self.project_sync.record.clone() {
@@ -2154,25 +2286,106 @@ impl App {
         if self.project_sync.is_test_offline_override() {
             return;
         }
-        let Some(rec) = self.project_sync.record.clone() else {
-            return;
-        };
-        let registry_url = self.sources.registry_setting().url;
         if let ReviewAction::SelectNote(sel) = action {
             self.project_sync.review_state.selected_note_id = sel;
             self.project_sync.review_state.publish_to_canvas();
             return;
         }
+        let opening_epoch = self.project_sync.project_epoch;
+        // Typed CreateNote carries its own captured `(project, board, revision_sha)` so
+        // switching boards mid-submission still targets the exact original capture!
+        let (target_project, target_board, target_revision) = match &action {
+            ReviewAction::CreateNote {
+                submission_id,
+                project,
+                request,
+            } => {
+                let proj = project
+                    .clone()
+                    .or_else(|| self.project_sync.record.as_ref().map(|r| r.project.clone()));
+                let Some(proj) = proj else {
+                    let msg = "Sync this project once before creating a Team Note.".to_owned();
+                    crate::spot_tool::fail_team_note_submission(*submission_id, msg.clone());
+                    self.project_sync.review_state.error_message = Some(msg);
+                    return;
+                };
+                let board = match request.board.clone() {
+                    Some(b) => b,
+                    None => match self.active_sync_board_slug() {
+                        Ok(b) => b,
+                        Err(msg) => {
+                            crate::spot_tool::fail_team_note_submission(
+                                *submission_id,
+                                msg.clone(),
+                            );
+                            self.project_sync.review_state.error_message = Some(msg);
+                            return;
+                        }
+                    },
+                };
+                let rev = request.revision_sha.or_else(|| {
+                    self.project_sync
+                        .record
+                        .as_ref()
+                        .and_then(|r| r.parent_for_board(&board))
+                });
+                let Some(rev) = rev else {
+                    let msg = format!(
+                        "Sync board '{}' once before adding a Team Note.",
+                        board.as_str()
+                    );
+                    crate::spot_tool::fail_team_note_submission(*submission_id, msg.clone());
+                    self.project_sync.review_state.error_message = Some(msg);
+                    return;
+                };
+                (proj, board, rev)
+            }
+            _ => {
+                let Some(rec) = self.project_sync.record.clone() else {
+                    return;
+                };
+                let board = match self.active_sync_board_slug() {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        self.project_sync.review_state.error_message = Some(msg);
+                        return;
+                    }
+                };
+                let Some(rev) = rec.parent_for_board(&board) else {
+                    self.project_sync.review_state.error_message = Some(format!(
+                        "Sync board '{}' once before opening board reviews or signing off.",
+                        board.as_str()
+                    ));
+                    return;
+                };
+                (rec.project, board, rev)
+            }
+        };
         if self.project_sync.review_job.is_some() {
+            if let ReviewAction::CreateNote { submission_id, .. } = &action {
+                crate::spot_tool::fail_team_note_submission(
+                    *submission_id,
+                    "Another Hub review request is already in flight. Click Retry in a moment."
+                        .into(),
+                );
+            }
             return;
         }
+        let registry_url = self.sources.registry_setting().url;
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         self.project_sync.review_state.error_message = None;
         self.project_sync.review_state.status_message = None;
         self.project_sync.review_job = Some(rx);
         std::thread::spawn(move || {
-            let done = run_review_action_job(&registry_url, &rec, action);
+            let done = run_review_action_job(
+                &registry_url,
+                &target_project,
+                &target_board,
+                target_revision,
+                opening_epoch,
+                action,
+            );
             let _ = tx.send(done);
             wake.request_repaint();
         });
@@ -2434,10 +2647,19 @@ impl App {
             let outcome = match default_hub_downloads_dir() {
                 Ok(dir) => match ProjectSyncClient::from_keychain(&registry_url) {
                     Ok(client) => {
-                        match client
-                            .download_project_to_dir_decrypted(&project, sha256, None, &dir, "hub")
-                        {
-                            Ok(path) => HubJobDone::OpenedProject { label, path },
+                        match resolve_remote_board_for_project(&client, &project, Some(sha256)) {
+                            Ok((board, resolved_sha)) => match client
+                                .download_board_to_dir_decrypted(
+                                    &project,
+                                    &board,
+                                    resolved_sha,
+                                    None,
+                                    &dir,
+                                    "hub",
+                                ) {
+                                Ok(path) => HubJobDone::OpenedProject { label, path },
+                                Err(e) => HubJobDone::Failed(e.to_string()),
+                            },
                             Err(e) => HubJobDone::Failed(e.to_string()),
                         }
                     }
@@ -2472,18 +2694,9 @@ impl App {
                     // Try authenticated owner download first when signed in; fall back to
                     // public share download so public Hub links work with zero account.
                     let owner_try = ProjectSyncClient::from_keychain(&registry_url).and_then(|c| {
-                        let sha = match revision {
-                            Some(sha) => sha,
-                            None => c
-                                .list_revisions(&project, SyncPage::default())?
-                                .revisions
-                                .first()
-                                .map(|r| r.revision.sha256)
-                                .ok_or_else(|| {
-                                    SyncError::Config("Project has no synced revisions yet.".into())
-                                })?,
-                        };
-                        c.download_project_to_dir_decrypted(&project, sha, None, &dir, "hub")
+                        let (board, sha) =
+                            resolve_remote_board_for_project(&c, &project, revision)?;
+                        c.download_board_to_dir_decrypted(&project, &board, sha, None, &dir, "hub")
                     });
                     match owner_try {
                         Ok(path) => HubJobDone::OpenedProject { label, path },
@@ -2547,14 +2760,26 @@ impl App {
         });
     }
 
-    pub(super) fn active_sync_board_slug(&self) -> SyncBoardSlug {
-        SyncBoardSlug::parse(self.project_workspace.active_board_id())
-            .unwrap_or_else(SyncBoardSlug::main)
+    pub(super) fn active_sync_board_slug(&self) -> Result<SyncBoardSlug, String> {
+        let raw = self.project_workspace.active_board_id();
+        SyncBoardSlug::parse(raw).ok_or_else(|| {
+            format!(
+                "Active board ID '{raw}' is not a valid Hub board slug (use lowercase letters, digits, and single hyphens). Fix the board ID before syncing or collaborating."
+            )
+        })
     }
 
     fn start_sync_refresh(&mut self, ctx: &egui::Context, rec: LocalSyncRecord) {
         let registry_url = self.sources.registry_setting().url;
-        let board_slug = self.active_sync_board_slug();
+        let board_slug = match self.active_sync_board_slug() {
+            Ok(b) => b,
+            Err(msg) => {
+                self.project_sync.error = Some(msg);
+                return;
+            }
+        };
+        let opening_epoch = self.project_sync.project_epoch;
+        let target_project = rec.project.clone();
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         self.project_sync.error = None;
@@ -2574,9 +2799,8 @@ impl App {
                             let e2ee_policy = e2ee_client
                                 .as_ref()
                                 .and_then(|c| c.get_project_policy(&rec.project).ok());
-                            let milestones = e2ee_client
-                                .as_ref()
-                                .and_then(|c| c.list_milestones(&rec.project).ok())
+                            let milestones = client
+                                .list_board_milestones(&rec.project, &board_slug)
                                 .map(|m| m.milestones)
                                 .unwrap_or_default();
                             let org_policy = OrgSlug::parse(rec.project.publisher.as_str())
@@ -2585,6 +2809,9 @@ impl App {
                                         .and_then(|oc| oc.get_org_policy(&org_slug).ok())
                                 });
                             JobDone::Refreshed {
+                                target_project,
+                                target_board: board_slug,
+                                opening_epoch,
                                 record: Some(rec),
                                 revisions: list.revisions,
                                 share_url,
@@ -2595,6 +2822,9 @@ impl App {
                             }
                         }
                         Err(e) => JobDone::Refreshed {
+                            target_project,
+                            target_board: board_slug,
+                            opening_epoch,
                             record: Some(rec),
                             revisions: Vec::new(),
                             share_url: None,
@@ -2614,16 +2844,22 @@ impl App {
 
     fn start_create_milestone(&mut self, ctx: &egui::Context, rec: LocalSyncRecord) {
         let registry_url = self.sources.registry_setting().url;
-        let board_slug = self.active_sync_board_slug();
-        let is_single_main =
-            !self.project_workspace.is_multi_board() && board_slug.as_str() == "main";
-        let Some(revision) = rec.parent_for_board(&board_slug, is_single_main) else {
+        let board_slug = match self.active_sync_board_slug() {
+            Ok(b) => b,
+            Err(msg) => {
+                self.project_sync.error = Some(msg);
+                return;
+            }
+        };
+        let Some(revision) = rec.parent_for_board(&board_slug) else {
             self.project_sync.error = Some(format!(
                 "Sync board '{}' once before tagging a milestone.",
                 board_slug.as_str()
             ));
             return;
         };
+        let opening_epoch = self.project_sync.project_epoch;
+        let target_project = rec.project.clone();
         let name = self.project_sync.new_milestone_name.trim().to_owned();
         let stage = self
             .project_sync
@@ -2635,7 +2871,7 @@ impl App {
         self.project_sync.status = None;
         self.project_sync.job = Some((format!("Tagging milestone {name}…"), rx));
         std::thread::spawn(move || {
-            let done = match HubE2eeClient::from_keychain(&registry_url) {
+            let done = match ProjectSyncClient::from_keychain(&registry_url) {
                 Ok(client) => {
                     let sig = keychain_load_keypair(&registry_url)
                         .ok()
@@ -2651,8 +2887,13 @@ impl App {
                         author_sig: sig,
                         created_at: 0,
                     };
-                    match client.create_milestone(&rec.project, &tag) {
-                        Ok(created) => JobDone::MilestoneCreated(created),
+                    match client.create_board_milestone(&rec.project, &board_slug, &tag) {
+                        Ok(created) => JobDone::MilestoneCreated {
+                            target_project,
+                            target_board: board_slug,
+                            opening_epoch,
+                            tag: created,
+                        },
                         Err(e) => JobDone::Failed(e.to_string()),
                     }
                 }
@@ -2687,8 +2928,14 @@ impl App {
         let e2ee_requested = visibility == SyncVisibility::Private
             && (self.project_sync.e2ee_enabled || self.project_sync.org_require_e2ee);
         let org_escrow_pubkey = self.project_sync.org_escrow_pubkey_b64.clone();
-        let board_slug = self.active_sync_board_slug();
-        let is_multi_board = self.project_workspace.is_multi_board();
+        let board_slug = match self.active_sync_board_slug() {
+            Ok(b) => b,
+            Err(msg) => {
+                self.project_sync.error = Some(msg);
+                return;
+            }
+        };
+        let opening_epoch = self.project_sync.project_epoch;
         let editor_file: EditorFile = self.engine.to_file();
 
         let (tx, rx) = mpsc::channel();
@@ -2712,7 +2959,7 @@ impl App {
                 &registry_url,
                 &path,
                 &board_slug,
-                is_multi_board,
+                opening_epoch,
                 &editor_file,
                 existing,
                 pending_remix,
@@ -2737,7 +2984,13 @@ impl App {
         beside: PathBuf,
     ) {
         let registry_url = self.sources.registry_setting().url;
-        let board_slug = self.active_sync_board_slug();
+        let board_slug = match self.active_sync_board_slug() {
+            Ok(b) => b,
+            Err(msg) => {
+                self.project_sync.error = Some(msg);
+                return;
+            }
+        };
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         self.project_sync.error = None;
@@ -2898,13 +3151,88 @@ impl App {
         });
     }
 
+    fn sync_active_board_and_review_target(&mut self) {
+        let active_board_raw = self.project_workspace.active_board_id().to_owned();
+        let current_opening = self.engine.opening();
+        let board_changed = !self.project_sync.last_observed_board_id.is_empty()
+            && self.project_sync.last_observed_board_id != active_board_raw;
+        let coop_expected_opening = self
+            .project_sync
+            .coop
+            .active_binding
+            .as_ref()
+            .map(|b| b.engine_generation)
+            .or_else(|| {
+                self.project_sync
+                    .coop
+                    .pending_binding
+                    .as_ref()
+                    .map(|b| b.engine_generation)
+            });
+        let opening_changed = self.project_sync.last_observed_opening != 0
+            && self.project_sync.last_observed_opening != current_opening
+            && coop_expected_opening != Some(current_opening);
+
+        if board_changed || opening_changed {
+            self.project_sync.project_epoch = self.project_sync.project_epoch.saturating_add(1);
+            self.project_sync.revisions.clear();
+            self.project_sync.milestones.clear();
+            self.project_sync.review_state.summary = None;
+            self.project_sync.review_state.notes.clear();
+            self.project_sync.review_state.reviews.clear();
+            self.project_sync.review_state.approved_count = 0;
+            self.project_sync.review_state.changes_requested_count = 0;
+            self.leave_or_cancel_coop_for_board_switch(Some(if board_changed {
+                "Left Co-op Room after switching boards."
+            } else {
+                "Left Co-op Room after switching documents."
+            }));
+        }
+        self.project_sync.last_observed_board_id = active_board_raw;
+        self.project_sync.last_observed_opening = current_opening;
+
+        let active_board = self.active_sync_board_slug().ok();
+        let active_project = self.project_sync.record.as_ref().map(|r| r.project.clone());
+        let active_rev = self
+            .project_sync
+            .record
+            .as_ref()
+            .zip(active_board.as_ref())
+            .and_then(|(rec, board)| rec.parent_for_board(board));
+        self.project_sync.review_state.active_project = active_project.clone();
+        self.project_sync.review_state.active_board = active_board.clone();
+        self.project_sync.review_state.active_revision_sha = active_rev;
+        if self.project_sync.review_state.signed_in {
+            review_pins_ui::set_active_review_target(active_project, active_board, active_rev);
+        }
+    }
+
+    fn matches_active_sync_target(
+        &self,
+        target_project: &SyncProjectRef,
+        target_board: &SyncBoardSlug,
+        opening_epoch: u64,
+    ) -> bool {
+        opening_epoch == self.project_sync.project_epoch
+            && self.project_workspace.active_board_id() == target_board.as_str()
+            && self
+                .project_sync
+                .record
+                .as_ref()
+                .is_none_or(|r| &r.project == target_project)
+    }
+
     fn poll_project_sync(&mut self, ctx: &egui::Context) {
+        self.sync_active_board_and_review_target();
         if let Some((_, rx)) = &self.project_sync.job
             && let Ok(done) = rx.try_recv()
         {
             self.project_sync.job = None;
             match done {
                 JobDone::Refreshed {
+                    target_project,
+                    target_board,
+                    opening_epoch,
                     record,
                     revisions,
                     share_url,
@@ -2913,6 +3241,13 @@ impl App {
                     org_policy,
                     error,
                 } => {
+                    if !self.matches_active_sync_target(
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                    ) {
+                        return;
+                    }
                     if let Some(rec) = record {
                         self.project_sync.record = Some(rec);
                     }
@@ -2940,7 +3275,7 @@ impl App {
                             self.project_sync.revisions.first().cloned(),
                             self.files.path().map(std::path::Path::to_path_buf),
                         ) {
-                            let env = latest.revision.e2ee.as_deref().cloned();
+                            let env = latest.revision.project_e2ee().cloned();
                             self.start_sync_restore(
                                 ctx,
                                 rec.project,
@@ -2956,17 +3291,19 @@ impl App {
                     }
                 }
                 JobDone::Uploaded {
+                    target_project,
                     board,
+                    opening_epoch,
                     record,
                     revisions,
                     share_url,
                     generated_recovery,
                     public_fab_zip_error,
                 } => {
-                    let head = record
+                    let short = record
                         .board_head(&board)
-                        .map_or(record.last_sha256, |h| h.last_sha256);
-                    let short = &head.to_string()[..8];
+                        .map(|h| h.last_sha256.to_string()[..8].to_owned())
+                        .unwrap_or_else(|| "unknown".into());
                     let e2ee_note = if record.e2ee_enabled {
                         " (End-to-End Encrypted)"
                     } else {
@@ -2991,34 +3328,56 @@ impl App {
                         record.e2ee_enabled || self.project_sync.org_require_e2ee;
                     self.project_sync.record = Some(record);
                     self.project_sync.pending_remix = None;
-                    self.project_sync.revisions = revisions;
-                    self.project_sync.share_url = share_url;
+                    if self.matches_active_sync_target(&target_project, &board, opening_epoch) {
+                        self.project_sync.revisions = revisions;
+                        self.project_sync.share_url = share_url;
+                    }
                     if let Some(modal) = generated_recovery {
                         self.project_sync.show_recovery_modal(modal);
                     }
                     self.enforce_e2ee_coop_disconnect();
                 }
-                JobDone::MilestoneCreated(tag) => {
-                    self.project_sync.status = Some(format!(
-                        "Tagged ECO milestone {} ({}).",
-                        tag.name,
-                        tag.stage.as_str()
-                    ));
-                    self.project_sync.milestones.insert(0, tag);
+                JobDone::MilestoneCreated {
+                    target_project,
+                    target_board,
+                    opening_epoch,
+                    tag,
+                } => {
+                    if self.matches_active_sync_target(
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                    ) {
+                        self.project_sync.status = Some(format!(
+                            "Tagged ECO milestone {} ({}).",
+                            tag.name,
+                            tag.stage.as_str()
+                        ));
+                        self.project_sync.milestones.insert(0, tag);
+                    }
                 }
                 JobDone::Diverged {
+                    target_project,
+                    target_board,
+                    opening_epoch,
                     message,
                     revisions,
                     account_copy,
                 } => {
-                    self.project_sync.error = Some(message);
-                    self.project_sync.revisions = revisions;
-                    if let Some(copy_path) = account_copy {
-                        self.project_sync.separate_copy = Some((
-                            "The account's latest revision was downloaded as a separate file so nothing was overwritten or merged."
-                                .into(),
-                            copy_path,
-                        ));
+                    if self.matches_active_sync_target(
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                    ) {
+                        self.project_sync.error = Some(message);
+                        self.project_sync.revisions = revisions;
+                        if let Some(copy_path) = account_copy {
+                            self.project_sync.separate_copy = Some((
+                                "The account's latest revision was downloaded as a separate file so nothing was overwritten or merged."
+                                    .into(),
+                                copy_path,
+                            ));
+                        }
                     }
                 }
                 JobDone::Restored { path, sha256 } => {
@@ -3264,60 +3623,174 @@ impl App {
             self.project_sync.review_job = None;
             match done {
                 ReviewJobDone::LoadedWorkspace {
+                    target_project,
+                    target_board,
+                    target_revision,
+                    opening_epoch,
                     summary,
                     notes,
                     reviews,
                     docs,
                 } => {
-                    self.project_sync.review_state.summary = Some(*summary);
-                    self.project_sync.review_state.notes = notes;
-                    if let Some(rev) = reviews {
-                        self.project_sync.review_state.approved_count = rev.approved;
-                        self.project_sync.review_state.changes_requested_count =
-                            rev.changes_requested;
-                        self.project_sync.review_state.reviews = rev.reviews;
+                    if self.matches_active_sync_target(
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                    ) {
+                        self.project_sync.review_state.active_project = Some(target_project);
+                        self.project_sync.review_state.active_board = Some(target_board);
+                        self.project_sync.review_state.active_revision_sha = Some(target_revision);
+                        self.project_sync.review_state.summary = Some(*summary);
+                        self.project_sync.review_state.notes = notes;
+                        if let Some(rev) = reviews {
+                            self.project_sync.review_state.approved_count = rev.approved;
+                            self.project_sync.review_state.changes_requested_count =
+                                rev.changes_requested;
+                            self.project_sync.review_state.reviews = rev.reviews;
+                        }
+                        self.project_sync.review_state.docs = docs;
+                        self.project_sync.review_state.publish_to_canvas();
                     }
-                    self.project_sync.review_state.docs = docs;
-                    self.project_sync.review_state.publish_to_canvas();
                 }
-                ReviewJobDone::LoadedDoc(doc) => {
-                    self.project_sync.review_state.set_active_doc(doc);
-                }
-                ReviewJobDone::SavedDoc(doc) => {
-                    self.project_sync.review_state.set_active_doc(doc);
-                    self.project_sync.review_state.status_message =
-                        Some("Research document saved.".into());
-                    self.dispatch_review_action(ctx, ReviewAction::RefreshWorkspace);
-                }
-                ReviewJobDone::DeletedDoc(slug) => {
-                    if self
-                        .project_sync
-                        .review_state
-                        .active_doc
-                        .as_ref()
-                        .is_some_and(|d| d.slug == slug)
-                    {
-                        self.project_sync.review_state.active_doc = None;
+                ReviewJobDone::LoadedDoc {
+                    target_project,
+                    target_board,
+                    opening_epoch,
+                    doc,
+                } => {
+                    if self.matches_active_sync_target(
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                    ) {
+                        self.project_sync.review_state.set_active_doc(doc);
                     }
-                    self.project_sync.review_state.status_message =
-                        Some(format!("Deleted research document /{slug}."));
-                    self.dispatch_review_action(ctx, ReviewAction::RefreshWorkspace);
                 }
-                ReviewJobDone::UploadedAsset { slug, filename } => {
-                    self.project_sync.review_state.status_message =
-                        Some(format!("Attached {filename} to /{slug}."));
-                    self.dispatch_review_action(ctx, ReviewAction::OpenDoc { slug });
+                ReviewJobDone::SavedDoc {
+                    target_project,
+                    target_board,
+                    opening_epoch,
+                    doc,
+                } => {
+                    if self.matches_active_sync_target(
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                    ) {
+                        self.project_sync.review_state.set_active_doc(doc);
+                        self.project_sync.review_state.status_message =
+                            Some("Research document saved.".into());
+                        self.dispatch_review_action(ctx, ReviewAction::RefreshWorkspace);
+                    }
+                }
+                ReviewJobDone::DeletedDoc {
+                    target_project,
+                    target_board,
+                    opening_epoch,
+                    slug,
+                } => {
+                    if self.matches_active_sync_target(
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                    ) {
+                        if self
+                            .project_sync
+                            .review_state
+                            .active_doc
+                            .as_ref()
+                            .is_some_and(|d| d.slug == slug)
+                        {
+                            self.project_sync.review_state.active_doc = None;
+                        }
+                        self.project_sync.review_state.status_message =
+                            Some(format!("Deleted research document /{slug}."));
+                        self.dispatch_review_action(ctx, ReviewAction::RefreshWorkspace);
+                    }
+                }
+                ReviewJobDone::UploadedAsset {
+                    target_project,
+                    target_board,
+                    opening_epoch,
+                    slug,
+                    filename,
+                } => {
+                    if self.matches_active_sync_target(
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                    ) {
+                        self.project_sync.review_state.status_message =
+                            Some(format!("Attached {filename} to /{slug}."));
+                        self.dispatch_review_action(ctx, ReviewAction::OpenDoc { slug });
+                    }
                 }
                 ReviewJobDone::DownloadedAsset { filename, path } => {
                     self.project_sync.review_state.status_message =
                         Some(format!("Saved {filename} to {}.", path.display()));
                 }
-                ReviewJobDone::Mutated(msg) => {
-                    self.project_sync.review_state.status_message = Some(msg);
-                    self.dispatch_review_action(ctx, ReviewAction::RefreshWorkspace);
+                ReviewJobDone::NoteCreated {
+                    submission_id,
+                    target_project,
+                    target_board,
+                    target_revision,
+                    opening_epoch,
+                    note_id,
+                } => {
+                    let _ = crate::spot_tool::acknowledge_team_note_submission(
+                        submission_id,
+                        Some(&target_board),
+                        Some(target_revision),
+                    );
+                    if self.matches_active_sync_target(
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                    ) {
+                        if submission_id == 0 {
+                            self.project_sync.review_state.new_note_body.clear();
+                        }
+                        self.project_sync.review_state.status_message =
+                            Some(format!("Added review note #{note_id}."));
+                        self.dispatch_review_action(ctx, ReviewAction::RefreshWorkspace);
+                    }
                 }
-                ReviewJobDone::Failed(why) => {
-                    self.project_sync.review_state.error_message = Some(why);
+                ReviewJobDone::NoteFailed {
+                    submission_id,
+                    error,
+                } => {
+                    let _ =
+                        crate::spot_tool::fail_team_note_submission(submission_id, error.clone());
+                    self.project_sync.review_state.error_message = Some(error);
+                }
+                ReviewJobDone::Mutated {
+                    target_project,
+                    target_board,
+                    opening_epoch,
+                    message,
+                } => {
+                    if self.matches_active_sync_target(
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                    ) {
+                        self.project_sync.review_state.status_message = Some(message);
+                        self.dispatch_review_action(ctx, ReviewAction::RefreshWorkspace);
+                    }
+                }
+                ReviewJobDone::Failed {
+                    target_project,
+                    target_board,
+                    opening_epoch,
+                    error,
+                } => {
+                    if self.matches_active_sync_target(
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                    ) {
+                        self.project_sync.review_state.error_message = Some(error);
+                    }
                 }
             }
         }
@@ -3499,6 +3972,110 @@ impl App {
         }
     }
 
+    /// Whether a Co-op Room is currently connected or connecting.
+    pub(super) fn is_coop_room_active(&self) -> bool {
+        self.project_sync.coop.is_active_or_connecting()
+    }
+
+    /// Snapshot the current `(project_epoch, project, board_id, engine_generation,
+    /// base_revision)` binding for Co-op room isolation.
+    fn current_coop_binding(
+        &self,
+        project: SyncProjectRef,
+        board_id: SyncBoardSlug,
+        base_revision: SyncHash,
+    ) -> CoopBoardBinding {
+        CoopBoardBinding {
+            project_epoch: self.project_sync.project_epoch,
+            project,
+            board_id,
+            engine_generation: self.engine.opening(),
+            base_revision,
+        }
+    }
+
+    /// Whether `binding` still matches the currently visible board, document
+    /// opening, project epoch, and synced project identity.
+    fn coop_binding_matches_current(&self, binding: &CoopBoardBinding) -> bool {
+        binding.project_epoch == self.project_sync.project_epoch
+            && binding.engine_generation == self.engine.opening()
+            && self.project_workspace.active_board_id() == binding.board_id.as_str()
+            && self
+                .project_sync
+                .record
+                .as_ref()
+                .is_some_and(|r| r.project == binding.project)
+    }
+
+    /// Attach a channel-backed Co-op Room handle bound to the current board for
+    /// deterministic desktop regression tests.
+    #[cfg(test)]
+    pub(super) fn attach_test_coop_room(
+        &mut self,
+        handle: CollabSessionHandle,
+        project: SyncProjectRef,
+        board: SyncBoardSlug,
+        base_revision: SyncHash,
+    ) {
+        self.project_sync.coop.reset();
+        let binding = self.current_coop_binding(project, board, base_revision);
+        let (tx, rx) = mpsc::channel();
+        self.project_sync.coop.busy = true;
+        self.project_sync.coop.pending_binding = Some(binding.clone());
+        self.project_sync.coop.connecting = Some(rx);
+        let _ = tx.send(CoopConnectResult::Connected {
+            handle: Box::new(handle),
+            invite_url: "sparksmith://open/project/test/test?room=test".into(),
+            binding,
+        });
+    }
+
+    /// Leave any active Co-op Room and cancel any pending join when switching
+    /// boards or documents so delayed joins and remote ops for the previous
+    /// board can NEVER mutate the newly active board.
+    pub(super) fn leave_or_cancel_coop_for_board_switch(&mut self, reason: Option<&str>) {
+        let was_active = self.project_sync.coop.is_active_or_connecting();
+        self.project_sync.coop.reset();
+        if was_active && let Some(msg) = reason {
+            self.project_sync.coop.note = Some(msg.to_owned());
+            self.say(Level::Info, msg.to_owned());
+        }
+    }
+
+    /// Verify any active or pending Co-op Room still matches the current board
+    /// and document opening; if not, disconnect/cancel it immediately and
+    /// return `false`.
+    fn ensure_coop_binding_current(&mut self) -> bool {
+        if let Some(binding) = self.project_sync.coop.active_binding.clone()
+            && !self.coop_binding_matches_current(&binding)
+        {
+            self.leave_or_cancel_coop_for_board_switch(Some(
+                "Disconnected stale Co-op Room after switching boards or documents.",
+            ));
+            return false;
+        }
+        if let Some(binding) = self.project_sync.coop.pending_binding.clone()
+            && !self.coop_binding_matches_current(&binding)
+        {
+            self.leave_or_cancel_coop_for_board_switch(Some(
+                "Cancelled pending Co-op Room join after switching boards or documents.",
+            ));
+            return false;
+        }
+        true
+    }
+
+    /// Record the new `Engine::opening()` after the Co-op reconciler itself
+    /// replaces `self.engine`'s document so self-updates stay bound to the
+    /// active board without falsely triggering an external document switch.
+    pub(super) fn note_coop_engine_sync(&mut self) {
+        let opening = self.engine.opening();
+        self.project_sync.last_observed_opening = opening;
+        if let Some(binding) = self.project_sync.coop.active_binding.as_mut() {
+            binding.engine_generation = opening;
+        }
+    }
+
     /// Start or join a Co-op Room off the UI thread via [`CollabSessionHandle`]
     /// (C1: live WebSocket frame relay bridged directly onto the visible `Engine`).
     fn start_coop_room(&mut self, ctx: &egui::Context) {
@@ -3515,10 +4092,14 @@ impl App {
                 Some("Sync this project once before joining a Co-op Room.".into());
             return;
         };
-        let board_slug = self.active_sync_board_slug();
-        let is_single_main =
-            !self.project_workspace.is_multi_board() && board_slug.as_str() == "main";
-        let Some(base_sha) = rec.parent_for_board(&board_slug, is_single_main) else {
+        let board_slug = match self.active_sync_board_slug() {
+            Ok(b) => b,
+            Err(msg) => {
+                self.project_sync.coop.error = Some(msg);
+                return;
+            }
+        };
+        let Some(base_sha) = rec.parent_for_board(&board_slug) else {
             self.project_sync.coop.error = Some(format!(
                 "Sync board '{}' once before joining a Co-op Room.",
                 board_slug.as_str()
@@ -3529,6 +4110,7 @@ impl App {
         if self.project_sync.is_test_offline_override() {
             return;
         }
+        let binding = self.current_coop_binding(rec.project.clone(), board_slug.clone(), base_sha);
         let registry_url = self.sources.registry_setting().url;
         let client_name = self
             .signed_in_handle()
@@ -3551,6 +4133,7 @@ impl App {
 
         self.project_sync.coop.reset();
         self.project_sync.coop.busy = true;
+        self.project_sync.coop.pending_binding = Some(binding.clone());
         self.project_sync.coop.connecting = Some(rx);
 
         let spawned = std::thread::Builder::new()
@@ -3559,7 +4142,10 @@ impl App {
                 let http = match CollabHttpClient::from_keychain(&registry_url) {
                     Ok(c) => c,
                     Err(err) => {
-                        let _ = tx.send(CoopConnectResult::Failed(err.to_string()));
+                        let _ = tx.send(CoopConnectResult::Failed {
+                            binding,
+                            message: err.to_string(),
+                        });
                         wake.request_repaint();
                         return;
                     }
@@ -3576,19 +4162,23 @@ impl App {
                         let _ = tx.send(CoopConnectResult::Connected {
                             handle: Box::new(handle),
                             invite_url,
+                            binding,
                         });
                     }
                     Err(CollabError::PlanRequired { message }) => {
-                        let _ = tx.send(CoopConnectResult::PlanRequired(message));
+                        let _ = tx.send(CoopConnectResult::PlanRequired { binding, message });
                     }
                     Err(CollabError::E2eeUnsupported { message }) => {
-                        let _ = tx.send(CoopConnectResult::E2eeUnsupported(message));
+                        let _ = tx.send(CoopConnectResult::E2eeUnsupported { binding, message });
                     }
                     Err(CollabError::ResyncRequired { message }) => {
-                        let _ = tx.send(CoopConnectResult::ResyncRequired(message));
+                        let _ = tx.send(CoopConnectResult::ResyncRequired { binding, message });
                     }
                     Err(err) => {
-                        let _ = tx.send(CoopConnectResult::Failed(err.to_string()));
+                        let _ = tx.send(CoopConnectResult::Failed {
+                            binding,
+                            message: err.to_string(),
+                        });
                     }
                 }
                 wake.request_repaint();
@@ -3596,6 +4186,7 @@ impl App {
 
         if let Err(err) = spawned {
             self.project_sync.coop.busy = false;
+            self.project_sync.coop.pending_binding = None;
             self.project_sync.coop.connecting = None;
             self.project_sync.coop.error =
                 Some(format!("Could not start Co-op Room connection: {err}"));
@@ -3699,7 +4290,7 @@ impl App {
             self.project_sync.revisions.first().cloned(),
             self.files.path().map(std::path::Path::to_path_buf),
         ) {
-            let env = latest.revision.e2ee.as_deref().cloned();
+            let env = latest.revision.project_e2ee().cloned();
             self.project_sync.coop.note =
                 Some("Resyncing latest verified revision from Sparksmith Hub…".into());
             self.start_sync_restore(ctx, rec.project, latest.revision.sha256, env, path);
@@ -3726,6 +4317,7 @@ impl App {
                 message: E2EE_COLLAB_UNSUPPORTED_MESSAGE.into(),
             });
         }
+        let _ = self.ensure_coop_binding_current();
         let evaluators = Self::coop_evaluators();
         if self.project_sync.coop.handle.is_none() {
             let rev = self.engine.revision();
@@ -3760,15 +4352,20 @@ impl App {
         };
         match result {
             Ok(outcome) => {
+                self.note_coop_engine_sync();
                 self.files.observe(&self.engine, self.now);
                 self.sync_coop_status_counters();
                 Ok(outcome)
             }
             Err(err) => {
-                if err.is_read_only()
-                    && let Some(reconciler) = self.project_sync.coop.reconciler.as_mut()
-                {
+                // On ANY refused/failed edit (Viewer, asset upload failure, room
+                // dispatch denial, E2EE, resync required), restore `self.engine`
+                // to the reconciler's authoritative view BEFORE handling error
+                // state so local documents are NEVER left mutated by a refused op.
+                if let Some(reconciler) = self.project_sync.coop.reconciler.as_mut() {
                     let _ = reconciler.enforce_view_on_engine(&mut self.engine);
+                    self.note_coop_engine_sync();
+                    self.files.observe(&self.engine, self.now);
                 }
                 self.handle_coop_error(&err);
                 Err(err)
@@ -3799,6 +4396,11 @@ impl App {
                 message: E2EE_COLLAB_UNSUPPORTED_MESSAGE.into(),
             });
         }
+        if !self.ensure_coop_binding_current() {
+            return Err(CollabError::Offline(
+                "Not connected to a live Co-op Room on the active board".into(),
+            ));
+        }
         let evaluators = Self::coop_evaluators();
         let now_unix = Self::coop_unix_now();
         let result = {
@@ -3816,11 +4418,17 @@ impl App {
         };
         match result {
             Ok(count) => {
+                self.note_coop_engine_sync();
                 self.files.observe(&self.engine, self.now);
                 self.sync_coop_status_counters();
                 Ok(count)
             }
             Err(err) => {
+                if let Some(reconciler) = self.project_sync.coop.reconciler.as_mut() {
+                    let _ = reconciler.enforce_view_on_engine(&mut self.engine);
+                    self.note_coop_engine_sync();
+                    self.files.observe(&self.engine, self.now);
+                }
                 self.handle_coop_error(&err);
                 Err(err)
             }
@@ -3835,6 +4443,11 @@ impl App {
             return Err(CollabError::E2eeUnsupported {
                 message: E2EE_COLLAB_UNSUPPORTED_MESSAGE.into(),
             });
+        }
+        if !self.ensure_coop_binding_current() {
+            return Err(CollabError::Offline(
+                "Not connected to a live Co-op Room on the active board".into(),
+            ));
         }
         let evaluators = Self::coop_evaluators();
         let now_unix = Self::coop_unix_now();
@@ -3853,11 +4466,17 @@ impl App {
         };
         match result {
             Ok(count) => {
+                self.note_coop_engine_sync();
                 self.files.observe(&self.engine, self.now);
                 self.sync_coop_status_counters();
                 Ok(count)
             }
             Err(err) => {
+                if let Some(reconciler) = self.project_sync.coop.reconciler.as_mut() {
+                    let _ = reconciler.enforce_view_on_engine(&mut self.engine);
+                    self.note_coop_engine_sync();
+                    self.files.observe(&self.engine, self.now);
+                }
                 self.handle_coop_error(&err);
                 Err(err)
             }
@@ -3867,12 +4486,17 @@ impl App {
     /// Forward a locally committed user [`sparksmith_core::Operation`] to the
     /// live Co-op Room through the authoritative [`Self::coop_apply_local_op`]
     /// reconciler path (extracting & uploading any CAS assets, queuing the
-    /// provisional op, and keeping leased IDs aligned).
+    /// provisional op, and restoring the authoritative view on ANY refusal).
     pub(super) fn forward_coop_local_op(&mut self, operation: sparksmith_core::Operation) {
+        if !self.ensure_coop_binding_current() {
+            return;
+        }
         if self.project_sync.coop.handle.is_none() {
             return;
         }
-        let _ = self.coop_apply_local_op(operation);
+        if let Err(err) = self.coop_apply_local_op(operation) {
+            self.say(Level::Warning, format!("Co-op edit refused: {err}"));
+        }
     }
 
     /// Poll non-blocking Co-op Room connection, ordered server op stream
@@ -3883,11 +4507,27 @@ impl App {
             self.enforce_e2ee_coop_disconnect();
             return;
         }
+        if !self.ensure_coop_binding_current() {
+            return;
+        }
         if let Some(rx) = &self.project_sync.coop.connecting {
             match rx.try_recv() {
-                Ok(CoopConnectResult::Connected { handle, invite_url }) => {
+                Ok(CoopConnectResult::Connected {
+                    handle,
+                    invite_url,
+                    binding,
+                }) => {
                     self.project_sync.coop.connecting = None;
+                    self.project_sync.coop.pending_binding = None;
                     self.project_sync.coop.busy = false;
+                    // Reject delayed join whose `(project_epoch, board_id, engine_generation)`
+                    // no longer matches the active board: disconnect cleanly without touching `self.engine`!
+                    if !self.coop_binding_matches_current(&binding)
+                        || handle.board() != &binding.board_id
+                    {
+                        handle.disconnect();
+                        return;
+                    }
                     self.project_sync.coop.error = None;
                     self.project_sync.coop.resync_banner = None;
                     let reconciler = CollabReconciler::from_handle(&handle, &self.engine);
@@ -3907,35 +4547,58 @@ impl App {
                         pending_ops: 0,
                         server_seq,
                     };
+                    self.project_sync.coop.active_binding = Some(binding);
                     self.project_sync.coop.handle = Some(*handle);
                     self.project_sync.coop.reconciler = Some(reconciler);
                     self.project_sync.coop.sync_canvas();
                     self.say(Level::Ok, "Joined Co-op Room");
                 }
-                Ok(CoopConnectResult::PlanRequired(message)) => {
+                Ok(CoopConnectResult::PlanRequired { binding, message }) => {
                     self.project_sync.coop.connecting = None;
+                    self.project_sync.coop.pending_binding = None;
                     self.project_sync.coop.busy = false;
-                    self.project_sync.coop.status = LiveSessionStatus::PlanNotice { message };
-                    self.project_sync.coop.sync_canvas();
-                }
-                Ok(CoopConnectResult::E2eeUnsupported(message)) => {
-                    self.project_sync.e2ee_enabled = true;
-                    if let Some(rec) = &mut self.project_sync.record {
-                        rec.e2ee_enabled = true;
+                    if self.coop_binding_matches_current(&binding) {
+                        self.project_sync.coop.status = LiveSessionStatus::PlanNotice { message };
+                        self.project_sync.coop.sync_canvas();
                     }
-                    self.project_sync.coop.reset();
-                    self.project_sync.coop.error = Some(message);
                 }
-                Ok(CoopConnectResult::ResyncRequired(message)) => {
-                    let banner = format_resync_required_message(&message);
-                    self.pause_coop_for_resync(banner);
+                Ok(CoopConnectResult::E2eeUnsupported { binding, message }) => {
+                    if self.coop_binding_matches_current(&binding) {
+                        self.project_sync.e2ee_enabled = true;
+                        if let Some(rec) = &mut self.project_sync.record {
+                            rec.e2ee_enabled = true;
+                        }
+                        self.project_sync.coop.reset();
+                        self.project_sync.coop.error = Some(message);
+                    } else {
+                        self.project_sync.coop.connecting = None;
+                        self.project_sync.coop.pending_binding = None;
+                        self.project_sync.coop.busy = false;
+                    }
                 }
-                Ok(CoopConnectResult::Failed(why)) => {
-                    self.project_sync.coop.reset();
-                    self.project_sync.coop.error = Some(why);
+                Ok(CoopConnectResult::ResyncRequired { binding, message }) => {
+                    if self.coop_binding_matches_current(&binding) {
+                        let banner = format_resync_required_message(&message);
+                        self.pause_coop_for_resync(banner);
+                    } else {
+                        self.project_sync.coop.connecting = None;
+                        self.project_sync.coop.pending_binding = None;
+                        self.project_sync.coop.busy = false;
+                    }
+                }
+                Ok(CoopConnectResult::Failed { binding, message }) => {
+                    if self.coop_binding_matches_current(&binding) {
+                        self.project_sync.coop.reset();
+                        self.project_sync.coop.error = Some(message);
+                    } else {
+                        self.project_sync.coop.connecting = None;
+                        self.project_sync.coop.pending_binding = None;
+                        self.project_sync.coop.busy = false;
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.project_sync.coop.connecting = None;
+                    self.project_sync.coop.pending_binding = None;
                     self.project_sync.coop.busy = false;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -3986,6 +4649,7 @@ impl App {
             && self.engine.revision() != reconciler.last_synced_engine_revision()
         {
             let _ = reconciler.enforce_view_on_engine(&mut self.engine);
+            self.note_coop_engine_sync();
             let notice = "Read-only Viewer: local edits are disabled during a live Co-op session."
                 .to_owned();
             self.project_sync.coop.error = Some(notice.clone());
@@ -4008,6 +4672,7 @@ impl App {
                     reconciler.reconcile_stream(handle, &mut self.engine, ordered_ops, evaluators);
                 if outcome.engine_updated {
                     applied_any = true;
+                    self.note_coop_engine_sync();
                     self.files.observe(&self.engine, self.now);
                 } else if outcome.confirmed_local_ops > 0 {
                     applied_any = true;
@@ -4147,77 +4812,191 @@ impl App {
     }
 }
 
+/// Resolve the explicit `(board, revision_sha)` to download from a Hub project
+/// using the authoritative `ProjectDetail.boards` manifest (never implicitly
+/// assuming `"main"`).
+fn resolve_remote_board_for_project(
+    client: &ProjectSyncClient,
+    project: &SyncProjectRef,
+    requested_sha: Option<SyncHash>,
+) -> Result<(SyncBoardSlug, SyncHash), SyncError> {
+    let detail = client.get_project_detail(project)?.ok_or_else(|| {
+        SyncError::Config(format!(
+            "Project {}/{} was not found on Sparksmith Hub.",
+            project.publisher.as_str(),
+            project.project.as_str(),
+        ))
+    })?;
+    if let Some(sha) = requested_sha {
+        let matched: Vec<&sparksmith_hub_contract::project::BoardSummary> = detail
+            .boards
+            .iter()
+            .filter(|b| b.latest_sha256 == Some(sha))
+            .collect();
+        if matched.len() == 1 {
+            return Ok((matched[0].board.clone(), sha));
+        }
+        if matched.len() > 1 {
+            return Err(SyncError::Config(format!(
+                "Revision {} matches multiple boards ({}); select a specific board.",
+                &sha.to_string()[..8],
+                matched
+                    .iter()
+                    .map(|b| b.board.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        if detail.boards.len() == 1 {
+            return Ok((detail.boards[0].board.clone(), sha));
+        }
+        return Err(SyncError::Config(
+            "Cannot determine which board owns the requested revision; select a board explicitly."
+                .into(),
+        ));
+    }
+    match detail.boards.as_slice() {
+        [only] => {
+            let sha = only
+                .latest_sha256
+                .or_else(|| {
+                    client
+                        .list_board_revisions(project, &only.board, SyncPage::default())
+                        .ok()
+                        .and_then(|l| l.revisions.first().map(|r| r.revision.sha256))
+                })
+                .ok_or_else(|| SyncError::Config("Project has no synced revisions yet.".into()))?;
+            Ok((only.board.clone(), sha))
+        }
+        [] => Err(SyncError::Config(
+            "Project has no boards on Sparksmith Hub.".into(),
+        )),
+        many => Err(SyncError::Config(format!(
+            "Multi-board project ({}) requires an explicit board selection before opening.",
+            many.iter()
+                .map(|b| b.board.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
 fn run_review_action_job(
     registry_url: &str,
-    rec: &LocalSyncRecord,
+    project: &SyncProjectRef,
+    board: &SyncBoardSlug,
+    revision_sha: SyncHash,
+    opening_epoch: u64,
     action: ReviewAction,
 ) -> ReviewJobDone {
     let Some(client) = HubReviewClient::from_keychain_optional(registry_url) else {
-        return ReviewJobDone::Failed("Not signed in to Sparksmith Hub.".into());
+        if let ReviewAction::CreateNote { submission_id, .. } = &action {
+            return ReviewJobDone::NoteFailed {
+                submission_id: *submission_id,
+                error: "Not signed in to Sparksmith Hub.".into(),
+            };
+        }
+        return ReviewJobDone::Failed {
+            target_project: project.clone(),
+            target_board: board.clone(),
+            opening_epoch,
+            error: "Not signed in to Sparksmith Hub.".into(),
+        };
     };
-    let project = &rec.project;
+    run_review_action_with_client(&client, project, board, revision_sha, opening_epoch, action)
+}
+
+fn run_review_action_with_client(
+    client: &HubReviewClient,
+    project: &SyncProjectRef,
+    board: &SyncBoardSlug,
+    revision_sha: SyncHash,
+    opening_epoch: u64,
+    action: ReviewAction,
+) -> ReviewJobDone {
+    let fail = |error: String| ReviewJobDone::Failed {
+        target_project: project.clone(),
+        target_board: board.clone(),
+        opening_epoch,
+        error,
+    };
+    let mutated = |message: String| ReviewJobDone::Mutated {
+        target_project: project.clone(),
+        target_board: board.clone(),
+        opening_epoch,
+        message,
+    };
     match action {
         ReviewAction::RefreshWorkspace => {
             let summary = match client.fetch_workspace(project) {
                 Ok(ws) => ws,
-                Err(e) => return ReviewJobDone::Failed(e.to_string()),
+                Err(e) => return fail(e.to_string()),
             };
-            let notes = client.list_notes_or_empty(project, Some(NoteStatusFilter::All));
-            let latest_sha = summary
-                .latest
-                .as_ref()
-                .map(|r| r.revision.sha256)
-                .unwrap_or(rec.last_sha256);
-            let reviews = client.list_revision_reviews(project, latest_sha).ok();
+            let notes: Vec<ProjectNote> = client
+                .list_notes_or_empty(project, Some(NoteStatusFilter::All))
+                .into_iter()
+                .filter(|n| n.board.as_ref().is_none_or(|b| b == board))
+                .collect();
+            let reviews = client
+                .list_revision_reviews(project, board, revision_sha)
+                .ok();
             let docs = client.list_docs(project).unwrap_or_default();
             ReviewJobDone::LoadedWorkspace {
+                target_project: project.clone(),
+                target_board: board.clone(),
+                target_revision: revision_sha,
+                opening_epoch,
                 summary: Box::new(summary),
                 notes,
                 reviews,
                 docs,
             }
         }
-        ReviewAction::SelectNote(_) => ReviewJobDone::Mutated("Note selected.".into()),
+        ReviewAction::SelectNote(_) => mutated("Note selected.".into()),
         ReviewAction::CreateNote {
-            view,
-            x_nm,
-            y_nm,
-            layer,
-            refdes,
-            body,
+            submission_id,
+            request,
+            ..
         } => {
-            let req = CreateNoteRequest {
-                revision_sha: Some(rec.last_sha256),
-                view,
-                x_nm,
-                y_nm,
-                layer,
-                refdes,
-                body,
-                ..Default::default()
-            };
+            let mut req = *request;
+            if req.board.is_none() {
+                req.board = Some(board.clone());
+            }
+            if req.revision_sha.is_none() {
+                req.revision_sha = Some(revision_sha);
+            }
+            let ack_board = req.board.clone().unwrap_or_else(|| board.clone());
+            let ack_rev = req.revision_sha.unwrap_or(revision_sha);
             match client.create_note(project, &req) {
-                Ok(n) => ReviewJobDone::Mutated(format!("Added review note #{}.", n.id)),
-                Err(e) => ReviewJobDone::Failed(e.to_string()),
+                Ok(n) => ReviewJobDone::NoteCreated {
+                    submission_id,
+                    target_project: project.clone(),
+                    target_board: ack_board,
+                    target_revision: ack_rev,
+                    opening_epoch,
+                    note_id: n.id,
+                },
+                Err(e) => ReviewJobDone::NoteFailed {
+                    submission_id,
+                    error: e.to_string(),
+                },
             }
         }
         ReviewAction::ReplyNote { note_id, body } => {
             match client.create_reply(project, note_id, &body) {
-                Ok(_) => ReviewJobDone::Mutated(format!("Posted reply to note #{note_id}.")),
-                Err(e) => ReviewJobDone::Failed(e.to_string()),
+                Ok(_) => mutated(format!("Posted reply to note #{note_id}.")),
+                Err(e) => fail(e.to_string()),
             }
         }
         ReviewAction::SetNoteStatus { note_id, status } => {
             match client.set_note_status(project, note_id, status) {
-                Ok(r) => {
-                    ReviewJobDone::Mutated(format!("Marked note #{} {}.", r.id, r.status.as_str()))
-                }
-                Err(e) => ReviewJobDone::Failed(e.to_string()),
+                Ok(r) => mutated(format!("Marked note #{} {}.", r.id, r.status.as_str())),
+                Err(e) => fail(e.to_string()),
             }
         }
         ReviewAction::DeleteNote { note_id } => match client.delete_note(project, note_id) {
-            Ok(()) => ReviewJobDone::Mutated(format!("Deleted note #{note_id}.")),
-            Err(e) => ReviewJobDone::Failed(e.to_string()),
+            Ok(()) => mutated(format!("Deleted note #{note_id}.")),
+            Err(e) => fail(e.to_string()),
         },
         ReviewAction::SubmitSignOff {
             discipline,
@@ -4225,26 +5004,34 @@ fn run_review_action_job(
             summary,
         } => {
             let req = CreateReviewRequest {
+                board: Some(board.clone()),
+                revision_sha: Some(revision_sha),
                 discipline,
                 decision,
                 summary,
                 ..Default::default()
             };
-            match client.create_revision_review(project, rec.last_sha256, &req) {
-                Ok(rev) => ReviewJobDone::Mutated(format!(
-                    "Recorded {} {} sign-off.",
+            match client.create_revision_review(project, board, revision_sha, &req) {
+                Ok(rev) => mutated(format!(
+                    "Recorded {} {} sign-off on board '{}'.",
                     rev.discipline.display_label(),
-                    rev.decision.display_label()
+                    rev.decision.display_label(),
+                    board.as_str()
                 )),
-                Err(e) => ReviewJobDone::Failed(e.to_string()),
+                Err(e) => fail(e.to_string()),
             }
         }
         ReviewAction::OpenDoc { slug } => match DocSlug::parse(&slug) {
             Some(parsed) => match client.get_doc(project, &parsed) {
-                Ok(doc) => ReviewJobDone::LoadedDoc(doc),
-                Err(e) => ReviewJobDone::Failed(e.to_string()),
+                Ok(doc) => ReviewJobDone::LoadedDoc {
+                    target_project: project.clone(),
+                    target_board: board.clone(),
+                    opening_epoch,
+                    doc,
+                },
+                Err(e) => fail(e.to_string()),
             },
-            None => ReviewJobDone::Failed(format!("Invalid research document slug '{slug}'.")),
+            None => fail(format!("Invalid research document slug '{slug}'.")),
         },
         ReviewAction::SaveDoc {
             slug,
@@ -4252,24 +5039,34 @@ fn run_review_action_job(
             body_md,
         } => match DocSlug::parse(&slug) {
             Some(parsed) => match client.upsert_doc(project, &parsed, &title, &body_md) {
-                Ok(doc) => ReviewJobDone::SavedDoc(doc),
-                Err(e) => ReviewJobDone::Failed(e.to_string()),
+                Ok(doc) => ReviewJobDone::SavedDoc {
+                    target_project: project.clone(),
+                    target_board: board.clone(),
+                    opening_epoch,
+                    doc,
+                },
+                Err(e) => fail(e.to_string()),
             },
-            None => ReviewJobDone::Failed(format!("Invalid research document slug '{slug}'.")),
+            None => fail(format!("Invalid research document slug '{slug}'.")),
         },
         ReviewAction::DeleteDoc { slug } => match DocSlug::parse(&slug) {
             Some(parsed) => match client.delete_doc(project, &parsed) {
-                Ok(()) => ReviewJobDone::DeletedDoc(slug),
-                Err(e) => ReviewJobDone::Failed(e.to_string()),
+                Ok(()) => ReviewJobDone::DeletedDoc {
+                    target_project: project.clone(),
+                    target_board: board.clone(),
+                    opening_epoch,
+                    slug,
+                },
+                Err(e) => fail(e.to_string()),
             },
-            None => ReviewJobDone::Failed(format!("Invalid research document slug '{slug}'.")),
+            None => fail(format!("Invalid research document slug '{slug}'.")),
         },
         ReviewAction::UploadDocAsset { slug } => {
             let Some(parsed) = DocSlug::parse(&slug) else {
-                return ReviewJobDone::Failed(format!("Invalid research document slug '{slug}'."));
+                return fail(format!("Invalid research document slug '{slug}'."));
             };
             let Some(file_path) = rfd::FileDialog::new().pick_file() else {
-                return ReviewJobDone::Mutated("Attachment upload cancelled.".into());
+                return mutated("Attachment upload cancelled.".into());
             };
             let filename = file_path
                 .file_name()
@@ -4278,7 +5075,7 @@ fn run_review_action_job(
                 .to_owned();
             let bytes = match std::fs::read(&file_path) {
                 Ok(b) => b,
-                Err(e) => return ReviewJobDone::Failed(format!("Could not read file: {e}")),
+                Err(e) => return fail(format!("Could not read file: {e}")),
             };
             let content_type = match file_path.extension().and_then(|s| s.to_str()) {
                 Some("pdf") => "application/pdf",
@@ -4290,10 +5087,13 @@ fn run_review_action_job(
             };
             match client.upload_doc_asset(project, &parsed, &filename, content_type, &bytes) {
                 Ok(asset) => ReviewJobDone::UploadedAsset {
+                    target_project: project.clone(),
+                    target_board: board.clone(),
+                    opening_epoch,
                     slug,
                     filename: asset.filename,
                 },
-                Err(e) => ReviewJobDone::Failed(e.to_string()),
+                Err(e) => fail(e.to_string()),
             }
         }
         ReviewAction::DownloadDocAsset {
@@ -4302,15 +5102,15 @@ fn run_review_action_job(
             filename,
         } => {
             let Some(parsed) = DocSlug::parse(&slug) else {
-                return ReviewJobDone::Failed(format!("Invalid research document slug '{slug}'."));
+                return fail(format!("Invalid research document slug '{slug}'."));
             };
             let bytes = match client.download_doc_asset(project, &parsed, asset_id) {
                 Ok(b) => b,
-                Err(e) => return ReviewJobDone::Failed(e.to_string()),
+                Err(e) => return fail(e.to_string()),
             };
             let dir = match default_hub_downloads_dir() {
                 Ok(d) => d,
-                Err(e) => return ReviewJobDone::Failed(e.to_string()),
+                Err(e) => return fail(e.to_string()),
             };
             let safe_name: String = filename
                 .chars()
@@ -4330,7 +5130,7 @@ fn run_review_action_job(
             if let Err(e) =
                 std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&out_path, &bytes))
             {
-                return ReviewJobDone::Failed(format!("Could not save attachment: {e}"));
+                return fail(format!("Could not save attachment: {e}"));
             }
             ReviewJobDone::DownloadedAsset {
                 filename,
@@ -4442,7 +5242,7 @@ fn run_upload_job(
     registry_url: &str,
     path: &std::path::Path,
     board_slug: &SyncBoardSlug,
-    is_multi_board: bool,
+    opening_epoch: u64,
     editor_file: &EditorFile,
     existing: Option<LocalSyncRecord>,
     pending_remix: Option<SyncRemixOf>,
@@ -4457,22 +5257,9 @@ fn run_upload_job(
         Ok(c) => c,
         Err(e) => return JobDone::Failed(e.to_string()),
     };
-    let is_single_main = !is_multi_board && board_slug.as_str() == "main";
     let is_new_project = existing.is_none();
     let (pref, parent) = match existing.as_ref() {
-        Some(rec) => {
-            if rec.has_ambiguous_legacy_head(board_slug, is_multi_board) {
-                return JobDone::Failed(format!(
-                    "Local sync record for {} predates per-board tracking and cannot be unambiguously mapped to board '{}'.",
-                    path.display(),
-                    board_slug.as_str()
-                ));
-            }
-            (
-                rec.project.clone(),
-                rec.parent_for_board(board_slug, is_single_main),
-            )
-        }
+        Some(rec) => (rec.project.clone(), rec.parent_for_board(board_slug)),
         None => {
             let account = match client.fetch_account() {
                 Ok(a) => a,
@@ -4635,7 +5422,9 @@ fn run_upload_job(
             let share_url =
                 (pushed.visibility != SyncVisibility::Private).then(|| client.share_url(&pref));
             JobDone::Uploaded {
+                target_project: pref,
                 board: board_slug.clone(),
+                opening_epoch,
                 record,
                 revisions,
                 share_url,
@@ -4654,13 +5443,16 @@ fn run_upload_job(
                         &pref,
                         board_slug,
                         latest.revision.sha256,
-                        latest.revision.e2ee.as_deref(),
+                        latest.revision.project_e2ee(),
                         path,
                         "account",
                     )
                     .ok()
             });
             JobDone::Diverged {
+                target_project: pref,
+                target_board: board_slug.clone(),
+                opening_epoch,
                 message,
                 revisions,
                 account_copy,
@@ -5264,6 +6056,9 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         ax.app.project_sync.job = Some(("Refreshing…".into(), rx));
         tx.send(JobDone::Refreshed {
+            target_project: pref.clone(),
+            target_board: SyncBoardSlug::main(),
+            opening_epoch: ax.app.project_sync.project_epoch,
             record: None,
             revisions: Vec::new(),
             share_url: None,
@@ -5296,11 +6091,16 @@ mod tests {
             rec.e2ee_enabled = false;
         }
         let (ctx_tx, ctx_rx) = mpsc::channel();
+        let binding = ax
+            .app
+            .current_coop_binding(pref.clone(), SyncBoardSlug::main(), sha);
         ax.app.project_sync.coop.busy = true;
+        ax.app.project_sync.coop.pending_binding = Some(binding.clone());
         ax.app.project_sync.coop.connecting = Some(ctx_rx);
-        ctx_tx.send(CoopConnectResult::E2eeUnsupported(
-            E2EE_COLLAB_UNSUPPORTED_MESSAGE.into(),
-        ))?;
+        ctx_tx.send(CoopConnectResult::E2eeUnsupported {
+            binding,
+            message: E2EE_COLLAB_UNSUPPORTED_MESSAGE.into(),
+        })?;
         ax.settle();
         assert!(!ax.app.project_sync.coop.busy);
         assert!(ax.app.project_sync.e2ee_enabled);
@@ -5330,6 +6130,20 @@ mod tests {
 
         let mut ax = Ax::new(Workspace::Pcb)?;
         let base_sha = SyncHash::parse(SAMPLE_SHA).ok_or("valid sample sha")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("demo").ok_or("proj")?,
+        };
+        ax.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+            pref.clone(),
+            SyncBoardSlug::main(),
+            base_sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        ));
         let make_incoming = |seq: u64, op: Operation| -> CollabIncomingOp {
             let envelope = CollabOpEnvelope {
                 room_id: "room-sync-safety".into(),
@@ -5366,11 +6180,16 @@ mod tests {
             0,
         );
         let (conn_tx, conn_rx) = mpsc::channel();
+        let binding = ax
+            .app
+            .current_coop_binding(pref.clone(), SyncBoardSlug::main(), base_sha);
         ax.app.project_sync.coop.busy = true;
+        ax.app.project_sync.coop.pending_binding = Some(binding.clone());
         ax.app.project_sync.coop.connecting = Some(conn_rx);
         conn_tx.send(CoopConnectResult::Connected {
             handle: Box::new(handle),
             invite_url: "sparksmith://open/project/alice/demo?room=room-sync-safety".into(),
+            binding,
         })?;
         ax.settle();
 
@@ -5447,10 +6266,15 @@ mod tests {
             0,
         );
         let (conn_tx2, conn_rx2) = mpsc::channel();
+        let binding2 = ax
+            .app
+            .current_coop_binding(pref.clone(), SyncBoardSlug::main(), base_sha);
+        ax.app.project_sync.coop.pending_binding = Some(binding2.clone());
         ax.app.project_sync.coop.connecting = Some(conn_rx2);
         conn_tx2.send(CoopConnectResult::Connected {
             handle: Box::new(handle2),
             invite_url: "sparksmith://open/project/alice/demo?room=room-sync-safety".into(),
+            binding: binding2,
         })?;
         ax.settle();
 
@@ -5486,10 +6310,15 @@ mod tests {
             0,
         );
         let (conn_tx3, conn_rx3) = mpsc::channel();
+        let binding3 = ax
+            .app
+            .current_coop_binding(pref.clone(), SyncBoardSlug::main(), base_sha);
+        ax.app.project_sync.coop.pending_binding = Some(binding3.clone());
         ax.app.project_sync.coop.connecting = Some(conn_rx3);
         conn_tx3.send(CoopConnectResult::Connected {
             handle: Box::new(handle3),
             invite_url: "sparksmith://open/project/alice/demo?room=room-sync-safety".into(),
+            binding: binding3,
         })?;
         ax.settle();
 
@@ -5526,7 +6355,7 @@ mod tests {
             publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
             project: SyncEntryName::parse("dual-board").ok_or("proj")?,
         };
-        assert_eq!(ax.app.active_sync_board_slug().as_str(), "main");
+        assert_eq!(ax.app.active_sync_board_slug()?.as_str(), "main");
 
         // Record sync head ONLY for `main`.
         ax.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
@@ -5549,7 +6378,7 @@ mod tests {
             outgoing,
         )?;
         ax.app.restore_board_view(view);
-        assert_eq!(ax.app.active_sync_board_slug().as_str(), "sensor");
+        assert_eq!(ax.app.active_sync_board_slug()?.as_str(), "sensor");
 
         // Attempting Co-op join on unsynced `sensor` refuses cleanly instead of joining `main`!
         ax.app.start_coop_room(&ax.ctx);
@@ -5588,7 +6417,7 @@ mod tests {
             project: SyncEntryName::parse("coop-c3").ok_or("proj")?,
         };
         let sync_rec = LocalSyncRecord::new_for_board(
-            pref,
+            pref.clone(),
             SyncBoardSlug::main(),
             base_sha,
             SyncVisibility::Private,
@@ -5635,10 +6464,15 @@ mod tests {
         let (handle, ops_tx, _events_tx, out_rx) =
             CollabSessionHandle::for_test("room-c3", "sess-alice", CollabRole::Owner, base_sha, 0);
         let (conn_tx, conn_rx) = mpsc::channel();
+        let binding = ax
+            .app
+            .current_coop_binding(pref.clone(), SyncBoardSlug::main(), base_sha);
+        ax.app.project_sync.coop.pending_binding = Some(binding.clone());
         ax.app.project_sync.coop.connecting = Some(conn_rx);
         conn_tx.send(CoopConnectResult::Connected {
             handle: Box::new(handle),
             invite_url: "sparksmith://open/project/alice/coop-c3?room=room-c3".into(),
+            binding,
         })?;
         ax.settle();
 
@@ -5882,10 +6716,15 @@ mod tests {
         let (viewer_handle, viewer_ops_tx, _viewer_events_tx, viewer_out_rx) =
             CollabSessionHandle::for_test("room-c3", "sess-carol", CollabRole::Viewer, base_sha, 0);
         let (v_tx, v_rx) = mpsc::channel();
+        let v_binding = ax
+            .app
+            .current_coop_binding(pref.clone(), SyncBoardSlug::main(), base_sha);
+        ax.app.project_sync.coop.pending_binding = Some(v_binding.clone());
         ax.app.project_sync.coop.connecting = Some(v_rx);
         v_tx.send(CoopConnectResult::Connected {
             handle: Box::new(viewer_handle),
             invite_url: "sparksmith://open/project/alice/coop-c3?room=room-c3".into(),
+            binding: v_binding,
         })?;
         ax.settle();
         assert!(!ax.app.project_sync.coop.is_editing_live());
@@ -5916,6 +6755,484 @@ mod tests {
         ))?;
         ax.settle();
         assert_eq!(ax.app.engine.project().name, "Viewer Saw Peer Edit");
+        Ok(())
+    }
+
+    #[test]
+    fn board_scoped_review_signoff_targets_sensor_after_syncing_main_and_rejects_delayed_responses()
+    -> Fallible {
+        use sparksmith_assist::hub_review::{
+            HubReviewClient, ReviewDecision, ReviewDiscipline, WorkspaceRole, WorkspaceSummary,
+        };
+        use sparksmith_assist::model::keys::Secret;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let base_url = format!("http://{addr}");
+
+        let sha_sensor =
+            SyncHash::parse("1111111111111111111111111111111111111111111111111111111111111111")
+                .ok_or("sensor sha")?;
+        let sha_main =
+            SyncHash::parse("2222222222222222222222222222222222222222222222222222222222222222")
+                .ok_or("main sha")?;
+        let sensor_slug = SyncBoardSlug::parse("sensor").ok_or("sensor slug")?;
+        let main_slug = SyncBoardSlug::main();
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("dual").ok_or("proj")?,
+        };
+
+        // Mock Hub capturing two sign-off POSTs (distinct hashes, then identical hashes).
+        let server = std::thread::spawn(move || -> Result<Vec<String>, String> {
+            let mut bodies = Vec::new();
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        return Err("unexpected EOF reading HTTP headers".into());
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&raw[..header_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        return Err("unexpected EOF reading HTTP body".into());
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body = String::from_utf8_lossy(&raw[header_end..header_end + content_len])
+                    .into_owned();
+                bodies.push(body);
+                let reply = format!(
+                    r#"{{"review":{{"id":{},"board":"sensor","revision_sha":"{sha_sensor}","reviewer_email":"alice@acme.com","discipline":"ee","decision":"approved","summary":"ok","created_at":1765200300}}}}"#,
+                    i + 1
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                );
+                stream
+                    .write_all(resp.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                stream.flush().map_err(|e| e.to_string())?;
+            }
+            Ok(bodies)
+        });
+
+        // 1. Sync `sensor`, THEN sync `main` (which used to clobber global `last_sha256`!).
+        let mut rec = LocalSyncRecord::new_for_board(
+            pref.clone(),
+            sensor_slug.clone(),
+            sha_sensor,
+            SyncVisibility::Private,
+            None,
+            false,
+            100,
+            false,
+        );
+        rec.record_board_push(main_slug.clone(), sha_main, 200);
+        assert_eq!(rec.parent_for_board(&sensor_slug), Some(sha_sensor));
+        assert_eq!(rec.parent_for_board(&main_slug), Some(sha_main));
+
+        // 2. Return to `sensor` and submit sign-off -> MUST target `sensor` + `sha_sensor` (NEVER `main`!).
+        let client = HubReviewClient::new(&base_url, Secret::new("tok_r2").ok_or("tok")?)?;
+        let sensor_head = rec.parent_for_board(&sensor_slug).ok_or("sensor head")?;
+        let done1 = run_review_action_with_client(
+            &client,
+            &pref,
+            &sensor_slug,
+            sensor_head,
+            1,
+            ReviewAction::SubmitSignOff {
+                discipline: ReviewDiscipline::Ee,
+                decision: ReviewDecision::Approved,
+                summary: "Sensor power tree verified".into(),
+            },
+        );
+        assert!(matches!(done1, ReviewJobDone::Mutated { .. }));
+
+        // 3. Repeat when `main` and `sensor` have IDENTICAL hashes -> still explicitly targets `sensor`!
+        rec.record_board_push(main_slug.clone(), sha_sensor, 300);
+        let done2 = run_review_action_with_client(
+            &client,
+            &pref,
+            &sensor_slug,
+            rec.parent_for_board(&sensor_slug).ok_or("sensor head")?,
+            1,
+            ReviewAction::SubmitSignOff {
+                discipline: ReviewDiscipline::Dfm,
+                decision: ReviewDecision::Approved,
+                summary: "Identical hash still scoped to sensor".into(),
+            },
+        );
+        assert!(matches!(done2, ReviewJobDone::Mutated { .. }));
+
+        let recorded_bodies = server.join().map_err(|_| "server panicked")??;
+        assert_eq!(recorded_bodies.len(), 2);
+        for body in &recorded_bodies {
+            let parsed: serde_json::Value = serde_json::from_str(body)?;
+            assert_eq!(
+                parsed["board"], "sensor",
+                "sign-off must target sensor: {body}"
+            );
+            assert_eq!(
+                parsed["revision_sha"],
+                sha_sensor.to_string(),
+                "sign-off must target sensor's hash: {body}"
+            );
+        }
+
+        // 4. Delayed history & review responses for `sensor` after switching to `main` MUST be rejected!
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@alice".into()));
+        ax.app.project_sync.record = Some(rec);
+        let outgoing = ax.app.capture_board_view();
+        let (_, view) = ax.app.project_workspace.add_board(
+            "Sensor",
+            Some("sensor"),
+            &mut ax.app.engine,
+            outgoing,
+        )?;
+        ax.app.restore_board_view(view);
+        ax.settle();
+        let sensor_epoch = ax.app.project_sync.project_epoch;
+        assert_eq!(ax.app.active_sync_board_slug()?.as_str(), "sensor");
+
+        // Switch back to `main` BEFORE delayed `sensor` responses arrive.
+        let out_sensor = ax.app.capture_board_view();
+        let main_view =
+            ax.app
+                .project_workspace
+                .switch_to("main", &mut ax.app.engine, out_sensor)?;
+        ax.app.restore_board_view(main_view);
+        ax.settle();
+        assert_eq!(ax.app.active_sync_board_slug()?.as_str(), "main");
+        assert!(ax.app.project_sync.project_epoch > sensor_epoch);
+
+        let (hist_tx, hist_rx) = mpsc::channel();
+        ax.app.project_sync.job = Some(("Delayed sensor refresh".into(), hist_rx));
+        hist_tx.send(JobDone::Refreshed {
+            target_project: pref.clone(),
+            target_board: sensor_slug.clone(),
+            opening_epoch: sensor_epoch,
+            record: None,
+            revisions: vec![SyncOwnerRevision {
+                revision: sparksmith_hub_contract::project::RevisionInfo {
+                    sha256: sha_sensor,
+                    parent: None,
+                    bytes: 42,
+                    uploaded_at: 100,
+                    eco: None,
+                    e2ee_assets: None,
+                    public_fab_zip_sha256: None,
+                },
+                machine: sparksmith_hub_contract::publish::Text::new("bench").ok_or("machine")?,
+            }],
+            share_url: None,
+            e2ee_policy: None,
+            milestones: Vec::new(),
+            org_policy: None,
+            error: None,
+        })?;
+
+        let (rev_tx, rev_rx) = mpsc::channel();
+        ax.app.project_sync.review_job = Some(rev_rx);
+        rev_tx.send(ReviewJobDone::LoadedWorkspace {
+            target_project: pref.clone(),
+            target_board: sensor_slug,
+            target_revision: sha_sensor,
+            opening_epoch: sensor_epoch,
+            summary: Box::new(WorkspaceSummary {
+                project: pref,
+                visibility: SyncVisibility::Private,
+                licence: None,
+                role: WorkspaceRole::Owner,
+                board: Some(SyncBoardSlug::parse("sensor").ok_or("sensor")?),
+                latest: None,
+                revisions: 1,
+                open_notes: 3,
+                total_notes: 3,
+                docs: 0,
+                latest_reviews: Default::default(),
+                project_reviews: None,
+            }),
+            notes: Vec::new(),
+            reviews: None,
+            docs: Vec::new(),
+        })?;
+        ax.settle();
+
+        assert!(
+            ax.app.project_sync.revisions.is_empty(),
+            "delayed history response for sensor MUST NOT overwrite main's revisions"
+        );
+        assert!(
+            ax.app.project_sync.review_state.summary.is_none(),
+            "delayed review workspace response for sensor MUST NOT overwrite main's reviews"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn coop_delayed_join_and_remote_op_for_board_a_leave_board_b_byte_identical() -> Fallible {
+        use sparksmith_assist::collab_client::CollabIncomingOp;
+        use sparksmith_core::Operation;
+        use sparksmith_core::collab::{CollabOpEnvelope, CollabOpPayload, CollabRole};
+        use sparksmith_core::schematic::SchematicCommand;
+
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@alice".into()));
+        let sha_a =
+            SyncHash::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .ok_or("sha a")?;
+        let sha_b =
+            SyncHash::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                .ok_or("sha b")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("coop-iso").ok_or("proj")?,
+        };
+        let sensor_slug = SyncBoardSlug::parse("sensor").ok_or("sensor")?;
+        let main_slug = SyncBoardSlug::main();
+
+        let mut rec = LocalSyncRecord::new_for_board(
+            pref.clone(),
+            main_slug.clone(),
+            sha_b,
+            SyncVisibility::Private,
+            None,
+            false,
+            100,
+            false,
+        );
+        rec.record_board_push(sensor_slug.clone(), sha_a, 200);
+        ax.app.project_sync.record = Some(rec);
+
+        // Give Board B (`main`) a distinct name and snapshot its exact canonical JSON bytes.
+        let rev_b = ax.app.engine.revision();
+        ax.app.engine.apply(
+            rev_b,
+            Operation::Schematic(SchematicCommand::RenameProject {
+                name: "Board B Main".into(),
+            }),
+        )?;
+        let board_b_expected_json = serde_json::to_vec(ax.app.engine.project())?;
+
+        // Create and switch to Board A (`sensor`).
+        let outgoing = ax.app.capture_board_view();
+        let (_, view) = ax.app.project_workspace.add_board(
+            "Sensor A",
+            Some("sensor"),
+            &mut ax.app.engine,
+            outgoing,
+        )?;
+        ax.app.restore_board_view(view);
+        ax.settle();
+        assert_eq!(ax.app.active_sync_board_slug()?.as_str(), "sensor");
+
+        // Scenario 1: Pending join started for Board A (`sensor`), user switches to Board B (`main`),
+        // THEN delayed `CoopConnectResult::Connected` for Board A arrives -> MUST be discarded!
+        let (handle_a_delayed, _ops_tx_delayed, _ev_tx_delayed, _out_rx_delayed) =
+            CollabSessionHandle::for_test_board(
+                "room-sensor-delayed",
+                sensor_slug.clone(),
+                "sess-a",
+                CollabRole::Owner,
+                sha_a,
+                0,
+            );
+        let binding_a = ax
+            .app
+            .current_coop_binding(pref.clone(), sensor_slug.clone(), sha_a);
+        let (conn_tx, conn_rx) = mpsc::channel();
+        ax.app.project_sync.coop.busy = true;
+        ax.app.project_sync.coop.pending_binding = Some(binding_a.clone());
+        ax.app.project_sync.coop.connecting = Some(conn_rx);
+
+        // Switch to Board B (`main`) BEFORE the join resolves.
+        let out_a = ax.app.capture_board_view();
+        let view_b = ax
+            .app
+            .project_workspace
+            .switch_to("main", &mut ax.app.engine, out_a)?;
+        ax.app.restore_board_view(view_b);
+        conn_tx.send(CoopConnectResult::Connected {
+            handle: Box::new(handle_a_delayed),
+            invite_url: "sparksmith://open/project/alice/coop-iso?room=room-sensor-delayed".into(),
+            binding: binding_a,
+        })?;
+        ax.settle();
+
+        assert_eq!(ax.app.project_sync.coop.status, LiveSessionStatus::Offline);
+        assert!(ax.app.project_sync.coop.handle.is_none());
+        assert_eq!(
+            serde_json::to_vec(ax.app.engine.project())?,
+            board_b_expected_json,
+            "delayed join for Board A must leave Board B byte-identical"
+        );
+
+        // Scenario 2: Connected live on Board A (`sensor`), user switches to Board B (`main`)
+        // while a remote op for Board A is queued -> MUST disconnect stale room and leave Board B byte-identical!
+        let out_b = ax.app.capture_board_view();
+        let view_a = ax
+            .app
+            .project_workspace
+            .switch_to("sensor", &mut ax.app.engine, out_b)?;
+        ax.app.restore_board_view(view_a);
+        ax.settle();
+
+        let (handle_a_live, ops_tx_live, _ev_tx_live, _out_rx_live) =
+            CollabSessionHandle::for_test_board(
+                "room-sensor-live",
+                sensor_slug.clone(),
+                "sess-a2",
+                CollabRole::Owner,
+                sha_a,
+                0,
+            );
+        let binding_a2 = ax
+            .app
+            .current_coop_binding(pref.clone(), sensor_slug.clone(), sha_a);
+        let (conn_tx2, conn_rx2) = mpsc::channel();
+        ax.app.project_sync.coop.pending_binding = Some(binding_a2.clone());
+        ax.app.project_sync.coop.connecting = Some(conn_rx2);
+        conn_tx2.send(CoopConnectResult::Connected {
+            handle: Box::new(handle_a_live),
+            invite_url: "sparksmith://open/project/alice/coop-iso?room=room-sensor-live".into(),
+            binding: binding_a2,
+        })?;
+        ax.settle();
+        assert!(ax.app.project_sync.coop.is_editing_live());
+
+        // Switch to Board B (`main`) and immediately deliver a remote op targeting Board A!
+        let out_a2 = ax.app.capture_board_view();
+        let view_b2 = ax
+            .app
+            .project_workspace
+            .switch_to("main", &mut ax.app.engine, out_a2)?;
+        ax.app.restore_board_view(view_b2);
+
+        let hijack_op = Operation::Schematic(SchematicCommand::RenameProject {
+            name: "BOARD A HIJACKED BOARD B".into(),
+        });
+        ops_tx_live.send(CollabIncomingOp {
+            seq: 1,
+            actor: "sess-peer".into(),
+            client_op_id: "peer-hijack-1".into(),
+            operation: hijack_op.clone(),
+            assets: Vec::new(),
+            envelope: CollabOpEnvelope {
+                room_id: "room-sensor-live".into(),
+                seq: 1,
+                client_op_id: "peer-hijack-1".into(),
+                actor: "sess-peer".into(),
+                base_revision: sha_a,
+                sent_at: 1_765_000_500,
+                payload: CollabOpPayload {
+                    operation: hijack_op,
+                    id_lease: None,
+                    assets: Vec::new(),
+                    published_drafts: None,
+                },
+                e2ee_epoch: None,
+                ciphertext_b64: None,
+            },
+        })?;
+        ax.settle();
+
+        assert_eq!(ax.app.project_sync.coop.status, LiveSessionStatus::Offline);
+        assert!(ax.app.project_sync.coop.handle.is_none());
+        assert_eq!(
+            serde_json::to_vec(ax.app.engine.project())?,
+            board_b_expected_json,
+            "remote op for Board A after switching to Board B must leave Board B byte-identical"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_board_slug_fails_closed_before_io_without_main_fallback() -> Fallible {
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@alice".into()));
+        let sha = SyncHash::parse(SAMPLE_SHA).ok_or("sample sha")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("strict-id").ok_or("proj")?,
+        };
+        ax.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+            pref.clone(),
+            SyncBoardSlug::main(),
+            sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            100,
+            false,
+        ));
+        let outgoing = ax.app.capture_board_view();
+        let (_, view) = ax.app.project_workspace.add_board(
+            "Sensor Aux",
+            Some("sensor_aux"),
+            &mut ax.app.engine,
+            outgoing,
+        )?;
+        ax.app.restore_board_view(view);
+
+        // `sensor_aux` MUST fail closed — NEVER silently become `main`!
+        let err = ax
+            .app
+            .active_sync_board_slug()
+            .err()
+            .ok_or("expected sensor_aux to fail BoardSlug validation")?;
+        assert!(err.contains("sensor_aux"), "unexpected error: {err}");
+
+        ax.app.start_coop_room(&ax.ctx);
+        assert!(!ax.app.project_sync.coop.busy);
+        assert!(
+            ax.app
+                .project_sync
+                .coop
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("sensor_aux"))
+        );
+
+        let rec = ax.app.project_sync.record.clone().ok_or("record")?;
+        ax.app.start_sync_refresh(&ax.ctx, rec);
+        assert!(ax.app.project_sync.job.is_none());
+        assert!(
+            ax.app
+                .project_sync
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("sensor_aux"))
+        );
         Ok(())
     }
 }

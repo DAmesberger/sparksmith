@@ -176,6 +176,10 @@ pub mod codes {
     /// unavailable for end-to-end encrypted projects because co-op frames are
     /// relayed in plaintext; ordinary encrypted revision sync remains active.
     pub const E2EE_COLLAB_UNSUPPORTED: &str = "e2ee.collab_unsupported";
+    /// 409/503: assembly blob uploads, snapshots, and 3D notes/attachments are
+    /// refused fail-closed on end-to-end encrypted or unknown-policy projects
+    /// until full E2EE assembly support is implemented.
+    pub const E2EE_ASSEMBLY_UNSUPPORTED: &str = "e2ee.assembly_unsupported";
 }
 
 impl ErrorBody {

@@ -262,7 +262,6 @@ pub fn run_workflow(
         (session.attach_documents(None), session.open_step(None))
     });
     let start = desk::with(desk, |session| session.engine().revision());
-    let legacy = backend.legacy_tools();
     let mut facts = run::run_facts(&config, backend);
     let mut runner = Runner {
         loaded,
@@ -274,7 +273,6 @@ pub fn run_workflow(
             desk,
             grant: run.grant.narrowed(&workflow.reach),
             turn: None,
-            legacy,
             facts: Vec::new(),
             pages: None,
         },

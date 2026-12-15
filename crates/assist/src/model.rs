@@ -772,12 +772,6 @@ pub trait ModelBackend {
     /// (sent ONLY by `Provider::SparksmithAccount` backends).
     fn set_harness_headers(&mut self, _headers: HarnessHeaders) {}
 
-    /// Whether the replies call the tools a run offered before the six
-    /// verbs (a recording made before ABI S6): the run reads each such call
-    /// as its verb call ([`crate::legacy`]). Only a replay says yes.
-    fn legacy_tools(&self) -> bool {
-        false
-    }
     /// The workflow a recording was made with, when this replays one: a
     /// workflow run refuses a replay of another workflow or version.
     fn recorded_workflow(&self) -> Option<&record::WorkflowMark> {

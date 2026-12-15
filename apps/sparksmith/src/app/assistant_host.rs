@@ -2341,6 +2341,51 @@ impl App {
             publish_library: Rule::Ask,
             view: Rule::Ask,
         });
+        // Enforce whole-file Co-op / multi-board refusal BEFORE opening any Save As
+        // dialog, lending `self.engine`, or spawning a background worker.
+        let req_entries = crate::engine_worker::request_entries(&request);
+        let coop_active = self.is_coop_room_active();
+        if coop_active
+            && req_entries.iter().any(|e| {
+                matches!(
+                    *e,
+                    "project.open" | "project.save" | "project.save_as" | "project.new"
+                )
+            })
+        {
+            let rev = self.engine.revision();
+            let _ = request.reply.send(Called {
+                envelope: json!({
+                    "ok": false,
+                    "error": {
+                        "code": "coop.file_op_refused",
+                        "message": "Whole-file open/save/new operations are refused while a Co-op Room is active. Leave the Co-op Room first. Nothing was changed."
+                    }
+                }),
+                before: rev,
+                after: rev,
+            });
+            return;
+        }
+        if self.project_workspace.is_multi_board()
+            && req_entries
+                .iter()
+                .any(|e| matches!(*e, "project.open" | "project.save" | "project.save_as"))
+        {
+            let rev = self.engine.revision();
+            let _ = request.reply.send(Called {
+                envelope: json!({
+                    "ok": false,
+                    "error": {
+                        "code": "workspace.multiboard_file_op_refused",
+                        "message": "Whole-file assistant open/save is refused while a multi-board project is active; use the desktop File menu instead. Nothing was changed."
+                    }
+                }),
+                before: rev,
+                after: rev,
+            });
+            return;
+        }
         // Moving the person's view follows its own rule: the gate never
         // asks about it.
         let shown = request.input["name"]
@@ -2401,10 +2446,85 @@ impl App {
             // Edits follow the person's rule too: the gate asks about each.
             grant.mode = sparksmith_automation::Mode::AskEveryTime;
         }
+        // While a Co-op Room is active, route mutating assistant edits strictly
+        // through `coop_apply_automated_ops` (refusing Viewer/paused/non-replicable
+        // mutations before touching `self.engine`).
+        let is_dry_run = request.run.as_ref().is_some_and(|run| run.dry_run)
+            || request
+                .input
+                .get("dry_run")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+        let is_mutating_call = !is_dry_run
+            && (request.verb == sparksmith_assist::verbs::APPLY
+                || req_entries.iter().any(|e| {
+                    sparksmith_automation::session::metadata::find(e)
+                        .is_some_and(|m| m.class == sparksmith_core::Class::Edit)
+                }));
+        if coop_active && is_mutating_call {
+            if !self.project_sync.coop.is_editing_live() {
+                let rev = self.engine.revision();
+                let _ = request.reply.send(Called {
+                    envelope: json!({
+                        "ok": false,
+                        "error": {
+                            "code": "coop.read_only_or_paused",
+                            "message": "Assistant edits are refused while the Co-op Room is read-only or paused for resync. Nothing was changed."
+                        }
+                    }),
+                    before: rev,
+                    after: rev,
+                });
+                return;
+            }
+            if !allowed && permissions.edits != Rule::Always {
+                let question = Question {
+                    command: shown.clone(),
+                    class: sparksmith_core::Class::Edit,
+                    paths: Vec::new(),
+                    why: "Applies live Co-op Room edits.".to_owned(),
+                };
+                self.hold(request, question);
+                return;
+            }
+            let before = self.engine.revision();
+            match self.apply_assistant_request_via_coop(&request) {
+                Ok(outcomes) => {
+                    let after = self.engine.revision();
+                    let _ = request.reply.send(Called {
+                        envelope: json!({
+                            "ok": true,
+                            "result": {
+                                "revision": after,
+                                "outcomes": outcomes,
+                            }
+                        }),
+                        before,
+                        after,
+                    });
+                }
+                Err((code, message)) => {
+                    let after = self.engine.revision();
+                    let _ = request.reply.send(Called {
+                        envelope: json!({
+                            "ok": false,
+                            "error": {
+                                "code": code,
+                                "message": message,
+                            }
+                        }),
+                        before,
+                        after,
+                    });
+                }
+            }
+            return;
+        }
         // Offload single `layout.autoroute` calls onto the background worker thread
         // so the desktop UI stays 60 fps responsive and `Stop` cancels cleanly.
         let rev_now = self.engine.revision();
-        if !self.assistant.session.has_staged_autoroute(rev_now)
+        if !coop_active
+            && !self.assistant.session.has_staged_autoroute(rev_now)
             && (allowed || permissions.edits == Rule::Always)
             && !self.autoroute.is_running()
             && self.engine.project().rules.require().is_ok()
@@ -2482,7 +2602,8 @@ impl App {
         } else {
             false
         };
-        if heavy
+        if !coop_active
+            && heavy
             && heavy_allowed_without_ask
             && !self.engine_worker.is_assistant_running()
             && !self.assistant.session.has_staged_autoroute(rev_now)
@@ -2671,6 +2792,84 @@ impl App {
                 let _ = request.reply.send(reply);
             }
         }
+    }
+
+    /// Decode and execute a mutating assistant `apply` request strictly through
+    /// the single authoritative [`Self::coop_apply_automated_ops`] reconciler
+    /// gate so every edit is CAS-uploaded, broadcast, and atomically rolled
+    /// back on refusal.
+    fn apply_assistant_request_via_coop(
+        &mut self,
+        request: &ToolRequest,
+    ) -> Result<Vec<serde_json::Value>, (&'static str, String)> {
+        if request.verb != sparksmith_assist::verbs::APPLY
+            || request.run.as_ref().is_some_and(|r| r.entry)
+        {
+            return Err((
+                "coop.unsupported_assistant_op",
+                "This assistant action cannot be replicated over a live Co-op Room; leave the Co-op Room first. Nothing was changed."
+                    .into(),
+            ));
+        }
+        if let Some(expected) = request
+            .input
+            .get("expected_revision")
+            .and_then(serde_json::Value::as_u64)
+            && expected != self.engine.revision()
+        {
+            return Err((
+                "document.stale_revision",
+                format!(
+                    "Revision mismatch: expected {expected}, document is at {}. Nothing was changed.",
+                    self.engine.revision()
+                ),
+            ));
+        }
+        let Some(items) = request
+            .input
+            .get("operations")
+            .and_then(serde_json::Value::as_array)
+        else {
+            return Err((
+                "request.invalid",
+                "Expected an 'operations' array for apply during live Co-op editing.".into(),
+            ));
+        };
+        let mut ops = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(op_name) = item.get("op").and_then(serde_json::Value::as_str) else {
+                return Err((
+                    "request.invalid",
+                    "Each operation in 'operations' must specify an 'op' name.".into(),
+                ));
+            };
+            let params = item.get("params").cloned().unwrap_or_else(|| json!({}));
+            let Some(sparksmith_automation::session::discovery::Call::Operation(value)) =
+                sparksmith_automation::session::discovery::call(op_name, params)
+            else {
+                return Err((
+                    "coop.unsupported_assistant_op",
+                    format!(
+                        "Operation '{op_name}' cannot be replicated over a live Co-op Room; leave the room first. Nothing was changed."
+                    ),
+                ));
+            };
+            let operation: sparksmith_core::Operation =
+                serde_json::from_value(value).map_err(|e| {
+                    (
+                        "request.invalid",
+                        format!("Invalid parameters for '{op_name}': {e}"),
+                    )
+                })?;
+            ops.push(operation);
+        }
+        let outcomes = self
+            .coop_apply_automated_ops(ops)
+            .map_err(|e| ("coop.refused", e.to_string()))?;
+        outcomes
+            .into_iter()
+            .map(|o| serde_json::to_value(o).map_err(|e| ("internal", e.to_string())))
+            .collect()
     }
 
     /// Returns attached PDFs and capabilities when chat is about to read a
@@ -4348,6 +4547,170 @@ mod tests {
         ax.app.engine.undo()?;
         assert_eq!(ax.app.engine.project().name, original_name);
         assert!(!ax.app.engine.can_undo());
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_refuses_whole_file_ops_in_coop_and_multiboard_and_routes_edits_through_reconciler()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_assist::collab_client::{CollabSessionHandle, CollabWsFrame};
+        use sparksmith_assist::project_sync::{
+            LocalSyncRecord, SyncBoardSlug, SyncEntryName, SyncHash, SyncProjectRef,
+            SyncPublisherSlug, SyncVisibility,
+        };
+        use sparksmith_core::collab::CollabRole;
+        use std::sync::mpsc;
+
+        let mut ax = super::super::ax_harness::Ax::new(super::super::Workspace::Pcb)?;
+        let sha =
+            SyncHash::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .ok_or("sha")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+            project: SyncEntryName::parse("coop-assist").ok_or("proj")?,
+        };
+        ax.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+            pref.clone(),
+            SyncBoardSlug::main(),
+            sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            100,
+            false,
+        ));
+
+        let mut edit_grant = sparksmith_automation::Grant::default();
+        edit_grant
+            .modules
+            .insert("project".into(), sparksmith_core::Class::Edit);
+        edit_grant
+            .modules
+            .insert("schematic".into(), sparksmith_core::Class::Edit);
+        let run_ctx = Some(crate::assistant::worker::RunCall {
+            grant: edit_grant,
+            turn: None,
+            entry: false,
+            dry_run: false,
+        });
+
+        // 1. Multi-board project refuses whole-file assistant `project.save`.
+        let outgoing = ax.app.capture_board_view();
+        let (_, view) = ax.app.project_workspace.add_board(
+            "Sensor",
+            Some("sensor"),
+            &mut ax.app.engine,
+            outgoing,
+        )?;
+        ax.app.restore_board_view(view);
+        let (tx, rx) = mpsc::channel();
+        ax.app.run_or_prepare(
+            &ax.ctx,
+            crate::assistant::worker::ToolRequest {
+                verb: "act".into(),
+                input: json!({"name": "project.save", "params": {}}),
+                reply: tx,
+                run: run_ctx.clone(),
+            },
+            true,
+            1,
+        );
+        let save_reply = rx.try_recv()?;
+        assert_eq!(save_reply.envelope["ok"], false);
+        assert_eq!(
+            save_reply.envelope["error"]["code"],
+            "workspace.multiboard_file_op_refused"
+        );
+
+        // Switch back to a single-board workspace and attach a live Owner Co-op room.
+        let mut ax2 = super::super::ax_harness::Ax::new(super::super::Workspace::Pcb)?;
+        ax2.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+            pref.clone(),
+            SyncBoardSlug::main(),
+            sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            100,
+            false,
+        ));
+        let (owner_handle, _ops_tx, _ev_tx, owner_out_rx) =
+            CollabSessionHandle::for_test("room-assist", "sess-owner", CollabRole::Owner, sha, 0);
+        ax2.app
+            .attach_test_coop_room(owner_handle, pref.clone(), SyncBoardSlug::main(), sha);
+        ax2.settle();
+
+        // 2. Whole-file `project.open` is refused while Co-op Room is active.
+        let (open_tx, open_rx) = mpsc::channel();
+        ax2.app.run_or_prepare(
+            &ax2.ctx,
+            crate::assistant::worker::ToolRequest {
+                verb: "act".into(),
+                input: json!({"name": "project.open", "params": {"path": "/tmp/other.sparksmith"}}),
+                reply: open_tx,
+                run: run_ctx.clone(),
+            },
+            true,
+            1,
+        );
+        let open_reply = open_rx.try_recv()?;
+        assert_eq!(open_reply.envelope["ok"], false);
+        assert_eq!(open_reply.envelope["error"]["code"], "coop.file_op_refused");
+
+        // 3. Assistant `apply` edit routes through the single Co-op reconciler and broadcasts an Op frame!
+        let rev = ax2.app.engine.revision();
+        let (edit_tx, edit_rx) = mpsc::channel();
+        ax2.app.run_or_prepare(
+            &ax2.ctx,
+            crate::assistant::worker::ToolRequest {
+                verb: "apply".into(),
+                input: json!({
+                    "expected_revision": rev,
+                    "operations": [{"op": "project.rename", "params": {"name": "Co-op AI Name"}}]
+                }),
+                reply: edit_tx,
+                run: run_ctx.clone(),
+            },
+            true,
+            1,
+        );
+        let edit_reply = edit_rx.try_recv()?;
+        assert_eq!(edit_reply.envelope["ok"], true, "{}", edit_reply.envelope);
+        assert_eq!(ax2.app.engine.project().name, "Co-op AI Name");
+        let frame = owner_out_rx.try_recv()?;
+        assert!(matches!(frame, CollabWsFrame::Op(_)));
+
+        // 4. Read-only Viewer Co-op room refuses assistant `apply` BEFORE mutating `self.engine`!
+        let (viewer_handle, _v_ops, _v_ev, v_out_rx) =
+            CollabSessionHandle::for_test("room-assist", "sess-viewer", CollabRole::Viewer, sha, 0);
+        ax2.app
+            .attach_test_coop_room(viewer_handle, pref, SyncBoardSlug::main(), sha);
+        ax2.settle();
+        let before_name = ax2.app.engine.project().name.clone();
+        let rev_v = ax2.app.engine.revision();
+        let (v_edit_tx, v_edit_rx) = mpsc::channel();
+        ax2.app.run_or_prepare(
+            &ax2.ctx,
+            crate::assistant::worker::ToolRequest {
+                verb: "apply".into(),
+                input: json!({
+                    "expected_revision": rev_v,
+                    "operations": [{"op": "project.rename", "params": {"name": "Viewer Hijack"}}]
+                }),
+                reply: v_edit_tx,
+                run: run_ctx,
+            },
+            true,
+            1,
+        );
+        let v_reply = v_edit_rx.try_recv()?;
+        assert_eq!(v_reply.envelope["ok"], false);
+        assert_eq!(
+            v_reply.envelope["error"]["code"],
+            "coop.read_only_or_paused"
+        );
+        assert_eq!(ax2.app.engine.project().name, before_name);
+        assert!(v_out_rx.try_recv().is_err());
         Ok(())
     }
 }

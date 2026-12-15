@@ -32,10 +32,10 @@ use sparksmith_hub_contract::limits::{
     MAX_PROJECT_BYTES,
 };
 use sparksmith_hub_contract::project::{
-    BOM_FORMAT, Bom, BomLine, BomValue, CreateProjectRequest, OwnerRevision, Previews,
-    ProjectDetail, ProjectList, ProjectRef, ProjectUpload, PublicProjectRow, PublicProjectsQuery,
-    PublicProjectsReply, RemixOf, RevisionEco, RevisionList, ShareFile, SharePage,
-    UpdateProjectRequest,
+    BOM_FORMAT, Bom, BomLine, BomValue, CreateProjectRequest, MilestoneList, MilestoneTag,
+    OwnerRevision, Previews, ProjectDetail, ProjectList, ProjectRef, ProjectUpload,
+    PublicProjectRow, PublicProjectsQuery, PublicProjectsReply, RemixOf, RevisionEco, RevisionList,
+    ShareFile, SharePage, UpdateProjectRequest,
 };
 use sparksmith_hub_contract::publish::{
     EntryName, Page, PublisherSlug, Spdx, Text, Visibility, VisibilityRequest,
@@ -130,15 +130,11 @@ pub struct BoardSyncHead {
 
 /// Sync metadata remembered per local `.sparksmith` file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LocalSyncRecord {
     pub project: ProjectRef,
-    /// Legacy single-hash head kept for backward compatibility with older
-    /// readers; board-aware callers MUST resolve parents via
-    /// [`Self::parent_for_board`].
-    pub last_sha256: ContentHash,
-    /// Per-board revision heads (`board_slug -> BoardSyncHead`). Empty on
-    /// legacy single-hash records created before per-board tracking.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Per-board revision heads (`board_slug -> BoardSyncHead`). Required and
+    /// non-empty; single-hash records without per-board tracking are rejected.
     pub boards: BTreeMap<BoardSlug, BoardSyncHead>,
     pub visibility: Visibility,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,7 +172,6 @@ impl LocalSyncRecord {
         );
         Self {
             project,
-            last_sha256,
             boards,
             visibility,
             licence,
@@ -191,32 +186,12 @@ impl LocalSyncRecord {
         self.boards.get(board)
     }
 
-    /// Resolve the parent revision hash for `board`.
+    /// Resolve the parent revision hash strictly for `board`.
     ///
-    /// - If `self.boards` explicitly tracks `board`, returns that board's head.
-    /// - If `self.boards` is empty (legacy single-hash record) AND the local
-    ///   container is unambiguously a single-board `main` project, falls back
-    ///   to `self.last_sha256`.
-    /// - Otherwise returns `None` so an unrelated board or ambiguous legacy
-    ///   record is never misattributed.
-    pub fn parent_for_board(
-        &self,
-        board: &BoardSlug,
-        is_single_main_project: bool,
-    ) -> Option<ContentHash> {
-        if let Some(head) = self.boards.get(board) {
-            return Some(head.last_sha256);
-        }
-        if self.boards.is_empty() && is_single_main_project && board.as_str() == "main" {
-            return Some(self.last_sha256);
-        }
-        None
-    }
-
-    /// Whether this record came from a legacy single-hash store that cannot be
-    /// unambiguously assigned to `board` without explicit migration.
-    pub fn has_ambiguous_legacy_head(&self, board: &BoardSlug, is_multi_board: bool) -> bool {
-        self.boards.is_empty() && (is_multi_board || board.as_str() != "main")
+    /// A board with no recorded head NEVER borrows a sibling board's head or a
+    /// project-wide fallback.
+    pub fn parent_for_board(&self, board: &BoardSlug) -> Option<ContentHash> {
+        self.boards.get(board).map(|head| head.last_sha256)
     }
 
     /// Update the tracked head for `board` while preserving all sibling board
@@ -229,7 +204,6 @@ impl LocalSyncRecord {
                 uploaded_at,
             },
         );
-        self.last_sha256 = sha256;
         self.uploaded_at = uploaded_at;
     }
 }
@@ -268,7 +242,25 @@ impl ProjectSyncStore {
         }
         let bytes = std::fs::read(path)
             .map_err(|e| SyncError::Io(format!("cannot read {}: {e}", path.display())))?;
-        let mut store: Self = serde_json::from_slice(&bytes)
+        let raw_value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| SyncError::Io(format!("invalid {}: {e}", path.display())))?;
+        if let Some(files) = raw_value.get("files").and_then(|v| v.as_object()) {
+            for (file_key, rec_val) in files {
+                let has_legacy_hash = rec_val.get("last_sha256").is_some();
+                let missing_or_empty_boards = rec_val
+                    .get("boards")
+                    .and_then(|v| v.as_object())
+                    .is_none_or(|m| m.is_empty());
+                if has_legacy_hash || missing_or_empty_boards {
+                    return Err(SyncError::Config(format!(
+                        "Obsolete single-hash sync record for '{file_key}' in {}. Delete {} to reset the local sync index and re-sync each board.",
+                        path.display(),
+                        path.display()
+                    )));
+                }
+            }
+        }
+        let mut store: Self = serde_json::from_value(raw_value)
             .map_err(|e| SyncError::Io(format!("invalid {}: {e}", path.display())))?;
         if store.format == 0 {
             store.format = 1;
@@ -477,7 +469,6 @@ pub struct UploadInput<'a> {
 pub struct UploadOptions {
     pub remix_of: Option<RemixOf>,
     pub eco: Option<RevisionEco>,
-    pub e2ee: Option<E2eeEnvelope>,
     pub e2ee_assets: Option<E2eeRevisionEnvelopes>,
     pub encrypted_bom: Option<Vec<u8>>,
     pub fab_zip: Option<Vec<u8>>,
@@ -506,27 +497,9 @@ pub fn build_upload_with_remix(
     )
 }
 
-/// Assemble and locally validate a [`ProjectUpload`] with optional `remix_of`
-/// attribution (contract 1.6) and optional Zero-Knowledge E2EE [`E2eeEnvelope`]
-/// header (contract 1.9).
-pub fn build_upload_with_e2ee(
-    input: UploadInput<'_>,
-    remix_of: Option<RemixOf>,
-    e2ee: Option<E2eeEnvelope>,
-) -> Result<ProjectUpload, SyncError> {
-    build_upload_with_options(
-        input,
-        UploadOptions {
-            remix_of,
-            e2ee,
-            ..Default::default()
-        },
-    )
-}
-
-/// Assemble and locally validate a [`ProjectUpload`] with full contract 1.14
-/// options (per-asset E2EE envelopes, encrypted BOM, optional ECO, and
-/// public-only verified fabrication ZIP / compatible fab providers).
+/// Assemble and locally validate a [`ProjectUpload`] with full contract 1.15
+/// options (canonical per-asset E2EE envelopes, encrypted BOM, optional ECO,
+/// and public-only verified fabrication ZIP / compatible fab providers).
 pub fn build_upload_with_options(
     input: UploadInput<'_>,
     options: UploadOptions,
@@ -550,11 +523,6 @@ pub fn build_upload_with_options(
             ))
         })?),
         _ => None,
-    };
-    let e2ee = match (&options.e2ee, &options.e2ee_assets) {
-        (Some(env), _) => Some(Box::new(env.clone())),
-        (None, Some(assets)) => Some(Box::new(assets.project.clone())),
-        (None, None) => None,
     };
     let (fab_zip, public_fab_zip_sha256) = match options.fab_zip {
         Some(bytes) => {
@@ -582,7 +550,6 @@ pub fn build_upload_with_options(
             None
         },
         eco: options.eco.map(Box::new),
-        e2ee,
         e2ee_assets: options.e2ee_assets.map(Box::new),
         encrypted_bom_b64: options.encrypted_bom.as_deref().map(base64_encode),
         fab_zip,
@@ -858,15 +825,6 @@ impl ProjectSyncClient {
         self.get_json(&Route::MyProjects(page).target())
     }
 
-    /// `GET /v1/projects/{publisher}/{project}/boards/main/revisions?limit=&offset=` — list revisions.
-    pub fn list_revisions(
-        &self,
-        project: &ProjectRef,
-        page: Page,
-    ) -> Result<RevisionList, SyncError> {
-        self.list_board_revisions(project, &BoardSlug::main(), page)
-    }
-
     /// `GET /v1/projects/{publisher}/{project}/boards/{board}/revisions?limit=&offset=` — list board revisions.
     pub fn list_board_revisions(
         &self,
@@ -877,13 +835,40 @@ impl ProjectSyncClient {
         self.get_json(&Route::BoardRevisions(project.clone(), board.clone(), page).target())
     }
 
-    /// `POST /v1/projects/{publisher}/{project}/boards/main/revisions` — upload a revision.
-    pub fn upload_revision(
+    /// `GET /v1/projects/{publisher}/{project}/boards/{board}/milestones` — list board-scoped ECO milestones.
+    pub fn list_board_milestones(
         &self,
         project: &ProjectRef,
-        upload: &ProjectUpload,
-    ) -> Result<OwnerRevision, SyncError> {
-        self.upload_board_revision(project, &BoardSlug::main(), upload)
+        board: &BoardSlug,
+    ) -> Result<MilestoneList, SyncError> {
+        match self.get_json::<MilestoneList>(
+            &Route::BoardMilestones(project.clone(), board.clone()).path(),
+        ) {
+            Ok(list) => Ok(list),
+            Err(SyncError::Api { status: 404, .. }) => Ok(MilestoneList::default()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// `POST /v1/projects/{publisher}/{project}/boards/{board}/milestones` — create a board-scoped ECO milestone.
+    pub fn create_board_milestone(
+        &self,
+        project: &ProjectRef,
+        board: &BoardSlug,
+        tag: &MilestoneTag,
+    ) -> Result<MilestoneTag, SyncError> {
+        tag.check()
+            .map_err(|e| SyncError::Config(format!("invalid milestone tag: {e}")))?;
+        let body = serde_json::to_vec(tag)
+            .map_err(|e| SyncError::Config(format!("could not encode milestone tag JSON: {e}")))?;
+        let raw = self.request(
+            "POST",
+            &Route::CreateBoardMilestone(project.clone(), board.clone()).path(),
+            Some((&body, "application/json")),
+            MAX_JSON_REPLY_BYTES,
+        )?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| SyncError::Http(format!("invalid milestone reply JSON: {e}")))
     }
 
     /// `POST /v1/projects/{publisher}/{project}/boards/{board}/revisions` — upload a board revision.
@@ -903,16 +888,6 @@ impl ProjectSyncClient {
         )?;
         serde_json::from_slice(&raw)
             .map_err(|e| SyncError::Http(format!("invalid upload reply JSON: {e}")))
-    }
-
-    /// `GET /v1/projects/{publisher}/{project}/boards/main/files/{sha256}` — download
-    /// and verify the `.sparksmith` file's SHA-256 digest.
-    pub fn download_revision(
-        &self,
-        project: &ProjectRef,
-        sha256: ContentHash,
-    ) -> Result<Vec<u8>, SyncError> {
-        self.download_board_revision(project, &BoardSlug::main(), sha256)
     }
 
     /// `GET /v1/projects/{publisher}/{project}/boards/{board}/files/{sha256}` — download
@@ -1259,7 +1234,6 @@ impl ProjectSyncClient {
             )
             .map_err(|e| SyncError::Config(format!("E2EE encryption failed: {e}")))?;
 
-            let project_env = bundle.envelopes.project.clone();
             build_upload_with_options(
                 UploadInput {
                     parent: req.parent,
@@ -1277,7 +1251,6 @@ impl ProjectSyncClient {
                 UploadOptions {
                     remix_of: req.remix_of,
                     eco: req.eco,
-                    e2ee: Some(project_env),
                     e2ee_assets: Some(bundle.envelopes),
                     encrypted_bom: Some(bundle.bom_ciphertext),
                     // Strictly forbidden on E2EE revisions.
@@ -1348,7 +1321,6 @@ impl ProjectSyncClient {
                 UploadOptions {
                     remix_of: req.remix_of,
                     eco: req.eco,
-                    e2ee: None,
                     e2ee_assets: None,
                     encrypted_bom: None,
                     fab_zip,
@@ -1359,7 +1331,7 @@ impl ProjectSyncClient {
 
         let public_fab_zip_sha256 = upload.public_fab_zip_sha256;
         let compatible_fab_providers = upload.compatible_fab_providers.clone();
-        let key_epoch = upload.e2ee.as_ref().map(|e| e.key_epoch);
+        let key_epoch = upload.project_e2ee().map(|e| e.key_epoch);
         let revision = self.upload_board_revision(&req.project_ref, &req.board, &upload)?;
 
         Ok(PushRevisionResult {
@@ -1398,11 +1370,7 @@ impl ProjectSyncClient {
             Some(env) => Some(env.clone()),
             None => {
                 let meta = self.get_board_revision(project, board, sha256)?;
-                meta.revision
-                    .e2ee_assets
-                    .as_ref()
-                    .map(|assets| assets.project.clone())
-                    .or_else(|| meta.revision.e2ee.as_deref().cloned())
+                meta.revision.project_e2ee().cloned()
             }
         };
         let raw = self.download_board_revision(project, board, sha256)?;
@@ -1441,16 +1409,6 @@ impl ProjectSyncClient {
         .map_err(|e| SyncError::Integrity(format!("could not decrypt E2EE revision: {e}")))
     }
 
-    /// Download a main-board revision and transparently decrypt it if E2EE.
-    pub fn download_revision_decrypted(
-        &self,
-        project: &ProjectRef,
-        sha256: ContentHash,
-        envelope: Option<&E2eeEnvelope>,
-    ) -> Result<Vec<u8>, SyncError> {
-        self.download_board_revision_decrypted(project, &BoardSlug::main(), sha256, envelope, None)
-    }
-
     /// Download a board revision (decrypting transparently if E2EE) and write
     /// it atomically to the exact path `target`, strictly refusing to overwrite
     /// an existing file (even if another process creates `target` mid-download, S4).
@@ -1467,27 +1425,6 @@ impl ProjectSyncClient {
             self.download_board_revision_decrypted(project, board, sha256, envelope, keypair)?;
         atomic_create_new_file(target, &bytes)?;
         Ok(target.to_path_buf())
-    }
-
-    /// Download a revision (decrypting transparently if E2EE) and publish it
-    /// atomically as a brand-new sibling file (never overwriting `beside` or
-    /// any existing file, even under concurrent races, S4).
-    pub fn download_as_separate_file_decrypted(
-        &self,
-        project: &ProjectRef,
-        sha256: ContentHash,
-        envelope: Option<&E2eeEnvelope>,
-        beside: &Path,
-        tag: &str,
-    ) -> Result<PathBuf, SyncError> {
-        self.download_board_as_separate_file_decrypted(
-            project,
-            &BoardSlug::main(),
-            sha256,
-            envelope,
-            beside,
-            tag,
-        )
     }
 
     /// Download a board-scoped revision (decrypting transparently if E2EE) and
@@ -1507,45 +1444,36 @@ impl ProjectSyncClient {
         write_unique_sibling_file(beside, tag, sha256, &bytes)
     }
 
-    /// Download one of the account's project revisions (decrypting transparently
-    /// if E2EE) into `target_dir` as a brand-new local `.sparksmith` file.
-    pub fn download_project_to_dir_decrypted(
+    /// Download a board-scoped revision (decrypting transparently if E2EE) into
+    /// `target_dir` as a brand-new local `.sparksmith` file.
+    pub fn download_board_to_dir_decrypted(
         &self,
         project: &ProjectRef,
+        board: &BoardSlug,
         sha256: ContentHash,
         envelope: Option<&E2eeEnvelope>,
         target_dir: &Path,
         tag: &str,
     ) -> Result<PathBuf, SyncError> {
-        let bytes = self.download_revision_decrypted(project, sha256, envelope)?;
+        let bytes =
+            self.download_board_revision_decrypted(project, board, sha256, envelope, None)?;
         write_unique_project_file(target_dir, project.project.as_str(), tag, sha256, &bytes)
     }
 
-    /// Download a revision and publish it atomically as a brand-new sibling file
-    /// (never overwriting `beside` or any existing file). Used for both 409
-    /// `project.diverged` conflict copies and history restores.
-    pub fn download_as_separate_file(
+    /// Download a board-scoped revision and publish it atomically as a
+    /// brand-new sibling file (never overwriting `beside` or any existing
+    /// file). Used for both 409 `project.diverged` conflict copies and history
+    /// restores.
+    pub fn download_board_as_separate_file(
         &self,
         project: &ProjectRef,
+        board: &BoardSlug,
         sha256: ContentHash,
         beside: &Path,
         tag: &str,
     ) -> Result<PathBuf, SyncError> {
-        let bytes = self.download_revision(project, sha256)?;
+        let bytes = self.download_board_revision(project, board, sha256)?;
         write_unique_sibling_file(beside, tag, sha256, &bytes)
-    }
-
-    /// Download one of the account's project revisions into `target_dir` as a
-    /// brand-new local `.sparksmith` file (never overwriting existing files).
-    pub fn download_project_to_dir(
-        &self,
-        project: &ProjectRef,
-        sha256: ContentHash,
-        target_dir: &Path,
-        tag: &str,
-    ) -> Result<PathBuf, SyncError> {
-        let bytes = self.download_revision(project, sha256)?;
-        write_unique_project_file(target_dir, project.project.as_str(), tag, sha256, &bytes)
     }
 
     /// `POST /v1/projects/{publisher}/{project}/visibility` (contract 1.5, 204).
@@ -2278,28 +2206,30 @@ mod tests {
             bottom_png: png,
             bom: bom.clone(),
         })?;
-        let rev1 = client.upload_revision(&pref, &upload1)?;
+        let rev1 = client.upload_board_revision(&pref, &BoardSlug::main(), &upload1)?;
         assert_eq!(rev1.revision.sha256, v1_hash);
 
         let store_path = dir.path().join("project-sync.json");
         let mut store = ProjectSyncStore::load_from(&store_path)?;
         store.set(
             &local_path,
-            LocalSyncRecord {
-                project: pref.clone(),
-                last_sha256: rev1.revision.sha256,
-                boards: BTreeMap::new(),
-                visibility: Visibility::Private,
-                licence: None,
-                download: false,
-                uploaded_at: rev1.revision.uploaded_at,
-                e2ee_enabled: false,
-            },
+            LocalSyncRecord::new_for_board(
+                pref.clone(),
+                BoardSlug::main(),
+                rev1.revision.sha256,
+                Visibility::Private,
+                None,
+                false,
+                rev1.revision.uploaded_at,
+                false,
+            ),
         );
         store.save_to(&store_path)?;
         let reloaded = ProjectSyncStore::load_from(&store_path)?;
         assert_eq!(
-            reloaded.get(&local_path).map(|r| r.last_sha256),
+            reloaded
+                .get(&local_path)
+                .and_then(|r| r.parent_for_board(&BoardSlug::main())),
             Some(v1_hash)
         );
 
@@ -2316,16 +2246,21 @@ mod tests {
             bottom_png: png,
             bom,
         })?;
-        let Err(err) = client.upload_revision(&pref, &upload2) else {
+        let Err(err) = client.upload_board_revision(&pref, &BoardSlug::main(), &upload2) else {
             return Err("expected Diverged error on stale parent".into());
         };
         assert!(err.is_diverged(), "expected Diverged, got {err:?}");
 
-        let history = client.list_revisions(&pref, Page::default())?;
+        let history = client.list_board_revisions(&pref, &BoardSlug::main(), Page::default())?;
         assert_eq!(history.revisions.len(), 1);
         let latest_sha = history.revisions[0].revision.sha256;
-        let saved_copy =
-            client.download_as_separate_file(&pref, latest_sha, &local_path, "account")?;
+        let saved_copy = client.download_board_as_separate_file(
+            &pref,
+            &BoardSlug::main(),
+            latest_sha,
+            &local_path,
+            "account",
+        )?;
         assert_ne!(saved_copy, local_path);
         assert_eq!(std::fs::read(&saved_copy)?, remote_bytes);
         assert_eq!(
@@ -2446,7 +2381,7 @@ mod tests {
         let token = Secret::new("tok_remix_test").ok_or("test token")?;
         let client = ProjectSyncClient::new(&url, token)?;
         let my_ref = parse_project_ref("bob/my-esp-remix")?;
-        let rev = client.upload_revision(&my_ref, &upload1)?;
+        let rev = client.upload_board_revision(&my_ref, &BoardSlug::main(), &upload1)?;
         assert_eq!(rev.revision.sha256, remix_hash);
 
         let _ = handle.join();
@@ -2711,7 +2646,7 @@ mod tests {
         assert!(upload.fab_zip.is_none());
         let assets = upload.e2ee_assets.as_deref().ok_or("missing e2ee_assets")?;
         assets.check()?;
-        assert_eq!(upload.e2ee.as_deref(), Some(&assets.project));
+        assert_eq!(upload.project_e2ee(), Some(&assets.project));
         let decoded = upload.decode()?;
         assert_eq!(
             decrypt_revision_asset(
@@ -2793,16 +2728,16 @@ mod tests {
 
         let client = ProjectSyncClient::new(&url, Secret::new("tok_s3").ok_or("tok")?)?;
         // Local record stalely says Public + MIT, while server was switched to Private by another client!
-        let stale_local = LocalSyncRecord {
-            project: pref.clone(),
-            last_sha256: sha,
-            boards: BTreeMap::new(),
-            visibility: Visibility::Public,
-            licence: Some("MIT".into()),
-            download: true,
-            uploaded_at: 1_765_000_000,
-            e2ee_enabled: false,
-        };
+        let stale_local = LocalSyncRecord::new_for_board(
+            pref.clone(),
+            BoardSlug::main(),
+            sha,
+            Visibility::Public,
+            Some("MIT".into()),
+            true,
+            1_765_000_000,
+            false,
+        );
         let pushed = client.push_revision(PushRevisionRequest {
             project_ref: pref.clone(),
             board: BoardSlug::main(),
@@ -2907,7 +2842,7 @@ mod tests {
                 "sha256": ct1_sha.to_string(),
                 "bytes": ct1.len(),
                 "uploaded_at": 1_765_000_051u64,
-                "e2ee": env1
+                "e2ee_assets": { "project": env1 }
             },
             "machine": "Sparksmith on desktop"
         }))?;
@@ -3339,7 +3274,7 @@ mod tests {
     }
 
     #[test]
-    fn local_sync_record_tracks_per_board_heads_and_reads_legacy_safely()
+    fn local_sync_record_tracks_per_board_heads_and_rejects_obsolete_single_hash_records()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let pref = parse_project_ref("alice/dual-system")?;
         let sha_main =
@@ -3350,8 +3285,9 @@ mod tests {
                 .ok_or("sensor sha")?;
         let main_slug = BoardSlug::main();
         let sensor_slug = BoardSlug::parse("sensor").ok_or("sensor slug")?;
+        let power_slug = BoardSlug::parse("power").ok_or("power slug")?;
 
-        // Legacy single-hash JSON without `boards` field deserializes cleanly.
+        // Obsolete single-hash JSON without `boards` (or carrying `last_sha256`) is rejected outright.
         let legacy_json = serde_json::json!({
             "project": { "publisher": "alice", "project": "dual-system" },
             "last_sha256": sha_main.to_string(),
@@ -3360,18 +3296,30 @@ mod tests {
             "uploaded_at": 1_765_000_000u64,
             "e2ee_enabled": false
         });
-        let legacy: LocalSyncRecord = serde_json::from_value(legacy_json)?;
-        assert!(legacy.boards.is_empty());
-        // Single-board `main` safely reads legacy `last_sha256`.
-        assert_eq!(legacy.parent_for_board(&main_slug, true), Some(sha_main));
-        assert!(!legacy.has_ambiguous_legacy_head(&main_slug, false));
-        // Multi-board or non-main refuses to silently attribute legacy hash!
-        assert_eq!(legacy.parent_for_board(&main_slug, false), None);
-        assert_eq!(legacy.parent_for_board(&sensor_slug, false), None);
-        assert!(legacy.has_ambiguous_legacy_head(&main_slug, true));
-        assert!(legacy.has_ambiguous_legacy_head(&sensor_slug, false));
+        assert!(
+            serde_json::from_value::<LocalSyncRecord>(legacy_json.clone()).is_err(),
+            "obsolete single-hash LocalSyncRecord must fail deserialization"
+        );
 
-        // Board-aware record tracks independent heads per board and round-trips through JSON.
+        let dir = tempfile::tempdir()?;
+        let legacy_store_path = dir.path().join("project-sync.json");
+        std::fs::write(
+            &legacy_store_path,
+            serde_json::to_vec(&serde_json::json!({
+                "format": 1,
+                "files": { "/tmp/dual.sparksmith": legacy_json }
+            }))?,
+        )?;
+        let load_err = ProjectSyncStore::load_from(&legacy_store_path)
+            .err()
+            .ok_or("expected obsolete sync index to be rejected")?;
+        let msg = load_err.to_string();
+        assert!(
+            msg.contains("Obsolete single-hash sync record") && msg.contains("Delete"),
+            "expected actionable reset diagnostic, got: {msg}"
+        );
+
+        // Board-aware record tracks independent heads per board and never borrows a sibling head.
         let mut rec = LocalSyncRecord::new_for_board(
             pref,
             main_slug.clone(),
@@ -3382,17 +3330,17 @@ mod tests {
             100,
             false,
         );
+        assert_eq!(rec.parent_for_board(&main_slug), Some(sha_main));
+        assert_eq!(
+            rec.parent_for_board(&sensor_slug),
+            None,
+            "board with no known parent must NEVER borrow a sibling board's head"
+        );
         rec.record_board_push(sensor_slug.clone(), sha_sensor, 200);
         let roundtrip: LocalSyncRecord = serde_json::from_slice(&serde_json::to_vec(&rec)?)?;
-        assert_eq!(
-            roundtrip.parent_for_board(&main_slug, false),
-            Some(sha_main)
-        );
-        assert_eq!(
-            roundtrip.parent_for_board(&sensor_slug, false),
-            Some(sha_sensor)
-        );
-        assert!(!roundtrip.has_ambiguous_legacy_head(&sensor_slug, true));
+        assert_eq!(roundtrip.parent_for_board(&main_slug), Some(sha_main));
+        assert_eq!(roundtrip.parent_for_board(&sensor_slug), Some(sha_sensor));
+        assert_eq!(roundtrip.parent_for_board(&power_slug), None);
         Ok(())
     }
 

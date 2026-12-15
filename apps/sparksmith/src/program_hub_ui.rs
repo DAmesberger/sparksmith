@@ -584,7 +584,7 @@ mod tests {
                     fitted: false,
                     total_quantity: 1,
                     boards: vec![RolledUpBomBoard {
-                        board: BoardSlug::parse("esc").unwrap_or_default(),
+                        board: BoardSlug::parse("esc").unwrap_or_else(BoardSlug::main),
                         board_role: "Motor ESC".into(),
                         quantity_per_unit: 4,
                         board_quantity: 1,

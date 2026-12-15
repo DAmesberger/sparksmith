@@ -16,6 +16,8 @@ use sparksmith_assist::hub_review::{
     ResearchDocSummary, ReviewDecision, ReviewDiscipline, WorkspaceRole, WorkspaceSummary,
 };
 use sparksmith_core::ContentHash;
+use sparksmith_hub_contract::ids::BoardSlug;
+use sparksmith_hub_contract::project::ProjectRef;
 use sparksmith_ui::chat_cards::{self, ChipTone};
 use sparksmith_ui::theme::{self, Tokens};
 use sparksmith_ui::ui_kit::{self, Button};
@@ -30,7 +32,10 @@ use std::sync::{Mutex, PoisonError};
 struct CanvasPinSnapshot {
     signed_in: bool,
     role: WorkspaceRole,
+    current_project: Option<ProjectRef>,
+    current_board: Option<BoardSlug>,
     current_revision_sha: Option<ContentHash>,
+    next_submission_id: u64,
     notes: Vec<ProjectNote>,
     selected_note_id: Option<u64>,
     reply_draft: String,
@@ -40,7 +45,10 @@ struct CanvasPinSnapshot {
 static CANVAS_PINS: Mutex<CanvasPinSnapshot> = Mutex::new(CanvasPinSnapshot {
     signed_in: false,
     role: WorkspaceRole::Viewer,
+    current_project: None,
+    current_board: None,
     current_revision_sha: None,
+    next_submission_id: 1,
     notes: Vec::new(),
     selected_note_id: None,
     reply_draft: String::new(),
@@ -68,13 +76,34 @@ pub fn sync_canvas_pins(
         guard.selected_note_id = None;
         guard.reply_draft.clear();
         guard.pending_actions.clear();
+        guard.current_project = None;
+        guard.current_board = None;
+        guard.current_revision_sha = None;
     }
 }
 
-/// Update the active board revision SHA used to flag outdated review notes.
-pub fn set_current_revision_sha(revision_sha: Option<ContentHash>) {
+/// Update the active `(project, board, revision_sha)` context used to bind
+/// Spot Tool Team Notes at capture time and flag outdated review pins.
+pub fn set_active_review_target(
+    project: Option<ProjectRef>,
+    board: Option<BoardSlug>,
+    revision_sha: Option<ContentHash>,
+) {
     let mut guard = CANVAS_PINS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.current_project = project;
+    guard.current_board = board;
     guard.current_revision_sha = revision_sha;
+}
+
+/// Read the active `(project, board, revision_sha)` snapshot captured for Spot
+/// Tool Team Notes.
+pub fn active_review_target() -> (Option<ProjectRef>, Option<BoardSlug>, Option<ContentHash>) {
+    let guard = CANVAS_PINS.lock().unwrap_or_else(PoisonError::into_inner);
+    (
+        guard.current_project.clone(),
+        guard.current_board.clone(),
+        guard.current_revision_sha,
+    )
 }
 
 /// Whether `note` was authored against a different revision than `current_head`.
@@ -141,30 +170,34 @@ pub fn build_team_note_request(
     Ok(req)
 }
 
-/// Queue a validated Team Note creation through the shared canvas review action
-/// pipeline so `project_sync` commits it to Hub. Returns `true` when queued
-/// while signed in, or `false` when offline (still queuing the action if a
-/// caller wants to inspect pending actions in tests).
-pub fn enqueue_team_note(req: &CreateNoteRequest) -> bool {
+/// Queue a validated typed Team Note creation through the shared canvas review
+/// action pipeline so `project_sync` commits it to Hub WITHOUT flattening 3D
+/// anchors into text or discarding `board` / `revision_sha`.
+///
+/// Returns `Ok(submission_id)` ONLY when signed in with Reviewer+ permission
+/// and queued for Hub delivery (caller must keep draft/anchor pending until Hub
+/// acknowledges!). Returns `Err(reason)` when offline or lacking permission.
+pub fn enqueue_team_note(
+    project: Option<ProjectRef>,
+    req: &CreateNoteRequest,
+) -> Result<u64, String> {
+    req.check().map_err(|e| e.to_string())?;
     let mut guard = CANVAS_PINS.lock().unwrap_or_else(PoisonError::into_inner);
-    let body = if let Some(node_key) = req.node_key.as_deref() {
-        if let Some([x, y, z]) = req.local_pos_mm {
-            format!("{} [3D {node_key} @ ({x:.2}, {y:.2}, {z:.2}) mm]", req.body)
-        } else {
-            format!("{} [3D {node_key}]", req.body)
-        }
-    } else {
-        req.body.clone()
-    };
+    if !guard.signed_in {
+        return Err("Sign in to Sparksmith Hub to submit persistent Team Notes.".into());
+    }
+    if !guard.role.can_review() {
+        return Err("Reviewer or Editor access is required to submit Team Notes.".into());
+    }
+    let submission_id = guard.next_submission_id.max(1);
+    guard.next_submission_id = submission_id.saturating_add(1);
+    let resolved_project = project.or_else(|| guard.current_project.clone());
     guard.pending_actions.push(ReviewAction::CreateNote {
-        view: req.view,
-        x_nm: req.x_nm,
-        y_nm: req.y_nm,
-        layer: req.layer.clone(),
-        refdes: req.refdes.clone(),
-        body,
+        submission_id,
+        project: resolved_project,
+        request: Box::new(req.clone()),
     });
-    guard.signed_in && guard.role.can_review()
+    Ok(submission_id)
 }
 
 /// Clear all active canvas review pins (e.g. when closing a project or signing out).
@@ -186,17 +219,14 @@ pub fn drain_canvas_actions() -> Vec<ReviewAction> {
 }
 
 /// User actions emitted by the Phase B Review Workspace UI and canvas overlays.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ReviewAction {
     RefreshWorkspace,
     SelectNote(Option<u64>),
     CreateNote {
-        view: NoteView,
-        x_nm: Option<i64>,
-        y_nm: Option<i64>,
-        layer: Option<String>,
-        refdes: Option<String>,
-        body: String,
+        submission_id: u64,
+        project: Option<ProjectRef>,
+        request: Box<CreateNoteRequest>,
     },
     ReplyNote {
         note_id: u64,
@@ -240,6 +270,9 @@ pub enum ReviewAction {
 #[derive(Clone, Debug, Default)]
 pub struct ReviewWorkspaceState {
     pub signed_in: bool,
+    pub active_project: Option<ProjectRef>,
+    pub active_board: Option<BoardSlug>,
+    pub active_revision_sha: Option<ContentHash>,
     pub summary: Option<WorkspaceSummary>,
     pub notes: Vec<ProjectNote>,
     pub selected_note_id: Option<u64>,
@@ -278,19 +311,31 @@ impl ReviewWorkspaceState {
         !self.signed_in
     }
 
-    /// Push this state's pins into the shared Schematic/Layout/3D canvas overlay.
+    /// Push this state's pins and active `(project, board, revision_sha)` target
+    /// into the shared Schematic/Layout/3D canvas overlay.
     pub fn publish_to_canvas(&self) {
-        let head = self
-            .summary
-            .as_ref()
-            .and_then(|s| s.latest.as_ref().map(|r| r.revision.sha256));
-        set_current_revision_sha(head);
+        let project = self
+            .active_project
+            .clone()
+            .or_else(|| self.summary.as_ref().map(|s| s.project.clone()));
+        let board = self
+            .active_board
+            .clone()
+            .or_else(|| self.summary.as_ref().and_then(|s| s.board.clone()));
+        let head = self.active_revision_sha.or_else(|| {
+            self.summary
+                .as_ref()
+                .and_then(|s| s.latest.as_ref().map(|r| r.revision.sha256))
+        });
         sync_canvas_pins(
             self.signed_in,
             self.role(),
             &self.notes,
             self.selected_note_id,
         );
+        if self.signed_in {
+            set_active_review_target(project, board, head);
+        }
     }
 
     /// Load an opened research doc into the edit buffers.
@@ -1125,7 +1170,10 @@ pub fn review_workspace_panel_ui(
                 kit::actions(ui, |ui| {
                     let can_add = !state.busy && !state.new_note_body.trim().is_empty();
                     if ui_kit::button(ui, "Add review note", Button::Enabled(can_add)).clicked() {
-                        actions.push(ReviewAction::CreateNote {
+                        let req = CreateNoteRequest {
+                            board: state.active_board.clone(),
+                            revision_sha: state.active_revision_sha,
+                            assembly_rev: None,
                             view: state.new_note_view,
                             x_nm: None,
                             y_nm: None,
@@ -1133,9 +1181,16 @@ pub fn review_workspace_panel_ui(
                                 .then(|| state.new_note_layer.trim().to_owned()),
                             refdes: (!state.new_note_refdes.trim().is_empty())
                                 .then(|| state.new_note_refdes.trim().to_owned()),
+                            node_key: None,
+                            local_pos_mm: None,
+                            normal_dir: None,
                             body: state.new_note_body.trim().to_owned(),
+                        };
+                        actions.push(ReviewAction::CreateNote {
+                            submission_id: 0,
+                            project: state.active_project.clone(),
+                            request: Box::new(req),
                         });
-                        state.new_note_body.clear();
                     }
                 });
             }
@@ -1331,18 +1386,23 @@ mod tests {
             Some("Outdated · rev 0123456")
         );
 
+        let sensor_slug = BoardSlug::parse("sensor").ok_or("sensor slug")?;
+        let project_ref = ProjectRef {
+            publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+            project: SyncEntryName::parse("drone").ok_or("proj")?,
+        };
         let req = build_team_note_request(
-            None,
+            Some(sensor_slug.clone()),
             Some(rev_new),
-            NoteView::Layout,
-            Some(12_500_000),
-            Some(8_000_000),
-            Some("Top".into()),
-            Some("U1".into()),
+            NoteView::ThreeD,
             None,
             None,
             None,
-            "Tighten trace clearance".into(),
+            Some("J1".into()),
+            Some("ic__J1".into()),
+            Some([14.2, 5.5, 1.6]),
+            Some([0.0, 0.0, 1.0]),
+            "Check connector clearance".into(),
         )?;
         sync_canvas_pins(
             true,
@@ -1350,21 +1410,36 @@ mod tests {
             std::slice::from_ref(&note),
             Some(9),
         );
-        set_current_revision_sha(Some(rev_new));
-        assert!(enqueue_team_note(&req));
+        set_active_review_target(
+            Some(project_ref.clone()),
+            Some(sensor_slug.clone()),
+            Some(rev_new),
+        );
+        let sub_id = enqueue_team_note(Some(project_ref.clone()), &req)?;
+        assert!(sub_id > 0);
         let drained = drain_canvas_actions();
         assert_eq!(drained.len(), 1);
-        assert!(matches!(
-            &drained[0],
+        match &drained[0] {
             ReviewAction::CreateNote {
-                view: NoteView::Layout,
-                x_nm: Some(12_500_000),
-                y_nm: Some(8_000_000),
-                refdes: Some(r),
-                body,
-                ..
-            } if r == "U1" && body == "Tighten trace clearance"
-        ));
+                submission_id,
+                project,
+                request,
+            } => {
+                assert_eq!(*submission_id, sub_id);
+                assert_eq!(project.as_ref(), Some(&project_ref));
+                assert_eq!(request.board.as_ref(), Some(&sensor_slug));
+                assert_eq!(request.revision_sha, Some(rev_new));
+                assert_eq!(request.view, NoteView::ThreeD);
+                assert_eq!(request.node_key.as_deref(), Some("ic__J1"));
+                assert_eq!(request.local_pos_mm, Some([14.2, 5.5, 1.6]));
+                assert_eq!(request.normal_dir, Some([0.0, 0.0, 1.0]));
+                assert_eq!(
+                    request.body, "Check connector clearance",
+                    "3D anchor must NEVER be flattened into note body text"
+                );
+            }
+            other => return Err(format!("expected CreateNote, got {other:?}").into()),
+        }
 
         for dark in [false, true] {
             theme::set_dark(dark);

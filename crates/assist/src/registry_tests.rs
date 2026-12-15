@@ -402,7 +402,6 @@ impl Registry {
                                 bytes: 15,
                                 uploaded_at: 1_765_200_000,
                                 eco: None,
-                                e2ee: None,
                                 e2ee_assets: None,
                                 public_fab_zip_sha256: None,
                             },
@@ -752,7 +751,6 @@ fn publishing_vectors(
         bytes: 40,
         uploaded_at: 1_765_000_000,
         eco: None,
-        e2ee: None,
         e2ee_assets: None,
         public_fab_zip_sha256: None,
     };
@@ -762,7 +760,6 @@ fn publishing_vectors(
         bytes: file.len() as u64,
         uploaded_at: 1_765_200_000,
         eco: None,
-        e2ee: None,
         e2ee_assets: None,
         public_fab_zip_sha256: None,
     };
@@ -806,7 +803,6 @@ fn publishing_vectors(
         },
         remix_of: Some(remix_of.clone()),
         eco: None,
-        e2ee: None,
         e2ee_assets: None,
         encrypted_bom_b64: None,
         fab_zip: None,
@@ -1078,12 +1074,12 @@ fn publishing_vectors(
             json(&sparksmith_hub_contract::collab::CollabJoinReply {
                 room_id: "room-blinky-1".into(),
                 project: project.clone(),
-                board: None,
+                board: sparksmith_hub_contract::ids::BoardSlug::main(),
                 role: sparksmith_hub_contract::collab::CollabRole::Owner,
                 base_revision: latest.sha256,
                 seq: 4,
                 replay_from_seq: 0,
-                journal_min_seq: 0,
+                journal_min_seq: 1,
                 id_lease: Some(sparksmith_hub_contract::collab::IdLease {
                     start: 1000,
                     end: 2000,
@@ -1329,6 +1325,8 @@ fn publishing_vectors(
                         revision_sha256: latest.sha256,
                         substrate: sparksmith_hub_contract::assembly::BoardSubstrateKind::Rigid,
                         transform_mm_deg: [0.0; 6],
+                        quantity_per_unit: None,
+                        role: None,
                     },
                     sparksmith_hub_contract::assembly::AssemblyPin::Mechanical {
                         id: "shell-top".into(),
@@ -1377,7 +1375,7 @@ fn publishing_vectors(
             json(&sparksmith_hub_contract::ai::AccountAiPreferences {
                 ai_mode: sparksmith_hub_contract::ai::AiPrivacyMode::EuHybrid,
                 plan_locked_sovereign: false,
-                allowed_modes: Vec::new(),
+                allowed_modes: sparksmith_hub_contract::ai::AccountAiPreferences::all_modes(),
             }),
         ),
         (

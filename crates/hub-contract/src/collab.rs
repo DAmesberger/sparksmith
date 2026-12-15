@@ -71,33 +71,27 @@ pub struct CollabJoinRequest {
     pub client_name: String,
 }
 
-fn is_zero(v: &u64) -> bool {
-    *v == 0
-}
-
-/// `POST /v1/projects/{publisher}/{project}/boards/{board}/collab/join` reply (1.12).
+/// `POST /v1/projects/{publisher}/{project}/boards/{board}/collab/join` reply (1.15).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollabJoinReply {
     /// Opaque room identifier assigned by the server.
     pub room_id: String,
     pub project: ProjectRef,
-    /// Board slug inside the project (1.12; defaults to `"main"` when omitted).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub board: Option<BoardSlug>,
+    /// Explicit board slug inside the project (required; never implicitly defaulted).
+    pub board: BoardSlug,
     pub role: CollabRole,
     /// Base project revision SHA-256 the room is anchored on.
     pub base_revision: ContentHash,
     /// Latest committed operation sequence number in this room.
     #[serde(default)]
     pub seq: u64,
-    /// Sequence cursor corresponding to the client's verified `base_revision`
-    /// snapshot (`0` when joining on the room's `base_revision` so ops
-    /// `1..=seq` replay cleanly; contract 1.15).
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// Required sequence cursor corresponding to the client's verified
+    /// `base_revision` snapshot (`0` when joining on the room's `base_revision`
+    /// so ops `1..=seq` replay cleanly; contract 1.15).
     pub replay_from_seq: u64,
-    /// Lowest committed operation sequence still retained in the room journal
-    /// (`0` when `seq == 0`, `1` when untruncated, `> 1` after eviction; contract 1.15).
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// Required lowest committed operation sequence still retained in the room
+    /// journal (`0` when `seq == 0`, `1` when untruncated, `> 1` after eviction;
+    /// contract 1.15).
     pub journal_min_seq: u64,
     /// Disjoint local ID lease for editors and owners; `None` for viewers.
     #[serde(default, skip_serializing_if = "Option::is_none")]

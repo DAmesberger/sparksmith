@@ -20,7 +20,7 @@ fn profiled_session() -> Session {
 
 type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-use crate::fixtures::{module_values, pinout, plan_params};
+use crate::fixtures::{pinout, plan_params};
 
 fn tool_turn(id: &str, name: &str, input: Value) -> Value {
     json!({"id": format!("msg_{id}"), "type": "message", "role": "assistant", "model": "claude-opus-5-5",
@@ -57,14 +57,6 @@ fn verb(session: &mut Session, name: &str, input: Value) -> Fallible<Value> {
     } else {
         Err(format!("{name}: {reply}").into())
     }
-}
-
-/// A recorded call of a tool of before the verbs, as a replay runs it: read
-/// as its verb call ([`crate::legacy`]), then through the verbs.
-fn legacy_call(session: &mut Session, tool: &str, input: &Value) -> Fallible<Value> {
-    let (name, arguments) =
-        crate::legacy::translate(session, tool, input).ok_or("an old tool")??;
-    verb(session, name, arguments)
 }
 
 fn query(entry: &str, params: Value) -> Value {
@@ -121,7 +113,7 @@ fn script_on(mut shadow: Session) -> Fallible<Vec<Value>> {
         shadow.engine().revision(),
         "library.generate_part",
         json!({"generator": "module", "scope": "component", "name": "EXR-22",
-            "params": crate::legacy::module_params(&module_values())}),
+            "params": crate::fixtures::module_params()}),
     );
     let made = verb(&mut shadow, "apply", generate.clone())?;
     out.push(tool_turn("t3", "apply", generate));
@@ -273,7 +265,6 @@ fn converse_on(
         desk: &mut *session,
         grant: config.reach.grant(),
         turn: None,
-        legacy: backend.legacy_tools(),
         facts: Vec::new(),
         pages: None,
     };
@@ -923,7 +914,7 @@ fn a_late_completed_reply_keeps_estimated_accounting_without_running_tools() -> 
                 "library.generate_part",
                 json!({
                     "generator": "module", "scope": "component", "name": "EXR-22",
-                    "params": crate::legacy::module_params(&module_values())
+                    "params": crate::fixtures::module_params()
                 }),
             ),
             malformed: None,
