@@ -1441,3 +1441,355 @@ fn a_plain_project_name_gets_its_extension_once() -> Fallible {
     assert_eq!(with_project_extension(at("taken")), at("taken"));
     Ok(())
 }
+
+fn write_two_board_project(
+    path: &Path,
+    project_name: &str,
+    main_title: &str,
+    sensor_title: &str,
+    use_showcase: bool,
+) -> Fallible {
+    use sparksmith_core::format::{BoardManifestEntry, MultiBoardFile};
+
+    let mut main_file = if use_showcase {
+        Engine::showcase()?.to_file()
+    } else {
+        Engine::demo()?.to_file()
+    };
+    main_file.project.name = project_name.into();
+    main_file.project.properties.title = main_title.into();
+    main_file.project.production.board_id = Some("11111111-1111-4111-8111-111111111111".into());
+
+    let mut sensor_file = if use_showcase {
+        Engine::showcase()?.to_file()
+    } else {
+        Engine::demo()?.to_file()
+    };
+    sensor_file.project.name = project_name.into();
+    sensor_file.project.properties.title = sensor_title.into();
+    sensor_file.project.production.board_id = Some("22222222-2222-4222-8222-222222222222".into());
+    sensor_file.project.library = main_file.project.library.clone();
+    sensor_file.drafts = main_file.drafts.clone();
+
+    let mut boards = std::collections::BTreeMap::new();
+    boards.insert("main".to_owned(), main_file.clone());
+    boards.insert("sensor".to_owned(), sensor_file);
+
+    let multi = MultiBoardFile {
+        version: sparksmith_core::format::FILE_VERSION,
+        kind: sparksmith_core::format::ProjectKind::Project,
+        name: project_name.into(),
+        project_id: main_file.project.production.project_id.clone(),
+        min_reader_version: sparksmith_core::format::FILE_VERSION,
+        required_features: Vec::new(),
+        material_table: main_file.project.material_table,
+        next_definition_id: main_file.project.next_definition_id,
+        library: main_file.project.library,
+        drafts: main_file.drafts,
+        board_entries: vec![
+            BoardManifestEntry {
+                id: "main".into(),
+                name: main_title.into(),
+                path: "boards/main".into(),
+            },
+            BoardManifestEntry {
+                id: "sensor".into(),
+                name: sensor_title.into(),
+                path: "boards/sensor".into(),
+            },
+        ],
+        boards,
+        assemblies: Vec::new(),
+        mechanical: Vec::new(),
+        extensions: std::collections::BTreeMap::new(),
+        extra_entries: std::collections::BTreeMap::new(),
+    };
+    sparksmith_io::write_multi_board_project(path, &multi)?;
+    Ok(())
+}
+
+fn open_multi_project_in_harness(h: &mut Harness, file_path: &Path) -> Fallible {
+    h.effects.clear();
+    h.files.request(Action::OpenPath(file_path.to_path_buf()));
+    h.until("open multi-board project", |h| !h.effects.is_empty())?;
+    let Some(Effect::ReplaceMultiBoard {
+        multi,
+        active_board_id,
+        path,
+        identity,
+        recovered,
+        ..
+    }) = h.effects.pop()
+    else {
+        return Err("expected ReplaceMultiBoard effect on open".into());
+    };
+    let dk_estimates = h.engine.project().stackup.dk_estimates.0.clone();
+    let (ws, next_engine) = crate::app::workspace::ProjectWorkspace::from_multi_board(
+        *multi,
+        active_board_id.as_deref(),
+        recovered,
+        h.engine.context().cloned(),
+        &dk_estimates,
+    )?;
+    h.engine = next_engine;
+    h.workspace = Some(ws);
+    h.files.adopt(&h.engine, path, identity, recovered)?;
+    if let Some(ws) = h.workspace.as_ref() {
+        h.files.observe_workspace(&h.engine, ws, h.now);
+    }
+    Ok(())
+}
+
+/// Regression for spec.md §2 bullet 1:
+/// Opening Project A and Project B in succession with identical board IDs and
+/// distinct titles must never reuse A's cached multi-board snapshot on Save As,
+/// Share ZIP, or crash recovery of B.
+#[test]
+fn consecutive_projects_with_identical_board_ids_never_reuse_prior_snapshot() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path_a = dir.path().join("project-a.sparksmith");
+    let path_b = dir.path().join("project-b.sparksmith");
+    let path_c = dir.path().join("project-b-save-as.sparksmith");
+    let path_share = dir.path().join("project-b-share.sparksmith");
+
+    write_two_board_project(&path_a, "Project A", "Alpha Main", "Alpha Sensor", false)?;
+    write_two_board_project(&path_b, "Project B", "Beta Main", "Beta Sensor", false)?;
+
+    let mut h = Harness::in_dir(dir)?;
+    open_multi_project_in_harness(&mut h, &path_a)?;
+    open_multi_project_in_harness(&mut h, &path_b)?;
+
+    // Immediately Save As B to a 3rd path without any intervening edit!
+    h.files.save_as_to(path_c.clone());
+    h.until("save as project B", |h| !h.files.busy())?;
+    let (saved_c, _) = sparksmith_io::open_multi_board_project(&path_c)?;
+    assert_eq!(saved_c.name, "Project B");
+    assert_eq!(
+        saved_c
+            .board("main")
+            .ok_or("main")?
+            .project
+            .properties
+            .title,
+        "Beta Main"
+    );
+    assert_eq!(
+        saved_c
+            .board("sensor")
+            .ok_or("sensor")?
+            .project
+            .properties
+            .title,
+        "Beta Sensor"
+    );
+
+    // Share ZIP must also contain Project B, never Project A.
+    h.files.share_zip_to(path_share.clone());
+    h.until("share zip project B", |h| !h.files.busy())?;
+    let (shared, _) = sparksmith_io::open_multi_board_project(&path_share)?;
+    assert_eq!(shared.name, "Project B");
+    assert_eq!(
+        shared
+            .board("sensor")
+            .ok_or("sensor")?
+            .project
+            .properties
+            .title,
+        "Beta Sensor"
+    );
+
+    // Recovery after an edit on B must also capture Project B's boards (never A's).
+    h.edit("Project B Edited")?;
+    assert!(h.files.keep_for_recovery(&mut |_| {})?);
+    let rec_dir = h.dir.path().join("recovery");
+    let listing = recovery::list(&rec_dir)?;
+    let (rec, _) = recovery::restore_multi_board(&rec_dir, &listing.entries[0].snapshot)?;
+    assert_eq!(rec.multi.name, "Project B Edited");
+    assert_eq!(
+        rec.multi
+            .board("sensor")
+            .ok_or("sensor")?
+            .project
+            .properties
+            .title,
+        "Beta Sensor"
+    );
+    Ok(())
+}
+
+/// Regression for spec.md §2 bullet 2:
+/// Renaming or editing an inactive board while a save is in flight advances
+/// `workspace_generation`, so save completion must NOT mark the workspace clean!
+#[test]
+fn mid_save_inactive_board_rename_keeps_workspace_dirty() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mid-save.sparksmith");
+    write_two_board_project(&path, "Dual", "Main", "Sensor", false)?;
+
+    let mut h = Harness::in_dir(dir)?;
+    open_multi_project_in_harness(&mut h, &path)?;
+
+    // Capture a Save ticket at the current stamp (simulating a delayed save in flight).
+    let ticket = h
+        .files
+        .begin(Kind::Save, None)
+        .ok_or("expected save ticket")?;
+
+    // Mid-save: rename the INACTIVE board `sensor` (active board revision does NOT change!).
+    if let Some(ws) = h.workspace.as_mut() {
+        ws.rename_board("sensor", "Sensor Renamed Mid-Save", None)?;
+    }
+    h.frame(vec![]);
+    assert!(h.files.dirty(), "mid-save rename must mark workspace dirty");
+
+    // Delayed save finishes for the earlier ticket -> must NOT mark clean or emit Effect::Saved!
+    let saved_doc = SavedDocument {
+        identity: DiskIdentity(sparksmith_core::ids::ContentHash([9; 32])),
+        document: h.engine.document().clone(),
+        first: FirstSave::default(),
+    };
+    h.effects.clear();
+    h.files.receive(Event::Written(
+        ticket,
+        path,
+        Ok(Wrote::Saved(Box::new(saved_doc))),
+    ));
+    assert!(
+        !h.effects.iter().any(|e| matches!(e, Effect::Saved)),
+        "stale save completion must NOT emit Effect::Saved"
+    );
+    assert!(
+        h.files.dirty(),
+        "workspace must remain dirty after stale save finishes"
+    );
+    assert!(
+        h.workspace
+            .as_ref()
+            .is_some_and(|ws| ws.is_any_dirty(&h.engine)),
+        "workspace structural dirty bit must remain set"
+    );
+    Ok(())
+}
+
+/// Regression for spec.md §2 bullet 3:
+/// Removing the only inactive board in a clean 2-board project must keep the
+/// dirty indicator true and retain the multi-board writer until Save commits
+/// the 1 surviving board cleanly.
+#[test]
+fn removing_only_inactive_board_stays_dirty_and_saves_sole_survivor() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("two-to-one.sparksmith");
+    write_two_board_project(&path, "TwoToOne", "Main", "Sensor", false)?;
+
+    let mut h = Harness::in_dir(dir)?;
+    open_multi_project_in_harness(&mut h, &path)?;
+    assert!(!h.files.dirty());
+
+    // Remove the inactive `sensor` board (leaving only `main`).
+    if let Some(ws) = h.workspace.as_mut() {
+        let _ = ws.remove_board(
+            "sensor",
+            &mut h.engine,
+            crate::app::workspace::BoardViewState::default(),
+        )?;
+    }
+    h.frame(vec![]);
+    assert!(
+        h.files.dirty(),
+        "removing the only inactive board must keep dirty indicator true"
+    );
+
+    // Save and verify the persisted file holds strictly the 1 surviving board!
+    h.files.request(Action::Save);
+    h.until("save surviving board", |h| {
+        !h.files.busy() && !h.files.dirty()
+    })?;
+    let (reopened, _) = sparksmith_io::open_multi_board_project(&path)?;
+    assert_eq!(reopened.board_ids(), vec!["main"]);
+    Ok(())
+}
+
+/// Regression for VM-reproduced bug:
+/// Opening a freshly saved 2-board `.sparksmith` file (even one whose stale
+/// copper fills refill immediately on open) must stay clean with zero unsaved
+/// dot and zero "Save changes?" prompt on Ctrl+O (`Action::Open`).
+#[test]
+fn freshly_opened_unedited_two_board_file_stays_clean_after_fill_refill() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("clean-two-board.sparksmith");
+    write_two_board_project(&path, "CleanDual", "Main", "Sensor", true)?;
+
+    let mut h = Harness::in_dir(dir)?;
+    open_multi_project_in_harness(&mut h, &path)?;
+
+    // Simulate background fill refill bumping Engine::revision() without changing content_revision().
+    let before = h.engine.revision();
+    let refilled = h.engine.refill_stale()?;
+    assert!(
+        refilled > 0,
+        "expected showcase board to refill stale copper"
+    );
+    h.files.fills_stored(&h.engine, before);
+    h.frame(vec![]);
+
+    assert!(
+        !h.files.dirty(),
+        "freshly opened unedited 2-board project must NOT show unsaved dot"
+    );
+    assert!(
+        !h.workspace
+            .as_ref()
+            .is_some_and(|ws| ws.is_any_dirty(&h.engine)),
+        "workspace must report clean after fill refill"
+    );
+
+    // Leaving via Ctrl+O (`Action::OpenPath` to the same file) must NOT prompt "Save changes?".
+    h.files.request(Action::OpenPath(path));
+    h.frame(vec![]);
+    assert!(
+        !h.files.has_blocking_prompt(),
+        "opening another project from a clean 2-board file must NOT prompt to save"
+    );
+    Ok(())
+}
+
+/// Regression for experience.md P2:
+/// Quitting a clean board while an independent background export job is running
+/// must prompt before stopping it, allow keeping waiting, and stop+close only on confirmation.
+#[test]
+fn quit_on_clean_board_during_active_export_prompts_before_stopping() -> Fallible {
+    let mut h = Harness::new()?;
+    assert!(!h.files.dirty());
+
+    let out_png = h.dir.path().join("render.png");
+    let _hold = h
+        .files
+        .studio_render_export
+        .stage_test_running(Arc::clone(&h.engine.document().project), out_png);
+    assert!(h.files.export_running());
+
+    // Request Quit on a clean board while export is running -> prompts instead of immediately closing!
+    h.files.request(Action::Close);
+    let painted = h.shown();
+    assert!(!h.closed(), "must not close immediately while export runs");
+    assert_eq!(h.files.quitting(), crate::system_quit::Quitting::Asking);
+    assert!(
+        painted
+            .iter()
+            .any(|(t, _)| t == "Export in progress — quit anyway?"),
+        "expected export-in-progress quit prompt, got {painted:?}"
+    );
+
+    // Clicking "Keep waiting" dismisses the prompt and keeps the export alive!
+    h.click("Keep waiting")?;
+    assert!(!h.closed());
+    assert!(h.files.export_running());
+    assert_eq!(h.files.quitting(), crate::system_quit::Quitting::No);
+
+    // Request Quit again and confirm "Stop export and quit" -> stops export and closes cleanly!
+    h.files.request(Action::Close);
+    h.click("Stop export and quit")?;
+    h.until("close after stopping export", Harness::closed)?;
+    h.until("export stopped", |h| !h.files.export_running())?;
+    Ok(())
+}

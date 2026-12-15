@@ -163,6 +163,9 @@ pub(super) enum ReviewKind {
         updating: bool,
         /// Re-route affected nets and refill stale copper fills once the update lands.
         reroute_after: bool,
+        /// Watched file stamp being reviewed; acknowledged only once the user
+        /// applies or dismisses this review.
+        reviewed_stamp: Option<sparksmith_io::assembly_link::FileStamp>,
     },
 }
 
@@ -191,8 +194,17 @@ pub(super) struct InterfaceUi {
     picking: Option<(Pick, std::sync::mpsc::Receiver<Option<PathBuf>>)>,
     /// Linking a linked design, which needs no preview.
     linking: Option<Running>,
-    /// Background preview check for a watched linked design after an on-disk edit.
-    reloading: Option<(AssemblyLinkId, Running)>,
+    /// Background preview check for a watched linked design after an on-disk edit,
+    /// carrying the unacknowledged file stamp that triggered it.
+    reloading: Option<(
+        AssemblyLinkId,
+        Option<sparksmith_io::assembly_link::FileStamp>,
+        Running,
+    )>,
+    /// Per-link queue of debounced file changes waiting for their review turn,
+    /// so editing multiple linked designs inside the same debounce window queues
+    /// every link without dropping any.
+    pending_reloads: VecDeque<(AssemblyLinkId, sparksmith_io::assembly_link::FileStamp)>,
     /// Deferred reroute operations queued by "Update & Reroute".
     pending_reroute: Option<PendingReroute>,
     /// Debounced multi-link file-mtime watcher for live change detection.
@@ -867,17 +879,15 @@ impl PcbEditor {
                 ctx.request_repaint();
             }
         }
-        if let Some((reloading_link, running)) = &mut self.interface.reloading
+        if let Some((reloading_link, stamp, running)) = &mut self.interface.reloading
             && let Some(done) = running.poll()
         {
             let link_id = *reloading_link;
+            let reviewed_stamp = *stamp;
             self.interface.reloading = None;
             if let Done::AssemblyAutoReload(result) = done {
                 match result {
                     Ok(AutoReloadOutcome::Preview { link, preview }) => {
-                        if let Some(path) = self.linked_design_path_for(engine.project(), link) {
-                            self.interface.watch.mark_link_synced(link, &path);
-                        }
                         let choices = vec![None; preview.conflicts.len()];
                         let acked = vec![false; assembly_content(&preview, &choices).1.len()];
                         self.interface.review = Some(Review {
@@ -887,6 +897,7 @@ impl PcbEditor {
                                 choices,
                                 updating: false,
                                 reroute_after: false,
+                                reviewed_stamp,
                             },
                             running: None,
                             acked,
@@ -902,11 +913,18 @@ impl PcbEditor {
                         );
                     }
                     Ok(AutoReloadOutcome::Unchanged) => {
-                        if let Some(path) = self.linked_design_path_for(engine.project(), link_id) {
+                        if let Some(s) = reviewed_stamp {
+                            self.interface.watch.acknowledge_link(link_id, s);
+                        } else if let Some(path) =
+                            self.linked_design_path_for(engine.project(), link_id)
+                        {
                             self.interface.watch.mark_link_synced(link_id, &path);
                         }
                     }
                     Err(why) => {
+                        if let Some(s) = reviewed_stamp {
+                            self.interface.watch.acknowledge_link(link_id, s);
+                        }
                         toast::post(
                             ctx,
                             Level::Warning,
@@ -944,63 +962,15 @@ impl PcbEditor {
                 _ => {}
             }
         }
-        // Poll all linked design files on disk when watching is enabled and no
-        // interactive link/review job is already running.
-        if self.interface.review.is_none()
-            && self.interface.linking.is_none()
-            && self.interface.reloading.is_none()
-        {
-            let links = &engine.project().assembly_links;
-            if links.is_empty() {
-                self.interface.watch.clear();
-            } else if !self.interface.watch.is_paused() {
-                let file = self.project_path.as_deref();
-                let watched: Vec<(AssemblyLinkId, PathBuf)> = links
-                    .iter()
-                    .take(MAX_ASSEMBLY_LINKS)
-                    .map(|l| (l.id, resolved(file, &l.assembly_hint)))
-                    .collect();
-                let events = self
-                    .interface
-                    .watch
-                    .poll_links_at(&watched, std::time::Instant::now());
-                let mut any_debouncing = false;
-                let mut triggered = false;
-                for (id, ev) in events {
-                    match ev {
-                        sparksmith_io::assembly_link::WatchEvent::Changed(_) if !triggered => {
-                            if let Some(link) = engine.project().assembly_link(id) {
-                                let linked_path = resolved(file, &link.assembly_hint);
-                                let design_path = resolved(file, &link.design_hint);
-                                if let Some(running) = interface_host::start(
-                                    ctx,
-                                    engine,
-                                    self.project_path.clone(),
-                                    Job::AssemblyAutoReload {
-                                        link: id,
-                                        path: linked_path.to_string_lossy().into_owned(),
-                                        design: design_path.to_string_lossy().into_owned(),
-                                    },
-                                ) {
-                                    self.interface.reloading = Some((id, running));
-                                    triggered = true;
-                                }
-                            }
-                        }
-                        sparksmith_io::assembly_link::WatchEvent::Debouncing => {
-                            any_debouncing = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if !triggered {
-                    if any_debouncing {
-                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
-                    } else {
-                        ctx.request_repaint_after(std::time::Duration::from_secs(1));
-                    }
-                }
-            }
+        // Poll all linked design files on disk when watching is enabled, queuing
+        // every changed link by AssemblyLinkId (never dropping concurrent edits
+        // or marking unreviewed stamps consumed).
+        let links = &engine.project().assembly_links;
+        if links.is_empty() {
+            self.interface.watch.clear();
+            self.interface.pending_reloads.clear();
+        } else if !self.interface.watch.is_paused() {
+            self.poll_watched_links_at(ctx, engine, std::time::Instant::now());
         }
         let review = self.interface.review.as_mut()?;
         let done = review.running.as_mut()?.poll()?;
@@ -1067,18 +1037,24 @@ impl PcbEditor {
                     preview,
                     updating,
                     reroute_after,
+                    reviewed_stamp,
                     ..
                 },
                 Done::AssemblyRead(result),
             ) => {
                 *updating = false;
                 let link_id = *link;
+                let stamp = *reviewed_stamp;
                 let should_reroute = *reroute_after;
                 let impact = preview.as_ref().and_then(|p| p.copper_impact.clone());
                 match result {
                     Ok(operation) => {
                         self.interface.review = None;
-                        if let Some(path) = self.linked_design_path_for(engine.project(), link_id) {
+                        if let Some(s) = stamp {
+                            self.interface.watch.acknowledge_link(link_id, s);
+                        } else if let Some(path) =
+                            self.linked_design_path_for(engine.project(), link_id)
+                        {
                             self.interface.watch.mark_link_synced(link_id, &path);
                         }
                         if should_reroute
@@ -1147,6 +1123,102 @@ impl PcbEditor {
         self.interface.linking = Some(running);
     }
 
+    /// Poll all watched links at `now`, enqueue every changed link by
+    /// `AssemblyLinkId`, and start the next queued review preview when idle.
+    pub(super) fn poll_watched_links_at(
+        &mut self,
+        ctx: &egui::Context,
+        engine: &Engine,
+        now: std::time::Instant,
+    ) {
+        let links = &engine.project().assembly_links;
+        let file = self.project_path.as_deref();
+        let watched: Vec<(AssemblyLinkId, PathBuf)> = links
+            .iter()
+            .take(MAX_ASSEMBLY_LINKS)
+            .map(|l| (l.id, resolved(file, &l.assembly_hint)))
+            .collect();
+        self.interface
+            .pending_reloads
+            .retain(|(id, _)| links.iter().any(|l| l.id == *id));
+
+        let events = self.interface.watch.poll_links_at(&watched, now);
+        let mut any_debouncing = false;
+        let active_reload = self
+            .interface
+            .reloading
+            .as_ref()
+            .map(|(id, s, _)| (*id, *s));
+        let active_review = match self.interface.review.as_ref().map(|r| &r.kind) {
+            Some(ReviewKind::Assembly {
+                link,
+                reviewed_stamp,
+                ..
+            }) => Some((*link, *reviewed_stamp)),
+            _ => None,
+        };
+
+        for (id, ev) in events {
+            match ev {
+                sparksmith_io::assembly_link::WatchEvent::Changed(stamp) => {
+                    if active_reload == Some((id, Some(stamp)))
+                        || active_review == Some((id, Some(stamp)))
+                    {
+                        continue;
+                    }
+                    if let Some((_, queued_stamp)) = self
+                        .interface
+                        .pending_reloads
+                        .iter_mut()
+                        .find(|(qid, _)| *qid == id)
+                    {
+                        *queued_stamp = stamp;
+                    } else {
+                        self.interface.pending_reloads.push_back((id, stamp));
+                    }
+                }
+                sparksmith_io::assembly_link::WatchEvent::Debouncing => {
+                    any_debouncing = true;
+                }
+                sparksmith_io::assembly_link::WatchEvent::Idle => {}
+            }
+        }
+
+        let mut triggered = false;
+        if self.interface.review.is_none()
+            && self.interface.linking.is_none()
+            && self.interface.reloading.is_none()
+        {
+            while let Some((id, stamp)) = self.interface.pending_reloads.pop_front() {
+                if let Some(link) = engine.project().assembly_link(id) {
+                    let linked_path = resolved(file, &link.assembly_hint);
+                    let design_path = resolved(file, &link.design_hint);
+                    if let Some(running) = interface_host::start(
+                        ctx,
+                        engine,
+                        self.project_path.clone(),
+                        Job::AssemblyAutoReload {
+                            link: id,
+                            path: linked_path.to_string_lossy().into_owned(),
+                            design: design_path.to_string_lossy().into_owned(),
+                        },
+                    ) {
+                        self.interface.reloading = Some((id, Some(stamp), running));
+                        triggered = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !triggered {
+            if any_debouncing || !self.interface.pending_reloads.is_empty() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            }
+        }
+    }
+
     /// Stage a watched linked-design preview check result (tests).
     #[cfg(test)]
     pub(super) fn stage_auto_reload(
@@ -1156,7 +1228,43 @@ impl PcbEditor {
     ) {
         let (sender, running) = Running::pending();
         let _ = sender.send(Done::AssemblyAutoReload(outcome));
-        self.interface.reloading = Some((link, running));
+        self.interface.reloading = Some((link, None, running));
+    }
+
+    /// Replace the file watcher cadence for deterministic multi-link tests.
+    #[cfg(test)]
+    pub(super) fn set_test_watch(
+        &mut self,
+        watch: sparksmith_io::assembly_link::LinkedDesignWatch,
+    ) {
+        self.interface.watch = watch;
+    }
+
+    /// Queued link IDs awaiting their review turn (tests).
+    #[cfg(test)]
+    pub(super) fn pending_reload_ids(&self) -> Vec<AssemblyLinkId> {
+        self.interface
+            .pending_reloads
+            .iter()
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Currently active reloading link ID, if any (tests).
+    #[cfg(test)]
+    pub(super) fn reloading_link_id(&self) -> Option<AssemblyLinkId> {
+        self.interface.reloading.as_ref().map(|(id, _, _)| *id)
+    }
+
+    /// Complete the active reloading job with a staged test outcome while
+    /// preserving its real watched `FileStamp` (tests).
+    #[cfg(test)]
+    pub(super) fn finish_reloading_for_test(&mut self, outcome: Result<AutoReloadOutcome, String>) {
+        if let Some((link, stamp, _)) = self.interface.reloading.take() {
+            let (sender, running) = Running::pending();
+            let _ = sender.send(Done::AssemblyAutoReload(outcome));
+            self.interface.reloading = Some((link, stamp, running));
+        }
     }
 
     /// Whether live auto-reload of the linked design is paused (tests).
@@ -1396,6 +1504,7 @@ impl PcbEditor {
                 choices: Vec::new(),
                 updating: false,
                 reroute_after: false,
+                reviewed_stamp: None,
             },
             running,
             acked: Vec::new(),
@@ -1505,7 +1614,7 @@ impl PcbEditor {
                                     .interface
                                     .reloading
                                     .as_ref()
-                                    .is_some_and(|(id, _)| *id == l.id)
+                                    .is_some_and(|(id, _, _)| *id == l.id)
                                 {
                                     "Checking changes…"
                                 } else if self.interface.watch.is_link_paused(l.id) {
@@ -2032,6 +2141,7 @@ impl PcbEditor {
                 choices,
                 updating,
                 reroute_after,
+                reviewed_stamp: _,
             } => {
                 let target_link = engine.project().assembly_link(*link);
                 let title_owned = match target_link {
@@ -2158,6 +2268,13 @@ impl PcbEditor {
         }
         if !close {
             self.interface.review = Some(review);
+        } else if let ReviewKind::Assembly {
+            link,
+            reviewed_stamp: Some(stamp),
+            ..
+        } = review.kind
+        {
+            self.interface.watch.acknowledge_link(link, stamp);
         }
         if recompute {
             match self.interface.review.as_ref().map(|r| &r.kind) {

@@ -203,12 +203,14 @@ fn equal_specs_share_one_variant_and_the_model_is_shared_by_hash() -> Result<()>
     Ok(())
 }
 
-/// The variant key's canonical form is millimetre lands with their wire
-/// names, so a key stored before lands were nanometres still finds its
-/// variant. Pinned to the value computed when lands were f64 mm.
+/// The variant key hashes the canonical integer physical representation
+/// (`Nm`, millidegrees, counts, milli-units) in order-independent maps:
+/// changing 1 nm or 1 millidegree always changes the key, and land/value
+/// insertion order never changes it.
 #[test]
-fn variant_keys_stay_valid_across_the_nanometre_lands() -> Result<()> {
+fn variant_key_hashes_canonical_integer_physical_values_order_independently() -> Result<()> {
     let mut spec = nut(3.0, PadUse::Terminals);
+    spec.values.insert("angle".into(), PartValue::Mdeg(45_000));
     spec.lands.push(MechanicalLand {
         name: "2".into(),
         at: pt([-3.25, 1.5]),
@@ -222,10 +224,64 @@ fn variant_keys_stay_valid_across_the_nanometre_lands() -> Result<()> {
         at: pt([2.0, -0.125]),
         shape: LandShape::Hole { diameter: nm(1.05) },
     });
-    let key = variant_key(&spec, asset_hash(FILE))?;
+    let base = variant_key(&spec, asset_hash(FILE))?;
+
+    // Reordering lands or inserting values in opposite order yields the exact same key.
+    let mut reordered = spec.clone();
+    reordered.lands.reverse();
+    let mut rev_values = BTreeMap::new();
+    for (k, v) in spec.values.iter().rev() {
+        rev_values.insert(k.clone(), *v);
+    }
+    reordered.values = rev_values;
     assert_eq!(
-        key.to_string(),
-        "4471db07556989250fab610ab9a2917519ac11ce9091c6b4da9961a2aa007eaf"
+        variant_key(&reordered, asset_hash(FILE))?,
+        base,
+        "serialization/input order must never change the variant key"
+    );
+
+    // Changing 1 nm in a PartValue::Nm changes the key.
+    let mut plus_1nm_val = spec.clone();
+    plus_1nm_val
+        .values
+        .insert("diameter".into(), PartValue::Nm(3_000_001));
+    assert_ne!(
+        variant_key(&plus_1nm_val, asset_hash(FILE))?,
+        base,
+        "1 nm change in parameter value must change key"
+    );
+
+    // Changing 1 nm in a land coordinate changes the key.
+    let mut plus_1nm_land = spec.clone();
+    plus_1nm_land.lands[1].at.x_nm =
+        crate::units::Nm::new(plus_1nm_land.lands[1].at.x_nm.get() + 1)?;
+    assert_ne!(
+        variant_key(&plus_1nm_land, asset_hash(FILE))?,
+        base,
+        "1 nm change in land position must change key"
+    );
+
+    // Changing 1 millidegree in a PartValue::Mdeg changes the key.
+    let mut plus_1mdeg_val = spec.clone();
+    plus_1mdeg_val
+        .values
+        .insert("angle".into(), PartValue::Mdeg(45_001));
+    assert_ne!(
+        variant_key(&plus_1mdeg_val, asset_hash(FILE))?,
+        base,
+        "1 millidegree change in parameter angle must change key"
+    );
+
+    // Changing 1 millidegree in a land rotation changes the key.
+    let mut plus_1mdeg_land = spec.clone();
+    if let LandShape::Rect { rotation_deg, .. } = &mut plus_1mdeg_land.lands[1].shape {
+        *rotation_deg =
+            crate::units::Degrees(crate::units::Angle::new(rotation_deg.0.millidegrees() + 1)?);
+    }
+    assert_ne!(
+        variant_key(&plus_1mdeg_land, asset_hash(FILE))?,
+        base,
+        "1 millidegree change in land rotation must change key"
     );
     Ok(())
 }

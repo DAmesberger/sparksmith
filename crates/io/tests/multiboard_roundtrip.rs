@@ -19,9 +19,9 @@ use sparksmith_core::model::{BoardText, Layer};
 use sparksmith_core::units::{Nm, PointNm};
 use sparksmith_io::recovery::{self, RecoveryStore};
 use sparksmith_io::{
-    WriteProtected, check_single_board_sync, encode_container_bytes,
-    encode_single_board_sync_bytes, open_project, save_document, save_project, save_project_folder,
-    write_project, write_project_folder,
+    WriteProtected, encode_board_container_bytes, encode_container_bytes,
+    encode_multi_board_container_bytes, open_multi_board_project, open_project, save_document,
+    save_project, save_project_folder, write_project, write_project_folder,
 };
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -402,8 +402,15 @@ fn multiboard_and_non_main_survive_save_save_twice_save_as_folder_and_recovery()
         // 1. Open -> rename project -> Save in place (ZIP)
         let (mut file, id0) = open_project(&zip_path)?;
         assert_eq!(active_board_id(&file), specs[0].slug);
-        assert!(check_single_board_sync(&file).is_err());
-        assert!(encode_single_board_sync_bytes(&file).is_err());
+        // Production board-targeted and multi-board encoders succeed for valid IDs
+        // and refuse malformed IDs (underscore, double-hyphen, trailing hyphen).
+        let board_zip = encode_board_container_bytes(&file, specs[0].slug)?;
+        assert!(!board_zip.is_empty());
+        assert!(encode_board_container_bytes(&file, "sensor_aux").is_err());
+        assert!(encode_board_container_bytes(&file, "a--b").is_err());
+        assert!(encode_board_container_bytes(&file, "a-").is_err());
+        let (multi_loaded, _) = open_multi_board_project(&zip_path)?;
+        assert!(!encode_multi_board_container_bytes(&multi_loaded)?.is_empty());
 
         file.project.name = format!("{case_name} renamed 1");
         let id1 = save_project(&zip_path, &file, Some(id0))?;
@@ -970,5 +977,87 @@ fn s6_interrupted_multi_board_save_with_damaged_staged_file_recovers_all_origina
         "Committed Sensor"
     );
     assert!(!folder.join(sensor_texts_rel).exists());
+    Ok(())
+}
+
+#[test]
+fn empty_manifest_and_unlisted_board_subtrees_refused_across_zip_folder_and_recovery()
+-> Fallible<()> {
+    let dir = tempfile::tempdir()?;
+    let base = Engine::demo()?.to_file();
+    let base_tree = sparksmith_core::format::encode_tree(&base)?;
+
+    // Build two invalid trees: (1) empty `boards: []`, (2) unlisted `boards/rogue/`.
+    let mut empty_boards = base_tree.clone();
+    let mut manifest: serde_json::Value = serde_json::from_slice(
+        base_tree
+            .get(MANIFEST_PATH)
+            .ok_or("missing manifest")?
+            .as_slice(),
+    )?;
+    manifest["boards"] = serde_json::json!([]);
+    empty_boards.insert_text(MANIFEST_PATH, serde_json::to_vec_pretty(&manifest)?)?;
+
+    let mut unlisted = base_tree;
+    let rogue_tree = encode_tree_with_board_id(&base, "rogue")?;
+    for (p, b) in rogue_tree.iter() {
+        if p.starts_with("boards/rogue/") {
+            unlisted.insert(p, b.clone())?;
+        }
+    }
+
+    let recovery_meta = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "original_path": null,
+        "saved_unix_ms": 1_765_000_000u64,
+    }))?;
+
+    for (label, invalid_tree) in [("empty-boards", empty_boards), ("unlisted-board", unlisted)] {
+        // 1. ZIP
+        let zip_path = dir.path().join(format!("{label}.sparksmith"));
+        write_raw_zip(&zip_path, &invalid_tree)?;
+        assert!(
+            open_project(&zip_path).is_err(),
+            "{label}: ZIP open_project must refuse"
+        );
+        assert!(
+            open_multi_board_project(&zip_path).is_err(),
+            "{label}: ZIP open_multi_board_project must refuse"
+        );
+
+        // 2. Folder
+        let folder_path = dir.path().join(format!("{label}-folder.sparksmith"));
+        for (rel, bytes) in invalid_tree.iter() {
+            let full = folder_path.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&full, bytes.as_slice())?;
+        }
+        assert!(
+            open_project(&folder_path).is_err(),
+            "{label}: folder open_project must refuse"
+        );
+        assert!(
+            open_multi_board_project(&folder_path).is_err(),
+            "{label}: folder open_multi_board_project must refuse"
+        );
+
+        // 3. Recovery snapshot
+        let rec_path = dir
+            .path()
+            .join(format!("session-{label}.sparksmith-recovery"));
+        let mut with_recovery = invalid_tree.clone();
+        with_recovery.insert_text("recovery.json", recovery_meta.clone())?;
+        write_raw_zip(&rec_path, &with_recovery)?;
+        assert!(
+            sparksmith_io::recovery::read(&rec_path).is_err(),
+            "{label}: recovery::read must refuse"
+        );
+        assert!(
+            sparksmith_io::recovery::read_multi_board(&rec_path).is_err(),
+            "{label}: recovery::read_multi_board must refuse"
+        );
+    }
     Ok(())
 }

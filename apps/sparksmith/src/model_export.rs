@@ -137,7 +137,6 @@ impl ModelExport {
     }
 
     /// Whether an export is running.
-    #[cfg(test)]
     pub(crate) fn busy(&self) -> bool {
         self.running.is_some()
     }

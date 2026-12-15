@@ -1363,3 +1363,157 @@ fn auto_reload_toggle_opens_reviewed_copper_impact_preview_for_multiple_links() 
     }
     Ok(())
 }
+
+/// Regression for spec.md §7 bullet 2:
+/// Editing TWO linked designs inside the same debounce window must queue BOTH
+/// by `AssemblyLinkId`, never mark the second stamp consumed during polling,
+/// and deliver a review preview for BOTH links in sequence as each is reviewed.
+#[test]
+fn editing_two_linked_designs_in_same_debounce_window_queues_both_review_previews() -> TestResult {
+    use sparksmith_core::model::assembly_link::AssemblyLinkId;
+    use sparksmith_io::assembly_link::LinkedDesignWatch;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir()?;
+    let design_a = dir.path().join("frame.sc");
+    let design_b = dir.path().join("heatsink.sc");
+    std::fs::write(&design_a, b"frame-v1")?;
+    std::fs::write(&design_b, b"heatsink-v1")?;
+
+    let mut engine = demo()?;
+    record_publish(&mut engine)?;
+    for (label, path, hex_byte) in [("Frame", &design_a, "aa"), ("Heatsink", &design_b, "bb")] {
+        let rev = engine.revision();
+        engine.apply(
+            rev,
+            Operation::Assembly(AssemblyCommand::RecordLink {
+                read: AssemblyRead {
+                    label: label.into(),
+                    assembly_hint: path.to_string_lossy().into_owned(),
+                    design_hint: "board.solidcraft".into(),
+                    component: "Board".into(),
+                    file_sha256: ContentHash::parse(&hex_byte.repeat(32)).ok_or("ahash")?,
+                    board_revision: Some(1),
+                    references: Vec::new(),
+                    bindings: Vec::new(),
+                    consumers: Vec::new(),
+                    board_sha256: None,
+                    unexported: Vec::new(),
+                    clearance: None,
+                    connector_poses: Vec::new(),
+                    link_parameters: Vec::new(),
+                },
+            }),
+        )?;
+    }
+    assert_eq!(engine.project().assembly_links.len(), 2);
+    let link_1 = engine.project().assembly_links[0].id;
+    let link_2 = engine.project().assembly_links[1].id;
+    assert_ne!(link_1, link_2);
+
+    let ctx = context();
+    let mut editor = PcbEditor::default();
+    editor.set_test_watch(LinkedDesignWatch::new(
+        Duration::from_secs(1),
+        Duration::from_millis(200),
+    ));
+
+    // Baseline poll records initial stamps for both links.
+    let t0 = Instant::now();
+    editor.poll_watched_links_at(&ctx, &engine, t0);
+    assert_eq!(editor.reloading_link_id(), None);
+    assert!(editor.pending_reload_ids().is_empty());
+
+    // Edit BOTH linked designs inside the same debounce window!
+    std::fs::write(&design_a, b"frame-v2-modified-in-same-window")?;
+    std::fs::write(&design_b, b"heatsink-v2-modified-in-same-window")?;
+
+    let t1 = t0 + Duration::from_secs(1);
+    editor.poll_watched_links_at(&ctx, &engine, t1); // both enter Debouncing
+    assert_eq!(editor.reloading_link_id(), None);
+
+    let t2 = t1 + Duration::from_millis(250);
+    editor.poll_watched_links_at(&ctx, &engine, t2); // both pass debounce together!
+
+    // Link 1 starts reloading while Link 2 MUST remain queued by AssemblyLinkId!
+    assert_eq!(editor.reloading_link_id(), Some(link_1));
+    assert_eq!(editor.pending_reload_ids(), vec![link_2]);
+
+    // Deliver preview for Link 1 -> opens ReviewPanel for Link 1 while Link 2 stays queued.
+    let make_preview = |label: &str| AssemblyPreview {
+        document_revision: engine.revision(),
+        expect_hash: ContentHash::parse(&"22".repeat(32))
+            .ok_or("hash2")
+            .unwrap_or_default(),
+        changed: true,
+        references: Vec::new(),
+        objects: vec![ObjectChange {
+            kind: ObjectKind::Part,
+            name: label.into(),
+            motion: Motion::Moved {
+                offset: [2.0, 0.0],
+                turn_deg: 0.0,
+            },
+            summary: format!("{label} shifted 2 mm"),
+            objects: Vec::new(),
+        }],
+        consumers: Vec::new(),
+        board_changes: Vec::new(),
+        conflicts: Vec::new(),
+        refused: None,
+        findings: Vec::new(),
+        copper_impact: None,
+    };
+    editor.finish_reloading_for_test(Ok(super::interface_host::AutoReloadOutcome::Preview {
+        link: link_1,
+        preview: Box::new(make_preview("Frame Mount")),
+    }));
+    let _ = frame(&mut editor, &engine, &ctx, Vec::new());
+    let shown_1 = shows(&mut editor, &engine, &ctx);
+    assert!(
+        shown_1
+            .iter()
+            .any(|t| t.contains("Frame Mount shifted 2 mm")),
+        "expected Link 1 review preview: {shown_1:?}"
+    );
+    assert_eq!(
+        editor.pending_reload_ids(),
+        vec![link_2],
+        "Link 2 must stay queued while Link 1 is being reviewed"
+    );
+
+    // Dismiss Link 1's review (acknowledging Link 1's stamp ONLY).
+    let _ = click(&mut editor, &engine, &ctx, "Cancel")?;
+    assert!(editor.interface.review.is_none());
+
+    // Next poll immediately dequeues Link 2 and starts Link 2's review preview (Link 1 stays Idle)!
+    editor.poll_watched_links_at(&ctx, &engine, t2 + Duration::from_secs(2));
+    assert_eq!(
+        editor.reloading_link_id(),
+        Some(link_2),
+        "Link 2 must start previewing right after Link 1 review finishes"
+    );
+    assert!(editor.pending_reload_ids().is_empty());
+
+    editor.finish_reloading_for_test(Ok(super::interface_host::AutoReloadOutcome::Preview {
+        link: link_2,
+        preview: Box::new(make_preview("Heatsink Boss")),
+    }));
+    let _ = frame(&mut editor, &engine, &ctx, Vec::new());
+    let shown_2 = shows(&mut editor, &engine, &ctx);
+    assert!(
+        shown_2
+            .iter()
+            .any(|t| t.contains("Heatsink Boss shifted 2 mm")),
+        "expected Link 2 review preview: {shown_2:?}"
+    );
+
+    // Dismiss Link 2's review -> both stamps acknowledged, subsequent poll stays Idle!
+    let _ = click(&mut editor, &engine, &ctx, "Cancel")?;
+    editor.poll_watched_links_at(&ctx, &engine, t2 + Duration::from_secs(4));
+    assert_eq!(editor.reloading_link_id(), None);
+    assert!(editor.pending_reload_ids().is_empty());
+    assert!(editor.interface.review.is_none());
+    let _ = AssemblyLinkId(0);
+    Ok(())
+}

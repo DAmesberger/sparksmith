@@ -39,6 +39,8 @@ const PIN_TABLE: &[u8] = b"with a pin table";
 const ORDERABLE: &[u8] = b"with part numbers";
 /// A module whose terminal 1 is an open-drain flag named `PG`.
 const OPEN_DRAIN: &[u8] = b"with an open-drain flag";
+/// A module whose package geometry emits explicit lead contacts for terminals 1 and 2.
+const WITH_LEADS: &[u8] = b"with lead contacts";
 /// The stand-in's part file (the core never evaluates it).
 const PART: &[u8] = b"stand-in part file";
 
@@ -339,6 +341,19 @@ impl GeneratorRuntime for StandIn {
                     mpn: (*mpn).into(),
                 })
                 .collect();
+        }
+        if module == WITH_LEADS {
+            let x = length / 2 - 350_000 + shift;
+            generation.package.geometry.leads = vec![
+                Lead {
+                    key: "1".into(),
+                    contact: [-x, 0, 0],
+                },
+                Lead {
+                    key: "2".into(),
+                    contact: [x, 0, 0],
+                },
+            ];
         }
         if module == PIN_TABLE
             && let Some(component) = generation.component.as_mut()
@@ -1890,5 +1905,155 @@ fn making_a_part_again_from_another_part_s_parameters_is_refused_naming_it() -> 
         .ok_or("no part P")?;
     assert!(error.to_string().contains(&name), "{error}");
     assert_eq!(engine.to_file(), before, "nothing changed");
+    Ok(())
+}
+
+/// Mutating or dropping a generator-owned lead contact must fail `verify`
+/// with `generated.expansion_changed` (no legacy fallback copying stored leads
+/// into `expected`). Explicitly leadless models stay valid with empty leads.
+#[test]
+fn mutating_or_dropping_stored_lead_contacts_fails_expansion_check() -> TestResult {
+    let mut engine = engine();
+    let report = generate(
+        &mut engine,
+        request(WITH_LEADS, GeneratorScope::Component, 1_600_000),
+    )?;
+    let refs = engine
+        .project()
+        .library
+        .generated
+        .iter()
+        .find(|p| p.root == report.root)
+        .ok_or("generated record")?
+        .refs()?;
+
+    // Baseline verification passes and carries the generator's 2 lead contacts.
+    let pkg_before = engine
+        .project()
+        .library
+        .package(refs.package)
+        .ok_or("package")?;
+    assert_eq!(pkg_before.definition.leads.len(), 2);
+    verify(&engine.project().library, &mut run)?;
+
+    // 1. Mutate a stored lead contact by 100 um -> must fail with generated.expansion_changed!
+    let mut mutated_lib = engine.project().library.clone();
+    let pkg = mutated_lib
+        .packages
+        .iter_mut()
+        .find(|p| p.id == refs.package.id && p.revision == refs.package.revision)
+        .ok_or("mutable package")?;
+    pkg.definition.leads[0].contact.x_nm =
+        crate::units::Nm::new(pkg.definition.leads[0].contact.x_nm.get() + 100_000)?;
+    let err = verify(&mutated_lib, &mut run)
+        .err()
+        .ok_or("mutated lead contact must fail verify")?;
+    assert_eq!(err.rule(), Some("generated.expansion_changed"), "{err}");
+
+    // 2. Drop all stored lead contacts -> must fail with generated.expansion_changed!
+    let mut dropped_lib = engine.project().library.clone();
+    let pkg = dropped_lib
+        .packages
+        .iter_mut()
+        .find(|p| p.id == refs.package.id && p.revision == refs.package.revision)
+        .ok_or("mutable package")?;
+    pkg.definition.leads.clear();
+    let err = verify(&dropped_lib, &mut run)
+        .err()
+        .ok_or("dropped lead contacts must fail verify")?;
+    assert_eq!(err.rule(), Some("generated.expansion_changed"), "{err}");
+
+    // 3. Explicitly leadless model (`MODULE`) remains valid with 0 stored leads.
+    let mut leadless = self::engine();
+    let leadless_report = generate(
+        &mut leadless,
+        request(MODULE, GeneratorScope::Component, 1_600_000),
+    )?;
+    let leadless_refs = leadless
+        .project()
+        .library
+        .generated
+        .iter()
+        .find(|p| p.root == leadless_report.root)
+        .ok_or("leadless record")?
+        .refs()?;
+    assert!(
+        leadless
+            .project()
+            .library
+            .package(leadless_refs.package)
+            .ok_or("leadless pkg")?
+            .definition
+            .leads
+            .is_empty()
+    );
+    verify(&leadless.project().library, &mut run)?;
+
+    Ok(())
+}
+
+/// `enrich_preset_pinout` must NEVER infer ESP32-S3-WROOM-1 rules on an
+/// unrelated 41-pin module that happens to share terminal names when `preset`
+/// is missing or names another part.
+#[test]
+fn enrich_preset_pinout_requires_explicit_verified_preset_identity() -> TestResult {
+    use crate::ids::{DefinitionId, DefinitionKind, DefinitionRef, Revision, TerminalId};
+    use crate::library::{ComponentDefinition, Definition, Terminal, TerminalClass};
+
+    let make_41_pin = || {
+        let mut terminals = Vec::with_capacity(41);
+        let special = ["IO48", "TXD0", "RXD0", "EPAD"];
+        for idx in 0..41u32 {
+            let name = special
+                .get(idx as usize)
+                .map(|s| (*s).to_owned())
+                .unwrap_or_else(|| format!("PIN{idx}"));
+            terminals.push(Terminal {
+                id: TerminalId(idx + 1),
+                name,
+                class: TerminalClass::DeviceNc,
+            });
+        }
+        let comp = ComponentDefinition {
+            terminals,
+            next_local: 100,
+            ..Default::default()
+        };
+        vec![(
+            DefinitionRef {
+                kind: DefinitionKind::Component,
+                id: DefinitionId(1),
+                revision: Revision::FIRST,
+            },
+            Definition::Component(comp),
+        )]
+    };
+
+    // Unrelated 41-pin module with preset = None -> MUST NOT be enriched!
+    let mut no_preset = make_41_pin();
+    generated::enrich_preset_pinout(&mut no_preset, "module", None);
+    let Definition::Component(ref c) = no_preset[0].1 else {
+        return Err("expected component".into());
+    };
+    assert!(c.resources.is_empty());
+    assert!(c.pin_rules.is_empty());
+
+    // Unrelated 41-pin module with different preset -> MUST NOT be enriched!
+    let mut other_preset = make_41_pin();
+    generated::enrich_preset_pinout(&mut other_preset, "module", Some("module-custom-41pin"));
+    let Definition::Component(ref c) = other_preset[0].1 else {
+        return Err("expected component".into());
+    };
+    assert!(c.resources.is_empty());
+    assert!(c.pin_rules.is_empty());
+
+    // Verified generator + preset identity -> enriched cleanly!
+    let mut verified = make_41_pin();
+    generated::enrich_preset_pinout(&mut verified, "module", Some("module-esp32-s3-wroom-1"));
+    let Definition::Component(ref c) = verified[0].1 else {
+        return Err("expected component".into());
+    };
+    assert!(!c.resources.is_empty());
+    assert!(!c.pin_rules.is_empty());
     Ok(())
 }

@@ -279,11 +279,11 @@ pub fn check_assembly(
 
     let resolved_ffcs: Vec<ResolvedFfc> = resolved_interconnects
         .iter()
-        .filter_map(|r| r.ffc_detail.clone())
+        .filter_map(|r| r.ffc().cloned())
         .collect();
     let resolved_harnesses: Vec<ResolvedHarness> = resolved_interconnects
         .iter()
-        .filter_map(|r| r.harness_detail.clone())
+        .filter_map(|r| r.harness().cloned())
         .collect();
 
     Ok(AssemblyCheckReport {

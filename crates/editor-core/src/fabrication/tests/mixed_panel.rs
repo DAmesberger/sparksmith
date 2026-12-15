@@ -45,9 +45,10 @@ fn make_board(width_mm: f64, height_mm: f64, overhang_east: bool) -> Fallible<Pr
 }
 
 #[test]
-fn legacy_single_board_panel_spec_serde_backwards_compatible() -> Fallible<()> {
-    // Legacy single-board Grid JSON (no `boards` field).
-    let legacy_grid = r#"{
+fn single_board_grid_retains_functionality_and_mixed_slots_require_explicit_board_id()
+-> Fallible<()> {
+    // Single-board Grid JSON (no `boards` field) remains valid.
+    let single_grid = r#"{
         "layout": {
             "kind": "grid",
             "cols": 2,
@@ -58,19 +59,19 @@ fn legacy_single_board_panel_spec_serde_backwards_compatible() -> Fallible<()> {
         "depanel": { "kind": "v_score" },
         "rails": { "top_nm": 5000000, "bottom_nm": 5000000, "left_nm": 0, "right_nm": 0 }
     }"#;
-    let parsed: PanelSpec = serde_json::from_str(legacy_grid)?;
+    let parsed: PanelSpec = serde_json::from_str(single_grid)?;
     parsed.validate()?;
     assert!(!parsed.is_mixed_boards());
     assert_eq!(parsed.unit_count(), 6);
-    // Serializing back must omit empty `boards`.
+    // Serializing back omits empty `boards`.
     let out = serde_json::to_string(&parsed)?;
     assert!(
         !out.contains("\"boards\""),
         "empty boards must be skipped: {out}"
     );
 
-    // Legacy single-board Mixed JSON (no `board_id`, no `array`).
-    let legacy_mixed = r#"{
+    // Mixed layout slots WITHOUT explicit `board_id` MUST be refused (no silent primary inference).
+    let missing_board_id_mixed = r#"{
         "layout": {
             "kind": "mixed",
             "slots": [
@@ -80,13 +81,27 @@ fn legacy_single_board_panel_spec_serde_backwards_compatible() -> Fallible<()> {
         },
         "depanel": { "kind": "hybrid" }
     }"#;
-    let parsed_mixed: PanelSpec = serde_json::from_str(legacy_mixed)?;
-    parsed_mixed.validate()?;
-    assert!(!parsed_mixed.is_mixed_boards());
-    assert_eq!(parsed_mixed.unit_count(), 2);
-    let out_mixed = serde_json::to_string(&parsed_mixed)?;
-    assert!(!out_mixed.contains("\"board_id\""));
-    assert!(!out_mixed.contains("\"array\""));
+    let parsed_missing: PanelSpec = serde_json::from_str(missing_board_id_mixed)?;
+    assert!(
+        parsed_missing.validate().is_err(),
+        "mixed panel slots without explicit board_id must be rejected"
+    );
+
+    // Single-board Mixed layout WITH explicit `board_id` on every slot stays valid!
+    let explicit_mixed = r#"{
+        "layout": {
+            "kind": "mixed",
+            "slots": [
+                { "board_id": "main", "origin": {"x_nm": 0, "y_nm": 0}, "rotation_mdeg": 0, "label": "A1" },
+                { "board_id": "main", "origin": {"x_nm": 60000000, "y_nm": 0}, "rotation_mdeg": 90000 }
+            ]
+        },
+        "depanel": { "kind": "hybrid" }
+    }"#;
+    let parsed_explicit: PanelSpec = serde_json::from_str(explicit_mixed)?;
+    parsed_explicit.validate()?;
+    assert!(!parsed_explicit.is_mixed_boards());
+    assert_eq!(parsed_explicit.unit_count(), 2);
     Ok(())
 }
 

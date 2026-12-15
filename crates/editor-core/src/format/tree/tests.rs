@@ -1379,10 +1379,12 @@ fn multiboard_preserve_across_orders_non_main_and_assets() -> Fallible {
             format!("boards/{active_slug}"),
             "{label}"
         );
-        // Single-board sync check MUST fail closed for every multi-board or non-main container.
-        assert!(
-            check_single_board_sync(&decoded).is_err(),
-            "{label}: single-board sync guard should refuse container"
+        // Verify board-targeted encoding succeeds for the active board's canonical ID.
+        let standalone = encode_tree_with_board_id(&decoded, active_slug)?;
+        assert_eq!(
+            active_board_id(&decode_tree(&standalone, LoadMode::Full)?),
+            active_slug,
+            "{label}: board-targeted encode should preserve active board id"
         );
 
         // Rename project (the exact action that destroyed data on v0.2.0-beta.1).
@@ -1466,9 +1468,100 @@ fn multiboard_preserve_across_orders_non_main_and_assets() -> Fallible {
         }
     }
 
-    // Standard single-board [main] project passes single-board sync check.
+    // Standard single-board [main] project encodes cleanly under its declared board id.
     let single_main = Engine::demo()?.to_file();
-    assert!(check_single_board_sync(&single_main).is_ok());
+    let encoded_main = encode_tree_with_board_id(&single_main, DEFAULT_BOARD_ID)?;
+    assert_eq!(
+        active_board_id(&decode_tree(&encoded_main, LoadMode::Full)?),
+        DEFAULT_BOARD_ID
+    );
+    Ok(())
+}
+
+#[test]
+fn canonical_board_id_validator_and_strict_manifest_reject_invalid_and_unlisted_boards() -> Fallible
+{
+    // 1. Canonical board ID validator matches Hub BoardSlug::parse.
+    for valid in [
+        "main",
+        "sensor",
+        "sensor-aux",
+        "board-1",
+        "0f3c2a10-5b7e-8d21-9a44-61c0de5f7b12",
+    ] {
+        assert!(
+            validate_board_slug(valid).is_ok(),
+            "expected valid board id '{valid}'"
+        );
+    }
+    for invalid in [
+        "",
+        "sensor_aux",
+        "a--b",
+        "a-",
+        "-a",
+        "Main",
+        "board 1",
+        &"a".repeat(65),
+    ] {
+        assert!(
+            validate_board_slug(invalid).is_err(),
+            "expected invalid board id '{invalid}' to be refused"
+        );
+    }
+
+    // 2. Empty `boards: []` manifest is refused by BOTH decode_tree and decode_multi_board_tree.
+    let demo = Engine::demo()?.to_file();
+    let base_tree = encode_tree(&demo)?;
+    let mut empty_boards_tree = base_tree.clone();
+    let mut manifest: Value = serde_json::from_slice(
+        base_tree
+            .get(MANIFEST_PATH)
+            .ok_or("missing manifest")?
+            .as_slice(),
+    )?;
+    manifest["boards"] = serde_json::json!([]);
+    empty_boards_tree.insert_text(MANIFEST_PATH, serde_json::to_vec_pretty(&manifest)?)?;
+    assert!(
+        decode_tree(&empty_boards_tree, LoadMode::Full).is_err(),
+        "empty boards manifest must be refused by decode_tree"
+    );
+    assert!(
+        decode_multi_board_tree(&empty_boards_tree, LoadMode::Full).is_err(),
+        "empty boards manifest must be refused by decode_multi_board_tree"
+    );
+
+    // 3. Unlisted `boards/<other>/` subtree is refused by BOTH decoders.
+    let mut unlisted_tree = base_tree.clone();
+    let extra_tree = encode_tree_with_board_id(&demo, "rogue")?;
+    for (path, bytes) in extra_tree.iter() {
+        if path.starts_with("boards/rogue/") {
+            unlisted_tree.insert(path, bytes.clone())?;
+        }
+    }
+    assert!(
+        decode_tree(&unlisted_tree, LoadMode::Full).is_err(),
+        "unlisted boards/rogue/ subtree must be refused by decode_tree"
+    );
+    assert!(
+        decode_multi_board_tree(&unlisted_tree, LoadMode::Full).is_err(),
+        "unlisted boards/rogue/ subtree must be refused by decode_multi_board_tree"
+    );
+
+    // 4. Mismatched board `id` vs `path` is refused.
+    let mut mismatched_tree = base_tree;
+    let mut m_val: Value = serde_json::from_slice(
+        mismatched_tree
+            .get(MANIFEST_PATH)
+            .ok_or("missing manifest")?
+            .as_slice(),
+    )?;
+    m_val["boards"] = serde_json::json!([
+        { "id": "controller", "name": "Controller", "path": "boards/main" }
+    ]);
+    mismatched_tree.insert_text(MANIFEST_PATH, serde_json::to_vec_pretty(&m_val)?)?;
+    assert!(decode_tree(&mismatched_tree, LoadMode::Full).is_err());
+    assert!(decode_multi_board_tree(&mismatched_tree, LoadMode::Full).is_err());
     Ok(())
 }
 

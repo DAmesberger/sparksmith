@@ -2187,28 +2187,28 @@ mod panel_plan_tests {
             layout: PanelLayout::Mixed {
                 slots: vec![
                     PanelSlot {
-                        board_id: None,
+                        board_id: Some("main".into()),
                         origin: pt(0.0, 0.0),
                         rotation_mdeg: sparksmith_core::units::Angle::ZERO,
                         array: None,
                         label: Some("A".into()),
                     },
                     PanelSlot {
-                        board_id: None,
+                        board_id: Some("main".into()),
                         origin: pt(step, 0.0),
                         rotation_mdeg: sparksmith_core::units::Angle::normalized(90_000),
                         array: None,
                         label: Some("B".into()),
                     },
                     PanelSlot {
-                        board_id: None,
+                        board_id: Some("main".into()),
                         origin: pt(0.0, step),
                         rotation_mdeg: sparksmith_core::units::Angle::normalized(180_000),
                         array: None,
                         label: Some("C".into()),
                     },
                     PanelSlot {
-                        board_id: None,
+                        board_id: Some("main".into()),
                         origin: pt(step, step),
                         rotation_mdeg: sparksmith_core::units::Angle::normalized(270_000),
                         array: None,

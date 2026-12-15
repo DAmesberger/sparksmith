@@ -149,9 +149,8 @@ pub struct SlotArray {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PanelSlot {
-    /// Optional board identifier referencing [`PanelSpec::boards`]. When
-    /// `None`, the slot places the primary/single project board (backwards
-    /// compatible with single-board mixed-rotation panels).
+    /// Explicit board identifier for this mixed-panel slot (required by
+    /// [`PanelSpec::validate`]; never inferred silently).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_id: Option<String>,
     /// Lower-left corner of the slot's unit bounding box in panel coordinates.
@@ -332,16 +331,10 @@ pub struct PanelSpec {
 }
 
 impl PanelSpec {
-    /// Returns `true` when this panel combines multiple distinct board
-    /// definitions or explicitly declares [`PanelSpec::boards`].
+    /// Returns `true` when this panel explicitly declares heterogeneous
+    /// [`PanelSpec::boards`] definitions.
     pub fn is_mixed_boards(&self) -> bool {
-        if !self.boards.is_empty() {
-            return true;
-        }
-        matches!(
-            &self.layout,
-            PanelLayout::Mixed { slots } if slots.iter().any(|s| s.board_id.is_some())
-        )
+        !self.boards.is_empty()
     }
 
     /// Look up a board definition by `id`.
@@ -463,21 +456,25 @@ impl PanelSpec {
                             slot.rotation_mdeg.to_degrees_f64()
                         )));
                     }
-                    if let Some(board_id) = &slot.board_id {
-                        if board_id.is_empty()
-                            || board_id.len() > MAX_PANEL_TEXT
-                            || board_id.chars().any(char::is_control)
-                        {
-                            return Err(Error::Invalid(
-                                "fabrication.panel_bounds: slot board_id must be non-empty bounded printable text"
-                                    .into(),
-                            ));
-                        }
-                        if !board_ids.is_empty() && !board_ids.contains(board_id.as_str()) {
-                            return Err(Error::Invalid(format!(
-                                "fabrication.panel_bounds: slot references unknown board_id '{board_id}'"
-                            )));
-                        }
+                    let Some(board_id) = &slot.board_id else {
+                        return Err(Error::Invalid(
+                            "fabrication.panel_bounds: mixed panel slot requires an explicit board_id"
+                                .into(),
+                        ));
+                    };
+                    if board_id.is_empty()
+                        || board_id.len() > MAX_PANEL_TEXT
+                        || board_id.chars().any(char::is_control)
+                    {
+                        return Err(Error::Invalid(
+                            "fabrication.panel_bounds: slot board_id must be non-empty bounded printable text"
+                                .into(),
+                        ));
+                    }
+                    if !board_ids.is_empty() && !board_ids.contains(board_id.as_str()) {
+                        return Err(Error::Invalid(format!(
+                            "fabrication.panel_bounds: slot references unknown board_id '{board_id}'"
+                        )));
                     }
                     if let Some(arr) = slot.array {
                         if arr.cols == 0

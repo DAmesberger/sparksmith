@@ -33,8 +33,7 @@ pub mod standards;
 pub mod supply_cache;
 
 pub use persistence::container::{
-    check_single_board_sync, encode_board_container_bytes, encode_container_bytes,
-    encode_multi_board_container_bytes, encode_single_board_sync_bytes,
+    encode_board_container_bytes, encode_container_bytes, encode_multi_board_container_bytes,
 };
 pub use persistence::{
     Conflict, DiskIdentity, InUse, ProjectThumbnail, SavedDocument, SavedMultiBoardDocument,

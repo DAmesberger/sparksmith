@@ -340,7 +340,8 @@ pub fn generate_printed<E: From<Error>>(
     let identity = Identity {
         guid: project
             .production
-            .effective_board_id()
+            .board_id
+            .as_deref()
             .map(str::to_owned)
             .unwrap_or_else(|| crate::model::production::guid_of(&digest)),
         revision: digest.iter().take(8).map(|b| format!("{b:02x}")).collect(),

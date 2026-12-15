@@ -43,6 +43,15 @@ pub struct ElectricalPinEdge {
     pub label: String,
 }
 
+/// Single typed interconnect-specific resolved payload carried on [`ResolvedInterconnect`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResolvedInterconnectDetail {
+    BoardToBoard,
+    FfcRibbon(Box<ResolvedFfc>),
+    WireHarness(Box<ResolvedHarness>),
+}
+
 /// Uniform resolved output produced by any [`InterconnectModel`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ResolvedInterconnect {
@@ -63,12 +72,24 @@ pub struct ResolvedInterconnect {
     /// cross-board 3D collision false positives.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mated_connector_pairs: Vec<((String, String), (String, String))>,
-    /// Optional typed FFC detail payload (retained for backwards-compatible callers).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ffc_detail: Option<ResolvedFfc>,
-    /// Optional typed harness detail payload (retained for backwards-compatible callers).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness_detail: Option<ResolvedHarness>,
+    /// One typed interconnect-specific detail payload.
+    pub detail: ResolvedInterconnectDetail,
+}
+
+impl ResolvedInterconnect {
+    pub fn ffc(&self) -> Option<&ResolvedFfc> {
+        match &self.detail {
+            ResolvedInterconnectDetail::FfcRibbon(ffc) => Some(ffc),
+            _ => None,
+        }
+    }
+
+    pub fn harness(&self) -> Option<&ResolvedHarness> {
+        match &self.detail {
+            ResolvedInterconnectDetail::WireHarness(harness) => Some(harness),
+            _ => None,
+        }
+    }
 }
 
 /// Uniform resolution trait implemented by every interconnect model.
@@ -225,8 +246,7 @@ impl InterconnectModel for BoardToBoardLink {
                 (self.board_a.clone(), self.connector_a.clone()),
                 (self.board_b.clone(), self.connector_b.clone()),
             )],
-            ffc_detail: None,
-            harness_detail: None,
+            detail: ResolvedInterconnectDetail::BoardToBoard,
         })
     }
 }
@@ -437,8 +457,7 @@ impl InterconnectModel for FfcRibbonLink {
             summary,
             detail_lines,
             mated_connector_pairs: Vec::new(),
-            ffc_detail: Some(res),
-            harness_detail: None,
+            detail: ResolvedInterconnectDetail::FfcRibbon(Box::new(res)),
         })
     }
 }
@@ -576,8 +595,7 @@ impl InterconnectModel for WireHarnessLink {
             summary,
             detail_lines,
             mated_connector_pairs: Vec::new(),
-            ffc_detail: None,
-            harness_detail: Some(res),
+            detail: ResolvedInterconnectDetail::WireHarness(Box::new(res)),
         })
     }
 }

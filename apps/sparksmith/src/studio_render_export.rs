@@ -135,6 +135,57 @@ impl StudioRenderExport {
         self.status.take()
     }
 
+    /// Whether a studio render is currently running off the UI thread.
+    pub(crate) fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_test_running(
+        &mut self,
+        project: Arc<Project>,
+        path: PathBuf,
+    ) -> std::sync::mpsc::Sender<()> {
+        let (hold_tx, hold_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let watch = StudioRenderWatch::new();
+        let watch_thread = Arc::clone(&watch);
+        std::thread::spawn(move || {
+            loop {
+                if watch_thread.is_cancelled() {
+                    let _ = tx.send(RenderOutcome::Cancelled);
+                    return;
+                }
+                match hold_rx.try_recv() {
+                    Ok(()) | Err(TryRecvError::Disconnected) => {
+                        let _ = tx.send(RenderOutcome::Written(RenderReport {
+                            width: 1920,
+                            height: 1200,
+                            samples: 1,
+                            bit_depth: StudioBitDepth::Png8,
+                            bytes: 16,
+                        }));
+                        return;
+                    }
+                    Err(TryRecvError::Empty) => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            }
+        });
+        self.running = Some(Running {
+            watch,
+            receiver: rx,
+            path,
+            resolution: self.resolution,
+            samples: self.samples,
+            bit_depth: self.bit_depth,
+            project,
+            started: self.now,
+        });
+        hold_tx
+    }
+
     /// Whether the modal or progress dialog is currently open.
     #[cfg(test)]
     pub(crate) fn showing(&self) -> bool {

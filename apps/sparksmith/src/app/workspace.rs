@@ -15,15 +15,17 @@ use crate::kit;
 use crate::pcb_editor::PcbMode;
 use crate::shell::Workspace;
 use serde_json::Value;
+use sparksmith_assembly::model::{AssemblySpec, BoardPlacement, Interconnect};
 use sparksmith_core::format::{
     AssemblyManifestEntry, BoardManifestEntry, DEFAULT_BOARD_ID, DEFAULT_BOARD_PREFIX,
     FILE_VERSION, MechanicalManifestEntry, MultiBoardFile, PreservedEntry, ProjectKind,
     validate_board_slug,
 };
+use sparksmith_core::model::production::{board_id_for, is_guid};
 use sparksmith_core::{DefinitionId, Engine, FirstSave, Id, NewBoard, SheetId};
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Per-board editor selection and view state preserved across board switches.
@@ -63,21 +65,39 @@ pub(crate) struct BoardSlot {
     pub id: String,
     pub name: String,
     pub path: String,
+    /// Updated display title from [`ProjectWorkspace::rename_board`], applied to
+    /// `project.properties.title` on serialization without mutating undo history.
+    pub renamed_title: Option<String>,
     /// Parked single-board [`Engine`] holding its own undo/redo history and
     /// document state. `None` only while checked out as `App::engine`.
     pub engine: Option<Engine>,
-    /// Engine revision at last open or save for per-board dirty tracking.
+    /// Engine content revision (ignoring derived fill-copper refills) at last
+    /// open or save for per-board dirty tracking.
     pub saved_revision: Option<u64>,
-    /// Last observed revision of this board's engine.
+    /// Document snapshot at last open or save (O(1) `Arc` handle) so undoing
+    /// back to the saved state clears the dirty bit cleanly.
+    pub saved_document: Option<sparksmith_core::Document>,
+    /// Last observed content revision of this board's engine.
     pub current_revision: u64,
     /// Preserved selection and viewport state while parked.
     pub view: BoardViewState,
 }
 
 impl BoardSlot {
-    pub(crate) fn is_dirty(&self, live_revision: Option<u64>) -> bool {
-        let rev = live_revision.unwrap_or(self.current_revision);
-        self.saved_revision != Some(rev)
+    pub(crate) fn is_dirty(&self, live_engine: Option<&Engine>) -> bool {
+        let engine = live_engine.or(self.engine.as_ref());
+        let rev = engine.map_or(self.current_revision, Engine::content_revision);
+        if self.saved_revision == Some(rev) {
+            return false;
+        }
+        if let (Some(saved), Some(eng)) = (&self.saved_document, engine) {
+            let cur = eng.document();
+            if Arc::ptr_eq(&saved.project, &cur.project) && Arc::ptr_eq(&saved.drafts, &cur.drafts)
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -122,22 +142,18 @@ pub(crate) enum BoardDialog {
     },
     Add {
         name: String,
-        slug: String,
-        slug_edited: bool,
+        board_id: String,
         error: Option<String>,
     },
     Rename {
         board_id: String,
         name: String,
-        slug: String,
-        slug_edited: bool,
         error: Option<String>,
     },
     Duplicate {
         source_id: String,
         name: String,
-        slug: String,
-        slug_edited: bool,
+        board_id: String,
         error: Option<String>,
     },
     RemoveConfirm {
@@ -222,7 +238,8 @@ impl ProjectWorkspace {
                 BTreeMap::new(),
             )
         };
-        let rev = engine.revision();
+        let rev = engine.content_revision();
+        let saved_doc = engine.document().clone();
         let mut boards = BTreeMap::new();
         boards.insert(
             active_id.clone(),
@@ -230,8 +247,10 @@ impl ProjectWorkspace {
                 id: active_id.clone(),
                 name: active_name,
                 path: active_path,
+                renamed_title: None,
                 engine: None,
                 saved_revision: Some(rev),
+                saved_document: Some(saved_doc),
                 current_revision: rev,
                 view: BoardViewState::default(),
             },
@@ -279,8 +298,9 @@ impl ProjectWorkspace {
             if let Some(ctx) = context.as_ref() {
                 engine.set_context(Arc::clone(ctx));
             }
-            let rev = engine.revision();
+            let rev = engine.content_revision();
             let saved_revision = (!recovered).then_some(rev);
+            let saved_document = (!recovered).then(|| engine.document().clone());
             order.push(entry.id.clone());
             if entry.id == active_id {
                 active_engine = Some(engine);
@@ -290,8 +310,10 @@ impl ProjectWorkspace {
                         id: entry.id,
                         name: entry.name,
                         path: entry.path,
+                        renamed_title: None,
                         engine: None,
                         saved_revision,
+                        saved_document,
                         current_revision: rev,
                         view: BoardViewState::default(),
                     },
@@ -303,8 +325,10 @@ impl ProjectWorkspace {
                         id: entry.id,
                         name: entry.name,
                         path: entry.path,
+                        renamed_title: None,
                         engine: Some(engine),
                         saved_revision,
+                        saved_document,
                         current_revision: rev,
                         view: BoardViewState::default(),
                     },
@@ -363,9 +387,8 @@ impl ProjectWorkspace {
         if self.structure_dirty {
             return true;
         }
-        let active_rev = active_engine.revision();
         for (id, slot) in &self.boards {
-            let live = (*id == self.active_board).then_some(active_rev);
+            let live = (*id == self.active_board).then_some(active_engine);
             if slot.is_dirty(live) {
                 return true;
             }
@@ -373,10 +396,12 @@ impl ProjectWorkspace {
         false
     }
 
-    /// Whether this workspace requires multi-board serialization (more than 1
-    /// board, non-default board slug, or preserved assemblies/mechanical/extensions).
+    /// Whether this workspace requires multi-board serialization (pending
+    /// structural edits, more than 1 board, non-default board slug, custom
+    /// display name, or preserved assemblies/mechanical/extensions).
     pub(crate) fn needs_multi_board_io(&self, active_engine: &Engine) -> bool {
-        if self.order.len() != 1
+        if self.structure_dirty
+            || self.order.len() != 1
             || self.active_board != DEFAULT_BOARD_ID
             || !self.assemblies.is_empty()
             || !self.mechanical.is_empty()
@@ -389,14 +414,16 @@ impl ProjectWorkspace {
             return true;
         }
         self.boards.get(&self.active_board).is_some_and(|slot| {
-            slot.path != DEFAULT_BOARD_PREFIX || slot.name != active_engine.project().name
+            slot.path != DEFAULT_BOARD_PREFIX
+                || slot.renamed_title.is_some()
+                || slot.name != active_engine.project().name
         })
     }
 
-    /// Record the latest revision of the active board's engine.
+    /// Record the latest content revision of the active board's engine.
     pub(crate) fn observe_active(&mut self, active_engine: &Engine) {
         if let Some(slot) = self.boards.get_mut(&self.active_board) {
-            let rev = active_engine.revision();
+            let rev = active_engine.content_revision();
             if slot.current_revision != rev {
                 slot.current_revision = rev;
                 self.generation = self.generation.saturating_add(1);
@@ -404,13 +431,20 @@ impl ProjectWorkspace {
         }
     }
 
-    /// Mark all boards saved at their current revisions.
+    /// Mark all boards saved at their current content revisions.
     pub(crate) fn mark_all_saved(&mut self, active_engine: &Engine) {
-        let active_rev = active_engine.revision();
+        let active_rev = active_engine.content_revision();
+        let active_doc = active_engine.document().clone();
         for (id, slot) in &mut self.boards {
             if *id == self.active_board {
                 slot.current_revision = active_rev;
                 slot.saved_revision = Some(active_rev);
+                slot.saved_document = Some(active_doc.clone());
+            } else if let Some(eng) = slot.engine.as_ref() {
+                let rev = eng.content_revision();
+                slot.current_revision = rev;
+                slot.saved_revision = Some(rev);
+                slot.saved_document = Some(eng.document().clone());
             } else {
                 slot.saved_revision = Some(slot.current_revision);
             }
@@ -419,18 +453,9 @@ impl ProjectWorkspace {
         self.generation = self.generation.saturating_add(1);
     }
 
-    /// Propagate `first_save` name and identity onto every parked board and keep
-    /// the default single-board manifest name aligned with `project.name`.
-    pub(crate) fn adopt_first_save(&mut self, given: &FirstSave, active_engine: &Engine) {
-        let is_single_default = self.order.len() == 1
-            && self.active_board == DEFAULT_BOARD_ID
-            && self
-                .boards
-                .get(DEFAULT_BOARD_ID)
-                .is_some_and(|s| s.path == DEFAULT_BOARD_PREFIX);
-        if is_single_default && let Some(slot) = self.boards.get_mut(DEFAULT_BOARD_ID) {
-            slot.name = active_engine.project().name.clone();
-        }
+    /// Propagate `first_save` name and identity onto every parked board without
+    /// overwriting any board's own display name.
+    pub(crate) fn adopt_first_save(&mut self, given: &FirstSave, _active_engine: &Engine) {
         for slot in self.boards.values_mut() {
             if let Some(engine) = slot.engine.as_mut() {
                 engine.adopt_first_save(given);
@@ -500,7 +525,7 @@ impl ProjectWorkspace {
             .map(|s| s.view.clone())
             .unwrap_or_default();
 
-        let outgoing_rev = active_engine.revision();
+        let outgoing_rev = active_engine.content_revision();
         let outgoing_engine = std::mem::replace(active_engine, incoming_engine);
         let old_id = std::mem::replace(&mut self.active_board, target_id.to_owned());
 
@@ -510,14 +535,15 @@ impl ProjectWorkspace {
             old_slot.engine = Some(outgoing_engine);
         }
         if let Some(new_slot) = self.boards.get_mut(&self.active_board) {
-            new_slot.current_revision = active_engine.revision();
+            new_slot.current_revision = active_engine.content_revision();
         }
         self.generation = self.generation.saturating_add(1);
         Ok(incoming_view)
     }
 
     /// Add a new blank board seeded with the project's shared library, drafts,
-    /// name, and standards context, and switch to it.
+    /// name, and standards context, giving it a permanent immutable UUID
+    /// (`Production::board_id` and `boards/<id>/`), and switch to it.
     pub(crate) fn add_board(
         &mut self,
         raw_name: &str,
@@ -525,35 +551,36 @@ impl ProjectWorkspace {
         active_engine: &mut Engine,
         outgoing_view: BoardViewState,
     ) -> Result<(String, BoardViewState), String> {
-        let name = raw_name.trim();
-        if name.is_empty() {
-            return Err("Board name cannot be empty.".into());
-        }
-        let slug = self.resolve_new_slug(name, raw_slug)?;
-        let new_engine = build_blank_sibling_engine(active_engine, name)?;
-        let rev = new_engine.revision();
-        let path = format!("boards/{slug}");
+        let name = validate_board_display_name(raw_name)?;
+        let board_id = self.resolve_new_board_id(&name, raw_slug)?;
+        let board_guid = self.fabrication_guid_for_new_board(&board_id, &name, active_engine);
+        let new_engine = build_blank_sibling_engine(active_engine, &name, board_guid)?;
+        let rev = new_engine.content_revision();
+        let path = format!("boards/{board_id}");
 
-        self.order.push(slug.clone());
+        self.order.push(board_id.clone());
         self.boards.insert(
-            slug.clone(),
+            board_id.clone(),
             BoardSlot {
-                id: slug.clone(),
-                name: name.to_owned(),
+                id: board_id.clone(),
+                name,
                 path,
+                renamed_title: None,
                 engine: Some(new_engine),
                 saved_revision: None,
+                saved_document: None,
                 current_revision: rev,
                 view: BoardViewState::default(),
             },
         );
         self.structure_dirty = true;
-        let view = self.switch_to(&slug, active_engine, outgoing_view)?;
-        Ok((slug, view))
+        let view = self.switch_to(&board_id, active_engine, outgoing_view)?;
+        Ok((board_id, view))
     }
 
     /// Duplicate an existing board (including its schematic, PCB layout, rules,
-    /// and board shape, with a fresh `board_id`) and switch to the copy.
+    /// and board shape, with a fresh immutable UUID `board_id` and fabrication
+    /// GUID) and switch to the copy.
     pub(crate) fn duplicate_board(
         &mut self,
         source_id: &str,
@@ -562,11 +589,9 @@ impl ProjectWorkspace {
         active_engine: &mut Engine,
         outgoing_view: BoardViewState,
     ) -> Result<(String, BoardViewState), String> {
-        let name = raw_name.trim();
-        if name.is_empty() {
-            return Err("Board name cannot be empty.".into());
-        }
-        let slug = self.resolve_new_slug(name, raw_slug)?;
+        let name = validate_board_display_name(raw_name)?;
+        let board_id = self.resolve_new_board_id(&name, raw_slug)?;
+        let board_guid = self.fabrication_guid_for_new_board(&board_id, &name, active_engine);
 
         let mut copy_file = if source_id == self.active_board {
             active_engine.to_file()
@@ -578,8 +603,8 @@ impl ProjectWorkspace {
                 .to_file()
         };
         copy_file.project.container = Default::default();
-        copy_file.project.production.board_id = None;
-        copy_file.project.properties.title = name.to_owned();
+        copy_file.project.production.board_id = Some(board_guid);
+        copy_file.project.properties.title = name.clone();
         copy_file.project.library = active_engine.project().library.clone();
         copy_file.drafts = active_engine.drafts().clone();
         copy_file.project.next_definition_id = self.max_definition_id(active_engine);
@@ -590,82 +615,68 @@ impl ProjectWorkspace {
         if let Some(ctx) = active_engine.context() {
             dup_engine.set_context(Arc::clone(ctx));
         }
-        let rev = dup_engine.revision();
+        let rev = dup_engine.content_revision();
 
         let insert_at = self
             .order
             .iter()
             .position(|id| id == source_id)
             .map_or(self.order.len(), |idx| idx + 1);
-        self.order.insert(insert_at, slug.clone());
+        self.order.insert(insert_at, board_id.clone());
         self.boards.insert(
-            slug.clone(),
+            board_id.clone(),
             BoardSlot {
-                id: slug.clone(),
-                name: name.to_owned(),
-                path: format!("boards/{slug}"),
+                id: board_id.clone(),
+                name,
+                path: format!("boards/{board_id}"),
+                renamed_title: None,
                 engine: Some(dup_engine),
                 saved_revision: None,
+                saved_document: None,
                 current_revision: rev,
                 view: BoardViewState::default(),
             },
         );
         self.structure_dirty = true;
-        let view = self.switch_to(&slug, active_engine, outgoing_view)?;
-        Ok((slug, view))
+        let view = self.switch_to(&board_id, active_engine, outgoing_view)?;
+        Ok((board_id, view))
     }
 
-    /// Rename a board's display name and optionally its slug (`boards/<slug>`)
-    /// without disturbing its undo stack or document state.
+    /// Rename a board's human display name (unrestricted UTF-8, duplicates
+    /// allowed) without mutating its permanent immutable `board_id`,
+    /// `boards/<id>/` path, assembly references, remote Hub history, or undo
+    /// stack. Refuses attempts to change `board_id`.
     pub(crate) fn rename_board(
         &mut self,
         board_id: &str,
         raw_name: &str,
         raw_slug: Option<&str>,
     ) -> Result<String, String> {
-        let name = raw_name.trim();
-        if name.is_empty() {
-            return Err("Board name cannot be empty.".into());
-        }
+        let name = validate_board_display_name(raw_name)?;
         if !self.boards.contains_key(board_id) {
             return Err(format!("Board '{board_id}' does not exist."));
         }
-        let target_slug = match raw_slug.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) if s != board_id => {
-                validate_board_slug(s).map_err(|e| e.to_string())?;
-                if self.boards.contains_key(s) {
-                    return Err(format!("A board with slug '{s}' already exists."));
-                }
-                s.to_owned()
-            }
-            _ => board_id.to_owned(),
-        };
+        if let Some(requested_slug) = raw_slug.map(str::trim).filter(|s| !s.is_empty())
+            && requested_slug != board_id
+        {
+            return Err(
+                "Board IDs are immutable and cannot be changed when renaming a board.".into(),
+            );
+        }
 
-        if target_slug == board_id {
-            if let Some(slot) = self.boards.get_mut(board_id) {
-                slot.name = name.to_owned();
-            }
-        } else if let Some(mut slot) = self.boards.remove(board_id) {
-            slot.id = target_slug.clone();
-            slot.name = name.to_owned();
-            slot.path = format!("boards/{target_slug}");
-            self.boards.insert(target_slug.clone(), slot);
-            for id in &mut self.order {
-                if id == board_id {
-                    *id = target_slug.clone();
-                }
-            }
-            if self.active_board == board_id {
-                self.active_board = target_slug.clone();
-            }
+        if let Some(slot) = self.boards.get_mut(board_id) {
+            slot.name = name.clone();
+            slot.renamed_title = Some(name);
         }
         self.structure_dirty = true;
         self.generation = self.generation.saturating_add(1);
-        Ok(target_slug)
+        Ok(board_id.to_owned())
     }
 
-    /// Compute the impact of removing `board_id` (listing affected assemblies,
-    /// mates, interconnects, and whether the board has unsaved edits).
+    /// Compute the impact of removing `board_id` using the typed
+    /// [`AssemblySpec`] schema (listing affected assemblies, mates,
+    /// interconnects, and whether the board has unsaved edits). Fails closed
+    /// when a listed assembly cannot be read or parsed.
     pub(crate) fn removal_impact(
         &self,
         board_id: &str,
@@ -674,74 +685,82 @@ impl ProjectWorkspace {
         let Some(slot) = self.boards.get(board_id) else {
             return Err(format!("Board '{board_id}' does not exist."));
         };
-        let live_rev = (board_id == self.active_board).then_some(active_engine.revision());
+        let live = (board_id == self.active_board).then_some(active_engine);
         let mut impact = BoardRemovalImpact {
             board_id: board_id.to_owned(),
             board_name: slot.name.clone(),
             affected_assemblies: Vec::new(),
             affected_mates: Vec::new(),
             affected_interconnects: Vec::new(),
-            has_unsaved_edits: slot.is_dirty(live_rev),
+            has_unsaved_edits: slot.is_dirty(live),
         };
 
-        let board_path = &slot.path;
         for asm in &self.assemblies {
             let Some(entry) = self.extra_entries.get(&asm.path) else {
-                continue;
+                return Err(format!(
+                    "Cannot verify removal impact: assembly '{}' ({}) is missing from the container.",
+                    asm.name, asm.path
+                ));
             };
-            let Ok(doc) = serde_json::from_slice::<Value>(entry.as_slice()) else {
+            let spec: AssemblySpec = serde_json::from_slice(entry.as_slice()).map_err(|e| {
+                format!(
+                    "Cannot verify removal impact: assembly '{}' ({}) has invalid schema: {e}",
+                    asm.name, asm.path
+                )
+            })?;
+            spec.validate().map_err(|e| {
+                format!(
+                    "Cannot verify removal impact: assembly '{}' ({}) failed validation: {e}",
+                    asm.name, asm.path
+                )
+            })?;
+
+            let matching_occurrences: BTreeSet<&str> = spec
+                .boards
+                .iter()
+                .filter(|b| b.board_id.as_deref() == Some(board_id))
+                .map(|b| b.id.as_str())
+                .collect();
+            if matching_occurrences.is_empty() {
                 continue;
-            };
-            let mut asm_referenced = false;
-            let mut matching_instance_ids: Vec<String> = Vec::new();
-            if let Some(boards) = doc.get("boards").and_then(Value::as_array) {
-                for b in boards {
-                    let matches_slug = b.get("board_id").and_then(Value::as_str) == Some(board_id)
-                        || b.get("slug").and_then(Value::as_str) == Some(board_id)
-                        || b.get("id").and_then(Value::as_str) == Some(board_id)
-                        || b.get("board").and_then(Value::as_str) == Some(board_id)
-                        || b.get("path").and_then(Value::as_str) == Some(board_path.as_str())
-                        || b.get("file")
-                            .and_then(Value::as_str)
-                            .is_some_and(|f| f == board_id || f.contains(board_path));
-                    if matches_slug {
-                        asm_referenced = true;
-                        if let Some(inst) = b.get("id").and_then(Value::as_str) {
-                            matching_instance_ids.push(inst.to_owned());
-                        }
-                    }
+            }
+
+            impact.affected_assemblies.push(asm.name.clone());
+
+            for board in &spec.boards {
+                if let BoardPlacement::Mate(mate) = &board.placement
+                    && (matching_occurrences.contains(board.id.as_str())
+                        || matching_occurrences.contains(mate.parent_board()))
+                {
+                    impact.affected_mates.push(format!(
+                        "{}: {} → {}",
+                        asm.name,
+                        board.id,
+                        mate.parent_board()
+                    ));
                 }
             }
-            if let Some(mates) = doc.get("mates").and_then(Value::as_array) {
-                for (idx, mate) in mates.iter().enumerate() {
-                    if json_references_board(mate, board_id, &matching_instance_ids) {
-                        asm_referenced = true;
-                        let label = mate
-                            .get("name")
-                            .or_else(|| mate.get("id"))
-                            .and_then(Value::as_str)
-                            .map_or_else(|| format!("mate #{}", idx + 1), str::to_owned);
-                        impact.affected_mates.push(format!("{}: {label}", asm.name));
+
+            for ic in &spec.interconnects {
+                let touches = match ic {
+                    Interconnect::BoardToBoard(l) => {
+                        matching_occurrences.contains(l.board_a.as_str())
+                            || matching_occurrences.contains(l.board_b.as_str())
                     }
-                }
-            }
-            if let Some(interconnects) = doc.get("interconnects").and_then(Value::as_array) {
-                for (idx, ic) in interconnects.iter().enumerate() {
-                    if json_references_board(ic, board_id, &matching_instance_ids) {
-                        asm_referenced = true;
-                        let label = ic
-                            .get("name")
-                            .or_else(|| ic.get("id"))
-                            .and_then(Value::as_str)
-                            .map_or_else(|| format!("interconnect #{}", idx + 1), str::to_owned);
-                        impact
-                            .affected_interconnects
-                            .push(format!("{}: {label}", asm.name));
+                    Interconnect::FfcRibbon(l) => {
+                        matching_occurrences.contains(l.board_a.as_str())
+                            || matching_occurrences.contains(l.board_b.as_str())
                     }
+                    Interconnect::WireHarness(l) => l.wires.iter().any(|w| {
+                        matching_occurrences.contains(w.from_board.as_str())
+                            || matching_occurrences.contains(w.to_board.as_str())
+                    }),
+                };
+                if touches {
+                    impact
+                        .affected_interconnects
+                        .push(format!("{}: {}", asm.name, ic.id()));
                 }
-            }
-            if asm_referenced {
-                impact.affected_assemblies.push(asm.name.clone());
             }
         }
         Ok(impact)
@@ -807,6 +826,12 @@ impl ProjectWorkspace {
             };
             file.project.name = project_name.clone();
             file.project.production.project_id = project_id.clone();
+            if file.project.production.board_id.is_none() && is_guid(&slot.id) {
+                file.project.production.board_id = Some(slot.id.clone());
+            }
+            if let Some(title) = &slot.renamed_title {
+                file.project.properties.title = title.clone();
+            }
             file.project.material_table = material_table;
             file.project.library = shared_library.clone();
             file.project.next_definition_id =
@@ -814,21 +839,9 @@ impl ProjectWorkspace {
             file.project.container = Default::default();
             file.drafts = shared_drafts.clone();
 
-            let entry_name = if self.order.len() == 1
-                && slot.id == DEFAULT_BOARD_ID
-                && slot.path == DEFAULT_BOARD_PREFIX
-                && self.assemblies.is_empty()
-                && self.mechanical.is_empty()
-                && self.extensions.is_empty()
-                && self.extra_entries.is_empty()
-            {
-                project_name.clone()
-            } else {
-                slot.name.clone()
-            };
             board_entries.push(BoardManifestEntry {
                 id: slot.id.clone(),
-                name: entry_name,
+                name: slot.name.clone(),
                 path: slot.path.clone(),
             });
             boards.insert(slot.id.clone(), file);
@@ -857,7 +870,6 @@ impl ProjectWorkspace {
     /// Build the ordered board rows for the Browser and quick switcher.
     pub(crate) fn board_rows(&self, active_engine: &Engine) -> Vec<BoardRowInfo> {
         let mut rows = Vec::with_capacity(self.order.len());
-        let active_rev = active_engine.revision();
         for id in &self.order {
             let Some(slot) = self.boards.get(id) else {
                 continue;
@@ -872,7 +884,7 @@ impl ProjectWorkspace {
             };
             let [w, h] = project.board_size_mm();
             let size_label = format!("{} × {} mm", kit::number_text(w), kit::number_text(h));
-            let dirty = slot.is_dirty(active.then_some(active_rev));
+            let dirty = slot.is_dirty(active.then_some(active_engine));
             rows.push(BoardRowInfo {
                 id: slot.id.clone(),
                 name: slot.name.clone(),
@@ -901,11 +913,10 @@ impl ProjectWorkspace {
     pub(crate) fn open_add_dialog(&mut self) {
         let n = self.order.len() + 1;
         let name = format!("Board {n}");
-        let slug = self.unique_slug_for(&name);
+        let board_id = self.allocate_board_uuid(&name);
         self.dialog = Some(BoardDialog::Add {
             name,
-            slug,
-            slug_edited: false,
+            board_id,
             error: None,
         });
     }
@@ -915,8 +926,6 @@ impl ProjectWorkspace {
             self.dialog = Some(BoardDialog::Rename {
                 board_id: slot.id.clone(),
                 name: slot.name.clone(),
-                slug: slot.id.clone(),
-                slug_edited: true,
                 error: None,
             });
         }
@@ -925,12 +934,11 @@ impl ProjectWorkspace {
     pub(crate) fn open_duplicate_dialog(&mut self, source_id: &str) {
         if let Some(slot) = self.boards.get(source_id) {
             let name = format!("{} Copy", slot.name);
-            let slug = self.unique_slug_for(&name);
+            let board_id = self.allocate_board_uuid(&name);
             self.dialog = Some(BoardDialog::Duplicate {
                 source_id: slot.id.clone(),
                 name,
-                slug,
-                slug_edited: false,
+                board_id,
                 error: None,
             });
         }
@@ -1037,8 +1045,7 @@ impl ProjectWorkspace {
             }
             BoardDialog::Add {
                 name,
-                slug,
-                slug_edited,
+                board_id,
                 error,
             } => {
                 let closed = ui_kit::Window::new(
@@ -1048,13 +1055,8 @@ impl ProjectWorkspace {
                 )
                 .show_body(ctx, |ui| {
                     dialog_body(ui, |ui| {
-                        if kit::text_row(ui, "Board name", name).changed() && !*slug_edited {
-                            *slug = suggest_board_slug(name);
-                        }
-                        if kit::text_row(ui, "Board slug", slug).changed() {
-                            *slug_edited = true;
-                        }
-                        kit::note(ui, &format!("Stored under boards/{}/", slug.trim()));
+                        let _ = kit::text_row(ui, "Board name", name);
+                        kit::note(ui, &format!("Permanent board ID: {board_id}"));
                         if let Some(err) = error.as_deref() {
                             kit::refusal(ui, err);
                         }
@@ -1063,7 +1065,7 @@ impl ProjectWorkspace {
                             if ui_kit::button(ui, "Add board", Button::Primary).clicked() {
                                 action = Some(DialogAction::Add {
                                     name: name.clone(),
-                                    slug: slug.clone(),
+                                    slug: board_id.clone(),
                                 });
                             }
                             if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
@@ -1079,8 +1081,6 @@ impl ProjectWorkspace {
             BoardDialog::Rename {
                 board_id,
                 name,
-                slug,
-                slug_edited,
                 error,
             } => {
                 let closed = ui_kit::Window::new(
@@ -1090,12 +1090,8 @@ impl ProjectWorkspace {
                 )
                 .show_body(ctx, |ui| {
                     dialog_body(ui, |ui| {
-                        if kit::text_row(ui, "Board name", name).changed() && !*slug_edited {
-                            *slug = suggest_board_slug(name);
-                        }
-                        if kit::text_row(ui, "Board slug", slug).changed() {
-                            *slug_edited = true;
-                        }
+                        let _ = kit::text_row(ui, "Board name", name);
+                        kit::note(ui, &format!("Permanent board ID: {board_id}"));
                         if let Some(err) = error.as_deref() {
                             kit::refusal(ui, err);
                         }
@@ -1105,7 +1101,7 @@ impl ProjectWorkspace {
                                 action = Some(DialogAction::Rename {
                                     board_id: board_id.clone(),
                                     name: name.clone(),
-                                    slug: slug.clone(),
+                                    slug: String::new(),
                                 });
                             }
                             if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
@@ -1121,8 +1117,7 @@ impl ProjectWorkspace {
             BoardDialog::Duplicate {
                 source_id,
                 name,
-                slug,
-                slug_edited,
+                board_id,
                 error,
             } => {
                 let closed = ui_kit::Window::new(
@@ -1132,12 +1127,8 @@ impl ProjectWorkspace {
                 )
                 .show_body(ctx, |ui| {
                     dialog_body(ui, |ui| {
-                        if kit::text_row(ui, "New name", name).changed() && !*slug_edited {
-                            *slug = suggest_board_slug(name);
-                        }
-                        if kit::text_row(ui, "New slug", slug).changed() {
-                            *slug_edited = true;
-                        }
+                        let _ = kit::text_row(ui, "New name", name);
+                        kit::note(ui, &format!("Permanent board ID: {board_id}"));
                         if let Some(err) = error.as_deref() {
                             kit::refusal(ui, err);
                         }
@@ -1147,7 +1138,7 @@ impl ProjectWorkspace {
                                 action = Some(DialogAction::Duplicate {
                                     source_id: source_id.clone(),
                                     name: name.clone(),
-                                    slug: slug.clone(),
+                                    slug: board_id.clone(),
                                 });
                             }
                             if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
@@ -1266,67 +1257,91 @@ impl ProjectWorkspace {
         max_def
     }
 
-    fn unique_slug_for(&self, name: &str) -> String {
-        let base = suggest_board_slug(name);
-        if !self.boards.contains_key(&base) {
-            return base;
-        }
-        for n in 2..=999 {
-            let candidate = format!("{base}-{n}");
+    fn allocate_board_uuid(&self, name: &str) -> String {
+        let mut attempt = 0u64;
+        loop {
+            let nonce = sparksmith_io::interface::random_hex().unwrap_or_default();
+            let salt = format!("{nonce}\0{attempt}\0{}", self.boards.len());
+            let candidate = board_id_for(&salt, name.as_bytes());
             if !self.boards.contains_key(&candidate) {
                 return candidate;
             }
+            attempt = attempt.saturating_add(1);
         }
-        format!("{base}-board")
     }
 
-    fn resolve_new_slug(&self, name: &str, raw_slug: Option<&str>) -> Result<String, String> {
-        let slug = match raw_slug.map(str::trim).filter(|s| !s.is_empty()) {
+    fn resolve_new_board_id(&self, name: &str, raw_slug: Option<&str>) -> Result<String, String> {
+        let id = match raw_slug.map(str::trim).filter(|s| !s.is_empty()) {
             Some(explicit) => {
                 validate_board_slug(explicit).map_err(|e| e.to_string())?;
                 if self.boards.contains_key(explicit) {
-                    return Err(format!("A board with slug '{explicit}' already exists."));
+                    return Err(format!("A board with ID '{explicit}' already exists."));
                 }
                 explicit.to_owned()
             }
-            None => self.unique_slug_for(name),
+            None => self.allocate_board_uuid(name),
         };
-        validate_board_slug(&slug).map_err(|e| e.to_string())?;
-        Ok(slug)
+        validate_board_slug(&id).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    fn fabrication_guid_for_new_board(
+        &self,
+        board_id: &str,
+        name: &str,
+        active_engine: &Engine,
+    ) -> String {
+        let mut existing: BTreeSet<&str> = BTreeSet::new();
+        if let Some(g) = active_engine.project().production.board_id.as_deref() {
+            existing.insert(g);
+        }
+        for slot in self.boards.values() {
+            if let Some(eng) = slot.engine.as_ref()
+                && let Some(g) = eng.project().production.board_id.as_deref()
+            {
+                existing.insert(g);
+            }
+        }
+        if is_guid(board_id) && !existing.contains(board_id) {
+            return board_id.to_owned();
+        }
+        let mut attempt = 0u64;
+        loop {
+            let nonce = sparksmith_io::interface::random_hex().unwrap_or_default();
+            let salt = format!("{nonce}\0{board_id}\0{attempt}");
+            let candidate = board_id_for(&salt, name.as_bytes());
+            if !existing.contains(candidate.as_str()) {
+                return candidate;
+            }
+            attempt = attempt.saturating_add(1);
+        }
     }
 }
 
-/// Suggest a valid `[a-z0-9][a-z0-9_-]{0,63}` board slug from a human title.
-pub(crate) fn suggest_board_slug(name: &str) -> String {
-    let mut slug = String::new();
-    let mut prev_sep = true;
-    for ch in name.chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
-            slug.push(lower);
-            prev_sep = false;
-        } else if (lower == '_' || lower == '-') && !prev_sep && slug.len() < 63 {
-            slug.push(lower);
-            prev_sep = true;
-        } else if !prev_sep && slug.len() < 63 {
-            slug.push('-');
-            prev_sep = true;
-        }
-        if slug.len() >= 64 {
-            break;
-        }
+/// Maximum characters allowed for a human-readable board display name (matches Hub title limit).
+const MAX_BOARD_DISPLAY_NAME_CHARS: usize = 200;
+
+fn validate_board_display_name(raw_name: &str) -> Result<String, String> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err("Board name cannot be empty.".into());
     }
-    while slug.ends_with('-') || slug.ends_with('_') {
-        slug.pop();
+    if name.chars().count() > MAX_BOARD_DISPLAY_NAME_CHARS {
+        return Err(format!(
+            "Board name must be at most {MAX_BOARD_DISPLAY_NAME_CHARS} characters."
+        ));
     }
-    if slug.is_empty() {
-        "board".to_owned()
-    } else {
-        slug
+    if name.chars().any(char::is_control) {
+        return Err("Board name cannot contain control characters.".into());
     }
+    Ok(name.to_owned())
 }
 
-fn build_blank_sibling_engine(active_engine: &Engine, board_name: &str) -> Result<Engine, String> {
+fn build_blank_sibling_engine(
+    active_engine: &Engine,
+    board_name: &str,
+    board_guid: String,
+) -> Result<Engine, String> {
     let src = active_engine.project();
     let new_board = NewBoard {
         size: [60.0, 40.0],
@@ -1339,7 +1354,7 @@ fn build_blank_sibling_engine(active_engine: &Engine, board_name: &str) -> Resul
     let mut file = engine.to_file();
     file.project.name = src.name.clone();
     file.project.production.project_id = src.production.project_id.clone();
-    file.project.production.board_id = None;
+    file.project.production.board_id = Some(board_guid);
     file.project.properties.title = board_name.to_owned();
     file.project.material_table = src.material_table;
     file.project.library = src.library.clone();
@@ -1355,24 +1370,6 @@ fn build_blank_sibling_engine(active_engine: &Engine, board_name: &str) -> Resul
         built.set_context(Arc::clone(ctx));
     }
     Ok(built)
-}
-
-fn json_references_board(value: &Value, board_id: &str, instance_ids: &[String]) -> bool {
-    match value {
-        Value::String(s) => {
-            s == board_id
-                || instance_ids.iter().any(|id| id == s)
-                || s.starts_with(&format!("{board_id}:"))
-                || s.starts_with(&format!("boards/{board_id}"))
-        }
-        Value::Array(items) => items
-            .iter()
-            .any(|v| json_references_board(v, board_id, instance_ids)),
-        Value::Object(map) => map
-            .values()
-            .any(|v| json_references_board(v, board_id, instance_ids)),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -1501,12 +1498,129 @@ mod tests {
         Ok(())
     }
 
+    fn sample_typed_assembly(
+        controller_id: &str,
+        sensor_id: &str,
+    ) -> Fallible<sparksmith_assembly::model::AssemblySpec> {
+        use sparksmith_assembly::model::{
+            ASSEMBLY_FORMAT, ASSEMBLY_FORMAT_VERSION, AssemblySpec, BoardEntry, BoardPlacement,
+            BoardSubstrate, BoardToBoardLink, Interconnect, MateConstraint, PinMapMode,
+        };
+        use sparksmith_core::units::{Angle, Nm};
+        let nm = |v: i64| Nm::new(v);
+        Ok(AssemblySpec {
+            format: ASSEMBLY_FORMAT.into(),
+            version: ASSEMBLY_FORMAT_VERSION,
+            name: "Main System".into(),
+            description: None,
+            boards: vec![
+                BoardEntry {
+                    id: "b_ctrl".into(),
+                    title: Some("Controller".into()),
+                    prefix: Some("C1".into()),
+                    board_id: Some(controller_id.into()),
+                    project_path: None,
+                    placement: BoardPlacement::Explicit {
+                        origin_nm: [Nm::ZERO; 3],
+                        rotation_mdeg: [Angle::ZERO; 3],
+                    },
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+                BoardEntry {
+                    id: "b_sensor_1".into(),
+                    title: Some("Sensor 1".into()),
+                    prefix: Some("S1".into()),
+                    board_id: Some(sensor_id.into()),
+                    project_path: None,
+                    placement: BoardPlacement::Mate(MateConstraint::MountingBossOffset {
+                        parent_board: "b_ctrl".into(),
+                        parent_datum_nm: [Nm::ZERO; 3],
+                        child_datum_nm: [Nm::ZERO; 3],
+                        standoff_height_nm: nm(10_000_000)?,
+                        rotation_mdeg: Angle::ZERO,
+                    }),
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+                BoardEntry {
+                    id: "b_sensor_2".into(),
+                    title: Some("Sensor 2".into()),
+                    prefix: Some("S2".into()),
+                    board_id: Some(sensor_id.into()),
+                    project_path: None,
+                    placement: BoardPlacement::Explicit {
+                        origin_nm: [nm(50_000_000)?, Nm::ZERO, Nm::ZERO],
+                        rotation_mdeg: [Angle::ZERO; 3],
+                    },
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+            ],
+            linked_mechanicals: Vec::new(),
+            interconnects: vec![Interconnect::BoardToBoard(BoardToBoardLink {
+                id: "b2b_spi".into(),
+                board_a: "b_ctrl".into(),
+                connector_a: "J1".into(),
+                board_b: "b_sensor_1".into(),
+                connector_b: "J1".into(),
+                pin_map: PinMapMode::OneToOne,
+                isolated: false,
+            })],
+            min_clearance_nm: None,
+            panel_defaults: None,
+        })
+    }
+
     #[test]
     fn add_rename_duplicate_remove_impact_preview_and_save_reopen_roundtrip() -> Fallible {
         let mut engine = Engine::demo()?;
         let mut ws = ProjectWorkspace::single_from_engine(&engine);
 
-        // Attach an assembly referencing `sensor` in mates + interconnects.
+        // Invalid board slugs (underscores, double-hyphen, trailing hyphen) are refused!
+        assert!(
+            ws.add_board(
+                "Bad",
+                Some("sensor_aux"),
+                &mut engine,
+                BoardViewState::default()
+            )
+            .is_err()
+        );
+        assert!(
+            ws.add_board("Bad", Some("a--b"), &mut engine, BoardViewState::default())
+                .is_err()
+        );
+        assert!(
+            ws.add_board("Bad", Some("a-"), &mut engine, BoardViewState::default())
+                .is_err()
+        );
+
+        // Add `sensor` and duplicate it -> both get immutable UUIDs when slug omitted,
+        // or explicit valid slug with fresh distinct fabrication GUIDs.
+        let (sensor_id, _) =
+            ws.add_board("Sensor", None, &mut engine, BoardViewState::default())?;
+        assert!(is_guid(&sensor_id), "new board must allocate RFC 4122 UUID");
+        assert!(validate_board_slug(&sensor_id).is_ok());
+
+        let (dup_id, _) = ws.duplicate_board(
+            &sensor_id,
+            "Sensor Aux",
+            None,
+            &mut engine,
+            BoardViewState::default(),
+        )?;
+        assert!(
+            is_guid(&dup_id),
+            "duplicated board must allocate RFC 4122 UUID"
+        );
+        assert_ne!(dup_id, sensor_id);
+
+        // Attach a typed AssemblySpec referencing `sensor_id` with TWO placements + mate + interconnect.
+        let asm_spec = sample_typed_assembly("main", &sensor_id)?;
         ws.assemblies.push(AssemblyManifestEntry {
             id: "sys".into(),
             name: "Main System".into(),
@@ -1514,35 +1628,28 @@ mod tests {
         });
         ws.extra_entries.insert(
             "assemblies/system.json".into(),
-            PreservedEntry::Text(Arc::from(
-                br#"{"format":"sparksmith/assembly","version":1,"boards":[{"id":"b_main","board_id":"main"},{"id":"b_sensor","board_id":"sensor"}],"mates":[{"id":"mate_standoff","board_a":"b_main","board_b":"b_sensor"}],"interconnects":[{"id":"ffc_spi","from_board":"b_main","to_board":"b_sensor"}]}"#.as_slice(),
-            )),
+            PreservedEntry::Text(Arc::from(serde_json::to_vec(&asm_spec)?.as_slice())),
         );
 
-        // Add `sensor`, duplicate it to `sensor-aux`, rename `sensor-aux` -> `power`.
-        let (_, _) = ws.add_board(
-            "Sensor",
-            Some("sensor"),
-            &mut engine,
-            BoardViewState::default(),
-        )?;
-        let (dup_slug, _) = ws.duplicate_board(
-            "sensor",
-            "Sensor Aux",
-            Some("sensor-aux"),
-            &mut engine,
-            BoardViewState::default(),
-        )?;
-        assert_eq!(dup_slug, "sensor-aux");
-        let renamed = ws.rename_board("sensor-aux", "Power Board", Some("power"))?;
-        assert_eq!(renamed, "power");
-        assert_eq!(ws.active_board_id(), "power");
+        // Attempting to mutate board_id via rename is REFUSED!
+        assert!(
+            ws.rename_board(&dup_id, "Power Board", Some("power"))
+                .is_err()
+        );
 
-        // Impact preview for removing `sensor` reports assembly, mate, and interconnect!
-        let impact = ws.removal_impact("sensor", &engine)?;
+        // Renaming edits ONLY display name (unrestricted UTF-8), keeping permanent immutable ID.
+        let kept_id = ws.rename_board(&dup_id, "Power Board / Rev B", None)?;
+        assert_eq!(kept_id, dup_id);
+        assert_eq!(ws.active_board_id(), dup_id);
+
+        // Typed impact preview for removing `sensor_id` reports assembly, mate, and interconnect!
+        let impact = ws.removal_impact(&sensor_id, &engine)?;
         assert_eq!(impact.affected_assemblies, vec!["Main System"]);
-        assert_eq!(impact.affected_mates, vec!["Main System: mate_standoff"]);
-        assert_eq!(impact.affected_interconnects, vec!["Main System: ffc_spi"]);
+        assert_eq!(
+            impact.affected_mates,
+            vec!["Main System: b_sensor_1 → b_ctrl"]
+        );
+        assert_eq!(impact.affected_interconnects, vec!["Main System: b2b_spi"]);
 
         // Save multi-board container to disk and reopen cleanly.
         let dir = tempfile::tempdir()?;
@@ -1553,22 +1660,121 @@ mod tests {
         assert!(!ws.is_any_dirty(&engine));
 
         let (reopened, _) = sparksmith_io::open_multi_board_project(&path)?;
-        assert_eq!(reopened.board_ids(), vec!["main", "sensor", "power"]);
+        assert_eq!(
+            reopened.board_ids(),
+            vec!["main", sensor_id.as_str(), dup_id.as_str()]
+        );
         assert_eq!(reopened.assemblies.len(), 1);
+        assert_eq!(
+            reopened
+                .board(&dup_id)
+                .ok_or("dup board")?
+                .project
+                .properties
+                .title,
+            "Power Board / Rev B"
+        );
 
-        // Remove `sensor` and verify remaining boards save & reopen without resurrecting `sensor`.
-        let _ = ws.remove_board("sensor", &mut engine, BoardViewState::default())?;
-        assert_eq!(ws.order, vec!["main", "power"]);
+        // Remove `sensor_id` and verify remaining boards save & reopen without resurrecting it.
+        let _ = ws.remove_board(&sensor_id, &mut engine, BoardViewState::default())?;
+        assert_eq!(ws.order, vec!["main", dup_id.as_str()]);
         let multi_after = ws.to_multi_board_file(&engine);
         sparksmith_io::write_multi_board_project(&path, &multi_after)?;
         let (reopened_after, _) = sparksmith_io::open_multi_board_project(&path)?;
-        assert_eq!(reopened_after.board_ids(), vec!["main", "power"]);
+        assert_eq!(reopened_after.board_ids(), vec!["main", dup_id.as_str()]);
 
         // Removing the last remaining board is refused.
-        let _ = ws.remove_board("power", &mut engine, BoardViewState::default())?;
+        let _ = ws.remove_board(&dup_id, &mut engine, BoardViewState::default())?;
         assert!(
             ws.remove_board("main", &mut engine, BoardViewState::default())
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn board_identity_acceptance_invariant_distinct_uuids_utf8_duplicates_and_typed_impact()
+    -> Fallible {
+        let mut engine = Engine::demo()?;
+        let mut ws = ProjectWorkspace::single_from_engine(&engine);
+
+        // Rename lone main board to an arbitrary display name; serialization must NOT overwrite it with project.name.
+        ws.rename_board("main", "Controller Rev A", None)?;
+        let single_snap = ws.to_multi_board_file(&engine);
+        assert_eq!(single_snap.board_entries[0].name, "Controller Rev A");
+
+        // Create sensor board and duplicate it -> distinct immutable UUIDs & distinct fabrication GUIDs!
+        let (sensor_id, _) =
+            ws.add_board("Sensor", None, &mut engine, BoardViewState::default())?;
+        let sensor_guid = engine
+            .project()
+            .production
+            .board_id
+            .clone()
+            .ok_or("sensor board must carry explicit production.board_id")?;
+        assert_eq!(sensor_guid, sensor_id);
+
+        let (sensor_dup_id, _) = ws.duplicate_board(
+            &sensor_id,
+            "Sensor Copy",
+            None,
+            &mut engine,
+            BoardViewState::default(),
+        )?;
+        let dup_guid = engine
+            .project()
+            .production
+            .board_id
+            .clone()
+            .ok_or("duplicated board must carry explicit production.board_id")?;
+        assert_eq!(dup_guid, sensor_dup_id);
+        assert_ne!(sensor_id, sensor_dup_id);
+        assert_ne!(sensor_guid, dup_guid);
+
+        // Rename BOTH sensor and controller to the EXACT same UTF-8 display name "Sensor A / 温度".
+        assert_eq!(
+            ws.rename_board(&sensor_id, "Sensor A / 温度", None)?,
+            sensor_id
+        );
+        assert_eq!(ws.rename_board("main", "Sensor A / 温度", None)?, "main");
+
+        let multi = ws.to_multi_board_file(&engine);
+        let ctrl_entry = multi
+            .board_entries
+            .iter()
+            .find(|e| e.id == "main")
+            .ok_or("main entry")?;
+        let sens_entry = multi
+            .board_entries
+            .iter()
+            .find(|e| e.id == sensor_id)
+            .ok_or("sensor entry")?;
+        assert_eq!(ctrl_entry.name, "Sensor A / 温度");
+        assert_eq!(sens_entry.name, "Sensor A / 温度");
+        assert_ne!(ctrl_entry.id, sens_entry.id);
+        assert_ne!(ctrl_entry.path, sens_entry.path);
+        assert_eq!(
+            multi.board(&sensor_id).ok_or("s")?.project.properties.title,
+            "Sensor A / 温度"
+        );
+        assert_eq!(
+            multi.board("main").ok_or("m")?.project.properties.title,
+            "Sensor A / 温度"
+        );
+
+        // Malformed assembly JSON fails closed in removal_impact instead of silently ignoring!
+        ws.assemblies.push(AssemblyManifestEntry {
+            id: "broken".into(),
+            name: "Broken Assembly".into(),
+            path: "assemblies/broken.json".into(),
+        });
+        ws.extra_entries.insert(
+            "assemblies/broken.json".into(),
+            PreservedEntry::Text(Arc::from(b"{not valid assembly json".as_slice())),
+        );
+        assert!(
+            ws.removal_impact(&sensor_id, &engine).is_err(),
+            "malformed assembly JSON must fail closed in removal_impact"
         );
         Ok(())
     }

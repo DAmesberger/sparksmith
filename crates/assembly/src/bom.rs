@@ -121,11 +121,14 @@ pub fn build_unified_bom(
 
     for ric in resolved_interconnects {
         lines.extend(ric.bom_items);
-        if let Some(ffc) = ric.ffc_detail {
-            ffc_ribbons.push(ffc);
-        }
-        if let Some(harness) = ric.harness_detail {
-            harness_wires.extend(harness.wires);
+        match ric.detail {
+            crate::interconnect::ResolvedInterconnectDetail::FfcRibbon(ffc) => {
+                ffc_ribbons.push(*ffc);
+            }
+            crate::interconnect::ResolvedInterconnectDetail::WireHarness(harness) => {
+                harness_wires.extend(harness.wires);
+            }
+            crate::interconnect::ResolvedInterconnectDetail::BoardToBoard => {}
         }
     }
 
