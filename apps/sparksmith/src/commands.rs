@@ -524,6 +524,8 @@ pub enum AppCommand {
     ExportStudioRender,
     /// Print the schematic's sheets to a PDF.
     ExportSchematicPdf,
+    /// Auto-layout the active schematic sheet (`schematic.auto-layout`).
+    AutoLayoutSchematic,
     /// Preview and export C / Rust / Zephyr firmware pin configuration.
     ExportFirmware,
     /// Publish the open component/part to the Sparksmith Hub registry.
@@ -740,6 +742,7 @@ impl Command {
                 A::Export => "entry/project.export_native",
                 A::ExportStudioRender => "panel/model-3d",
                 A::ExportSchematicPdf => "entry/schematic.export_pdf",
+                A::AutoLayoutSchematic => "entry/schematic.auto_layout",
                 A::ExportFirmware => "entry/firmware.export",
                 A::PublishPartHub => "entry/library.publish_to_registry",
                 A::Undo => "entry/project.undo",
@@ -1950,6 +1953,14 @@ fn defaults() -> Vec<Command> {
         )
         .icon("list")
         .keywords("renumber reference designator"),
+        Command::new(
+            "schematic.auto-layout",
+            "Auto-layout schematic",
+            C::Schematic,
+            Action::App(A::AutoLayoutSchematic),
+        )
+        .icon("move")
+        .keywords("auto layout schematic arrange wire organize readable clean blocks"),
         key(
             "schematic.delete",
             "Delete the selected part, wire, wire corner, label, sheet symbol or drawing",

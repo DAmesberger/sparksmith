@@ -39,6 +39,7 @@ pub const MAX_CORNERS: usize = 256;
 
 pub mod annotate;
 pub mod arrange;
+pub mod auto_layout;
 pub mod blocks;
 pub mod bus;
 pub mod clipboard;
@@ -53,6 +54,7 @@ pub mod wire_edit;
 mod wiring;
 pub use annotate::{AnnotateMode, AnnotateOrder, Numbering, Renumbered};
 pub use arrange::Arrangement;
+pub use auto_layout::{AutoLayoutParams, AutoLayoutReport};
 pub use clipboard::{ClipObject, ClipSymbol, Pasted, PastedSymbol, SheetClip};
 pub use wiring::{
     JUNCTION_TOLERANCE_MM, MAX_CORNER_RADIUS_MM, WirePoint, WireTarget, end_position, end_sheet,
@@ -98,6 +100,24 @@ pub enum SchematicCommand {
         sheet: Option<SheetId>,
         objects: Vec<ClipObject>,
         action: Arrangement,
+    },
+    /// Deterministically group, orient, place, and hybrid-wire/label a schematic
+    /// sheet left-to-right in one undo step while preserving 100% electrical
+    /// netlist equivalence.
+    #[serde(rename = "schematic.auto_layout")]
+    AutoLayout {
+        /// Target sheet; the first sheet when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet: Option<SheetId>,
+        /// Preserve pre-wired blocks with a `SheetBlockRegion` rigidly (default `true`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preserve_wired_blocks: Option<bool>,
+        /// Maximum crossings allowed before falling back to net labels (default `1`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wire_max_crossings: Option<u8>,
+        /// Maximum Manhattan span (mm) for direct orthogonal signal wires (default `80.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wire_max_distance_mm: Option<f64>,
     },
     /// Set an occurrence's orientation about its origin. `mirror` reflects the
     /// unit across its local x-axis, then `rotation` turns it
@@ -611,6 +631,7 @@ declare_entries!(SchematicCommand in schematic {
     PlaceUnit "symbol.place_unit" Edit "Place a symbol unit" [returns(unit_placed)],
     MoveUnit "symbol.move_unit" Edit "Move a symbol unit",
     Arrange "schematic.arrange" Edit "Arrange symbols",
+    AutoLayout "schematic.auto_layout" Edit "Auto-layout schematic",
     OrientUnit "symbol.orient_unit" Edit "Rotate or mirror a unit",
     UnplaceUnit "symbol.unplace_unit" Edit "Take a unit off the sheet",
     Connect "schematic.connect" Edit "Connect pins",
@@ -760,6 +781,21 @@ fn apply_command(
             &objects,
             action,
         )),
+        C::AutoLayout {
+            sheet,
+            preserve_wired_blocks,
+            wire_max_crossings,
+            wire_max_distance_mm,
+        } => auto_layout::auto_layout(
+            project,
+            AutoLayoutParams {
+                sheet,
+                preserve_wired_blocks,
+                wire_max_crossings,
+                wire_max_distance_mm,
+            },
+        )
+        .map(|_| Applied::None),
         C::OrientUnit {
             occurrence,
             rotation,

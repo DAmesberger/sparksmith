@@ -221,6 +221,9 @@ impl App {
                     Err("Select All works on the schematic sheet and the PCB".into())
                 }
                 AppCommand::SelectAll => self.schematic.can_select_all(),
+                AppCommand::AutoLayoutSchematic if self.workspace != Workspace::Schematic => {
+                    Err("Auto-layout works on the schematic sheet".into())
+                }
                 AppCommand::ClearRecent if self.sources.recent_projects().is_empty() => {
                     Err("No recent projects".into())
                 }
@@ -401,6 +404,19 @@ impl App {
             }
             AppCommand::ExportSchematicPdf => {
                 self.files.request(file_ui::Action::ExportSchematicPdf)
+            }
+            AppCommand::AutoLayoutSchematic => {
+                let sheet = self.schematic.active_sheet();
+                let operation = Some(sparksmith_core::Operation::Schematic(
+                    sparksmith_core::schematic::SchematicCommand::AutoLayout {
+                        sheet: Some(sheet),
+                        preserve_wired_blocks: None,
+                        wire_max_crossings: None,
+                        wire_max_distance_mm: None,
+                    },
+                ));
+                self.apply(ctx, crate::refusal::Origin::Command, operation);
+                self.schematic.fit();
             }
             AppCommand::ExportFirmware => self.open_firmware_export(),
             AppCommand::PublishPartHub => self.open_hub_part_publish(),
