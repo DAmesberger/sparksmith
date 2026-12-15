@@ -24,6 +24,26 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// A datasheet cited by a new Part. Its source is recorded even if
+/// there are no unambiguous ratings for this ordering code.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PartDatasheet {
+    pub title: String,
+    #[serde(default)]
+    pub ratings: Vec<PrintedRating>,
+}
+
+/// A standard field and its printed quantity, including the unit.
+/// The engine resolves field identity and parses with its actual unit set.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrintedRating {
+    pub field: String,
+    pub value: String,
+    pub meaning: crate::fields::SpecMeaning,
+}
+
 // A command is built once and applied once, so `NewDraft`'s inline definition
 // costs one move; boxing it would only burden its many callers.
 #[allow(clippy::large_enum_variant)]
@@ -60,6 +80,10 @@ pub enum LibraryCommand {
         mpn: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binding: Option<DefinitionId>,
+        /// Optional datasheet and rated quantities. New fields are selected
+        /// on the component draft in the same undo step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        datasheet: Option<Box<PartDatasheet>>,
     },
     /// "Edit a copy in this project": import a folder bundle of a component or
     /// Part and draft its working set, as one undo step. Revisions the project
@@ -757,7 +781,14 @@ pub(crate) fn publish_orderable(
         if held.iter().any(|(m, n)| m == manufacturer && n == mpn) {
             continue;
         }
-        ids.push(draft_part_id(document, component, manufacturer, mpn, None)?);
+        ids.push(draft_part_id(
+            document,
+            component,
+            manufacturer,
+            mpn,
+            None,
+            None,
+        )?);
     }
     if ids.is_empty() {
         return Ok(());
@@ -906,31 +937,117 @@ pub(super) fn import_bundle(
     Ok(report)
 }
 
-/// Draft every lineage of `component`'s working set that has no draft:
-/// the component, its first symbol, its first binding, that binding's
-/// package and first footprint, each from the revision the component
-/// names. Returns the drafted lineages, component first.
+/// Keep existing component field selections (and their defaults) intact.
+/// Part ratings belong to the exact order code, never to the generic default.
+fn apply_datasheet(
+    document: &mut Document,
+    part: &mut library::PartDefinition,
+    mut body: library::ComponentDefinition,
+    sheet: &PartDatasheet,
+) -> Result<()> {
+    use crate::fields::{self, FieldSelection, RatedSpec, ValueType};
+    if !crate::ids::printable(&sheet.title) || sheet.ratings.len() > fields::MAX_RATED_SPECS {
+        return Err(Error::Invalid(
+            "Give the datasheet title and at most 64 ratings".into(),
+        ));
+    }
+    let id = part.next_local;
+    part.next_local += 1;
+    part.references.push(library::Reference {
+        id,
+        kind: library::ReferenceKind::Datasheet,
+        title: sheet.title.clone(),
+        url: None,
+        document_revision: None,
+        asset: None,
+        licence: None,
+        provenance: Default::default(),
+    });
+    part.provenance.basis = library::Basis::FromReference(id);
+    if sheet.ratings.is_empty() {
+        return Ok(());
+    }
+
+    let fields = &library::standards::get()?.fields;
+    if sheet
+        .ratings
+        .iter()
+        .any(|r| fields.local(&document.project.library, &r.field).is_none())
+    {
+        import_bundle(document, &standard_fields::bundle()?)?;
+    }
+    let library = &document.project.library;
+    let component = part.component.id;
+    let draft = document.drafts.get(component).ok_or_else(|| {
+        Error::Invalid("Draft the component before adding datasheet ratings".into())
+    })?;
+    for rating in &sheet.ratings {
+        let field = fields
+            .local(library, &rating.field)
+            .ok_or_else(|| Error::Invalid(format!("Unknown standard field ‘{}’", rating.field)))?;
+        let view = library
+            .field_view(field)
+            .ok_or_else(|| Error::NotFound(rating.field.clone()))?;
+        let ty = &view.field.definition.value_type;
+        let kind = view.kind_body();
+        if !matches!(ty, ValueType::Quantity { .. })
+            || !rating.meaning.fits(ty)
+            || !kind.is_some_and(|k| {
+                k.units
+                    .units
+                    .iter()
+                    .any(|u| rating.value.trim().ends_with(&u.symbol))
+            })
+        {
+            return Err(Error::Invalid(format!(
+                "Give ‘{}’ as a quantity with its unit and comparison",
+                rating.field
+            )));
+        }
+        let value = fields::parse_value(&rating.value, ty, kind)?;
+        if part.specs.iter().any(|s| s.field.id == field.id) {
+            return Err(Error::Invalid(format!(
+                "Repeated rating ‘{}’",
+                rating.field
+            )));
+        }
+        part.specs.push(RatedSpec {
+            field,
+            value,
+            meaning: rating.meaning,
+        });
+        if let Some(old) = body.field(field.id) {
+            if old.field != field {
+                return Err(Error::Invalid(
+                    "The component uses a different revision of a rated field".into(),
+                ));
+            }
+        } else {
+            body.fields.push(FieldSelection {
+                field,
+                default: None,
+                show_on_symbol: false,
+            });
+        }
+    }
+    let edit = DraftEdit {
+        id: component,
+        meta: draft.meta.clone(),
+        definition: Definition::Component(body),
+    };
+    drafts::edit(Arc::make_mut(&mut document.drafts), vec![edit])
+}
+
 /// `library.draft_part`: a new Part draft named "<manufacturer> <mpn>"
 /// pinning `component`'s draft (its pending revision) or latest revision
 /// and the binding that revision lists.
-fn draft_part(
-    document: &mut Document,
-    component: DefinitionId,
-    manufacturer: &str,
-    mpn: &str,
-    binding: Option<DefinitionId>,
-) -> Result<Outcome> {
-    let id = draft_part_id(document, component, manufacturer, mpn, binding)?;
-    Ok(Outcome::DraftCreated { id })
-}
-
-/// [`draft_part`]'s draft id.
 fn draft_part_id(
     document: &mut Document,
     component: DefinitionId,
     manufacturer: &str,
     mpn: &str,
     binding: Option<DefinitionId>,
+    datasheet: Option<&PartDatasheet>,
 ) -> Result<DefinitionId> {
     let (manufacturer, mpn) = (manufacturer.trim(), mpn.trim());
     if manufacturer.is_empty() || mpn.is_empty() {
@@ -996,13 +1113,17 @@ fn draft_part_id(
         description: String::new(),
         provenance: String::new(),
     };
-    let definition = Definition::Part(Box::new(library::PartDefinition {
+    let mut part = library::PartDefinition {
         manufacturer: manufacturer.to_owned(),
         mpn: mpn.to_owned(),
         component: pinned,
         binding,
         ..library::PartDefinition::default()
-    }));
+    };
+    if let Some(sheet) = datasheet {
+        apply_datasheet(document, &mut part, body, sheet)?;
+    }
+    let definition = Definition::Part(Box::new(part));
     library::check_bounds(&meta, &definition)?;
     let project = Arc::make_mut(&mut document.project);
     let id = project.allocate_definition()?;
@@ -1174,7 +1295,18 @@ pub(crate) fn apply_library(
             manufacturer,
             mpn,
             binding,
-        } => draft_part(document, component, &manufacturer, &mpn, binding),
+            datasheet,
+        } => {
+            let id = draft_part_id(
+                document,
+                component,
+                &manufacturer,
+                &mpn,
+                binding,
+                datasheet.as_deref(),
+            )?;
+            Ok(Outcome::DraftCreated { id })
+        }
         LibraryCommand::EditCopy { bundle } => {
             let report = import_bundle(document, &bundle)?;
             let root = report.root;

@@ -1,0 +1,16 @@
+{"format": 1, "name": "reference-circuit", "title_at": "/title",
+ "parts": [
+  {"part": "text", "at": "/summary", "style": "note"},
+  {"part": "table", "id": "slots", "at": "/slots", "key": "name", "columns": [
+    {"id": "name", "title": "Slot", "kind": "text"},
+    {"id": "role", "title": "Role", "kind": "text"},
+    {"id": "package", "title": "Package", "kind": "text"}]},
+  {"part": "table", "id": "edges", "at": "/edges", "key": "index", "columns": [
+    {"id": "index", "title": "#", "kind": "text"},
+    {"id": "from", "title": "From", "kind": "text"},
+    {"id": "to", "title": "To", "kind": "text"},
+    {"id": "net", "title": "Net", "kind": "text"}]},
+  {"part": "excerpt", "at": "/source"}],
+ "actions": [{"id": "leave", "title": "Skip this circuit"},
+             {"id": "keep", "title": "Keep blueprint in result", "primary": true},
+             {"id": "attach", "title": "Choose a project block…"}]}

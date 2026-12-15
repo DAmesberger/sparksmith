@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "part-design",
-  "version": "0.50",
+  "version": "0.51",
   "title": "Part design",
   "summary": "Make a part from its datasheets, one decision at a time, each checked against the source. A part that is in a library already is found and not made again.",
   "intents": [
@@ -12,11 +12,12 @@
   "offer_when": [{"attachment": "application/pdf"}],
   "needs": [
     {"module": "project", "major": 1, "minor": 0},
-    {"module": "library", "major": 1, "minor": 0},
+    {"module": "library", "major": 1, "minor": 1},
+    {"module": "layout", "major": 1, "minor": 0},
     {"module": "generators", "major": 1, "minor": 0},
     {"module": "assist", "major": 1, "minor": 0}
   ],
-  "reach": {"project": "read", "library": "ask", "generators": "edit", "assist": "read"},
+  "reach": {"project": "read", "library": "ask", "layout": "ask", "generators": "edit", "assist": "read"},
   "inputs": {
     "datasheets": {
       "type": "files",
@@ -49,7 +50,7 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "2c11e55f7cc630fd2c209890c4c98745969ba31a3e5ac7dad7a5b22a412c59ac"
+    "sha256": "d88ac63101a0d6d77af120fff306e8c4915826401d39aa6789d7bcc596224998"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
@@ -66,6 +67,8 @@
     {"kind": "marking.text", "title": "The marking printed on the package", "verifiers": ["on-cited-page"]},
     {"kind": "part.number", "title": "The manufacturer's part number, as the datasheet prints it", "verifiers": ["printed-on-page"]},
     {"kind": "part.manufacturer", "title": "Who makes the part, as the datasheet prints it", "verifiers": ["printed-on-page"]},
+    {"kind": "reference.circuit", "title": "The reference circuit and its connections", "verifiers": ["on-page"]},
+    {"kind": "part.rating", "title": "The operating ratings and part attributes", "verifiers": ["printed-on-page"]},
     {"kind": "part.publish", "title": "Whether the part is published to the library"},
     {"kind": "part.drafts", "title": "What a run does with drafts the part has already"}
   ],

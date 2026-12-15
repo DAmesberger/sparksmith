@@ -1,0 +1,6 @@
+{
+  "help": "Orderable part ratings supported by cited pages.",
+  "fields": {
+    "ratings": {"type": "list", "help": "Up to eight objects with field, meaning (exact_nominal or minimum_rating), page (positive integer), label, value including unit and quote. Empty when none are unambiguous."}
+  }
+}

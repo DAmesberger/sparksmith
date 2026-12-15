@@ -67,6 +67,43 @@ struct Row {
     code: String,
     #[serde(default)]
     functions: Vec<Function>,
+    #[serde(default)]
+    class: String,
+    #[serde(default)]
+    page: Option<u32>,
+    #[serde(default)]
+    gpio: Option<Gpio>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    options: Option<Options>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Gpio {
+    port: String,
+    index: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Options {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pull: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speed: Option<Vec<String>>,
+    #[serde(default)]
+    initial_level: bool,
+    #[serde(default)]
+    schmitt: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct OutputEnable {
+    control: String,
+    polarity: String,
 }
 
 /// A pin's number, as text or as a whole number. Read by hand, not as an
@@ -116,25 +153,43 @@ impl Number {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// Shared by the extraction answer, the first edit and subsequent corrections.
+/// The printed code and its page are evidence, not fields of PinoutFunction.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 struct Function {
     label: String,
     direction: String,
     /// The type the function table prints for this function (`I1/O/T`);
     /// empty when it gives none.
-    #[serde(default, rename = "type")]
+    #[serde(default, rename = "type", skip_serializing)]
     code: String,
-    /// The page of the function table that prints that type; 0: the first
-    /// function table.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     page: u32,
     #[serde(default)]
+    signal: String,
+    #[serde(default)]
+    drive: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     peripheral: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     role: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     mux: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    mux_table: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_enable: Option<OutputEnable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voltage_min_mv: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voltage_max_mv: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_max_ua: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_rate_khz: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_edge_ps: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -143,6 +198,8 @@ struct Peripheral {
     label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interface: Option<String>,
     #[serde(default)]
     roles: Vec<Role>,
 }
@@ -152,10 +209,16 @@ struct Peripheral {
 struct Role {
     label: String,
     #[serde(default = "one")]
-    capacity: u32,
+    capacity: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interface_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    required_when_used: Option<bool>,
 }
 
-fn one() -> u32 {
+fn one() -> u16 {
     1
 }
 
@@ -313,14 +376,54 @@ pub fn too_large(state: &mut State, what: &str) -> Vec<Request> {
     }
 }
 
-/// A function's signal and drive for its direction: the one combination
-/// the pinout takes without a finding.
-fn signal_and_drive(direction: &str) -> (&'static str, &'static str) {
-    match direction {
-        "power_input" | "power_output" => ("power", "none"),
-        "output" | "bidirectional" => ("unspecified", "push_pull"),
-        _ => ("unspecified", "none"),
+/// Keep unknown output drive explicit for the core's
+/// `function.drive_unspecified` finding, including for legacy answers.
+fn electrical(function: &mut Function, code: &str) -> Result<(), String> {
+    let power = matches!(function.direction.as_str(), "power_input" | "power_output");
+    let drives = matches!(function.direction.as_str(), "output" | "bidirectional");
+    let signal = match (power, function.signal.as_str()) {
+        (true, "" | "power") => "power",
+        (false, "") if matches!(code, "AI" | "AO") => "analog",
+        (false, "") => "unspecified",
+        (false, s @ ("analog" | "digital" | "unspecified")) => s,
+        _ => {
+            return Err(format!(
+                "signal {} conflicts with direction {}",
+                function.signal, function.direction
+            ));
+        }
+    };
+    function.signal = signal.into();
+    let drive = match (drives, function.drive.as_str()) {
+        (false, "" | "none") => "none",
+        (true, "" | "unspecified") if code == "OD" => "open_drain",
+        (true, "" | "unknown" | "conditional" | "unspecified") => "unspecified",
+        (true, "open_collector" | "open-collector" | "open collector") => "open_drain",
+        (true, d @ ("open_drain" | "open_source" | "push_pull" | "tri_state")) => d,
+        _ => {
+            return Err(format!(
+                "drive {} conflicts with direction {}",
+                function.drive, function.direction
+            ));
+        }
+    };
+    if drives && code == "OD" && drive != "open_drain" {
+        return Err("OD requires open_drain".into());
     }
+    if let Some(enable) = &function.output_enable
+        && (drive != "tri_state"
+            || enable.control.trim().is_empty()
+            || !matches!(enable.polarity.as_str(), "active_low" | "active_high"))
+    {
+        return Err("output_enable needs tri_state, a control pin name and active_low or active_high polarity".into());
+    }
+    if let (Some(min), Some(max)) = (function.voltage_min_mv, function.voltage_max_mv)
+        && min > max
+    {
+        return Err("voltage_min_mv exceeds voltage_max_mv".into());
+    }
+    function.drive = drive.into();
+    Ok(())
 }
 
 /// A row key the working document keeps (`r12`, `rA3`).
@@ -360,21 +463,6 @@ pub fn row_words(row: Option<&Seen>) -> String {
         .unwrap_or_default()
 }
 
-#[derive(Clone, Serialize)]
-#[serde(crate = "sparksmith_generator_sdk::step::serde")]
-struct EditFunction<'a> {
-    label: &'a str,
-    direction: &'a str,
-    signal: &'static str,
-    drive: &'static str,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    peripheral: &'a str,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    role: &'a str,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    mux: &'a str,
-}
-
 /// A row as written. It carries no default: a row's default is what the
 /// pin table prints for it, which only the pins' defaults write
 /// ([`crate::modes`]); a row the table prints none for has none.
@@ -385,7 +473,14 @@ struct EditPin<'a> {
     number: BTreeMap<&'a str, String>,
     name: &'a str,
     class: &'static str,
-    functions: Vec<EditFunction<'a>>,
+    functions: Vec<Function>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gpio: Option<Gpio>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    options: Option<Options>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+
     /// The pin table's page, which every function of the row is read off:
     /// the review holds each imported function to it.
     source: Span,
@@ -398,9 +493,9 @@ struct Span {
     table: &'static str,
 }
 
-fn span(state: &State) -> Span {
+fn span(state: &State, page: Option<u32>) -> Span {
     Span {
-        page: state.pages.pin_table,
+        page: page.unwrap_or(state.pages.pin_table),
         table: "pin table",
     }
 }
@@ -461,13 +556,13 @@ struct Edit<'a> {
 /// not fit one edit of a row with many functions.
 #[derive(Serialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-struct Patch<'a> {
+struct Patch {
     row: String,
-    function: EditFunction<'a>,
+    function: Function,
 }
 
 /// A row as read, kept while its chunk is checked against the page.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 pub struct Seen {
     pub number: String,
@@ -491,21 +586,15 @@ pub struct Seen {
     /// settle: the person may change a direction, and the row is written
     /// again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub functions: Vec<Said>,
-}
-
-/// One function of a row as written.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(crate = "sparksmith_generator_sdk::step::serde")]
-pub struct Said {
-    pub label: String,
-    pub direction: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub peripheral: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub role: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub mux: String,
+    functions: Vec<Function>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gpio: Option<Gpio>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    options: Option<Options>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 /// The kind of the role map a peripheral is: its stated kind, or the kind
@@ -604,7 +693,14 @@ fn lookup_type<'a>(map: &'a BTreeMap<String, Vec<String>>, code: &str) -> Option
 /// type that is not on the pin table's page. None when every one is.
 pub fn not_on_page(state: &State, text: &str) -> Option<String> {
     let mut missing = Vec::new();
+    let pages = crate::rules::sections(text);
     for row in &state.chunk_rows {
+        let text = match row.page {
+            Some(page) if !pages.is_empty() => {
+                pages.get(&page).map(String::as_str).unwrap_or_default()
+            }
+            _ => text,
+        };
         if !printed(text, &row.name) {
             missing.push(format!("pin {}'s name {}", row.number, row.name));
         }
@@ -676,6 +772,7 @@ pub fn type_check(state: &State, row: &Seen) -> (bool, String) {
 /// The printed type (or, without one, the name) on the pin table's page.
 fn printed_evidence(state: &State, row: &Seen) -> Evidence {
     let mut evidence = page(state, &row.name);
+    evidence.page = row.page.unwrap_or(evidence.page);
     if !no_type(&row.code) {
         evidence.location = "pin table, type".into();
         evidence.quote = row.code.clone();
@@ -931,6 +1028,14 @@ fn chunk_edit(
                 number
             ));
         }
+        if let Some(page) = row.page
+            && !(state.pages.pin_table..=state.pages.pin_table_last.max(state.pages.pin_table))
+                .contains(&page)
+        {
+            return Err(format!(
+                "Pin {number}: page {page} is outside the pin table."
+            ));
+        }
         if row.functions.len() > MAX_FUNCTIONS {
             return Err(format!(
                 "Pin {number} lists {} functions; a pin has at most {MAX_FUNCTIONS}.",
@@ -955,34 +1060,21 @@ fn chunk_edit(
             // The direction the function's own printed type allows, read
             // strictly (a type that reads both ways is bidirectional).
             let own = function.code.trim();
-            if !own.is_empty() {
-                if let Some(allowed) = state.fn_map.get(own)
-                    && !allowed.iter().any(|a| a == direction)
-                {
-                    return Err(format!(
-                        "Pin {number} ({}): its function {} is printed as type {own}, which allows {}: it cannot be {direction}.",
-                        row.name.trim(),
-                        function.label.trim(),
-                        allowed.join(" or ")
-                    ));
-                }
-                let (signal, drive) = signal_and_drive(direction);
-                functions.push(EditFunction {
-                    label: function.label.trim(),
-                    direction,
-                    signal,
-                    drive,
-                    peripheral: function.peripheral.trim(),
-                    role: function.role.trim(),
-                    mux: function.mux.trim(),
-                });
-                codes.push(own);
-                cited.push(function.page);
-                continue;
+            if !own.is_empty()
+                && let Some(allowed) = state.fn_map.get(own)
+                && !allowed.iter().any(|a| a == direction)
+            {
+                return Err(format!(
+                    "Pin {number} ({}): its function {} is printed as type {own}, which allows {}: it cannot be {direction}.",
+                    row.name.trim(),
+                    function.label.trim(),
+                    allowed.join(" or ")
+                ));
             }
             // The direction the row's printed type allows (the bundle's map).
             let code = row.code.trim();
-            if let Some(allowed) = lookup_type(&state.type_map, code)
+            if own.is_empty()
+                && let Some(allowed) = lookup_type(&state.type_map, code)
                 && !allowed.iter().any(|a| a == direction)
             {
                 return Err(format!(
@@ -996,67 +1088,76 @@ fn chunk_edit(
                     function.label.trim(),
                 ));
             }
-            let (signal, drive) = signal_and_drive(direction);
-            functions.push(EditFunction {
-                label: function.label.trim(),
-                direction,
-                signal,
-                drive,
-                peripheral: function.peripheral.trim(),
-                role: function.role.trim(),
-                mux: function.mux.trim(),
-            });
-            codes.push("");
-            cited.push(0);
+            let mut written = function.clone();
+            written.label = function.label.trim().into();
+            written.direction = direction.into();
+            written.peripheral = function.peripheral.trim().into();
+            written.role = function.role.trim().into();
+            written.mux = function.mux.trim().into();
+            written.mux_table = function.mux_table.trim().into();
+            let printed = if own.is_empty() { code } else { own };
+            electrical(&mut written, printed)
+                .map_err(|why| format!("Pin {number}, function {}: {why}.", written.label))?;
+            written.code.clear();
+            written.page = 0;
+            functions.push(written);
+            codes.push(own);
+            cited.push(if own.is_empty() { 0 } else { function.page });
         }
-        seen.push(Seen {
+        let class = match (row.class.as_str(), functions.is_empty()) {
+            ("" | "electrical", false) => "electrical",
+            ("reserved", true) => "reserved",
+            ("", true)
+                if [row.name.trim(), row.code.trim()].iter().any(|name| {
+                    matches!(
+                        name.to_ascii_uppercase().as_str(),
+                        "RESERVED" | "RSVD" | "DNC" | "DO NOT CONNECT"
+                    )
+                }) =>
+            {
+                "reserved"
+            }
+            ("device_nc", true) => "device_nc",
+            ("", true) if is_nc_code(&row.code) || is_nc_code(&row.name) => "device_nc",
+            _ => {
+                return Err(format!(
+                    "Pin {number}: electrical pins need functions, device_nc and reserved pins have none."
+                ));
+            }
+        };
+        if class != "electrical" && (row.gpio.is_some() || row.options.is_some()) {
+            return Err(format!(
+                "Pin {number}: only electrical pins take GPIO or options."
+            ));
+        }
+        let mut read = Seen {
             number: number.clone(),
             name: row.name.trim().to_string(),
             code: row.code.trim().to_string(),
-            labels: functions.iter().map(|f| f.label.to_string()).collect(),
+            labels: functions.iter().map(|f| f.label.clone()).collect(),
             codes: codes.iter().map(|c| (*c).to_string()).collect(),
-            pages: cited.clone(),
-            directions: functions.iter().map(|f| f.direction.to_string()).collect(),
-            functions: if type_check(
-                state,
-                &Seen {
-                    number: String::new(),
-                    name: String::new(),
-                    code: row.code.trim().to_string(),
-                    labels: Vec::new(),
-                    codes: codes.iter().map(|c| (*c).to_string()).collect(),
-                    pages: Vec::new(),
-                    directions: functions.iter().map(|f| f.direction.to_string()).collect(),
-                    functions: Vec::new(),
-                },
-            )
-            .0
-            {
-                Vec::new()
-            } else {
-                functions
-                    .iter()
-                    .map(|f| Said {
-                        label: f.label.into(),
-                        direction: f.direction.into(),
-                        peripheral: f.peripheral.into(),
-                        role: f.role.into(),
-                        mux: f.mux.into(),
-                    })
-                    .collect()
-            },
-        });
+            pages: cited,
+            directions: functions.iter().map(|f| f.direction.clone()).collect(),
+            page: row.page,
+            ..Seen::default()
+        };
+        if !type_check(state, &read).0 {
+            read.functions = functions.clone();
+            read.gpio = row.gpio.clone();
+            read.options = row.options.clone();
+            read.note = row.note.clone();
+        }
+        seen.push(read);
         pins.push(EditPin {
             row: row_key(&number),
             number: BTreeMap::from([(state.code.as_str(), number)]),
             name: row.name.trim(),
-            class: if functions.is_empty() {
-                "device_nc"
-            } else {
-                "electrical"
-            },
+            class,
             functions,
-            source: span(state),
+            gpio: row.gpio.clone(),
+            options: row.options.clone(),
+            note: row.note.clone(),
+            source: span(state, row.page),
         });
     }
     let rows = pins.len();
@@ -1700,6 +1801,9 @@ pub fn recount(state: &mut State, why: String) -> Vec<Request> {
         state.conflicts.clear();
         // The rows are read again from the first: what was in doubt too.
         state.doubt.clear();
+        state
+            .review_notes
+            .retain(|flag| flag.code != "pin.electrical_conflict");
         state.split.clear();
         state.said.clear();
         return ask(state, "pins", Phase::Pins);
@@ -1930,6 +2034,43 @@ struct Tally<'a> {
     split: usize,
 }
 
+/// Direction votes cannot change a function's electrical attributes. Keep
+/// explicit disagreements visible even when the directions agree.
+fn conflicting_electrical(row: &Seen, sample: &Row) -> bool {
+    fn differs<T: PartialEq>(left: Option<T>, right: Option<T>) -> bool {
+        left.zip(right).is_some_and(|(a, b)| a != b)
+    }
+    sample.functions.iter().any(|answer| {
+        let Some(written) = row
+            .functions
+            .iter()
+            .find(|f| f.label == answer.label.trim())
+        else {
+            return false;
+        };
+        if written.direction != answer.direction.trim() {
+            return false;
+        }
+        let mut candidate = answer.clone();
+        let code = if answer.code.is_empty() {
+            &sample.code
+        } else {
+            &answer.code
+        };
+        if electrical(&mut candidate, code).is_err() {
+            return true;
+        }
+        (candidate.signal != "unspecified" && candidate.signal != written.signal)
+            || (candidate.drive != "unspecified" && candidate.drive != written.drive)
+            || (candidate.drive == "tri_state" && candidate.output_enable != written.output_enable)
+            || differs(candidate.voltage_min_mv, written.voltage_min_mv)
+            || differs(candidate.voltage_max_mv, written.voltage_max_mv)
+            || differs(candidate.current_max_ua, written.current_max_ua)
+            || differs(candidate.max_rate_khz, written.max_rate_khz)
+            || differs(candidate.min_edge_ps, written.min_edge_ps)
+    })
+}
+
 /// The vote's answers: a row is settled when every sample gives its
 /// functions the directions written; any other row stays unverified, for
 /// the person. Records each row and the vote's tally, then ends the pins.
@@ -1941,6 +2082,7 @@ pub fn voted(
 ) -> Vec<Request> {
     // Each sample's directions by pin number; a sample whose answer does
     // not read gives no rows.
+    let doubt = core::mem::take(&mut state.doubt);
     let read: Vec<BTreeMap<String, Vec<String>>> = answers
         .iter()
         .map(|answer| {
@@ -1950,13 +2092,20 @@ pub fn voted(
                         .pins
                         .iter()
                         .map(|row| {
+                            let number = row.number.text();
+                            if doubt.iter().any(|seen| {
+                                seen.number == number && conflicting_electrical(seen, row)
+                            }) {
+                                let note = format!("Pin {number} has conflicting readings for signal, drive, output enable or operating limits.");
+                                state.flag("pin.electrical_conflict", Some(number.clone()), note);
+                            }
                             let mut directions: Vec<String> = row
                                 .functions
                                 .iter()
                                 .map(|f| f.direction.trim().to_string())
                                 .collect();
                             directions.sort();
-                            (row.number.text(), directions)
+                            (number, directions)
                         })
                         .collect()
                 })
@@ -1964,7 +2113,6 @@ pub fn voted(
         })
         .collect();
     let asked = usize::try_from(state.vote_samples).unwrap_or(usize::MAX);
-    let doubt = core::mem::take(&mut state.doubt);
     let mut rows = Vec::new();
     let mut decisions = Vec::new();
     for row in &doubt {
@@ -2190,8 +2338,20 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
             .iter_mut()
             .find(|row| row.number == number)
             .and_then(|row| row.functions.get_mut(place.saturating_sub(1)))
+            && function.direction != value
         {
             function.direction = value.into();
+            // Preserve attributes unless the corrected direction makes them invalid.
+            if matches!(value, "power_input" | "power_output") || function.signal == "power" {
+                function.signal.clear();
+            }
+            if !matches!(value, "output" | "bidirectional") || function.drive == "none" {
+                function.drive.clear();
+                function.output_enable = None;
+            }
+            if let Err(why) = electrical(function, "") {
+                return finish(state, "read", &why);
+            }
         }
     }
     let mut decisions = Vec::new();
@@ -2226,22 +2386,7 @@ fn fix_params(state: &State, rows: &[Seen]) -> String {
     let pins = rows
         .iter()
         .map(|row| {
-            let functions: Vec<EditFunction<'_>> = row
-                .functions
-                .iter()
-                .map(|f| {
-                    let (signal, drive) = signal_and_drive(&f.direction);
-                    EditFunction {
-                        label: &f.label,
-                        direction: &f.direction,
-                        signal,
-                        drive,
-                        peripheral: &f.peripheral,
-                        role: &f.role,
-                        mux: &f.mux,
-                    }
-                })
-                .collect();
+            let functions = row.functions.clone();
             EditPin {
                 row: row_key(&row.number),
                 number: BTreeMap::from([(state.code.as_str(), row.number.clone())]),
@@ -2252,7 +2397,10 @@ fn fix_params(state: &State, rows: &[Seen]) -> String {
                     "electrical"
                 },
                 functions,
-                source: span(state),
+                gpio: row.gpio.clone(),
+                options: row.options.clone(),
+                note: row.note.clone(),
+                source: span(state, row.page),
             }
         })
         .collect();
@@ -2536,6 +2684,150 @@ mod nc_tests {
     }
 
     #[test]
+    fn typed_function_survives_vote_state_and_direction_correction() -> Result<(), String> {
+        let mut state = crate::tests::started("EXR-6")?;
+        state.code = "Q6".into();
+        state.pin_doc = "pin_1".into();
+        let answer = r#"{"peripherals":[{"label":"I2C1","interface":"i2c","roles":[{"label":"SDA","signal":"SDA","capacity":1,"interface_role":"sda","required_when_used":true}]}],
+            "pins":[{"number":"1","name":"PB2","gpio":{"port":"B","index":2},
+              "options":{"pull":["none","up"],"speed":["fast"],"initial_level":true,"schmitt":true},
+              "functions":[{"label":"SDA","direction":"output","signal":"digital","drive":"open_collector",
+                "peripheral":"I2C1","role":"SDA","mux":"AF1","mux_table":"IO",
+                "voltage_min_mv":-100,"voltage_max_mv":3300,"current_max_ua":500,"max_rate_khz":400,"min_edge_ps":100}]}]}"#;
+        let edited = edit_params(&state, answer)?;
+        for attr in [
+            r#""interface":"i2c""#,
+            r#""interface_role":"sda""#,
+            r#""signal":"SDA""#,
+            r#""required_when_used":true"#,
+        ] {
+            assert!(edited.params.contains(attr), "{}", edited.params);
+        }
+        let saved = json(&edited.seen);
+        state.split =
+            codec::read(saved.as_bytes(), limits::EVENT_BYTES).map_err(|e| format!("{e}"))?;
+        let _ = answered(
+            &mut state,
+            "apply",
+            r#"{"cells":[{"row":"1","column":"direction","value":"bidirectional"}]}"#,
+        );
+        assert!(
+            state.pin_edit.contains("bidirectional"),
+            "{}",
+            state.pin_edit
+        );
+        for attr in [
+            r#""drive":"open_drain""#,
+            r#""signal":"digital""#,
+            r#""gpio":{"index":2,"port":"B"}"#,
+            r#""pull":["none","up"]"#,
+            r#""speed":["fast"]"#,
+            r#""initial_level":true"#,
+            r#""schmitt":true"#,
+            r#""peripheral":"I2C1""#,
+            r#""role":"SDA""#,
+            r#""mux":"AF1""#,
+            r#""mux_table":"IO""#,
+            r#""voltage_min_mv":-100"#,
+            r#""voltage_max_mv":3300"#,
+            r#""current_max_ua":500"#,
+            r#""max_rate_khz":400"#,
+            r#""min_edge_ps":100"#,
+        ] {
+            assert!(edited.params.contains(attr), "{}", edited.params);
+            assert!(state.pin_edit.contains(attr), "{}", state.pin_edit);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn output_enable_is_typed_and_removed_when_corrected_to_input() -> Result<(), String> {
+        let mut state = crate::tests::started("EXR-6")?;
+        let answer = r##"{"pins":[{"number":"1","name":"Q","functions":[{"label":"Q","direction":"output","signal":"digital","drive":"tri_state","output_enable":{"control":"OE#","polarity":"active_low"}}]}]}"##;
+        let edited = edit_params(&state, answer)?;
+        assert!(
+            edited
+                .params
+                .contains(r##""output_enable":{"control":"OE#","polarity":"active_low"}"##)
+        );
+        assert!(edit_params(&state, &answer.replace("tri_state", "push_pull")).is_err());
+        assert!(edit_params(&state, &answer.replace("active_low", "low")).is_err());
+        state.vote_samples = 2;
+        state.doubt = edited.seen;
+        let _ = voted(
+            &mut state,
+            &[answer.replace("active_low", "active_high"),r#"{"pins":[{"number":"1","name":"Q","functions":[{"label":"Q","direction":"input"}]}]}"#.into()],
+            Usage::default(),
+            &[],
+        );
+        assert_eq!(state.review_notes[0].code, "pin.electrical_conflict");
+        assert_eq!(state.review_notes[0].pin.as_deref(), Some("1"));
+        assert_eq!(state.split.len(), 1);
+        let _ = answered(
+            &mut state,
+            "apply",
+            r#"{"cells":[{"row":"1","column":"direction","value":"input"}]}"#,
+        );
+        assert!(!state.pin_edit.contains("output_enable"));
+        assert!(state.pin_edit.contains(r#""drive":"none""#));
+        Ok(())
+    }
+
+    #[test]
+    fn classes_and_drives_are_distinct_and_unknowns_stay_unknown() -> Result<(), String> {
+        let state = crate::tests::started("EXR-6")?;
+        let edited = edit_params(
+            &state,
+            r#"{"pins":[
+          {"number":"1","name":"RSVD","class":"reserved","note":"Leave open."},
+          {"number":"2","name":"NC","class":"device_nc"},
+          {"number":"3","name":"CONT","functions":[{"label":"CONT","direction":"input","signal":"analog"}]},
+          {"number":"4","name":"IRQ","type":"OD","functions":[{"label":"IRQ","direction":"output"}]},
+          {"number":"5","name":"OUT","functions":[{"label":"OUT","direction":"output","drive":"open_source"}]},
+          {"number":"6","name":"A","functions":[{"label":"A","direction":"output","drive":"unspecified"},{"label":"B","direction":"bidirectional"}]}]}"#,
+        )?;
+        for attr in [
+            r#""class":"reserved""#,
+            r#""note":"Leave open.""#,
+            r#""class":"device_nc""#,
+            r#""signal":"analog""#,
+            r#""drive":"open_drain""#,
+            r#""drive":"open_source""#,
+        ] {
+            assert!(edited.params.contains(attr), "{}", edited.params);
+        }
+        assert_eq!(edited.params.matches(r#""drive":"unspecified""#).count(), 2);
+        assert!(!edited.params.contains("push_pull"));
+        Ok(())
+    }
+
+    #[test]
+    fn function_limits_cite_the_actual_pin_table_page() -> Result<(), String> {
+        let mut state = crate::tests::started("EXR-6")?;
+        state.pages.pin_table = 2;
+        state.pages.pin_table_last = 3;
+        let answer = r#"{"pins":[{"number":"2","name":"RX","page":3,"functions":[{"label":"RX","direction":"input","voltage_max_mv":3300}]}]}"#;
+        let edited = edit_params(&state, answer)?;
+        state.chunk_rows = edited.seen;
+        assert!(
+            edited
+                .params
+                .contains(r#""source":{"page":3,"table":"pin table"}"#)
+        );
+        assert!(not_on_page(&state, "=== page 2 ===\nTX\n=== page 3 ===\nRX").is_none());
+        assert!(not_on_page(&state, "=== page 2 ===\nRX\n=== page 3 ===\nTX").is_some());
+        assert!(edit_params(&state, &answer.replace(r#""page":3"#, r#""page":4"#)).is_err());
+        assert!(
+            edit_params(
+                &state,
+                r#"{"pins":[{"number":"1","name":"GND","functions":[]}]}"#
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn pinout_edit_emits_nested_v02_schema() -> Result<(), String> {
         let mut state = crate::tests::started("EXR-6")?;
         state.code = "SOT-23-6".into();
@@ -2543,7 +2835,7 @@ mod nc_tests {
         state.pages.pin_table = 3;
         state.pin_doc = "pin_1".into();
         let answer =
-            r#"{"peripherals":[],"pins":[{"code":"","functions":[],"name":"GND","number":"1"}]}"#;
+            r#"{"peripherals":[],"pins":[{"code":"","functions":[],"name":"NC","number":"1"}]}"#;
         let edited = edit_params(&state, answer)?;
         assert!(
             edited
@@ -2563,13 +2855,8 @@ mod nc_tests {
             &state,
             &[Seen {
                 number: "1".into(),
-                name: "GND".into(),
-                code: String::new(),
-                labels: Vec::new(),
-                codes: Vec::new(),
-                pages: Vec::new(),
-                directions: Vec::new(),
-                functions: Vec::new(),
+                name: "NC".into(),
+                ..Seen::default()
             }],
         );
         assert!(fixed.contains(r#""doc":{"handle":"pin_1"}"#), "{fixed}");

@@ -1,0 +1,9 @@
+{
+  "help": "A single documented application circuit with named device pins.",
+  "fields": {
+    "quote": {"type": "text", "help": "Exact caption or sentence identifying this circuit"},
+    "anchor_slot": {"type": "text", "help": "Slot name of the device being designed"},
+    "slots": {"type": "list", "help": "Objects with name and role, optionally optional (boolean) and package_hint (printed package code)"},
+    "topology": {"type": "list", "help": "Objects with from_slot, from_pin, to_slot, to_pin and optionally net_tag, all strings"}
+  }
+}
