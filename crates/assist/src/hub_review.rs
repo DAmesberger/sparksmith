@@ -466,16 +466,17 @@ impl HubReviewClient {
         self.transport.json(&route, None)
     }
 
-    /// `GET /v1/projects/{publisher}/{project}/reviews?board=main&revision_sha={sha256}`
+    /// `GET /v1/projects/{publisher}/{project}/reviews?board={board}&revision_sha={sha256}`
     pub fn list_revision_reviews(
         &self,
         project: &ProjectRef,
+        board: &BoardSlug,
         sha256: ContentHash,
     ) -> Result<ProjectReviewsReply, HubError> {
         self.list_project_reviews(
             project,
             ProjectReviewsQuery {
-                board: Some(BoardSlug::main()),
+                board: Some(board.clone()),
                 revision_sha: Some(sha256),
                 assembly_rev: None,
             },
@@ -495,18 +496,18 @@ impl HubReviewClient {
         Ok(reply.review)
     }
 
-    /// `POST /v1/projects/{publisher}/{project}/reviews` targeting `board=main` + `revision_sha` (`Reviewer+`)
+    /// `POST /v1/projects/{publisher}/{project}/reviews` targeting an explicit
+    /// `(board, revision_sha)` (`Reviewer+`). Never silently defaults `board` to `"main"`.
     pub fn create_revision_review(
         &self,
         project: &ProjectRef,
+        board: &BoardSlug,
         sha256: ContentHash,
         req: &CreateReviewRequest,
     ) -> Result<ProjectReview, HubError> {
         let mut full = req.clone();
-        if full.board.is_none() && full.assembly_rev.is_none() {
-            full.board = Some(BoardSlug::main());
-        }
-        if full.revision_sha.is_none() && full.assembly_rev.is_none() {
+        if full.assembly_rev.is_none() {
+            full.board = Some(board.clone());
             full.revision_sha = Some(sha256);
         }
         self.create_project_review(project, &full)
@@ -625,7 +626,7 @@ impl HubReviewClient {
         let body = serde_json::to_vec(&AccountAiPreferences {
             ai_mode,
             plan_locked_sovereign: false,
-            allowed_modes: Vec::new(),
+            allowed_modes: vec![ai_mode.as_str().to_owned()],
         })
         .map_err(|e| HubError::Config(format!("cannot encode AI preferences: {e}")))?;
         self.transport.json(&route, Some(&body))
@@ -1100,12 +1101,14 @@ mod tests {
 
         client.delete_note(&pref, 1)?;
 
-        let rev_list = client.list_revision_reviews(&pref, sha)?;
+        let main_slug = BoardSlug::main();
+        let rev_list = client.list_revision_reviews(&pref, &main_slug, sha)?;
         assert_eq!(rev_list.approved, 1);
         assert_eq!(rev_list.reviews[0].discipline, ReviewDiscipline::Ee);
 
         let rev_new = client.create_revision_review(
             &pref,
+            &main_slug,
             sha,
             &CreateReviewRequest {
                 discipline: ReviewDiscipline::Dfm,
@@ -1168,12 +1171,12 @@ mod tests {
             (
                 200,
                 "application/json",
-                br#"{"ai_mode":"eu-hybrid"}"#.to_vec(),
+                br#"{"ai_mode":"eu-hybrid","allowed_modes":["eu-sovereign","eu-hybrid","frontier"]}"#.to_vec(),
             ),
             (
                 200,
                 "application/json",
-                br#"{"ai_mode":"eu-sovereign"}"#.to_vec(),
+                br#"{"ai_mode":"eu-sovereign","allowed_modes":["eu-sovereign"]}"#.to_vec(),
             ),
             (
                 200,

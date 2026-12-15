@@ -136,27 +136,59 @@ pub fn pin_table() -> Value {
     json!(entries)
 }
 
-/// EXR-22's package plan parameters: the module values, the pin table
+/// Canonical integer-nanometre parameters for the EXR-22 module generator.
+pub fn module_params() -> Value {
+    json!({
+        "width": 14_000_000,
+        "length": 20_000_000,
+        "height": 2_800_000,
+        "board_thickness": 800_000,
+        "antenna_length": 5_000_000,
+        "can_width": 12_000_000,
+        "can_length": 12_400_000,
+        "can_x": 0,
+        "can_y": -2_200_000,
+        "pitch": 1_270_000,
+        "pad_length": 1_000_000,
+        "pad_width": 800_000,
+        "castellation": 500_000,
+        "land_width": 800_000,
+        "land_outer": 400_000,
+        "land_inner": 0,
+        "row_sides": ["left", "bottom", "right"],
+        "row_counts": [8, 6, 8],
+        "row_x": [-6_500_000, -3_175_000, 6_500_000],
+        "row_y": [2_200_000, -9_500_000, -6_690_000],
+        "ground": true,
+        "single_numbers": [],
+        "single_x": [],
+        "single_y": [],
+        "single_length": [],
+        "single_width": [],
+        "keepout": true,
+        "ground_rows": 2,
+        "ground_columns": 2,
+        "ground_pitch_x": 2_000_000,
+        "ground_pitch_y": 2_000_000,
+        "ground_size_x": 1_200_000,
+        "ground_size_y": 1_200_000,
+        "ground_x": 0,
+        "ground_y": -3_000_000,
+        "ground_rotation": 0,
+        "ground_number": "23",
+        "keepout_left": 0,
+        "keepout_right": 0,
+        "keepout_top": 0
+    })
+}
+
+/// EXR-22's package plan parameters: the module generator values, the pin table
 /// and its (invented) part number.
 pub fn plan_params() -> Value {
-    let mut params = crate::legacy::module_params(&module_values());
+    let mut params = module_params();
     params["pin_table"] = pin_table();
     params["part_numbers"] = json!(["Exemplar Radio Works=EXR-22"]);
     params
-}
-
-pub fn module_values() -> Value {
-    json!({"family": "module", "width": 14.0, "length": 20.0, "height": 2.8, "pcb_thickness": 0.8,
-        "antenna_length": 5.0, "can_size": [12.0, 12.4], "can_centre": [0.0, -2.2],
-        "pitch": 1.27, "pad_size": [1.0, 0.8],
-        "rows": [
-            {"side": "left", "count": 8, "first": [-6.5, 2.2]},
-            {"side": "bottom", "count": 6, "first": [-3.175, -9.5]},
-            {"side": "right", "count": 8, "first": [6.5, 2.2 - 7.0 * 1.27]},
-        ],
-        "castellation": 0.5, "land_width": 0.8, "land_extend": [0.4, 0.0],
-        "ground": {"rows": 2, "cols": 2, "pitch": [2.0, 2.0], "size": [1.2, 1.2], "centre": [0.0, -3.0], "number": "23"},
-        "keepout": {"beyond": [0.0, 0.0, 0.0]}})
 }
 
 /// EXR-22's datasheet: a pin table on page 1 and a drawing on page 2, at

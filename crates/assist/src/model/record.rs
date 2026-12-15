@@ -54,9 +54,6 @@ pub struct Replay {
     pub requests: Vec<KeptRequest>,
     /// What a token count answers.
     pub prompt_tokens: Option<u64>,
-    /// Set once a reply naming an old tool was answered, so the run keeps
-    /// reading old names after it.
-    legacy: bool,
 }
 
 impl Replay {
@@ -190,10 +187,6 @@ impl ModelBackend for Replay {
             .pop_front()
             .ok_or_else(|| Error::Http("the recording has no more responses".into()))?
             .ok_or_else(|| Error::Http("the recorded model request failed".into()))?;
-        self.legacy |= reply.content.iter().any(|part| {
-            matches!(part, super::Part::ToolCall { name, .. }
-                if !crate::verbs::NAMES.contains(&name.as_str()))
-        });
         Ok(reply)
     }
 
@@ -203,15 +196,6 @@ impl ModelBackend for Replay {
 
     fn recorded_workflow(&self) -> Option<&WorkflowMark> {
         self.workflow.as_ref()
-    }
-
-    fn legacy_tools(&self) -> bool {
-        self.replies.iter().flatten().any(|reply| {
-            reply.content.iter().any(|part| {
-                matches!(part, super::Part::ToolCall { name, .. }
-                    if !crate::verbs::NAMES.contains(&name.as_str()))
-            })
-        }) || self.legacy
     }
 }
 
@@ -284,10 +268,6 @@ impl<B: ModelBackend + ?Sized> ModelBackend for Box<B> {
 
     fn set_harness_headers(&mut self, headers: super::HarnessHeaders) {
         (**self).set_harness_headers(headers);
-    }
-
-    fn legacy_tools(&self) -> bool {
-        (**self).legacy_tools()
     }
 
     fn recorded_workflow(&self) -> Option<&WorkflowMark> {

@@ -27,6 +27,7 @@ use sparksmith_core::spatial::{
 use sparksmith_core::units::PointNm;
 use sparksmith_core::{ContentHash, CopperLayer};
 use sparksmith_hub_contract::ids::BoardSlug;
+use sparksmith_hub_contract::project::ProjectRef;
 use sparksmith_ui::chat_cards::{self, ChipTone};
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
@@ -71,6 +72,26 @@ struct ActiveDrag {
     current_world_nm: PointNm,
 }
 
+/// Delivery lifecycle state of a captured Team Note inside the Spot Tool popover.
+///
+/// The draft and structured 2D/3D anchor MUST remain preserved across `Pending`
+/// and `Failed` states until Hub explicitly acknowledges the exact `(board,
+/// revision_sha)` target.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TeamNoteSubmissionState {
+    #[default]
+    Idle,
+    Pending {
+        submission_id: u64,
+        target_board: Option<BoardSlug>,
+        target_revision: Option<ContentHash>,
+    },
+    Failed {
+        submission_id: u64,
+        error: String,
+    },
+}
+
 /// Captured spot currently displayed in the inline popover.
 #[derive(Clone, Debug)]
 struct CapturedSpot {
@@ -80,6 +101,7 @@ struct CapturedSpot {
     hits: SpatialHits,
     three_d_pick: Option<ThreeDSpatialPick>,
     png_bytes: Option<Vec<u8>>,
+    project: Option<ProjectRef>,
     board_slug: Option<BoardSlug>,
     revision_sha: Option<ContentHash>,
     /// Popover draft text for `AI Chat` mode.
@@ -88,6 +110,8 @@ struct CapturedSpot {
     team_note_body: String,
     /// Optional inline validation / refusal message.
     validation_error: Option<String>,
+    /// Hub submission lifecycle state for Team Note mode.
+    submission: TeamNoteSubmissionState,
 }
 
 /// Lightweight canvas marker for ephemeral snapshots queued in the Assistant
@@ -221,13 +245,36 @@ pub fn drain_actions() -> Vec<SpotAction> {
     with_state_mut(|guard| std::mem::take(&mut guard.pending_actions))
 }
 
-/// Open the Spot Tool popover directly for a resolved 2D pick/rect (used by
-/// both canvas gesture completion and headless tests).
+/// Open the Spot Tool popover directly for a resolved 2D pick/rect, binding
+/// the capture to the currently active Hub `(project, board, revision_sha)`.
 pub fn open_with_2d_hits(
     hits: SpatialHits,
     screen_anchor: Pos2,
     screen_rect: Option<Rect>,
     png_bytes: Option<Vec<u8>>,
+) {
+    let (project, board_slug, revision_sha) = review_pins_ui::active_review_target();
+    open_with_2d_hits_for_target(
+        hits,
+        screen_anchor,
+        screen_rect,
+        png_bytes,
+        project,
+        board_slug,
+        revision_sha,
+    );
+}
+
+/// Open the Spot Tool popover for a resolved 2D pick/rect with an explicit
+/// `(project, board, revision_sha)` target.
+pub fn open_with_2d_hits_for_target(
+    hits: SpatialHits,
+    screen_anchor: Pos2,
+    screen_rect: Option<Rect>,
+    png_bytes: Option<Vec<u8>>,
+    project: Option<ProjectRef>,
+    board_slug: Option<BoardSlug>,
+    revision_sha: Option<ContentHash>,
 ) {
     with_state_mut(|guard| {
         guard.drag = None;
@@ -239,22 +286,51 @@ pub fn open_with_2d_hits(
             hits,
             three_d_pick: None,
             png_bytes,
-            board_slug: None,
-            revision_sha: None,
+            project,
+            board_slug,
+            revision_sha,
             ai_prompt: String::new(),
             team_note_body: String::new(),
             validation_error: None,
+            submission: TeamNoteSubmissionState::Idle,
         });
     });
 }
 
-/// Open the Spot Tool popover directly for a 3D viewport raycast pick.
+/// Open the Spot Tool popover directly for a 3D viewport raycast pick, binding
+/// the capture to the currently active Hub `(project, board, revision_sha)`.
 pub fn open_with_3d_pick(
     pick: ThreeDSpatialPick,
     hits: SpatialHits,
     screen_anchor: Pos2,
     screen_rect: Option<Rect>,
     png_bytes: Option<Vec<u8>>,
+) {
+    let (project, board_slug, revision_sha) = review_pins_ui::active_review_target();
+    open_with_3d_pick_for_target(
+        pick,
+        hits,
+        screen_anchor,
+        screen_rect,
+        png_bytes,
+        project,
+        board_slug,
+        revision_sha,
+    );
+}
+
+/// Open the Spot Tool popover for a 3D viewport raycast pick with an explicit
+/// `(project, board, revision_sha)` target.
+#[allow(clippy::too_many_arguments)]
+pub fn open_with_3d_pick_for_target(
+    pick: ThreeDSpatialPick,
+    hits: SpatialHits,
+    screen_anchor: Pos2,
+    screen_rect: Option<Rect>,
+    png_bytes: Option<Vec<u8>>,
+    project: Option<ProjectRef>,
+    board_slug: Option<BoardSlug>,
+    revision_sha: Option<ContentHash>,
 ) {
     with_state_mut(|guard| {
         guard.drag = None;
@@ -266,13 +342,151 @@ pub fn open_with_3d_pick(
             hits,
             three_d_pick: Some(pick),
             png_bytes,
-            board_slug: None,
-            revision_sha: None,
+            project,
+            board_slug,
+            revision_sha,
             ai_prompt: String::new(),
             team_note_body: String::new(),
             validation_error: None,
+            submission: TeamNoteSubmissionState::Idle,
         });
     });
+}
+
+/// Acknowledge a Hub-confirmed Team Note submission.
+///
+/// Clears the captured popover and emits a "saved" toast ONLY when
+/// `submission_id` and the confirmed `(board, revision_sha)` match the pending
+/// capture — never prematurely on enqueue and never for a mismatched target.
+pub fn acknowledge_team_note_submission(
+    submission_id: u64,
+    acked_board: Option<&BoardSlug>,
+    acked_revision: Option<ContentHash>,
+) -> bool {
+    if submission_id == 0 {
+        return false;
+    }
+    with_state_mut(|guard| {
+        let matches_pending = guard.captured.as_ref().is_some_and(|cap| {
+            matches!(
+                &cap.submission,
+                TeamNoteSubmissionState::Pending {
+                    submission_id: id,
+                    target_board,
+                    target_revision,
+                } if *id == submission_id
+                    && target_board.as_ref() == acked_board
+                    && *target_revision == acked_revision
+            )
+        });
+        if matches_pending {
+            guard.armed = false;
+            guard.drag = None;
+            guard.captured = None;
+            guard.queued_markers.clear();
+            guard.pending_actions.push(SpotAction::Toast(
+                "Team note saved to Hub review layer.".to_owned(),
+            ));
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Record a Hub submission failure (HTTP refusal, permission denial, or network
+/// drop) for `submission_id`, transitioning the popover to `Failed` while
+/// preserving the full draft text and structured 2D/3D anchor for Retry or Copy.
+pub fn fail_team_note_submission(submission_id: u64, error: String) -> bool {
+    if submission_id == 0 {
+        return false;
+    }
+    with_state_mut(|guard| {
+        if let Some(cap) = guard.captured.as_mut()
+            && matches!(
+                cap.submission,
+                TeamNoteSubmissionState::Pending { submission_id: id, .. } if id == submission_id
+            )
+        {
+            cap.submission = TeamNoteSubmissionState::Failed {
+                submission_id,
+                error,
+            };
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Format the captured Team Note and its structured anchor as plain text for
+/// one-click Copy (available in Idle, Pending, and Failed states).
+fn format_copyable_team_note(cap: &CapturedSpot) -> String {
+    let mut lines = Vec::new();
+    let mut target_parts = Vec::new();
+    if let Some(proj) = &cap.project {
+        target_parts.push(format!(
+            "{}/{}",
+            proj.publisher.as_str(),
+            proj.project.as_str()
+        ));
+    }
+    if let Some(board) = &cap.board_slug {
+        target_parts.push(format!("board {}", board.as_str()));
+    }
+    if let Some(rev) = cap.revision_sha {
+        let hex = rev.to_string();
+        let short = hex.get(..8).unwrap_or(&hex);
+        target_parts.push(format!("rev {short}"));
+    }
+    if !target_parts.is_empty() {
+        lines.push(format!("Target: {}", target_parts.join(" · ")));
+    }
+    lines.push(format!("Anchor: {}", format_team_anchor(cap)));
+    if let Some(pick) = &cap.three_d_pick {
+        lines.push(format!(
+            "3D Normal: ({:.3}, {:.3}, {:.3})",
+            pick.normal_dir[0], pick.normal_dir[1], pick.normal_dir[2]
+        ));
+    }
+    let body = cap.team_note_body.trim();
+    if !body.is_empty() {
+        lines.push(body.to_owned());
+    }
+    lines.join("\n")
+}
+
+/// Attempt to submit (or retry) the captured Team Note through `review_pins_ui`.
+/// Keeps `cap` intact in `Pending` on enqueue or `Failed` on local refusal.
+fn submit_captured_team_note(cap: &mut CapturedSpot) {
+    cap.validation_error = None;
+    if cap.board_slug.is_none() || cap.revision_sha.is_none() {
+        cap.submission = TeamNoteSubmissionState::Failed {
+            submission_id: 0,
+            error: "Sync this board to Sparksmith Hub before saving a persistent Team Note.".into(),
+        };
+        return;
+    }
+    match build_team_note_from_capture(cap) {
+        Ok(req) => match review_pins_ui::enqueue_team_note(cap.project.clone(), &req) {
+            Ok(submission_id) => {
+                cap.submission = TeamNoteSubmissionState::Pending {
+                    submission_id,
+                    target_board: req.board.clone(),
+                    target_revision: req.revision_sha,
+                };
+            }
+            Err(why) => {
+                cap.submission = TeamNoteSubmissionState::Failed {
+                    submission_id: 0,
+                    error: why,
+                };
+            }
+        },
+        Err(why) => {
+            cap.validation_error = Some(why);
+        }
+    }
 }
 
 /// Compact toolbar toggle button for the Spot Tool (`Shift+C`).
@@ -740,7 +954,6 @@ pub fn show_popover(ctx: &egui::Context) {
 
     let mut close_popover = false;
     let mut emitted_action: Option<SpotAction> = None;
-    let mut saved_team_note = false;
 
     let title = format!("Spot · {}", cap.view.label());
     let closed = ui_kit::Window::new(Id::unique("spot-tool-popover"), "inspect", &title)
@@ -818,6 +1031,16 @@ pub fn show_popover(ctx: &egui::Context) {
                     let signed_in = review_pins_ui::can_submit_team_notes();
                     let anchor_text = format_team_anchor(&cap);
                     kit::note(ui, &anchor_text);
+                    if let (Some(board), Some(rev)) = (&cap.board_slug, cap.revision_sha) {
+                        let hex = rev.to_string();
+                        let short = hex.get(..8).unwrap_or(&hex);
+                        kit::note(ui, &format!("Target: board {} · rev {short}", board.as_str()));
+                    } else {
+                        kit::note(
+                            ui,
+                            "Sync this board to Hub to bind persistent Team Notes to a board & revision.",
+                        );
+                    }
                     if !signed_in {
                         kit::note(
                             ui,
@@ -825,38 +1048,50 @@ pub fn show_popover(ctx: &egui::Context) {
                         );
                     }
                     ui.add_space(t.space_4);
-                    let invalid = cap.validation_error.is_some();
-                    chat_cards::text_input(
-                        ui,
-                        Id::unique("spot-tool-team-note"),
-                        &mut cap.team_note_body,
-                        true,
-                        1000,
-                        invalid,
+                    let is_pending = matches!(
+                        cap.submission,
+                        TeamNoteSubmissionState::Pending { .. }
                     );
+                    let failed_error = match &cap.submission {
+                        TeamNoteSubmissionState::Failed { error, .. } => Some(error.clone()),
+                        _ => None,
+                    };
+                    let invalid = cap.validation_error.is_some() || failed_error.is_some();
+                    ui.add_enabled_ui(!is_pending, |ui| {
+                        chat_cards::text_input(
+                            ui,
+                            Id::unique("spot-tool-team-note"),
+                            &mut cap.team_note_body,
+                            true,
+                            1000,
+                            invalid,
+                        );
+                    });
+                    if is_pending {
+                        kit::note(ui, "Pending · Sending Team Note to Sparksmith Hub…");
+                    }
                     if let Some(err) = cap.validation_error.as_deref() {
+                        kit::refusal(ui, err);
+                    } else if let Some(err) = failed_error.as_deref() {
                         kit::refusal(ui, err);
                     }
                     ui.add_space(t.space_8);
                     ui.horizontal(|ui| {
-                        let can_save = !cap.team_note_body.trim().is_empty();
-                        if kit::primary(ui, "Save team note", can_save).clicked() {
-                            match build_team_note_from_capture(&cap) {
-                                Ok(req) => {
-                                    let queued_live = review_pins_ui::enqueue_team_note(&req);
-                                    let msg = if queued_live {
-                                        "Team note saved to Hub review layer.".to_owned()
-                                    } else {
-                                        "Team note drafted (sign in to Hub to sync).".to_owned()
-                                    };
-                                    emitted_action = Some(SpotAction::Toast(msg));
-                                    saved_team_note = true;
-                                    close_popover = true;
-                                }
-                                Err(why) => {
-                                    cap.validation_error = Some(why);
-                                }
+                        let has_body = !cap.team_note_body.trim().is_empty();
+                        if is_pending {
+                            let _ = kit::primary(ui, "Sending…", false);
+                        } else if failed_error.is_some() {
+                            if kit::primary(ui, "Retry", has_body).clicked() {
+                                submit_captured_team_note(&mut cap);
                             }
+                        } else if kit::primary(ui, "Save team note", has_body).clicked() {
+                            submit_captured_team_note(&mut cap);
+                        }
+                        if ui_kit::button(ui, "Copy", Button::Normal).clicked() {
+                            let text = format_copyable_team_note(&cap);
+                            ui.ctx().copy_text(text);
+                            emitted_action =
+                                Some(SpotAction::Toast("Copied Team Note draft.".to_owned()));
                         }
                     });
                 }
@@ -866,8 +1101,7 @@ pub fn show_popover(ctx: &egui::Context) {
     with_state_mut(|guard| {
         guard.mode = mode;
         if let Some(action) = emitted_action {
-            let should_clear = matches!(action, SpotAction::AttachToChat { send_now: true, .. })
-                || saved_team_note;
+            let should_clear = matches!(action, SpotAction::AttachToChat { send_now: true, .. });
             if matches!(action, SpotAction::AttachToChat { .. }) {
                 guard.next_snapshot_id = guard.next_snapshot_id.saturating_add(1).max(1);
             }
@@ -1088,6 +1322,173 @@ mod tests {
         assert_eq!(req.local_pos_mm, Some([14.2, 5.5, 1.6]));
         assert_eq!(req.normal_dir, Some([0.0, 0.0, 1.0]));
 
+        reset_for_tests();
+        Ok(())
+    }
+
+    #[test]
+    fn team_note_preserves_3d_anchor_and_draft_across_rejection_network_drop_and_board_switch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_assist::hub_review::WorkspaceRole;
+        use sparksmith_hub_contract::publish::{EntryName, PublisherSlug};
+
+        reset_for_tests();
+        review_pins_ui::clear_canvas_pins();
+
+        let project = ProjectRef {
+            publisher: PublisherSlug::parse("acme").ok_or("pub")?,
+            project: EntryName::parse("drone").ok_or("proj")?,
+        };
+        let sensor_slug = BoardSlug::parse("sensor").ok_or("sensor")?;
+        let main_slug = BoardSlug::main();
+        let sensor_rev =
+            ContentHash::parse("1111111111111111111111111111111111111111111111111111111111111111")
+                .ok_or("sensor rev")?;
+        let main_rev =
+            ContentHash::parse("2222222222222222222222222222222222222222222222222222222222222222")
+                .ok_or("main rev")?;
+
+        let pick = ThreeDSpatialPick {
+            node_key: "pcb__sensor".into(),
+            local_pos_mm: [18.5, -3.25, 1.6],
+            normal_dir: [0.0, 0.0, 1.0],
+        };
+        let hits = SpatialHits::empty(
+            SpatialView::ThreeD,
+            SpatialQuery::Point(PointNm::from_mm_f64_rounded([18.5, -3.25])?),
+        );
+
+        // 1. Capture while active board is `sensor`, signed in as Viewer (rejected).
+        review_pins_ui::sync_canvas_pins(true, WorkspaceRole::Viewer, &[], None);
+        review_pins_ui::set_active_review_target(
+            Some(project.clone()),
+            Some(sensor_slug.clone()),
+            Some(sensor_rev),
+        );
+        open_with_3d_pick(pick.clone(), hits, pos2(300.0, 220.0), None, None);
+        with_state_mut(|g| {
+            g.mode = SpotMode::TeamNote;
+            if let Some(cap) = g.captured.as_mut() {
+                cap.team_note_body = "Keep-out interference with enclosure rib".into();
+                submit_captured_team_note(cap);
+            }
+        });
+
+        // Rejected request MUST keep popover open, draft intact, 3D anchor intact, and emit NO "saved" toast!
+        assert!(has_popover(), "popover must stay open after refusal");
+        assert!(
+            drain_actions().is_empty(),
+            "refused enqueue must NOT emit a saved toast"
+        );
+        with_state(|g| -> Result<(), Box<dyn std::error::Error>> {
+            let cap = g.captured.as_ref().ok_or("captured lost on refusal")?;
+            assert_eq!(
+                cap.team_note_body,
+                "Keep-out interference with enclosure rib"
+            );
+            assert_eq!(cap.three_d_pick.as_ref(), Some(&pick));
+            assert!(matches!(
+                cap.submission,
+                TeamNoteSubmissionState::Failed { .. }
+            ));
+            let copied = format_copyable_team_note(cap);
+            assert!(copied.contains("board sensor"));
+            assert!(copied.contains("pcb__sensor"));
+            assert!(copied.contains("Keep-out interference with enclosure rib"));
+            Ok(())
+        })?;
+
+        // 2. Grant Reviewer permission and Retry -> enters Pending (still NOT cleared, NO "saved" toast!).
+        review_pins_ui::sync_canvas_pins(true, WorkspaceRole::Reviewer, &[], None);
+        review_pins_ui::set_active_review_target(
+            Some(project.clone()),
+            Some(sensor_slug.clone()),
+            Some(sensor_rev),
+        );
+        with_state_mut(|g| {
+            if let Some(cap) = g.captured.as_mut() {
+                submit_captured_team_note(cap);
+            }
+        });
+        assert!(has_popover(), "popover must remain open while Pending");
+        assert!(
+            drain_actions().is_empty(),
+            "Pending enqueue must NOT claim success prematurely"
+        );
+        let queued = review_pins_ui::drain_canvas_actions();
+        assert_eq!(queued.len(), 1);
+        let first_sub_id = match &queued[0] {
+            review_pins_ui::ReviewAction::CreateNote {
+                submission_id,
+                project: queued_proj,
+                request,
+            } => {
+                assert_eq!(queued_proj.as_ref(), Some(&project));
+                assert_eq!(request.board.as_ref(), Some(&sensor_slug));
+                assert_eq!(request.revision_sha, Some(sensor_rev));
+                assert_eq!(request.node_key.as_deref(), Some("pcb__sensor"));
+                assert_eq!(request.local_pos_mm, Some([18.5, -3.25, 1.6]));
+                assert_eq!(request.normal_dir, Some([0.0, 0.0, 1.0]));
+                assert_eq!(request.body, "Keep-out interference with enclosure rib");
+                *submission_id
+            }
+            other => return Err(format!("expected CreateNote, got {other:?}").into()),
+        };
+
+        // 3. Simulate network drop while user switches active board to `main`!
+        review_pins_ui::set_active_review_target(
+            Some(project.clone()),
+            Some(main_slug.clone()),
+            Some(main_rev),
+        );
+        assert!(fail_team_note_submission(
+            first_sub_id,
+            "Network dropped: connection reset".into()
+        ));
+        assert!(has_popover(), "network drop must keep draft & anchor open");
+
+        // 4. Retry after board switch -> MUST STILL target original `sensor` + `sensor_rev` + full 3D anchor!
+        with_state_mut(|g| {
+            if let Some(cap) = g.captured.as_mut() {
+                submit_captured_team_note(cap);
+            }
+        });
+        let retried = review_pins_ui::drain_canvas_actions();
+        assert_eq!(retried.len(), 1);
+        let retry_sub_id = match &retried[0] {
+            review_pins_ui::ReviewAction::CreateNote {
+                submission_id,
+                request,
+                ..
+            } => {
+                assert_eq!(request.board.as_ref(), Some(&sensor_slug));
+                assert_eq!(request.revision_sha, Some(sensor_rev));
+                assert_eq!(request.node_key.as_deref(), Some("pcb__sensor"));
+                assert_eq!(request.local_pos_mm, Some([18.5, -3.25, 1.6]));
+                assert_eq!(request.normal_dir, Some([0.0, 0.0, 1.0]));
+                *submission_id
+            }
+            other => return Err(format!("expected retried CreateNote, got {other:?}").into()),
+        };
+
+        // Wrong-board acknowledgement is rejected; exact original target clears cleanly and emits toast!
+        assert!(!acknowledge_team_note_submission(
+            retry_sub_id,
+            Some(&main_slug),
+            Some(main_rev)
+        ));
+        assert!(has_popover());
+        assert!(acknowledge_team_note_submission(
+            retry_sub_id,
+            Some(&sensor_slug),
+            Some(sensor_rev)
+        ));
+        assert!(!has_popover());
+        let toasts = drain_actions();
+        assert_eq!(toasts.len(), 1);
+        assert!(matches!(&toasts[0], SpotAction::Toast(msg) if msg.contains("saved")));
+
+        review_pins_ui::clear_canvas_pins();
         reset_for_tests();
         Ok(())
     }

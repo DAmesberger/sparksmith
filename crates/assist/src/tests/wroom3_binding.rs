@@ -69,18 +69,88 @@ struct Built {
     plan: Value,
 }
 
+fn mm_to_nm(v: &Value) -> i64 {
+    (v.as_f64().unwrap_or(0.0) * 1e6).round() as i64
+}
+
+fn fixture_module_params(v: &Value) -> Value {
+    let rows = v["rows"].as_array().cloned().unwrap_or_default();
+    let singles = v["singles"].as_array().cloned().unwrap_or_default();
+    let list = |items: &[Value], f: &dyn Fn(&Value) -> Value| -> Value {
+        Value::Array(items.iter().map(f).collect())
+    };
+    let mut p = json!({
+        "width": mm_to_nm(&v["width"]),
+        "length": mm_to_nm(&v["length"]),
+        "height": mm_to_nm(&v["height"]),
+        "board_thickness": mm_to_nm(&v["pcb_thickness"]),
+        "antenna_length": mm_to_nm(&v["antenna_length"]),
+        "can_width": mm_to_nm(&v["can_size"][0]),
+        "can_length": mm_to_nm(&v["can_size"][1]),
+        "can_x": mm_to_nm(&v["can_centre"][0]),
+        "can_y": mm_to_nm(&v["can_centre"][1]),
+        "pitch": mm_to_nm(&v["pitch"]),
+        "pad_length": mm_to_nm(&v["pad_size"][0]),
+        "pad_width": mm_to_nm(&v["pad_size"][1]),
+        "castellation": mm_to_nm(&v["castellation"]),
+        "land_width": mm_to_nm(&v["land_width"]),
+        "land_outer": mm_to_nm(&v["land_extend"][0]),
+        "land_inner": mm_to_nm(&v["land_extend"][1]),
+        "row_sides": list(&rows, &|r| r["side"].clone()),
+        "row_counts": list(&rows, &|r| r["count"].clone()),
+        "row_x": list(&rows, &|r| json!(mm_to_nm(&r["first"][0]))),
+        "row_y": list(&rows, &|r| json!(mm_to_nm(&r["first"][1]))),
+        "ground": v["ground"].is_object(),
+        "single_numbers": list(&singles, &|s| s["number"].clone()),
+        "single_x": list(&singles, &|s| json!(mm_to_nm(&s["centre"][0]))),
+        "single_y": list(&singles, &|s| json!(mm_to_nm(&s["centre"][1]))),
+        "single_length": list(&singles, &|s| json!(mm_to_nm(&s["size"][0]))),
+        "single_width": list(&singles, &|s| json!(mm_to_nm(&s["size"][1]))),
+        "keepout": v["keepout"].is_object(),
+    });
+    let ground = &v["ground"];
+    if ground.is_object() {
+        let turn = (ground["rotation_deg"].as_f64().unwrap_or(0.0) * 1000.0).round() as i64;
+        for (key, value) in [
+            ("ground_rows", ground["rows"].clone()),
+            ("ground_columns", ground["cols"].clone()),
+            ("ground_pitch_x", json!(mm_to_nm(&ground["pitch"][0]))),
+            ("ground_pitch_y", json!(mm_to_nm(&ground["pitch"][1]))),
+            ("ground_size_x", json!(mm_to_nm(&ground["size"][0]))),
+            ("ground_size_y", json!(mm_to_nm(&ground["size"][1]))),
+            ("ground_x", json!(mm_to_nm(&ground["centre"][0]))),
+            ("ground_y", json!(mm_to_nm(&ground["centre"][1]))),
+            ("ground_rotation", json!(turn)),
+            ("ground_number", ground["number"].clone()),
+        ] {
+            p[key] = value;
+        }
+    }
+    if v["keepout"].is_object() {
+        let beyond = &v["keepout"]["beyond"];
+        p["keepout_left"] = json!(mm_to_nm(&beyond[0]));
+        p["keepout_right"] = json!(mm_to_nm(&beyond[1]));
+        p["keepout_top"] = json!(mm_to_nm(&beyond[2]));
+    }
+    p
+}
+
 /// Imports `document` and builds the module package with `terminals`
-/// (`None`: the request's default), with the recorded tool calls as a
-/// replay runs them (through the verbs).
+/// (`None`: the request's default) through the current surface verbs.
 fn build(document: &Value, terminals: Option<&str>) -> Fallible<Built> {
     let mut session = profiled_session();
     let preview =
         json!({"target": {"target": "new", "name": "ESP32-S31-WROOM-3"}, "document": document});
-    let plan = legacy_call(&mut session, "library_pinout_preview", &preview)?;
-    legacy_call(
+    let plan = verb(
         &mut session,
-        "library_pinout_apply",
-        &json!({"base": plan["base"]}),
+        "query",
+        query("assist.pinout_preview", preview),
+    )?;
+    let rev = session.engine().revision();
+    verb(
+        &mut session,
+        "apply",
+        apply(rev, "assist.pinout_apply", json!({"base": plan["base"]})),
     )?;
     let package = session
         .engine()
@@ -90,12 +160,40 @@ fn build(document: &Value, terminals: Option<&str>) -> Fallible<Built> {
         .find(|d| matches!(d.definition, Definition::Package(_)))
         .map(|d| json!(d.id))
         .ok_or("a package draft")?;
-    let mut request = reference_input("library_package_from_template")?;
-    request["request"]["draft"] = package;
-    if let Some(strategy) = terminals {
-        request["request"]["terminals"] = json!(strategy);
+    let request = reference_input("library_package_from_template")?;
+    let req = &request["request"];
+    session.ensure_generators();
+    let rev = session.engine().revision();
+    let params = serde_json::from_value(fixture_module_params(&req["values"]))?;
+    let generate = session.generate_request(
+        sparksmith_automation::session::generators::GeneratePartParams {
+            generator: Some("module".into()),
+            module: None,
+            scope: sparksmith_core::library::generated::GeneratorScope::Package,
+            preset: None,
+            params,
+            name: None,
+            replaces: None,
+            expected_revision: rev,
+        },
+    )?;
+    let mut pkg_params = json!({"draft": package, "generate": generate});
+    if req["replace"] == true {
+        pkg_params["replace"] = json!(true);
     }
-    let outcome = legacy_call(&mut session, "library_package_from_template", &request)?;
+    if req["renumber"].is_array() {
+        pkg_params["renumber"] = req["renumber"].clone();
+    }
+    if let Some(strategy) = terminals {
+        pkg_params["terminals"] = json!(strategy);
+    } else if !req["terminals"].is_null() {
+        pkg_params["terminals"] = req["terminals"].clone();
+    }
+    let outcome = verb(
+        &mut session,
+        "apply",
+        apply(rev, "library.package_from_generator", pkg_params),
+    )?;
     Ok(Built {
         session,
         plan: outcome["outcomes"][0]["plan"].clone(),

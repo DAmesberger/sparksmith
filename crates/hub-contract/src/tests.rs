@@ -547,37 +547,50 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
 
     assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
 
-    // PlanLimits stays backward-compatible with 1.6 JSON (new fields default to 0).
-    let legacy_limits: PlanLimits = serde_json::from_str(
-        r#"{"private_parts":25,"private_projects":1,"link":false,"storage_bytes":1,"revision_bytes":1,"gate_per_day":20}"#,
-    )?;
-    assert_eq!(
-        (
-            legacy_limits.collab_rooms,
-            legacy_limits.collab_editors,
-            legacy_limits.collab_guest_links,
-            legacy_limits.nl_search_per_month,
-        ),
-        (0, 0, 0, 0)
-    );
+    // Current PlanLimits, AiSearchInfo, and ShardEntry round-trip cleanly.
+    let current_limits = PlanLimits {
+        private_parts: Some(25),
+        private_projects: Some(1),
+        link: false,
+        storage_bytes: 1,
+        revision_bytes: 1,
+        gate_per_day: 20,
+        collab_rooms: 2,
+        collab_editors: 4,
+        collab_guest_links: 2,
+        nl_search_per_month: 50,
+    };
+    let limits_back: PlanLimits = serde_json::from_slice(&serde_json::to_vec(&current_limits)?)?;
+    assert_eq!(limits_back, current_limits);
 
-    // AiSearchInfo stays Copy and backward-compatible with 1.4 JSON.
     fn assert_copy<T: Copy>() {}
     assert_copy::<AiSearchInfo>();
-    let legacy_ai_search: AiSearchInfo = serde_json::from_str(r#"{"few_results":1}"#)?;
-    assert!(!legacy_ai_search.semantic);
-    assert_eq!(legacy_ai_search.included_per_month, None);
-    assert_eq!(legacy_ai_search.included_remaining, None);
+    let current_ai_search = AiSearchInfo {
+        few_results: 3,
+        semantic: true,
+        included_per_month: Some(100),
+        included_remaining: Some(85),
+    };
+    let ai_search_back: AiSearchInfo =
+        serde_json::from_slice(&serde_json::to_vec(&current_ai_search)?)?;
+    assert_eq!(ai_search_back, current_ai_search);
 
-    // ShardEntry stays backward-compatible with 1.6 JSON and round-trips new fields.
-    let legacy_entry: ShardEntry = serde_json::from_str(
-        r#"{"lineage":"0000000000000000000000000000a008","id":"maker/ex-r0603","review":"reviewed"}"#,
-    )?;
-    assert_eq!(legacy_entry.category, None);
-    assert!(legacy_entry.aliases.is_empty());
-    let mut rich_entry = legacy_entry;
-    rich_entry.category = Some("resistors".into());
-    rich_entry.aliases = vec!["10k".into(), "0603-10k".into()];
+    let rich_entry = ShardEntry {
+        lineage: crate::ids::SourceLineageId::parse("0000000000000000000000000000a008")
+            .ok_or("lineage")?,
+        id: "maker/ex-r0603".into(),
+        review: "reviewed".into(),
+        glb: None,
+        category: Some("resistors".into()),
+        aliases: vec!["10k".into(), "0603-10k".into()],
+        canonical_slug: None,
+        part_class: None,
+        aml: Vec::new(),
+        completeness: None,
+        key_map: std::collections::BTreeMap::new(),
+        reference_blocks: Vec::new(),
+        advisory: None,
+    };
     let rich_back: ShardEntry = serde_json::from_slice(&serde_json::to_vec(&rich_entry)?)?;
     assert_eq!(rich_back, rich_entry);
 
@@ -1017,26 +1030,29 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
 
     let mut upload: ProjectUpload = serde_json::from_slice(vectors::PROJECT_UPLOAD)?;
     assert_eq!(upload.eco, None);
-    assert_eq!(upload.e2ee, None);
+    assert_eq!(upload.e2ee_assets, None);
     upload.eco = Some(Box::new(eco.clone()));
-    upload.e2ee = Some(Box::new(env.clone()));
+    upload.e2ee_assets = Some(Box::new(crate::e2ee::E2eeRevisionEnvelopes {
+        project: env.clone(),
+        top: None,
+        bottom: None,
+        model: None,
+        bom: None,
+    }));
+    assert!(upload.is_e2ee());
+    assert_eq!(upload.project_e2ee(), Some(&env));
     assert!(upload.decode().is_ok());
     let rev_info: RevisionInfo = serde_json::from_str(
         r#"{"sha256":"24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93","bytes":43,"uploaded_at":1765200000}"#,
     )?;
     assert_eq!(rev_info.eco, None);
-    assert_eq!(rev_info.e2ee, None);
+    assert_eq!(rev_info.e2ee_assets, None);
+    assert!(!rev_info.is_e2ee());
 
-    // 5. Canonical `/p/{slug}` parts metadata on ShardEntry & PartRow (1.8 backward compat).
+    // 5. Canonical `/p/{slug}` parts metadata on ShardEntry & PartRow.
     let mut shard_entry: ShardEntry = serde_json::from_str(
         r#"{"lineage":"0000000000000000000000000000a008","id":"maker/ex-r0603","review":"reviewed"}"#,
     )?;
-    assert_eq!(shard_entry.canonical_slug, None);
-    assert_eq!(shard_entry.part_class, None);
-    assert!(shard_entry.aml.is_empty());
-    assert_eq!(shard_entry.completeness, None);
-    assert!(shard_entry.key_map.is_empty());
-
     shard_entry.canonical_slug = Some("r-0402-10k-1pct".into());
     shard_entry.part_class = Some(PartClass::StandardCommodity);
     shard_entry.aml = vec![AmlEntry {
@@ -1064,13 +1080,12 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
 
     let part_list: crate::publish::PartList = serde_json::from_slice(vectors::PART_LIST)?;
     let mut part_row: PartRow = part_list.rows[0].clone();
-    assert_eq!(part_row.canonical_slug, None);
     part_row.canonical_slug = Some("stm32h743vit6".into());
     part_row.part_class = Some(PartClass::SpecificMpn);
     let part_row_back: PartRow = serde_json::from_slice(&serde_json::to_vec(&part_row)?)?;
     assert_eq!(part_row_back, part_row);
 
-    // 6. AI category/phase ledger spend (exact `month_neur` wire shape + 1.8 backward compat).
+    // 6. AI category/phase ledger spend (exact `month_neur` wire shape).
     let mut account_ai: AccountAi = serde_json::from_slice(vectors::ACCOUNT_AI)?;
     assert!(account_ai.by_category.is_empty());
     assert!(account_ai.recent.iter().all(|r| r.phase.is_none()));
@@ -1297,13 +1312,7 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
     };
     assert!(matches!(empty_adv.check(), Err(Error::Invalid(_))));
 
-    // 3. ShardEntry & PartRow backward compatibility + round-trip of reference_blocks & advisory.
-    let legacy_entry: ShardEntry = serde_json::from_str(
-        r#"{"lineage":"0000000000000000000000000000a008","id":"maker/ap63203","review":"reviewed"}"#,
-    )?;
-    assert!(legacy_entry.reference_blocks.is_empty());
-    assert_eq!(legacy_entry.advisory, None);
-
+    // 3. ShardEntry & PartRow round-trip of reference_blocks & advisory.
     let block_ref = EntryRef {
         id: EntryId::parse("sparksmith/ap63203-buck-layout-ref").ok_or("block id")?,
         version: EntryVersion {
@@ -1312,18 +1321,28 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
             patch: 0,
         },
     };
-    let mut rich_entry = legacy_entry;
-    rich_entry.reference_blocks = vec![block_ref.clone()];
-    rich_entry.advisory = Some(adv.clone());
+    let rich_entry = ShardEntry {
+        lineage: crate::ids::SourceLineageId::parse("0000000000000000000000000000a008")
+            .ok_or("lineage")?,
+        id: "maker/ap63203".into(),
+        review: "reviewed".into(),
+        glb: None,
+        category: Some("power".into()),
+        aliases: Vec::new(),
+        canonical_slug: None,
+        part_class: None,
+        aml: Vec::new(),
+        completeness: None,
+        key_map: std::collections::BTreeMap::new(),
+        reference_blocks: vec![block_ref.clone()],
+        advisory: Some(adv.clone()),
+    };
     let rich_back: ShardEntry = serde_json::from_slice(&serde_json::to_vec(&rich_entry)?)?;
     assert_eq!(rich_back, rich_entry);
 
-    let legacy_row: PartRow = serde_json::from_str(
+    let mut rich_row: PartRow = serde_json::from_str(
         r#"{"id":"maker/ap63203","version":"1.0.0","digest":"24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93","title":"AP63203","visibility":"public","gate":"passed","submitted_at":1700000000}"#,
     )?;
-    assert!(legacy_row.reference_blocks.is_empty());
-    assert_eq!(legacy_row.advisory, None);
-    let mut rich_row = legacy_row;
     rich_row.reference_blocks = vec![block_ref];
     rich_row.advisory = Some(adv);
     let rich_row_back: PartRow = serde_json::from_slice(&serde_json::to_vec(&rich_row)?)?;
@@ -1387,17 +1406,31 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
         list
     );
 
-    // 5. AccountAiPreferences backward compatibility + plan_locked_sovereign / allowed_modes.
-    let legacy_prefs: AccountAiPreferences = serde_json::from_str(r#"{"ai_mode":"eu-hybrid"}"#)?;
-    assert!(!legacy_prefs.plan_locked_sovereign);
-    assert!(legacy_prefs.allowed_modes.is_empty());
-    assert!(legacy_prefs.is_mode_allowed(AiPrivacyMode::EuSovereign));
-    assert!(legacy_prefs.is_mode_allowed(AiPrivacyMode::EuHybrid));
-    assert!(legacy_prefs.is_mode_allowed(AiPrivacyMode::Frontier));
+    // 5. AccountAiPreferences explicit policy semantics (clean break: missing or empty allowed_modes fails closed).
+    assert!(
+        serde_json::from_str::<AccountAiPreferences>(r#"{"ai_mode":"eu-hybrid"}"#).is_err(),
+        "missing allowed_modes must be rejected"
+    );
+    let empty_modes_prefs: AccountAiPreferences =
+        serde_json::from_str(r#"{"ai_mode":"eu-hybrid","allowed_modes":[]}"#)?;
+    assert!(!empty_modes_prefs.is_mode_allowed(AiPrivacyMode::EuSovereign));
+    assert!(!empty_modes_prefs.is_mode_allowed(AiPrivacyMode::EuHybrid));
+    assert!(!empty_modes_prefs.is_mode_allowed(AiPrivacyMode::Frontier));
+    assert!(matches!(empty_modes_prefs.check(), Err(Error::Invalid(_))));
+
+    let explicit_all: AccountAiPreferences = serde_json::from_str(
+        r#"{"ai_mode":"eu-hybrid","allowed_modes":["eu-sovereign","eu-hybrid","frontier"]}"#,
+    )?;
+    explicit_all.check()?;
+    assert!(!explicit_all.plan_locked_sovereign);
+    assert!(explicit_all.is_mode_allowed(AiPrivacyMode::EuSovereign));
+    assert!(explicit_all.is_mode_allowed(AiPrivacyMode::EuHybrid));
+    assert!(explicit_all.is_mode_allowed(AiPrivacyMode::Frontier));
 
     let locked_prefs: AccountAiPreferences = serde_json::from_str(
         r#"{"ai_mode":"eu-sovereign","plan_locked_sovereign":true,"allowed_modes":["eu-sovereign"]}"#,
     )?;
+    locked_prefs.check()?;
     assert!(locked_prefs.plan_locked_sovereign);
     assert!(locked_prefs.is_mode_allowed(AiPrivacyMode::EuSovereign));
     assert!(!locked_prefs.is_mode_allowed(AiPrivacyMode::EuHybrid));
@@ -1639,8 +1672,8 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
 
     assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
 
-    // 1. BoardSlug validation & default `"main"`.
-    assert_eq!(BoardSlug::default().as_str(), DEFAULT_BOARD_SLUG);
+    // 1. BoardSlug validation (explicit only, no Default impl).
+    assert_eq!(BoardSlug::main().as_str(), DEFAULT_BOARD_SLUG);
     assert_eq!(BoardSlug::main().as_str(), "main");
     for good in ["main", "a", "esc-4in1", "power-rail-2"] {
         assert!(BoardSlug::parse(good).is_some(), "{good}");
@@ -1693,6 +1726,8 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
                 revision_sha256: hash,
                 substrate: BoardSubstrateKind::RigidFlex,
                 transform_mm_deg: [0.0; 6],
+                quantity_per_unit: Some(2),
+                role: Some("Controller".into()),
             },
             mech_pin,
         ],
@@ -1765,11 +1800,22 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
     update_proj.check()?;
     let upsert_board = UpsertBoardRequest {
         title: "4-in-1 ESC".into(),
-        role: "Motor ESC".into(),
+        role: Some("Motor ESC".into()),
         substrate: BoardSubstrateKind::Rigid,
-        quantity_per_unit: 1,
+        quantity_per_unit: Some(1),
     };
     upsert_board.check()?;
+    // Omitted role & quantity_per_unit stay None so sync upserts preserve Hub metadata.
+    let minimal_upsert = UpsertBoardRequest {
+        title: "4-in-1 ESC".into(),
+        role: None,
+        substrate: BoardSubstrateKind::Rigid,
+        quantity_per_unit: None,
+    };
+    minimal_upsert.check()?;
+    let mut zero_qty_upsert = minimal_upsert;
+    zero_qty_upsert.quantity_per_unit = Some(0);
+    assert!(matches!(zero_qty_upsert.check(), Err(Error::Invalid(_))));
     let board_reply = BoardReply {
         board: BoardSummary {
             board: board.clone(),
@@ -2354,11 +2400,19 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
     dup_compat.compatible_fab_providers = vec![FabProviderId::Aisler, FabProviderId::Aisler];
     assert!(matches!(dup_compat.check(), Err(Error::Invalid(_))));
 
+    let e2ee_assets = crate::e2ee::E2eeRevisionEnvelopes {
+        project: e2ee_env.clone(),
+        top: None,
+        bottom: None,
+        model: None,
+        bom: None,
+    };
+
     // E2EE + compatible_fab_providers (even without fab_zip) MUST be refused!
     let mut e2ee_compat_only = upload.clone();
     e2ee_compat_only.fab_zip = None;
     e2ee_compat_only.public_fab_zip_sha256 = None;
-    e2ee_compat_only.e2ee = Some(Box::new(e2ee_env.clone()));
+    e2ee_compat_only.e2ee_assets = Some(Box::new(e2ee_assets.clone()));
     assert!(matches!(e2ee_compat_only.check(), Err(Error::Invalid(_))));
 
     // Mismatched hash rejected.
@@ -2378,13 +2432,13 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
 
     // E2EE + fab_zip or public_fab_zip_sha256 MUST be refused!
     let mut e2ee_with_zip = upload.clone();
-    e2ee_with_zip.e2ee = Some(Box::new(e2ee_env.clone()));
+    e2ee_with_zip.e2ee_assets = Some(Box::new(e2ee_assets.clone()));
     assert!(matches!(e2ee_with_zip.check(), Err(Error::Invalid(_))));
     assert!(matches!(e2ee_with_zip.decode(), Err(Error::Invalid(_))));
 
     let mut e2ee_with_sha_only = upload.clone();
     e2ee_with_sha_only.fab_zip = None;
-    e2ee_with_sha_only.e2ee = Some(Box::new(e2ee_env.clone()));
+    e2ee_with_sha_only.e2ee_assets = Some(Box::new(e2ee_assets.clone()));
     assert!(matches!(e2ee_with_sha_only.check(), Err(Error::Invalid(_))));
 
     // Private / Link visibility + fab_zip or public_fab_zip_sha256 MUST be refused!
@@ -2401,12 +2455,11 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
         bytes: 128,
         uploaded_at: 1_765_200_000,
         eco: None,
-        e2ee: None,
         e2ee_assets: None,
         public_fab_zip_sha256: Some(zip_sha),
     };
     rev_info.check()?;
-    rev_info.e2ee = Some(Box::new(e2ee_env));
+    rev_info.e2ee_assets = Some(Box::new(e2ee_assets));
     assert!(matches!(rev_info.check(), Err(Error::Invalid(_))));
 
     // SharePage check accepts public fab metadata and refuses E2EE + fab metadata or evil URLs.
@@ -2453,10 +2506,9 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
 fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
     use crate::collab::{COLLAB_WS_TOKEN_HEADER, CollabWsFrame};
     use crate::e2ee::{
-        E2EE_ENVELOPE_HEADER, E2EE_ENVELOPE_VERSION, E2EE_REVISION_SCOPE, E2eeBlobAsset,
-        E2eeBlobKind, E2eeCipher, E2eeEnvelope, E2eeProjectInit, E2eeRevisionEnvelopes,
-        ProjectE2eePolicy, RecipientKind, WrappedDek, WrappedDekList, aad, revision_aad,
-        revision_aad_for_asset,
+        E2EE_ENVELOPE_HEADER, E2EE_REVISION_SCOPE, E2eeBlobAsset, E2eeBlobKind, E2eeProjectInit,
+        E2eeRevisionEnvelopes, ProjectE2eePolicy, RecipientKind, WrappedDek, WrappedDekList, aad,
+        revision_aad, revision_aad_for_asset,
     };
     use crate::hash::{base64_encode, bytes_hash};
     use crate::ids::BoardSlug;
@@ -2682,47 +2734,34 @@ fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
     }
     assert!(matches!(reused_nonce.check(), Err(Error::Invalid(_))));
 
-    // ProjectUpload with e2ee_assets + encrypted_bom_b64 decodes cleanly.
+    // ProjectUpload with canonical e2ee_assets + encrypted_bom_b64 decodes cleanly.
     let bom_ct = b"encrypted-bom-ciphertext-bytes";
     let mut e2ee_upload = minimal_upload.clone();
-    e2ee_upload.e2ee = Some(Box::new(envs.project.clone()));
     e2ee_upload.e2ee_assets = Some(Box::new(envs.clone()));
     e2ee_upload.encrypted_bom_b64 = Some(base64_encode(bom_ct));
     assert!(e2ee_upload.is_e2ee());
+    assert_eq!(e2ee_upload.project_e2ee(), Some(&envs.project));
     e2ee_upload.check()?;
     let decoded = e2ee_upload.decode()?;
     assert_eq!(decoded.encrypted_bom.as_deref(), Some(bom_ct.as_slice()));
-
-    // Mismatched top-level e2ee vs e2ee_assets.project rejected.
-    let mut mismatch_upload = e2ee_upload.clone();
-    mismatch_upload.e2ee = Some(Box::new(E2eeEnvelope {
-        version: E2EE_ENVELOPE_VERSION,
-        cipher: E2eeCipher::Aes256Gcm,
-        key_epoch: 1,
-        nonce_b64: "ZZZZZZZZZZZZZZZZ".into(),
-        blob_kind: E2eeBlobKind::Project,
-    }));
-    assert!(matches!(mismatch_upload.check(), Err(Error::Invalid(_))));
 
     // encrypted_bom_b64 without e2ee_assets.bom rejected.
     let mut bom_no_env = minimal_upload.clone();
     bom_no_env.encrypted_bom_b64 = Some(base64_encode(bom_ct));
     assert!(matches!(bom_no_env.check(), Err(Error::Invalid(_))));
 
-    // Public fab ZIP forbidden when e2ee_assets is set (even if legacy e2ee is None).
+    // Public fab ZIP forbidden when e2ee_assets is set.
     let mut assets_with_fab = e2ee_upload.clone();
-    assets_with_fab.e2ee = None;
     assets_with_fab.public_fab_zip_sha256 = Some(bytes_hash(b"zip"));
     assert!(matches!(assets_with_fab.check(), Err(Error::Invalid(_))));
 
-    // RevisionInfo & SharePage enforce e2ee_assets invariants.
+    // RevisionInfo & SharePage enforce canonical e2ee_assets invariants.
     let mut rev_info = RevisionInfo {
         sha256: bytes_hash(b"rev"),
         parent: None,
         bytes: 128,
         uploaded_at: 1_765_200_000,
         eco: None,
-        e2ee: Some(Box::new(envs.project.clone())),
         e2ee_assets: Some(Box::new(envs.clone())),
         public_fab_zip_sha256: None,
     };
@@ -2870,6 +2909,10 @@ fn contract_v1_15_collab_replay_and_board_scoped_review_state() -> Fallible {
     assert_eq!(codes::COLLAB_RESYNC_REQUIRED, "collab.resync_required");
     assert_eq!(codes::BOARD_AMBIGUOUS, "project.board_ambiguous");
     assert_eq!(codes::E2EE_COLLAB_UNSUPPORTED, "e2ee.collab_unsupported");
+    assert_eq!(
+        codes::E2EE_ASSEMBLY_UNSUPPORTED,
+        "e2ee.assembly_unsupported"
+    );
 
     let pref = ProjectRef {
         publisher: crate::publish::PublisherSlug::parse("acme").ok_or("pub")?,
@@ -2881,7 +2924,7 @@ fn contract_v1_15_collab_replay_and_board_scoped_review_state() -> Fallible {
     let empty_room = CollabJoinReply {
         room_id: "room-1".into(),
         project: pref.clone(),
-        board: Some(BoardSlug::main()),
+        board: BoardSlug::main(),
         role: CollabRole::Owner,
         base_revision: hash,
         seq: 0,
@@ -2895,6 +2938,20 @@ fn contract_v1_15_collab_replay_and_board_scoped_review_state() -> Fallible {
     };
     assert!(empty_room.can_replay_from(0));
     assert!(!empty_room.can_replay_from(1));
+
+    // Negative clean-break checks: omitting board, replay_from_seq, or journal_min_seq fails.
+    let missing_board = format!(
+        r#"{{"room_id":"r","project":{{"publisher":"acme","project":"sensor-pod"}},"role":"owner","base_revision":"{hash}","seq":0,"replay_from_seq":0,"journal_min_seq":0,"session_id":"s-1"}}"#
+    );
+    assert!(serde_json::from_str::<CollabJoinReply>(&missing_board).is_err());
+    let missing_replay = format!(
+        r#"{{"room_id":"r","project":{{"publisher":"acme","project":"sensor-pod"}},"board":"main","role":"owner","base_revision":"{hash}","seq":0,"journal_min_seq":0,"session_id":"s-1"}}"#
+    );
+    assert!(serde_json::from_str::<CollabJoinReply>(&missing_replay).is_err());
+    let missing_min_seq = format!(
+        r#"{{"room_id":"r","project":{{"publisher":"acme","project":"sensor-pod"}},"board":"main","role":"owner","base_revision":"{hash}","seq":0,"replay_from_seq":0,"session_id":"s-1"}}"#
+    );
+    assert!(serde_json::from_str::<CollabJoinReply>(&missing_min_seq).is_err());
 
     // Late join on room base_revision after 3 ops (untruncated journal: min == 1).
     let untruncated = CollabJoinReply {

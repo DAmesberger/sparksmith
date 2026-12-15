@@ -4,7 +4,7 @@
 //! conventions (`pcb__<id>`, `mech__<id>`, `ic__<id>`).
 use crate::e2ee::E2eeEnvelope;
 use crate::ids::{BoardSlug, ContentHash};
-use crate::limits::{MAX_ASSEMBLY_PINS, MAX_LABEL, MAX_LIST_ROWS, MAX_NAME};
+use crate::limits::{MAX_ASSEMBLY_PINS, MAX_BOARD_ROLE, MAX_LABEL, MAX_LIST_ROWS, MAX_NAME};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -125,6 +125,12 @@ pub enum AssemblyPin {
         substrate: BoardSubstrateKind,
         /// Rigid transform `[tx, ty, tz, rx, ry, rz]` in millimetres and degrees.
         transform_mm_deg: [f64; 6],
+        /// Optional pinned quantity per assembled unit (preserves historical release BOM).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quantity_per_unit: Option<u32>,
+        /// Optional pinned board role label (preserves historical release BOM).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
     },
     Mechanical {
         /// Member identifier matching glTF node `mech__<id>`.
@@ -167,10 +173,24 @@ impl AssemblyPin {
             Self::Pcb {
                 id,
                 transform_mm_deg,
+                quantity_per_unit,
+                role,
                 ..
             } => {
                 check_id(id)?;
                 check_transform(transform_mm_deg)?;
+                if matches!(quantity_per_unit, Some(0)) {
+                    return Err(Error::Invalid(
+                        "assembly pcb pin quantity_per_unit must be at least 1".into(),
+                    ));
+                }
+                if let Some(role) = role
+                    && role.chars().count() > MAX_BOARD_ROLE
+                {
+                    return Err(Error::TooLarge(format!(
+                        "assembly pcb pin role exceeds {MAX_BOARD_ROLE} characters"
+                    )));
+                }
             }
             Self::Mechanical {
                 id,

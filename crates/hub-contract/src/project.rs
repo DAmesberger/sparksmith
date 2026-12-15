@@ -84,16 +84,18 @@ impl BoardListReply {
     }
 }
 
-/// `PUT /v1/projects/{pub}/{proj}/boards/{board}` request (1.12).
+/// `PUT /v1/projects/{pub}/{proj}/boards/{board}` request (1.12; optional
+/// `role` / `quantity_per_unit` in 1.15 so sync upserts preserve existing Hub
+/// board metadata when omitted).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertBoardRequest {
     pub title: String,
-    #[serde(default)]
-    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     #[serde(default)]
     pub substrate: BoardSubstrateKind,
-    #[serde(default = "default_qty_one")]
-    pub quantity_per_unit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity_per_unit: Option<u32>,
 }
 
 impl UpsertBoardRequest {
@@ -106,12 +108,14 @@ impl UpsertBoardRequest {
                 "board title exceeds {MAX_TITLE} characters"
             )));
         }
-        if self.role.chars().count() > MAX_BOARD_ROLE {
+        if let Some(role) = &self.role
+            && role.chars().count() > MAX_BOARD_ROLE
+        {
             return Err(Error::TooLarge(format!(
                 "board role exceeds {MAX_BOARD_ROLE} characters"
             )));
         }
-        if self.quantity_per_unit == 0 {
+        if matches!(self.quantity_per_unit, Some(0)) {
             return Err(Error::Invalid(
                 "board quantity_per_unit must be at least 1".into(),
             ));
@@ -410,14 +414,8 @@ pub struct ProjectUpload {
     /// Structured hardware Engineering Change Order (ECO) metadata (1.9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eco: Option<Box<RevisionEco>>,
-    /// E2EE encryption header for `file` when this revision upload carries
-    /// ciphertext (1.9).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub e2ee: Option<Box<E2eeEnvelope>>,
-    /// Per-asset E2EE envelopes (`project`, `top`, `bottom`, `model`, `bom`)
-    /// when preview and BOM blobs are independently encrypted (1.14). When
-    /// both `e2ee` and `e2ee_assets` are present, `e2ee` must equal
-    /// `e2ee_assets.project`.
+    /// Canonical per-asset E2EE envelopes (`project`, `top`, `bottom`, `model`,
+    /// `bom`) required whenever this revision upload carries ciphertext (1.15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2ee_assets: Option<Box<E2eeRevisionEnvelopes>>,
     /// Optional AES-256-GCM encrypted BOM JSON ciphertext, standard padded
@@ -674,7 +672,12 @@ fn decode_base64_bounded(text: &str, max: usize, what: &str) -> Result<Vec<u8>> 
 impl ProjectUpload {
     /// Whether this revision upload carries end-to-end encrypted payloads.
     pub fn is_e2ee(&self) -> bool {
-        self.e2ee.is_some() || self.e2ee_assets.is_some()
+        self.e2ee_assets.is_some()
+    }
+
+    /// Canonical project-file E2EE envelope from `e2ee_assets`, if encrypted.
+    pub fn project_e2ee(&self) -> Option<&E2eeEnvelope> {
+        self.e2ee_assets.as_deref().map(|assets| &assets.project)
     }
 
     fn check_metadata(&self) -> Result<()> {
@@ -682,18 +685,8 @@ impl ProjectUpload {
         if let Some(eco) = &self.eco {
             eco.check()?;
         }
-        if let Some(e2ee) = &self.e2ee {
-            e2ee.check()?;
-        }
         if let Some(assets) = &self.e2ee_assets {
             assets.check()?;
-            if let Some(e2ee) = &self.e2ee
-                && e2ee.as_ref() != &assets.project
-            {
-                return Err(Error::Invalid(
-                    "e2ee envelope must match e2ee_assets.project".into(),
-                ));
-            }
         }
         if self.encrypted_bom_b64.is_some()
             && self
@@ -805,11 +798,8 @@ pub struct RevisionInfo {
     /// Optional structured hardware ECO metadata for this revision (1.9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eco: Option<Box<RevisionEco>>,
-    /// Optional E2EE envelope header when this revision is encrypted (1.9).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub e2ee: Option<Box<E2eeEnvelope>>,
-    /// Optional per-asset E2EE envelopes (`project`, `top`, `bottom`, `model`,
-    /// `bom`) for independently encrypted revision assets (1.14).
+    /// Canonical per-asset E2EE envelopes (`project`, `top`, `bottom`, `model`,
+    /// `bom`) for independently encrypted revision assets (1.15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2ee_assets: Option<Box<E2eeRevisionEnvelopes>>,
     /// Optional SHA-256 of the verified public fabrication ZIP (1.13, public
@@ -819,28 +809,26 @@ pub struct RevisionInfo {
 }
 
 impl RevisionInfo {
+    /// Whether this revision carries end-to-end encrypted payloads.
+    pub fn is_e2ee(&self) -> bool {
+        self.e2ee_assets.is_some()
+    }
+
+    /// Canonical project-file E2EE envelope from `e2ee_assets`, if encrypted.
+    pub fn project_e2ee(&self) -> Option<&E2eeEnvelope> {
+        self.e2ee_assets.as_deref().map(|assets| &assets.project)
+    }
+
     /// Validate optional ECO/E2EE metadata and enforce that
     /// `public_fab_zip_sha256` is never attached to an E2EE revision.
     pub fn check(&self) -> Result<()> {
         if let Some(eco) = &self.eco {
             eco.check()?;
         }
-        if let Some(e2ee) = &self.e2ee {
-            e2ee.check()?;
-        }
         if let Some(assets) = &self.e2ee_assets {
             assets.check()?;
-            if let Some(e2ee) = &self.e2ee
-                && e2ee.as_ref() != &assets.project
-            {
-                return Err(Error::Invalid(
-                    "e2ee envelope must match e2ee_assets.project".into(),
-                ));
-            }
         }
-        if (self.e2ee.is_some() || self.e2ee_assets.is_some())
-            && self.public_fab_zip_sha256.is_some()
-        {
+        if self.e2ee_assets.is_some() && self.public_fab_zip_sha256.is_some() {
             return Err(Error::Invalid(
                 "public_fab_zip_sha256 is forbidden on E2EE revisions".into(),
             ));
@@ -1158,9 +1146,7 @@ impl SharePage {
         self.revision.check()?;
         self.bom.check()?;
         self.remixes.check()?;
-        if (self.e2ee.is_some()
-            || self.revision.e2ee.is_some()
-            || self.revision.e2ee_assets.is_some())
+        if (self.e2ee.is_some() || self.revision.e2ee_assets.is_some())
             && (self.fab_zip_bytes.is_some()
                 || !self.fab_order_links.is_empty()
                 || !self.compatible_fab_providers.is_empty())

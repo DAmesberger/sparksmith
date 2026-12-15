@@ -790,10 +790,23 @@ fn normalize_e2ee_reason(reason: &str) -> String {
     }
 }
 
-/// Validate that the room's retained journal can losslessly replay every
-/// operation strictly after `reply.replay_from_seq` using the single-source-of-truth
-/// contract helper [`CollabJoinReply::can_replay_from`].
-fn validate_join_replay_cursor(reply: &CollabJoinReply) -> Result<u64, CollabError> {
+/// Validate that the room's join reply matches the requested `expected_board`
+/// and that its retained journal can losslessly replay every operation strictly
+/// after `reply.replay_from_seq` using the single-source-of-truth contract
+/// helper [`CollabJoinReply::can_replay_from`].
+fn validate_join_replay_cursor(
+    reply: &CollabJoinReply,
+    expected_board: &BoardSlug,
+) -> Result<u64, CollabError> {
+    if &reply.board != expected_board {
+        return Err(CollabError::ResyncRequired {
+            message: format_resync_required_message(&format!(
+                "room join reply board '{}' does not match requested board '{}'",
+                reply.board.as_str(),
+                expected_board.as_str()
+            )),
+        });
+    }
     let cursor = reply.replay_from_seq;
     if !reply.can_replay_from(cursor) {
         return Err(CollabError::ResyncRequired {
@@ -851,7 +864,7 @@ impl CollabRoomClient {
         join_req: CollabJoinRequest,
     ) -> Result<Self, CollabError> {
         let reply = http.join_board_room(&project, &board, &join_req)?;
-        let initial_seq = validate_join_replay_cursor(&reply)?;
+        let initial_seq = validate_join_replay_cursor(&reply, &board)?;
         let ws_token = reply
             .ws_token
             .as_ref()
@@ -1392,7 +1405,7 @@ impl CollabRoomClient {
         let reply = self
             .http
             .join_board_room(&self.project, &self.board, &join_req)?;
-        let initial_seq = validate_join_replay_cursor(&reply)?;
+        let initial_seq = validate_join_replay_cursor(&reply, &self.board)?;
         let ws_token = reply
             .ws_token
             .as_ref()
@@ -1730,16 +1743,13 @@ impl CollabRoomClient {
 }
 
 /// Tracks received wire sequence separately from engine-committed applied
-/// sequence so unapplied remote ops never advance the durable applied cursor,
-/// while self-echoed local ops advance automatically in legacy mode or only
-/// after explicit [`CollabSessionHandle::mark_op_applied`] confirmation in
-/// reconciled mode.
+/// sequence. Engine-confirmed [`CollabSessionHandle::mark_op_applied`] is the
+/// ONLY mode: neither remote ops nor self-echoed local ops auto-advance
+/// `applied_seq` before the host engine confirms them.
 struct SeqTracker {
     received_seq: u64,
     applied_seq: u64,
-    explicit_ack_mode: bool,
-    pending_self_acks: BTreeSet<u64>,
-    pending_remote_seqs: BTreeSet<u64>,
+    pending_seqs: BTreeSet<u64>,
 }
 
 impl SeqTracker {
@@ -1747,42 +1757,19 @@ impl SeqTracker {
         Self {
             received_seq: initial_seq,
             applied_seq: initial_seq,
-            explicit_ack_mode: false,
-            pending_self_acks: BTreeSet::new(),
-            pending_remote_seqs: BTreeSet::new(),
+            pending_seqs: BTreeSet::new(),
         }
     }
 
     fn reset_for_reconnect(&mut self) {
         self.received_seq = self.applied_seq;
-        self.pending_self_acks.clear();
-        self.pending_remote_seqs.clear();
+        self.pending_seqs.clear();
     }
 
-    fn advance_self_acks(&mut self) {
-        if self.explicit_ack_mode {
-            return;
-        }
-        while self
-            .pending_self_acks
-            .remove(&self.applied_seq.saturating_add(1))
-        {
-            self.applied_seq = self.applied_seq.saturating_add(1);
-        }
-    }
-
-    fn record_self_echo(&mut self, seq: u64) {
+    fn record_received(&mut self, seq: u64) {
         self.received_seq = self.received_seq.max(seq);
         if seq > self.applied_seq {
-            self.pending_self_acks.insert(seq);
-            self.advance_self_acks();
-        }
-    }
-
-    fn record_remote_received(&mut self, seq: u64) {
-        self.received_seq = self.received_seq.max(seq);
-        if seq > self.applied_seq {
-            self.pending_remote_seqs.insert(seq);
+            self.pending_seqs.insert(seq);
         }
     }
 }
@@ -1881,11 +1868,7 @@ fn spawn_handle_worker(
                                             )),
                                         )
                                     } else {
-                                        if is_self_echo {
-                                            tracker.record_self_echo(envelope.seq);
-                                        } else {
-                                            tracker.record_remote_received(envelope.seq);
-                                        }
+                                        tracker.record_received(envelope.seq);
                                         (false, None)
                                     }
                                 };
@@ -2032,6 +2015,7 @@ fn spawn_handle_worker(
 /// never advances past unapplied operations.
 pub struct CollabSessionHandle {
     room_id: String,
+    board: BoardSlug,
     session_id: String,
     role: CollabRole,
     base_revision: ContentHash,
@@ -2069,7 +2053,7 @@ impl CollabSessionHandle {
         join_req: CollabJoinRequest,
     ) -> Result<Self, CollabError> {
         let reply = http.join_board_room(&project, &board, &join_req)?;
-        let initial_seq = validate_join_replay_cursor(&reply)?;
+        let initial_seq = validate_join_replay_cursor(&reply, &board)?;
         let ws_token = reply
             .ws_token
             .as_ref()
@@ -2120,6 +2104,7 @@ impl CollabSessionHandle {
 
         Ok(Self {
             room_id: reply.room_id,
+            board: board.clone(),
             session_id: reply.session_id,
             role: reply.role,
             base_revision: reply.base_revision,
@@ -2167,12 +2152,39 @@ impl CollabSessionHandle {
         Sender<CollabEvent>,
         Receiver<CollabWsFrame<CollabOpPayload>>,
     ) {
+        Self::for_test_board(
+            room_id,
+            BoardSlug::main(),
+            session_id,
+            role,
+            base_revision,
+            initial_seq,
+        )
+    }
+
+    /// Construct a board-scoped channel-backed handle with no network socket
+    /// for Desktop engine/resync/board-isolation regression tests.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn for_test_board(
+        room_id: impl Into<String>,
+        board: BoardSlug,
+        session_id: impl Into<String>,
+        role: CollabRole,
+        base_revision: ContentHash,
+        initial_seq: u64,
+    ) -> (
+        Self,
+        Sender<CollabIncomingOp>,
+        Sender<CollabEvent>,
+        Receiver<CollabWsFrame<CollabOpPayload>>,
+    ) {
         let (out_tx, out_rx) = mpsc::channel();
         let (in_ops_tx, in_ops_rx) = mpsc::channel();
         let (in_echo_tx, in_echo_rx) = mpsc::channel();
         let (in_events_tx, in_events_rx) = mpsc::channel();
         let handle = Self {
             room_id: room_id.into(),
+            board,
             session_id: session_id.into(),
             role,
             base_revision,
@@ -2201,18 +2213,12 @@ impl CollabSessionHandle {
         (handle, in_ops_tx, in_events_tx, out_rx)
     }
 
-    /// Require explicit [`Self::mark_op_applied`] confirmation before advancing
-    /// `applied_server_seq` even for self-echoed local operations (used when
-    /// paired with [`CollabReconciler`]).
-    pub fn enable_explicit_ack_mode(&self) {
-        self.seq_tracker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .explicit_ack_mode = true;
-    }
-
     pub fn room_id(&self) -> &str {
         &self.room_id
+    }
+
+    pub fn board(&self) -> &BoardSlug {
+        &self.board
     }
 
     pub fn session_id(&self) -> &str {
@@ -2282,11 +2288,9 @@ impl CollabSessionHandle {
                         "sequence gap: expected op seq {expected} before applying seq {seq}"
                     ))
                 } else {
-                    tracker.pending_remote_seqs.remove(&seq);
-                    tracker.pending_self_acks.remove(&seq);
+                    tracker.pending_seqs.remove(&seq);
                     tracker.applied_seq = seq;
                     tracker.received_seq = tracker.received_seq.max(seq);
-                    tracker.advance_self_acks();
                     None
                 }
             }
@@ -2751,9 +2755,8 @@ pub struct CollabReconciler {
 
 impl CollabReconciler {
     /// Anchor a fresh reconciler to a connected [`CollabSessionHandle`] and the
-    /// host's visible [`Engine`], enabling explicit ack mode on `handle`.
+    /// host's visible [`Engine`].
     pub fn from_handle(handle: &CollabSessionHandle, visible_engine: &Engine) -> Self {
-        handle.enable_explicit_ack_mode();
         let initial_seq = handle.applied_server_seq();
         let session = CollabSession::new(
             handle.room_id(),
@@ -2967,6 +2970,7 @@ impl CollabReconciler {
         let uploaded_hashes = handle.upload_assets_if_needed(&assets)?;
 
         let pre_snapshot = self.session.engine().to_file();
+        let pre_engine = self.session.engine().fork();
         let base_seq = self.applied_server_seq;
         let applied = self
             .session
@@ -2993,21 +2997,42 @@ impl CollabReconciler {
             self.refresh_live_state();
             if let Err(err) = handle.send_op_envelope(envelope) {
                 match &err {
-                    CollabError::E2eeUnsupported { message } => {
-                        self.sync_state = CollabSyncState::E2eeRevoked {
-                            message: message.clone(),
-                        };
-                    }
-                    CollabError::ResyncRequired { message } => {
-                        self.sync_state = CollabSyncState::ResyncRequired {
-                            applied_seq: self.applied_server_seq,
-                            message: message.clone(),
-                        };
-                    }
                     CollabError::Offline(why) => {
                         self.mark_disconnected(why.clone());
                     }
-                    _ => {}
+                    _ => {
+                        // Refused room dispatch (e.g. ReadOnly, E2eeUnsupported,
+                        // ResyncRequired): roll back both the reconciler session
+                        // and the host's visible engine so a refused edit never
+                        // leaves local state mutated.
+                        if let Some(popped) = self.provisional.pop_back() {
+                            self.session = CollabSession::new(
+                                handle.room_id(),
+                                handle.session_id(),
+                                handle.role(),
+                                handle.base_revision(),
+                                self.applied_server_seq,
+                                handle.id_lease(),
+                                pre_engine,
+                            );
+                            let _ = visible_engine.replace_document(popped.pre_snapshot);
+                            self.last_synced_engine_revision = visible_engine.revision();
+                        }
+                        match &err {
+                            CollabError::E2eeUnsupported { message } => {
+                                self.sync_state = CollabSyncState::E2eeRevoked {
+                                    message: message.clone(),
+                                };
+                            }
+                            CollabError::ResyncRequired { message } => {
+                                self.sync_state = CollabSyncState::ResyncRequired {
+                                    applied_seq: self.applied_server_seq,
+                                    message: message.clone(),
+                                };
+                            }
+                            _ => self.refresh_live_state(),
+                        }
+                    }
                 }
                 return Err(err);
             }
@@ -3619,7 +3644,7 @@ mod tests {
             CollabJoinReply {
                 room_id: self.room_id.clone(),
                 project: self.project.clone(),
-                board: Some(BoardSlug::main()),
+                board: BoardSlug::main(),
                 role,
                 base_revision: self.base_revision,
                 seq: self.next_seq,
@@ -4871,9 +4896,15 @@ mod tests {
         assert!(!op_id.is_empty());
 
         let until = Instant::now() + Duration::from_secs(3);
-        while handle_a.last_server_seq() < 1 && Instant::now() < until {
+        while handle_a.received_server_seq() < 1 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(
+            handle_a.applied_server_seq(),
+            0,
+            "self-echo must not auto-advance applied_server_seq before explicit confirmation"
+        );
+        handle_a.mark_op_applied(1)?;
         assert_eq!(handle_a.last_server_seq(), 1);
         let handle_b = CollabSessionHandle::connect(
             CollabHttpClient::new(&relay.base_url, secret("tok-b")?)?,
@@ -4987,8 +5018,16 @@ mod tests {
             handle_a.send_op(op, Vec::new(), 5000 + idx)?;
         }
         let until = Instant::now() + Duration::from_secs(3);
-        while handle_a.last_server_seq() < 3 && Instant::now() < until {
+        while handle_a.received_server_seq() < 3 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            handle_a.applied_server_seq(),
+            0,
+            "self-echo must not auto-advance applied_server_seq before explicit confirmation"
+        );
+        for seq in 1..=3u64 {
+            handle_a.mark_op_applied(seq)?;
         }
         assert_eq!(handle_a.last_server_seq(), 3);
 
@@ -5270,6 +5309,21 @@ mod tests {
                 .iter()
                 .any(|ev| matches!(ev, CollabEvent::ResyncRequired { .. }))
         );
+
+        // Explicit-ack-only mode: Alice's self-echo for op 1 advances received_server_seq
+        // to 1 but MUST NOT auto-advance applied_server_seq until mark_op_applied(1) is called!
+        let echo_deadline = Instant::now() + Duration::from_secs(3);
+        while handle_a.received_server_seq() < 1 && Instant::now() < echo_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(handle_a.received_server_seq(), 1);
+        assert_eq!(
+            handle_a.applied_server_seq(),
+            0,
+            "self-echo must never auto-advance applied_server_seq"
+        );
+        handle_a.mark_op_applied(1)?;
+        assert_eq!(handle_a.applied_server_seq(), 1);
 
         // Wire sequence gap: Alice is at seq 1, inject an op jumping directly to seq 5.
         let mut room_c = CollabRoomClient::connect(

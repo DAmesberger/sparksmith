@@ -48,7 +48,6 @@ pub mod http;
 pub mod hub_org;
 pub mod hub_review;
 pub mod kv_cache;
-pub mod legacy;
 pub mod model;
 pub mod pins;
 pub mod profile;

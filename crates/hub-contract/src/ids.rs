@@ -162,12 +162,13 @@ impl TryFrom<String> for ContentHash {
     }
 }
 
-/// Default board slug created implicitly for single-board projects (1.12).
+/// Canonical `"main"` board slug constant used only for explicit new-document creation.
 pub const DEFAULT_BOARD_SLUG: &str = "main";
 
 /// A validated board slug inside a holistic [`crate::project::ProjectRef`]
 /// (`1..=64` lower-case ASCII letters and digits in words joined by single `-`,
-/// defaulting to `"main"`, contract 1.12).
+/// contract 1.12). Intentionally does not implement `Default` so deserializers
+/// and callers can never silently manufacture `"main"`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(try_from = "String", into = "String")]
@@ -179,19 +180,13 @@ impl BoardSlug {
         is_slug(text, MAX_NAME).then(|| Self(text.to_owned()))
     }
 
-    /// The default `"main"` board slug used for single-PCB project sync.
+    /// Explicit `"main"` board slug constructor for new-document creation and fixtures.
     pub fn main() -> Self {
         Self(DEFAULT_BOARD_SLUG.to_owned())
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-impl Default for BoardSlug {
-    fn default() -> Self {
-        Self::main()
     }
 }
 

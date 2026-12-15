@@ -8,7 +8,7 @@ use crate::reproducer_ui::{ReproducerModalAction, ReproducerModalState, reproduc
 use sparksmith_assist::e2ee::HubE2eeEnvelope;
 use sparksmith_assist::hardware_diff::diff_projects;
 use sparksmith_assist::hub_review::AiPrivacyMode;
-use sparksmith_assist::project_sync::{ProjectSyncClient, SyncHash, SyncProjectRef};
+use sparksmith_assist::project_sync::{ProjectSyncClient, SyncBoardSlug, SyncHash, SyncProjectRef};
 use sparksmith_assist::reproducer::{HubReproducerClient, build_anonymized_reproducer};
 use sparksmith_core::model::Project;
 use std::path::PathBuf;
@@ -69,12 +69,13 @@ impl App {
         }
     }
 
-    /// Compare the open project against a specific Hub revision (decrypting
+    /// Compare the open project against a specific Hub board revision (decrypting
     /// transparently if the revision is E2EE).
     pub(super) fn compare_with_hub_revision(
         &mut self,
         ctx: &egui::Context,
         project: SyncProjectRef,
+        board: SyncBoardSlug,
         sha256: SyncHash,
         envelope: Option<HubE2eeEnvelope>,
     ) {
@@ -82,9 +83,10 @@ impl App {
         let short = sha256.to_string();
         let short = short.get(..8).unwrap_or(&short).to_owned();
         let label = format!(
-            "{}/{}@{short}",
+            "{}/{}[{}]@{short}",
             project.publisher.as_str(),
-            project.project.as_str()
+            project.project.as_str(),
+            board.as_str()
         );
         self.hardware_diff.state.open = true;
         self.hardware_diff.state.error = None;
@@ -95,33 +97,37 @@ impl App {
         self.hardware_diff.load_rx = Some(rx);
         std::thread::spawn(move || {
             let outcome = match ProjectSyncClient::from_keychain(&registry_url) {
-                Ok(client) => {
-                    match client.download_revision_decrypted(&project, sha256, envelope.as_ref()) {
-                        Ok(bytes) => {
-                            let tmp_path = std::env::temp_dir()
-                                .join(format!("sparksmith-diff-{short}.sparksmith"));
-                            match std::fs::write(&tmp_path, &bytes)
-                                .map_err(|e| format!("could not stage revision file: {e}"))
-                                .and_then(|()| {
-                                    sparksmith_io::read_project(&tmp_path)
-                                        .map_err(|e| format!("could not decode revision: {e}"))
-                                }) {
-                                Ok(ef) => {
-                                    let _ = std::fs::remove_file(&tmp_path);
-                                    DiffBaselineDone::Loaded {
-                                        label,
-                                        project: Box::new(ef.project),
-                                    }
-                                }
-                                Err(e) => {
-                                    let _ = std::fs::remove_file(&tmp_path);
-                                    DiffBaselineDone::Failed(e)
+                Ok(client) => match client.download_board_revision_decrypted(
+                    &project,
+                    &board,
+                    sha256,
+                    envelope.as_ref(),
+                    None,
+                ) {
+                    Ok(bytes) => {
+                        let tmp_path = std::env::temp_dir()
+                            .join(format!("sparksmith-diff-{short}.sparksmith"));
+                        match std::fs::write(&tmp_path, &bytes)
+                            .map_err(|e| format!("could not stage revision file: {e}"))
+                            .and_then(|()| {
+                                sparksmith_io::read_project(&tmp_path)
+                                    .map_err(|e| format!("could not decode revision: {e}"))
+                            }) {
+                            Ok(ef) => {
+                                let _ = std::fs::remove_file(&tmp_path);
+                                DiffBaselineDone::Loaded {
+                                    label,
+                                    project: Box::new(ef.project),
                                 }
                             }
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&tmp_path);
+                                DiffBaselineDone::Failed(e)
+                            }
                         }
-                        Err(e) => DiffBaselineDone::Failed(e.to_string()),
                     }
-                }
+                    Err(e) => DiffBaselineDone::Failed(e.to_string()),
+                },
                 Err(e) => DiffBaselineDone::Failed(e.to_string()),
             };
             let _ = tx.send(outcome);

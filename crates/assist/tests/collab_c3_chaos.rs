@@ -275,7 +275,7 @@ impl RelayState {
         CollabJoinReply {
             room_id: self.room_id.clone(),
             project: self.project.clone(),
-            board: Some(BoardSlug::main()),
+            board: BoardSlug::main(),
             role,
             base_revision,
             seq: self.next_seq,

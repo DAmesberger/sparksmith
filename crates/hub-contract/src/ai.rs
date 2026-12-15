@@ -282,31 +282,76 @@ impl AiPrivacyMode {
     }
 }
 
-/// `GET` / `PUT /v1/account/ai/preferences` document (1.8; plan lock fields 1.10).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `GET` / `PUT /v1/account/ai/preferences` document (1.8; plan lock fields 1.10;
+/// explicit required `allowed_modes` policy 1.15).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountAiPreferences {
-    #[serde(default)]
     pub ai_mode: AiPrivacyMode,
     /// True when the account's plan restricts AI routing to EU Sovereign only (1.10).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plan_locked_sovereign: bool,
-    /// Optional explicit allow-list of mode identifiers (`"eu-sovereign"`,
-    /// `"eu-hybrid"`, `"frontier"`) permitted by the account's plan (1.10).
-    /// Empty means all modes are permitted unless `plan_locked_sovereign` is set.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Required explicit allow-list of mode identifiers (`"eu-sovereign"`,
+    /// `"eu-hybrid"`, `"frontier"`) permitted by the account's plan.
+    /// An empty list permits NO modes (fail-closed; never treated as unrestricted).
     pub allowed_modes: Vec<String>,
 }
 
+impl Default for AccountAiPreferences {
+    fn default() -> Self {
+        Self {
+            ai_mode: AiPrivacyMode::EuHybrid,
+            plan_locked_sovereign: false,
+            allowed_modes: Self::all_modes(),
+        }
+    }
+}
+
 impl AccountAiPreferences {
-    /// Whether `mode` is permitted under this account's plan lock and allow-list.
+    /// Explicit list of all supported privacy mode wire identifiers.
+    pub fn all_modes() -> Vec<String> {
+        AiPrivacyMode::ALL
+            .iter()
+            .map(|mode| mode.as_str().to_owned())
+            .collect()
+    }
+
+    /// Whether `mode` is explicitly permitted under this account's plan lock and allow-list.
+    /// Fails closed when `allowed_modes` is empty.
     pub fn is_mode_allowed(&self, mode: AiPrivacyMode) -> bool {
         if self.plan_locked_sovereign && mode != AiPrivacyMode::EuSovereign {
             return false;
         }
-        if !self.allowed_modes.is_empty() {
-            return self.allowed_modes.iter().any(|m| m == mode.as_str());
+        self.allowed_modes.iter().any(|m| m == mode.as_str())
+    }
+
+    /// Validate explicit policy semantics: `allowed_modes` must be non-empty,
+    /// contain only known mode identifiers, respect `plan_locked_sovereign`,
+    /// and include `ai_mode`.
+    pub fn check(&self) -> Result<()> {
+        if self.allowed_modes.is_empty() {
+            return Err(Error::Invalid(
+                "allowed_modes must explicitly list at least one AI privacy mode".into(),
+            ));
         }
-        true
+        for mode_str in &self.allowed_modes {
+            let Some(mode) = AiPrivacyMode::parse(mode_str) else {
+                return Err(Error::Invalid(format!(
+                    "unknown AI privacy mode '{mode_str}' in allowed_modes"
+                )));
+            };
+            if self.plan_locked_sovereign && mode != AiPrivacyMode::EuSovereign {
+                return Err(Error::Invalid(format!(
+                    "plan_locked_sovereign forbids '{mode_str}' in allowed_modes"
+                )));
+            }
+        }
+        if !self.is_mode_allowed(self.ai_mode) {
+            return Err(Error::Invalid(format!(
+                "ai_mode '{}' is not permitted by allowed_modes",
+                self.ai_mode.as_str()
+            )));
+        }
+        Ok(())
     }
 }
 

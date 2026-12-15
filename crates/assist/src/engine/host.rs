@@ -227,7 +227,6 @@ struct AppHost<'a> {
     turn: Option<String>,
     /// The label of the undo step the next call opens.
     label: String,
-    legacy: bool,
     pages: Option<documents::PageRenderer>,
     document_facts: Vec<documents::DocumentFacts>,
     backend: &'a mut dyn ModelBackend,
@@ -373,7 +372,6 @@ impl AppHost<'_> {
                 },
                 grant: grant.clone(),
                 turn: self.turn.clone(),
-                legacy: self.legacy,
                 facts: std::mem::take(&mut self.document_facts),
                 pages: self.pages.take(),
             };
@@ -1150,7 +1148,6 @@ fn go(
         session.ensure_generators();
         (session.attach_documents(None), session.open_step(None))
     });
-    let legacy = backend.legacy_tools();
     let facts = run::run_facts(&config, backend);
     let default_reasoning = config.profile.reasoning.default;
     let default_sent = config.profile.reasoning.apply(
@@ -1186,7 +1183,6 @@ fn go(
         desk,
         grant: run.grant.narrowed(&workflow.reach),
         turn: None,
-        legacy,
         pages: None,
         document_facts: Vec::new(),
         backend,
