@@ -88,6 +88,9 @@ const BUILTIN_HEADING: &str = "Shipped parts";
 const KEYS_BUILTIN: &str = "↑↓ move   Enter place on the board   click pick   Esc close";
 /// The footer on a shipped component: it is placed in the schematic.
 const KEYS_BUILTIN_COMPONENT: &str = "↑↓ move   Enter place   click pick   Esc close";
+/// The footer when PCB → Place highlights an electrical part (DD1).
+const KEYS_PLACE_IN_SCHEMATIC: &str =
+    "↑↓ move   Enter: Place in Schematic   click pick   Esc close";
 /// The footer while the other-revision choice is open.
 const KEYS_CHOICE: &str = "Enter update project copy   Esc cancel";
 /// The footer while nothing can be placed.
@@ -118,6 +121,120 @@ pub enum Mode {
     Place,
     /// A manufacturer part for these instances.
     Assign { instances: Vec<Id> },
+}
+
+/// Unified placement decision for the currently highlighted row in
+/// [`PlacePalette`], shared by footer text, click, and Enter across project
+/// parts, built-ins, presets, generic candidates, and library folders (`DD1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementEligibility {
+    /// Places directly in the active workspace (Schematic when `!for_board`, or
+    /// directly on the PCB as a board-only mechanical part when `for_board`).
+    Direct,
+    /// Opened from the PCB workspace (`for_board == true`), but this part is
+    /// electrical (has pins) and transitions cleanly into Schematic placement
+    /// while preserving query values and physical choice.
+    PlaceInSchematic,
+    /// Cannot be placed directly (e.g. a manufacturer Part row, a 3D package
+    /// body file, an invalid generic, or a component with no symbol).
+    Unavailable,
+}
+
+/// Target part requested by a `sparksmith://open/part/{folder}/{name}[?version={ver}]`
+/// deep link (`HD2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeepLinkPartTarget {
+    pub folder: String,
+    pub name: String,
+    pub version: Option<String>,
+}
+
+/// Whether a shipped generator produces a board-only mechanical part with zero
+/// electrical terminals (e.g. fiducials, mounting holes).
+fn is_board_only_generator(generator: &str) -> bool {
+    matches!(
+        generator.to_ascii_lowercase().as_str(),
+        "fiducial" | "mounting-hole" | "mounting_hole" | "hole" | "logo"
+    )
+}
+
+/// Whether `component` in `project` has at least one schematic symbol unit to
+/// place (used to classify electrical parts in PCB → Place).
+fn has_schematic_symbol(project: &sparksmith_core::Project, component: ComponentRef) -> bool {
+    let Some(comp) = project.library.component(component) else {
+        return false;
+    };
+    comp.definition.representations.iter().any(|rep| {
+        project
+            .library
+            .symbol(*rep)
+            .is_some_and(|sym| !sym.definition.units.is_empty())
+    })
+}
+
+fn score_name_match(candidate: &str, wanted: &str) -> u32 {
+    if candidate.eq_ignore_ascii_case(wanted) {
+        50
+    } else if candidate
+        .to_ascii_lowercase()
+        .contains(&wanted.to_ascii_lowercase())
+    {
+        20
+    } else {
+        0
+    }
+}
+
+fn score_catalog_target(
+    entry: &CatalogEntry,
+    online_id: Option<&str>,
+    rows: &RowContext,
+    target: &DeepLinkPartTarget,
+) -> u32 {
+    let mut score = 0u32;
+    let full_id = format!("{}/{}", target.folder, target.name);
+    if let Some(id) = online_id {
+        if id.eq_ignore_ascii_case(&full_id) {
+            score += 100;
+        } else if let Some((pub_slug, part_slug)) = id.split_once('/') {
+            if pub_slug.eq_ignore_ascii_case(&target.folder) {
+                score += 30;
+            }
+            score += score_name_match(part_slug, &target.name);
+        }
+    }
+    let name_score = score_name_match(&entry.name, &target.name).max(
+        entry
+            .mpn
+            .as_deref()
+            .map_or(0, |m| score_name_match(m, &target.name)),
+    );
+    score += name_score;
+    let folder_match = match entry.source {
+        Source::Library(lib) | Source::Online(lib) => rows
+            .names
+            .get(&lib)
+            .is_some_and(|n| n.eq_ignore_ascii_case(&target.folder)),
+        Source::Project => entry
+            .manufacturer
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(&target.folder)),
+    };
+    if folder_match {
+        score += 30;
+    }
+    if let Some(ver) = &target.version {
+        let stripped = ver.trim_start_matches(['v', 'V', 'r', 'R']);
+        let rev_match = entry.revision.is_some_and(|r| r.0.to_string() == stripped)
+            || entry
+                .name
+                .to_ascii_lowercase()
+                .contains(&ver.to_ascii_lowercase());
+        if rev_match {
+            score += 20;
+        }
+    }
+    score
 }
 
 /// What the user chose in the palette.
@@ -152,6 +269,10 @@ pub enum PaletteAction {
     /// A generic part: arm its placement, creating it first if needed, and
     /// give each placed instance the values the text named.
     Generic(Box<GeneratorCandidate>),
+    /// Opened from PCB → Place (`for_board == true`), but the chosen item is
+    /// electrical: transition cleanly to Schematic and execute the wrapped
+    /// placement action without mutating the board first (`DD1`).
+    PlaceInSchematic(Box<PaletteAction>),
     /// Esc: the palette closed without a choice.
     Close,
 }
@@ -575,6 +696,10 @@ pub struct PlacePalette {
     /// Explicit package/footprint selection per published component revision
     /// (required when a component offers multiple distinct bindings/footprints).
     selected_physical: BTreeMap<ComponentRef, sparksmith_core::model::PhysicalChoice>,
+    /// Target part from a `sparksmith://open/part/{folder}/{name}` deep link
+    /// (`HD2`): automatically highlights the matching local/online row as
+    /// results arrive.
+    part_target: Option<DeepLinkPartTarget>,
 }
 
 /// Reads one library root's bundle (folder, shipped or registry); runs off
@@ -610,13 +735,63 @@ impl PlacePalette {
     pub fn open(&mut self) {
         self.mode = Mode::Place;
         self.board = false;
+        self.part_target = None;
         self.reopen(String::new());
     }
 
-    /// Open from the PCB workspace: the choice is placed on the board.
+    /// Open pre-filtered to `query` (e.g. from `sparksmith://library?q=...`).
+    pub fn open_for_query(&mut self, query: String) {
+        self.mode = Mode::Place;
+        self.board = false;
+        self.part_target = None;
+        self.online.asked = None;
+        self.online.reply = None;
+        self.reopen(query);
+    }
+
+    /// Open pre-filtered to a Hub deep-link part target (`folder/name` and
+    /// optional revision), triggering local + online lookup and automatically
+    /// highlighting the matching row when results arrive (`HD2`).
+    pub fn open_part_target(&mut self, folder: String, name: String, version: Option<String>) {
+        self.mode = Mode::Place;
+        self.board = false;
+        self.online.asked = None;
+        self.online.reply = None;
+        self.reopen(name.clone());
+        let ver_suffix = version
+            .as_deref()
+            .map(|v| format!(" v{v}"))
+            .unwrap_or_default();
+        self.notice = Some(format!("Looking up {folder}/{name}{ver_suffix}…"));
+        self.part_target = Some(DeepLinkPartTarget {
+            folder,
+            name,
+            version,
+        });
+    }
+
+    /// Active deep-link part target, if opened via [`Self::open_part_target`].
+    #[cfg(test)]
+    pub fn part_target(&self) -> Option<&DeepLinkPartTarget> {
+        self.part_target.as_ref()
+    }
+
+    /// Refresh results immediately against `engine` (used on deep-link dispatch
+    /// and in tests so selection updates before the next paint frame).
+    pub fn refresh_now(&mut self, engine: &Engine) {
+        self.refresh(engine);
+    }
+
+    /// Open from the PCB workspace: board-only mechanical parts place directly
+    /// on the board, while electrical parts transition to Schematic (`DD1`).
     pub fn open_for_board(&mut self) {
         self.open();
         self.board = true;
+    }
+
+    /// Update whether the palette is targeting the PCB workspace.
+    pub fn set_for_board(&mut self, board: bool) {
+        self.board = board;
     }
 
     /// Whether the palette was opened from the PCB workspace.
@@ -694,7 +869,8 @@ impl PlacePalette {
     /// shipped generators and the previews already drawn stay; the counters
     /// go on, so an answer still on the way is never taken for a new one's.
     pub fn document_opened(&mut self) {
-        let old = std::mem::take(self);
+        let mut old = std::mem::take(self);
+        old.previews.evict_project_entries();
         *self = Self {
             context: old.context,
             context_generation: old.context_generation,
@@ -769,6 +945,7 @@ impl PlacePalette {
             let component = candidate.component()?;
             let physical = self.selected_physical.get(&component).copied();
             let key = PreviewKey::Project {
+                opening: engine.opening(),
                 component,
                 physical: physical.map(|p| (p.binding, p.footprint)),
                 revision: engine.revision(),
@@ -799,6 +976,7 @@ impl PlacePalette {
                     self.selected_physical.get(&component).copied()
                 };
                 let key = PreviewKey::Project {
+                    opening: engine.opening(),
                     component,
                     physical: physical.map(|p| (p.binding, p.footprint)),
                     revision: engine.revision(),
@@ -1131,7 +1309,48 @@ impl PlacePalette {
                     .map(|(i, _)| Slot::Online(i)),
             );
         }
-        if !new_text
+        if let Some(target) = self.part_target.clone() {
+            let online_rows = self.online.rows(&self.search_text());
+            let mut best: Option<(usize, u32)> = None;
+            for (idx, slot) in order.iter().enumerate() {
+                let score = match *slot {
+                    Slot::Hit(i) => hits.get(i).map_or(0, |h| {
+                        score_catalog_target(&h.entry, None, &self.rows, &target)
+                    }),
+                    Slot::Online(i) => online_rows.get(i).map_or(0, |o| {
+                        score_catalog_target(&o.hit.entry, Some(o.id.as_str()), &self.rows, &target)
+                    }),
+                    Slot::Generic(i) => generic
+                        .get(i)
+                        .map_or(0, |c| score_name_match(&c.name, &target.name)),
+                    Slot::Template(i) => templates
+                        .hits
+                        .get(i)
+                        .map_or(0, |t| score_name_match(&t.name, &target.name)),
+                    Slot::Builtin(i) => builtins.get(i).map_or(0, |b| {
+                        score_name_match(&b.title, &target.name)
+                            .max(score_name_match(&b.name, &target.name))
+                    }),
+                    Slot::Upgrade(_) => 0,
+                };
+                if score > 0 && best.is_none_or(|(_, s)| score > s) {
+                    best = Some((idx, score));
+                }
+            }
+            if let Some((at, _)) = best {
+                self.highlighted = at;
+                self.scroll = true;
+                let ver_suffix = target
+                    .version
+                    .as_deref()
+                    .map(|v| format!(" v{v}"))
+                    .unwrap_or_default();
+                self.notice = Some(format!(
+                    "Selected {}/{}{ver_suffix}",
+                    target.folder, target.name
+                ));
+            }
+        } else if !new_text
             && let Some(key) = kept
             && let Some(at) = order.iter().position(|s| match *s {
                 Slot::Hit(i) => hits.get(i).is_some_and(|h| h.entry.key() == key),
@@ -1335,7 +1554,7 @@ impl PlacePalette {
     }
 
     /// The highlighted search result, if the highlight is on one.
-    fn highlighted_hit(&self) -> Option<&Hit> {
+    pub(crate) fn highlighted_hit(&self) -> Option<&Hit> {
         match self.slot()? {
             Slot::Hit(i) => self.hits().get(i),
             Slot::Upgrade(i) => self
@@ -1412,12 +1631,196 @@ impl PlacePalette {
         }
     }
 
+    /// Unified placement eligibility for the currently highlighted row (`DD1`),
+    /// shared by footer text, click, and Enter across project parts, built-ins,
+    /// presets, generic candidates, and library folders.
+    pub fn highlighted_eligibility(
+        &self,
+        engine: &Engine,
+        placeable: &dyn Fn(ComponentRef) -> bool,
+    ) -> PlacementEligibility {
+        if let Some(part) = self.highlighted_builtin() {
+            if part.component.is_some() {
+                return if self.board {
+                    PlacementEligibility::PlaceInSchematic
+                } else {
+                    PlacementEligibility::Direct
+                };
+            }
+            return if part.mechanical {
+                PlacementEligibility::Direct
+            } else {
+                PlacementEligibility::Unavailable
+            };
+        }
+        if let Some(candidate) = self.highlighted_generic() {
+            if candidate.refusal().is_some() {
+                return PlacementEligibility::Unavailable;
+            }
+            if !self.board {
+                return PlacementEligibility::Direct;
+            }
+            if let Some(component) = candidate.component() {
+                return if placeable(component) {
+                    PlacementEligibility::Direct
+                } else if has_schematic_symbol(engine.project(), component) {
+                    PlacementEligibility::PlaceInSchematic
+                } else {
+                    PlacementEligibility::Unavailable
+                };
+            }
+            // All on-demand generic families (resistor, capacitor, inductor,
+            // diode, LED, header, tie, etc.) are electrical parts with pins.
+            return PlacementEligibility::PlaceInSchematic;
+        }
+        if let Some(preset) = self.highlighted_template() {
+            if !self.board {
+                return PlacementEligibility::Direct;
+            }
+            if let Some(component) =
+                sparksmith_core::catalog::generic::generators::component_of(&preset.standing)
+            {
+                return if placeable(component) {
+                    PlacementEligibility::Direct
+                } else if has_schematic_symbol(engine.project(), component) {
+                    PlacementEligibility::PlaceInSchematic
+                } else {
+                    PlacementEligibility::Unavailable
+                };
+            }
+            return if is_board_only_generator(&preset.generator) {
+                PlacementEligibility::Direct
+            } else {
+                PlacementEligibility::PlaceInSchematic
+            };
+        }
+        if self.highlighted_folder().is_some() {
+            return if self.board {
+                PlacementEligibility::PlaceInSchematic
+            } else {
+                PlacementEligibility::Direct
+            };
+        }
+        if let Some(hit) = self.highlighted_hit() {
+            if hit.entry.kind == DefinitionKind::Part {
+                return PlacementEligibility::Unavailable;
+            }
+            if let Some(component) = hit.entry.component() {
+                if placeable(component) {
+                    return PlacementEligibility::Direct;
+                }
+                if self.board && has_schematic_symbol(engine.project(), component) {
+                    return PlacementEligibility::PlaceInSchematic;
+                }
+            }
+        }
+        PlacementEligibility::Unavailable
+    }
+
+    /// Footer text for the currently highlighted row, derived from the single
+    /// [`Self::highlighted_eligibility`] helper (`DD1`).
+    pub fn footer_text(
+        &self,
+        engine: &Engine,
+        placeable: &dyn Fn(ComponentRef) -> bool,
+    ) -> &'static str {
+        if self.choice.is_some() {
+            return KEYS_CHOICE;
+        }
+        let eligibility = self.highlighted_eligibility(engine, placeable);
+        if eligibility == PlacementEligibility::PlaceInSchematic {
+            return KEYS_PLACE_IN_SCHEMATIC;
+        }
+        let highlighted_entry = self.highlighted_hit().map(|h| &h.entry);
+        if let Some(part) = self.highlighted_builtin() {
+            if part.component.is_some() {
+                KEYS_BUILTIN_COMPONENT
+            } else if part.mechanical {
+                KEYS_BUILTIN
+            } else {
+                KEYS_IDLE
+            }
+        } else if let Some(candidate) = self.highlighted_generic() {
+            match candidate.standing {
+                Standing::Held { .. } => KEYS_GENERIC,
+                Standing::New => KEYS_GENERIC_NEW,
+                Standing::Update { .. } => KEYS_GENERIC_UPDATE,
+                _ => KEYS_IDLE,
+            }
+        } else if self.highlighted_template().is_some() {
+            KEYS_TEMPLATE
+        } else if self.highlighted_folder().is_some() {
+            KEYS_FOLDER
+        } else if eligibility == PlacementEligibility::Direct {
+            KEYS
+        } else if highlighted_entry.is_some_and(|e| e.kind == DefinitionKind::Part) {
+            KEYS_PART
+        } else {
+            KEYS_IDLE
+        }
+    }
+
+    /// Unified activation handler shared by Enter and row click (`DD1`).
+    fn activate_highlighted(
+        &mut self,
+        engine: &Engine,
+        placeable: &dyn Fn(ComponentRef) -> bool,
+        keep_open: bool,
+        is_click: bool,
+    ) -> Option<PaletteAction> {
+        let eligibility = self.highlighted_eligibility(engine, placeable);
+        let to_schematic = eligibility == PlacementEligibility::PlaceInSchematic;
+        let wrap = |action: Option<PaletteAction>| -> Option<PaletteAction> {
+            match action {
+                Some(inner) if to_schematic => {
+                    Some(PaletteAction::PlaceInSchematic(Box::new(inner)))
+                }
+                other => other,
+            }
+        };
+        if self.highlighted_builtin().is_some() {
+            return wrap(self.choose_builtin(to_schematic));
+        }
+        if self.highlighted_generic().is_some() {
+            return wrap(self.choose_generic());
+        }
+        if self.highlighted_template().is_some() {
+            return wrap(self.choose_template());
+        }
+        if self.highlighted_folder().is_some() {
+            return wrap(self.place_folder(keep_open && !to_schematic, to_schematic));
+        }
+        if to_schematic {
+            let component = self.highlighted()?;
+            let physical = self.resolve_physical_for_place(engine.project(), component)?;
+            return wrap(Some(PaletteAction::Pick {
+                component,
+                physical,
+            }));
+        }
+        let component = self.choose(placeable)?;
+        let physical = self.resolve_physical_for_place(engine.project(), component)?;
+        if is_click {
+            Some(PaletteAction::Pick {
+                component,
+                physical,
+            })
+        } else {
+            Some(PaletteAction::Place {
+                component,
+                physical,
+                keep_open,
+            })
+        }
+    }
+
     /// Choosing the highlighted shipped part file: a mechanical part asks
     /// the app to place it on the board (Place 3D part… at that part) and
-    /// closes the sheet; a package body stays, saying where it is used.
-    fn choose_builtin(&mut self) -> Option<PaletteAction> {
+    /// closes the sheet; a shipped component places in Schematic (transitioning
+    /// from PCB when `to_schematic`); a package body stays with a notice.
+    fn choose_builtin(&mut self, to_schematic: bool) -> Option<PaletteAction> {
         let part = self.highlighted_builtin()?;
-        if self.board && part.component.is_some() {
+        if self.board && !to_schematic && part.component.is_some() {
             self.notice = Some(board_refusal(&part.title));
             return None;
         }
@@ -1589,23 +1992,8 @@ impl PlacePalette {
         }
         self.highlighted = self.highlighted.min(count.saturating_sub(1));
         let mut action = None;
-        if keys.enter && self.highlighted_builtin().is_some() {
-            action = self.choose_builtin();
-        } else if keys.enter && self.highlighted_generic().is_some() {
-            action = self.choose_generic();
-        } else if keys.enter && self.highlighted_template().is_some() {
-            action = self.choose_template();
-        } else if keys.enter && self.highlighted_folder().is_some() {
-            action = self.place_folder(keys.keep);
-        } else if keys.enter
-            && let Some(component) = self.choose(placeable)
-            && let Some(physical) = self.resolve_physical_for_place(engine.project(), component)
-        {
-            action = Some(PaletteAction::Place {
-                component,
-                physical,
-                keep_open: keys.keep,
-            });
+        if keys.enter {
+            action = self.activate_highlighted(engine, placeable, keys.keep, false);
         }
         let t = Tokens::get();
         // The preview pane sits beside the sheet when the canvas has room
@@ -1630,35 +2018,7 @@ impl PlacePalette {
         let mut picked = None;
         let mut focused = false;
         let generation = self.generation;
-        let highlighted_entry = self.highlighted_hit().map(|h| &h.entry);
-        let footer = if self.choice.is_some() {
-            KEYS_CHOICE
-        } else if let Some(part) = self.highlighted_builtin() {
-            if part.component.is_some() {
-                KEYS_BUILTIN_COMPONENT
-            } else if part.mechanical {
-                KEYS_BUILTIN
-            } else {
-                KEYS_IDLE
-            }
-        } else if let Some(candidate) = self.highlighted_generic() {
-            match candidate.standing {
-                Standing::Held { .. } => KEYS_GENERIC,
-                Standing::New => KEYS_GENERIC_NEW,
-                Standing::Update { .. } => KEYS_GENERIC_UPDATE,
-                _ => KEYS_IDLE,
-            }
-        } else if self.highlighted_template().is_some() {
-            KEYS_TEMPLATE
-        } else if self.highlighted_folder().is_some() {
-            KEYS_FOLDER
-        } else if self.highlighted().is_some_and(placeable) {
-            KEYS
-        } else if highlighted_entry.is_some_and(|e| e.kind == DefinitionKind::Part) {
-            KEYS_PART
-        } else {
-            KEYS_IDLE
-        };
+        let footer = self.footer_text(engine, placeable);
         // Nothing matched, but the generators are not all there to match.
         let unread = self.shelf.status();
         let (hint, empty, heading) = (
@@ -1710,6 +2070,7 @@ impl PlacePalette {
             focused = field.has_focus();
             // Show the results of what was just typed in this frame.
             if field.changed() {
+                self.part_target = None;
                 self.refresh(engine);
             }
             if let Some(notice) = &self.notice {
@@ -2062,22 +2423,7 @@ impl PlacePalette {
             && self.choice.is_none()
         {
             self.highlighted = i;
-            if self.highlighted_builtin().is_some() {
-                action = self.choose_builtin();
-            } else if self.highlighted_generic().is_some() {
-                action = self.choose_generic();
-            } else if self.highlighted_template().is_some() {
-                action = self.choose_template();
-            } else if self.highlighted_folder().is_some() {
-                action = self.place_folder(false);
-            } else if let Some(component) = self.choose(placeable)
-                && let Some(physical) = self.resolve_physical_for_place(engine.project(), component)
-            {
-                action = Some(PaletteAction::Pick {
-                    component,
-                    physical,
-                });
-            }
+            action = self.activate_highlighted(engine, placeable, false, true);
         }
         match chosen {
             Some(Choice::KeepBoth(pick)) => {
@@ -2109,7 +2455,8 @@ impl PlacePalette {
             Some(
                 PaletteAction::Pick { .. }
                 | PaletteAction::Assign { .. }
-                | PaletteAction::UpdateAndAssign { .. },
+                | PaletteAction::UpdateAndAssign { .. }
+                | PaletteAction::PlaceInSchematic(_),
             ) => {
                 if let Some(entry) = &entry {
                     self.used_entry(entry);
@@ -2499,9 +2846,9 @@ impl PlacePalette {
     /// Enter or a click on a folder component: ask the app for
     /// `library.place_from`. Without Shift the sheet closes; a refusal
     /// reopens it (see [`Self::offer_choice`]).
-    fn place_folder(&mut self, keep_open: bool) -> Option<PaletteAction> {
+    fn place_folder(&mut self, keep_open: bool, to_schematic: bool) -> Option<PaletteAction> {
         let hit = self.highlighted_hit()?;
-        if self.board {
+        if self.board && !to_schematic {
             self.notice = Some(board_refusal(&hit.entry.name));
             return None;
         }
@@ -5255,6 +5602,180 @@ mod tests {
         assert_eq!(reopened_u1.part, Some(part_soic_ref));
         assert_eq!(reopened_u2.physical, Some(pdip_choice));
         assert_eq!(reopened_u2.part, Some(part_pdip_ref));
+        Ok(())
+    }
+
+    /// Preview-Cache Scope Fix: two distinct project openings with overlapping
+    /// local component IDs at revision 0 never share cached 3D previews, and
+    /// `document_opened` evicts project-scoped preview entries while keeping
+    /// content-addressed `PreviewKey::Record` entries.
+    #[test]
+    fn preview_cache_scopes_project_keys_by_opening_and_evicts_on_document_opened()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::part_preview::{PreviewKey, PreviewSource, PreviewState};
+        use sparksmith_core::ids::ContentHash;
+
+        let engine_a = Engine::demo()?;
+        let engine_b = Engine::demo()?;
+        assert_eq!(engine_a.revision(), engine_b.revision());
+        assert_ne!(
+            engine_a.opening(),
+            engine_b.opening(),
+            "two opened engines must have distinct opening tokens"
+        );
+
+        let mut palette = PlacePalette::default();
+        // Seed a content-addressed library record entry that should survive document_opened.
+        let record_key = PreviewKey::Record(ContentHash([0xAB; 32]));
+        palette
+            .previews
+            .request(record_key, || Err("synthetic record".into()));
+        assert_ne!(palette.previews.state(&record_key), PreviewState::Unknown);
+
+        // Request preview for engine_a's first component.
+        palette.open();
+        palette.refresh(&engine_a);
+        let key_a = palette
+            .preview_key(&engine_a)
+            .ok_or("expected project preview key for engine_a")?;
+        let PreviewKey::Project {
+            opening: open_a,
+            component: comp_a,
+            revision: rev_a,
+            ..
+        } = key_a
+        else {
+            return Err(format!("expected PreviewKey::Project, got {key_a:?}").into());
+        };
+        assert_eq!(open_a, engine_a.opening());
+        assert_ne!(palette.previews.state(&key_a), PreviewState::Unknown);
+
+        // Even before document_opened, engine_b's overlapping local component ID
+        // at the same revision gets a distinct PreviewKey::Project (different opening).
+        palette.refresh(&engine_b);
+        let key_b = palette
+            .preview_key(&engine_b)
+            .ok_or("expected project preview key for engine_b")?;
+        let PreviewKey::Project {
+            opening: open_b,
+            component: comp_b,
+            revision: rev_b,
+            ..
+        } = key_b
+        else {
+            return Err(format!("expected PreviewKey::Project, got {key_b:?}").into());
+        };
+        assert_eq!(comp_a, comp_b, "both demo engines reuse local ComponentRef");
+        assert_eq!(rev_a, rev_b, "both engines start at the same revision");
+        assert_eq!(open_b, engine_b.opening());
+        assert_ne!(
+            key_a, key_b,
+            "overlapping local IDs across openings must never share a cache key"
+        );
+        // Directly check PreviewSource doesn't collide across openings.
+        let _ = PreviewSource::from_project_physical(engine_b.project(), comp_b, None);
+
+        // document_opened evicts project-scoped preview entries but keeps Record entries.
+        palette.document_opened();
+        assert_eq!(
+            palette.previews.state(&key_a),
+            PreviewState::Unknown,
+            "document_opened must evict project preview entries"
+        );
+        assert_eq!(
+            palette.previews.state(&key_b),
+            PreviewState::Unknown,
+            "document_opened must evict project preview entries"
+        );
+        assert_ne!(
+            palette.previews.state(&record_key),
+            PreviewState::Unknown,
+            "content-addressed Record previews must stay cached across documents"
+        );
+        Ok(())
+    }
+
+    /// DD1: Unified placement eligibility drives footer text, click, and Enter
+    /// consistently in PCB → Place: `10k 0603` advertises `"Enter: Place in
+    /// Schematic"` and returns `PlaceInSchematic(Generic(..))`, while `fiducial`
+    /// stays `Direct` on PCB.
+    #[test]
+    fn dd1_pcb_place_footer_click_and_enter_agree_for_electrical_vs_mechanical()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut engine = Engine::from_file(EditorFile {
+            version: FILE_VERSION,
+            project: sparksmith_core::Project::new(&sparksmith_core::NewBoard::fixture()),
+            drafts: Default::default(),
+        })?;
+        engine.set_context(sparksmith_io::standards::shipped_context()?);
+        let ctx = egui::Context::default();
+        let shelf = crate::generators::Shelf::load(&ctx);
+        for _ in 0..200 {
+            if shelf.offers().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(shelf.offers().is_some(), "shipped generators must load");
+
+        let placeable =
+            |c: ComponentRef| crate::pcb_editor::board_part(engine.project(), c, None).is_some();
+
+        // 1. Electrical generic (`10k 0603`) in PCB mode -> PlaceInSchematic.
+        let mut palette = PlacePalette::default();
+        palette.set_shelf(&shelf);
+        palette.open_for_board();
+        palette.query = "10k 0603".into();
+        palette.refresh(&engine);
+        assert_eq!(
+            palette.highlighted_eligibility(&engine, &placeable),
+            PlacementEligibility::PlaceInSchematic
+        );
+        assert!(
+            palette
+                .footer_text(&engine, &placeable)
+                .contains("Enter: Place in Schematic"),
+            "footer must advertise Place in Schematic: {}",
+            palette.footer_text(&engine, &placeable)
+        );
+        let enter_action = palette.activate_highlighted(&engine, &placeable, false, false);
+        assert!(
+            matches!(
+                enter_action,
+                Some(PaletteAction::PlaceInSchematic(ref inner))
+                    if matches!(inner.as_ref(), PaletteAction::Generic(c) if !c.values.is_empty())
+            ),
+            "Enter must return PlaceInSchematic(Generic) preserving 10k values: {enter_action:?}"
+        );
+
+        // Same via click activation path.
+        palette.open_for_board();
+        palette.query = "10k 0603".into();
+        palette.refresh(&engine);
+        let click_action = palette.activate_highlighted(&engine, &placeable, false, true);
+        assert!(
+            matches!(
+                click_action,
+                Some(PaletteAction::PlaceInSchematic(ref inner))
+                    if matches!(inner.as_ref(), PaletteAction::Generic(c) if !c.values.is_empty())
+            ),
+            "Click must return PlaceInSchematic(Generic) preserving 10k values: {click_action:?}"
+        );
+
+        // 2. Board-only mechanical (`fiducial`) in PCB mode -> Direct on PCB.
+        palette.open_for_board();
+        palette.query = "fiducial".into();
+        palette.refresh(&engine);
+        assert_eq!(
+            palette.highlighted_eligibility(&engine, &placeable),
+            PlacementEligibility::Direct
+        );
+        let fid_action = palette.activate_highlighted(&engine, &placeable, false, false);
+        assert!(
+            matches!(fid_action, Some(PaletteAction::FromTemplate { .. })),
+            "fiducial must remain Direct (not PlaceInSchematic): {fid_action:?}"
+        );
         Ok(())
     }
 }

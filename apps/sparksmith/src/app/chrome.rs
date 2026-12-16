@@ -549,6 +549,10 @@ impl App {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(surface), |ui| {
                     ui.set_clip_rect(surface);
                     self.canvas(ui);
+                    if self.schematic.take_handoff_to_schematic() {
+                        self.window().show_workspace(Workspace::Schematic);
+                        ctx.request_repaint();
+                    }
                     // The canvas's overlays stay in the clear part.
                     ui.set_clip_rect(layout.canvas);
                     let badge = if layout.inspector.is_some() {
@@ -801,8 +805,13 @@ impl App {
                 ),
             })
             .collect();
+        let signed_in = self.signed_in_handle().is_some();
+        let ai_ready = signed_in
+            || self.assistant.active_provider_label.is_some()
+            || self.assistant.model.is_some();
         let home_state = super::welcome::HomeState {
-            signed_in: self.signed_in_handle().is_some(),
+            signed_in,
+            ai_ready,
             ai_mode_label: self.home_ai_mode_label(),
             recent: self.recent_items(),
             recoveries: self.files.recovery_summaries(),

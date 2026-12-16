@@ -116,33 +116,78 @@ pub fn canvas_hint(painter: &Painter, rect: Rect, inset: f32, text: &str) {
     canvas_hint_clearing(painter, rect, inset, 2, text);
 }
 
+/// Computed placement for [`canvas_hint_clearing`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasHintPlacement {
+    /// Background pill rectangle containing the hint text.
+    pub rect: Rect,
+    /// Bounding rectangle of the centred navigation bar that the hint clears.
+    pub nav_rect: Rect,
+    /// Whether the hint was moved above the navigation bar because the space
+    /// beside it was too narrow.
+    pub above_nav: bool,
+}
+
+/// Bounding rectangle of the centred floating navigation bar for `nav_buttons`.
+pub fn navigation_bar_rect(rect: Rect, inset: f32, nav_buttons: u8) -> Rect {
+    let t = Tokens::get();
+    let n = f32::from(nav_buttons);
+    let width = n * t.control_height + (n + 1.0) * t.space_4;
+    let height = navigation_bar_height();
+    Rect::from_min_size(
+        egui::pos2(
+            rect.center().x - width * 0.5,
+            rect.bottom() - inset - height,
+        ),
+        vec2(width, height),
+    )
+}
+
 /// [`canvas_hint`], clearing a centred navigation bar of `nav_buttons`
-/// buttons (e.g. four in PCB Layout / 3D).
+/// buttons (e.g. four in PCB Layout / 3D). When the strip to the left of the
+/// navigation bar is too narrow for `text`, the hint sits cleanly above the
+/// navigation bar instead of truncating to a few characters.
 pub fn canvas_hint_clearing(
     painter: &Painter,
     rect: Rect,
     inset: f32,
     nav_buttons: u8,
     text: &str,
-) {
+) -> CanvasHintPlacement {
     let t = Tokens::get();
-    // Half the navigation bar (`n * control_height + (n + 1) * space_4`) plus a gap.
-    let n = f32::from(nav_buttons);
-    let buttons = 0.5 * (n * t.control_height + (n + 1.0) * t.space_4) + t.space_8;
+    let nav_rect = navigation_bar_rect(rect, inset, nav_buttons);
     let left = rect.left() + inset;
-    let width = (rect.center().x - buttons - left).max(0.0);
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        text.to_owned(),
-        egui::FontId::proportional(t.font_small),
-        t.text_dim,
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
-    let galley = painter.layout_job(job);
-    let at = egui::pos2(left, rect.bottom() - inset - galley.size().y);
+    let side_width = (nav_rect.left() - t.space_8 - left).max(0.0);
+    let full_width = (rect.width() - 2.0 * inset).max(0.0);
+    let font = egui::FontId::proportional(t.font_small);
+    let natural = painter.layout_no_wrap(text.to_owned(), font.clone(), t.text_dim);
+    let above_nav = natural.size().x > side_width && full_width > side_width;
+    let galley = if above_nav {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, t.text_dim, full_width);
+        job.wrap.max_rows = 2;
+        painter.layout_job(job)
+    } else {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, t.text_dim);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(side_width);
+        painter.layout_job(job)
+    };
+    let at = if above_nav {
+        egui::pos2(
+            left,
+            (nav_rect.top() - t.space_6 - galley.size().y).max(rect.top() + inset),
+        )
+    } else {
+        egui::pos2(left, rect.bottom() - inset - galley.size().y)
+    };
     // On the panel colour, as the canvas's hover tags are, so the line
     // stays readable over copper or anything else drawn under it.
     let back =
         egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(t.space_4, t.space_2));
     painter.rect_filled(back, t.radius_sm, t.panel);
     painter.galley(at, galley, t.text_dim);
+    CanvasHintPlacement {
+        rect: back,
+        nav_rect,
+        above_nav,
+    }
 }

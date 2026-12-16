@@ -85,12 +85,21 @@ pub(crate) mod deep_link {
             project: SyncProjectRef,
             revision: SyncHash,
         },
-        /// `sparksmith://open/part/{folder}/{name}[?version={ver}]`
+        /// `sparksmith://open/part/{folder}/{name}[?version={ver}|rev={rev}]`
         OpenPart {
             folder: String,
             name: String,
             version: Option<String>,
         },
+        /// `sparksmith://library[?q={query}]`
+        OpenLibrary { query: Option<String> },
+        /// `sparksmith://library/generate[/{generator}][?generator={g}&preset={p}]`
+        OpenGenerator {
+            generator: Option<String>,
+            preset: Option<String>,
+        },
+        /// `sparksmith://assist/datasheet-to-component[?q={query}]`
+        OpenDatasheetWorkflow { query: Option<String> },
         /// `sparksmith://auth/callback?code=...&state=...`
         AuthCallback { code: String, state: String },
     }
@@ -232,15 +241,54 @@ pub(crate) mod deep_link {
             ["open", "part", folder, name] => {
                 let folder = decode_safe_segment(folder, "folder")?;
                 let name = decode_safe_segment(name, "part name")?;
-                let version = match query_value(&query, "version") {
-                    Some(v) => Some(validate_version(v)?),
-                    None => None,
-                };
+                let version =
+                    match query_value(&query, "version").or_else(|| query_value(&query, "rev")) {
+                        Some(v) => Some(validate_version(v)?),
+                        None => None,
+                    };
                 Ok(DeepLink::OpenPart {
                     folder,
                     name,
                     version,
                 })
+            }
+            ["library"] => {
+                let q = match query_value(&query, "q").or_else(|| query_value(&query, "query")) {
+                    Some(raw) => validate_optional_query(raw, "query")?,
+                    None => None,
+                };
+                Ok(DeepLink::OpenLibrary { query: q })
+            }
+            ["library", "generate"] => {
+                let generator = match query_value(&query, "generator")
+                    .or_else(|| query_value(&query, "name"))
+                {
+                    Some(raw) => Some(decode_safe_segment(raw, "generator")?),
+                    None => None,
+                };
+                let preset = match query_value(&query, "preset") {
+                    Some(raw) => Some(decode_safe_segment(raw, "preset")?),
+                    None => None,
+                };
+                Ok(DeepLink::OpenGenerator { generator, preset })
+            }
+            ["library", "generate", name] => {
+                let generator = Some(decode_safe_segment(name, "generator")?);
+                let preset = match query_value(&query, "preset") {
+                    Some(raw) => Some(decode_safe_segment(raw, "preset")?),
+                    None => None,
+                };
+                Ok(DeepLink::OpenGenerator { generator, preset })
+            }
+            ["assist", "datasheet-to-component"] => {
+                let q = match query_value(&query, "q")
+                    .or_else(|| query_value(&query, "query"))
+                    .or_else(|| query_value(&query, "part"))
+                {
+                    Some(raw) => validate_optional_query(raw, "query")?,
+                    None => None,
+                };
+                Ok(DeepLink::OpenDatasheetWorkflow { query: q })
             }
             ["auth", "callback"] => {
                 let code = query_value(&query, "code")
@@ -294,6 +342,18 @@ pub(crate) mod deep_link {
             return Err("invalid version parameter in part link".into());
         }
         Ok(raw.to_owned())
+    }
+
+    fn validate_optional_query(raw: &str, label: &str) -> Result<Option<String>, String> {
+        if raw.len() > 256 || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!("invalid {label} parameter in link"));
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_owned()))
+        }
     }
 
     fn validate_auth_param(raw: &str, label: &str) -> Result<String, String> {
@@ -1308,6 +1368,7 @@ impl App {
 
     fn dispatch_deep_link(&mut self, ctx: &egui::Context, link: deep_link::DeepLink) {
         self.welcome = None;
+        self.enter_project();
         match link {
             deep_link::DeepLink::OpenProject {
                 project,
@@ -1354,7 +1415,14 @@ impl App {
             } => {
                 self.window()
                     .show_workspace(crate::shell::Workspace::Schematic);
-                self.schematic.palette_mut().open();
+                {
+                    let palette = self.schematic.palette_mut();
+                    palette.open_part_target(folder.clone(), name.clone(), version.clone());
+                    palette.refresh_now(&self.engine);
+                    if let Some((generation, text)) = palette.take_online_request() {
+                        self.sources.online_search(generation, &text);
+                    }
+                }
                 let ver_suffix = version
                     .as_deref()
                     .map(|v| format!(" v{v}"))
@@ -1363,6 +1431,60 @@ impl App {
                     Level::Info,
                     format!("Opened part palette for {folder}/{name}{ver_suffix}"),
                 );
+            }
+            deep_link::DeepLink::OpenLibrary { query } => {
+                self.window()
+                    .show_workspace(crate::shell::Workspace::Schematic);
+                let query_text = query.unwrap_or_default();
+                {
+                    let palette = self.schematic.palette_mut();
+                    palette.open_for_query(query_text.clone());
+                    palette.refresh_now(&self.engine);
+                    if let Some((generation, text)) = palette.take_online_request() {
+                        self.sources.online_search(generation, &text);
+                    }
+                }
+                if query_text.is_empty() {
+                    self.say(Level::Info, "Opened library palette");
+                } else {
+                    self.say(
+                        Level::Info,
+                        format!("Opened library palette for {query_text}"),
+                    );
+                }
+            }
+            deep_link::DeepLink::OpenGenerator { generator, preset } => {
+                self.window().show_workspace(crate::shell::Workspace::Part);
+                let _ = self.part.on_tool("component-new", &self.engine);
+                let target = match (generator.as_deref(), preset.as_deref()) {
+                    (Some(g), Some(p)) => format!(" for {g} ({p})"),
+                    (Some(g), None) => format!(" for {g}"),
+                    (None, Some(p)) => format!(" for {p}"),
+                    (None, None) => String::new(),
+                };
+                self.say(
+                    Level::Info,
+                    format!("Opened component generator gallery{target}"),
+                );
+            }
+            deep_link::DeepLink::OpenDatasheetWorkflow { query } => {
+                self.assistant.open = true;
+                self.assistant.folded = false;
+                let mut inputs = serde_json::Map::new();
+                if let Some(q) = &query {
+                    let clipped: String = q.chars().take(64).collect();
+                    inputs.insert("part".to_owned(), serde_json::Value::String(clipped));
+                }
+                if let Err(why) = self.workflow_cards.offer("part-design", inputs, "") {
+                    self.say(Level::Warning, why);
+                } else if let Some(q) = &query {
+                    self.say(
+                        Level::Info,
+                        format!("Opened Datasheet → Component workflow for {q}"),
+                    );
+                } else {
+                    self.say(Level::Info, "Opened Datasheet → Component workflow");
+                }
             }
             deep_link::DeepLink::AuthCallback { .. } => {
                 // Never log or expose auth callback parameters; refresh account state.
@@ -5768,6 +5890,215 @@ mod tests {
                 y_nm: None,
                 refdes: None,
             }
+        );
+        Ok(())
+    }
+
+    /// HD2: Every Hub-emitted `sparksmith://` URI parses cleanly into a typed
+    /// [`deep_link::DeepLink`] variant.
+    #[test]
+    fn deep_link_parses_all_hub_emitted_uris() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            deep_link::parse("sparksmith://library")?,
+            deep_link::DeepLink::OpenLibrary { query: None }
+        );
+        assert_eq!(
+            deep_link::parse("sparksmith://library?q=4.7k%200603")?,
+            deep_link::DeepLink::OpenLibrary {
+                query: Some("4.7k 0603".into()),
+            }
+        );
+        assert_eq!(
+            deep_link::parse("sparksmith://library/generate")?,
+            deep_link::DeepLink::OpenGenerator {
+                generator: None,
+                preset: None,
+            }
+        );
+        assert_eq!(
+            deep_link::parse("sparksmith://library/generate?generator=chip&preset=0603")?,
+            deep_link::DeepLink::OpenGenerator {
+                generator: Some("chip".into()),
+                preset: Some("0603".into()),
+            }
+        );
+        assert_eq!(
+            deep_link::parse("sparksmith://library/generate/gull-wing?preset=soic-8")?,
+            deep_link::DeepLink::OpenGenerator {
+                generator: Some("gull-wing".into()),
+                preset: Some("soic-8".into()),
+            }
+        );
+        assert_eq!(
+            deep_link::parse("sparksmith://assist/datasheet-to-component")?,
+            deep_link::DeepLink::OpenDatasheetWorkflow { query: None }
+        );
+        assert_eq!(
+            deep_link::parse("sparksmith://assist/datasheet-to-component?q=TPS63020")?,
+            deep_link::DeepLink::OpenDatasheetWorkflow {
+                query: Some("TPS63020".into()),
+            }
+        );
+        assert_eq!(
+            deep_link::parse(
+                "sparksmith://open/part/sparksmith-generated-parts/chip-resistor-0603-091828?rev=1"
+            )?,
+            deep_link::DeepLink::OpenPart {
+                folder: "sparksmith-generated-parts".into(),
+                name: "chip-resistor-0603-091828".into(),
+                version: Some("1".into()),
+            }
+        );
+        Ok(())
+    }
+
+    /// HD2: Dispatching Hub deep links updates real desktop UI state:
+    /// `OpenPart` pre-filters, triggers online/local lookup, and selects the
+    /// exact target part; `OpenLibrary`, `OpenGenerator`, and
+    /// `OpenDatasheetWorkflow` open their respective surfaces cleanly.
+    #[test]
+    fn deep_link_dispatch_open_part_library_generator_and_datasheet() -> Fallible {
+        use sparksmith_automation::session::online::OnlineHit;
+        use sparksmith_core::catalog::{CatalogEntry, Hit, Source};
+        use sparksmith_core::ids::{DefinitionId, LibraryId, SourceLineageId};
+        use sparksmith_core::{DefinitionKind, Revision};
+
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.enter_home();
+
+        // 1. OpenPart: switches to Schematic, opens palette pre-filtered to target,
+        //    sets DeepLinkPartTarget, and selects the matching part when online/local
+        //    results arrive (not just a toast!).
+        ax.app
+            .schematic
+            .palette_mut()
+            .set_online(Some("Sparksmith Hub".into()));
+        let link = deep_link::parse(
+            "sparksmith://open/part/sparksmith-generated-parts/chip-resistor-0603?version=2",
+        )?;
+        ax.app.dispatch_deep_link(&ax.ctx.clone(), link);
+        assert_eq!(ax.app.stage, crate::app::WorkspaceStage::Project);
+        assert_eq!(ax.app.workspace, Workspace::Schematic);
+        assert!(ax.app.schematic.palette_ref().is_open());
+        assert_eq!(ax.app.schematic.palette_ref().query(), "chip-resistor-0603");
+        assert_eq!(
+            ax.app.schematic.palette_ref().part_target(),
+            Some(&crate::place_palette::DeepLinkPartTarget {
+                folder: "sparksmith-generated-parts".into(),
+                name: "chip-resistor-0603".into(),
+                version: Some("2".into()),
+            })
+        );
+        // Simulate an online reply containing a decoy + the exact requested publisher/name/rev.
+        let generation = ax.app.schematic.palette_ref().online_generation();
+        let make_online = |id: &str, name: &str, rev: u32, lineage: u128| OnlineHit {
+            id: id.to_owned(),
+            review: "reviewed".to_owned(),
+            hit: Hit {
+                tier: sparksmith_core::catalog::MatchTier::Exact,
+                favourite: false,
+                matched: Vec::new(),
+                entry: CatalogEntry {
+                    source: Source::Online(LibraryId(9)),
+                    kind: DefinitionKind::Component,
+                    lineage: DefinitionId(lineage as u64),
+                    revision: Some(Revision(rev)),
+                    name: name.to_owned(),
+                    description: String::new(),
+                    draft: false,
+                    fields: Vec::new(),
+                    packages: vec!["0603".into()],
+                    badges: Default::default(),
+                    used: 0,
+                    manufacturer: None,
+                    mpn: None,
+                    implements: None,
+                    source_lineage: Some(SourceLineageId(lineage)),
+                    update: None,
+                    origin: None,
+                    shapes: Vec::new(),
+                    generated: None,
+                    takes: Vec::new(),
+                    recipe: None,
+                    fits: Vec::new(),
+                    reference_blocks: Vec::new(),
+                    advisory: None,
+                },
+            },
+        };
+        ax.app
+            .schematic
+            .palette_mut()
+            .set_online_reply(crate::online_library::OnlineSearch {
+                generation,
+                text: "chip-resistor-0603".into(),
+                result: Ok(sparksmith_automation::session::online::OnlineReport {
+                    source: "Sparksmith Hub".into(),
+                    total: 2,
+                    results: vec![
+                        make_online("other-pub/chip-resistor-0603", "chip-resistor-0603", 1, 101),
+                        make_online(
+                            "sparksmith-generated-parts/chip-resistor-0603",
+                            "chip-resistor-0603",
+                            2,
+                            102,
+                        ),
+                    ],
+                    ..Default::default()
+                }),
+            });
+        ax.app.schematic.palette_mut().refresh_now(&ax.app.engine);
+        let picked_hit = ax
+            .app
+            .schematic
+            .palette_ref()
+            .highlighted_hit()
+            .ok_or("expected matching online part to be highlighted")?;
+        assert_eq!(
+            picked_hit.entry.source_lineage,
+            Some(SourceLineageId(102)),
+            "OpenPart must select exact publisher + name + revision match"
+        );
+
+        // 2. OpenLibrary: opens palette pre-filtered to query.
+        ax.app.dispatch_deep_link(
+            &ax.ctx.clone(),
+            deep_link::parse("sparksmith://library?q=10k%200603")?,
+        );
+        assert_eq!(ax.app.workspace, Workspace::Schematic);
+        assert!(ax.app.schematic.palette_ref().is_open());
+        assert_eq!(ax.app.schematic.palette_ref().query(), "10k 0603");
+        assert_eq!(ax.app.schematic.palette_ref().part_target(), None);
+
+        // 3. OpenGenerator: switches to Component workspace and opens generator gallery.
+        ax.app.dispatch_deep_link(
+            &ax.ctx.clone(),
+            deep_link::parse("sparksmith://library/generate?generator=chip")?,
+        );
+        assert_eq!(ax.app.workspace, Workspace::Part);
+        let ribbon = ax.app.part.ribbon(&ax.app.engine);
+        let new_selected = ribbon
+            .groups
+            .iter()
+            .flat_map(|g| g.tools.iter())
+            .any(|t| t.id == "component-new" && t.selected);
+        assert!(
+            new_selected,
+            "OpenGenerator must open the New component generator gallery"
+        );
+
+        // 4. OpenDatasheetWorkflow: opens & unfolds assistant and offers part-design workflow.
+        let before_offers = ax.app.workflow_cards.offers();
+        ax.app.dispatch_deep_link(
+            &ax.ctx.clone(),
+            deep_link::parse("sparksmith://assist/datasheet-to-component?q=TPS63020")?,
+        );
+        assert!(ax.app.assistant.open);
+        assert!(!ax.app.assistant.folded);
+        assert!(
+            ax.app.workflow_cards.offers() > before_offers,
+            "OpenDatasheetWorkflow must offer the part-design workflow card"
         );
         Ok(())
     }

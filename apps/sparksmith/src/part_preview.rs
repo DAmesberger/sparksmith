@@ -56,9 +56,10 @@ const SHOWN_FOR: Duration = Duration::from_millis(250);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PreviewKey {
     Record(ContentHash),
-    /// A project component revision at one document revision (and optional
-    /// explicit `(binding, footprint)` choice).
+    /// A project component revision at one document opening and revision
+    /// (plus optional explicit `(binding, footprint)` choice).
     Project {
+        opening: u64,
         component: ComponentRef,
         physical: Option<(
             sparksmith_core::ids::DefinitionId,
@@ -116,6 +117,9 @@ struct Shared {
     quit: bool,
     /// The job being read, and what ends it.
     reading: Option<(PreviewKey, Cancel)>,
+    /// Evict project-scoped cached 3D models on the worker (after switching
+    /// or opening another document).
+    evict_project: bool,
 }
 
 /// Drawn from the records: what the 2D thumbnails paint.
@@ -290,6 +294,29 @@ impl PartPreviews {
         self.entries
             .get(key)
             .map_or(PreviewState::Unknown, |e| e.state.clone())
+    }
+
+    /// Evict all project-scoped preview entries and cancel queued/in-flight
+    /// project preview work when another document is opened, keeping
+    /// content-addressed library/registry [`PreviewKey::Record`] entries.
+    pub fn evict_project_entries(&mut self) {
+        self.entries
+            .retain(|k, _| !matches!(k, PreviewKey::Project { .. }));
+        self.order
+            .retain(|k| !matches!(k, PreviewKey::Project { .. }));
+        if let Ok(mut shared) = self.shared.0.lock() {
+            shared
+                .jobs
+                .retain(|j| !matches!(j.key, PreviewKey::Project { .. }));
+            if matches!(shared.shown, Some((PreviewKey::Project { .. }, _))) {
+                shared.shown = None;
+            }
+            if let Some((PreviewKey::Project { .. }, cancel)) = &shared.reading {
+                cancel.set();
+            }
+            shared.evict_project = true;
+        }
+        self.shared.1.notify_all();
     }
 
     /// Take what the worker finished. The pane calls this; tests too.
@@ -613,6 +640,14 @@ impl Worker {
         loop {
             if shared.quit {
                 return Work::Quit;
+            }
+            if shared.evict_project {
+                shared.evict_project = false;
+                self.models
+                    .retain(|(k, _)| !matches!(k, PreviewKey::Project { .. }));
+                if matches!(self.turning, Some((PreviewKey::Project { .. }, _))) {
+                    self.turning = None;
+                }
             }
             if let Some(job) = shared.jobs.pop_back() {
                 return Work::Job(job);

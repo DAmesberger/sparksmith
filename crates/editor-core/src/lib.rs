@@ -256,6 +256,10 @@ impl Operation {
             Self::Variant(instances::variants::VariantCommand::SetPart { instance, .. }) => {
                 Some(*instance)
             }
+            Self::Layout(L::MoveParts { moves, .. }) => match moves.as_slice() {
+                [one] => Some(one.instance),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -849,6 +853,12 @@ impl Step {
 
     /// `operation`'s step on `project`, the document it applies to.
     fn of(operation: &Operation, project: &Project) -> Self {
+        let label = match operation {
+            Operation::Layout(layout::LayoutCommand::MoveParts { moves, .. }) => {
+                Some(layout::LayoutCommand::move_parts_label(moves, project))
+            }
+            _ => None,
+        };
         Self {
             title: operation.title(),
             area: operation.area(),
@@ -856,7 +866,7 @@ impl Step {
                 .instance()
                 .and_then(|id| project.instance(id))
                 .map(|i| i.designator.clone()),
-            label: None,
+            label,
         }
     }
 

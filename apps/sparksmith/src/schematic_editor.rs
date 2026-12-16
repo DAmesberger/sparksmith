@@ -408,6 +408,9 @@ pub struct SchematicEditor {
         Option<sparksmith_core::model::PhysicalChoice>,
         bool,
     )>,
+    /// An electrical choice in PCB → Place requested transitioning to the
+    /// Schematic workspace while preserving `place_values` and `physical` (`DD1`).
+    handoff_to_schematic: bool,
     /// Explicit package/footprint choice armed alongside `self.component`.
     physical: Option<sparksmith_core::model::PhysicalChoice>,
     /// The Resolve parts card.
@@ -513,6 +516,7 @@ impl Default for SchematicEditor {
             template_form: None,
             making: None,
             board_pick: None,
+            handoff_to_schematic: false,
             physical: None,
             template_armed: None,
             place_values: Vec::new(),
@@ -870,8 +874,9 @@ impl SchematicEditor {
     }
 
     /// The Place palette over the PCB canvas `area` while it chooses a part
-    /// for the board: the create of a generator part once it is made, as
-    /// the schematic makes one.
+    /// for the board: board-only mechanical parts place directly on the board,
+    /// while electrical parts transition cleanly into Schematic placement
+    /// preserving `place_values` and `physical` (`DD1`).
     pub fn board_palette(
         &mut self,
         ui: &mut egui::Ui,
@@ -881,7 +886,41 @@ impl SchematicEditor {
         let made = self.settle_template(ui.ctx(), engine);
         let project = engine.project();
         let placeable = |c: ComponentRef| crate::pcb_editor::board_part(project, c, None).is_some();
+        let mut handed_off = false;
         match self.palette.show(ui, area, engine, &placeable) {
+            Some(PaletteAction::PlaceInSchematic(inner)) => {
+                handed_off = true;
+                self.palette.set_for_board(false);
+                self.handoff_to_schematic = true;
+                match *inner {
+                    PaletteAction::Generic(candidate) => {
+                        let request = crate::generators::MakeRequest::of_candidate(&candidate);
+                        let query = self.palette.query().to_owned();
+                        self.choose_made(ui.ctx(), engine, &candidate.standing, request, query);
+                    }
+                    PaletteAction::FromTemplate { hit, query } => {
+                        let request = crate::generators::MakeRequest::of_preset(&hit);
+                        self.choose_made(ui.ctx(), engine, &hit.standing, request, query);
+                    }
+                    PaletteAction::Place {
+                        component,
+                        physical,
+                        ..
+                    }
+                    | PaletteAction::Pick {
+                        component,
+                        physical,
+                    } => {
+                        self.component = Some(component);
+                        self.physical = physical;
+                        self.tool = Tool::Place;
+                    }
+                    PaletteAction::Close
+                    | PaletteAction::Assign { .. }
+                    | PaletteAction::UpdateAndAssign { .. }
+                    | PaletteAction::PlaceInSchematic(_) => {}
+                }
+            }
             Some(
                 PaletteAction::Place {
                     component,
@@ -907,10 +946,17 @@ impl SchematicEditor {
             }
             _ => {}
         }
-        // The board places no values a search named.
-        self.place_values.clear();
-        self.tool = Tool::Select;
+        if !handed_off {
+            // Only clear schematic placement state when staying in board mode.
+            self.place_values.clear();
+            self.tool = Tool::Select;
+        }
         made
+    }
+
+    /// Whether PCB → Place handed an electrical part off to Schematic (once).
+    pub fn take_handoff_to_schematic(&mut self) -> bool {
+        std::mem::take(&mut self.handoff_to_schematic)
     }
 
     /// The component chosen for the board, once, its explicit physical choice
@@ -2280,7 +2326,7 @@ impl SchematicEditor {
                 self.choose_made(ui.ctx(), engine, &candidate.standing, request, query);
             }
             Some(PaletteAction::Close) => self.tool = Tool::Select,
-            None => {}
+            Some(PaletteAction::PlaceInSchematic(_)) | None => {}
         }
         if made.is_some() {
             output = made;

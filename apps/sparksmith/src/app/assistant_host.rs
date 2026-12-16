@@ -49,6 +49,42 @@ const LABEL_CHARS: usize = 60;
 /// The entry that asks the person on a question card: it shows no view, so
 /// the rule for moving the view does not hold it.
 const ASK: &str = "assist.ask";
+/// Temp egui data key remembering an explicit narrow-viewport unfold toggle.
+const ASSISTANT_NARROW_UNFOLD_ID: &str = "assistant-narrow-unfold-override";
+/// Minimum clear canvas width (logical px) reserved before the assistant column
+/// auto-folds to its narrow strip (`assistant::STRIP_WIDTH`).
+pub(crate) const MIN_CANVAS_FOR_ASSISTANT: f32 = 420.0;
+
+/// Clear canvas width that would remain if the assistant were unfolded at
+/// `assistant_width`, accounting for the docked inspector card when visible.
+pub(crate) fn canvas_width_with_assistant(
+    viewport_width: f32,
+    assistant_width: f32,
+    inspector_shown: bool,
+) -> f32 {
+    let workspace_w = (viewport_width - assistant_width).max(0.0);
+    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(workspace_w, 600.0));
+    let mode = if inspector_shown {
+        super::chrome::InspectorMode::Shown
+    } else {
+        super::chrome::InspectorMode::Hidden
+    };
+    super::chrome::layout(
+        area,
+        super::chrome::BrowserMode::Hidden,
+        super::chrome::BROWSER_WIDTH,
+        mode,
+    )
+    .canvas
+    .width()
+}
+
+/// Whether the assistant column should auto-fold into `assistant::STRIP_WIDTH`
+/// to preserve at least [`MIN_CANVAS_FOR_ASSISTANT`] px for the canvas.
+pub(crate) fn should_auto_fold_assistant(viewport_width: f32, inspector_shown: bool) -> bool {
+    canvas_width_with_assistant(viewport_width, assistant::MIN_WIDTH, inspector_shown)
+        < MIN_CANVAS_FOR_ASSISTANT
+}
 
 /// The kind of action a question is about, as Settings › AI's permissions
 /// name it.
@@ -580,7 +616,16 @@ impl App {
         let frame = host
             .edge_frame(t.panel)
             .inner_margin(egui::Margin::same(t.space_8 as i8));
-        let actions = if self.assistant.folded {
+        let override_id = egui::Id::unique(ASSISTANT_NARROW_UNFOLD_ID);
+        let narrow = should_auto_fold_assistant(ui.available_width(), self.inspector_mode.shown());
+        if !narrow {
+            ctx.data_mut(|d| d.remove_temp::<bool>(override_id));
+        }
+        let user_unfolded = ctx
+            .data(|d| d.get_temp::<bool>(override_id))
+            .unwrap_or(false);
+        let effective_folded = self.assistant.folded || (narrow && !user_unfolded);
+        let actions = if effective_folded {
             let panel = host
                 .edge("assistant-strip", edge)
                 .resizable(false)
@@ -601,11 +646,13 @@ impl App {
                 context: assistant::context_line(&context),
                 folder: self.project_folder(),
             };
+            let max_w =
+                (ui.available_width() * 0.55).clamp(assistant::MIN_WIDTH, assistant::MAX_WIDTH);
             let panel = host
                 .edge("assistant-column", edge)
                 .resizable(true)
-                .default_size(assistant::DEFAULT_WIDTH)
-                .size_range(assistant::MIN_WIDTH..=assistant::MAX_WIDTH);
+                .default_size(assistant::DEFAULT_WIDTH.min(max_w))
+                .size_range(assistant::MIN_WIDTH..=max_w);
             let cards = &mut self.workflow_cards;
             host.show_edge(ui, panel, frame, |ui| {
                 super::help_sheet::region(ui, ui.max_rect(), "panel/assistant", 1);
@@ -961,7 +1008,12 @@ impl App {
                 };
                 self.open_feedback_modal(ctx, entry_point, turn_id);
             }
-            Action::Fold(folded) => self.assistant.folded = folded,
+            Action::Fold(folded) => {
+                self.assistant.folded = folded;
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::unique(ASSISTANT_NARROW_UNFOLD_ID), !folded);
+                });
+            }
             Action::Dock(dock) => self.assistant.dock = dock,
             Action::Close => self.assistant.open = false,
             Action::Card(action) => self.workflow_card_action(action),

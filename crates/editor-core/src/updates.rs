@@ -261,6 +261,11 @@ pub struct UpdatePlan {
     /// the conflicting tracks are removed.
     #[serde(default)]
     pub findings: FindingsDiff,
+    /// Temporary board findings suppressed from [`Self::findings`] because
+    /// they follow solely from newly staged parts sitting beside the board
+    /// edge (live board checks still report them until the parts are placed).
+    #[serde(default, skip_serializing_if = "DeferredStagingFindings::is_empty")]
+    pub deferred_staging_findings: DeferredStagingFindings,
     /// The placements the update adds or moves, as they will be, for a
     /// canvas preview of the result.
     #[serde(default)]
@@ -278,6 +283,32 @@ pub struct UpdatePlan {
     /// footprint is placed and each mapped terminal's pad residual.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fits: Vec<PlacementFit>,
+}
+
+/// Summary of temporary board findings deferred from [`FindingsDiff`] while
+/// newly staged parts wait beside the board edge.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeferredStagingFindings {
+    /// Total deferred temporary findings (off-board + unrouted followers).
+    pub total: usize,
+    /// Deferred off-board / edge-clearance pad & part findings.
+    pub off_board: usize,
+    /// Deferred unrouted-net follower findings caused by staged pads.
+    pub unrouted_followers: usize,
+    /// Designators of staged parts responsible for the deferred findings,
+    /// sorted in natural designator order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<String>,
+    /// Instance references for the affected staged parts, for Locate/Show.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<ObjectRef>,
+}
+
+impl DeferredStagingFindings {
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
 }
 
 /// Whether a replaced instance keeps its lands and drills. Each pad's copper
@@ -345,6 +376,7 @@ impl UpdatePlan {
             warning_lines: vec![],
             conflicts: vec![],
             findings: FindingsDiff::default(),
+            deferred_staging_findings: DeferredStagingFindings::default(),
             planned_placements: vec![],
             merges_named: vec![],
             copper: vec![],
@@ -2568,16 +2600,28 @@ fn findings_with(
 }
 
 /// [`findings`] of `next` without what merely follows from the parts the
-/// update stages beside the board (placed in `next`, not in `project`):
-/// their copper past the board edge, which is their staging area, and the
-/// other pads of a net they join, which report unrouted only because a
-/// staged pad is not connected yet (a routed GND listed every pad for one
-/// new capacitor). The board checks still report them until they are placed.
+/// update stages beside the board (placed in `next`, not in `project`).
+#[cfg(test)]
 fn findings_after(
     project: &Project,
     next: &Project,
     settings: &layout::CheckSettings,
 ) -> Vec<Finding> {
+    findings_after_with_deferred(project, next, settings).0
+}
+
+/// [`findings`] of `next` without what merely follows from the parts the
+/// update stages beside the board (placed in `next`, not in `project`):
+/// their copper past the board edge, which is their staging area, and the
+/// other pads of a net they join, which report unrouted only because a
+/// staged pad is not connected yet (a routed GND listed every pad for one
+/// new capacitor). The board checks still report them until they are placed;
+/// the returned [`DeferredStagingFindings`] summarizes what was deferred.
+fn findings_after_with_deferred(
+    project: &Project,
+    next: &Project,
+    settings: &layout::CheckSettings,
+) -> (Vec<Finding>, DeferredStagingFindings) {
     let staged: BTreeSet<Id> = next
         .placements
         .iter()
@@ -2618,19 +2662,73 @@ fn findings_after(
             _ => None,
         })
     };
-    let staged_nets: BTreeSet<Id> = all
-        .iter()
-        .filter(|f| f.code == "board.unrouted" && staged_pad(f))
-        .filter_map(net_of)
-        .collect();
+    let mut staged_nets: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    for f in &all {
+        if f.code == "board.unrouted"
+            && staged_pad(f)
+            && let Some(net) = net_of(f)
+        {
+            let entry = staged_nets.entry(net).or_default();
+            for obj in &f.objects {
+                if let ObjectRef::Pad { instance, .. } = obj
+                    && staged.contains(instance)
+                {
+                    entry.insert(*instance);
+                }
+            }
+        }
+    }
     let follows = |f: &Finding| {
         f.code == "board.unrouted"
             && !staged_pad(f)
-            && net_of(f).is_some_and(|n| staged_nets.contains(&n))
+            && net_of(f).is_some_and(|n| staged_nets.contains_key(&n))
     };
-    all.into_iter()
-        .filter(|f| !off_board(f) && !follows(f))
-        .collect()
+    let mut kept = Vec::with_capacity(all.len());
+    let mut off_board_count = 0usize;
+    let mut unrouted_followers = 0usize;
+    let mut affected: BTreeSet<Id> = BTreeSet::new();
+    for f in all {
+        if off_board(&f) {
+            off_board_count += 1;
+            for obj in &f.objects {
+                match obj {
+                    ObjectRef::Pad { instance, .. } | ObjectRef::Instance { id: instance }
+                        if staged.contains(instance) =>
+                    {
+                        affected.insert(*instance);
+                    }
+                    _ => {}
+                }
+            }
+        } else if follows(&f) {
+            unrouted_followers += 1;
+            if let Some(net) = net_of(&f)
+                && let Some(instances) = staged_nets.get(&net)
+            {
+                affected.extend(instances.iter().copied());
+            }
+        } else {
+            kept.push(f);
+        }
+    }
+    let mut parts: Vec<String> = affected
+        .iter()
+        .filter_map(|id| next.instance(*id).map(|i| i.designator.clone()))
+        .collect();
+    parts.sort_by_key(|d| crate::instances::designator_key(d));
+    parts.dedup();
+    let refs = affected
+        .into_iter()
+        .map(|id| ObjectRef::Instance { id })
+        .collect();
+    let deferred = DeferredStagingFindings {
+        total: off_board_count + unrouted_followers,
+        off_board: off_board_count,
+        unrouted_followers,
+        parts,
+        refs,
+    };
+    (kept, deferred)
 }
 
 /// For a placement whose Part is one the generator of `target`'s lineage
@@ -3386,10 +3484,9 @@ pub(crate) fn preview(
             change_refs(&change),
         );
     }
-    plan.findings = review::findings_diff(
-        findings_with(project, graph, settings),
-        findings_after(project, &next, settings),
-    );
+    let (after_findings, deferred) = findings_after_with_deferred(project, &next, settings);
+    plan.findings = review::findings_diff(findings_with(project, graph, settings), after_findings);
+    plan.deferred_staging_findings = deferred;
     plan.findings.new_rows = crate::issues::finding_rows(&next, &plan.findings.new);
     plan.findings.resolved_rows = crate::issues::finding_rows(project, &plan.findings.resolved);
     plan.planned_placements = next

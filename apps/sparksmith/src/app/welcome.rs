@@ -107,6 +107,8 @@ pub(super) struct FeaturedExampleCard {
 pub(super) struct HomeState {
     /// Whether the user is currently signed in to Sparksmith Hub.
     pub signed_in: bool,
+    /// Whether an AI account or provider/model is currently configured.
+    pub ai_ready: bool,
     /// Active AI mode or provider label shown quietly beside `Start building →`
     /// (e.g. `"EU Hybrid"`, `"EU Sovereign"`, `"Frontier"`, `"Anthropic"`, or
     /// `"Set up AI…"`). Never hardcoded to a model ID.
@@ -232,6 +234,7 @@ pub(super) fn show(
                         content_w,
                         &mut prompt_text,
                         mode,
+                        state.ai_ready,
                         &state.ai_mode_label,
                         &mut choice,
                     );
@@ -268,6 +271,7 @@ pub(super) fn show(
                     ui.add_space(t.space_24 + t.space_4);
 
                     // 4. Two-column lower section: START (left) + RECENT (right)
+                    let has_recent = state.recent.iter().any(|item| item.available);
                     let gap = t.space_24;
                     let two_col = content_w >= 640.0;
                     if two_col {
@@ -278,7 +282,7 @@ pub(super) fn show(
                             ui.vertical(|ui| {
                                 ui.set_width(start_w);
                                 ui.set_max_width(start_w);
-                                render_start_column(ui, &mut choice);
+                                render_start_column(ui, has_recent, &mut choice);
                             });
                             ui.vertical(|ui| {
                                 ui.set_width(recent_w);
@@ -295,7 +299,7 @@ pub(super) fn show(
                             });
                         });
                     } else {
-                        render_start_column(ui, &mut choice);
+                        render_start_column(ui, has_recent, &mut choice);
                         ui.add_space(t.space_16);
                         render_recent_column(
                             ui,
@@ -342,6 +346,7 @@ fn render_composer(
     width: f32,
     prompt_text: &mut String,
     mode: AssistantMode,
+    ai_ready: bool,
     ai_mode_label: &str,
     choice: &mut Option<Choice>,
 ) {
@@ -391,8 +396,12 @@ fn render_composer(
         }
 
         if had_focus && submit_hotkey && !prompt_text.trim().is_empty() {
-            *choice = Some(Choice::BuildBoardWithAi {
-                prompt: prompt_text.trim().to_owned(),
+            *choice = Some(if ai_ready {
+                Choice::BuildBoardWithAi {
+                    prompt: prompt_text.trim().to_owned(),
+                }
+            } else {
+                Choice::ConnectAi
             });
         }
 
@@ -440,22 +449,41 @@ fn render_composer(
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = t.space_10;
-                if ui_kit::button(ui, "Start building →", Button::Primary)
-                    .on_hover_text(
-                        "Open the 6-stage AI board workflow: requirements, schematic, floorplan, placement, SparkRoute, and fab",
-                    )
-                    .clicked()
-                {
-                    *choice = Some(Choice::BuildBoardWithAi {
-                        prompt: prompt_text.trim().to_owned(),
-                    });
-                }
+                ui.spacing_mut().item_spacing.x = t.space_8;
+                if ai_ready {
+                    if ui_kit::button(ui, "Start building →", Button::Primary)
+                        .on_hover_text(
+                            "Open the 6-stage AI board workflow: requirements, schematic, floorplan, placement, SparkRoute, and fab",
+                        )
+                        .clicked()
+                    {
+                        *choice = Some(Choice::BuildBoardWithAi {
+                            prompt: prompt_text.trim().to_owned(),
+                        });
+                    }
 
-                if !ai_mode_label.is_empty() {
-                    let mode_link = quiet_link_button(ui, ai_mode_label)
-                        .on_hover_text("Change AI mode or provider in Settings › AI");
-                    if mode_link.clicked() {
+                    if !ai_mode_label.is_empty() {
+                        let mode_link = quiet_link_button(ui, ai_mode_label)
+                            .on_hover_text("Change AI mode or provider in Settings › AI");
+                        if mode_link.clicked() {
+                            *choice = Some(Choice::ConnectAi);
+                        }
+                    }
+                } else {
+                    if ui_kit::button(ui, "Start offline", Button::Primary)
+                        .on_hover_text(
+                            "Start locally in Schematic with the First board in 5 steps guide — no account or AI needed",
+                        )
+                        .clicked()
+                    {
+                        *choice = Some(Choice::FirstBoardGuide);
+                    }
+                    if ui_kit::button(ui, "Set up AI…", Button::Normal)
+                        .on_hover_text(
+                            "Connect a Sparksmith account or your own API key in Settings › AI (keeps your typed brief)",
+                        )
+                        .clicked()
+                    {
                         *choice = Some(Choice::ConnectAi);
                     }
                 }
@@ -464,7 +492,7 @@ fn render_composer(
     });
 }
 
-fn render_start_column(ui: &mut Ui, choice: &mut Option<Choice>) {
+fn render_start_column(ui: &mut Ui, has_recent: bool, choice: &mut Option<Choice>) {
     let t = Tokens::get();
     let header_h = (t.font_small + t.space_8).max(20.0);
     ui.allocate_ui_with_layout(
@@ -497,7 +525,7 @@ fn render_start_column(ui: &mut Ui, choice: &mut Option<Choice>) {
     if start_action_row(ui, "library", "Browse Hub…", None, true).clicked() {
         *choice = Some(Choice::BrowseHub);
     }
-    if start_action_row(ui, "help", "First board in 5 steps", None, true).clicked() {
+    if has_recent && start_action_row(ui, "help", "First board in 5 steps", None, true).clicked() {
         *choice = Some(Choice::FirstBoardGuide);
     }
 }
@@ -605,13 +633,21 @@ fn render_recent_column(
         }
     }
 
-    // 2. Recent project cards grid + "Open another project…" dashed card.
+    // 2. When no recent projects exist, reuse the empty Recent space for the
+    //    guided "First board in 5 steps" card (avoiding a duplicate "Open project…").
+    //    Otherwise show recent project cards + "Open another project…".
     let limit = if *show_all {
         EXPANDED_RECENT_CARDS
     } else {
         DEFAULT_RECENT_CARDS
     };
     let visible: Vec<&RecentItem> = available.into_iter().take(limit).collect();
+    if visible.is_empty() {
+        if first_board_guide_card(ui, width).clicked() {
+            *choice = Some(Choice::FirstBoardGuide);
+        }
+        return;
+    }
 
     let gap = t.space_12;
     let cols = if width >= 460.0 {
@@ -638,7 +674,7 @@ fn render_recent_column(
                     if recent_project_card(ui, card_w, item, &age, thumb, slot).clicked() {
                         *choice = Some(Choice::OpenRecent(item.path.clone()));
                     }
-                } else if open_another_project_card(ui, card_w, !visible.is_empty()).clicked() {
+                } else if open_another_project_card(ui, card_w, true).clicked() {
                     *choice = Some(Choice::OpenProject);
                 }
             }
@@ -1261,6 +1297,71 @@ fn recent_project_card(
     response.on_hover_text(item.path.display().to_string())
 }
 
+fn first_board_guide_card(ui: &mut Ui, width: f32) -> egui::Response {
+    let t = Tokens::get();
+    let title_font = type_face::semibold(t.font_label);
+    let sub_font = egui::FontId::proportional(t.font_small);
+    let pad_x = t.space_14;
+    let pad_y = t.space_12;
+    let text_w = (width - 2.0 * pad_x - 32.0).max(100.0);
+    let mut sub_job = egui::text::LayoutJob::simple(
+        "Start offline in Schematic: place parts, wire nets, update PCB, and inspect in 3D."
+            .to_owned(),
+        sub_font,
+        t.form_dim,
+        text_w,
+    );
+    sub_job.wrap.max_rows = 3;
+    let sub_galley = ui.painter().layout_job(sub_job);
+    let title_galley =
+        ui.painter()
+            .layout_no_wrap("First board in 5 steps".to_owned(), title_font, t.form_ink);
+    let content_h = title_galley.size().y + t.space_4 + sub_galley.size().y;
+    let total_h = (content_h + 2.0 * pad_y).max(96.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, total_h), Sense::click());
+    let hovered = response.hovered();
+    let border = if hovered || response.has_focus() {
+        t.form_primary
+    } else {
+        t.control_border
+    };
+    let fill = if hovered { t.panel_header } else { t.panel };
+    ui.painter().rect(
+        rect,
+        t.radius_md,
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + pad_x + 10.0, rect.center().y),
+        vec2(20.0, 20.0),
+    );
+    sparksmith_ui::icons::paint_icon(
+        ui.painter(),
+        icon_rect,
+        "help",
+        if hovered { 1.0 } else { 0.85 },
+    );
+    let text_x = rect.left() + pad_x + 30.0;
+    let text_top = rect.center().y - content_h * 0.5;
+    let title_h = title_galley.size().y;
+    ui.painter()
+        .galley(pos2(text_x, text_top), title_galley, t.form_ink);
+    ui.painter().galley(
+        pos2(text_x, text_top + title_h + t.space_4),
+        sub_galley,
+        t.form_dim,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, "First board in 5 steps")
+    });
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
 fn open_another_project_card(ui: &mut Ui, width: f32, has_recent: bool) -> egui::Response {
     let t = Tokens::get();
     let title_font = type_face::semibold(t.font_label);
@@ -1533,7 +1634,12 @@ mod tests {
         assert_eq!(ax.app.stage, WorkspaceStage::Home);
         assert!(ax.find(Role::Label, "What are you building?").is_ok());
         assert!(ax.find(Role::Button, "Blank board").is_ok());
-        assert!(ax.find(Role::Button, "Start building →").is_ok());
+        assert!(ax.find(Role::Button, "Set up AI…").is_ok());
+        assert!(ax.find(Role::Button, "Start offline").is_ok());
+        assert!(
+            ax.find(Role::Button, "Start building →").is_err(),
+            "unconfigured Home must offer Set up AI… rather than Start building →"
+        );
         // No empty Browser, Board card, Issues bar, or PCB ribbon clutter while in Home.
         assert!(
             !ax.texts.iter().any(|t| t == "Browser"),
@@ -1637,6 +1743,9 @@ mod tests {
     fn home_build_board_enters_project_and_opens_assistant() -> Fallible {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@alice".into()));
         ax.app.enter_home();
         ax.settle();
         assert!(ax.find(Role::Button, "Start building →").is_ok());
@@ -1645,6 +1754,61 @@ mod tests {
         assert_eq!(ax.app.stage, WorkspaceStage::Project);
         assert!(ax.app.assistant.open);
         assert!(!ax.app.assistant.folded);
+        Ok(())
+    }
+
+    #[test]
+    fn dd5_unconfigured_home_matches_ai_readiness_preserves_brief_and_dedups_open() -> Fallible {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
+        ax.app.project_sync.set_test_signed_in_handle(None);
+        ax.app.enter_home();
+        ax.settle();
+
+        // Unconfigured Home labels CTA "Set up AI…", gives "Start offline" equal
+        // prominence, and shows only ONE "Open project…" when Recent is empty.
+        assert!(ax.find(Role::Button, "Set up AI…").is_ok());
+        assert!(ax.find(Role::Button, "Start offline").is_ok());
+        assert!(ax.find(Role::Button, "First board in 5 steps").is_ok());
+        assert!(ax.find(Role::Button, "Start building →").is_err());
+        assert_eq!(
+            ax.all(Role::Button, "Open project…").len(),
+            1,
+            "empty Recent must not duplicate Open project…"
+        );
+
+        // Selecting a starter prompt and clicking "Set up AI…" opens Settings › AI
+        // while keeping the typed brief intact for when setup finishes.
+        ax.click(Role::Button, "ESP32-S3 USB-C sensor node")?;
+        ax.settle();
+        ax.click(Role::Button, "Set up AI…")?;
+        ax.settle();
+        assert!(
+            ax.app.settings_window.is_open(),
+            "Set up AI… must open Settings › AI"
+        );
+        assert_eq!(
+            ax.app.stage,
+            WorkspaceStage::Home,
+            "Set up AI… must not drop the user into a blank PCB"
+        );
+        let kept_brief = ax
+            .ctx
+            .data(|d| d.get_temp::<String>(egui::Id::unique(PROMPT_DATA_ID)))
+            .unwrap_or_default();
+        assert!(
+            kept_brief.contains("ESP32-S3 USB-C sensor node"),
+            "typed brief must be preserved across AI setup: {kept_brief:?}"
+        );
+
+        // Close Settings, click "Start offline" -> enters Schematic with First board guide.
+        ax.app.settings_window.toggle();
+        ax.settle();
+        ax.click(Role::Button, "Start offline")?;
+        ax.settle();
+        assert_eq!(ax.app.stage, WorkspaceStage::Project);
+        assert_eq!(ax.app.workspace, Workspace::Schematic);
+        assert!(ax.app.help.open);
         Ok(())
     }
 
@@ -1972,8 +2136,11 @@ mod tests {
             "Starter chip must populate Home composer text: {stored_prompt:?}"
         );
 
-        // P1-7: Submitting to build-board and clicking Accept and continue with no AI model
-        // shows inline refusal + "Connect a model…" instead of silently doing nothing.
+        // P1-7: Submitting to build-board (when a provider is configured) and
+        // clicking Accept and continue with no live AI model shows inline refusal
+        // + "Connect a model…" instead of silently doing nothing.
+        ax.app.assistant.active_provider_label = Some("Sparksmith AI".into());
+        ax.settle();
         ax.click(Role::Button, "Start building →")?;
         ax.settle();
         assert_eq!(ax.app.stage, WorkspaceStage::Project);

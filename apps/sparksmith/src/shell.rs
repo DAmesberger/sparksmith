@@ -11,7 +11,7 @@ use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::{
     icons,
     toolbar::{RIBBON_HEIGHT, TAB_ROW_HEIGHT},
-    ui_kit::{Container, Edge, Surface, type_face},
+    ui_kit::{Container, Edge, Surface, paint_focus_ring, type_face},
 };
 
 /// Upstream `toolbar::WORKSPACE_WIDTH` (crate-private there).
@@ -25,8 +25,8 @@ const BUTTON_LABEL_PADDING: f32 = 10.0;
 const SECTION_HEIGHT: f32 = 20.0;
 const TAB_INSET: f32 = 4.0;
 const GROUP_PADDING: f32 = 6.0;
-/// Width of the ribbon's » overflow button.
-const OVERFLOW_WIDTH: f32 = 30.0;
+/// Width of the ribbon's labeled "More ▾" overflow button.
+const OVERFLOW_WIDTH: f32 = 58.0;
 /// Width of the » overflow menu's rows.
 const OVERFLOW_MENU_WIDTH: f32 = 200.0;
 /// Height of one tool row in the » overflow menu.
@@ -317,6 +317,9 @@ fn tool_button(ui: &mut Ui, rect: Rect, tool: &Tool) -> Response {
     let galley = ui.painter().layout_job(job);
     ui.painter()
         .galley(pos2(rect.center().x, rect.top() + 32.0), galley, ink);
+    if response.has_focus() {
+        paint_focus_ring(ui.painter(), rect, t.radius_sm);
+    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, tool.enabled, tool.selected, tool.label)
     });
@@ -476,6 +479,12 @@ fn split_button(ui: &mut Ui, rect: Rect, tool: &Tool) -> Option<&'static str> {
         true,
         t.text_dim,
     );
+    if run.has_focus() {
+        paint_focus_ring(ui.painter(), upper, t.radius_sm);
+    }
+    if arrow.has_focus() {
+        paint_focus_ring(ui.painter(), lower, t.radius_sm);
+    }
     // As Solidcraft names a family's parts: the upper part by the variant
     // it runs ("Net label"), the label with ▾ by the family ("Label"),
     // which opens the variants.
@@ -514,8 +523,7 @@ fn split_button(ui: &mut Ui, rect: Rect, tool: &Tool) -> Option<&'static str> {
 /// Label, icon and summary for the live multi-board 3D Assembly workspace.
 pub const ASSEMBLY_WORKSPACE_LABEL: &str = "Assembly";
 pub const ASSEMBLY_WORKSPACE_ICON: &str = "component";
-pub const ASSEMBLY_WORKSPACE_SUMMARY: &str =
-    "Multi-board 3D assembly, interconnects, ERC and Hub sync";
+pub const ASSEMBLY_WORKSPACE_SUMMARY: &str = "Multi-board 3D assembly and links";
 
 const ENTER_ASSEMBLY_ID: &str = "shell-enter-assembly-workspace";
 
@@ -659,6 +667,9 @@ fn issues_toggle(ui: &mut Ui, slot: Rect, toggle: &IssuesToggle) -> bool {
         font,
         ink,
     );
+    if response.has_focus() {
+        paint_focus_ring(ui.painter(), rect, t.radius_sm);
+    }
     let label = if toggle.checking {
         format!("Issues: {words} · {}", crate::issues::CHECKING_CHANGES)
     } else {
@@ -733,6 +744,9 @@ fn workspace_switcher(ui: &mut Ui, tile: Rect, workspace: Option<Workspace>) -> 
         true,
         t.text_dim,
     );
+    if response.has_focus() {
+        paint_focus_ring(ui.painter(), tile.shrink(TAB_INSET), t.radius_md);
+    }
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Change workspace"));
     let mut chosen = None;
@@ -786,7 +800,24 @@ fn workspace_item_row(
     current: bool,
 ) -> Response {
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(WORKSPACE_MENU_WIDTH, 44.0), Sense::click());
+    let summary_width = (WORKSPACE_MENU_WIDTH - 52.0).max(80.0);
+    let mut summary_job = egui::text::LayoutJob::simple(
+        summary.to_owned(),
+        FontId::proportional(t.font_small),
+        t.text_dim,
+        summary_width,
+    );
+    summary_job.wrap.max_rows = 2;
+    let summary_galley = ui.painter().layout_job(summary_job);
+    let label_galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        type_face::semibold(t.font_label),
+        if current { t.selected_ink } else { t.text },
+    );
+    let content_h = label_galley.size().y + 2.0 + summary_galley.size().y;
+    let row_h = (content_h + 12.0).max(44.0);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(WORKSPACE_MENU_WIDTH, row_h), Sense::click());
     if current {
         ui.painter().rect_filled(rect, t.radius_sm, t.selected_bg);
     } else if response.hovered() {
@@ -799,20 +830,18 @@ fn workspace_item_row(
         1.0,
     );
     let ink = if current { t.selected_ink } else { t.text };
-    ui.painter().text(
-        pos2(rect.left() + 44.0, rect.center().y - 8.0),
-        Align2::LEFT_CENTER,
-        label,
-        type_face::semibold(t.font_label),
-        ink,
-    );
-    ui.painter().text(
-        pos2(rect.left() + 44.0, rect.center().y + 9.0),
-        Align2::LEFT_CENTER,
-        summary,
-        FontId::proportional(t.font_small),
+    let text_top = rect.center().y - content_h * 0.5;
+    let label_h = label_galley.size().y;
+    ui.painter()
+        .galley(pos2(rect.left() + 44.0, text_top), label_galley, ink);
+    ui.painter().galley(
+        pos2(rect.left() + 44.0, text_top + label_h + 2.0),
+        summary_galley,
         t.text_dim,
     );
+    if response.has_focus() {
+        paint_focus_ring(ui.painter(), rect, t.radius_sm);
+    }
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, label));
     response
 }
@@ -857,6 +886,9 @@ fn tab_row(ui: &mut Ui, row: Rect, ribbon: &Ribbon) -> Option<&'static str> {
         };
         ui.painter()
             .text(rect.center(), Align2::CENTER_CENTER, tab.label, font, ink);
+        if response.has_focus() {
+            paint_focus_ring(ui.painter(), rect, corner);
+        }
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::Button, true, tab.active, tab.label)
         });
@@ -890,35 +922,90 @@ fn group_row(ui: &mut Ui, area: Rect, ribbon: &Ribbon) -> Option<&'static str> {
     let mut x = area.left() + TAB_INSET;
     let top = area.top() + 2.0;
     let separator = t.toolbar.lerp_to_gamma(t.border, 0.6);
-    // Groups that fit in full; the rest go to the » menu, as Solidcraft's
-    // toolbar trims panels into its overflow menu, so every tool stays
-    // reachable by a click however narrow the window.
+    // Fit groups and individual leading tools into the available ribbon width;
+    // any remaining tools from a partially fitting group plus later groups go
+    // into the labeled "More ▾" overflow menu so primary tools stay visible
+    // at compact widths instead of dropping an entire group at once.
+    let tool_widths: Vec<Vec<f32>> = ribbon
+        .groups
+        .iter()
+        .map(|g| g.tools.iter().map(|tool| tool_width(ui, tool)).collect())
+        .collect();
+    let caption_widths: Vec<f32> = ribbon
+        .groups
+        .iter()
+        .map(|g| {
+            ui.painter()
+                .layout_no_wrap(
+                    g.label.to_owned(),
+                    FontId::proportional(t.font_caption),
+                    t.text_dim,
+                )
+                .size()
+                .x
+        })
+        .collect();
     let widths: Vec<f32> = ribbon.groups.iter().map(|g| group_width(ui, g)).collect();
     let total: f32 = widths.iter().sum::<f32>() + widths.len().saturating_sub(1) as f32;
-    let room = area.right() - x;
-    let shown = if total <= room {
-        ribbon.groups.len()
+    let room = (area.right() - x).max(0.0);
+    // Per group: how many leading tools fit directly in the ribbon (`0..=tools.len()`).
+    let mut visible_counts: Vec<usize> = vec![0; ribbon.groups.len()];
+    let mut visible_widths: Vec<f32> = vec![0.0; ribbon.groups.len()];
+    let mut has_overflow = false;
+    if total <= room {
+        for (i, group) in ribbon.groups.iter().enumerate() {
+            visible_counts[i] = group.tools.len();
+            visible_widths[i] = widths[i];
+        }
     } else {
+        has_overflow = true;
+        let avail = (room - OVERFLOW_WIDTH).max(0.0);
         let mut used = 0.0;
-        widths
-            .iter()
-            .take_while(|w| {
-                used += *w + 1.0;
-                used <= room - OVERFLOW_WIDTH
-            })
-            .count()
-    };
-    for (index, group) in ribbon.groups.iter().enumerate().take(shown) {
-        let width = widths[index];
-        let buttons: f32 = group
-            .tools
-            .iter()
-            .map(|tool| tool_width(ui, tool))
-            .sum::<f32>()
-            + group.tools.len().saturating_sub(1) as f32 * BUTTON_GAP;
+        for (i, group) in ribbon.groups.iter().enumerate() {
+            let full_w = widths[i];
+            if used + full_w + 1.0 <= avail {
+                visible_counts[i] = group.tools.len();
+                visible_widths[i] = full_w;
+                used += full_w + 1.0;
+                continue;
+            }
+            // Try fitting as many leading individual tools from this group as fit.
+            let remaining = (avail - used - 1.0).max(0.0);
+            let mut best_k = 0usize;
+            let mut best_w = 0.0_f32;
+            let mut buttons_w = 0.0_f32;
+            for (k, &tw) in tool_widths[i].iter().enumerate() {
+                if k > 0 {
+                    buttons_w += BUTTON_GAP;
+                }
+                buttons_w += tw;
+                let partial_w = buttons_w.max(caption_widths[i] + t.space_8) + 2.0 * GROUP_PADDING;
+                if partial_w <= remaining {
+                    best_k = k + 1;
+                    best_w = partial_w;
+                } else {
+                    break;
+                }
+            }
+            if best_k > 0 {
+                visible_counts[i] = best_k;
+                visible_widths[i] = best_w;
+            }
+            break;
+        }
+    }
+    let last_visible = visible_counts.iter().rposition(|&count| count > 0);
+    for (index, group) in ribbon.groups.iter().enumerate() {
+        let shown_tools = visible_counts[index];
+        if shown_tools == 0 {
+            continue;
+        }
+        let width = visible_widths[index];
+        let buttons: f32 = tool_widths[index][..shown_tools].iter().sum::<f32>()
+            + shown_tools.saturating_sub(1) as f32 * BUTTON_GAP;
         let mut bx = x + (width - buttons) / 2.0;
-        for tool in &group.tools {
-            let w = tool_width(ui, tool);
+        for (ti, tool) in group.tools.iter().take(shown_tools).enumerate() {
+            let w = tool_widths[index][ti];
             let rect = Rect::from_min_size(pos2(bx, top), vec2(w, BUTTON_HEIGHT));
             if tool.menu.is_empty() {
                 if tool_button(ui, rect, tool).clicked() && tool.enabled {
@@ -941,7 +1028,7 @@ fn group_row(ui: &mut Ui, area: Rect, ribbon: &Ribbon) -> Option<&'static str> {
             t.text_dim,
         );
         x += width;
-        if index + 1 < ribbon.groups.len() {
+        if Some(index) != last_visible || has_overflow {
             t.secondary_vline(
                 ui.painter(),
                 x,
@@ -951,7 +1038,7 @@ fn group_row(ui: &mut Ui, area: Rect, ribbon: &Ribbon) -> Option<&'static str> {
             x += 1.0;
         }
     }
-    if shown < ribbon.groups.len() {
+    if has_overflow {
         let rect = Rect::from_min_size(
             pos2(area.right() - OVERFLOW_WIDTH, top),
             vec2(OVERFLOW_WIDTH - TAB_INSET, BUTTON_HEIGHT),
@@ -963,12 +1050,38 @@ fn group_row(ui: &mut Ui, area: Rect, ribbon: &Ribbon) -> Option<&'static str> {
             ui.painter().rect_filled(rect, t.radius_sm, t.hover);
         }
         ui.painter().text(
-            rect.center(),
+            pos2(rect.center().x, rect.top() + 16.0),
             Align2::CENTER_CENTER,
             "»",
-            FontId::proportional(t.font_panel),
+            FontId::proportional(t.font_heading),
             t.text,
         );
+        let more_galley = ui.painter().layout_no_wrap(
+            "More".to_owned(),
+            FontId::proportional(t.font_body),
+            t.text,
+        );
+        let more_size = more_galley.size();
+        let more_total_w = more_size.x + SPLIT_ARROW;
+        let more_left = rect.center().x - more_total_w * 0.5;
+        let more_y = rect.top() + 32.0;
+        ui.painter()
+            .galley(pos2(more_left, more_y), more_galley, t.text);
+        crate::kit::chevron(
+            ui.painter(),
+            Rect::from_center_size(
+                pos2(
+                    more_left + more_size.x + SPLIT_ARROW * 0.5 + 1.0,
+                    more_y + more_size.y * 0.5,
+                ),
+                vec2(10.0, 10.0),
+            ),
+            true,
+            t.text_dim,
+        );
+        if response.has_focus() {
+            paint_focus_ring(ui.painter(), rect, t.radius_sm);
+        }
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "More tools"));
         Container::new(ui.ctx(), Surface::Popup)
             .menu(&response)
@@ -984,10 +1097,14 @@ fn group_row(ui: &mut Ui, area: Rect, ribbon: &Ribbon) -> Option<&'static str> {
                     .show(ui, |ui| {
                         crate::kit::form(ui, |ui| {
                             ui.set_width(OVERFLOW_MENU_WIDTH);
-                            for group in &ribbon.groups[shown..] {
+                            for (index, group) in ribbon.groups.iter().enumerate() {
+                                let hidden_from = visible_counts[index];
+                                if hidden_from >= group.tools.len() {
+                                    continue;
+                                }
                                 overflow_caption(ui, group.label);
                                 // A family lists its variants in the menu.
-                                for tool in group.tools.iter().flat_map(|t| {
+                                for tool in group.tools[hidden_from..].iter().flat_map(|t| {
                                     if t.menu.is_empty() {
                                         std::slice::from_ref(t)
                                     } else {
@@ -1071,6 +1188,9 @@ fn overflow_item(ui: &mut Ui, tool: &Tool) -> Response {
             t.text_dim,
         );
     }
+    if response.has_focus() {
+        paint_focus_ring(ui.painter(), rect, t.radius_sm);
+    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, tool.enabled, tool.selected, tool.label)
     });
@@ -1107,6 +1227,9 @@ pub fn icon_button_help(
         icon,
         if enabled { 1.0 } else { 0.35 },
     );
+    if response.has_focus() && enabled {
+        paint_focus_ring(ui.painter(), r, t.radius_sm);
+    }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if help.is_empty() {
         response.on_hover_text(label)
@@ -1345,6 +1468,342 @@ mod ribbon_theme_tests {
                 .iter()
                 .any(|c| has_wide_fill(&c.shape, expected, 1200.0)),
             "expected workspace-ribbon panel to fill with Light viewport_bottom ({expected:?})"
+        );
+    }
+
+    fn count_focus_strokes(shapes: &[egui::epaint::ClippedShape], accent: egui::Color32) -> usize {
+        fn walk(shape: &egui::epaint::Shape, accent: egui::Color32) -> usize {
+            match shape {
+                egui::epaint::Shape::Rect(r) => {
+                    usize::from(r.stroke.color == accent && (r.stroke.width - 2.0).abs() < 0.05)
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().map(|s| walk(s, accent)).sum(),
+                _ => 0,
+            }
+        }
+        shapes.iter().map(|c| walk(&c.shape, accent)).sum()
+    }
+
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for c in shapes {
+            walk(&c.shape, &mut out);
+        }
+        out
+    }
+
+    fn sample_pcb_ribbon() -> Ribbon {
+        Ribbon {
+            tabs: vec![
+                Tab {
+                    id: "layout",
+                    label: "Layout",
+                    active: true,
+                },
+                Tab {
+                    id: "3d",
+                    label: "3D",
+                    active: false,
+                },
+            ],
+            groups: vec![
+                Group {
+                    label: "Board",
+                    tools: vec![
+                        Tool::new("update", "sync", "Update PCB"),
+                        Tool::new("outline", "rect", "Board"),
+                    ],
+                },
+                Group {
+                    label: "Edit",
+                    tools: vec![
+                        Tool::new("select", "select", "Select").selected(true),
+                        Tool::new("place", "add", "Place"),
+                        Tool::family(
+                            Tool::new("route", "line", "Route"),
+                            vec![
+                                Tool::new("route", "line", "Route"),
+                                Tool::new("diff", "line", "Diff pair"),
+                            ],
+                        ),
+                        Tool::new("autoroute", "line", "Autoroute"),
+                        Tool::new("via", "circle", "Via"),
+                        Tool::new("tune", "line", "Tune"),
+                        Tool::new("dimension", "line", "Dimension"),
+                        Tool::new("shape", "rect", "Shape"),
+                        Tool::new("pour", "plane", "Fill"),
+                        Tool::new("keepout", "rect", "Keepout"),
+                        Tool::new("text", "text", "Text"),
+                    ],
+                },
+                Group {
+                    label: "Manufacture",
+                    tools: vec![
+                        Tool::new("fab", "export", "Production"),
+                        Tool::new("bom", "list", "BOM"),
+                    ],
+                },
+            ],
+            notice: None,
+        }
+    }
+
+    /// DD2: Tab focus progression across custom ribbon controls paints a
+    /// distinct accent focus ring on every focused control (separate from
+    /// selected fill) and paints zero focus rings when unfocused.
+    #[test]
+    fn dd2_tab_focus_paints_visible_focus_rings_on_custom_controls() {
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        sparksmith_ui::theme::apply(&ctx);
+        let accent = Tokens::get().accent;
+        let ribbon = sample_pcb_ribbon();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 680.0));
+        let issues = IssuesToggle::default();
+
+        // Unfocused baseline: 0 focus rings painted.
+        let unfocused = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = super::ribbon(ui, Workspace::Pcb, &ribbon, &issues);
+            },
+        );
+        assert_eq!(
+            count_focus_strokes(&unfocused.shapes, accent),
+            0,
+            "unfocused ribbon must paint 0 focus rings"
+        );
+
+        // Press Tab repeatedly: each focused custom control paints a visible focus ring.
+        let mut seen_ids = std::collections::HashSet::new();
+        for step in 0..8 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let out = crate::test_frame::run(&ctx, input, |ui| {
+                let _ = super::ribbon(ui, Workspace::Pcb, &ribbon, &issues);
+            });
+            let focused = ctx.memory(|m| m.focused());
+            assert!(
+                focused.is_some(),
+                "Tab step {step} should focus a ribbon control"
+            );
+            if let Some(id) = focused {
+                seen_ids.insert(id);
+            }
+            assert!(
+                count_focus_strokes(&out.shapes, accent) >= 1,
+                "Tab step {step} (focused {focused:?}) must paint a visible focus ring"
+            );
+        }
+        assert!(
+            seen_ids.len() >= 6,
+            "Tab should progress across distinct ribbon controls, saw only {}",
+            seen_ids.len()
+        );
+
+        // Popup rows (`workspace_item_row` & `overflow_item`) also paint focus rings when focused.
+        let popup_ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&popup_ctx);
+        sparksmith_ui::theme::apply(&popup_ctx);
+        let mut row_ids = Vec::new();
+        let _ = crate::test_frame::run(
+            &popup_ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let r1 = workspace_item_row(
+                    ui,
+                    ASSEMBLY_WORKSPACE_ICON,
+                    ASSEMBLY_WORKSPACE_LABEL,
+                    ASSEMBLY_WORKSPACE_SUMMARY,
+                    true,
+                );
+                let r2 = overflow_item(ui, &Tool::new("pour", "plane", "Pour").selected(true));
+                row_ids.push(r1.id);
+                row_ids.push(r2.id);
+            },
+        );
+        for id in row_ids {
+            popup_ctx.memory_mut(|m| m.request_focus(id));
+            let out = crate::test_frame::run(
+                &popup_ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = workspace_item_row(
+                        ui,
+                        ASSEMBLY_WORKSPACE_ICON,
+                        ASSEMBLY_WORKSPACE_LABEL,
+                        ASSEMBLY_WORKSPACE_SUMMARY,
+                        true,
+                    );
+                    let _ = overflow_item(ui, &Tool::new("pour", "plane", "Pour").selected(true));
+                },
+            );
+            assert!(
+                count_focus_strokes(&out.shapes, accent) >= 1,
+                "popup row {id:?} must paint a visible focus ring when focused"
+            );
+        }
+    }
+
+    /// DD3: Per-tool ribbon overflow, Assembly summary wrap, narrow canvas
+    /// hint clearance, and assistant auto-fold across 760×560, 900×680, 1380×900.
+    #[test]
+    fn dd3_responsive_layout_geometry_across_target_viewports() {
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        sparksmith_ui::theme::apply(&ctx);
+        let ribbon = sample_pcb_ribbon();
+        let issues = IssuesToggle::default();
+
+        // 1. Per-tool ribbon overflow at 760×560, 900×680, and 1380×900.
+        for (w, h, expect_overflow) in [
+            (760.0_f32, 560.0_f32, true),
+            (900.0_f32, 680.0_f32, true),
+            (1380.0_f32, 900.0_f32, false),
+        ] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h));
+            let out = crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = super::ribbon(ui, Workspace::Pcb, &ribbon, &issues);
+                },
+            );
+            let texts = collect_texts(&out.shapes);
+            // Primary tools of the partially-fitting Edit group stay visible!
+            assert!(
+                texts.iter().any(|t| t == "Select"),
+                "at {w}×{h}, primary Edit tool 'Select' must stay visible: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t == "Place"),
+                "at {w}×{h}, primary Edit tool 'Place' must stay visible: {texts:?}"
+            );
+            let has_more = texts.iter().any(|t| t == "More");
+            assert_eq!(
+                has_more, expect_overflow,
+                "at {w}×{h}, labeled 'More' overflow button mismatch: {texts:?}"
+            );
+        }
+
+        // 2. Assembly workspace summary fits cleanly within WORKSPACE_MENU_WIDTH - 52.0.
+        let mut summary_max_x = 0.0_f32;
+        let mut row_right = 0.0_f32;
+        let _ = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 680.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let resp = workspace_item_row(
+                    ui,
+                    ASSEMBLY_WORKSPACE_ICON,
+                    ASSEMBLY_WORKSPACE_LABEL,
+                    ASSEMBLY_WORKSPACE_SUMMARY,
+                    false,
+                );
+                row_right = resp.rect.right();
+                let t = Tokens::get();
+                let mut job = egui::text::LayoutJob::simple(
+                    ASSEMBLY_WORKSPACE_SUMMARY.to_owned(),
+                    FontId::proportional(t.font_small),
+                    t.text_dim,
+                    WORKSPACE_MENU_WIDTH - 52.0,
+                );
+                job.wrap.max_rows = 2;
+                let galley = ui.painter().layout_job(job);
+                summary_max_x = resp.rect.left() + 44.0 + galley.size().x;
+            },
+        );
+        assert!(
+            summary_max_x <= row_right - 4.0,
+            "Assembly summary ({summary_max_x}) must fit inside row right ({row_right})"
+        );
+
+        // 3. Canvas hint clearance (4-button nav bar) at narrow and wide viewports.
+        let empty_hint = "No parts on the board yet — add them in Schematic, then Update PCB";
+        for (w, h, expect_above) in [(380.0_f32, 420.0_f32, true), (1100.0_f32, 700.0_f32, false)] {
+            let canvas = Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h));
+            let mut placement = None;
+            let out = crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(canvas),
+                    ..Default::default()
+                },
+                |ui| {
+                    placement = Some(crate::kit::canvas_hint_clearing(
+                        ui.painter(),
+                        canvas,
+                        Tokens::get().space_16,
+                        4,
+                        empty_hint,
+                    ));
+                },
+            );
+            assert!(placement.is_some(), "canvas_hint_clearing did not run");
+            if let Some(p) = placement {
+                assert_eq!(p.above_nav, expect_above, "at {w}×{h}: {p:?}");
+                assert!(
+                    !p.rect.intersects(p.nav_rect),
+                    "at {w}×{h}, hint rect {:?} must not intersect 4-button nav rect {:?}",
+                    p.rect,
+                    p.nav_rect
+                );
+            }
+            let texts = collect_texts(&out.shapes);
+            assert!(
+                texts.iter().any(|t| t.contains("Schematic")),
+                "at {w}×{h}, empty-board hint must preserve 'Schematic' (not truncate to 'No…'): {texts:?}"
+            );
+        }
+
+        // 4. Assistant auto-fold preserves >= 420 px canvas at 760×560 and 900×680.
+        assert!(
+            crate::app::assistant_host::should_auto_fold_assistant(760.0, true),
+            "760 px viewport with inspector must auto-fold assistant"
+        );
+        assert!(
+            crate::app::assistant_host::should_auto_fold_assistant(900.0, true),
+            "900 px viewport with inspector must auto-fold assistant"
+        );
+        assert!(
+            !crate::app::assistant_host::should_auto_fold_assistant(1380.0, true),
+            "1380 px viewport with inspector has ample room for unfolded assistant"
         );
     }
 }

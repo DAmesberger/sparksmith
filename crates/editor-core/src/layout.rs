@@ -398,6 +398,21 @@ impl LayoutCommand {
     pub fn adds_text(&self) -> bool {
         matches!(self, Self::AddText { .. })
     }
+
+    /// Human-readable Undo/Redo label for [`Self::MoveParts`]:
+    /// `"Move R1"` (or `"Move part"`) for a single part, `"Move N parts"` for
+    /// multiple parts.
+    pub(crate) fn move_parts_label(moves: &[arrange::PartMove], project: &Project) -> String {
+        match moves {
+            [one] => match project.instance(one.instance) {
+                Some(instance) if !instance.designator.is_empty() => {
+                    format!("Move {}", instance.designator)
+                }
+                _ => "Move part".to_owned(),
+            },
+            many => format!("Move {} parts", many.len()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
