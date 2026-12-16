@@ -788,8 +788,6 @@ pub struct FileUi {
     multi_snapshot: Option<(MultiBoardFile, String)>,
     captured_multi: Option<(MultiBoardFile, String)>,
     multi_snapshot_key: Option<(u64, u64, u64)>,
-    /// Document epoch whose workspace generation has been aligned on initial adoption.
-    workspace_epoch_observed: Option<u64>,
     workspace_dirty: bool,
     /// Quitting a clean document while a 3D model or studio render export is running.
     quit_export_prompt: bool,
@@ -922,7 +920,6 @@ impl FileUi {
             multi_snapshot: None,
             captured_multi: None,
             multi_snapshot_key: None,
-            workspace_epoch_observed: None,
             workspace_dirty: false,
             quit_export_prompt: false,
             saved_document: Some(engine.document().clone()),
@@ -997,6 +994,8 @@ impl FileUi {
     /// when that save was current, the engine's document is the saved one.
     pub fn first_saved(&mut self, engine: &Engine, saved: bool) {
         self.observe(engine, self.now);
+        self.multi_snapshot = None;
+        self.multi_snapshot_key = None;
         if saved {
             self.controller.back_at_saved();
             self.saved_document = Some(self.document.clone());
@@ -1014,20 +1013,10 @@ impl FileUi {
     ) {
         self.observe(engine, now);
         let epoch = self.controller.current.epoch;
-        let first_for_epoch = self.workspace_epoch_observed != Some(epoch);
-        self.workspace_epoch_observed = Some(epoch);
         let dirty_now = workspace.is_any_dirty(engine);
 
         if self.controller.current.workspace_generation != workspace.generation {
             self.controller.current.workspace_generation = workspace.generation;
-            if first_for_epoch
-                && !dirty_now
-                && self.controller.saved.as_ref().is_some_and(|s| {
-                    s.epoch == epoch && s.revision == self.controller.current.revision
-                })
-            {
-                self.controller.back_at_saved();
-            }
         }
 
         let needs_multi = workspace.needs_multi_board_io(engine);
@@ -1324,7 +1313,6 @@ impl FileUi {
         self.multi_snapshot = None;
         self.captured_multi = None;
         self.multi_snapshot_key = None;
-        self.workspace_epoch_observed = None;
         self.workspace_dirty = false;
         self.document = engine.document().clone();
         self.saved_document = (!recovered).then(|| self.document.clone());
@@ -1405,7 +1393,6 @@ impl FileUi {
         self.multi_snapshot = None;
         self.captured_multi = None;
         self.multi_snapshot_key = None;
-        self.workspace_epoch_observed = None;
         self.workspace_dirty = false;
         self.document = engine.document().clone();
         self.saved_document = (revision == engine.revision()).then(|| self.document.clone());

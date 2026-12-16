@@ -2129,6 +2129,8 @@ impl App {
             Ok(()) => self.say(Level::Ok, format!("Opened {name}")),
             Err(error) => self.say(Level::Error, error),
         }
+        self.files
+            .observe_workspace(&self.engine, &self.project_workspace, self.now);
     }
 
     /// Replace the active project with a decoded multi-board (or non-default)

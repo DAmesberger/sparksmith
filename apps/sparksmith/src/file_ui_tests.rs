@@ -1793,3 +1793,97 @@ fn quit_on_clean_board_during_active_export_prompts_before_stopping() -> Fallibl
     h.until("export stopped", |h| !h.files.export_running())?;
     Ok(())
 }
+
+/// Regression for macOS `smoke.sh` startup open race:
+/// When `sparksmith-desktop FILE.sparksmith` starts on a fast GPU (e.g. Apple Silicon Metal),
+/// Frame 1 runs `observe_workspace` BEFORE the background `Job::Read` finishes. Because
+/// `ProjectWorkspace` and `Controller` both initialize `generation = 0`, Frame 1 must NOT
+/// mutate `controller.current.workspace_generation` or cancel the in-flight startup `Open`.
+#[test]
+fn startup_cli_open_survives_first_frame_observe_workspace() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("example.sparksmith");
+    let example_engine = Engine::demo()?;
+    sparksmith_io::write_project(&path, &example_engine.to_file())?;
+    let (multi, identity) = sparksmith_io::open_multi_board_project(&path)?;
+
+    let ctx = egui::Context::default();
+    let engine = Engine::demo()?;
+    let mut files = FileUi::with_directory(
+        &ctx,
+        rfd::AsyncFileDialog::new(),
+        &engine,
+        dir.path().join("recovery"),
+    );
+    // Step 1 (App::new): request open BEFORE Frame 1 while ProjectWorkspace is constructed.
+    let ticket = files
+        .begin(Kind::Open, None)
+        .ok_or("expected startup open ticket")?;
+    let mut ws = crate::app::workspace::ProjectWorkspace::single_from_engine(&engine);
+
+    // Step 2 (Fast Frame 1): observe_workspace runs BEFORE Event::Read arrives from worker.
+    ws.observe_active(&engine);
+    files.observe_workspace(&engine, &ws, 0.016);
+    assert!(!files.dirty(), "fresh startup workspace must remain clean");
+
+    // Step 3 (Frame 2): Event::Read arrives -> MUST be accepted and emit Effect::Replace!
+    files.receive(Event::Read(
+        ticket,
+        path.clone(),
+        false,
+        Ok((Box::new(multi), identity)),
+    ));
+    let effects = files.tick(&ctx);
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::Replace { path: Some(p), .. } if p == &path
+        )),
+        "startup CLI open must survive Frame 1 observe_workspace; status={:?}",
+        files.status
+    );
+    Ok(())
+}
+
+/// Regression for Save -> Continue Open race:
+/// Answering "Save" to "Save changes before continuing?" queues `Effect::Saved` and starts
+/// the continuation `Open` ticket in the same `Event::Written` turn. `mark_all_saved` and
+/// `adopt_first_save` must NOT bump `workspace.generation` and cancel the in-flight open.
+#[test]
+fn save_then_continue_open_survives_mark_all_saved() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path_a = dir.path().join("proj-a.sparksmith");
+    let path_b = dir.path().join("proj-b.sparksmith");
+    write_two_board_project(&path_a, "ProjA", "MainA", "SensorA", false)?;
+    write_two_board_project(&path_b, "ProjB", "MainB", "SensorB", false)?;
+
+    let mut h = Harness::in_dir(dir)?;
+    open_multi_project_in_harness(&mut h, &path_a)?;
+    h.edit("ProjA Edited")?;
+    assert!(h.files.dirty());
+
+    // Request opening Project B -> prompts "Save changes before continuing?".
+    h.files.request(Action::OpenPath(path_b.clone()));
+    h.frame(vec![]);
+    assert!(h.files.has_blocking_prompt());
+
+    // Click "Save": completes Save (runs mark_all_saved) and immediately continues Open(path_b).
+    h.click("Save")?;
+    h.until("save A and open B", |h| {
+        h.effects.iter().any(|e| {
+            matches!(
+                e,
+                Effect::ReplaceMultiBoard { path: Some(p), .. } if p == &path_b
+            )
+        })
+    })?;
+    assert!(
+        !h.files
+            .status
+            .as_ref()
+            .is_some_and(|(_, msg)| msg.contains("Open cancelled")),
+        "continuation open must not be cancelled after mark_all_saved; status={:?}",
+        h.files.status
+    );
+    Ok(())
+}

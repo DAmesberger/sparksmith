@@ -101,6 +101,7 @@ kill "$app" 2>/dev/null || true
 cat "$work/app.log"
 if [ "$alive" != 1 ]; then
     echo "the app did not open the example (opened: $opened)" >&2
+    ls -la "$work/config" >&2 || true
     exit 1
 fi
 echo "app: opened the example and went on running"

@@ -267,7 +267,7 @@ impl ProjectWorkspace {
             extensions,
             extra_entries,
             structure_dirty: false,
-            generation: 1,
+            generation: 0,
             dialog: None,
         }
     }
@@ -355,7 +355,7 @@ impl ProjectWorkspace {
                 extensions: multi.extensions,
                 extra_entries: multi.extra_entries,
                 structure_dirty: recovered,
-                generation: 1,
+                generation: 0,
                 dialog: None,
             },
             engine,
@@ -450,7 +450,6 @@ impl ProjectWorkspace {
             }
         }
         self.structure_dirty = false;
-        self.generation = self.generation.saturating_add(1);
     }
 
     /// Propagate `first_save` name and identity onto every parked board without
@@ -461,7 +460,6 @@ impl ProjectWorkspace {
                 engine.adopt_first_save(given);
             }
         }
-        self.generation = self.generation.saturating_add(1);
     }
 
     /// Propagate `Area::Component` library/draft mutations (and shared project
