@@ -2581,50 +2581,105 @@ fn eval_current_width(
                     reason: "plane branch endpoints unknown".into(),
                 };
             };
-            // Effective uniform width at peak plane current density J_max:
-            //   w_eff = I / (J_max * t_foil).
-            let have_mm = if dc.j_max_a_per_mm2 > 1e-12 {
-                current_a / (dc.j_max_a_per_mm2 * foil_mm)
-            } else {
-                need_mm
-            };
-            let margin_mm = have_mm - need_mm;
-            let status = if margin_mm >= -EPS_MM {
-                NoteStatus::Fits
-            } else {
-                NoteStatus::Short
-            };
-            let hs = dc.hotspot.to_mm_f64();
-            let reason = format!(
-                "{current_a:.3} A at {rise_c:.1} °C rise on {} ({foil_um:.0} µm Cu; {} {}, {}) needs {} equivalent width; DC-drop solver ({ep_source}) gives R = {:.1} mΩ, ΔV = {:.2} mV, peak J = {:.1} A/mm² at ({:.1}, {:.1}) mm (effective width {}).",
-                layer.name(),
-                table.source,
-                table.edition,
-                table.figure,
-                fmt_mm(need_mm),
-                dc.r_eq_ohm * 1000.0,
-                dc.delta_v_v * 1000.0,
-                dc.j_max_a_per_mm2,
-                hs[0],
-                hs[1],
-                fmt_mm(have_mm),
-            );
-            PlanNote {
+            plane_current_width_note_from_dc(
                 id,
-                kind: NoteKind::CurrentWidth,
-                status,
-                element_id: Some(rail.net),
-                layer: Some(layer),
+                rail.net,
+                layer,
                 title,
-                need: Some(fmt_mm(need_mm)),
-                have: Some(fmt_mm(have_mm)),
-                margin: Some(fmt_signed_mm(margin_mm)),
-                need_value: Some(need_mm),
-                have_value: Some(have_mm),
-                unit: Some("mm".into()),
-                reason,
-            }
+                &dc,
+                &ep_source,
+                current_a,
+                rise_c,
+                foil_mm,
+                foil_um,
+                need_mm,
+                &table.source,
+                &table.edition,
+                &table.figure,
+            )
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plane_current_width_note_from_dc(
+    id: String,
+    rail_net: Id,
+    layer: CopperLayer,
+    title: String,
+    dc: &DcDropResult,
+    ep_source: &str,
+    current_a: f64,
+    rise_c: f64,
+    foil_mm: f64,
+    foil_um: f64,
+    need_mm: f64,
+    table_source: &str,
+    table_edition: &str,
+    table_figure: &str,
+) -> PlanNote {
+    if !dc.converged {
+        return PlanNote {
+            id,
+            kind: NoteKind::CurrentWidth,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(rail_net),
+            layer: Some(layer),
+            title,
+            need: Some(fmt_mm(need_mm)),
+            have: None,
+            margin: None,
+            need_value: Some(need_mm),
+            have_value: None,
+            unit: Some("mm".into()),
+            reason: format!(
+                "DC-drop solver ({ep_source}) did not converge after {} iterations (relative residual {:.2e}); plane current density cannot be certified.",
+                dc.iterations, dc.relative_residual
+            ),
+        };
+    }
+    // Effective uniform width at peak plane current density J_max:
+    //   w_eff = I / (J_max * t_foil).
+    let have_mm = if dc.j_max_a_per_mm2 > 1e-12 {
+        current_a / (dc.j_max_a_per_mm2 * foil_mm)
+    } else {
+        need_mm
+    };
+    let margin_mm = have_mm - need_mm;
+    let status = if margin_mm >= -EPS_MM {
+        NoteStatus::Fits
+    } else {
+        NoteStatus::Short
+    };
+    let hs = dc.hotspot.to_mm_f64();
+    let reason = format!(
+        "{current_a:.3} A at {rise_c:.1} °C rise on {} ({foil_um:.0} µm Cu; {} {}, {}) needs {} equivalent width; DC-drop solver ({ep_source}) gives R = {:.1} mΩ, ΔV = {:.2} mV, peak J = {:.1} A/mm² at ({:.1}, {:.1}) mm (effective width {}).",
+        layer.name(),
+        table_source,
+        table_edition,
+        table_figure,
+        fmt_mm(need_mm),
+        dc.r_eq_ohm * 1000.0,
+        dc.delta_v_v * 1000.0,
+        dc.j_max_a_per_mm2,
+        hs[0],
+        hs[1],
+        fmt_mm(have_mm),
+    );
+    PlanNote {
+        id,
+        kind: NoteKind::CurrentWidth,
+        status,
+        element_id: Some(rail_net),
+        layer: Some(layer),
+        title,
+        need: Some(fmt_mm(need_mm)),
+        have: Some(fmt_mm(have_mm)),
+        margin: Some(fmt_signed_mm(margin_mm)),
+        need_value: Some(need_mm),
+        have_value: Some(have_mm),
+        unit: Some("mm".into()),
+        reason,
     }
 }
 
@@ -2850,52 +2905,28 @@ fn eval_voltage_drop(
                     "branch endpoints unknown (no matching part or area positions)",
                 );
             };
-            let v_drop_mv = dc.delta_v_v * 1000.0;
             let voltage_mv = rail.voltage_mv.or_else(|| {
                 profiles
                     .net(rail.net)
                     .and_then(|p| p.voltage_mv.authoritative().copied())
             });
-            let (have_text, pct_suffix) = match voltage_mv {
-                Some(v_mv) if v_mv > 0 => {
-                    let pct = (v_drop_mv / v_mv as f64) * 100.0;
-                    (
-                        format!("{v_drop_mv:.2} mV ({pct:.2}%)"),
-                        format!(" ({pct:.2}% of {:.2} V)", v_mv as f64 / 1000.0),
-                    )
-                }
-                _ => (format!("{v_drop_mv:.2} mV"), String::new()),
-            };
             let carrier_word = match branch.carrier {
                 PowerCarrier::Pour { .. } => "Pour",
                 PowerCarrier::Plane { .. } => "Plane",
                 PowerCarrier::Track { .. } => "Track",
             };
-            let foil_um = foil_mm * 1000.0;
-            let r_mohm = dc.r_eq_ohm * 1000.0;
-            let hs = dc.hotspot.to_mm_f64();
-            let reason = format!(
-                "{carrier_word} on {} ({foil_um:.0} µm Cu, {ep_source}): R_eq = {r_mohm:.2} mΩ at {current_a:.3} A gives {v_drop_mv:.2} mV drop{pct_suffix}; peak J = {:.1} A/mm² at ({:.1}, {:.1}) mm.",
-                layer.name(),
-                dc.j_max_a_per_mm2,
-                hs[0],
-                hs[1],
-            );
-            return PlanNote {
+            return planar_voltage_drop_note_from_dc(
                 id,
-                kind: NoteKind::VoltageDrop,
-                status: NoteStatus::Fits,
-                element_id: Some(rail.net),
-                layer: Some(layer),
+                rail.net,
+                layer,
                 title,
-                need: None,
-                have: Some(have_text),
-                margin: None,
-                need_value: None,
-                have_value: Some(v_drop_mv),
-                unit: Some("mV".into()),
-                reason,
-            };
+                carrier_word,
+                &dc,
+                &ep_source,
+                current_a,
+                foil_mm,
+                voltage_mv,
+            );
         }
         PowerCarrier::Track { width_nm, layer } => (width_nm, layer),
     };
@@ -3071,6 +3102,70 @@ fn resolve_branch_length_mm(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn planar_voltage_drop_note_from_dc(
+    id: String,
+    rail_net: Id,
+    layer: CopperLayer,
+    title: String,
+    carrier_word: &str,
+    dc: &DcDropResult,
+    ep_source: &str,
+    current_a: f64,
+    foil_mm: f64,
+    voltage_mv: Option<i64>,
+) -> PlanNote {
+    if !dc.converged {
+        return not_estimated_note(
+            id,
+            NoteKind::VoltageDrop,
+            Some(rail_net),
+            Some(layer),
+            title,
+            format!(
+                "DC-drop solver ({ep_source}) did not converge after {} iterations (relative residual {:.2e})",
+                dc.iterations, dc.relative_residual
+            ),
+        );
+    }
+    let v_drop_mv = dc.delta_v_v * 1000.0;
+    let (have_text, pct_suffix) = match voltage_mv {
+        Some(v_mv) if v_mv > 0 => {
+            let pct = (v_drop_mv / v_mv as f64) * 100.0;
+            (
+                format!("{v_drop_mv:.2} mV ({pct:.2}%)"),
+                format!(" ({pct:.2}% of {:.2} V)", v_mv as f64 / 1000.0),
+            )
+        }
+        _ => (format!("{v_drop_mv:.2} mV"), String::new()),
+    };
+    let foil_um = foil_mm * 1000.0;
+    let r_mohm = dc.r_eq_ohm * 1000.0;
+    let hs = dc.hotspot.to_mm_f64();
+    let reason = format!(
+        "{carrier_word} on {} ({foil_um:.0} µm Cu, {ep_source}): R_eq = {r_mohm:.2} mΩ at {current_a:.3} A gives {v_drop_mv:.2} mV drop{pct_suffix}; peak J = {:.1} A/mm² at ({:.1}, {:.1}) mm.",
+        layer.name(),
+        dc.j_max_a_per_mm2,
+        hs[0],
+        hs[1],
+    );
+    PlanNote {
+        id,
+        kind: NoteKind::VoltageDrop,
+        status: NoteStatus::Fits,
+        element_id: Some(rail_net),
+        layer: Some(layer),
+        title,
+        need: None,
+        have: Some(have_text),
+        margin: None,
+        need_value: None,
+        have_value: Some(v_drop_mv),
+        unit: Some("mV".into()),
+        reason,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn solve_planar_branch_dc_drop(
     project: &Project,
     board: &SolvedBoard,
@@ -3088,29 +3183,30 @@ fn solve_planar_branch_dc_drop(
         resolve_named_point(project, board, placements, roughs, layer, &branch.to),
     ) {
         (
-            vec![DcContact {
-                position: p_from,
-                radius_mm: 0.6,
-                thermal_spokes: None,
-            }],
-            vec![DcContact {
-                position: p_to,
-                radius_mm: 0.6,
-                thermal_spokes: None,
-            }],
+            vec![DcContact::new(p_from, 0.6)],
+            vec![DcContact::new(p_to, 0.6)],
             format!("{} to {}", branch.from, branch.to),
         )
     } else if let Some(src_id) = rail.source_instance
         && let Some(p_src) = instance_position_mm(placements, roughs, src_id)
     {
+        let use_per_load =
+            branch.current_ua.is_none() && rail.loads.iter().any(|l| l.current_ua.is_some());
         let sink_pts: Vec<DcContact> = rail
             .loads
             .iter()
-            .filter_map(|l| instance_position_mm(placements, roughs, l.instance))
-            .map(|position| DcContact {
-                position,
-                radius_mm: 0.6,
-                thermal_spokes: None,
+            .filter_map(|l| {
+                let position = instance_position_mm(placements, roughs, l.instance)?;
+                let mut c = DcContact::new(position, 0.6);
+                c.label = project.instance(l.instance).map(|i| i.designator.clone());
+                if use_per_load {
+                    c.current_a = l
+                        .current_ua
+                        .filter(|&u| u > 0)
+                        .map(|u| f64::from(u) / 1_000_000.0);
+                    c.unknown_current = l.current_ua.is_none();
+                }
+                Some(c)
             })
             .collect();
         if sink_pts.is_empty() {
@@ -3120,11 +3216,7 @@ fn solve_planar_branch_dc_drop(
             .instance(src_id)
             .map_or("source", |i| i.designator.as_str());
         (
-            vec![DcContact {
-                position: p_src,
-                radius_mm: 0.6,
-                thermal_spokes: None,
-            }],
+            vec![DcContact::new(p_src, 0.6)],
             sink_pts,
             format!("{src_name} to loads"),
         )
@@ -3755,6 +3847,103 @@ mod learned_note_tests {
             assert!(n.have.as_deref().is_some_and(|h| h.contains('±')));
             assert!(n.reason.contains("learned"));
         }
+        Ok(())
+    }
+
+    /// C1 regression: an unconverged `DcDropResult` (`converged: false`) must
+    /// NEVER return `NoteStatus::Fits` in either `CurrentWidth` or `VoltageDrop`
+    /// plan notes; it must return `NoteStatus::NotEstimated` with an explicit reason.
+    #[test]
+    fn c1_unconverged_dc_drop_never_returns_fits()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let base_dc = DcDropResult {
+            r_eq_ohm: 0.005,
+            r_plane_ohm: 0.005,
+            r_spokes_ohm: 0.0,
+            r_vias_ohm: 0.0,
+            delta_v_v: 0.005,
+            hotspot: crate::units::PointNm::default(),
+            j_max_a_per_mm2: 2.0,
+            grid_nx: 96,
+            grid_ny: 8,
+            active_cells: 768,
+            iterations: 400,
+            converged: false,
+            relative_residual: 0.25,
+            applied_current_a: 1.0,
+            unresolved_loads: Vec::new(),
+        };
+
+        let cw_unconv = plane_current_width_note_from_dc(
+            "cw:unconv".into(),
+            1,
+            CopperLayer::Inner(1),
+            "+3V3 plane".into(),
+            &base_dc,
+            "U1 to U2",
+            1.0,
+            10.0,
+            0.035,
+            35.0,
+            0.5,
+            "IPC-2152",
+            "2009",
+            "Fig 5-1",
+        );
+        assert_eq!(cw_unconv.status, NoteStatus::NotEstimated);
+        assert!(cw_unconv.have.is_none());
+        assert!(cw_unconv.reason.contains("did not converge"));
+
+        let vd_unconv = planar_voltage_drop_note_from_dc(
+            "vd:unconv".into(),
+            1,
+            CopperLayer::Inner(1),
+            "+3V3 drop".into(),
+            "Plane",
+            &base_dc,
+            "U1 to U2",
+            1.0,
+            0.035,
+            Some(3300),
+        );
+        assert_eq!(vd_unconv.status, NoteStatus::NotEstimated);
+        assert!(vd_unconv.have.is_none());
+        assert!(vd_unconv.reason.contains("did not converge"));
+
+        let mut conv_dc = base_dc;
+        conv_dc.converged = true;
+        conv_dc.relative_residual = 1e-9;
+        let cw_conv = plane_current_width_note_from_dc(
+            "cw:conv".into(),
+            1,
+            CopperLayer::Inner(1),
+            "+3V3 plane".into(),
+            &conv_dc,
+            "U1 to U2",
+            1.0,
+            10.0,
+            0.035,
+            35.0,
+            0.5,
+            "IPC-2152",
+            "2009",
+            "Fig 5-1",
+        );
+        assert_eq!(cw_conv.status, NoteStatus::Fits);
+
+        let vd_conv = planar_voltage_drop_note_from_dc(
+            "vd:conv".into(),
+            1,
+            CopperLayer::Inner(1),
+            "+3V3 drop".into(),
+            "Plane",
+            &conv_dc,
+            "U1 to U2",
+            1.0,
+            0.035,
+            Some(3300),
+        );
+        assert_eq!(vd_conv.status, NoteStatus::Fits);
         Ok(())
     }
 }

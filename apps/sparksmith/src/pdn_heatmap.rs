@@ -2,43 +2,40 @@
 //!
 //! Solves planar copper voltage drop and current density off the UI thread
 //! using [`crate::gpu_compute::adapters::GpuPdnGridAdapter`] (with automatic
-//! deterministic CPU fallback when headless or GPU-less), converts the solved
-//! [`DcDropField`] into a zero-rebuild [`PdnHeatmapOverlay`], and publishes it
-//! to [`crate::viewport::Viewport::set_pdn_heatmap`].
+//! deterministic CPU PCG fallback when headless, GPU-less, or GPU SOR does not
+//! meet residual tolerance), converts the solved [`DcDropField`] into a
+//! zero-rebuild [`PdnHeatmapOverlay`], and publishes it to
+//! [`crate::viewport::Viewport::set_pdn_heatmap`].
 //!
-//! Cancellation & generation-token invariant:
-//! - Changing mode, power rail, or document revision immediately bumps the
+//! Cancellation, convergence & 2D↔3D re-entry invariants:
+//! - Changing mode, copper model, power rail, or document revision bumps the
 //!   monotonic generation counter and flips the prior worker's `AtomicBool`
 //!   cancel flag so stale results are never applied.
-//! - Turning the heatmap Off or leaving PCB 3D view immediately cancels any
-//!   in-flight solve and clears the viewport overlay (`set_pdn_heatmap(None)`).
+//! - Turning the heatmap Off cancels any in-flight solve and clears both the
+//!   viewport overlay and cached overlay/legend.
+//! - Leaving PCB 3D view while keeping the heatmap enabled clears the viewport
+//!   overlay but retains `applied_overlay` alongside `applied_key`, immediately
+//!   republishing it on 2D → 3D re-entry without recomputation.
+//! - Unconverged solves never display a misleading mV/current-density heatmap;
+//!   they clear the overlay and surface an explicit non-convergence status.
 use crate::gpu_compute::GpuComputeContext;
 use crate::gpu_compute::adapters::{GpuPdnGridAdapter, dc_drop_field_to_heatmap_overlay};
 use crate::pcb_renderer::{PdnHeatmapMode, PdnHeatmapOverlay};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use sparksmith_core::geometry::Point;
 use sparksmith_core::ids::Id;
-use sparksmith_core::layout::dc_drop::{
-    COPPER_RESISTIVITY_OHM_MM, DcContact, DcDropRequest, solve_dc_drop_field_with_backend,
+use sparksmith_core::layout::dc_drop::DEFAULT_FOIL_THICKNESS_MM;
+pub use sparksmith_core::layout::dc_drop::{
+    CopperModel, PdnGridBackend, build_rail_pdn_model, discover_power_rails, pick_rail_layer,
+    solve_dc_drop_field_with_backend,
 };
-use sparksmith_core::model::board::flatten;
-use sparksmith_core::model::floorplan::PowerCarrier;
 use sparksmith_core::model::{CopperLayer, Project};
 use sparksmith_ui::theme::{self, Tokens};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-/// Flattening tolerance (mm) for board outlines when synthesizing a plane mask.
-const OUTLINE_FLATTEN_MM: f64 = 0.25;
-/// Default copper foil thickness (1 oz = 35 µm) when a stackup layer span is unavailable.
-const DEFAULT_FOIL_MM: f64 = 0.035;
-/// Nominal reference branch current (A) when the selected rail has no explicit
-/// load current in the floorplan power tree; clearly flagged in the legend pill.
-const NOMINAL_REF_CURRENT_A: f64 = 1.0;
 /// Default grid resolution along the longer bounding-box axis for interactive 3D overlays.
 const INTERACTIVE_GRID_AXIS: usize = 96;
 /// Default blend opacity of the 3D heatmap overlay over board copper.
@@ -91,16 +88,21 @@ impl PdnOverlayMode {
     }
 }
 
-/// Physical scale metadata displayed in the 3D viewport corner legend pill.
+/// Physical scale and assumption metadata displayed in the 3D viewport corner
+/// legend pill.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PdnLegend {
     pub rail_name: String,
     pub mode: PdnOverlayMode,
+    pub copper_model: CopperModel,
     pub min_val: f32,
     pub max_val: f32,
     pub unit: &'static str,
     pub current_a: f64,
     pub is_reference_current: bool,
+    pub inferred_contacts: bool,
+    pub synthetic_contacts: bool,
+    pub unresolved_load_count: usize,
     pub layer_name: String,
     /// The layer is inner copper: the heatmap is drawn on that foil only,
     /// under the laminate above it, so the layers over it must be peeled.
@@ -120,6 +122,31 @@ impl PdnLegend {
             format!("{:.2} → {:.2} {}", self.min_val, self.max_val, self.unit)
         }
     }
+
+    /// Compact disclosure badges for any modeled assumptions or unresolved loads.
+    pub fn badges_text(&self) -> String {
+        let mut tags: Vec<String> = Vec::new();
+        if self.copper_model == CopperModel::HypotheticalPlane {
+            tags.push("Hypothetical plane".to_owned());
+        }
+        if self.synthetic_contacts {
+            tags.push("synthetic contacts".to_owned());
+        } else if self.inferred_contacts {
+            tags.push("assumed contacts".to_owned());
+        }
+        if self.unresolved_load_count > 0 {
+            let plural = if self.unresolved_load_count == 1 {
+                "load"
+            } else {
+                "loads"
+            };
+            tags.push(format!(
+                "{} unresolved {plural}",
+                self.unresolved_load_count
+            ));
+        }
+        tags.join(" · ")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +154,7 @@ struct SolveKey {
     opening: u64,
     revision: u64,
     mode: PdnOverlayMode,
+    copper_model: CopperModel,
     rail_net: Id,
 }
 
@@ -145,10 +173,12 @@ struct SolveOutcome {
 /// Background 3D PDN heatmap solver state owned by [`crate::app::App`].
 pub struct PdnHeatmapState {
     mode: PdnOverlayMode,
+    copper_model: CopperModel,
     selected_rail: Option<Id>,
     generation: u64,
     in_flight: Option<ActiveSolve>,
     applied_key: Option<SolveKey>,
+    applied_overlay: Option<PdnHeatmapOverlay>,
     legend: Option<PdnLegend>,
     last_error: Option<String>,
     viewport_has_overlay: bool,
@@ -161,10 +191,12 @@ impl Default for PdnHeatmapState {
     fn default() -> Self {
         Self {
             mode: PdnOverlayMode::Off,
+            copper_model: CopperModel::ActualCopper,
             selected_rail: None,
             generation: 0,
             in_flight: None,
             applied_key: None,
+            applied_overlay: None,
             legend: None,
             last_error: None,
             viewport_has_overlay: false,
@@ -177,6 +209,11 @@ impl Default for PdnHeatmapState {
 impl PdnHeatmapState {
     pub fn mode(&self) -> PdnOverlayMode {
         self.mode
+    }
+
+    #[allow(dead_code)]
+    pub fn copper_model(&self) -> CopperModel {
+        self.copper_model
     }
 
     pub fn is_active(&self) -> bool {
@@ -205,6 +242,17 @@ impl PdnHeatmapState {
             return;
         }
         self.mode = mode;
+        self.invalidate_solve();
+    }
+
+    /// Switch between [`CopperModel::ActualCopper`] and opt-in
+    /// [`CopperModel::HypotheticalPlane`] planning mode.
+    #[allow(dead_code)]
+    pub fn set_copper_model(&mut self, copper_model: CopperModel) {
+        if self.copper_model == copper_model {
+            return;
+        }
+        self.copper_model = copper_model;
         self.invalidate_solve();
     }
 
@@ -241,6 +289,7 @@ impl PdnHeatmapState {
             job.cancel.store(true, Ordering::Relaxed);
         }
         self.applied_key = None;
+        self.applied_overlay = None;
         self.last_error = None;
         if self.mode == PdnOverlayMode::Off {
             self.legend = None;
@@ -252,8 +301,11 @@ impl PdnHeatmapState {
     ///
     /// - When `in_pcb_3d` is `false` or `mode == Off`, cancels any active job
     ///   and clears the viewport overlay (`viewport.set_pdn_heatmap(None)`).
-    /// - When `in_pcb_3d` is `true` and `mode != Off`, ensures a valid rail is
-    ///   selected, launches an off-thread solve if needed, and polls completion.
+    /// - When re-entering 3D (`in_pcb_3d == true`) with a cached matching
+    ///   `applied_key` and `applied_overlay`, immediately republishes the
+    ///   cached overlay to `viewport` without recomputation.
+    /// - Otherwise ensures a valid rail is selected, launches an off-thread
+    ///   solve if needed, and polls completion.
     pub fn sync_viewport(
         &mut self,
         ctx: &egui::Context,
@@ -274,6 +326,7 @@ impl PdnHeatmapState {
             }
             if self.mode == PdnOverlayMode::Off {
                 self.applied_key = None;
+                self.applied_overlay = None;
                 self.legend = None;
                 self.last_error = None;
             }
@@ -294,6 +347,8 @@ impl PdnHeatmapState {
                     Some(id) => id,
                     None => {
                         self.last_error = Some("No nets available for PDN heatmap".into());
+                        self.applied_overlay = None;
+                        self.legend = None;
                         if self.viewport_has_overlay || viewport.pdn_heatmap_active() {
                             viewport.set_pdn_heatmap(None);
                             self.viewport_has_overlay = false;
@@ -308,9 +363,16 @@ impl PdnHeatmapState {
             opening,
             revision,
             mode: self.mode,
+            copper_model: self.copper_model,
             rail_net,
         };
         if self.applied_key == Some(wanted) {
+            if (!self.viewport_has_overlay || !viewport.pdn_heatmap_active())
+                && let Some(ref overlay) = self.applied_overlay
+            {
+                viewport.set_pdn_heatmap(Some(overlay.clone()));
+                self.viewport_has_overlay = true;
+            }
             return;
         }
         if self.in_flight.as_ref().is_some_and(|j| j.key == wanted) {
@@ -319,7 +381,7 @@ impl PdnHeatmapState {
 
         // Launch off-thread solve for `wanted`, drawn on its copper layer only.
         let rail_plan = project.floorplan.power.iter().find(|r| r.net == rail_net);
-        let layer = pick_rail_layer(project, rail_net, rail_plan);
+        let layer = pick_rail_layer(project, rail_net, rail_plan, self.copper_model);
         let band = copper_z_band(project, layer);
         self.spawn_solve(ctx, wanted, project, band);
     }
@@ -347,14 +409,16 @@ impl PdnHeatmapState {
             || outcome.key.opening != opening
             || outcome.key.revision != revision
             || outcome.key.mode != self.mode
+            || outcome.key.copper_model != self.copper_model
         {
             return;
         }
         match outcome.result {
             Ok((overlay, legend)) => {
-                viewport.set_pdn_heatmap(Some(overlay));
+                viewport.set_pdn_heatmap(Some(overlay.clone()));
                 self.viewport_has_overlay = true;
                 self.applied_key = Some(outcome.key);
+                self.applied_overlay = Some(overlay);
                 self.legend = Some(legend);
                 self.last_error = None;
             }
@@ -362,6 +426,7 @@ impl PdnHeatmapState {
                 viewport.set_pdn_heatmap(None);
                 self.viewport_has_overlay = false;
                 self.applied_key = Some(outcome.key);
+                self.applied_overlay = None;
                 self.legend = None;
                 self.last_error = Some(err);
             }
@@ -402,13 +467,15 @@ impl PdnHeatmapState {
                 let result = if cancel_worker.load(Ordering::Relaxed) {
                     Err("Cancelled".into())
                 } else {
-                    solve_rail_overlay(
+                    let backend = GpuPdnGridAdapter::new(gpu_ctx);
+                    solve_rail_overlay_with_backend(
                         &project_owned,
                         key.rail_net,
                         key.mode,
+                        key.copper_model,
                         z_min,
                         z_max,
-                        gpu_ctx,
+                        &backend,
                     )
                 };
                 if !cancel_worker.load(Ordering::Relaxed) {
@@ -432,161 +499,49 @@ impl PdnHeatmapState {
     }
 }
 
-/// Discover power and ground rails in deterministic display priority:
-/// 1. Explicit floorplan power rail plans (`project.floorplan.power`)
-/// 2. Nets with copper fills (`project.fills`)
-/// 3. Nets whose names match standard power/ground conventions (`GND`, `+3V3`, `VBUS_5V`, etc.)
-/// 4. Fallback: all remaining project nets so any board always offers a selectable rail.
-pub fn discover_power_rails(project: &Project) -> Vec<(Id, String)> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    {
-        let mut push = |id: Id| {
-            if seen.insert(id)
-                && let Some(net) = project.net(id)
-            {
-                out.push((id, net.name.clone()));
-            }
-        };
-
-        for rail in &project.floorplan.power {
-            push(rail.net);
-        }
-        for fill in &project.fills {
-            if let Some(net_id) = fill.net {
-                push(net_id);
-            }
-        }
-        for net in &project.nets {
-            if looks_like_power_rail(&net.name) {
-                push(net.id);
-            }
-        }
-    }
-    if out.is_empty() {
-        for net in &project.nets {
-            if seen.insert(net.id) {
-                out.push((net.id, net.name.clone()));
-            }
-        }
-    }
-    out
-}
-
-fn looks_like_power_rail(name: &str) -> bool {
-    let u = name.trim().to_ascii_uppercase();
-    if u.is_empty() {
-        return false;
-    }
-    if u == "GND"
-        || u.ends_with("GND")
-        || u.starts_with("GND")
-        || u.starts_with('+')
-        || u.starts_with('-')
-        || u.starts_with("VCC")
-        || u.starts_with("VDD")
-        || u.starts_with("VSS")
-        || u.starts_with("VBUS")
-        || u.starts_with("VBAT")
-        || u.starts_with("VIN")
-        || u.starts_with("VSYS")
-        || u.starts_with("VOUT")
-        || u.starts_with("AVDD")
-        || u.starts_with("DVDD")
-        || u.starts_with("PVDD")
-        || u.starts_with("3V3")
-        || u.starts_with("5V")
-        || u.starts_with("1V8")
-        || u.starts_with("12V")
-        || u.starts_with("PWR")
-    {
-        return true;
-    }
-    false
-}
-
-/// Pure off-thread PDN solve for one rail on `project`.
-fn solve_rail_overlay(
+/// Pure off-thread PDN solve for one rail on `project` using `backend`.
+fn solve_rail_overlay_with_backend(
     project: &Project,
     rail_net: Id,
     mode: PdnOverlayMode,
+    copper_model: CopperModel,
     z_min: f32,
     z_max: f32,
-    gpu_ctx: Option<Arc<GpuComputeContext>>,
+    backend: &dyn PdnGridBackend,
 ) -> Result<(PdnHeatmapOverlay, PdnLegend), String> {
     let renderer_mode = mode
         .renderer_mode()
         .ok_or_else(|| "PDN heatmap is off".to_owned())?;
-    let rail_name = project
-        .net(rail_net)
-        .map(|n| n.name.clone())
-        .ok_or_else(|| "Selected rail net no longer exists".to_owned())?;
 
-    let rail_plan = project.floorplan.power.iter().find(|r| r.net == rail_net);
+    let model = build_rail_pdn_model(project, rail_net, copper_model, None, INTERACTIVE_GRID_AXIS)
+        .map_err(|e| e.to_string())?;
 
-    // 1. Choose target copper layer (computed fill -> power plan plane -> most tracks -> Top).
-    let target_layer = pick_rail_layer(project, rail_net, rail_plan);
+    let (res, field) =
+        solve_dc_drop_field_with_backend(&model.request, backend).ok_or_else(|| {
+            format!(
+                "PDN solver could not connect source and load copper for {} on {}",
+                model.rail_name,
+                model.layer.name()
+            )
+        })?;
 
-    // 2. Gather conducting copper regions: computed fills on target layer first,
-    //    falling back to the flattened board outline plane so every board renders.
-    let mut regions: Vec<Vec<Vec<Point>>> = Vec::new();
-    for fill in &project.fills {
-        if fill.layer == target_layer
-            && fill.net == Some(rail_net)
-            && let Some(computed) = &fill.computed
-        {
-            for r in &computed.regions {
-                let mut rings = Vec::with_capacity(1 + r.holes.len());
-                rings.push(r.outer.iter().map(|p| p.to_mm_f64()).collect());
-                rings.extend(
-                    r.holes
-                        .iter()
-                        .map(|h| h.iter().map(|p| p.to_mm_f64()).collect()),
-                );
-                regions.push(rings);
-            }
-        }
-    }
-    if regions.is_empty() {
-        let board = project.board();
-        let outer = flatten(&board.outer, OUTLINE_FLATTEN_MM);
-        if outer.len() >= 3 {
-            let mut rings = vec![outer];
-            for cutout in &board.cutouts {
-                let hole = flatten(&cutout.outline, OUTLINE_FLATTEN_MM);
-                if hole.len() >= 3 {
-                    rings.push(hole);
-                }
-            }
-            regions.push(rings);
-        }
-    }
-    if regions.is_empty() {
-        return Err(format!("No board copper region found for {rail_name}"));
+    if !res.converged {
+        return Err(format!(
+            "PDN solver did not converge for {} on {} after {} iterations (residual {:.2e})",
+            model.rail_name,
+            model.layer.name(),
+            res.iterations,
+            res.relative_residual
+        ));
     }
 
-    // 3. Copper foil thickness from stackup.
-    let foil_mm = stackup_foil_thickness_mm(project, target_layer);
-
-    // 4. Resolve source & sink contacts and total current.
-    let (sources, sinks, current_a, is_reference_current) =
-        resolve_contacts_and_current(project, rail_net, rail_plan, &regions);
-
-    let req = DcDropRequest {
-        regions,
-        foil_thickness_mm: foil_mm,
-        resistivity_ohm_mm: COPPER_RESISTIVITY_OHM_MM,
-        sources,
-        sinks,
-        current_a,
-        via_barrels: None,
-        max_grid_axis: INTERACTIVE_GRID_AXIS,
-    };
-
-    let backend = GpuPdnGridAdapter::new(gpu_ctx);
-    let (_res, field) = solve_dc_drop_field_with_backend(&req, &backend).ok_or_else(|| {
-        format!("PDN solver could not build a connected copper grid for {rail_name}")
-    })?;
+    if res.applied_current_a <= 0.0 {
+        return Err(format!(
+            "No resolved load current on {} ({} unresolved load(s))",
+            model.rail_name,
+            res.unresolved_loads.len()
+        ));
+    }
 
     let overlay =
         dc_drop_field_to_heatmap_overlay(&field, renderer_mode, z_min, z_max, OVERLAY_OPACITY);
@@ -601,15 +556,19 @@ fn solve_rail_overlay(
     };
 
     let legend = PdnLegend {
-        rail_name,
+        rail_name: model.rail_name,
         mode,
+        copper_model: model.assumptions.copper_model,
         min_val,
         max_val,
         unit,
-        current_a,
-        is_reference_current,
-        layer_name: target_layer.name(),
-        buried: !matches!(target_layer, CopperLayer::Top | CopperLayer::Bottom),
+        current_a: res.applied_current_a,
+        is_reference_current: model.assumptions.is_reference_current,
+        inferred_contacts: model.assumptions.inferred_contacts,
+        synthetic_contacts: model.assumptions.synthetic_contacts,
+        unresolved_load_count: res.unresolved_loads.len(),
+        layer_name: model.layer.name(),
+        buried: !matches!(model.layer, CopperLayer::Top | CopperLayer::Bottom),
     };
     Ok((overlay, legend))
 }
@@ -633,205 +592,13 @@ pub(crate) fn copper_z_band(project: &Project, layer: CopperLayer) -> (f32, f32)
         .stackup
         .copper_span(layer)
         .filter(|(a, b)| a.is_finite() && b.is_finite())
-        .unwrap_or((0.0, DEFAULT_FOIL_MM));
+        .unwrap_or((0.0, DEFAULT_FOIL_THICKNESS_MM));
     let (low, high) = match layer {
         CopperLayer::Top => (low, high + OUTER_COVER_MM),
         CopperLayer::Bottom => (low - OUTER_COVER_MM, high),
         _ => (low, high),
     };
     ((low - BAND_SLACK_MM) as f32, (high + BAND_SLACK_MM) as f32)
-}
-
-fn stackup_foil_thickness_mm(project: &Project, layer: CopperLayer) -> f64 {
-    const MIN_FOIL_THICKNESS_MM: f64 = 0.005;
-    project
-        .stackup
-        .copper_span(layer)
-        .map(|(a, b)| (b - a).abs())
-        .filter(|t| t.is_finite() && *t >= MIN_FOIL_THICKNESS_MM)
-        .unwrap_or(DEFAULT_FOIL_MM)
-}
-
-fn pick_rail_layer(
-    project: &Project,
-    rail_net: Id,
-    rail_plan: Option<&sparksmith_core::model::floorplan::PowerRailPlan>,
-) -> CopperLayer {
-    if let Some(fill) = project
-        .fills
-        .iter()
-        .find(|f| f.net == Some(rail_net) && f.computed.is_some())
-    {
-        return fill.layer;
-    }
-    if let Some(plan) = rail_plan {
-        for branch in &plan.branches {
-            if let PowerCarrier::Plane { layer } = branch.carrier {
-                return layer;
-            }
-        }
-    }
-    if let Some(track) = project.tracks.iter().find(|t| t.net == rail_net) {
-        return track.layer;
-    }
-    CopperLayer::Top
-}
-
-fn resolve_contacts_and_current(
-    project: &Project,
-    rail_net: Id,
-    rail_plan: Option<&sparksmith_core::model::floorplan::PowerRailPlan>,
-    regions: &[Vec<Vec<Point>>],
-) -> (Vec<DcContact>, Vec<DcContact>, f64, bool) {
-    let mut sources = Vec::new();
-    let mut sinks = Vec::new();
-    let mut explicit_current_ua: u64 = 0;
-
-    if let Some(plan) = rail_plan {
-        for load in &plan.loads {
-            if let Some(ua) = load.current_ua {
-                explicit_current_ua = explicit_current_ua.saturating_add(u64::from(ua));
-            }
-            if let Some(pos) = placement_pos(project, load.instance) {
-                sinks.push(DcContact {
-                    position: pos,
-                    radius_mm: 0.8,
-                    thermal_spokes: None,
-                });
-            }
-        }
-        if explicit_current_ua == 0 {
-            for branch in &plan.branches {
-                if let Some(ua) = branch.current_ua {
-                    explicit_current_ua = explicit_current_ua.saturating_add(u64::from(ua));
-                }
-            }
-        }
-        if let Some(src_inst) = plan.source_instance
-            && let Some(pos) = placement_pos(project, src_inst)
-        {
-            sources.push(DcContact {
-                position: pos,
-                radius_mm: 0.9,
-                thermal_spokes: None,
-            });
-        }
-    }
-
-    // Fall back to actual world pads connected to `rail_net`.
-    if sources.is_empty() || sinks.is_empty() {
-        let mut net_pads: Vec<(Id, Point)> = sparksmith_core::layout::pads(project)
-            .into_iter()
-            .filter(|p| p.net == rail_net)
-            .map(|p| (p.instance, p.position))
-            .collect();
-        // Sort deterministically by designator prefix (connectors J* / regulators U* first),
-        // then coordinates, so source selection is stable across runs.
-        net_pads.sort_by(|(ia, pa), (ib, pb)| {
-            let rank = |id: Id| -> u8 {
-                let d = project
-                    .instance(id)
-                    .map_or("", |inst| inst.designator.as_str());
-                if d.starts_with('J') || d.starts_with('P') {
-                    0
-                } else if d.starts_with('U') || d.starts_with("VR") {
-                    1
-                } else {
-                    2
-                }
-            };
-            rank(*ia)
-                .cmp(&rank(*ib))
-                .then_with(|| pa[0].total_cmp(&pb[0]))
-                .then_with(|| pa[1].total_cmp(&pb[1]))
-        });
-
-        if sources.is_empty()
-            && let Some((_, src_pos)) = net_pads.first().copied()
-        {
-            sources.push(DcContact {
-                position: src_pos,
-                radius_mm: 0.8,
-                thermal_spokes: None,
-            });
-        }
-        if sinks.is_empty() {
-            let src_pos = sources.first().map(|c| c.position);
-            for &(_, pos) in net_pads.iter().skip(1) {
-                let far_enough = src_pos.is_none_or(|s| {
-                    let dx = pos[0] - s[0];
-                    let dy = pos[1] - s[1];
-                    (dx * dx + dy * dy).sqrt() > 0.5
-                });
-                if far_enough {
-                    sinks.push(DcContact {
-                        position: pos,
-                        radius_mm: 0.7,
-                        thermal_spokes: None,
-                    });
-                }
-            }
-        }
-    }
-
-    // Last resort: place opposing reference contacts inside the region bounding box
-    // so a single-pad or unpopulated rail still produces a valid planar field.
-    if sources.is_empty() || sinks.is_empty() {
-        let (min_x, min_y, max_x, max_y) = regions_bounds(regions);
-        let cy = 0.5 * (min_y + max_y);
-        let dx = (max_x - min_x).max(1.0);
-        if sources.is_empty() {
-            sources.push(DcContact {
-                position: [min_x + 0.15 * dx, cy],
-                radius_mm: 0.9,
-                thermal_spokes: None,
-            });
-        }
-        if sinks.is_empty() {
-            sinks.push(DcContact {
-                position: [max_x - 0.15 * dx, cy],
-                radius_mm: 0.9,
-                thermal_spokes: None,
-            });
-        }
-    }
-
-    let (current_a, is_ref) = if explicit_current_ua > 0 {
-        ((explicit_current_ua as f64) / 1_000_000.0, false)
-    } else {
-        (NOMINAL_REF_CURRENT_A, true)
-    };
-    (sources, sinks, current_a, is_ref)
-}
-
-fn placement_pos(project: &Project, instance: Id) -> Option<Point> {
-    project
-        .placements
-        .iter()
-        .find(|p| p.instance == instance)
-        .map(|p| p.position_mm())
-}
-
-fn regions_bounds(regions: &[Vec<Vec<Point>>]) -> (f64, f64, f64, f64) {
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for region in regions {
-        if let Some(outer) = region.first() {
-            for p in outer {
-                min_x = min_x.min(p[0]);
-                min_y = min_y.min(p[1]);
-                max_x = max_x.max(p[0]);
-                max_y = max_y.max(p[1]);
-            }
-        }
-    }
-    if !min_x.is_finite() {
-        (0.0, 0.0, 40.0, 30.0)
-    } else {
-        (min_x, min_y, max_x, max_y)
-    }
 }
 
 /// Paint the compact 3D PDN heatmap legend pill in the bottom-right corner of
@@ -872,6 +639,14 @@ pub fn show_legend_pill(ui: &mut Ui, canvas_rect: Rect, state: &PdnHeatmapState)
         } else {
             format!("{:.2} A", legend.current_a)
         };
+        let badges = legend.badges_text();
+        let mut parts = vec![legend.range_text(), cur];
+        if !badges.is_empty() {
+            parts.push(badges);
+        }
+        if legend.buried {
+            parts.push("peel the layers over it to see it".to_owned());
+        }
         (
             format!(
                 "{} · {} ({})",
@@ -879,14 +654,7 @@ pub fn show_legend_pill(ui: &mut Ui, canvas_rect: Rect, state: &PdnHeatmapState)
                 legend.mode.label(),
                 legend.layer_name
             ),
-            if legend.buried {
-                format!(
-                    "{}  ·  {cur}  ·  peel the layers over it to see it",
-                    legend.range_text()
-                )
-            } else {
-                format!("{}  ·  {cur}", legend.range_text())
-            },
+            parts.join("  ·  "),
             true,
         )
     } else if let Some(err) = state.last_error() {
@@ -1029,12 +797,51 @@ mod tests {
     use super::*;
     use egui::Pos2;
     use sparksmith_core::Engine;
+    use sparksmith_core::layout::dc_drop::{DcGridSystem, PdnGridSolution};
+    use sparksmith_core::model::Track;
+    use sparksmith_core::units::{Nm, PointNm};
     use std::time::{Duration, Instant};
 
-    #[test]
-    fn toggle_solves_off_thread_updates_viewport_and_clears_on_off()
-    -> Result<(), Box<dyn std::error::Error>> {
+    /// Build a demo project with a real routed copper trace joining the two
+    /// demo net pads so [`CopperModel::ActualCopper`] has physical copper.
+    fn routed_demo_project() -> Result<(Project, Id), Box<dyn std::error::Error>> {
         let engine = Engine::demo()?;
+        let mut project = engine.project().clone();
+        let net_id = project
+            .nets
+            .iter()
+            .find(|n| n.terminals.len() >= 2)
+            .ok_or("demo has no 2-pad net")?
+            .id;
+        let pads: Vec<_> = sparksmith_core::layout::pads(&project)
+            .into_iter()
+            .filter(|p| p.net == net_id)
+            .collect();
+        if pads.len() < 2 {
+            return Err("demo net needs two pads".into());
+        }
+        let p0 = pads[0].position;
+        let p1 = pads[1].position;
+        project.tracks.push(Track {
+            id: 9001,
+            net: net_id,
+            start: PointNm::from_mm_f64_rounded(p0)?,
+            end: PointNm::from_mm_f64_rounded(p1)?,
+            width_nm: Nm::from_mm_f64_rounded(0.8)?,
+            layer: CopperLayer::Top,
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+        Ok((project, net_id))
+    }
+
+    #[test]
+    fn toggle_solves_off_thread_republishes_on_3d_reentry_and_clears_on_off()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (project, _rail_net) = routed_demo_project()?;
+        let opening = 1u64;
+        let revision = 1u64;
         let mut viewport = crate::viewport::Viewport::detached();
         let ctx = egui::Context::default();
         let mut pdn = PdnHeatmapState::default();
@@ -1045,14 +852,7 @@ mod tests {
         // Turn on VoltageDrop mode in 3D view -> spawns background solve immediately without blocking.
         pdn.set_mode(PdnOverlayMode::VoltageDrop);
         let t0 = Instant::now();
-        pdn.sync_viewport(
-            &ctx,
-            true,
-            engine.opening(),
-            engine.revision(),
-            engine.project(),
-            &mut viewport,
-        );
+        pdn.sync_viewport(&ctx, true, opening, revision, &project, &mut viewport);
         let sync_elapsed = t0.elapsed();
         assert!(
             sync_elapsed < Duration::from_millis(50),
@@ -1069,18 +869,12 @@ mod tests {
                 pdn.last_error()
             );
             std::thread::sleep(Duration::from_millis(5));
-            pdn.sync_viewport(
-                &ctx,
-                true,
-                engine.opening(),
-                engine.revision(),
-                engine.project(),
-                &mut viewport,
-            );
+            pdn.sync_viewport(&ctx, true, opening, revision, &project, &mut viewport);
         }
 
         let legend = pdn.legend().ok_or("expected legend after solve")?;
         assert_eq!(legend.mode, PdnOverlayMode::VoltageDrop);
+        assert_eq!(legend.copper_model, CopperModel::ActualCopper);
         assert_eq!(legend.unit, "mV");
         assert!(legend.range_text().contains("mV"));
 
@@ -1092,32 +886,118 @@ mod tests {
         });
         assert!(!closed);
 
-        // Leaving 3D view clears the viewport overlay cleanly.
-        pdn.sync_viewport(
-            &ctx,
-            false,
-            engine.opening(),
-            engine.revision(),
-            engine.project(),
-            &mut viewport,
-        );
+        // C4 regression: leaving 3D view with mode still VoltageDrop clears the viewport overlay.
+        pdn.sync_viewport(&ctx, false, opening, revision, &project, &mut viewport);
         assert!(
             !viewport.pdn_heatmap_active(),
             "leaving 3D view must clear viewport PDN heatmap"
         );
 
-        // Returning to 3D and switching Off keeps it cleared.
-        pdn.set_mode(PdnOverlayMode::Off);
-        pdn.sync_viewport(
-            &ctx,
-            true,
-            engine.opening(),
-            engine.revision(),
-            engine.project(),
-            &mut viewport,
+        // Re-entering 3D at the SAME (opening, revision) with mode still VoltageDrop
+        // immediately republishes the cached overlay AND keeps the matching legend!
+        pdn.sync_viewport(&ctx, true, opening, revision, &project, &mut viewport);
+        assert!(
+            viewport.pdn_heatmap_active(),
+            "re-entering 3D must immediately restore the PDN heatmap overlay"
         );
+        assert!(
+            pdn.legend().is_some(),
+            "re-entering 3D must retain the matching PDN legend"
+        );
+        assert!(
+            !pdn.is_solving(),
+            "re-entering 3D at the same revision must republish without recomputing"
+        );
+
+        // Switching Off keeps both cleared.
+        pdn.set_mode(PdnOverlayMode::Off);
+        pdn.sync_viewport(&ctx, true, opening, revision, &project, &mut viewport);
         assert!(!viewport.pdn_heatmap_active());
         assert!(pdn.legend().is_none());
+        Ok(())
+    }
+
+    /// C1 regression: an unconverged solver backend must NEVER produce a
+    /// displayed mV drop legend or heatmap overlay.
+    #[test]
+    fn c1_unconverged_backend_surfaces_error_instead_of_mv_drop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct UnconvergedBackend;
+        impl PdnGridBackend for UnconvergedBackend {
+            fn solve_grid(&self, system: &DcGridSystem) -> PdnGridSolution {
+                PdnGridSolution {
+                    voltage_v: vec![0.0; system.nx * system.ny],
+                    iterations: 400,
+                    converged: false,
+                }
+            }
+        }
+
+        let (project, rail_net) = routed_demo_project()?;
+        let err = solve_rail_overlay_with_backend(
+            &project,
+            rail_net,
+            PdnOverlayMode::VoltageDrop,
+            CopperModel::ActualCopper,
+            0.0,
+            2.0,
+            &UnconvergedBackend,
+        )
+        .err()
+        .ok_or("unconverged backend must fail rather than emit an unconverged mV overlay")?;
+        assert!(
+            err.contains("did not converge"),
+            "unexpected non-convergence error: {err}"
+        );
+        Ok(())
+    }
+
+    /// C2 regression: unrouted board refuses ActualCopper rather than silently
+    /// modeling a full-board plane, while opt-in HypotheticalPlane succeeds and
+    /// badges itself explicitly in `PdnLegend`.
+    #[test]
+    fn c2_unrouted_rail_refuses_actual_copper_and_badges_opt_in_hypothetical_plane()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let project = engine.project();
+        let rail_net = project
+            .nets
+            .iter()
+            .find(|n| n.terminals.len() >= 2)
+            .ok_or("missing 2-pad net")?
+            .id;
+        let backend = GpuPdnGridAdapter::new(None);
+
+        let actual_err = solve_rail_overlay_with_backend(
+            project,
+            rail_net,
+            PdnOverlayMode::VoltageDrop,
+            CopperModel::ActualCopper,
+            0.0,
+            2.0,
+            &backend,
+        )
+        .err()
+        .ok_or("unrouted rail must fail under ActualCopper")?;
+        assert!(actual_err.contains("No routed tracks or computed pours"));
+
+        let (_overlay, legend) = solve_rail_overlay_with_backend(
+            project,
+            rail_net,
+            PdnOverlayMode::VoltageDrop,
+            CopperModel::HypotheticalPlane,
+            0.0,
+            2.0,
+            &backend,
+        )
+        .map_err(|e| format!("opt-in HypotheticalPlane failed: {e}"))?;
+        assert_eq!(legend.copper_model, CopperModel::HypotheticalPlane);
+        assert!(legend.badges_text().contains("Hypothetical plane"));
+
+        let mut pdn = PdnHeatmapState::default();
+        assert_eq!(pdn.copper_model(), CopperModel::ActualCopper);
+        pdn.set_copper_model(CopperModel::HypotheticalPlane);
+        assert_eq!(pdn.copper_model(), CopperModel::HypotheticalPlane);
         Ok(())
     }
 
@@ -1185,7 +1065,9 @@ mod tests {
 
     #[test]
     fn current_density_mode_produces_a_per_mm2_legend() -> Result<(), Box<dyn std::error::Error>> {
-        let engine = Engine::demo()?;
+        let (project, _rail_net) = routed_demo_project()?;
+        let opening = 1u64;
+        let revision = 1u64;
         let mut viewport = crate::viewport::Viewport::detached();
         let ctx = egui::Context::default();
         let mut pdn = PdnHeatmapState::default();
@@ -1198,21 +1080,14 @@ mod tests {
                 "PDN CurrentDensity solve timed out (err={:?})",
                 pdn.last_error()
             );
-            pdn.sync_viewport(
-                &ctx,
-                true,
-                engine.opening(),
-                engine.revision(),
-                engine.project(),
-                &mut viewport,
-            );
+            pdn.sync_viewport(&ctx, true, opening, revision, &project, &mut viewport);
             std::thread::sleep(Duration::from_millis(5));
         }
 
         let legend = pdn.legend().ok_or("expected legend")?;
         assert_eq!(legend.mode, PdnOverlayMode::CurrentDensity);
         assert_eq!(legend.unit, "A/mm²");
-        assert!(legend.range_text().contains("A/mm²"));
+        assert!(legend.max_val > 0.0);
         Ok(())
     }
 }

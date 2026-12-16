@@ -9,7 +9,7 @@ use sparksmith_core::ids::Id;
 use sparksmith_core::layout::connectivity::CopperGraph;
 use sparksmith_core::layout::fill::FILL_CHORD_MM;
 use sparksmith_core::layout::return_path::{
-    ReferencePlaneIndex, ReturnPathStatus, ViaReturnStatus, check_via_return_stitching,
+    ReferencePlaneIndex, ReturnPathStatus, ViaStitchVerdict, analyze_via_transitions,
 };
 use sparksmith_core::layout::signal_class::classify_all_nets;
 use sparksmith_core::layout::{PlacedPad, WorldPad, placed_pads};
@@ -106,10 +106,10 @@ pub fn render_layout_som_snapshot(
     let mut placed_pills: Vec<(f32, f32, f32, f32)> = Vec::new();
     for vb in &ann.vias {
         let (tx, ty) = vp.pt(vb.pos_mm);
-        let border = if vb.stitched {
-            [90, 225, 255, 255]
-        } else {
-            [255, 90, 170, 255]
+        let border = match vb.stitched {
+            Some(true) => [90, 225, 255, 255],
+            Some(false) => [255, 90, 170, 255],
+            None => [200, 180, 110, 255],
         };
         canvas.stroke_circle(tx, ty, 6.0, border, 1.8);
         draw_badge_pill(&mut canvas, tx, ty, &vb.label, border, 1, &mut placed_pills);
@@ -161,9 +161,12 @@ struct SomViaBadge {
     label: String,
     net_name: String,
     pos_mm: Point,
-    from_layer: String,
-    to_layer: String,
-    stitched: bool,
+    span: String,
+    connected_layers: Vec<String>,
+    from_layer: Option<String>,
+    to_layer: Option<String>,
+    stitch_status: String,
+    stitched: Option<bool>,
 }
 
 struct SomAnnotation {
@@ -204,8 +207,11 @@ impl SomAnnotation {
                 json!({
                     "net_name": vb.net_name,
                     "pos_mm": [round2(vb.pos_mm[0]), round2(vb.pos_mm[1])],
+                    "span": vb.span,
+                    "connected_layers": vb.connected_layers,
                     "from_layer": vb.from_layer,
                     "to_layer": vb.to_layer,
+                    "stitch_status": vb.stitch_status,
                     "stitched": vb.stitched,
                 }),
             );
@@ -252,7 +258,6 @@ fn build_som_annotation(
 ) -> SomAnnotation {
     let graph = CopperGraph::of(project);
     let pads = graph.pads();
-    let layers = project.stackup.layers();
     let ref_index = ReferencePlaneIndex::of(project);
     let signal_classes = classify_all_nets(project);
 
@@ -310,15 +315,17 @@ fn build_som_annotation(
 
     let plane_nets: BTreeSet<Id> = project.fills.iter().filter_map(|f| f.net).collect();
 
-    // Per-via return-path analysis.
+    // Authoritative per-via span, copper-graph connectivity, and return-path stitching analysis.
     struct ViaInfo {
         via_id: Id,
         net_id: Id,
         net_name: String,
         pos_mm: Point,
-        from_layer: CopperLayer,
-        to_layer: CopperLayer,
-        stitched: bool,
+        span: String,
+        connected_layers: Vec<CopperLayer>,
+        from_layer: Option<CopperLayer>,
+        to_layer: Option<CopperLayer>,
+        verdict: ViaStitchVerdict,
         is_critical: bool,
         net_via_count: usize,
     }
@@ -326,36 +333,32 @@ fn build_som_annotation(
     let mut unstitched_by_net: BTreeMap<Id, usize> = BTreeMap::new();
     let mut via_infos: Vec<ViaInfo> = Vec::new();
     let has_non_plane_vias = project.vias.iter().any(|v| !plane_nets.contains(&v.net));
-    for v in &project.vias {
-        if has_non_plane_vias && plane_nets.contains(&v.net) && !highlight_ids.contains(&v.net) {
+    let via_analyses = analyze_via_transitions(project, &graph, &ref_index, &signal_classes);
+    for analysis in via_analyses {
+        if has_non_plane_vias
+            && plane_nets.contains(&analysis.net_id)
+            && !highlight_ids.contains(&analysis.net_id)
+        {
             continue;
         }
-        let net_tracks = tracks_by_net.get(&v.net).map(Vec::as_slice).unwrap_or(&[]);
-        let (from_l, to_l) = via_incident_layers(v, net_tracks, &layers);
-        let v_pos = v.position.to_mm_f64();
-        let stitched =
-            match check_via_return_stitching(project, &ref_index, v_pos, from_l, to_l, 2.0) {
-                ViaReturnStatus::Unstitched { .. } => false,
-                ViaReturnStatus::SameReference | ViaReturnStatus::Stitched => true,
-            };
-        if !stitched {
-            *unstitched_by_net.entry(v.net).or_default() += 1;
+        if analysis.verdict.is_unstitched() {
+            *unstitched_by_net.entry(analysis.net_id).or_default() += 1;
         }
-        let sc = signal_classes
-            .get(&v.net)
-            .copied()
-            .unwrap_or(SignalClass::SlowDigital);
-        let net_name = net_name_or_id(project, v.net);
-        let net_via_count = vias_by_net.get(&v.net).map_or(0, Vec::len);
+        let pair = analysis.observed_layer_pair();
+        let net_name = net_name_or_id(project, analysis.net_id);
+        let net_via_count = vias_by_net.get(&analysis.net_id).map_or(0, Vec::len);
         via_infos.push(ViaInfo {
-            via_id: v.id,
-            net_id: v.net,
+            via_id: analysis.via_id,
+            net_id: analysis.net_id,
             net_name,
-            pos_mm: v_pos,
-            from_layer: from_l,
-            to_layer: to_l,
-            stitched,
-            is_critical: sc.is_critical() || diff_pair_nets.contains(&v.net),
+            pos_mm: analysis.position_mm,
+            span: analysis.span.label(),
+            connected_layers: analysis.connected_layers,
+            from_layer: pair.map(|(f, _)| f),
+            to_layer: pair.map(|(_, t)| t),
+            verdict: analysis.verdict,
+            is_critical: analysis.signal_class.is_critical()
+                || diff_pair_nets.contains(&analysis.net_id),
             net_via_count,
         });
     }
@@ -512,8 +515,16 @@ fn build_som_annotation(
     via_infos.sort_by(|a, b| {
         let a_in = selected_net_ids.contains(&a.net_id);
         let b_in = selected_net_ids.contains(&b.net_id);
-        a.stitched
-            .cmp(&b.stitched) // false (unstitched) first!
+        let rank = |verdict: ViaStitchVerdict| -> u8 {
+            match verdict {
+                ViaStitchVerdict::Unstitched => 0,
+                ViaStitchVerdict::Unknown => 1,
+                ViaStitchVerdict::Stitched | ViaStitchVerdict::SameReference => 2,
+                ViaStitchVerdict::NotRequired => 3,
+            }
+        };
+        rank(a.verdict)
+            .cmp(&rank(b.verdict))
             .then(b.is_critical.cmp(&a.is_critical))
             .then(b_in.cmp(&a_in))
             .then(b.net_via_count.cmp(&a.net_via_count))
@@ -532,47 +543,16 @@ fn build_som_annotation(
             label: format!("V{}", idx + 1),
             net_name: v.net_name,
             pos_mm: v.pos_mm,
-            from_layer: layer_label(v.from_layer),
-            to_layer: layer_label(v.to_layer),
-            stitched: v.stitched,
+            span: v.span,
+            connected_layers: v.connected_layers.into_iter().map(layer_label).collect(),
+            from_layer: v.from_layer.map(layer_label),
+            to_layer: v.to_layer.map(layer_label),
+            stitch_status: v.verdict.as_str().to_owned(),
+            stitched: v.verdict.is_stitched(),
         })
         .collect();
 
     SomAnnotation { nets, vias }
-}
-
-fn via_incident_layers(
-    via: &Via,
-    net_tracks: &[&Track],
-    stack: &[CopperLayer],
-) -> (CopperLayer, CopperLayer) {
-    let reach = via.diameter_nm.to_mm_f64() * 0.5 + 0.15;
-    let v_pos = via.position.to_mm_f64();
-    let mut found: Vec<CopperLayer> = Vec::new();
-    for t in net_tracks {
-        if (seg_len(v_pos, t.start.to_mm_f64()) <= reach
-            || seg_len(v_pos, t.end.to_mm_f64()) <= reach)
-            && !found.contains(&t.layer)
-        {
-            found.push(t.layer);
-        }
-    }
-    found.sort();
-    match found.as_slice() {
-        [a, b, ..] => (*a, *b),
-        [a] => {
-            let other = stack
-                .iter()
-                .copied()
-                .find(|&l| l != *a)
-                .unwrap_or(CopperLayer::Bottom);
-            (*a, other)
-        }
-        [] => (
-            stack.first().copied().unwrap_or(CopperLayer::Top),
-            stack.last().copied().unwrap_or(CopperLayer::Bottom),
-        ),
-    }
 }
 
 fn net_midpoint(tracks: &[&Track], pads: &[&WorldPad]) -> Point {
@@ -1449,5 +1429,208 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
             0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000,
         ],
         _ => [0; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparksmith_core::Engine;
+    use sparksmith_core::library::{Outline, Segment};
+    use sparksmith_core::model::fill::{Fill, FillRegion, FillSpec, FilledCopper, FilledRegion};
+    use sparksmith_core::model::{Net, Stackup, ViaSpan};
+    use sparksmith_core::units::{Nm, PointNm};
+
+    fn pt(x: f64, y: f64) -> PointNm {
+        PointNm::from_mm_f64_rounded([x, y]).unwrap_or_default()
+    }
+
+    fn nm(mm: f64) -> Nm {
+        Nm::from_mm_f64_rounded(mm).unwrap_or_default()
+    }
+
+    fn rect_ring(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<PointNm> {
+        vec![pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)]
+    }
+
+    fn rect_outline(x0: f64, y0: f64, x1: f64, y1: f64) -> Outline {
+        Outline {
+            start: pt(x0, y0),
+            segments: vec![
+                Segment::Line { to: pt(x1, y0) },
+                Segment::Line { to: pt(x1, y1) },
+                Segment::Line { to: pt(x0, y1) },
+                Segment::Line { to: pt(x0, y0) },
+            ],
+        }
+    }
+
+    /// X4 parity test for SoM snapshot legends:
+    /// - Buried via with no connected copper (and an excluded-layer Top track
+    ///   passing over it) reports `connected_layers: []`, `from_layer: null`,
+    ///   `to_layer: null`, `stitch_status: "unknown"` (never fabricated Top/Bottom).
+    /// - 3-layer through via with mid-segment tracks on a `FastDigitalClock`
+    ///   net and a GND stitch via 2.5 mm away reports all 3 layers and
+    ///   `stitched: true` / `stitch_status: "stitched"` (3.0 mm clock radius).
+    #[test]
+    fn som_legend_uses_authoritative_via_span_and_clock_stitch_radius()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.stackup = Stackup::preset(6)?;
+        p.tracks.clear();
+        p.vias.clear();
+        p.fills.clear();
+
+        let clk_net: Id = 77;
+        let gnd_net: Id = 100;
+        p.nets.push(Net {
+            id: clk_net,
+            name: "SPI_CLK".into(),
+            terminals: Vec::new(),
+        });
+        p.nets.push(Net {
+            id: gnd_net,
+            name: "GND".into(),
+            terminals: Vec::new(),
+        });
+        for (fid, layer) in [(7001, CopperLayer::Inner(1)), (7002, CopperLayer::Inner(4))] {
+            let mut fill = Fill::from_spec(
+                fid,
+                FillSpec {
+                    name: format!("GND_{fid}"),
+                    net: Some(gnd_net),
+                    layer,
+                    region: FillRegion::Drawn,
+                    outline: rect_outline(0.0, 0.0, 40.0, 30.0),
+                    priority: 0,
+                    settings: Default::default(),
+                },
+            );
+            fill.computed = Some(FilledCopper {
+                key: format!("k{fid}"),
+                regions: vec![FilledRegion {
+                    outer: rect_ring(0.0, 0.0, 40.0, 30.0),
+                    holes: Vec::new(),
+                }],
+                removed_islands: 0,
+                removed_spokes: Vec::new(),
+            });
+            p.fills.push(fill);
+        }
+
+        // Buried via Inner(2)..=Inner(3) at (10, 10) with excluded Top track over it.
+        p.vias.push(Via {
+            id: 8001,
+            net: clk_net,
+            position: pt(10.0, 10.0),
+            drill_nm: nm(0.2),
+            diameter_nm: nm(0.45),
+            span: ViaSpan::Buried {
+                start_layer: CopperLayer::Inner(2),
+                end_layer: CopperLayer::Inner(3),
+            },
+            tenting: Default::default(),
+            fill: Default::default(),
+            backdrill: None,
+            locked: false,
+        });
+        p.tracks.push(Track {
+            id: 8101,
+            net: clk_net,
+            start: pt(5.0, 10.0),
+            end: pt(15.0, 10.0),
+            width_nm: nm(0.25),
+            layer: CopperLayer::Top,
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+
+        // 3-layer through via at (20, 15) touched mid-segment on Top & Bottom + Inner(2).
+        p.vias.push(Via {
+            id: 8002,
+            net: clk_net,
+            position: pt(20.0, 15.0),
+            drill_nm: nm(0.3),
+            diameter_nm: nm(0.6),
+            span: ViaSpan::Through,
+            tenting: Default::default(),
+            fill: Default::default(),
+            backdrill: None,
+            locked: false,
+        });
+        p.tracks.push(Track {
+            id: 8102,
+            net: clk_net,
+            start: pt(14.0, 15.0),
+            end: pt(26.0, 15.0),
+            width_nm: nm(0.25),
+            layer: CopperLayer::Top,
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+        p.tracks.push(Track {
+            id: 8103,
+            net: clk_net,
+            start: pt(20.0, 15.0),
+            end: pt(28.0, 15.0),
+            width_nm: nm(0.25),
+            layer: CopperLayer::Inner(2),
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+        p.tracks.push(Track {
+            id: 8104,
+            net: clk_net,
+            start: pt(20.0, 9.0),
+            end: pt(20.0, 21.0),
+            width_nm: nm(0.25),
+            layer: CopperLayer::Bottom,
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+        // GND stitch via 2.5 mm away (within FastDigitalClock's 3.0 mm radius).
+        p.vias.push(Via {
+            id: 8003,
+            net: gnd_net,
+            position: pt(22.5, 15.0),
+            drill_nm: nm(0.3),
+            diameter_nm: nm(0.6),
+            span: ViaSpan::Through,
+            tenting: Default::default(),
+            fill: Default::default(),
+            backdrill: None,
+            locked: false,
+        });
+
+        let snap = render_layout_som_snapshot(&p, 320, 240, true, &[])?;
+        let vias_obj = snap.legend["vias"]
+            .as_object()
+            .ok_or("expected vias map in SoM legend")?;
+
+        let buried = vias_obj
+            .values()
+            .find(|v| v["pos_mm"] == json!([10.0, 10.0]))
+            .ok_or("missing buried via in SoM legend")?;
+        assert_eq!(buried["connected_layers"], json!([]));
+        assert!(buried["from_layer"].is_null());
+        assert!(buried["to_layer"].is_null());
+        assert_eq!(buried["stitch_status"], "unknown");
+        assert!(buried["stitched"].is_null());
+
+        let three = vias_obj
+            .values()
+            .find(|v| v["pos_mm"] == json!([20.0, 15.0]))
+            .ok_or("missing 3-layer via in SoM legend")?;
+        assert_eq!(three["connected_layers"], json!(["Top", "In2", "Bottom"]));
+        assert_eq!(three["from_layer"], "Top");
+        assert_eq!(three["to_layer"], "Bottom");
+        assert_eq!(three["stitch_status"], "stitched");
+        assert_eq!(three["stitched"], true);
+        Ok(())
     }
 }

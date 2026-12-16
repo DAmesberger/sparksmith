@@ -12,6 +12,7 @@ mod copper_normal;
 pub use self::assembly_glb::{
     AssemblyFlexBend, AssemblyGlbBoard, AssemblyGlbMeshPart, AssemblyGlbScene, export_assembly_glb,
 };
+pub use self::copper_normal::{CopperHeightfield, CopperHeightfieldConfig};
 
 use self::copper_normal::{CopperNormalMaps, NORMAL_TEXTURE_SCALE};
 use crate::material::BodyKind;

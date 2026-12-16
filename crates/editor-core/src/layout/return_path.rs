@@ -5,6 +5,7 @@
 //! Projects routed traces onto adjacent reference-plane copper pours
 //! (`fill::geom::RegionIndex`, per layer and per net) with pad-entry trim so
 //! pad landings and standard via antipads do not trigger false positives.
+use super::connectivity::{EdgeKind, ElementKind};
 use super::fill::geom::{Region, RegionIndex};
 use super::{CopperGraph, WorldPad, limits};
 use crate::diagnostics::{Finding, FindingCode, Measured, ObjectRef, Unit};
@@ -1008,6 +1009,277 @@ pub fn check_via_return_stitching(
     }
 }
 
+/// Default reference-return stitching search radius (mm) when a non-power
+/// signal class leaves [`SignalClass::stitch_radius_mm`] unspecified.
+pub const DEFAULT_STITCH_RADIUS_MM: f64 = 3.0;
+
+/// One assessed layer-change return-path transition on a via.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViaLayerTransition {
+    pub from_layer: CopperLayer,
+    pub to_layer: CopperLayer,
+    pub status: ViaReturnStatus,
+}
+
+/// Aggregate return-path stitching verdict for a via across its observed
+/// copper layer transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ViaStitchVerdict {
+    /// Stitching is not required for this net's signal class (e.g. `PowerGround`).
+    NotRequired,
+    /// Observed copper connectivity covers fewer than two distinct layers within
+    /// `via.span`, so no layer transition can be claimed.
+    Unknown,
+    /// Every observed transition remains on the same reference plane/net.
+    SameReference,
+    /// At least one transition changes reference plane, and every such
+    /// transition has a return stitch via or bridging decap within the class's
+    /// authoritative stitch radius.
+    Stitched,
+    /// At least one observed transition changes reference plane without
+    /// adequate return stitching within the class's stitch radius.
+    Unstitched,
+}
+
+impl ViaStitchVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRequired => "not_required",
+            Self::Unknown => "unknown",
+            Self::SameReference => "same_reference",
+            Self::Stitched => "stitched",
+            Self::Unstitched => "unstitched",
+        }
+    }
+
+    /// `Some(true)` when verified stitched/same-reference, `Some(false)` when
+    /// unstitched, and `None` when unknown or not required.
+    pub const fn is_stitched(self) -> Option<bool> {
+        match self {
+            Self::SameReference | Self::Stitched => Some(true),
+            Self::Unstitched => Some(false),
+            Self::Unknown | Self::NotRequired => None,
+        }
+    }
+
+    pub const fn is_unstitched(self) -> bool {
+        matches!(self, Self::Unstitched)
+    }
+}
+
+/// Authoritative per-via span, copper-graph layer connectivity, and return-path
+/// stitching analysis shared by `audit_return_paths`, SoM snapshot legends, and
+/// `xtask route-grade`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViaTransitionAnalysis {
+    pub via_id: Id,
+    pub net_id: Id,
+    pub position_mm: Point,
+    pub signal_class: SignalClass,
+    /// Physical drill span declared on the via.
+    pub span: ViaSpan,
+    /// Stackup-ordered copper layers physically reached by `span`.
+    pub span_layers: Vec<CopperLayer>,
+    /// Stackup-ordered distinct copper layers (strictly filtered to
+    /// `via.on(layer, &stack)`) on which this via has observed copper
+    /// connectivity in [`CopperGraph`] (mid-segment & endpoint tracks, pads,
+    /// fresh fills, or other vias). Empty when no connectivity evidence exists.
+    pub connected_layers: Vec<CopperLayer>,
+    /// Effective stitch search radius (mm) derived from [`SignalClass::stitch_radius_mm`].
+    pub stitch_radius_mm: Option<f64>,
+    /// Assessed transitions across `connected_layers` (empty when `< 2`
+    /// connected layers or `PowerGround`).
+    pub transitions: Vec<ViaLayerTransition>,
+    /// Aggregate return-path stitching verdict.
+    pub verdict: ViaStitchVerdict,
+}
+
+impl ViaTransitionAnalysis {
+    /// Observed `(from_layer, to_layer)` pair when at least two distinct layers
+    /// are connected; `None` when connectivity evidence is absent or single-layer.
+    pub fn observed_layer_pair(&self) -> Option<(CopperLayer, CopperLayer)> {
+        if self.connected_layers.len() < 2 {
+            return None;
+        }
+        let first = *self.connected_layers.first()?;
+        let last = *self.connected_layers.last()?;
+        (first != last).then_some((first, last))
+    }
+}
+
+/// Authoritatively analyze every via in `project` using `graph` (the single
+/// copper connectivity graph), `ref_index`, and per-net `classes`.
+///
+/// - Respects `via.span` / `via.on(layer, &stack)` strictly.
+/// - Reads observed copper connections directly from [`CopperGraph`] edges
+///   (catching mid-segment track touches, endpoints, pads, fresh fills, and
+///   coaxial vias while ignoring same-net copper on layers outside `via.span`).
+/// - Uses [`SignalClass::stitch_radius_mm`] (falling back to
+///   [`DEFAULT_STITCH_RADIUS_MM`] for `SlowDigital`), never a hardcoded 2 mm.
+/// - Returns `connected_layers = []` / `verdict = ViaStitchVerdict::Unknown`
+///   whenever fewer than two connected layers are observed (never fabricating
+///   `(Top, Bottom)` on buried or isolated vias).
+pub fn analyze_via_transitions(
+    project: &Project,
+    graph: &CopperGraph,
+    ref_index: &ReferencePlaneIndex,
+    classes: &BTreeMap<Id, SignalClass>,
+) -> Vec<ViaTransitionAnalysis> {
+    let stack = &ref_index.stack;
+    let via_count = project.vias.len();
+    let mut connected_by_via: Vec<BTreeSet<CopperLayer>> = vec![BTreeSet::new(); via_count];
+
+    let elements = graph.elements();
+    let vertices = graph.vertices();
+    for edge in graph.edges() {
+        if edge.kind != EdgeKind::Joint {
+            continue;
+        }
+        let (Some(va), Some(vb)) = (vertices.get(edge.a), vertices.get(edge.b)) else {
+            continue;
+        };
+        let (Some(ea), Some(eb)) = (elements.get(va.element), elements.get(vb.element)) else {
+            continue;
+        };
+        if let ElementKind::Via { index } = ea.kind
+            && eb.kind != (ElementKind::Via { index })
+            && let Some(via) = project.vias.get(index)
+            && via.on(ea.layer, stack)
+            && let Some(slot) = connected_by_via.get_mut(index)
+        {
+            slot.insert(ea.layer);
+        }
+        if let ElementKind::Via { index } = eb.kind
+            && ea.kind != (ElementKind::Via { index })
+            && let Some(via) = project.vias.get(index)
+            && via.on(eb.layer, stack)
+            && let Some(slot) = connected_by_via.get_mut(index)
+        {
+            slot.insert(eb.layer);
+        }
+    }
+
+    let mut diff_pair_nets: BTreeSet<Id> = BTreeSet::new();
+    for dp in &project.rules.diff_pairs {
+        diff_pair_nets.insert(dp.positive);
+        diff_pair_nets.insert(dp.negative);
+    }
+
+    let mut out = Vec::with_capacity(via_count);
+    for (idx, via) in project.vias.iter().enumerate() {
+        let sc = classes.get(&via.net).copied().unwrap_or_else(|| {
+            if diff_pair_nets.contains(&via.net) {
+                SignalClass::HighSpeedDiff
+            } else {
+                SignalClass::SlowDigital
+            }
+        });
+        let span_layers: Vec<CopperLayer> = stack
+            .iter()
+            .copied()
+            .filter(|&l| via.on(l, stack))
+            .collect();
+        let connected_set = &connected_by_via[idx];
+        let connected_layers: Vec<CopperLayer> = stack
+            .iter()
+            .copied()
+            .filter(|l| connected_set.contains(l))
+            .collect();
+        let via_pos = via.position_mm();
+
+        if sc == SignalClass::PowerGround {
+            out.push(ViaTransitionAnalysis {
+                via_id: via.id,
+                net_id: via.net,
+                position_mm: via_pos,
+                signal_class: sc,
+                span: via.span,
+                span_layers,
+                connected_layers,
+                stitch_radius_mm: None,
+                transitions: Vec::new(),
+                verdict: ViaStitchVerdict::NotRequired,
+            });
+            continue;
+        }
+
+        let effective_radius = sc.stitch_radius_mm().unwrap_or(DEFAULT_STITCH_RADIUS_MM);
+        if connected_layers.len() < 2 {
+            out.push(ViaTransitionAnalysis {
+                via_id: via.id,
+                net_id: via.net,
+                position_mm: via_pos,
+                signal_class: sc,
+                span: via.span,
+                span_layers,
+                connected_layers,
+                stitch_radius_mm: Some(effective_radius),
+                transitions: Vec::new(),
+                verdict: ViaStitchVerdict::Unknown,
+            });
+            continue;
+        }
+
+        // Pick the first connected layer with an adjacent reference plane as
+        // anchor (falling back to connected_layers[0] if none has one).
+        let anchor_idx = connected_layers
+            .iter()
+            .position(|&l| ref_index.primary_reference_around(l, via_pos).is_some())
+            .unwrap_or(0);
+        let from_layer = connected_layers[anchor_idx];
+        let mut transitions = Vec::with_capacity(connected_layers.len() - 1);
+        let mut any_unstitched = false;
+        let mut any_stitched = false;
+        for (i, &to_layer) in connected_layers.iter().enumerate() {
+            if i == anchor_idx {
+                continue;
+            }
+            let status = check_via_return_stitching(
+                project,
+                ref_index,
+                via_pos,
+                from_layer,
+                to_layer,
+                effective_radius,
+            );
+            match status {
+                ViaReturnStatus::Unstitched { .. } => any_unstitched = true,
+                ViaReturnStatus::Stitched => any_stitched = true,
+                ViaReturnStatus::SameReference => {}
+            }
+            transitions.push(ViaLayerTransition {
+                from_layer,
+                to_layer,
+                status,
+            });
+        }
+
+        let verdict = if any_unstitched {
+            ViaStitchVerdict::Unstitched
+        } else if any_stitched {
+            ViaStitchVerdict::Stitched
+        } else {
+            ViaStitchVerdict::SameReference
+        };
+
+        out.push(ViaTransitionAnalysis {
+            via_id: via.id,
+            net_id: via.net,
+            position_mm: via_pos,
+            signal_class: sc,
+            span: via.span,
+            span_layers,
+            connected_layers,
+            stitch_radius_mm: Some(effective_radius),
+            transitions,
+            verdict,
+        });
+    }
+
+    out
+}
+
 /// Reusable per-class return-path audit over all routed tracks and signal vias
 /// in `project`, shared by DRC telemetry and `xtask route-grade`.
 pub fn audit_return_paths(
@@ -1128,39 +1400,15 @@ pub fn audit_return_paths(
         }
     }
 
-    // 2. Layer-change via reference-plane transitions per signal class.
-    for via in &project.vias {
-        let sc = classes
-            .get(&via.net)
-            .copied()
-            .unwrap_or(SignalClass::SlowDigital);
-        if sc == SignalClass::PowerGround {
+    // 2. Layer-change via reference-plane transitions per signal class via the
+    //    single authoritative copper-graph via transition analyzer.
+    for analysis in analyze_via_transitions(project, &graph, &ref_index, classes) {
+        if analysis.signal_class == SignalClass::PowerGround {
             continue;
         }
-        let Some(net_tracks) = tracks_by_net.get(&via.net) else {
-            continue;
-        };
-        let reach = via.diameter_mm() * 0.5 + 0.15;
-        let via_pos = via.position_mm();
-        let mut touched_layers: Vec<CopperLayer> = Vec::new();
-        for t in net_tracks {
-            if (distance(via_pos, t.start_mm()) <= reach || distance(via_pos, t.end_mm()) <= reach)
-                && !touched_layers.contains(&t.layer)
-            {
-                touched_layers.push(t.layer);
-            }
-        }
-        if touched_layers.len() < 2 {
-            continue;
-        }
-        touched_layers.sort();
-        let radius = sc.stitch_radius_mm().unwrap_or(3.0);
-        // Check each distinct transition pair from the first connected layer.
-        let from_layer = touched_layers[0];
-        for &to_layer in &touched_layers[1..] {
-            match check_via_return_stitching(
-                project, &ref_index, via_pos, from_layer, to_layer, radius,
-            ) {
+        let sc = analysis.signal_class;
+        for tr in analysis.transitions {
+            match tr.status {
                 ViaReturnStatus::SameReference => {}
                 ViaReturnStatus::Stitched => {
                     unstitched_ref_changes_by_class
@@ -1676,6 +1924,216 @@ mod tests {
             audit_rf.weighted_return_path_penalty,
             audit_slow.weighted_return_path_penalty
         );
+        Ok(())
+    }
+
+    /// X4 regression suite:
+    /// 1. Buried via with no tracks -> `connected_layers` empty, `Unknown`, never fabricates `(Top, Bottom)`.
+    /// 2. Track touching a via mid-segment (neither endpoint near via) -> detected.
+    /// 3. Same-net track on an excluded layer outside `via.span` -> ignored.
+    /// 4. Three-layer through connection (`Top`, `Inner(1)`, `Bottom`) -> all 3 layers & transitions reported.
+    /// 5. `FastDigitalClock` with a stitch via 2.5 mm away -> `Stitched` (3.0 mm radius, not 2.0 mm).
+    #[test]
+    fn x4_authoritative_via_transition_analysis_handles_span_mid_segment_3layer_and_clock_stitch()
+    -> crate::Result<()> {
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.stackup = Stackup::preset(6)?;
+        p.tracks.clear();
+        p.vias.clear();
+        p.fills.clear();
+        let sig_net: Id = 2;
+        let gnd_net: Id = 100;
+        p.nets.push(crate::model::Net {
+            id: gnd_net,
+            name: "GND".into(),
+            terminals: Vec::new(),
+        });
+        if p.net(sig_net).is_none() {
+            p.nets.push(crate::model::Net {
+                id: sig_net,
+                name: "CLK_25M".into(),
+                terminals: Vec::new(),
+            });
+        }
+
+        // Add GND reference planes on Inner(1) and Inner(4) so Top uses Inner(1)
+        // and Bottom uses Inner(4) (two distinct reference planes on the same net).
+        for (fid, layer) in [(7001, CopperLayer::Inner(1)), (7002, CopperLayer::Inner(4))] {
+            let mut fill = Fill::from_spec(
+                fid,
+                FillSpec {
+                    name: format!("GND_{fid}"),
+                    net: Some(gnd_net),
+                    layer,
+                    region: FillRegion::Drawn,
+                    outline: rect_outline(0.0, 0.0, 40.0, 30.0),
+                    priority: 0,
+                    settings: Default::default(),
+                },
+            );
+            fill.computed = Some(FilledCopper {
+                key: format!("k{fid}"),
+                regions: vec![FilledRegion {
+                    outer: rect_ring(0.0, 0.0, 40.0, 30.0),
+                    holes: Vec::new(),
+                }],
+                removed_islands: 0,
+                removed_spokes: Vec::new(),
+            });
+            p.fills.push(fill);
+        }
+
+        // Case 1 + 3: Buried via Inner(2)..=Inner(3) at (10, 10) with NO tracks on
+        // Inner(2)/Inner(3), PLUS a same-net track on Top passing directly over (10, 10).
+        let buried_id: Id = 8001;
+        p.vias.push(crate::model::Via {
+            id: buried_id,
+            net: sig_net,
+            position: pt_nm(10.0, 10.0),
+            drill_nm: nm(0.2),
+            diameter_nm: nm(0.45),
+            span: ViaSpan::Buried {
+                start_layer: CopperLayer::Inner(2),
+                end_layer: CopperLayer::Inner(3),
+            },
+            tenting: Default::default(),
+            fill: Default::default(),
+            backdrill: None,
+            locked: false,
+        });
+        p.tracks.push(Track {
+            id: 8101,
+            net: sig_net,
+            start: pt_nm(5.0, 10.0),
+            end: pt_nm(15.0, 10.0),
+            width_nm: nm(0.25),
+            layer: CopperLayer::Top,
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+
+        // Case 2 + 4: Through via at (20, 15) touched MID-SEGMENT by Top track,
+        // endpoint by Inner(2) track, and MID-SEGMENT by Bottom track (3 layers!).
+        let three_layer_id: Id = 8002;
+        p.vias.push(crate::model::Via {
+            id: three_layer_id,
+            net: sig_net,
+            position: pt_nm(20.0, 15.0),
+            drill_nm: nm(0.3),
+            diameter_nm: nm(0.6),
+            span: ViaSpan::Through,
+            tenting: Default::default(),
+            fill: Default::default(),
+            backdrill: None,
+            locked: false,
+        });
+        p.tracks.push(Track {
+            id: 8102,
+            net: sig_net,
+            start: pt_nm(14.0, 15.0),
+            end: pt_nm(26.0, 15.0),
+            width_nm: nm(0.25),
+            layer: CopperLayer::Top,
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+        p.tracks.push(Track {
+            id: 8103,
+            net: sig_net,
+            start: pt_nm(20.0, 15.0),
+            end: pt_nm(28.0, 15.0),
+            width_nm: nm(0.25),
+            layer: CopperLayer::Inner(2),
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+        p.tracks.push(Track {
+            id: 8104,
+            net: sig_net,
+            start: pt_nm(20.0, 9.0),
+            end: pt_nm(20.0, 21.0),
+            width_nm: nm(0.25),
+            layer: CopperLayer::Bottom,
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+
+        // Case 5: GND stitch via 2.5 mm away from the 3-layer through via (20, 15).
+        // For FastDigitalClock (stitch_radius_mm = 3.0 mm), 2.5 mm MUST be Stitched!
+        p.vias.push(crate::model::Via {
+            id: 8003,
+            net: gnd_net,
+            position: pt_nm(22.5, 15.0),
+            drill_nm: nm(0.3),
+            diameter_nm: nm(0.6),
+            span: ViaSpan::Through,
+            tenting: Default::default(),
+            fill: Default::default(),
+            backdrill: None,
+            locked: false,
+        });
+
+        let mut classes = BTreeMap::new();
+        classes.insert(sig_net, SignalClass::FastDigitalClock);
+        classes.insert(gnd_net, SignalClass::PowerGround);
+
+        let graph = CopperGraph::of(&p);
+        let ref_index = ReferencePlaneIndex::of(&p);
+        let analyses = analyze_via_transitions(&p, &graph, &ref_index, &classes);
+
+        let buried = analyses
+            .iter()
+            .find(|a| a.via_id == buried_id)
+            .ok_or_else(|| crate::Error::Invalid("missing buried via analysis".into()))?;
+        assert!(
+            buried.connected_layers.is_empty(),
+            "buried via must ignore excluded Top track and have empty connected_layers, got {:?}",
+            buried.connected_layers
+        );
+        assert_eq!(buried.observed_layer_pair(), None);
+        assert!(buried.transitions.is_empty());
+        assert_eq!(buried.verdict, ViaStitchVerdict::Unknown);
+        assert_eq!(
+            buried.span_layers,
+            vec![CopperLayer::Inner(2), CopperLayer::Inner(3)]
+        );
+
+        let three = analyses
+            .iter()
+            .find(|a| a.via_id == three_layer_id)
+            .ok_or_else(|| crate::Error::Invalid("missing 3-layer via analysis".into()))?;
+        assert_eq!(
+            three.connected_layers,
+            vec![CopperLayer::Top, CopperLayer::Inner(2), CopperLayer::Bottom]
+        );
+        assert_eq!(three.transitions.len(), 2);
+        assert_eq!(three.stitch_radius_mm, Some(3.0));
+        assert_eq!(three.verdict, ViaStitchVerdict::Stitched);
+
+        // Audit agrees with FastDigitalClock 2.5 mm stitch -> 0 unstitched!
+        let audit = audit_return_paths(&p, &classes);
+        let metrics = audit
+            .unstitched_ref_changes_by_class
+            .get(&SignalClass::FastDigitalClock)
+            .ok_or_else(|| crate::Error::Invalid("expected FastDigitalClock metrics".into()))?;
+        assert_eq!(metrics.unstitched_count, 0);
+        assert!(metrics.total_ref_changes >= 1);
+
+        // If the same net is Rf (2.0 mm radius), the 2.5 mm stitch via is now Unstitched!
+        let mut rf_classes = classes.clone();
+        rf_classes.insert(sig_net, SignalClass::Rf);
+        let rf_analyses = analyze_via_transitions(&p, &graph, &ref_index, &rf_classes);
+        let three_rf = rf_analyses
+            .iter()
+            .find(|a| a.via_id == three_layer_id)
+            .ok_or_else(|| crate::Error::Invalid("missing 3-layer rf analysis".into()))?;
+        assert_eq!(three_rf.stitch_radius_mm, Some(2.0));
+        assert_eq!(three_rf.verdict, ViaStitchVerdict::Unstitched);
         Ok(())
     }
 }
