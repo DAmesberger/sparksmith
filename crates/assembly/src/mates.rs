@@ -18,7 +18,8 @@ use crate::solver::{
 };
 use sparksmith_core::geometry::{Point3, Transform3};
 use sparksmith_core::interface::package::{
-    PlacedPort, PlacedPortContact, PlacedPortOwner, board_feature_ports, instance_ports,
+    PlacedPort, PlacedPortContact, PlacedPortOwner, all_board_ports, board_feature_ports,
+    instance_ports,
 };
 use sparksmith_core::model::Project;
 use std::collections::BTreeMap;
@@ -563,6 +564,47 @@ impl ResolvedAssembly {
             normal_axis,
             contacts,
         })
+    }
+
+    /// Enumerate every resolved port across all boards (component ports +
+    /// mounting-hole ports) and linked mechanicals in deterministic order.
+    pub fn all_resolved_ports(
+        &self,
+        spec: &AssemblySpec,
+        projects: &BTreeMap<String, &Project>,
+    ) -> Vec<ResolvedPort> {
+        let mut out = Vec::new();
+        for entry in &spec.boards {
+            let Some(project) = projects.get(&entry.id).copied() else {
+                continue;
+            };
+            for placed in all_board_ports(project) {
+                let port_ref = match &placed.owner {
+                    PlacedPortOwner::Component { designator, .. } => PortRef::component(
+                        entry.id.clone(),
+                        designator.clone(),
+                        placed.name.clone(),
+                    ),
+                    PlacedPortOwner::BoardHole { feature_id, face } => {
+                        PortRef::board_hole(entry.id.clone(), *feature_id, *face)
+                    }
+                };
+                if let Ok(rp) = self.resolve_port(&port_ref, projects) {
+                    out.push(rp);
+                }
+            }
+        }
+        for lm in &spec.linked_mechanicals {
+            if let Some(ports) = self.mechanical_ports.get(&lm.id) {
+                for placed in ports {
+                    let port_ref = PortRef::mechanical(lm.id.clone(), placed.name.clone());
+                    if let Ok(rp) = self.resolve_port(&port_ref, projects) {
+                        out.push(rp);
+                    }
+                }
+            }
+        }
+        out
     }
 }
 

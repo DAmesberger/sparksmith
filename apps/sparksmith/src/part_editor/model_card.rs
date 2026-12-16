@@ -26,7 +26,9 @@ impl PartEditor {
         let marking = self.marking_section(ui, engine);
         // B2: the datums a linked design may reference.
         let datums = self.datum_section(ui, engine);
-        operation.or(placement).or(marking).or(datums)
+        // Beta.3: first-class Mating Ports for multi-board assembly mating & interconnects.
+        let ports = self.port_section(ui, engine);
+        operation.or(placement).or(marking).or(datums).or(ports)
     }
 
     /// `Locate` target of the 3D tab: a reference to the package draft

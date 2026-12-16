@@ -672,6 +672,8 @@ impl Viewport {
         let (send, result) = mpsc::channel();
         let view = layers.clone();
         let stack = model.stack.clone();
+        let translucent = model.translucent.clone();
+        let display = self.display_place();
         let fade = self.fade.clone();
         let look = fade.clone();
         let spawned = std::thread::Builder::new()
@@ -679,7 +681,15 @@ impl Viewport {
             .spawn(sparksmith_core::library::standards::carried(move || {
                 let packed =
                     model_scene::pack_faded(&geometry, &decals, &view, &stack, look.as_deref())
-                        .map(|(scene, pcb, _)| (scene, pcb));
+                        .map(|(mut scene, pcb, _)| {
+                            model_scene::pack_translucent_bodies(
+                                &mut scene,
+                                &translucent,
+                                display.as_ref(),
+                                look.as_deref(),
+                            );
+                            (scene, pcb)
+                        });
                 let _ = send.send(packed);
             }));
         self.repack = match spawned {
@@ -1020,6 +1030,7 @@ impl Viewport {
         let (origin, direction) = self.model_ray(origin, direction);
         let candidates = ray_candidates(model, origin, direction);
         let mut best: Option<(f64, &Geometry)> = None;
+        let mut best_opaque: Option<(f64, &Geometry)> = None;
         let mut best_solid: Option<(f64, &Geometry)> = None;
         let fade = self.fade.as_deref();
         for idx in candidates {
@@ -1038,11 +1049,16 @@ impl Viewport {
             {
                 best_solid = Some((d, g));
             }
+            if idx < model.opaque_pick_count
+                && best_opaque.is_none_or(|(bd, _)| d.total_cmp(&bd).is_lt())
+            {
+                best_opaque = Some((d, g));
+            }
             if best.is_none_or(|(bd, _)| d.total_cmp(&bd).is_lt()) {
                 best = Some((d, g));
             }
         }
-        best_solid.or(best)
+        best_solid.or(best_opaque).or(best)
     }
 
     /// Reference O(N) linear scan pick for exact parity verification in tests.

@@ -14,7 +14,7 @@
 use crate::kit::{self, severity::Level, toast};
 use crate::pcb_renderer::{
     AssemblyGizmo, AssemblyOverlay, CollisionBox, CollisionSeverity, GizmoAxis, GizmoMode,
-    SnapGuide,
+    PortGizmo, PortGizmoStatus, SnapGuide,
 };
 use crate::scene::{
     AssemblyBoardInput, AssemblyDisplayOptions, AssemblyMechanicalInput, AssemblyMemberRef,
@@ -22,12 +22,14 @@ use crate::scene::{
 };
 use crate::shell::{Group as RibbonGroup, Ribbon, Tab as RibbonTab, Tool as RibbonTool};
 use sparksmith_assembly::{
-    AssemblyCheckReport, AssemblyConnection, AssemblyMate, AssemblyMaterialKind, AssemblyMeshPart,
-    AssemblySpec, BoardEntry, BoardSubstrate, CableHarnessInput, ConductorKind, CrossBoardNetGraph,
-    FfcCableType, FfcPinOrder, FindingSeverity, FlexInterconnectInput, HarnessWire, MateKind,
-    NetDomain, PinMapMode, PortRef, ResolvedAssembly, ResolvedFfc, ResolvedHarness,
-    ResolvedInterconnect, TransformSpec, UnifiedAssemblyBom, bom, build_unified_bom_with_solver,
-    check_assembly_with_solver, collect_assembly_mesh_parts,
+    AssemblyCheckReport, AssemblyConnection, AssemblyFinding, AssemblyMate, AssemblyMaterialKind,
+    AssemblyMeshPart, AssemblySpec, BoardEntry, BoardSubstrate, CableHarnessInput,
+    CompatibilityMode, CompatibilityReport, ConductorKind, CrossBoardNetGraph, FfcCableType,
+    FfcPinOrder, FindingSeverity, FlexInterconnectInput, HarnessWire, MateKind, NetBridge,
+    NetBridgePurpose, NetDomain, PinMapMode, PortRef, ResolvedAssembly, ResolvedFfc,
+    ResolvedHarness, ResolvedInterconnect, ResolvedPort, TransformSpec, UnifiedAssemblyBom, bom,
+    build_unified_bom_with_solver, check_assembly_with_solver, check_placed_port_compatibility,
+    classify_net_name, collect_assembly_mesh_parts,
 };
 use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
 use sparksmith_core::fabrication::panel_suggest::DepanelPreference;
@@ -853,6 +855,17 @@ struct AssemblyUndoEntry {
     spec: AssemblySpec,
 }
 
+/// Draft form state for adding a cross-board [`NetBridge`] in the Assembly Inspector.
+#[derive(Clone, Debug, Default)]
+pub struct NetBridgeDraft {
+    pub board_a: String,
+    pub net_a: String,
+    pub board_b: String,
+    pub net_b: String,
+    pub purpose: NetBridgePurpose,
+    pub note: String,
+}
+
 /// Persistent UI state for the Multi-Board Assembly Authoring & Inspector window
 /// and the live interactive 3D `Workspace::Assembly` view.
 pub struct AssemblyInspectorState {
@@ -874,11 +887,19 @@ pub struct AssemblyInspectorState {
     pub status_note: Option<String>,
     pub error: Option<String>,
     pub written_files: Vec<String>,
-    // --- Live 3D Assembly Viewport state (S3 + S4) ---
+    // --- Live 3D Assembly Viewport state (S3 + S4 + beta.3 Wave 4) ---
     pub explode_fraction: f32,
     pub mechanical_xray: bool,
     pub show_collision_aabbs: bool,
     pub show_3d_notes: bool,
+    pub show_ports: bool,
+    pub mate_connect_mode: bool,
+    pub selected_port_a: Option<PortRef>,
+    pub hovered_port: Option<PortRef>,
+    pub selected_cross_net_idx: Option<usize>,
+    pub selected_net_pick_id: Option<u64>,
+    pub follow_net_xray: bool,
+    pub bridge_draft: NetBridgeDraft,
     pub gizmo_mode: GizmoMode,
     pub gizmo_active_axis: Option<GizmoAxis>,
     pub gizmo_hovered_axis: Option<GizmoAxis>,
@@ -934,6 +955,14 @@ impl Default for AssemblyInspectorState {
             mechanical_xray: false,
             show_collision_aabbs: true,
             show_3d_notes: true,
+            show_ports: false,
+            mate_connect_mode: false,
+            selected_port_a: None,
+            hovered_port: None,
+            selected_cross_net_idx: None,
+            selected_net_pick_id: None,
+            follow_net_xray: false,
+            bridge_draft: NetBridgeDraft::default(),
             gizmo_mode: GizmoMode::None,
             gizmo_active_axis: None,
             gizmo_hovered_axis: None,
@@ -995,6 +1024,11 @@ impl AssemblyInspectorState {
         self.mate_editor = None;
         self.ic_editor = None;
         self.selected_member = None;
+        self.selected_cross_net_idx = None;
+        self.selected_net_pick_id = None;
+        self.follow_net_xray = false;
+        self.selected_port_a = None;
+        self.hovered_port = None;
         self.isolated_board = None;
         self.snap_guide = None;
         self.gizmo_active_axis = None;
@@ -1649,6 +1683,314 @@ impl AssemblyInspectorState {
         self.error = None;
         self.status_note = Some(format!("Removed connection '{id}'"));
         Ok(())
+    }
+
+    /// Add a first-class cross-board [`NetBridge`] and immediately re-run ERC.
+    pub fn add_net_bridge(&mut self, mut bridge: NetBridge) -> Result<String, String> {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        if bridge.id.trim().is_empty() {
+            bridge.id = next_unique_bridge_id(&loaded.spec, &bridge.net_a, &bridge.net_b);
+        }
+        let prev_spec = loaded.spec.clone();
+        let mut candidate = loaded.spec.clone();
+        let bridge_id = bridge.id.clone();
+        if candidate.net_bridges.iter().any(|b| b.id == bridge_id) {
+            return Err(format!("NetBridge '{bridge_id}' already exists"));
+        }
+        candidate.net_bridges.push(bridge);
+        candidate.validate()?;
+        let refs: BTreeMap<String, &Project> = loaded
+            .projects
+            .iter()
+            .map(|(k, v)| (k.clone(), v))
+            .collect();
+        let resolved =
+            ResolvedAssembly::solve_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let report = check_assembly_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let unified_bom =
+            build_unified_bom_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        loaded.spec = candidate;
+        loaded.resolved = resolved;
+        loaded.report = report;
+        loaded.unified_bom = unified_bom;
+        loaded.solve_error = None;
+        loaded.dirty = true;
+        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(AssemblyUndoEntry {
+            label: format!("add net bridge '{bridge_id}'"),
+            spec: prev_spec,
+        });
+        self.redo_stack.clear();
+        self.mark_mutated();
+        self.error = None;
+        self.status_note = Some(format!("Added Net Bridge '{bridge_id}'"));
+        Ok(bridge_id)
+    }
+
+    /// Update the [`NetBridgePurpose`] of an existing [`NetBridge`].
+    pub fn set_net_bridge_purpose(
+        &mut self,
+        id: &str,
+        purpose: NetBridgePurpose,
+    ) -> Result<(), String> {
+        if self.loaded.is_none() {
+            return Err("No active assembly".into());
+        }
+        self.record_undo_snapshot(format!("update net bridge '{id}'"));
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        let Some(bridge) = loaded.spec.net_bridges.iter_mut().find(|b| b.id == id) else {
+            return Err(format!("NetBridge '{id}' not found"));
+        };
+        bridge.purpose = purpose;
+        loaded.dirty = true;
+        recompute_loaded(loaded)?;
+        self.mark_mutated();
+        self.error = None;
+        self.status_note = Some(format!("Updated Net Bridge '{id}'"));
+        Ok(())
+    }
+
+    /// Delete a cross-board [`NetBridge`] by ID and re-run ERC.
+    pub fn remove_net_bridge(&mut self, id: &str) -> Result<(), String> {
+        if self.loaded.is_none() {
+            return Err("No active assembly".into());
+        }
+        self.record_undo_snapshot(format!("remove net bridge '{id}'"));
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        loaded.spec.net_bridges.retain(|b| b.id != id);
+        loaded.dirty = true;
+        recompute_loaded(loaded)?;
+        self.mark_mutated();
+        self.error = None;
+        self.status_note = Some(format!("Removed Net Bridge '{id}'"));
+        Ok(())
+    }
+
+    /// One-click quick-fix (Decision D2): approve an `assembly.net_name_mismatch`
+    /// ERC finding as a first-class [`NetBridge`], re-solve, and clear the warning!
+    pub fn approve_net_name_mismatch(
+        &mut self,
+        finding: &AssemblyFinding,
+        purpose: Option<NetBridgePurpose>,
+    ) -> Result<String, String> {
+        let parsed = parse_net_name_mismatch_finding(finding).ok_or_else(|| {
+            "Finding is not an actionable assembly.net_name_mismatch warning".to_owned()
+        })?;
+        let inferred_purpose = purpose.unwrap_or_else(|| {
+            match (
+                classify_net_name(&parsed.net_a),
+                classify_net_name(&parsed.net_b),
+            ) {
+                (NetDomain::Ground, NetDomain::Ground) => NetBridgePurpose::StarGround,
+                (
+                    NetDomain::PowerMv(_) | NetDomain::PowerNamed(_),
+                    NetDomain::PowerMv(_) | NetDomain::PowerNamed(_),
+                ) => NetBridgePurpose::SupplyJoin,
+                _ => NetBridgePurpose::SignalAlias,
+            }
+        });
+        let bridge = NetBridge {
+            id: String::new(),
+            connection_id: parsed.connection_id,
+            board_a: parsed.board_a,
+            net_a: parsed.net_a,
+            board_b: parsed.board_b,
+            net_b: parsed.net_b,
+            purpose: inferred_purpose,
+            note: Some("Approved from assembly.net_name_mismatch quick-fix".into()),
+        };
+        self.add_net_bridge(bridge)
+    }
+
+    /// Add a mechanical [`AssemblyMate`] between two compatible [`PortRef`]s.
+    pub fn add_port_mate(
+        &mut self,
+        port_a: PortRef,
+        port_b: PortRef,
+        kind: MateKind,
+    ) -> Result<String, String> {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        let prev_spec = loaded.spec.clone();
+        let mut candidate = loaded.spec.clone();
+        let mut idx = candidate.mates.len() + 1;
+        let mate_id = loop {
+            let id = format!("mate_{idx}");
+            if !candidate.mates.iter().any(|m| m.id == id) {
+                break id;
+            }
+            idx += 1;
+        };
+        candidate.mates.push(AssemblyMate {
+            id: mate_id.clone(),
+            port_a,
+            port_b,
+            kind,
+            clocking_mdeg: Angle::ZERO,
+            offset_nm: Nm::ZERO,
+            suppressed: false,
+        });
+        candidate.validate()?;
+        let refs: BTreeMap<String, &Project> = loaded
+            .projects
+            .iter()
+            .map(|(k, v)| (k.clone(), v))
+            .collect();
+        let resolved =
+            ResolvedAssembly::solve_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let report = check_assembly_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let unified_bom =
+            build_unified_bom_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        loaded.spec = candidate;
+        loaded.resolved = resolved;
+        loaded.report = report;
+        loaded.unified_bom = unified_bom;
+        loaded.solve_error = None;
+        loaded.dirty = true;
+        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(AssemblyUndoEntry {
+            label: format!("mate '{mate_id}'"),
+            spec: prev_spec,
+        });
+        self.redo_stack.clear();
+        self.mark_mutated();
+        self.error = None;
+        self.status_note = Some(format!("Added mate '{mate_id}'"));
+        Ok(mate_id)
+    }
+
+    /// Create an electrical [`AssemblyConnection`] (`FlexInterconnect`, `DirectMate`,
+    /// or `CableHarness`) between two compatible [`PortRef`]s based on their interfaces.
+    pub fn add_port_connection(
+        &mut self,
+        port_a: PortRef,
+        port_b: PortRef,
+    ) -> Result<String, String> {
+        let (iface_a, pin_count) = {
+            let Some(loaded) = &self.loaded else {
+                return Err("No active assembly".into());
+            };
+            let refs: BTreeMap<String, &Project> = loaded
+                .projects
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let ra = loaded.resolved.resolve_port(&port_a, &refs)?;
+            let rb = loaded.resolved.resolve_port(&port_b, &refs)?;
+            let (compatible, issues) = best_port_compatibility(&ra.local, &rb.local);
+            if !compatible {
+                let reasons: Vec<String> = issues.into_iter().map(|i| i.message).collect();
+                return Err(if reasons.is_empty() {
+                    "Selected ports are not compatible".into()
+                } else {
+                    reasons.join("; ")
+                });
+            }
+            (ra.local.interface.clone(), ra.local.contacts.len().max(1))
+        };
+
+        let existing_ids: Vec<String> = self
+            .loaded
+            .as_ref()
+            .map(|l| {
+                l.spec
+                    .connections
+                    .iter()
+                    .map(|c| c.id().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next_id = |prefix: &str| {
+            let mut n = existing_ids.len() + 1;
+            loop {
+                let candidate = format!("{prefix}{n}");
+                if !existing_ids.iter().any(|x| x == &candidate) {
+                    return candidate;
+                }
+                n += 1;
+            }
+        };
+
+        let conn = match iface_a {
+            sparksmith_core::library::port::PortInterface::FfcFpc { .. } => {
+                let id = next_id("ffc");
+                AssemblyConnection::FlexInterconnect {
+                    id,
+                    port_a,
+                    port_b,
+                    cable_type: FfcCableType::SameSideTypeA,
+                    thickness_nm: Nm::try_new(300_000).unwrap_or(Nm::ZERO),
+                    min_bend_radius_nm: Nm::try_new(2_000_000).unwrap_or(Nm::ZERO),
+                    nominal_length_nm: None,
+                    slack_nm: Nm::try_new(8_000_000).unwrap_or(Nm::ZERO),
+                    waypoints_nm: Vec::new(),
+                    part_number: None,
+                    expect_pin1_to_pin1: true,
+                    isolated: false,
+                }
+            }
+            sparksmith_core::library::port::PortInterface::PinHeader { .. }
+            | sparksmith_core::library::port::PortInterface::Mezzanine { .. } => {
+                let id = next_id("b2b");
+                AssemblyConnection::DirectMate {
+                    id,
+                    port_a,
+                    port_b,
+                    pin_map: PinMapMode::AutoFromGeometry,
+                    isolated: false,
+                }
+            }
+            _ => {
+                let id = next_id("harness");
+                let mut wires = Vec::with_capacity(pin_count);
+                for pin in 1..=pin_count {
+                    wires.push(HarnessWire {
+                        wire_id: format!("W{pin}"),
+                        from_port: port_a.clone(),
+                        from_pin: pin.to_string(),
+                        to_port: port_b.clone(),
+                        to_pin: pin.to_string(),
+                        awg: 26,
+                        color: "GRY".into(),
+                        signal_hint: None,
+                        waypoints_override_nm: None,
+                        conductor_kind: ConductorKind::DiscreteWire,
+                    });
+                }
+                AssemblyConnection::CableHarness {
+                    id: id.clone(),
+                    name: id,
+                    wires,
+                    waypoints_nm: Vec::new(),
+                    extra_termination_length_nm: Nm::try_new(10_000_000).unwrap_or(Nm::ZERO),
+                    sleeve: None,
+                    isolated: false,
+                }
+            }
+        };
+        let conn_id = conn.id().to_owned();
+        self.upsert_connection(None, conn)?;
+        Ok(conn_id)
+    }
+
+    /// Select (or clear) the active highlighted cross-board net in the 3D viewport.
+    pub fn select_cross_board_net(&mut self, idx: Option<usize>, clicked_pick_id: Option<u64>) {
+        self.selected_cross_net_idx = idx;
+        self.selected_net_pick_id = clicked_pick_id;
+        if idx.is_none() {
+            self.follow_net_xray = false;
+        }
     }
 
     /// Export unified BOM (`unified-bom.csv`) and wire harness cut-list
@@ -2787,11 +3129,7 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
                         render_interconnects_tab(ui, state);
                     }
                     AssemblyTab::Erc3d => {
-                        let mut emitted = Vec::new();
-                        if let Some(loaded) = &state.loaded {
-                            render_erc_tab(ui, loaded, &mut emitted);
-                        }
-                        state.pending_actions.extend(emitted);
+                        render_erc_tab(ui, state);
                     }
                     AssemblyTab::BomPanel => {
                         render_bom_panel_tab(ctx, ui, state);
@@ -3732,12 +4070,27 @@ fn connector_pin_net_name(
         .map(|net| net.name.clone())
 }
 
-fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly, actions: &mut Vec<AssemblyUiAction>) {
-    let errors: Vec<_> = loaded.report.errors().collect();
-    let warnings: Vec<_> = loaded.report.warnings().collect();
+fn render_erc_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorState) {
+    let Some(loaded) = state.loaded.as_ref() else {
+        return;
+    };
+    let errors: Vec<AssemblyFinding> = loaded.report.errors().cloned().collect();
+    let warnings: Vec<AssemblyFinding> = loaded.report.warnings().cloned().collect();
     let stale_or_missing = loaded.missing_or_stale_boards();
+    let solve_err = loaded.solve_error.clone();
+    let traces = build_cross_board_net_traces(loaded);
+    let net_graph = loaded.report.net_graph.clone();
+    let bridges = loaded.spec.net_bridges.clone();
+    let board_ids: Vec<String> = loaded.spec.boards.iter().map(|b| b.id.clone()).collect();
 
-    if let Some(solve_err) = &loaded.solve_error {
+    let mut actions: Vec<AssemblyUiAction> = Vec::new();
+    let mut approve_finding: Option<AssemblyFinding> = None;
+    let mut highlight_net_name: Option<String> = None;
+    let mut remove_bridge_id: Option<String> = None;
+    let mut update_bridge_purpose: Option<(String, NetBridgePurpose)> = None;
+    let mut create_bridge: Option<NetBridge> = None;
+
+    if let Some(solve_err) = &solve_err {
         kit::section(
             ui,
             "asm-solve-error",
@@ -3775,7 +4128,7 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly, actions: &mut Vec<
             if errors.is_empty() {
                 kit::note(ui, "No cross-board ERC or 3D collision errors.");
             } else {
-                for f in errors {
+                for f in &errors {
                     let mut text = f.message.clone();
                     if let Some(at) = f.at_mm {
                         text.push_str(&format!(" @ ({:.2}, {:.2}, {:.2}) mm", at[0], at[1], at[2]));
@@ -3784,7 +4137,7 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly, actions: &mut Vec<
                     if let Some(hint) = &f.hint {
                         kit::note(ui, &format!("  Hint: {hint}"));
                     }
-                    render_finding_jump_actions(ui, f, loaded, actions);
+                    render_finding_jump_actions(ui, f, loaded, &mut actions);
                 }
             }
         },
@@ -3800,7 +4153,7 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly, actions: &mut Vec<
             if warnings.is_empty() {
                 kit::note(ui, "No warnings.");
             } else {
-                for f in warnings {
+                for f in &warnings {
                     let mut text = f.message.clone();
                     if let Some(at) = f.at_mm {
                         text.push_str(&format!(" @ ({:.2}, {:.2}, {:.2}) mm", at[0], at[1], at[2]));
@@ -3809,14 +4162,115 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly, actions: &mut Vec<
                     if let Some(hint) = &f.hint {
                         kit::note(ui, &format!("  Hint: {hint}"));
                     }
-                    render_finding_jump_actions(ui, f, loaded, actions);
+                    if f.code == "assembly.net_name_mismatch"
+                        && parse_net_name_mismatch_finding(f).is_some()
+                    {
+                        kit::actions(ui, |ui| {
+                            if ui_kit::button(ui, "Approve as Net Bridge", Button::Primary)
+                                .clicked()
+                            {
+                                approve_finding = Some(f.clone());
+                            }
+                        });
+                    }
+                    render_finding_jump_actions(ui, f, loaded, &mut actions);
                 }
             }
         },
     );
 
+    kit::section(
+        ui,
+        "asm-net-bridges",
+        "Net Bridges",
+        false,
+        Some(bridges.len()),
+        |ui| {
+            let purpose_choices = [
+                (NetBridgePurpose::SignalAlias, "Signal Alias".to_owned()),
+                (NetBridgePurpose::StarGround, "Star Ground".to_owned()),
+                (NetBridgePurpose::KelvinSense, "Kelvin Sense".to_owned()),
+                (NetBridgePurpose::ShieldBond, "Shield Bond".to_owned()),
+                (NetBridgePurpose::SupplyJoin, "Supply Join".to_owned()),
+            ];
+            if bridges.is_empty() {
+                kit::note(
+                    ui,
+                    "No explicit cross-board Net Bridges declared. Approve a net_name_mismatch warning above or add one below.",
+                );
+            } else {
+                for br in &bridges {
+                    let pair = format!("{}:{} ↔ {}:{}", br.board_a, br.net_a, br.board_b, br.net_b);
+                    kit::value_row(ui, &br.id, &pair);
+                    let mut purpose = br.purpose;
+                    if kit::choice_row(ui, "Purpose", &mut purpose, &purpose_choices)
+                        && purpose != br.purpose
+                    {
+                        update_bridge_purpose = Some((br.id.clone(), purpose));
+                    }
+                    kit::actions(ui, |ui| {
+                        if ui_kit::button(ui, "Remove bridge", Button::Small).clicked() {
+                            remove_bridge_id = Some(br.id.clone());
+                        }
+                    });
+                }
+            }
+            if board_ids.len() >= 2 {
+                kit::rule(ui);
+                if state.bridge_draft.board_a.is_empty() {
+                    state.bridge_draft.board_a = board_ids[0].clone();
+                }
+                if state.bridge_draft.board_b.is_empty() {
+                    state.bridge_draft.board_b = board_ids[1].clone();
+                }
+                let board_choices: Vec<(String, String)> =
+                    board_ids.iter().map(|b| (b.clone(), b.clone())).collect();
+                kit::choice_row(
+                    ui,
+                    "Board A",
+                    &mut state.bridge_draft.board_a,
+                    &board_choices,
+                );
+                kit::text_row(ui, "Net A", &mut state.bridge_draft.net_a);
+                kit::choice_row(
+                    ui,
+                    "Board B",
+                    &mut state.bridge_draft.board_b,
+                    &board_choices,
+                );
+                kit::text_row(ui, "Net B", &mut state.bridge_draft.net_b);
+                kit::choice_row(
+                    ui,
+                    "Purpose",
+                    &mut state.bridge_draft.purpose,
+                    &purpose_choices,
+                );
+                let can_add = !state.bridge_draft.board_a.is_empty()
+                    && !state.bridge_draft.board_b.is_empty()
+                    && !state.bridge_draft.net_a.trim().is_empty()
+                    && !state.bridge_draft.net_b.trim().is_empty();
+                kit::actions(ui, |ui| {
+                    ui.add_enabled_ui(can_add, |ui| {
+                        if ui_kit::button(ui, "Add Net Bridge", Button::Small).clicked() {
+                            create_bridge = Some(NetBridge {
+                                id: String::new(),
+                                connection_id: None,
+                                board_a: state.bridge_draft.board_a.clone(),
+                                net_a: state.bridge_draft.net_a.trim().to_owned(),
+                                board_b: state.bridge_draft.board_b.clone(),
+                                net_b: state.bridge_draft.net_b.trim().to_owned(),
+                                purpose: state.bridge_draft.purpose,
+                                note: (!state.bridge_draft.note.trim().is_empty())
+                                    .then(|| state.bridge_draft.note.trim().to_owned()),
+                            });
+                        }
+                    });
+                });
+            }
+        },
+    );
+
     let _ = FindingSeverity::Error;
-    let traces = build_cross_board_net_traces(loaded);
     kit::section(
         ui,
         "asm-cross-nets",
@@ -3833,6 +4287,10 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly, actions: &mut Vec<
                 } else {
                     trace.boards.join(" ↔ ")
                 };
+                let is_selected = state
+                    .selected_cross_net_idx
+                    .and_then(|idx| net_graph.nets.get(idx))
+                    .is_some_and(|n| n.canonical_name == trace.canonical_name);
                 kit::value_row(ui, &trace.canonical_name, &header);
 
                 // Inline ERC flags (voltage mismatch, missing return path, pin-flip).
@@ -3851,6 +4309,14 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly, actions: &mut Vec<
                 }
 
                 kit::actions(ui, |ui| {
+                    let hl_style = if is_selected {
+                        Button::SmallSelected
+                    } else {
+                        Button::Small
+                    };
+                    if ui_kit::button(ui, "Highlight 3D", hl_style).clicked() {
+                        highlight_net_name = Some(trace.canonical_name.clone());
+                    }
                     if let Some(occ_a) = trace.boards.first()
                         && let Ok(board_a) = loaded.resolve_occurrence_board_id(occ_a)
                         && ui_kit::button(ui, format!("Board A ({occ_a})"), Button::Small).clicked()
@@ -3894,6 +4360,42 @@ fn render_erc_tab(ui: &mut egui::Ui, loaded: &LoadedAssembly, actions: &mut Vec<
             }
         },
     );
+
+    state.pending_actions.extend(actions);
+    if let Some(name) = highlight_net_name
+        && let Some(idx) = net_graph.nets.iter().position(|n| n.canonical_name == name)
+    {
+        if state.selected_cross_net_idx == Some(idx) {
+            state.select_cross_board_net(None, None);
+        } else {
+            state.select_cross_board_net(Some(idx), None);
+        }
+    }
+    if let Some(finding) = approve_finding
+        && let Err(err) = state.approve_net_name_mismatch(&finding, None)
+    {
+        state.error = Some(err);
+    }
+    if let Some((id, purpose)) = update_bridge_purpose
+        && let Err(err) = state.set_net_bridge_purpose(&id, purpose)
+    {
+        state.error = Some(err);
+    }
+    if let Some(id) = remove_bridge_id
+        && let Err(err) = state.remove_net_bridge(&id)
+    {
+        state.error = Some(err);
+    }
+    if let Some(bridge) = create_bridge {
+        match state.add_net_bridge(bridge) {
+            Ok(_) => {
+                state.bridge_draft.net_a.clear();
+                state.bridge_draft.net_b.clear();
+                state.bridge_draft.note.clear();
+            }
+            Err(err) => state.error = Some(err),
+        }
+    }
 }
 
 fn render_finding_jump_actions(
@@ -4621,6 +5123,15 @@ impl AssemblyInspectorState {
             for v in &rb.transform.translation {
                 v.to_bits().hash(&mut hasher);
             }
+            rb.effective_bends.len().hash(&mut hasher);
+            for bend in &rb.effective_bends {
+                bend.id.hash(&mut hasher);
+                bend.axis_origin_nm[0].get().hash(&mut hasher);
+                bend.axis_origin_nm[1].get().hash(&mut hasher);
+                bend.axis_dir_mdeg.millidegrees().hash(&mut hasher);
+                bend.bend_radius_nm.get().hash(&mut hasher);
+                bend.bend_angle_mdeg.millidegrees().hash(&mut hasher);
+            }
 
             boards.push(AssemblyBoardInput {
                 id: entry.id.clone(),
@@ -4630,6 +5141,7 @@ impl AssemblyInspectorState {
                 transform: rb.transform,
                 explode_axis,
                 explode_distance_mm,
+                effective_bends: rb.effective_bends.clone(),
             });
         }
 
@@ -4795,6 +5307,56 @@ impl AssemblyInspectorState {
         }
 
         overlay.snap_guide = self.snap_guide.clone();
+
+        if self.show_ports || self.mate_connect_mode {
+            let refs: BTreeMap<String, &Project> = loaded
+                .projects
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let all_ports = loaded.resolved.all_resolved_ports(&loaded.spec, &refs);
+            let port_a = self
+                .selected_port_a
+                .as_ref()
+                .and_then(|pr| loaded.resolved.resolve_port(pr, &refs).ok());
+            for rp in &all_ports {
+                let mut origin = rp.origin_mm;
+                if let Some(bid) = rp.port_ref.board_id()
+                    && let Some(idx) = loaded.spec.boards.iter().position(|b| b.id == bid)
+                {
+                    origin[2] += (idx as f64) * 24.0 * explode;
+                }
+                let status = if self.selected_port_a.as_ref() == Some(&rp.port_ref) {
+                    PortGizmoStatus::Selected
+                } else if let Some(pa) = &port_a {
+                    if pa.port_ref.body_key() == rp.port_ref.body_key() {
+                        PortGizmoStatus::Incompatible
+                    } else if best_port_compatibility(&pa.local, &rp.local).0 {
+                        PortGizmoStatus::Compatible
+                    } else {
+                        PortGizmoStatus::Incompatible
+                    }
+                } else {
+                    PortGizmoStatus::Neutral
+                };
+                overlay.ports.push(PortGizmo {
+                    label: rp.port_ref.display_label(),
+                    origin_mm: [origin[0] as f32, origin[1] as f32, origin[2] as f32],
+                    mating_axis: [
+                        rp.mating_axis[0] as f32,
+                        rp.mating_axis[1] as f32,
+                        rp.mating_axis[2] as f32,
+                    ],
+                    index_axis: [
+                        rp.index_axis[0] as f32,
+                        rp.index_axis[1] as f32,
+                        rp.index_axis[2] as f32,
+                    ],
+                    radius_mm: 2.2,
+                    status,
+                });
+            }
+        }
         overlay
     }
 
@@ -5245,14 +5807,48 @@ pub fn assembly_workspace_canvas_ui(
         ui.set_clip_rect(viewport_rect);
         let overlay = state.build_overlay();
         scene.viewport.set_assembly_overlay(Some(&overlay));
-        scene.highlight_assembly_member(state.selected_member.as_ref());
+        if let Some(net_idx) = state.selected_cross_net_idx
+            && let Some(loaded) = &state.loaded
+        {
+            scene.highlight_assembly_net(
+                &loaded.report.net_graph,
+                net_idx,
+                state.selected_net_pick_id,
+                state.follow_net_xray,
+            );
+        } else {
+            scene.highlight_assembly_member(state.selected_member.as_ref());
+        }
 
         // Handle interactive screen-space gizmo dragging before normal viewport click.
         let gizmo_consumed = handle_gizmo_drag(ui, state, scene, &overlay);
+        let port_consumed = if !gizmo_consumed && (state.show_ports || state.mate_connect_mode) {
+            handle_port_gizmo_interaction(ui, state, scene)
+        } else {
+            state.hovered_port = None;
+            false
+        };
 
         let pick = scene.viewport.show(ui, crate::viewport::NavCaps::BOARD);
-        if !gizmo_consumed && let Some(picked) = pick {
-            state.selected_member = picked.and_then(|id| scene.assembly_member(id).cloned());
+        if !gizmo_consumed
+            && !port_consumed
+            && let Some(picked) = pick
+        {
+            if let Some(pick_id) = picked {
+                let resolved_net = state
+                    .loaded
+                    .as_ref()
+                    .and_then(|l| scene.resolve_assembly_cross_net(pick_id, &l.report.net_graph));
+                state.selected_member = scene.assembly_member(pick_id);
+                if let Some(net_idx) = resolved_net {
+                    state.select_cross_board_net(Some(net_idx), Some(pick_id));
+                } else {
+                    state.select_cross_board_net(None, None);
+                }
+            } else {
+                state.selected_member = None;
+                state.select_cross_board_net(None, None);
+            }
         }
 
         // Render projected 3D Hub `ProjectNote` pins cleanly over the 3D viewport.
@@ -5260,13 +5856,13 @@ pub fn assembly_workspace_canvas_ui(
             paint_3d_note_pins(ui, state, scene);
         }
 
-        // Top-left compact status & selected-member HUD pill inside the 3D viewport.
+        // Top-left compact status, selected-member, & live Cross-Board Net HUD pills.
         let hud_rect = egui::Rect::from_min_size(
             viewport_rect.min + egui::vec2(12.0, 12.0),
-            egui::vec2((viewport_rect.width() - 24.0).max(120.0), 32.0),
+            egui::vec2((viewport_rect.width() - 24.0).max(120.0), 68.0),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(hud_rect), |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if let Some(loaded) = &state.loaded {
                     let stale_count = loaded.missing_or_stale_boards().len();
                     let solve_err = usize::from(loaded.solve_error.is_some());
@@ -5281,7 +5877,47 @@ pub fn assembly_workspace_canvas_ui(
                     );
                     toast::state_chip(ui, lvl, &text);
                 }
-                if let Some(member) = &state.selected_member {
+                if let Some(net_idx) = state.selected_cross_net_idx
+                    && let Some(cross_net) = state
+                        .loaded
+                        .as_ref()
+                        .and_then(|l| l.report.net_graph.nets.get(net_idx))
+                {
+                    let unique_boards: std::collections::BTreeSet<&str> = cross_net
+                        .members
+                        .iter()
+                        .map(|m| m.board_id.as_str())
+                        .collect();
+                    let aliases: std::collections::BTreeSet<&str> = cross_net
+                        .members
+                        .iter()
+                        .map(|m| m.net_name.as_str())
+                        .collect();
+                    let alias_suffix = if aliases.len() > 1 {
+                        format!(" · {}", aliases.into_iter().collect::<Vec<_>>().join(" ↔ "))
+                    } else {
+                        String::new()
+                    };
+                    let pill_text = format!(
+                        "Net: {} ({} board{}{})",
+                        cross_net.canonical_name,
+                        unique_boards.len(),
+                        if unique_boards.len() == 1 { "" } else { "s" },
+                        alias_suffix
+                    );
+                    let resp = toast::pill(ui, Some(Level::Info), &pill_text);
+                    if resp.closed {
+                        state.select_cross_board_net(None, None);
+                    }
+                    let xray_style = if state.follow_net_xray {
+                        Button::SmallSelected
+                    } else {
+                        Button::Small
+                    };
+                    if ui_kit::button(ui, "Follow-the-Net X-Ray", xray_style).clicked() {
+                        state.follow_net_xray = !state.follow_net_xray;
+                    }
+                } else if let Some(member) = &state.selected_member {
                     let label = format!("Selected: {}", member.node_key());
                     toast::state_chip(ui, None, &label);
                 }
@@ -5295,6 +5931,41 @@ pub fn assembly_workspace_canvas_ui(
                     toast::status_chip(ui, None, stage);
                 }
             });
+            if state.mate_connect_mode
+                && let Some(hovered_ref) = state.hovered_port.as_ref()
+                && let Some(selected_a) = state.selected_port_a.as_ref()
+                && hovered_ref != selected_a
+                && let Some(loaded) = &state.loaded
+            {
+                let refs: BTreeMap<String, &Project> = loaded
+                    .projects
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v))
+                    .collect();
+                if let (Ok(pa), Ok(pb)) = (
+                    loaded.resolved.resolve_port(selected_a, &refs),
+                    loaded.resolved.resolve_port(hovered_ref, &refs),
+                ) {
+                    let (ok, issues) = best_port_compatibility(&pa.local, &pb.local);
+                    if ok {
+                        toast::state_chip(
+                            ui,
+                            Some(Level::Ok),
+                            &format!(
+                                "Compatible: {} ↔ {}",
+                                selected_a.display_label(),
+                                hovered_ref.display_label()
+                            ),
+                        );
+                    } else if let Some(first) = issues.first() {
+                        toast::state_chip(
+                            ui,
+                            Some(Level::Warning),
+                            &format!("{}: {}", hovered_ref.display_label(), first.message),
+                        );
+                    }
+                }
+            }
         });
     });
 
@@ -5536,8 +6207,21 @@ fn render_assembly_dock_inspector(
                 state.explode_fraction = (explode_pct / 100.0).clamp(0.0, 1.0);
             }
             kit::check_row(ui, "Mechanical X-Ray", &mut state.mechanical_xray);
+            kit::check_row(ui, "Follow-the-Net X-Ray", &mut state.follow_net_xray);
             kit::check_row(ui, "Collision AABBs", &mut state.show_collision_aabbs);
+            kit::check_row(ui, "Show Ports", &mut state.show_ports);
+            if kit::check_row(ui, "Mate / Connect Port", &mut state.mate_connect_mode) {
+                if state.mate_connect_mode {
+                    state.show_ports = true;
+                } else {
+                    state.selected_port_a = None;
+                }
+            }
             kit::check_row(ui, "3D Hub Notes", &mut state.show_3d_notes);
+
+            if state.mate_connect_mode {
+                render_port_mate_connect_panel(ui, state);
+            }
 
             let gizmo_choices = [
                 (GizmoMode::None, "Off".to_owned()),
@@ -5683,17 +6367,295 @@ fn render_assembly_dock_inspector(
             match state.tab {
                 AssemblyTab::BoardsMates => render_boards_tab(ctx, ui, state),
                 AssemblyTab::Interconnects => render_interconnects_tab(ui, state),
-                AssemblyTab::Erc3d => {
-                    let mut emitted = Vec::new();
-                    if let Some(loaded) = &state.loaded {
-                        render_erc_tab(ui, loaded, &mut emitted);
-                    }
-                    state.pending_actions.extend(emitted);
-                }
+                AssemblyTab::Erc3d => render_erc_tab(ui, state),
                 AssemblyTab::BomPanel => render_bom_panel_tab(ctx, ui, state),
             }
             ui.add_space(12.0);
         });
+}
+
+/// Parsed fields of an `assembly.net_name_mismatch` ERC finding for one-click
+/// Net Bridge approval (Decision D2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedNetMismatch {
+    connection_id: Option<String>,
+    board_a: String,
+    net_a: String,
+    board_b: String,
+    net_b: String,
+}
+
+fn parse_net_name_mismatch_finding(finding: &AssemblyFinding) -> Option<ParsedNetMismatch> {
+    if finding.code != "assembly.net_name_mismatch" {
+        return None;
+    }
+    let marker = "joins differing net names '";
+    let start = finding.message.find(marker)? + marker.len();
+    let rest = finding.message.get(start..)?;
+    let (lhs, after_lhs) = rest.split_once("' ↔ '")?;
+    let (rhs, _) = after_lhs.split_once('\'')?;
+    let (board_a, net_a) = lhs.split_once(':')?;
+    let (board_b, net_b) = rhs.split_once(':')?;
+    if board_a.is_empty() || net_a.is_empty() || board_b.is_empty() || net_b.is_empty() {
+        return None;
+    }
+    Some(ParsedNetMismatch {
+        connection_id: finding.interconnect.clone(),
+        board_a: board_a.to_owned(),
+        net_a: net_a.to_owned(),
+        board_b: board_b.to_owned(),
+        net_b: net_b.to_owned(),
+    })
+}
+
+fn next_unique_bridge_id(spec: &AssemblySpec, net_a: &str, net_b: &str) -> String {
+    let sanitize = |s: &str| -> String {
+        let out: String = s
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(16)
+            .collect();
+        if out.is_empty() {
+            "net".to_owned()
+        } else {
+            out.to_ascii_lowercase()
+        }
+    };
+    let base = format!("bridge_{}_{}", sanitize(net_a), sanitize(net_b));
+    if !spec.net_bridges.iter().any(|b| b.id == base) {
+        return base;
+    }
+    let mut k = 2usize;
+    loop {
+        let candidate = format!("{base}_{k}");
+        if !spec.net_bridges.iter().any(|b| b.id == candidate) {
+            return candidate;
+        }
+        k += 1;
+    }
+}
+
+/// Evaluate whether two placed ports are compatible under their natural mating or
+/// connection mode (FFC -> FlexInterconnect, Header/Mezzanine -> DirectMate,
+/// Standoff/Hole/Alignment -> MechanicalMate, WireToBoard -> CableHarness).
+fn best_port_compatibility(
+    a: &sparksmith_core::interface::package::PlacedPort,
+    b: &sparksmith_core::interface::package::PlacedPort,
+) -> (bool, Vec<sparksmith_assembly::CompatibilityIssue>) {
+    use sparksmith_core::library::port::PortInterface as PI;
+    let primary_mode = match (&a.interface, &b.interface) {
+        (PI::FfcFpc { .. }, PI::FfcFpc { .. }) => CompatibilityMode::FlexInterconnect {
+            cable_thickness_nm: None,
+        },
+        (PI::PinHeader { .. }, PI::PinHeader { .. })
+        | (PI::Mezzanine { .. }, PI::Mezzanine { .. }) => CompatibilityMode::DirectMate {
+            clocking_mdeg: Angle::ZERO,
+        },
+        (PI::WireToBoard { .. }, PI::WireToBoard { .. }) => CompatibilityMode::CableHarness,
+        _ => CompatibilityMode::MechanicalMate {
+            clocking_mdeg: Angle::ZERO,
+        },
+    };
+    let report: CompatibilityReport = check_placed_port_compatibility(a, b, primary_mode);
+    (report.compatible, report.issues)
+}
+
+fn handle_port_gizmo_interaction(
+    ui: &egui::Ui,
+    state: &mut AssemblyInspectorState,
+    scene: &SceneController,
+) -> bool {
+    let Some(loaded) = state.loaded.as_ref() else {
+        return false;
+    };
+    let (pointer_pos, primary_clicked) =
+        ui.input(|i| (i.pointer.hover_pos(), i.pointer.primary_clicked()));
+    let Some(pointer) = pointer_pos else {
+        state.hovered_port = None;
+        return false;
+    };
+    let explode = f64::from(state.explode_fraction.clamp(0.0, 1.0));
+    let refs: BTreeMap<String, &Project> = loaded
+        .projects
+        .iter()
+        .map(|(k, v)| (k.clone(), v))
+        .collect();
+    let all_ports = loaded.resolved.all_resolved_ports(&loaded.spec, &refs);
+
+    let mut nearest: Option<(f32, ResolvedPort)> = None;
+    for rp in all_ports {
+        let mut origin = rp.origin_mm;
+        if let Some(bid) = rp.port_ref.board_id()
+            && let Some(idx) = loaded.spec.boards.iter().position(|b| b.id == bid)
+        {
+            origin[2] += (idx as f64) * 24.0 * explode;
+        }
+        let Some(screen) = scene.viewport.project_world_to_screen(origin) else {
+            continue;
+        };
+        let dist = pointer.distance(screen);
+        if dist <= 16.0 && nearest.as_ref().is_none_or(|(best, _)| dist < *best) {
+            nearest = Some((dist, rp));
+        }
+    }
+
+    let Some((_, hit_port)) = nearest else {
+        state.hovered_port = None;
+        return false;
+    };
+    state.hovered_port = Some(hit_port.port_ref.clone());
+
+    if !primary_clicked || !state.mate_connect_mode {
+        return false;
+    }
+
+    match state.selected_port_a.clone() {
+        None => {
+            state.selected_port_a = Some(hit_port.port_ref.clone());
+            state.status_note = Some(format!(
+                "Port A selected: {}. Click a compatible green port on another board.",
+                hit_port.port_ref.display_label()
+            ));
+        }
+        Some(port_a) if port_a == hit_port.port_ref => {
+            state.selected_port_a = None;
+        }
+        Some(port_a) => {
+            if port_a.body_key() == hit_port.port_ref.body_key() {
+                state.error = Some("Cannot mate or connect a board to itself.".into());
+            } else if let Ok(ra) = loaded.resolved.resolve_port(&port_a, &refs) {
+                let (ok, issues) = best_port_compatibility(&ra.local, &hit_port.local);
+                if ok {
+                    let is_mech_only = matches!(
+                        ra.local.interface,
+                        sparksmith_core::library::port::PortInterface::ThreadedFastener { .. }
+                            | sparksmith_core::library::port::PortInterface::ClearanceHole { .. }
+                            | sparksmith_core::library::port::PortInterface::AlignmentFeature { .. }
+                    );
+                    let res = if is_mech_only {
+                        state.add_port_mate(port_a, hit_port.port_ref, MateKind::Coaxial)
+                    } else {
+                        state.add_port_connection(port_a, hit_port.port_ref)
+                    };
+                    match res {
+                        Ok(_) => state.selected_port_a = None,
+                        Err(e) => state.error = Some(e),
+                    }
+                } else {
+                    let msg = issues
+                        .into_iter()
+                        .map(|i| i.message)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    state.error = Some(format!("Incompatible ports: {msg}"));
+                }
+            }
+        }
+    }
+    true
+}
+
+fn render_port_mate_connect_panel(ui: &mut egui::Ui, state: &mut AssemblyInspectorState) {
+    let Some(loaded) = state.loaded.as_ref() else {
+        return;
+    };
+    let refs: BTreeMap<String, &Project> = loaded
+        .projects
+        .iter()
+        .map(|(k, v)| (k.clone(), v))
+        .collect();
+    let all_ports = loaded.resolved.all_resolved_ports(&loaded.spec, &refs);
+    if all_ports.is_empty() {
+        kit::note(ui, "No MatingPorts found on the boards in this assembly.");
+        return;
+    }
+
+    let mut select_a: Option<Option<PortRef>> = None;
+    let mut create_mate: Option<(PortRef, PortRef, MateKind)> = None;
+    let mut create_conn: Option<(PortRef, PortRef)> = None;
+
+    if let Some(port_a_ref) = state.selected_port_a.clone() {
+        kit::value_row(ui, "Port A", &port_a_ref.display_label());
+        kit::actions(ui, |ui| {
+            if ui_kit::button(ui, "Clear Port A", Button::Small).clicked() {
+                select_a = Some(None);
+            }
+        });
+        if let Ok(port_a) = loaded.resolved.resolve_port(&port_a_ref, &refs) {
+            let mut compat_found = 0usize;
+            for rp in &all_ports {
+                if rp.port_ref.body_key() == port_a_ref.body_key() {
+                    continue;
+                }
+                let (ok, issues) = best_port_compatibility(&port_a.local, &rp.local);
+                if ok {
+                    compat_found += 1;
+                    kit::value_row(ui, &rp.port_ref.display_label(), "Compatible");
+                    kit::actions(ui, |ui| {
+                        let is_ffc = matches!(
+                            port_a.local.interface,
+                            sparksmith_core::library::port::PortInterface::FfcFpc { .. }
+                        );
+                        if !is_ffc && ui_kit::button(ui, "Mate", Button::Small).clicked() {
+                            let kind = match port_a.local.interface {
+                                sparksmith_core::library::port::PortInterface::ThreadedFastener { .. }
+                                | sparksmith_core::library::port::PortInterface::ClearanceHole { .. } => {
+                                    MateKind::Coaxial
+                                }
+                                _ => MateKind::Rigid,
+                            };
+                            create_mate = Some((port_a_ref.clone(), rp.port_ref.clone(), kind));
+                        }
+                        let is_electrical = !matches!(
+                            port_a.local.interface,
+                            sparksmith_core::library::port::PortInterface::ThreadedFastener { .. }
+                                | sparksmith_core::library::port::PortInterface::ClearanceHole { .. }
+                                | sparksmith_core::library::port::PortInterface::AlignmentFeature { .. }
+                        );
+                        if is_electrical && ui_kit::button(ui, "Connect", Button::Primary).clicked()
+                        {
+                            create_conn = Some((port_a_ref.clone(), rp.port_ref.clone()));
+                        }
+                    });
+                } else if state.hovered_port.as_ref() == Some(&rp.port_ref)
+                    && let Some(first) = issues.first()
+                {
+                    kit::warning_row(
+                        ui,
+                        &format!("{}: {}", rp.port_ref.display_label(), first.message),
+                    );
+                }
+            }
+            if compat_found == 0 {
+                kit::note(ui, "No compatible ports found on other boards.");
+            }
+        }
+    } else {
+        kit::note(ui, "Click a port gizmo in 3D or pick Port A below:");
+        for rp in all_ports.iter().take(8) {
+            kit::actions(ui, |ui| {
+                if ui_kit::button(ui, rp.port_ref.display_label(), Button::Small).clicked() {
+                    select_a = Some(Some(rp.port_ref.clone()));
+                }
+            });
+        }
+    }
+
+    if let Some(next_a) = select_a {
+        state.selected_port_a = next_a;
+    }
+    if let Some((a, b, kind)) = create_mate {
+        match state.add_port_mate(a, b, kind) {
+            Ok(_) => state.selected_port_a = None,
+            Err(e) => state.error = Some(e),
+        }
+    }
+    if let Some((a, b)) = create_conn {
+        match state.add_port_connection(a, b) {
+            Ok(_) => state.selected_port_a = None,
+            Err(e) => state.error = Some(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6713,6 +7675,152 @@ mod tests {
         assert!(state.last_hub_assembly_rev.is_none());
         assert!(state.hub_sync_warning.is_none());
         assert!(!state.can_undo());
+        Ok(())
+    }
+
+    #[test]
+    fn approve_net_name_mismatch_adds_net_bridge_commits_to_workspace_and_clears_warning()
+    -> TestResult {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+
+        let make_board =
+            |net_name: &str, gender: PortGender| -> Result<Project, Box<dyn std::error::Error>> {
+                let mut proj = Engine::demo()?.project().clone();
+                attach_demo_ports(&mut proj, gender)?;
+                if let Some(net) = proj.nets.first_mut() {
+                    net.name = net_name.to_owned();
+                }
+                Ok(proj)
+            };
+
+        let proj_a = make_board("SPI1_MOSI", PortGender::Male)?;
+        let proj_b = make_board("LCD_DIN", PortGender::Female)?;
+        let desig_a = proj_a
+            .instances
+            .first()
+            .map(|i| i.designator.clone())
+            .ok_or("board a instance")?;
+        let desig_b = proj_b
+            .instances
+            .first()
+            .map(|i| i.designator.clone())
+            .ok_or("board b instance")?;
+
+        let mut spec = AssemblySpec::new(
+            "bridge-test",
+            vec![
+                BoardEntry {
+                    id: "main".into(),
+                    title: None,
+                    prefix: None,
+                    board_id: Some("main".into()),
+                    project_path: None,
+                    grounded: true,
+                    initial_pose: TransformSpec::IDENTITY,
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+                BoardEntry {
+                    id: "ui".into(),
+                    title: None,
+                    prefix: None,
+                    board_id: Some("ui".into()),
+                    project_path: None,
+                    grounded: false,
+                    initial_pose: TransformSpec::new(
+                        [Nm::ZERO, Nm::ZERO, Nm::from_mm_f64_rounded(12.0)?],
+                        [Angle::ZERO; 3],
+                    ),
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+            ],
+        );
+        spec.connections.push(AssemblyConnection::DirectMate {
+            id: "b2b_1".into(),
+            port_a: PortRef::component("main", &desig_a, "mate"),
+            port_b: PortRef::component("ui", &desig_b, "mate"),
+            pin_map: PinMapMode::OneToOne,
+            isolated: false,
+        });
+
+        let mut projects = BTreeMap::new();
+        projects.insert("main".to_owned(), proj_a.clone());
+        projects.insert("ui".to_owned(), proj_b.clone());
+        let refs: BTreeMap<String, &Project> =
+            projects.iter().map(|(k, v)| (k.clone(), v)).collect();
+        let resolved =
+            ResolvedAssembly::solve_with_solver(&spec, &refs, &SolidCraftAssemblySolver)?;
+        let report = check_assembly_with_solver(&spec, &refs, &SolidCraftAssemblySolver)?;
+        let unified_bom = build_unified_bom_with_solver(&spec, &refs, &SolidCraftAssemblySolver)?;
+
+        let mismatch = report
+            .findings
+            .iter()
+            .find(|f| f.code == "assembly.net_name_mismatch")
+            .cloned()
+            .ok_or("expected assembly.net_name_mismatch warning before approval")?;
+
+        let mut state = AssemblyInspectorState {
+            active_assembly_id: Some("bridge-test".into()),
+            loaded: Some(LoadedAssembly {
+                path: None, // workspace-backed
+                spec,
+                projects,
+                drafts: BTreeMap::new(),
+                board_revisions: BTreeMap::new(),
+                board_statuses: BTreeMap::new(),
+                solve_error: None,
+                resolved,
+                report,
+                unified_bom,
+                dirty: false,
+            }),
+            ..AssemblyInspectorState::default()
+        };
+
+        // 1. Clicking "Approve as Net Bridge" adds the NetBridge and clears the warning!
+        let bridge_id = state.approve_net_name_mismatch(&mismatch, None)?;
+        let loaded = state.loaded.as_ref().ok_or("loaded")?;
+        assert!(
+            loaded.spec.net_bridges.iter().any(|b| b.id == bridge_id),
+            "approved NetBridge must be added to spec.net_bridges"
+        );
+        assert!(
+            !loaded
+                .report
+                .findings
+                .iter()
+                .any(|f| f.code == "assembly.net_name_mismatch" && f.message == mismatch.message),
+            "approved net_name_mismatch warning must clear immediately"
+        );
+
+        // 2. Workspace commit writes the updated spec (including NetBridge) into ProjectWorkspace!
+        let engine = Engine::demo()?;
+        let mut ws = crate::app::workspace::ProjectWorkspace::single_from_engine(&engine);
+        ws.assemblies
+            .push(sparksmith_core::model::container::AssemblyManifestEntry {
+                id: "bridge-test".into(),
+                name: "bridge-test".into(),
+                path: "assemblies/bridge-test.json".into(),
+            });
+        let committed = state.commit_to_workspace(&mut ws, &engine, 1)?;
+        assert!(
+            committed,
+            "approve quick-fix must schedule workspace commit"
+        );
+        assert!(ws.structure_dirty);
+        let preserved = ws
+            .extra_entries
+            .get("assemblies/bridge-test.json")
+            .ok_or("saved assembly entry")?;
+        let sparksmith_core::format::PreservedEntry::Text(bytes) = preserved else {
+            return Err("expected text assembly JSON".into());
+        };
+        let saved: AssemblySpec = serde_json::from_slice(bytes.as_ref())?;
+        assert!(saved.net_bridges.iter().any(|b| b.id == bridge_id));
         Ok(())
     }
 }

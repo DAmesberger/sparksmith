@@ -177,9 +177,16 @@ impl Viewport {
             transformed(&self.decals.geometry, &self.display)
         };
         let fade = self.fade.as_deref();
-        if let Ok((stream, pcb, _)) =
+        let display = self.display_place();
+        if let Ok((mut stream, pcb, _)) =
             model_scene::pack_faded(geometry, &decals, &self.layers, &model.stack, fade)
         {
+            model_scene::pack_translucent_bodies(
+                &mut stream,
+                &model.translucent,
+                display.as_ref(),
+                fade,
+            );
             self.repack = None;
             self.publish_stream(stream, pcb);
         }
