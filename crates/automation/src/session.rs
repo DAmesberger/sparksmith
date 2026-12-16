@@ -1582,7 +1582,7 @@ pub struct CommandInfo {
 /// A headless editing session: one engine, the current file path and the
 /// library sources.
 /// The file a host lends with its engine ([`Session::lend_file`]).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct HostFile {
     /// The host's file, which requests that name none (`project.save`) use.
     pub path: Option<PathBuf>,
@@ -1599,6 +1599,30 @@ pub struct HostFile {
     pub kept: Option<u64>,
     /// The host is opening, saving or asking about a file itself.
     pub busy: bool,
+    /// Whether the lent single-board engine completely represents the file
+    /// container on disk. When `false` (multi-board project, custom board
+    /// display name, non-default board slug, embedded assemblies,
+    /// mechanicals, extensions, or extra container entries), hosted
+    /// `project.save` is refused before any disk I/O so container metadata
+    /// cannot be dropped.
+    pub container_complete: bool,
+    /// Active board slug in a multi-board/container workspace, if known to
+    /// the host (used to bind live document identity across board switches).
+    pub board_id: Option<String>,
+}
+
+impl Default for HostFile {
+    fn default() -> Self {
+        Self {
+            path: None,
+            identity: None,
+            unsaved: None,
+            kept: None,
+            busy: false,
+            container_complete: true,
+            board_id: None,
+        }
+    }
 }
 
 /// What a session lent with [`Session::lend_file`] did to the host's file.
@@ -1637,6 +1661,8 @@ struct Hosting {
     /// it is unsaved work.
     kept: Option<u64>,
     busy: bool,
+    container_complete: bool,
+    board_id: Option<String>,
     changes: Vec<FileChange>,
 }
 
@@ -1714,6 +1740,9 @@ pub struct Session {
     /// A `layout.autoroute` plan computed off the host's thread
     /// ([`Session::stage_autoroute_plan`]), taken by the call at the same revision.
     staged_autoroute: Option<(u64, sparksmith_core::layout::autoroute::AutoroutePlan)>,
+    /// Last live document identity observed on this session (`Some("")` after a
+    /// host board/project switch before the client reads the new board).
+    live_document: std::sync::Mutex<Option<String>>,
 }
 
 /// A test fixture, never in the product: a session on the core's fixture
@@ -1779,6 +1808,7 @@ impl Session {
             plan_history,
             prepared: None,
             staged_autoroute: None,
+            live_document: std::sync::Mutex::new(None),
         }
     }
     /// A session without a project of its own, for a host that only lends
@@ -1852,6 +1882,60 @@ impl Session {
         self.path.as_deref()
     }
 
+    /// Active board slug lent by the host, falling back to the document's
+    /// container active board or production board ID when present.
+    pub fn board_id(&self) -> Option<&str> {
+        if let Some(board) = self
+            .hosting
+            .as_ref()
+            .and_then(|h| h.board_id.as_deref())
+            .filter(|id| !id.is_empty())
+        {
+            return Some(board);
+        }
+        if let Some(container) = self.engine.project().container_state()
+            && !container.active_board_id.is_empty()
+        {
+            return Some(container.active_board_id.as_str());
+        }
+        self.engine
+            .project()
+            .production
+            .board_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Record that the live channel observed `document_id`.
+    pub(crate) fn observe_live_document(&self, document_id: &str) {
+        *self
+            .live_document
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(document_id.to_owned());
+    }
+
+    /// Whether the live channel previously observed a different document (or a
+    /// host board/project switch occurred since the last observation).
+    pub(crate) fn live_document_mismatch(&self, current: &str) -> bool {
+        self.live_document
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref()
+            .is_some_and(|observed| observed != current)
+    }
+
+    /// Mark that the active project or board changed in the host window:
+    /// clears rebase history and compact reply baseline, and requires a live
+    /// client to observe the new document before mutating it.
+    pub fn note_live_document_changed(&mut self) {
+        self.seen = rebase::Seen::default();
+        self.baseline = None;
+        *self
+            .live_document
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(String::new());
+    }
+
     /// Look up the `(label, mark)` for an open turn `id`, so an off-thread
     /// worker commit on the host engine can continue the same undo group.
     pub fn turn_group_state(
@@ -1889,6 +1973,18 @@ impl Session {
         self.lend_inner(engine, &file, false, f).0
     }
 
+    /// Like [`Session::lend`], carrying the host's [`HostFile`] metadata (such
+    /// as `path` and active `board_id`) without allowing whole-file lifecycle
+    /// changes.
+    pub fn lend_readonly<R>(
+        &mut self,
+        engine: &mut Engine,
+        file: &HostFile,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.lend_inner(engine, file, false, f).0
+    }
+
     /// [`Session::lend`] for a host that owns the document's file (the
     /// desktop window): `project.open`, `project.new` and `project.save`
     /// run on its engine and come back as [`FileChange`]s, which the host
@@ -1920,6 +2016,8 @@ impl Session {
             adopts,
             kept: file.kept,
             busy: file.busy,
+            container_complete: file.container_complete,
+            board_id: file.board_id.clone(),
             changes: Vec::new(),
         });
         let result = f(self);
@@ -1943,6 +2041,11 @@ impl Session {
         if hosting.busy {
             return refuse(
                 "The window is asking about a file, or opening or saving one: answer the question open in the window, then ask again.",
+            );
+        }
+        if !replaces && !hosting.container_complete {
+            return refuse(
+                "This project holds multi-board or container metadata that a single-board hosted save cannot preserve; use the desktop File menu instead. Nothing was changed.",
             );
         }
         if replaces && hosting.kept.is_none_or(|kept| !self.engine.still_at(kept)) {
@@ -1984,6 +2087,10 @@ impl Session {
                 // Nothing was written: what the file holds is unchanged.
                 FileChange::Refused { .. } => hosting.kept,
             };
+            if matches!(change, FileChange::Opened { .. } | FileChange::New { .. }) {
+                hosting.container_complete = true;
+                hosting.board_id = None;
+            }
             hosting.changes.push(change);
         }
     }

@@ -714,6 +714,7 @@ fn a_build_fills_only_the_project_this_session_started() -> Fallible {
         unsaved: None,
         kept,
         busy: false,
+        ..HostFile::default()
     };
     let refusal = |reply: Fallible<Value>| match reply {
         Ok(reply) => format!("built: {reply}"),

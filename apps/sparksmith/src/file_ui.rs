@@ -1333,6 +1333,7 @@ impl FileUi {
             unsaved: self.controller.unsaved.clone(),
             kept: self.controller.saved_revision(),
             busy: self.busy() || self.prompting(),
+            ..HostFile::default()
         }
     }
 

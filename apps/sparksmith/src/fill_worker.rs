@@ -21,13 +21,14 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 type Computed = Result<Vec<(Id, FilledCopper)>, String>;
 
 enum Job {
-    Stale(u64, Arc<Project>),
+    /// Stale fills of one opening of the engine's, at a revision.
+    Stale(u64, u64, Arc<Project>),
     /// Of one opening of the engine's, at a revision.
     Refill(u64, u64, Arc<Project>, RefillTarget),
 }
 
 enum Done {
-    Stale(u64, Computed),
+    Stale(u64, u64, Computed),
     Refill(u64, u64, RefillTarget, Computed),
 }
 
@@ -46,10 +47,10 @@ pub struct Polled {
 pub struct FillWorker {
     jobs: Option<Sender<Job>>,
     results: Option<Receiver<Done>>,
-    /// The last revision sent to the worker.
-    sent: Option<u64>,
-    /// The revision whose failure was last reported, so it is said once.
-    reported: Option<u64>,
+    /// The last `(opening, revision)` sent to the worker.
+    sent: Option<(u64, u64)>,
+    /// The `(opening, revision)` whose failure was last reported, so it is said once.
+    reported: Option<(u64, u64)>,
     /// The opening ([`Engine::opening`]) of the running explicit refill.
     refilling: Option<u64>,
 }
@@ -68,7 +69,9 @@ impl FillWorker {
                     let mut refills = Vec::new();
                     for job in std::iter::once(first).chain(inbox.try_iter()) {
                         match job {
-                            Job::Stale(revision, project) => stale = Some((revision, project)),
+                            Job::Stale(opening, revision, project) => {
+                                stale = Some((opening, revision, project));
+                            }
                             Job::Refill(opening, revision, project, target) => {
                                 refills.push((opening, revision, project, target));
                             }
@@ -79,10 +82,10 @@ impl FillWorker {
                         let computed = refill(&project, target).map_err(|e| e.to_string());
                         done.push(Done::Refill(opening, revision, target, computed));
                     }
-                    if let Some((revision, project)) = stale {
+                    if let Some((opening, revision, project)) = stale {
                         let computed =
                             compute_stale(&project, &mut cache).map_err(|e| e.to_string());
-                        done.push(Done::Stale(revision, computed));
+                        done.push(Done::Stale(opening, revision, computed));
                     }
                     for d in done {
                         if outbox.send(d).is_err() {
@@ -149,7 +152,8 @@ impl FillWorker {
         if let Some(results) = &self.results {
             loop {
                 match results.try_recv() {
-                    Ok(Done::Stale(revision, Ok(copper))) => {
+                    Ok(Done::Stale(of, ..)) if of != opening => {}
+                    Ok(Done::Stale(_, revision, Ok(copper))) => {
                         if revision == engine.revision() && !copper.is_empty() {
                             match engine.store_fills(revision, copper) {
                                 Ok(count) => polled.stored += count,
@@ -157,9 +161,10 @@ impl FillWorker {
                             }
                         }
                     }
-                    Ok(Done::Stale(revision, Err(error))) => {
-                        if self.reported != Some(revision) && revision == engine.revision() {
-                            self.reported = Some(revision);
+                    Ok(Done::Stale(_, revision, Err(error))) => {
+                        let key = (opening, revision);
+                        if self.reported != Some(key) && revision == engine.revision() {
+                            self.reported = Some(key);
                             polled
                                 .errors
                                 .push(format!("Fills could not be computed: {error}"));
@@ -193,12 +198,13 @@ impl FillWorker {
             self.refill(engine, target);
         }
         let revision = engine.revision();
-        if self.sent != Some(revision) {
-            self.sent = Some(revision);
+        let key = (opening, revision);
+        if self.sent != Some(key) {
+            self.sent = Some(key);
             if !engine.project().fills.is_empty()
                 && let Some(jobs) = &self.jobs
                 && jobs
-                    .send(Job::Stale(revision, engine.project_arc().clone()))
+                    .send(Job::Stale(opening, revision, engine.project_arc().clone()))
                     .is_err()
             {
                 self.jobs = None;
@@ -222,7 +228,7 @@ impl Held {
             .map_err(|e| e.to_string())?;
         let count = copper.len();
         self.0
-            .send(Done::Stale(engine.revision(), Ok(copper)))
+            .send(Done::Stale(engine.opening(), engine.revision(), Ok(copper)))
             .map_err(|e| e.to_string())?;
         Ok(count)
     }
@@ -352,6 +358,7 @@ mod tests {
         let mut worker = FillWorker::start(egui::Context::default());
         let jobs = worker.jobs.take().ok_or("no worker")?;
         let results = worker.results.take().ok_or("no worker")?;
+        let opening = engine.opening();
         for revision in 1..=4u64 {
             let mut project = engine.project().clone();
             for track in &mut project.tracks {
@@ -362,11 +369,12 @@ mod tests {
                             0.01 * revision as f64,
                         )?)?;
             }
-            jobs.send(Job::Stale(revision, Arc::new(project)))?;
+            jobs.send(Job::Stale(opening, revision, Arc::new(project)))?;
         }
         let mut answered = Vec::new();
         while let Ok(done) = results.recv_timeout(std::time::Duration::from_secs(60)) {
-            if let Done::Stale(revision, computed) = done {
+            if let Done::Stale(done_opening, revision, computed) = done {
+                assert_eq!(done_opening, opening);
                 computed?;
                 answered.push(revision);
                 if revision == 4 {
@@ -450,7 +458,8 @@ mod tests {
         let revision = engine.revision();
         let copper = refill(engine.project(), RefillTarget::All)?;
         assert!(!copper.is_empty());
-        held.0.send(Done::Stale(revision, Ok(copper.clone())))?;
+        held.0
+            .send(Done::Stale(engine.opening(), revision, Ok(copper.clone())))?;
         held.0.send(Done::Refill(
             engine.opening(),
             revision + 1,
@@ -461,6 +470,100 @@ mod tests {
         assert_eq!(polled.stored, copper.len());
         assert_eq!(polled.errors.len(), 1, "{:?}", polled.errors);
         assert!(polled.errors[0].contains("simulated refill error"));
+        Ok(())
+    }
+
+    /// D8: switching from a fill-free board A to a stale-fill board B at the
+    /// exact same local revision (distinct opening) must queue & store B's
+    /// fills and ignore any late stale result or error from board A without
+    /// poisoning B's error reporting.
+    #[test]
+    fn switching_between_equal_revision_boards_queues_fills_and_ignores_late_stale_results()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut board_a = Engine::from_file(Engine::default().to_file())?;
+        assert!(board_a.project().fills.is_empty());
+
+        let mut stale_file = Engine::showcase()?.to_file();
+        for fill in &mut stale_file.project.fills {
+            fill.computed = None;
+        }
+        let mut board_b = Engine::from_file(stale_file.clone())?;
+        assert!(!board_b.project().fills.is_empty());
+        let shared_rev = board_a.revision();
+        assert_eq!(board_b.revision(), shared_rev);
+        assert_ne!(board_a.opening(), board_b.opening());
+        assert!(
+            board_b.project().fills.iter().all(|f| f.computed.is_none()),
+            "freshly opened board B should start with stale fills"
+        );
+
+        // 1. Poll fill-free board A, then switch to stale-fill board B at the same revision.
+        let mut worker = FillWorker::start(egui::Context::default());
+        let polled_a = worker.poll(&mut board_a);
+        assert_eq!(polled_a.stored, 0);
+        assert!(polled_a.errors.is_empty(), "{:?}", polled_a.errors);
+
+        let mut stored_b = 0;
+        for _ in 0..600 {
+            let polled_b = worker.poll(&mut board_b);
+            assert!(polled_b.errors.is_empty(), "{:?}", polled_b.errors);
+            stored_b += polled_b.stored;
+            if stored_b > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            stored_b > 0,
+            "board B at matching revision must automatically queue and store its stale fills"
+        );
+        assert!(
+            board_b.project().fills.iter().all(|f| f.computed.is_some()),
+            "all fills on board B should now be computed"
+        );
+
+        // 2. Late Done::Stale from board A (both Ok and Err) at matching revision
+        //    must be ignored on board B and must not poison B's error reporting.
+        let mut board_b2 = Engine::from_file(stale_file)?;
+        assert_eq!(board_b2.revision(), shared_rev);
+        let opening_a = board_a.opening();
+        let opening_b2 = board_b2.opening();
+        assert_ne!(opening_a, opening_b2);
+        let copper_b2 = refill(board_b2.project(), RefillTarget::All)?;
+        assert!(!copper_b2.is_empty());
+
+        let (mut held_worker, held) = FillWorker::held();
+        let _ = held_worker.poll(&mut board_a);
+        held.0
+            .send(Done::Stale(opening_a, shared_rev, Ok(copper_b2.clone())))?;
+        held.0.send(Done::Stale(
+            opening_a,
+            shared_rev,
+            Err("late board A failure".into()),
+        ))?;
+        let polled_late = held_worker.poll(&mut board_b2);
+        assert_eq!(polled_late.stored, 0, "late board A fill must be ignored");
+        assert!(
+            polled_late.errors.is_empty(),
+            "late board A error must be ignored: {:?}",
+            polled_late.errors
+        );
+        assert_eq!(board_b2.revision(), shared_rev);
+
+        // Board B's own error at shared_rev must still be reported once (not poisoned by A).
+        held.0.send(Done::Stale(
+            opening_b2,
+            shared_rev,
+            Err("board B failure".into()),
+        ))?;
+        held.0.send(Done::Stale(
+            opening_b2,
+            shared_rev,
+            Err("board B failure".into()),
+        ))?;
+        let polled_err = held_worker.poll(&mut board_b2);
+        assert_eq!(polled_err.errors.len(), 1, "{:?}", polled_err.errors);
+        assert!(polled_err.errors[0].contains("board B failure"));
         Ok(())
     }
 }

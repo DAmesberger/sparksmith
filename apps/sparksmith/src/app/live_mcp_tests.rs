@@ -682,3 +682,132 @@ fn a_connection_dialog_holds_the_live_edit_until_closed() -> Fallible {
     assert_eq!(h.app.engine.revision(), revision + 1);
     Ok(())
 }
+
+/// D2: in a 2-board workspace where both boards A (`main`) and B (`sensor`)
+/// start at local revision 0:
+/// - subscribing/reading on A and switching to B produces distinct `document_id`s;
+/// - submitting a `board.set_rectangle` prepared for A (rev 0) after switching
+///   to B (rev 0) is refused as stale with zero edits on either board;
+/// - a held `Ask`-class approval from A is immediately invalidated by
+///   `switch_board` (`prepare_board_switch` -> `live.document_opened`) and never
+///   executes against B.
+#[test]
+fn d2_live_mcp_binds_admission_and_held_approvals_to_active_board() -> Fallible {
+    let mut h = Harness::new()?;
+    // Reload `main` from file so both `main` and `sensor` start at the exact
+    // same initial local revision with empty undo history.
+    let reloaded = Engine::from_file(h.app.engine.to_file())?;
+    h.app.engine = reloaded;
+    h.app.project_workspace =
+        crate::app::workspace::ProjectWorkspace::single_from_engine(&h.app.engine);
+    let shared_rev = h.app.engine.revision();
+
+    // Create a second board `sensor`, then switch back to `main` so both
+    // boards share the same local revision and are clean.
+    let outgoing = h.app.capture_board_view();
+    let (_, sensor_view) =
+        h.app
+            .project_workspace
+            .add_board("Sensor", Some("sensor"), &mut h.app.engine, outgoing)?;
+    h.app.finish_board_switch(sensor_view);
+    assert_eq!(h.app.project_workspace.active_board_id(), "sensor");
+    let sensor_rev = h.app.engine.revision();
+    // If `add_board` created a blank engine at rev 0 while `from_file` starts
+    // at rev 1, reload `sensor` via `from_file` isn't needed — align `main` to
+    // `sensor`'s initial revision if they differ by reloading from `to_file`,
+    // or ensure equal revisions directly.
+    if sensor_rev != shared_rev {
+        // Reloading a freshly created blank sibling from file gives it the
+        // exact same revision as `main` (both freshly opened from file).
+        let sensor_file = h.app.engine.to_file();
+        h.app.engine = Engine::from_file(sensor_file)?;
+    }
+    assert_eq!(h.app.engine.revision(), shared_rev);
+    let sensor_size_before = h.app.engine.project().board_size_mm();
+
+    h.app.switch_board("main");
+    assert_eq!(h.app.project_workspace.active_board_id(), "main");
+    assert_eq!(h.app.engine.revision(), shared_rev);
+    let main_size_before = h.app.engine.project().board_size_mm();
+
+    // 1. Subscribe & read revision on board A (`main`).
+    let sub_a = h.call(live::SUBSCRIBE, json!({}))?;
+    assert_eq!(sub_a["ok"], true, "{sub_a}");
+    let doc_a = sub_a["result"]["document_id"]
+        .as_str()
+        .ok_or("doc_a")?
+        .to_owned();
+    assert_eq!(sub_a["result"]["revision"], shared_rev, "{sub_a}");
+    assert!(doc_a.contains("#main@"), "{doc_a}");
+
+    // 2. Switch to board B (`sensor`, same local revision) and submit a resize prepared for A.
+    h.app.switch_board("sensor");
+    assert_eq!(h.app.project_workspace.active_board_id(), "sensor");
+    assert_eq!(h.app.engine.revision(), shared_rev);
+
+    let stale_resize = json!({
+        "entry": "board.set_rectangle",
+        "expected_revision": shared_rev,
+        "params": {"size": [91.0, 47.0]}
+    });
+    let refused = h.call(live::CALL, stale_resize)?;
+    assert_eq!(code(&refused), "stale_revision", "{refused}");
+    assert_eq!(h.app.engine.project().board_size_mm(), sensor_size_before);
+    assert_eq!(h.app.engine.undo_len(), 0);
+
+    // 3. Subscribing on board B returns a distinct document_id.
+    let sub_b = h.call(live::SUBSCRIBE, json!({}))?;
+    assert_eq!(sub_b["ok"], true, "{sub_b}");
+    let doc_b = sub_b["result"]["document_id"]
+        .as_str()
+        .ok_or("doc_b")?
+        .to_owned();
+    assert!(doc_b.contains("#sensor@"), "{doc_b}");
+    assert_ne!(doc_a, doc_b);
+
+    // Even after subscribing on B, an edit explicitly naming A's document_id is refused.
+    let stale_explicit = json!({
+        "entry": "board.set_rectangle",
+        "expected_revision": shared_rev,
+        "expected_document_id": doc_a,
+        "params": {"size": [91.0, 47.0]}
+    });
+    let refused_explicit = h.call(live::CALL, stale_explicit)?;
+    assert_eq!(
+        code(&refused_explicit),
+        "stale_revision",
+        "{refused_explicit}"
+    );
+    assert_eq!(h.app.engine.project().board_size_mm(), sensor_size_before);
+    assert_eq!(h.app.engine.undo_len(), 0);
+
+    // 4. Held Ask approval on B (`sensor`) cannot survive switching back to A (`main`).
+    let dir = tempfile::tempdir_in(std::env::temp_dir())?;
+    let output = dir.path().join("fab-b");
+    let export = json!({
+        "entry": "project.export_fabrication",
+        "params": {"output": output.display().to_string()}
+    });
+    let mut client = h.client()?;
+    let asked = std::thread::spawn(move || client.call(live::CALL, export));
+    h.until_held(&asked)?;
+    assert_eq!(h.app.live_held(), Some("project.export_fabrication"));
+
+    h.app.switch_board("main");
+    h.frame(Vec::new());
+    assert_eq!(h.app.live_held(), None);
+    h.app.live_answer(true);
+    let stale_approval = asked.join().map_err(|_| "client thread")??;
+    assert_eq!(
+        code(&stale_approval),
+        "live.stale_approval",
+        "{stale_approval}"
+    );
+    assert!(!output.exists());
+
+    // Board A was never mutated either.
+    assert_eq!(h.app.project_workspace.active_board_id(), "main");
+    assert_eq!(h.app.engine.project().board_size_mm(), main_size_before);
+    assert_eq!(h.app.engine.undo_len(), 0);
+    Ok(())
+}

@@ -2255,6 +2255,7 @@ impl App {
     /// transient state BEFORE swapping `self.engine` to another board.
     fn prepare_board_switch(&mut self) {
         self.leave_coop_room();
+        self.live.document_opened();
         self.autoroute.cancel();
         self.routing_tools.cancel();
         self.pdn_heatmap.cancel_in_flight();
@@ -2775,6 +2776,21 @@ impl App {
             });
             ctx.request_repaint();
         }
+    }
+
+    /// The host file metadata lent with `self.engine`, including whether a
+    /// single-engine save preserves the complete container and the active
+    /// board's identity.
+    pub(super) fn host_file(&self) -> sparksmith_automation::HostFile {
+        let mut host = self.files.host_file();
+        host.container_complete = !self.project_workspace.needs_multi_board_io(&self.engine);
+        host.board_id = Some(self.project_workspace.active_board_id().to_owned());
+        if self.project_workspace.is_any_dirty(&self.engine)
+            && host.kept.is_some_and(|kept| self.engine.still_at(kept))
+        {
+            host.kept = None;
+        }
+        host
     }
 
     /// Take on what a session lent the window's engine did to its file

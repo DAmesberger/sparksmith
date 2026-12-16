@@ -740,10 +740,12 @@ impl App {
                     } else {
                         let coop_active = self.is_coop_room_active();
                         let multi_board = self.project_workspace.is_multi_board();
+                        let needs_container_io =
+                            self.project_workspace.needs_multi_board_io(&self.engine);
                         let pre_rev = self.engine.revision();
                         let pre_snapshot =
                             (coop_active || multi_board).then(|| self.engine.to_file());
-                        let host = self.files.host_file();
+                        let host = self.host_file();
                         let (_, engine, assistant) = self.window_for_assistant(None);
                         let ((), changes) = assistant.session.lend_file(engine, &host, work);
                         let has_file_open_or_new = changes.iter().any(|c| {
@@ -769,13 +771,15 @@ impl App {
                                 crate::kit::severity::Level::Warning,
                                 "Refused unguarded workflow mutation/file operation while a Co-op Room is active.",
                             );
-                        } else if multi_board && (has_file_open_or_new || has_file_save) {
+                        } else if (multi_board && has_file_open_or_new)
+                            || (needs_container_io && has_file_save)
+                        {
                             if has_file_open_or_new && let Some(snapshot) = pre_snapshot {
                                 let _ = self.engine.replace_document(snapshot);
                             }
                             self.say(
                                 crate::kit::severity::Level::Warning,
-                                "Refused whole-file workflow open/save while a multi-board project is active.",
+                                "Refused whole-file workflow open/save while a multi-board or container-metadata project is active.",
                             );
                         } else {
                             self.file_changes(changes, true);
