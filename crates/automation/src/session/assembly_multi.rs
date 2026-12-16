@@ -410,6 +410,18 @@ fn port_id_of(port_ref: &PortRef) -> String {
             };
             format!("hole_{}:{side}", feature_id.0)
         }
+        PortRef::FaceFrame {
+            body,
+            body_name,
+            face_name,
+            ..
+        } => {
+            let body_label = body_name.as_deref().unwrap_or(body.as_str());
+            match face_name.as_deref() {
+                Some(face) if !face.is_empty() => format!("{body_label}:{face}"),
+                _ => format!("{body_label}:face"),
+            }
+        }
     }
 }
 

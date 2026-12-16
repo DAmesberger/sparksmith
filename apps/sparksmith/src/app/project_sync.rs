@@ -55,14 +55,18 @@ pub(crate) mod deep_link {
     use sparksmith_assist::project_sync::{
         SyncEntryName, SyncHash, SyncProjectRef, SyncPublisherSlug,
     };
+    use sparksmith_core::library::generated::GeneratorParams;
     use std::sync::{Mutex, OnceLock, PoisonError};
 
-    /// Maximum accepted URI length (bytes) to keep parsing bounded.
-    pub const MAX_DEEP_LINK_LEN: usize = 2048;
+    /// Maximum accepted URI length (bytes) to keep parsing bounded (large enough
+    /// for Hub generator deep links carrying JSON-encoded `params`).
+    pub const MAX_DEEP_LINK_LEN: usize = 8192;
     const MAX_SEGMENT_LEN: usize = 128;
     const MAX_VERSION_LEN: usize = 64;
     const MAX_AUTH_PARAM_LEN: usize = 512;
     const MAX_REFDES_LEN: usize = 32;
+    const MAX_GENERATOR_PARAMS_LEN: usize = 4096;
+    const MAX_GENERATOR_PARAMS_KEYS: usize = 64;
 
     static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static UI: OnceLock<egui::Context> = OnceLock::new();
@@ -93,10 +97,11 @@ pub(crate) mod deep_link {
         },
         /// `sparksmith://library[?q={query}]`
         OpenLibrary { query: Option<String> },
-        /// `sparksmith://library/generate[/{generator}][?generator={g}&preset={p}]`
+        /// `sparksmith://library/generate[/{generator}][?generator={g}&preset={p}&params={json}]`
         OpenGenerator {
             generator: Option<String>,
             preset: Option<String>,
+            params: GeneratorParams,
         },
         /// `sparksmith://assist/datasheet-to-component[?q={query}]`
         OpenDatasheetWorkflow { query: Option<String> },
@@ -270,7 +275,15 @@ pub(crate) mod deep_link {
                     Some(raw) => Some(decode_safe_segment(raw, "preset")?),
                     None => None,
                 };
-                Ok(DeepLink::OpenGenerator { generator, preset })
+                let params = match query_value(&query, "params") {
+                    Some(raw) => parse_generator_params(raw)?,
+                    None => GeneratorParams::new(),
+                };
+                Ok(DeepLink::OpenGenerator {
+                    generator,
+                    preset,
+                    params,
+                })
             }
             ["library", "generate", name] => {
                 let generator = Some(decode_safe_segment(name, "generator")?);
@@ -278,7 +291,15 @@ pub(crate) mod deep_link {
                     Some(raw) => Some(decode_safe_segment(raw, "preset")?),
                     None => None,
                 };
-                Ok(DeepLink::OpenGenerator { generator, preset })
+                let params = match query_value(&query, "params") {
+                    Some(raw) => parse_generator_params(raw)?,
+                    None => GeneratorParams::new(),
+                };
+                Ok(DeepLink::OpenGenerator {
+                    generator,
+                    preset,
+                    params,
+                })
             }
             ["assist", "datasheet-to-component"] => {
                 let q = match query_value(&query, "q")
@@ -354,6 +375,23 @@ pub(crate) mod deep_link {
         } else {
             Ok(Some(trimmed.to_owned()))
         }
+    }
+
+    fn parse_generator_params(raw: &str) -> Result<GeneratorParams, String> {
+        if raw.len() > MAX_GENERATOR_PARAMS_LEN || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("invalid params parameter in generator link".into());
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(GeneratorParams::new());
+        }
+        let parsed: GeneratorParams = serde_json::from_str(trimmed).map_err(|_| {
+            "params parameter in generator link must be a valid JSON object".to_owned()
+        })?;
+        if parsed.len() > MAX_GENERATOR_PARAMS_KEYS {
+            return Err("generator link has too many parameters".into());
+        }
+        Ok(parsed)
     }
 
     fn validate_auth_param(raw: &str, label: &str) -> Result<String, String> {
@@ -1453,18 +1491,31 @@ impl App {
                     );
                 }
             }
-            deep_link::DeepLink::OpenGenerator { generator, preset } => {
+            deep_link::DeepLink::OpenGenerator {
+                generator,
+                preset,
+                params,
+            } => {
                 self.window().show_workspace(crate::shell::Workspace::Part);
-                let _ = self.part.on_tool("component-new", &self.engine);
+                self.part.open_generator_from_deep_link(
+                    generator.as_deref(),
+                    preset.as_deref(),
+                    &params,
+                );
                 let target = match (generator.as_deref(), preset.as_deref()) {
                     (Some(g), Some(p)) => format!(" for {g} ({p})"),
                     (Some(g), None) => format!(" for {g}"),
                     (None, Some(p)) => format!(" for {p}"),
                     (None, None) => String::new(),
                 };
+                let suffix = if params.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} parameters applied)", params.len())
+                };
                 self.say(
                     Level::Info,
-                    format!("Opened component generator gallery{target}"),
+                    format!("Opened component generator gallery{target}{suffix}"),
                 );
             }
             deep_link::DeepLink::OpenDatasheetWorkflow { query } => {
@@ -5913,6 +5964,7 @@ mod tests {
             deep_link::DeepLink::OpenGenerator {
                 generator: None,
                 preset: None,
+                params: Default::default(),
             }
         );
         assert_eq!(
@@ -5920,6 +5972,7 @@ mod tests {
             deep_link::DeepLink::OpenGenerator {
                 generator: Some("chip".into()),
                 preset: Some("0603".into()),
+                params: Default::default(),
             }
         );
         assert_eq!(
@@ -5927,7 +5980,31 @@ mod tests {
             deep_link::DeepLink::OpenGenerator {
                 generator: Some("gull-wing".into()),
                 preset: Some("soic-8".into()),
+                params: Default::default(),
             }
+        );
+        let mut expected_params = sparksmith_core::library::generated::GeneratorParams::new();
+        expected_params.insert(
+            "length".into(),
+            sparksmith_core::library::generated::ParamValue::Int(1_600_000),
+        );
+        expected_params.insert(
+            "width".into(),
+            sparksmith_core::library::generated::ParamValue::Int(800_000),
+        );
+        assert_eq!(
+            deep_link::parse(
+                "sparksmith://library/generate?generator=chip&params=%7B%22length%22%3A1600000%2C%22width%22%3A800000%7D"
+            )?,
+            deep_link::DeepLink::OpenGenerator {
+                generator: Some("chip".into()),
+                preset: None,
+                params: expected_params,
+            }
+        );
+        assert!(
+            deep_link::parse("sparksmith://library/generate?generator=chip&params=not-json")
+                .is_err()
         );
         assert_eq!(
             deep_link::parse("sparksmith://assist/datasheet-to-component")?,
@@ -6071,11 +6148,19 @@ mod tests {
         assert_eq!(ax.app.schematic.palette_ref().query(), "10k 0603");
         assert_eq!(ax.app.schematic.palette_ref().part_target(), None);
 
-        // 3. OpenGenerator: switches to Component workspace and opens generator gallery.
+        // 3. OpenGenerator: switches to Component workspace, selects the
+        //    requested generator, and applies Hub-supplied `params` rather than
+        //    opening the generic gallery.
+        ax.app
+            .part
+            .set_shelf(&crate::generators::Shelf::load_sync());
         ax.app.dispatch_deep_link(
             &ax.ctx.clone(),
-            deep_link::parse("sparksmith://library/generate?generator=chip")?,
+            deep_link::parse(
+                "sparksmith://library/generate?generator=chip&params=%7B%22length%22%3A2000000%2C%22width%22%3A1250000%7D",
+            )?,
         );
+        ax.settle();
         assert_eq!(ax.app.workspace, Workspace::Part);
         let ribbon = ax.app.part.ribbon(&ax.app.engine);
         let new_selected = ribbon
@@ -6086,6 +6171,30 @@ mod tests {
         assert!(
             new_selected,
             "OpenGenerator must open the New component generator gallery"
+        );
+        assert_eq!(
+            ax.app.part.gallery_chip(),
+            Some("chip"),
+            "OpenGenerator must pre-select the requested generator chip"
+        );
+        let req = ax
+            .app
+            .part
+            .gallery_request()
+            .ok_or("OpenGenerator must populate the generator form request")?;
+        assert_eq!(req.generator, "chip");
+        assert_eq!(
+            req.params.get("length"),
+            Some(&sparksmith_core::library::generated::ParamValue::Int(
+                2_000_000
+            )),
+            "OpenGenerator must apply Hub-provided params into the gallery form"
+        );
+        assert_eq!(
+            req.params.get("width"),
+            Some(&sparksmith_core::library::generated::ParamValue::Int(
+                1_250_000
+            )),
         );
 
         // 4. OpenDatasheetWorkflow: opens & unfolds assistant and offers part-design workflow.

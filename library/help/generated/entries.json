@@ -37,7 +37,7 @@
       "module": "model3d",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "64b477824d77acc6",
+      "schema_digest": "95ba1e838f2b375c",
       "examples": []
     }
   },
@@ -65,7 +65,7 @@
       "module": "model3d",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "e38020c917a79b1e",
+      "schema_digest": "a85137e1328085dc",
       "examples": []
     }
   },

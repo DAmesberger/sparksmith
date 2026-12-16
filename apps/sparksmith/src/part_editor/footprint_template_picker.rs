@@ -212,6 +212,39 @@ impl PartEditor {
         self.gallery.open_on(request, query, true);
     }
 
+    /// Open the generator gallery from a `sparksmith://library/generate` deep
+    /// link, pre-selecting the requested generator, optional preset, and custom
+    /// parameter values when given.
+    pub fn open_generator_from_deep_link(
+        &mut self,
+        generator: Option<&str>,
+        preset: Option<&str>,
+        params: &sparksmith_core::library::generated::GeneratorParams,
+    ) {
+        if let Some(generator) = generator {
+            let request = crate::generators::MakeRequest {
+                generator: generator.to_owned(),
+                preset: preset.map(str::to_owned),
+                params: params.clone(),
+                name: None,
+                values: Vec::new(),
+            };
+            self.gallery.open_on(&request, String::new(), false);
+        } else {
+            self.gallery.open_new();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn gallery_chip(&self) -> Option<&str> {
+        self.gallery.current_chip()
+    }
+
+    #[cfg(test)]
+    pub fn gallery_request(&self) -> Option<crate::generators::MakeRequest> {
+        self.gallery.current_request()
+    }
+
     /// The gallery sheet where the Component workspace is not drawing it.
     pub fn template_sheet(&mut self, ctx: &egui::Context, engine: &Engine) -> Option<Operation> {
         self.gallery.show(ctx, engine)

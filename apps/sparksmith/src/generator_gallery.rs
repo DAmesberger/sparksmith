@@ -289,6 +289,10 @@ struct Open {
     /// A person chose the highlighted row (a click, an arrow key or a
     /// search that opened the sheet on it); otherwise it was the first.
     chosen: bool,
+    /// Deferred `open_on` request waiting for the generator shelf to finish
+    /// loading so its canonical generator id, preset and custom params apply
+    /// on the first `refresh(offers)` pass.
+    pending_request: Option<MakeRequest>,
     values: Option<Values>,
     name: String,
     named: bool,
@@ -325,6 +329,7 @@ impl Open {
             highlighted: 0,
             kept: None,
             chosen: false,
+            pending_request: None,
             values: None,
             name: String::new(),
             named: false,
@@ -448,13 +453,19 @@ impl GeneratorGallery {
     pub fn open_on(&mut self, request: &MakeRequest, query: String, to_place: bool) {
         let mut open = Open::new(Scope::NewComponent, query);
         open.to_place = to_place;
-        open.chip = Some(request.generator.clone());
-        open.kept = Some((request.generator.clone(), request.preset.clone()));
-        open.chosen = true;
-        open.values = self
-            .shelf
-            .offer(&request.generator)
-            .map(|offer| Values::of_request(&offer, request));
+        if let Some(offer) = self.shelf.offer_by_id_or_name(&request.generator) {
+            let mut canonical = request.clone();
+            canonical.generator.clone_from(&offer.description.id);
+            open.chip = Some(offer.description.id.clone());
+            open.kept = Some((offer.description.id.clone(), canonical.preset.clone()));
+            open.chosen = true;
+            open.values = Some(Values::of_request(&offer, &canonical));
+        } else {
+            open.chip = Some(request.generator.clone());
+            open.kept = Some((request.generator.clone(), request.preset.clone()));
+            open.chosen = true;
+            open.pending_request = Some(request.clone());
+        }
         if let Some(name) = &request.name {
             open.name.clone_from(name);
             open.named = true;
@@ -468,6 +479,16 @@ impl GeneratorGallery {
     #[cfg(test)]
     pub fn is_open(&self) -> bool {
         self.open.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn current_chip(&self) -> Option<&str> {
+        self.open.as_ref().and_then(|o| o.chip.as_deref())
+    }
+
+    #[cfg(test)]
+    pub fn current_request(&self) -> Option<MakeRequest> {
+        self.request()
     }
 
     /// The scope the open sheet serves.
@@ -493,6 +514,20 @@ impl GeneratorGallery {
         let Some(open) = &mut self.open else {
             return;
         };
+        if let Some(pending) = open.pending_request.take()
+            && let Some(offer) = offers
+                .iter()
+                .find(|o| o.description.id == pending.generator)
+                .or_else(|| offers.iter().find(|o| o.name == pending.generator))
+        {
+            let mut canonical = pending;
+            canonical.generator.clone_from(&offer.description.id);
+            open.chip = Some(offer.description.id.clone());
+            open.kept = Some((offer.description.id.clone(), canonical.preset.clone()));
+            open.chosen = true;
+            open.values = Some(Values::of_request(offer, &canonical));
+            open.listed = None;
+        }
         let key = (open.query.clone(), open.chip.clone());
         if open.listed.as_ref() == Some(&key) {
             return;

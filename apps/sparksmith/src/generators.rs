@@ -181,6 +181,12 @@ impl Shelf {
         }
     }
 
+    /// Synchronously load the real shipped generator offers (tests).
+    #[cfg(test)]
+    pub fn load_sync() -> Self {
+        Self::with(read_offers_once().unwrap_or_default())
+    }
+
     /// The shipped generators, once read.
     pub fn offers(&self) -> Option<Arc<Vec<Offer>>> {
         self.retry_if_due();
@@ -215,6 +221,17 @@ impl Shelf {
         self.offers()?
             .iter()
             .find(|o| o.description.id == id)
+            .cloned()
+    }
+
+    /// Resolve a generator offer by canonical `description.id` or short `name`
+    /// (as emitted by Hub deep links like `sparksmith://library/generate?generator=chip`).
+    pub fn offer_by_id_or_name(&self, key: &str) -> Option<Offer> {
+        let offers = self.offers()?;
+        offers
+            .iter()
+            .find(|o| o.description.id == key)
+            .or_else(|| offers.iter().find(|o| o.name == key))
             .cloned()
     }
 }
