@@ -3,43 +3,43 @@
   {
    "name": "header 2x5 2.54 mm, component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "style": "pin", "land_length": 0, "land_width": 900000, "land_span": 6400000, "mating_hole": 1100000, "tail_span": 7200000, "standoff": 200000, "rows": 2, "columns": 5, "pitch": 2540000, "row_pitch": 2540000, "body_height": 2540000, "pin_side": 640000, "pin_above": 6000000, "pin_below": 3000000}},
-   "result": "492ad4c57aba6ee1a6bb4c83ae1eb3c5caee26e1064ea6f919e4127211405fff"
+   "result": "dc6e4ee0792a158c540df321118b18396b7f2ee3f723f735498fdb8a2fcc0e56"
   },
   {
    "name": "header 2x5 2.54 mm, package",
    "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "style": "pin", "land_length": 0, "land_width": 900000, "land_span": 6400000, "mating_hole": 1100000, "tail_span": 7200000, "standoff": 200000, "rows": 2, "columns": 5, "pitch": 2540000, "row_pitch": 2540000, "body_height": 2540000, "pin_side": 640000, "pin_above": 6000000, "pin_below": 3000000}},
-   "result": "b9f6524de76140de804f10ef58c1661c05f5792abff31421717325570f5c7c00"
+   "result": "b7b9a25779475018927b5ae0b86f707cf63c9d696aa1b4fda70cab880c322065"
   },
   {
    "name": "header 1x1 2.54 mm (no pattern, no pin-1 dot), component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "style": "pin", "land_length": 0, "land_width": 900000, "land_span": 6400000, "mating_hole": 1100000, "tail_span": 7200000, "standoff": 200000, "rows": 1, "columns": 1, "pitch": 2540000, "row_pitch": 2540000, "body_height": 2540000, "pin_side": 640000, "pin_above": 6000000, "pin_below": 3000000}},
-   "result": "0b5f342d14401c93dd5fdd7a6bd9b6b3196fa095cc01259bfc3c50eeea4feb09"
+   "result": "718e41dda75ca10db59f7580b91d07a0369bc40cd5d9562511da82c65cce41b2"
   },
   {
    "name": "header 1x12 2.54 mm (two-digit pin numbers), component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "style": "pin", "land_length": 0, "land_width": 900000, "land_span": 6400000, "mating_hole": 1100000, "tail_span": 7200000, "standoff": 200000, "rows": 1, "columns": 12, "pitch": 2540000, "row_pitch": 2540000, "body_height": 2540000, "pin_side": 640000, "pin_above": 6000000, "pin_below": 3000000}},
-   "result": "a2a1bc2a919a7d1f492d11cd8b0327d83e87beadd4ff5984d82412df7beeaf3a"
+   "result": "29d8e26cb47dd0604195ff771f999464d73b057c12ed658ded4e2e0010fe2220"
   },
   {
    "name": "header 2x10 1.27 mm (tight-pitch lands), component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "style": "pin", "land_length": 0, "land_width": 900000, "land_span": 6400000, "mating_hole": 1100000, "tail_span": 7200000, "standoff": 200000, "rows": 2, "columns": 10, "pitch": 1270000, "row_pitch": 1270000, "body_height": 1000000, "pin_side": 400000, "pin_above": 3000000, "pin_below": 2300000}},
-   "result": "61c441831037346c94cc03bd4971cc48b61b7503b5334bc5b2cb60b4af935b9a"
+   "result": "5b0a989f15477861958610d04fa44dfedbc4a36b41154beff683ec3a517d16c0"
   },
   {
    "name": "socket 1x10 2.54 mm (oval lands), component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "style": "socket", "rows": 1, "columns": 10, "pitch": 2540000, "row_pitch": 2540000, "body_height": 8500000, "pin_side": 640000, "pin_above": 6000000, "pin_below": 3100000, "land_length": 2800000, "land_width": 900000, "land_span": 6400000, "mating_hole": 1100000, "tail_span": 7200000, "standoff": 200000}},
-   "result": "c576dcee1e5470c2ab165a92f83f048027b5dce9eead3298c2d59158f95878a4"
+   "result": "a541da0bca3d61b2dceaaef653381ed861e5eecc23c64de1076502242c059848"
   },
   {
    "name": "socket SMD bottom entry 2x3 2.54 mm, component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "style": "socket_smd_bottom", "rows": 2, "columns": 3, "pitch": 2540000, "row_pitch": 2540000, "body_height": 3700000, "pin_side": 500000, "pin_above": 6000000, "pin_below": 3000000, "land_length": 1800000, "land_width": 900000, "land_span": 6400000, "mating_hole": 1100000, "tail_span": 7200000, "standoff": 200000}},
-   "result": "21c1440bed07bb082070b74d0b30739266b07e70b4b941bd3c061f5e5faee42f"
+   "result": "50eea17d088aea4824b43448d189646c6946ddba5a399d6d88cd83016637aa5f"
   },
   {
    "name": "socket SMD bottom entry 2x3 2.54 mm, package",
    "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "style": "socket_smd_bottom", "rows": 2, "columns": 3, "pitch": 2540000, "row_pitch": 2540000, "body_height": 3700000, "pin_side": 500000, "pin_above": 6000000, "pin_below": 3000000, "land_length": 1800000, "land_width": 900000, "land_span": 6400000, "mating_hole": 1100000, "tail_span": 7200000, "standoff": 200000}},
-   "result": "11b1cc7cc269c2906879daa36baae9dca4d935644d6e44275c712ebc1c6f3a05"
+   "result": "cccb6739f6500be4c9c8eab9e32a20a627421f1404431aeeebaa549e735fb7cf"
   }
  ],
- "outputs": "399517de05aeaac95711424601569043b53a0cb135863d5540d92be0df2a66ee"
+ "outputs": "f2ac985dad40150256697969de90b6eb1a5c2da9f3d4ed6a137f1f6bdff1fd62"
 }

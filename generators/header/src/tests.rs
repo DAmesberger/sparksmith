@@ -715,3 +715,131 @@ fn pitch_1_27mm_header_meets_standard_jlcpcb_annular_ring_and_clearance() -> Res
     }
     Ok(())
 }
+
+fn cross_ppm(a: [i32; 3], b: [i32; 3]) -> [i128; 3] {
+    [
+        i128::from(a[1]) * i128::from(b[2]) - i128::from(a[2]) * i128::from(b[1]),
+        i128::from(a[2]) * i128::from(b[0]) - i128::from(a[0]) * i128::from(b[2]),
+        i128::from(a[0]) * i128::from(b[1]) - i128::from(a[1]) * i128::from(b[0]),
+    ]
+}
+
+#[test]
+fn all_header_presets_emit_valid_mating_ports_with_exact_contacts() -> Result<(), String> {
+    for p in description().presets() {
+        let g = Header::generate(&request(Scope::Component, &preset(&p.key)))
+            .map_err(|e| format!("{}: {e:?}", p.key))?;
+        let terminals = g
+            .component
+            .as_ref()
+            .map(|c| c.terminals.as_slice())
+            .unwrap_or(&[]);
+        assert_eq!(g.package.ports.len(), 1, "{}", p.key);
+        ports::validate_ports(&g.package.ports, terminals)
+            .map_err(|e| format!("{}: {e:?}", p.key))?;
+        let port = &g.package.ports[0];
+        assert_eq!(port.name, "mating", "{}", p.key);
+        assert!(!port.external, "{}", p.key);
+        assert_eq!(port.contacts.len(), terminals.len(), "{}", p.key);
+        assert!(port.keepout.is_some(), "{}", p.key);
+        // Right-handed orthogonal frame check: normal = mating × index has unit length.
+        let normal = cross_ppm(port.frame.mating_axis_ppm, port.frame.index_axis_ppm);
+        let normal_len_sq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+        assert_eq!(normal_len_sq, 1_000_000_000_000_000_000_000_000i128);
+    }
+    Ok(())
+}
+
+#[test]
+fn male_pin_header_and_female_sockets_have_symmetric_mating_ports() -> Result<(), Vec<Problem>> {
+    // Male 2x5 2.54 mm pin header
+    let male = Header::generate(&request(Scope::Component, &preset("header-2x5-2.54")))?;
+    let mp = &male.package.ports[0];
+    assert_eq!(mp.frame.origin_nm, [0, 0, 2_540_000]);
+    assert_eq!(mp.frame.mating_axis_ppm, ports::POS_Z);
+    assert_eq!(mp.frame.index_axis_ppm, ports::POS_X);
+    assert_eq!(mp.engagement_nm, 5_840_000);
+    assert_eq!(mp.keying, Keying::Symmetric180);
+    assert!(matches!(
+        mp.interface,
+        v1::PortInterface::PinHeader {
+            pitch_nm: 2_540_000,
+            row_pitch_nm: Some(2_540_000),
+            rows: 2,
+            columns: 5,
+            gender: PortGender::Male,
+            shrouded: false,
+            post_length_nm: Some(5_840_000),
+        }
+    ));
+
+    // Female 2x5 2.54 mm top-entry socket (explicit 2x5 matching header-2x5-2.54)
+    let mut socket_2x5 = preset("socket-1x10-2.54");
+    socket_2x5.push(kv("rows", 2));
+    socket_2x5.push(kv("columns", 5));
+    socket_2x5.push(kv("land_length", 0));
+    let female = Header::generate(&request(Scope::Component, &socket_2x5))?;
+    let fp = &female.package.ports[0];
+    assert_eq!(fp.frame.origin_nm, [0, 0, 8_500_000]);
+    assert_eq!(fp.frame.mating_axis_ppm, ports::POS_Z);
+    assert_eq!(fp.frame.index_axis_ppm, ports::POS_X);
+    assert_eq!(fp.keying, Keying::Symmetric180);
+    assert!(matches!(
+        fp.interface,
+        v1::PortInterface::PinHeader {
+            pitch_nm: 2_540_000,
+            row_pitch_nm: Some(2_540_000),
+            rows: 2,
+            columns: 5,
+            gender: PortGender::Female,
+            shrouded: false,
+            post_length_nm: None,
+        }
+    ));
+    // Also verify single-row socket preset 1x10 matches header-1x10-2.54.
+    let male_1x10 = Header::generate(&request(Scope::Component, &preset("header-1x10-2.54")))?;
+    let female_1x10 = Header::generate(&request(Scope::Component, &preset("socket-1x10-2.54")))?;
+    assert_eq!(
+        female_1x10.package.ports[0].frame.origin_nm,
+        [0, 0, 8_500_000]
+    );
+    assert_eq!(
+        male_1x10.package.ports[0].contacts.len(),
+        female_1x10.package.ports[0].contacts.len()
+    );
+    // Male and female XY contact grids match exactly.
+    assert_eq!(mp.contacts.len(), fp.contacts.len());
+    for (mc, fc) in mp.contacts.iter().zip(&fp.contacts) {
+        assert_eq!(mc.index, fc.index);
+        assert_eq!(mc.terminal, fc.terminal);
+        assert_eq!(mc.position_nm[0], fc.position_nm[0]);
+        assert_eq!(mc.position_nm[1], fc.position_nm[1]);
+        assert_eq!(mc.position_nm[2], mp.frame.origin_nm[2]);
+        assert_eq!(fc.position_nm[2], fp.frame.origin_nm[2]);
+    }
+
+    // Female bottom-entry SMD socket enters from z = 0 along -Z.
+    let smd = Header::generate(&request(
+        Scope::Component,
+        &preset("socket-smd-bottom-2x5-2.54"),
+    ))?;
+    let sp = &smd.package.ports[0];
+    assert_eq!(sp.frame.origin_nm, [0, 0, 0]);
+    assert_eq!(sp.frame.mating_axis_ppm, ports::NEG_Z);
+    assert_eq!(sp.frame.index_axis_ppm, ports::POS_X);
+    assert!(matches!(
+        sp.interface,
+        v1::PortInterface::PinHeader {
+            gender: PortGender::Female,
+            rows: 2,
+            columns: 5,
+            ..
+        }
+    ));
+    for (mc, sc) in mp.contacts.iter().zip(&sp.contacts) {
+        assert_eq!(mc.position_nm[0], sc.position_nm[0]);
+        assert_eq!(mc.position_nm[1], sc.position_nm[1]);
+        assert_eq!(sc.position_nm[2], 0);
+    }
+    Ok(())
+}

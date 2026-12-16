@@ -6375,6 +6375,16 @@ fn author_parts() {
             "b2b-dual-row-pegs",
             connectors::author_b2b_dual_row_pegs,
         ),
+        (
+            "generators/board-to-board/parts",
+            "b2b-receptacle",
+            connectors::author_b2b_receptacle_plain,
+        ),
+        (
+            "generators/board-to-board/parts",
+            "b2b-receptacle-pegs",
+            connectors::author_b2b_receptacle_pegs,
+        ),
         // The microSD generator's bundle (`generators/microsd/parts/`).
         (
             "generators/microsd/parts",

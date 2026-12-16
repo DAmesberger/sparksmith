@@ -1285,6 +1285,372 @@ pub fn author_b2b_dual_row_pegs() -> Vec<u8> {
     author_b2b(true)
 }
 
+/// The board-to-board generator's female mezzanine receptacle (`b2b-receptacle`
+/// and `b2b-receptacle-pegs`): a black LCP insulator on its standoff, grooved
+/// between positions along both long faces, with a square entry pocket and deep
+/// contact cavity per position in both rows, a U-shaped gold tuning-fork contact
+/// seated inside each cavity, tin gull-wing tails out along ±y onto the board,
+/// and optionally two tapered tin alignment pins under the insulator.
+pub fn author_b2b_receptacle(pegs: bool) -> Vec<u8> {
+    // positions, pitch, row, length, width, standoff, top, post_side,
+    // z_split, tip, bend, pocket, pocket_depth, cavity, leaf_t, groove_w, groove_d.
+    let saved: [f64; 17] = if pegs {
+        [
+            4.0, 2.54, 2.54, 10.16, 5.08, 0.25, 8.76, 0.64, 1.53, 3.85, 0.484, 1.152, 1.06375,
+            0.96, 0.16, 0.381, 0.475,
+        ]
+    } else {
+        [
+            5.0, 1.27, 1.27, 6.35, 3.43, 0.10, 4.06, 0.41, 0.92, 2.90, 0.286, 0.738, 0.495, 0.615,
+            0.102, 0.1905, 0.4375,
+        ]
+    };
+    let mm = |v: f64| format!("{v} mm");
+    let [
+        n,
+        pitch,
+        row,
+        length,
+        width,
+        standoff,
+        top,
+        post,
+        split,
+        tip,
+        bend,
+    ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|i| saved[i]);
+    let mut p: Vec<(&str, String, &str, &str)> = vec![
+        ("positions", format!("{n}"), "", "positions per row (x)"),
+        ("pitch", mm(pitch), "mm", "pitch along a row"),
+        ("row_pitch", mm(row), "mm", "pitch between the rows"),
+        (
+            "body_length",
+            mm(length),
+            "mm",
+            "insulator along x, centred",
+        ),
+        ("body_width", mm(width), "mm", "insulator along y, centred"),
+        ("standoff", mm(standoff), "mm", "insulator's bottom"),
+        ("body_top", mm(top), "mm", "insulator's top (mating face)"),
+        (
+            "post_side",
+            mm(post),
+            "mm",
+            "tail section and contact width",
+        ),
+        (
+            "z_split",
+            mm(split),
+            "mm",
+            "cavity floor where gold contacts meet tin tails",
+        ),
+        (
+            "tail_tip",
+            mm(tip),
+            "mm",
+            "tails' tips from the centre line",
+        ),
+        ("bend_r", mm(bend), "mm", "tails' bends' centreline radius"),
+        (
+            "pocket",
+            mm(saved[11]),
+            "mm",
+            "lead-in entry pocket at the top of each cavity",
+        ),
+        ("pocket_depth", mm(saved[12]), "mm", "entry pocket depth"),
+        ("cavity", mm(saved[13]), "mm", "square contact cavity side"),
+        (
+            "leaf_t",
+            mm(saved[14]),
+            "mm",
+            "gold spring contact leaf thickness",
+        ),
+        (
+            "groove_width",
+            mm(saved[15]),
+            "mm",
+            "grooves between positions, along x",
+        ),
+        (
+            "groove_depth",
+            mm(saved[16]),
+            "mm",
+            "grooves' depth into the long faces",
+        ),
+        (
+            "corner_round",
+            "0.1 mm".into(),
+            "mm",
+            "round of the insulator's upright corners",
+        ),
+        (
+            "marking_top_u",
+            "body_length * 0.6".into(),
+            "mm",
+            "marking area along its u axis",
+        ),
+        (
+            "marking_top_v",
+            "groove_depth".into(),
+            "mm",
+            "marking area across it",
+        ),
+    ];
+    if pegs {
+        p.extend([
+            (
+                "peg_x",
+                "2.54 mm".into(),
+                "mm",
+                "alignment pins' x from the centre",
+            ),
+            (
+                "peg_diameter",
+                "1.6 mm".into(),
+                "mm",
+                "alignment pin at the insulator",
+            ),
+            (
+                "peg_tip",
+                "1.21 mm".into(),
+                "mm",
+                "alignment pin at its tip",
+            ),
+            (
+                "peg_bottom",
+                "-2.29 mm".into(),
+                "mm",
+                "alignment pins' tips",
+            ),
+        ]);
+    }
+    let title = if pegs {
+        "Dual-row SMD mezzanine receptacle with alignment pins"
+    } else {
+        "Dual-row SMD mezzanine receptacle"
+    };
+    let mut s = new_design(title, &p);
+    span_box(
+        &mut s,
+        "insulator",
+        ["- body_length / 2", "body_length / 2"],
+        ["- body_width / 2", "body_width / 2"],
+        ["standoff", "body_top"],
+        Some("insulator"),
+        None,
+    );
+    let (x, y, zm) = (length / 2.0, width / 2.0, (standoff + top) / 2.0);
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"name": "corner round", "body": "insulator", "radius": "corner_round",
+            "edges": [[-x, -y, zm], [x, -y, zm], [x, y, zm], [-x, y, zm]]}),
+    );
+    let cut = Some(("cut", "insulator"));
+    span_box(
+        &mut s,
+        "groove",
+        [
+            "- (positions - 2) / 2 * pitch - groove_width / 2",
+            "- (positions - 2) / 2 * pitch + groove_width / 2",
+        ],
+        ["- body_width / 2 - 1 mm", "- body_width / 2 + groove_depth"],
+        ["standoff - 1 mm", "body_top + 1 mm"],
+        None,
+        cut,
+    );
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["groove"], "dir1": [1, 0, 0], "count1": "positions - 1",
+            "spacing1": "pitch", "dir2": [0, 1, 0], "count2": 2,
+            "spacing2": "body_width - groove_depth + 1 mm", "name": "grooves"}),
+    );
+    let x0 = "- (positions - 1) / 2 * pitch";
+    let xs = |w: &str| [format!("{x0} - {w} / 2"), format!("{x0} + {w} / 2")];
+    let pocket_x = xs("pocket");
+    span_box(
+        &mut s,
+        "pocket",
+        [&pocket_x[0], &pocket_x[1]],
+        [
+            "- row_pitch / 2 - pocket / 2",
+            "- row_pitch / 2 + pocket / 2",
+        ],
+        ["body_top - pocket_depth", "body_top + 1 mm"],
+        None,
+        cut,
+    );
+    let cavity_x = xs("cavity");
+    span_box(
+        &mut s,
+        "cavity",
+        [&cavity_x[0], &cavity_x[1]],
+        [
+            "- row_pitch / 2 - cavity / 2",
+            "- row_pitch / 2 + cavity / 2",
+        ],
+        ["z_split", "body_top + 1 mm"],
+        None,
+        cut,
+    );
+    let contact_x = xs("post_side");
+    span_box(
+        &mut s,
+        "contact base",
+        [&contact_x[0], &contact_x[1]],
+        [
+            "- row_pitch / 2 - cavity / 2 + leaf_t / 4",
+            "- row_pitch / 2 + cavity / 2 - leaf_t / 4",
+        ],
+        ["z_split", "z_split + leaf_t"],
+        Some("contact"),
+        None,
+    );
+    span_box(
+        &mut s,
+        "leaf a",
+        [&contact_x[0], &contact_x[1]],
+        [
+            "- row_pitch / 2 - cavity / 2 + leaf_t / 4",
+            "- row_pitch / 2 - cavity / 2 + leaf_t * 5 / 4",
+        ],
+        ["z_split", "body_top - pocket_depth - leaf_t"],
+        Some("leaf a"),
+        None,
+    );
+    span_box(
+        &mut s,
+        "leaf b",
+        [&contact_x[0], &contact_x[1]],
+        [
+            "- row_pitch / 2 + cavity / 2 - leaf_t * 5 / 4",
+            "- row_pitch / 2 + cavity / 2 - leaf_t / 4",
+        ],
+        ["z_split", "body_top - pocket_depth - leaf_t"],
+        Some("leaf b"),
+        None,
+    );
+    run(
+        &mut s,
+        "solid.combine",
+        json!({"target": "contact", "tools": ["leaf a", "leaf b"], "operation": "join",
+            "name": "contact leaves"}),
+    );
+    let grid = |what: serde_json::Value, name: &str| {
+        let mut g = json!({"dir1": [1, 0, 0], "count1": "positions", "spacing1": "pitch",
+            "dir2": [0, 1, 0], "count2": 2, "spacing2": "row_pitch", "name": name});
+        if let (Some(map), Some(extra)) = (g.as_object_mut(), what.as_object()) {
+            map.extend(extra.clone());
+        }
+        g
+    };
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        grid(
+            json!({"features": ["pocket", "cavity"]}),
+            "pockets and cavities",
+        ),
+    );
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        grid(json!({"bodies": ["contact"]}), "contacts"),
+    );
+    let h = post / 2.0;
+    for (name, minus) in [("tail 1", true), ("tail 2", false)] {
+        let sy = |e: &str, value: f64| {
+            if minus {
+                v(&format!("-({e})"), -value)
+            } else {
+                v(e, value)
+            }
+        };
+        ortho_strip(
+            &mut s,
+            name,
+            "YZ",
+            &format!("{x0} - post_side / 2"),
+            "post_side",
+            &[
+                (sy("row_pitch / 2", row / 2.0), v("z_split", split)),
+                (sy("row_pitch / 2", row / 2.0), v("post_side / 2", h)),
+                (sy("tail_tip", tip), v("post_side / 2", h)),
+            ],
+            "post_side / 2",
+            "bend_r",
+            Some("insulator"),
+        );
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": [format!("{name} cut")], "dir1": [1, 0, 0],
+                "count1": "positions", "spacing1": "pitch", "name": format!("{name} cuts")}),
+        );
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": [name], "dir1": [1, 0, 0], "count1": "positions",
+                "spacing1": "pitch", "name": format!("{name} pattern")}),
+        );
+    }
+    if pegs {
+        for (name, sign) in [("peg 1", "-"), ("peg 2", "")] {
+            run(
+                &mut s,
+                "solid.cone",
+                json!({"diameter": "peg_tip", "top_diameter": "peg_diameter",
+                    "height": "standoff - peg_bottom",
+                    "base": [format!("{sign}peg_x"), "0 mm", "peg_bottom"],
+                    "name": name, "body_name": name}),
+            );
+        }
+    }
+    marking(
+        &mut s,
+        "top",
+        ["0 mm", "0 mm", "body_top"],
+        [1, 0, 0],
+        [0, 1, 0],
+    );
+    // Every contact and tail the generator can ask for (50 positions) gets
+    // its look at that count, then the file goes back.
+    let mut most = json!({"positions": "50", "body_length": "50 * pitch"});
+    let mut back = json!({"positions": format!("{n}"), "body_length": mm(length)});
+    if pegs {
+        most["peg_x"] = json!("24 * pitch");
+        back["peg_x"] = json!("2.54 mm");
+    }
+    set(&mut s, most);
+    let named = |s: &Session, prefix: &str| -> Vec<String> {
+        bodies_but(s, &[])
+            .into_iter()
+            .filter(|n| n.starts_with(prefix))
+            .collect()
+    };
+    let contacts = named(&s, "contact");
+    let tails = named(&s, "tail");
+    assert_eq!((contacts.len(), tails.len()), (100, 100));
+    let contacts: Vec<&str> = contacts.iter().map(String::as_str).collect();
+    let tails: Vec<&str> = tails.iter().map(String::as_str).collect();
+    assign_look(&mut s, &["insulator"], MaterialId::Lcp);
+    assign_look(&mut s, &contacts, MaterialId::Gold);
+    assign_look(&mut s, &tails, MaterialId::TinMatte);
+    if pegs {
+        assign_look(&mut s, &["peg 1", "peg 2"], MaterialId::TinMatte);
+    }
+    set(&mut s, back);
+    finish(s)
+}
+
+pub fn author_b2b_receptacle_plain() -> Vec<u8> {
+    author_b2b_receptacle(false)
+}
+pub fn author_b2b_receptacle_pegs() -> Vec<u8> {
+    author_b2b_receptacle(true)
+}
+
 // ---------------------------------------------------------------------
 // Female sockets (the header generator's sockets)
 // ---------------------------------------------------------------------

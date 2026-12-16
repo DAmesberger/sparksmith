@@ -2982,5 +2982,375 @@
   },
   "basis": "cited_unverified",
   "note": "Outline (insulator (positions x 2.54) mm long, 5.08 mm wide, 2.54 mm high on a 1.27 mm standoff, 0.64 mm square posts, post height and tail span 'C' max by lead style, Table 1; alignment pins 1.60 mm tapering to 1.21 mm, 2.54 mm under the insulator, (positions - 2) x 2.54 mm apart, Fig 3) from Samtec's TSM-1XX-XX-XXX-XX-X-XXX-X-MKT print (rev. DJ) and the TSM catalogue page (F-226), retrieved 18 November 2026. Estimated: the lands (1.02 x 2.79 mm, outer edges 0.25 mm past the tails' span; Samtec's TSM layout print was not reachable), the alignment pins' holes, grooves and pockets."
+ },
+ {
+  "key": "b2b-clp-5-02",
+  "name": "1.27 mm dual-row receptacle 2x5 (mates FTSH-01)",
+  "aliases": [
+   "CLP-105-02-L-D",
+   "CLP-105-02-S-D",
+   "CLP-105-02-F-D"
+  ],
+  "description": "Surface-mount 1.27 mm dual-row female mezzanine receptacle, 2 x 5, 4.06 mm seated height (mates FTSH-105-01 for 6.98 mm stack).",
+  "params": {
+   "gender": "female",
+   "positions": 5,
+   "pitch": 1270000,
+   "row_pitch": 1270000,
+   "alignment": "none",
+   "body_trim": 0,
+   "body_width": 3430000,
+   "body_height": 3960000,
+   "standoff": 100000,
+   "post_side": 410000,
+   "post_height": 3050000,
+   "tail_span": 5800000,
+   "land_width": 740000,
+   "land_length": 2790000,
+   "land_span": 6860000,
+   "peg_diameter": 1600000,
+   "peg_tip": 1210000,
+   "peg_length": 2540000,
+   "peg_inset": 635000
+  },
+  "citation": {
+   "document": "Samtec CLP-1XX-02-X-D dual-row 1.27 mm SMD socket strip series (mating with FTSH-1XX-01-X-DV)",
+   "revision": "catalogue"
+  },
+  "basis": "estimated",
+  "note": "Female dual-row 1.27 mm SMD mezzanine receptacle mating directly with FTSH-105-01-DV (body 6.35 x 3.43 mm, top 4.06 mm over seating plane for 6.98 mm mated board-to-board stack)."
+ },
+ {
+  "key": "b2b-clp-8-02",
+  "name": "1.27 mm dual-row receptacle 2x8 (mates FTSH-01)",
+  "aliases": [
+   "CLP-108-02-L-D",
+   "CLP-108-02-S-D",
+   "CLP-108-02-F-D"
+  ],
+  "description": "Surface-mount 1.27 mm dual-row female mezzanine receptacle, 2 x 8, 4.06 mm seated height (mates FTSH-108-01 for 6.98 mm stack).",
+  "params": {
+   "gender": "female",
+   "positions": 8,
+   "pitch": 1270000,
+   "row_pitch": 1270000,
+   "alignment": "none",
+   "body_trim": 0,
+   "body_width": 3430000,
+   "body_height": 3960000,
+   "standoff": 100000,
+   "post_side": 410000,
+   "post_height": 3050000,
+   "tail_span": 5800000,
+   "land_width": 740000,
+   "land_length": 2790000,
+   "land_span": 6860000,
+   "peg_diameter": 1600000,
+   "peg_tip": 1210000,
+   "peg_length": 2540000,
+   "peg_inset": 635000
+  },
+  "citation": {
+   "document": "Samtec CLP-1XX-02-X-D dual-row 1.27 mm SMD socket strip series (mating with FTSH-1XX-01-X-DV)",
+   "revision": "catalogue"
+  },
+  "basis": "estimated",
+  "note": "Female dual-row 1.27 mm SMD mezzanine receptacle mating directly with FTSH-108-01-DV (body 10.16 x 3.43 mm, top 4.06 mm over seating plane for 6.98 mm mated board-to-board stack)."
+ },
+ {
+  "key": "b2b-clp-10-02",
+  "name": "1.27 mm dual-row receptacle 2x10 (mates FTSH-01)",
+  "aliases": [
+   "CLP-110-02-L-D",
+   "CLP-110-02-S-D",
+   "CLP-110-02-F-D"
+  ],
+  "description": "Surface-mount 1.27 mm dual-row female mezzanine receptacle, 2 x 10, 4.06 mm seated height (mates FTSH-110-01 for 6.98 mm stack).",
+  "params": {
+   "gender": "female",
+   "positions": 10,
+   "pitch": 1270000,
+   "row_pitch": 1270000,
+   "alignment": "none",
+   "body_trim": 0,
+   "body_width": 3430000,
+   "body_height": 3960000,
+   "standoff": 100000,
+   "post_side": 410000,
+   "post_height": 3050000,
+   "tail_span": 5800000,
+   "land_width": 740000,
+   "land_length": 2790000,
+   "land_span": 6860000,
+   "peg_diameter": 1600000,
+   "peg_tip": 1210000,
+   "peg_length": 2540000,
+   "peg_inset": 635000
+  },
+  "citation": {
+   "document": "Samtec CLP-1XX-02-X-D dual-row 1.27 mm SMD socket strip series (mating with FTSH-1XX-01-X-DV)",
+   "revision": "catalogue"
+  },
+  "basis": "estimated",
+  "note": "Female dual-row 1.27 mm SMD mezzanine receptacle mating directly with FTSH-110-01-DV (body 12.70 x 3.43 mm, top 4.06 mm over seating plane for 6.98 mm mated board-to-board stack)."
+ },
+ {
+  "key": "b2b-clp-15-02",
+  "name": "1.27 mm dual-row receptacle 2x15 (mates FTSH-01)",
+  "aliases": [
+   "CLP-115-02-L-D",
+   "CLP-115-02-S-D",
+   "CLP-115-02-F-D"
+  ],
+  "description": "Surface-mount 1.27 mm dual-row female mezzanine receptacle, 2 x 15, 4.06 mm seated height (mates FTSH-115-01 for 6.98 mm stack).",
+  "params": {
+   "gender": "female",
+   "positions": 15,
+   "pitch": 1270000,
+   "row_pitch": 1270000,
+   "alignment": "none",
+   "body_trim": 0,
+   "body_width": 3430000,
+   "body_height": 3960000,
+   "standoff": 100000,
+   "post_side": 410000,
+   "post_height": 3050000,
+   "tail_span": 5800000,
+   "land_width": 740000,
+   "land_length": 2790000,
+   "land_span": 6860000,
+   "peg_diameter": 1600000,
+   "peg_tip": 1210000,
+   "peg_length": 2540000,
+   "peg_inset": 635000
+  },
+  "citation": {
+   "document": "Samtec CLP-1XX-02-X-D dual-row 1.27 mm SMD socket strip series (mating with FTSH-1XX-01-X-DV)",
+   "revision": "catalogue"
+  },
+  "basis": "estimated",
+  "note": "Female dual-row 1.27 mm SMD mezzanine receptacle mating directly with FTSH-115-01-DV (body 19.05 x 3.43 mm, top 4.06 mm over seating plane for 6.98 mm mated board-to-board stack)."
+ },
+ {
+  "key": "b2b-clp-20-02",
+  "name": "1.27 mm dual-row receptacle 2x20 (mates FTSH-01)",
+  "aliases": [
+   "CLP-120-02-L-D",
+   "CLP-120-02-S-D",
+   "CLP-120-02-F-D"
+  ],
+  "description": "Surface-mount 1.27 mm dual-row female mezzanine receptacle, 2 x 20, 4.06 mm seated height (mates FTSH-120-01 for 6.98 mm stack).",
+  "params": {
+   "gender": "female",
+   "positions": 20,
+   "pitch": 1270000,
+   "row_pitch": 1270000,
+   "alignment": "none",
+   "body_trim": 0,
+   "body_width": 3430000,
+   "body_height": 3960000,
+   "standoff": 100000,
+   "post_side": 410000,
+   "post_height": 3050000,
+   "tail_span": 5800000,
+   "land_width": 740000,
+   "land_length": 2790000,
+   "land_span": 6860000,
+   "peg_diameter": 1600000,
+   "peg_tip": 1210000,
+   "peg_length": 2540000,
+   "peg_inset": 635000
+  },
+  "citation": {
+   "document": "Samtec CLP-1XX-02-X-D dual-row 1.27 mm SMD socket strip series (mating with FTSH-1XX-01-X-DV)",
+   "revision": "catalogue"
+  },
+  "basis": "estimated",
+  "note": "Female dual-row 1.27 mm SMD mezzanine receptacle mating directly with FTSH-120-01-DV (body 25.40 x 3.43 mm, top 4.06 mm over seating plane for 6.98 mm mated board-to-board stack)."
+ },
+ {
+  "key": "b2b-ssm-4-01-a",
+  "name": "2.54 mm dual-row receptacle 2x4, alignment pins (mates TSM-01)",
+  "aliases": [
+   "SSM-104-L-DV-A",
+   "SSM-104-S-DV-A",
+   "SSM-104-F-DV-A"
+  ],
+  "description": "Surface-mount 2.54 mm dual-row female mezzanine receptacle with alignment pins, 2 x 4, 8.76 mm seated height (mates TSM-104-01 for 12.57 mm stack).",
+  "params": {
+   "gender": "female",
+   "positions": 4,
+   "pitch": 2540000,
+   "row_pitch": 2540000,
+   "alignment": "pins",
+   "body_trim": 0,
+   "body_width": 5080000,
+   "body_height": 8510000,
+   "standoff": 250000,
+   "post_side": 640000,
+   "post_height": 5840000,
+   "tail_span": 7700000,
+   "land_width": 1020000,
+   "land_length": 2790000,
+   "land_span": 7950000,
+   "peg_diameter": 1600000,
+   "peg_tip": 1210000,
+   "peg_length": 2540000,
+   "peg_inset": 1270000
+  },
+  "citation": {
+   "document": "Samtec SSM-1XX-X-DV-A dual-row 2.54 mm SMD socket strip series (mating with TSM-1XX-01-X-DV)",
+   "revision": "catalogue"
+  },
+  "basis": "estimated",
+  "note": "Female dual-row 2.54 mm SMD mezzanine receptacle with alignment pins mating directly with TSM-104-01-DV (body 10.16 x 5.08 mm, top 8.76 mm over seating plane for 12.57 mm mated stack)."
+ },
+ {
+  "key": "b2b-ssm-5-01",
+  "name": "2.54 mm dual-row receptacle 2x5 (mates TSM-01)",
+  "aliases": [
+   "SSM-105-L-DV",
+   "SSM-105-S-DV",
+   "SSM-105-F-DV"
+  ],
+  "description": "Surface-mount 2.54 mm dual-row female mezzanine receptacle, 2 x 5, 8.76 mm seated height (mates TSM-105-01 for 12.57 mm stack).",
+  "params": {
+   "gender": "female",
+   "positions": 5,
+   "pitch": 2540000,
+   "row_pitch": 2540000,
+   "alignment": "none",
+   "body_trim": 0,
+   "body_width": 5080000,
+   "body_height": 8510000,
+   "standoff": 250000,
+   "post_side": 640000,
+   "post_height": 5840000,
+   "tail_span": 7700000,
+   "land_width": 1020000,
+   "land_length": 2790000,
+   "land_span": 7950000,
+   "peg_diameter": 1600000,
+   "peg_tip": 1210000,
+   "peg_length": 2540000,
+   "peg_inset": 1270000
+  },
+  "citation": {
+   "document": "Samtec SSM-1XX-X-DV dual-row 2.54 mm SMD socket strip series (mating with TSM-1XX-01-X-DV)",
+   "revision": "catalogue"
+  },
+  "basis": "estimated",
+  "note": "Female dual-row 2.54 mm SMD mezzanine receptacle mating directly with TSM-105-01-DV (body 12.70 x 5.08 mm, top 8.76 mm over seating plane for 12.57 mm mated stack)."
+ },
+ {
+  "key": "b2b-ssm-8-01-a",
+  "name": "2.54 mm dual-row receptacle 2x8, alignment pins (mates TSM-01)",
+  "aliases": [
+   "SSM-108-L-DV-A",
+   "SSM-108-S-DV-A",
+   "SSM-108-F-DV-A"
+  ],
+  "description": "Surface-mount 2.54 mm dual-row female mezzanine receptacle with alignment pins, 2 x 8, 8.76 mm seated height (mates TSM-108-01 for 12.57 mm stack).",
+  "params": {
+   "gender": "female",
+   "positions": 8,
+   "pitch": 2540000,
+   "row_pitch": 2540000,
+   "alignment": "pins",
+   "body_trim": 0,
+   "body_width": 5080000,
+   "body_height": 8510000,
+   "standoff": 250000,
+   "post_side": 640000,
+   "post_height": 5840000,
+   "tail_span": 7700000,
+   "land_width": 1020000,
+   "land_length": 2790000,
+   "land_span": 7950000,
+   "peg_diameter": 1600000,
+   "peg_tip": 1210000,
+   "peg_length": 2540000,
+   "peg_inset": 1270000
+  },
+  "citation": {
+   "document": "Samtec SSM-1XX-X-DV-A dual-row 2.54 mm SMD socket strip series (mating with TSM-1XX-01-X-DV)",
+   "revision": "catalogue"
+  },
+  "basis": "estimated",
+  "note": "Female dual-row 2.54 mm SMD mezzanine receptacle with alignment pins mating directly with TSM-108-01-DV (body 20.32 x 5.08 mm, top 8.76 mm over seating plane for 12.57 mm mated stack)."
+ },
+ {
+  "key": "b2b-ssm-10-01",
+  "name": "2.54 mm dual-row receptacle 2x10 (mates TSM-01)",
+  "aliases": [
+   "SSM-110-L-DV",
+   "SSM-110-S-DV",
+   "SSM-110-F-DV"
+  ],
+  "description": "Surface-mount 2.54 mm dual-row female mezzanine receptacle, 2 x 10, 8.76 mm seated height (mates TSM-110-01 for 12.57 mm stack).",
+  "params": {
+   "gender": "female",
+   "positions": 10,
+   "pitch": 2540000,
+   "row_pitch": 2540000,
+   "alignment": "none",
+   "body_trim": 0,
+   "body_width": 5080000,
+   "body_height": 8510000,
+   "standoff": 250000,
+   "post_side": 640000,
+   "post_height": 5840000,
+   "tail_span": 7700000,
+   "land_width": 1020000,
+   "land_length": 2790000,
+   "land_span": 7950000,
+   "peg_diameter": 1600000,
+   "peg_tip": 1210000,
+   "peg_length": 2540000,
+   "peg_inset": 1270000
+  },
+  "citation": {
+   "document": "Samtec SSM-1XX-X-DV dual-row 2.54 mm SMD socket strip series (mating with TSM-1XX-01-X-DV)",
+   "revision": "catalogue"
+  },
+  "basis": "estimated",
+  "note": "Female dual-row 2.54 mm SMD mezzanine receptacle mating directly with TSM-110-01-DV (body 25.40 x 5.08 mm, top 8.76 mm over seating plane for 12.57 mm mated stack)."
+ },
+ {
+  "key": "b2b-ssm-20-01",
+  "name": "2.54 mm dual-row receptacle 2x20 (mates TSM-01)",
+  "aliases": [
+   "SSM-120-L-DV",
+   "SSM-120-S-DV",
+   "SSM-120-F-DV"
+  ],
+  "description": "Surface-mount 2.54 mm dual-row female mezzanine receptacle, 2 x 20, 8.76 mm seated height (mates TSM-120-01 for 12.57 mm stack).",
+  "params": {
+   "gender": "female",
+   "positions": 20,
+   "pitch": 2540000,
+   "row_pitch": 2540000,
+   "alignment": "none",
+   "body_trim": 0,
+   "body_width": 5080000,
+   "body_height": 8510000,
+   "standoff": 250000,
+   "post_side": 640000,
+   "post_height": 5840000,
+   "tail_span": 7700000,
+   "land_width": 1020000,
+   "land_length": 2790000,
+   "land_span": 7950000,
+   "peg_diameter": 1600000,
+   "peg_tip": 1210000,
+   "peg_length": 2540000,
+   "peg_inset": 1270000
+  },
+  "citation": {
+   "document": "Samtec SSM-1XX-X-DV dual-row 2.54 mm SMD socket strip series (mating with TSM-1XX-01-X-DV)",
+   "revision": "catalogue"
+  },
+  "basis": "estimated",
+  "note": "Female dual-row 2.54 mm SMD mezzanine receptacle mating directly with TSM-120-01-DV (body 50.80 x 5.08 mm, top 8.76 mm over seating plane for 12.57 mm mated stack)."
  }
 ]

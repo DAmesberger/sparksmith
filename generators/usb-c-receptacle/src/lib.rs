@@ -17,19 +17,21 @@ use alloc::vec::Vec;
 use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
+use sparksmith_generator_sdk::ports::{self, PanelIoSpec};
 use sparksmith_generator_sdk::units::{MM, UM, div_round, mm_text};
 use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Component, Description, Direction, Effect, Fill, Footprint,
-    Generation, Grammar, Graphic, Hole, HoleShape, Lead, Opening, Package, PackageGeometry, Pad,
-    PadShape, Param, ParamType, ParamValue, PartOffer, Preset, Primitive, Problem, Request, Rule,
-    Scope, Side, Symbol, SymbolPin, Terminal,
+    Generation, Grammar, Graphic, Hole, HoleShape, Keying, Lead, MatingPort, Opening, Package,
+    PackageGeometry, Pad, PadShape, Param, ParamType, ParamValue, PartOffer, PortContact,
+    PortGender, Preset, Primitive, Problem, Request, Rule, Scope, Side, Symbol, SymbolPin,
+    Terminal,
 };
 use sparksmith_generator_sdk::{Generator, export_generator};
 
 const PRESETS: &str = include_str!("../presets.json");
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 const OPENING_W_NM: i64 = 8_340_000;
 const OPENING_H_NM: i64 = 2_560_000;
@@ -1000,6 +1002,94 @@ fn model(d: &Dims) -> v1::Model {
     }
 }
 
+/// First-class external panel I/O mating port at the front stadium aperture.
+///
+/// Matches the `.solidcraft` `opening` datum: origin `[0, -depth/2, opening_z]`,
+/// outward mating axis `-Y`, index axis `+X` (left-to-right across the tongue).
+fn opening_port(d: &Dims) -> MatingPort {
+    let front_y = -half(d.depth);
+    let engagement_nm = 6_500_000.min((d.depth - 500 * UM).max(1_000_000));
+    let contact_y = front_y + half(engagement_nm);
+    let tongue_half_t = 350 * UM;
+    let mut contacts: Vec<PortContact> = Vec::new();
+    match d.style {
+        Style::Hybrid16 | Style::Smd16 => {
+            let xs = [
+                -d.gnd_x(),
+                -d.vbus_x(),
+                -(7 * d.pitch) / 2,
+                -(5 * d.pitch) / 2,
+                -(3 * d.pitch) / 2,
+                -d.pitch / 2,
+                d.pitch / 2,
+                (3 * d.pitch) / 2,
+                (5 * d.pitch) / 2,
+                (7 * d.pitch) / 2,
+                d.vbus_x(),
+                d.gnd_x(),
+            ];
+            for (idx, ((key, _, _), x)) in USB16_SINGLE_PINS.iter().zip(xs).enumerate() {
+                let index = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+                contacts.push(ports::contact(index, *key, [x, contact_y, d.opening_z]));
+            }
+        }
+        Style::Tht16 => {
+            for (row_idx, (row, z_off)) in [
+                (USB16_ROW_A.as_slice(), tongue_half_t),
+                (USB16_ROW_B.as_slice(), -tongue_half_t),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for (k, (key, _)) in row.iter().enumerate() {
+                    let ki = i64::try_from(k).unwrap_or(0);
+                    let x = (2 * ki - 7) * d.pitch / 2;
+                    let index = u32::try_from(row_idx * 8 + k + 1).unwrap_or(u32::MAX);
+                    contacts.push(ports::contact(
+                        index,
+                        *key,
+                        [x, contact_y, d.opening_z + z_off],
+                    ));
+                }
+            }
+        }
+        Style::Hybrid24 => {
+            for (row_idx, (row, z_off)) in [
+                (USB24_ROW_A.as_slice(), tongue_half_t),
+                (USB24_ROW_B.as_slice(), -tongue_half_t),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for (k, (key, _)) in row.iter().enumerate() {
+                    let ki = i64::try_from(k).unwrap_or(0);
+                    let x = (2 * ki - 11) * d.pitch / 2;
+                    let index = u32::try_from(row_idx * 12 + k + 1).unwrap_or(u32::MAX);
+                    contacts.push(ports::contact(
+                        index,
+                        *key,
+                        [x, contact_y, d.opening_z + z_off],
+                    ));
+                }
+            }
+        }
+    }
+    ports::panel_io(PanelIoSpec {
+        name: "opening".into(),
+        frame: ports::frame([0, front_y, d.opening_z], ports::NEG_Y, ports::POS_X),
+        standard: "usb-c".into(),
+        gender: PortGender::Female,
+        keying: Keying::Symmetric180,
+        engagement_nm,
+        keepout: Some(ports::keepout(
+            [OPENING_W_NM, OPENING_H_NM],
+            OPENING_H_NM / 2,
+            12 * MM,
+        )),
+        contacts,
+    })
+}
+
 fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let description = description_with(Vec::new());
     let args = checked(&description, &request.params)?;
@@ -1045,24 +1135,6 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         Style::Hybrid16 | Style::Smd16 => "A1B12",
         Style::Tht16 | Style::Hybrid24 => "A1",
     };
-    let package = Package {
-        ports: Vec::new(),
-        terminals: keys.clone(),
-        geometry: PackageGeometry {
-            envelope_nm: d.envelope(),
-            seating_nm: 0,
-            leads,
-            pin1: pin1.into(),
-        },
-    };
-    let footprint = Footprint {
-        bridges: Vec::new(),
-        pads,
-        courtyard,
-        silk,
-        assembly: land::assembly(body),
-        keepouts: Vec::new(),
-    };
 
     let component_part = request.scope == Scope::Component;
     let mut terminals: Vec<Terminal> = Vec::new();
@@ -1094,6 +1166,27 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         }
     }
     push_term("SHIELD", "SHIELD");
+
+    let mating_ports = vec![opening_port(&d)];
+    ports::validate_ports(&mating_ports, &terminals)?;
+    let package = Package {
+        ports: mating_ports,
+        terminals: keys.clone(),
+        geometry: PackageGeometry {
+            envelope_nm: d.envelope(),
+            seating_nm: 0,
+            leads,
+            pin1: pin1.into(),
+        },
+    };
+    let footprint = Footprint {
+        bridges: Vec::new(),
+        pads,
+        courtyard,
+        silk,
+        assembly: land::assembly(body),
+        keepouts: Vec::new(),
+    };
 
     let binding = if component_part {
         keys.iter()

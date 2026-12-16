@@ -37,7 +37,7 @@
      "peg_hole": 650000
     }
    },
-   "result": "64e5128f4bd472350214e0154c1bd56f0aba32c2eb2573089428328c1debf40f"
+   "result": "8f7d8c8b8f78aaad5150e846cd2e0f6b7ced43f3f9b9a97086b2de6417da235d"
   },
   {
    "name": "usbc-24p-hybrid-package",
@@ -76,8 +76,8 @@
      "peg_hole": 650000
     }
    },
-   "result": "94ccde8667e9102c792f21ffc661e712260aaeb455a2c464cb5262484325bfde"
+   "result": "697cc8993ea494181ebeda3c694568a0035cade5b6f13656fcda6570532505d8"
   }
  ],
- "outputs": "008dc173851ddace4fc912f19fab8fd4b633ec67b2ab3573eda1f03a1610b6d2"
+ "outputs": "b9e28f316f63e69fb9f185be32fd9d2f0114e5f9b80d3375cdeaa6a955b3d46d"
 }

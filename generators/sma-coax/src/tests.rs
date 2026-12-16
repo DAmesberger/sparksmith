@@ -75,3 +75,60 @@ fn the_form_opens_to_a_few_primary_parameters() {
         );
     }
 }
+
+#[test]
+fn all_presets_emit_valid_external_sma_panel_io_port() -> Result<(), String> {
+    let desc = description();
+    for preset in desc.presets() {
+        let mut params = v1::Params::new();
+        for p in desc.params() {
+            params.insert(p.key.clone(), p.default.clone());
+        }
+        params.extend(preset.params.clone());
+        let is_vertical = params.get("mount") == Some(&ParamValue::Text("vertical_tht".into()));
+        let g = SmaCoax::generate(&Request {
+            abi: v1::ABI,
+            scope: Scope::Component,
+            params,
+        })
+        .map_err(|e| format!("{}: {e:?}", preset.key))?;
+        let terminals = g
+            .component
+            .as_ref()
+            .map(|c| c.terminals.as_slice())
+            .unwrap_or(&[]);
+        assert_eq!(g.package.ports.len(), 1, "{}", preset.key);
+        ports::validate_ports(&g.package.ports, terminals)
+            .map_err(|e| format!("{}: {e:?}", preset.key))?;
+        let port = &g.package.ports[0];
+        assert_eq!(port.name, "opening", "{}", preset.key);
+        assert!(port.external, "{}", preset.key);
+        assert_eq!(
+            port.frame.mating_axis_ppm,
+            if is_vertical {
+                ports::POS_Z
+            } else {
+                ports::NEG_Y
+            },
+            "{}",
+            preset.key
+        );
+        assert_eq!(port.frame.index_axis_ppm, ports::POS_X, "{}", preset.key);
+        assert_eq!(port.keying, Keying::FreeRotation, "{}", preset.key);
+        assert_eq!(port.contacts.len(), 1, "{}", preset.key);
+        assert_eq!(port.contacts[0].terminal, "1", "{}", preset.key);
+        assert!(port.keepout.is_some(), "{}", preset.key);
+        assert!(
+            matches!(
+                &port.interface,
+                v1::PortInterface::PanelIo {
+                    standard,
+                    gender: PortGender::Female,
+                } if standard == "sma"
+            ),
+            "{}",
+            preset.key
+        );
+    }
+    Ok(())
+}

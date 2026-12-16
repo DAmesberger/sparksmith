@@ -26,13 +26,14 @@ use alloc::vec::Vec;
 use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, RIGHT, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
+use sparksmith_generator_sdk::ports::{self, PanelIoSpec};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
 use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Component, Description, Direction, Effect, Fill, Footprint,
-    Generation, Grammar, Lead, Opening, Package, PackageGeometry, Pad, PadShape, Param, ParamType,
-    ParamValue, PartOffer, Preset, Primitive, Problem, Request, Rule, Scope, Side, Symbol,
-    SymbolPin, Terminal,
+    Generation, Grammar, Keying, Lead, MatingPort, Opening, Package, PackageGeometry, Pad,
+    PadShape, Param, ParamType, ParamValue, PartOffer, PortGender, Preset, Primitive, Problem,
+    Request, Rule, Scope, Side, Symbol, SymbolPin, Terminal,
 };
 use sparksmith_generator_sdk::{Generator, export_generator};
 
@@ -42,7 +43,8 @@ const PRESETS: &str = include_str!("../presets.json");
 /// The generator's version (`Description::version`).
 /// 3: the SDK's pin table (`pin_table`) and part numbers
 /// (`part_numbers`).
-const VERSION: u32 = 4;
+/// 5: external panel I/O `MatingPort`.
+const VERSION: u32 = 5;
 
 /// A microSD card's eight contacts, by number: their signal names.
 const SIGNALS: [&str; 8] = [
@@ -648,6 +650,34 @@ fn model(d: &Dims) -> v1::Model {
     }
 }
 
+/// First-class external panel I/O mating port at the microSD card slot mouth.
+fn opening_port(d: &Dims) -> MatingPort {
+    let slot_w = (d.shell_x[1] - d.shell_x[0] - 2 * d.sheet).max(MM);
+    let slot_z0 = d.floor_top();
+    let slot_z1 = d.height - d.sheet;
+    let slot_h = (slot_z1 - slot_z0).max(500 * UM);
+    let origin_x = half(d.shell_x[0] + d.shell_x[1]);
+    let origin_z = half(slot_z0 + slot_z1);
+    let engagement_nm = (d.block_front() - d.front).max(MM);
+    let contact_y = half(d.rise_y() + d.arm_end());
+    let contacts = (1..=8)
+        .map(|k| {
+            let index = u32::try_from(k).unwrap_or(u32::MAX);
+            ports::contact(index, k.to_string(), [d.contact_x(k), contact_y, d.arm_z()])
+        })
+        .collect();
+    ports::panel_io(PanelIoSpec {
+        name: "opening".into(),
+        frame: ports::frame([origin_x, d.front, origin_z], ports::NEG_Y, ports::POS_X),
+        standard: "microsd".into(),
+        gender: PortGender::Female,
+        keying: Keying::Polarized,
+        engagement_nm,
+        keepout: Some(ports::keepout([slot_w, slot_h], 0, 15 * MM)),
+        contacts,
+    })
+}
+
 fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let description = description_with(Vec::new());
     let args = checked(&description, &request.params)?;
@@ -699,24 +729,6 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         reach[0] = reach[0].max(b.min[0].abs()).max(b.max[0].abs());
         reach[1] = reach[1].max(b.min[1].abs()).max(b.max[1].abs());
     }
-    let package = Package {
-        ports: Vec::new(),
-        terminals: keys.clone(),
-        geometry: PackageGeometry {
-            envelope_nm: [2 * reach[0], 2 * reach[1], d.height],
-            seating_nm: 0,
-            leads,
-            pin1: "1".into(),
-        },
-    };
-    let footprint = Footprint {
-        bridges: Vec::new(),
-        pads,
-        courtyard,
-        silk,
-        assembly: land::assembly(body),
-        keepouts: Vec::new(),
-    };
     let component_part = request.scope == Scope::Component;
     let mut terminals: Vec<Terminal> = SIGNALS
         .iter()
@@ -740,6 +752,26 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
             unconnected: None,
         });
     }
+    let mating_ports = vec![opening_port(&d)];
+    ports::validate_ports(&mating_ports, &terminals)?;
+    let package = Package {
+        ports: mating_ports,
+        terminals: keys.clone(),
+        geometry: PackageGeometry {
+            envelope_nm: [2 * reach[0], 2 * reach[1], d.height],
+            seating_nm: 0,
+            leads,
+            pin1: "1".into(),
+        },
+    };
+    let footprint = Footprint {
+        bridges: Vec::new(),
+        pads,
+        courtyard,
+        silk,
+        assembly: land::assembly(body),
+        keepouts: Vec::new(),
+    };
     Ok(Generation {
         orderable: Vec::new(),
         marking: None,

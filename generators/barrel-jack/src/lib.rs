@@ -15,18 +15,19 @@ use alloc::vec::Vec;
 use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
+use sparksmith_generator_sdk::ports::{self, PanelIoSpec};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
 use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
-    Footprint, Generation, Grammar, Hole, HoleShape, Lead, Opening, Package, PackageGeometry, Pad,
-    PadShape, Param, ParamType, ParamValue, PartOffer, Preset, Primitive, Problem, Request, Rule,
-    Scope, Side, Symbol, SymbolPin, Terminal,
+    Footprint, Generation, Grammar, Hole, HoleShape, Keying, Lead, MatingPort, Opening, Package,
+    PackageGeometry, Pad, PadShape, Param, ParamType, ParamValue, PartOffer, PortGender, Preset,
+    Primitive, Problem, Request, Rule, Scope, Side, Symbol, SymbolPin, Terminal,
 };
 use sparksmith_generator_sdk::{Generator, export_generator};
 
 const PRESETS: &str = include_str!("../presets.json");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const PIN_ONE_DOT_RADIUS_NM: i64 = 250_000;
 const SMD_FOOT_INSET_NM: i64 = 200_000;
 
@@ -892,6 +893,33 @@ fn model(d: &Dims) -> v1::Model {
     }
 }
 
+/// First-class external panel I/O mating port at the front barrel entry bore.
+fn opening_port(d: &Dims) -> MatingPort {
+    let front_y = -half(d.body_d);
+    let contact_y = front_y + half(d.bore_depth);
+    let standard = if d.pin_d >= 2_300_000 {
+        "barrel-5.5x2.5"
+    } else if d.pin_d >= 1_800_000 {
+        "barrel-5.5x2.1"
+    } else {
+        "barrel-dc"
+    };
+    let contacts = vec![
+        ports::contact(1, "1", [0, contact_y, d.bore_z]),
+        ports::contact(2, "2", [0, contact_y, d.bore_z - half(d.bore_d)]),
+    ];
+    ports::panel_io(PanelIoSpec {
+        name: "opening".into(),
+        frame: ports::frame([0, front_y, d.bore_z], ports::NEG_Y, ports::POS_X),
+        standard: standard.into(),
+        gender: PortGender::Female,
+        keying: Keying::FreeRotation,
+        engagement_nm: d.bore_depth,
+        keepout: Some(ports::keepout([d.bore_d, d.bore_d], d.bore_d / 2, 18 * MM)),
+        contacts,
+    })
+}
+
 fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let description = description_with(Vec::new());
     let args = checked(&description, &request.params)?;
@@ -956,24 +984,6 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         }
     }
 
-    let package = Package {
-        ports: Vec::new(),
-        terminals: pkg_terminals.clone(),
-        geometry: PackageGeometry {
-            envelope_nm: d.envelope(),
-            seating_nm: 0,
-            leads,
-            pin1: "1".into(),
-        },
-    };
-    let footprint = Footprint {
-        bridges: Vec::new(),
-        pads,
-        courtyard,
-        silk,
-        assembly: land::assembly(body),
-        keepouts: Vec::new(),
-    };
     let component_part = request.scope == Scope::Component;
     let mut comp_terminals = vec![
         Terminal {
@@ -1012,6 +1022,26 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
             unconnected: None,
         });
     }
+    let mating_ports = vec![opening_port(&d)];
+    ports::validate_ports(&mating_ports, &comp_terminals)?;
+    let package = Package {
+        ports: mating_ports,
+        terminals: pkg_terminals.clone(),
+        geometry: PackageGeometry {
+            envelope_nm: d.envelope(),
+            seating_nm: 0,
+            leads,
+            pin1: "1".into(),
+        },
+    };
+    let footprint = Footprint {
+        bridges: Vec::new(),
+        pads,
+        courtyard,
+        silk,
+        assembly: land::assembly(body),
+        keepouts: Vec::new(),
+    };
     let binding = if component_part {
         pkg_terminals
             .iter()

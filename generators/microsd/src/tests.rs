@@ -203,3 +203,45 @@ fn the_form_opens_to_a_few_primary_parameters() {
         );
     }
 }
+
+#[test]
+fn all_presets_emit_valid_external_microsd_panel_io_port() -> Result<(), String> {
+    let desc = description();
+    for p in desc.presets() {
+        let overrides: Vec<(String, ParamValue)> = p
+            .params
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let g = MicroSd::generate(&request(Scope::Component, &overrides))
+            .map_err(|e| format!("{}: {e:?}", p.key))?;
+        let terminals = g
+            .component
+            .as_ref()
+            .map(|c| c.terminals.as_slice())
+            .unwrap_or(&[]);
+        assert_eq!(g.package.ports.len(), 1, "{}", p.key);
+        ports::validate_ports(&g.package.ports, terminals)
+            .map_err(|e| format!("{}: {e:?}", p.key))?;
+        let port = &g.package.ports[0];
+        assert_eq!(port.name, "opening", "{}", p.key);
+        assert!(port.external, "{}", p.key);
+        assert_eq!(port.frame.mating_axis_ppm, ports::NEG_Y, "{}", p.key);
+        assert_eq!(port.frame.index_axis_ppm, ports::POS_X, "{}", p.key);
+        assert_eq!(port.keying, Keying::Polarized, "{}", p.key);
+        assert_eq!(port.contacts.len(), 8, "{}", p.key);
+        assert!(port.keepout.is_some(), "{}", p.key);
+        assert!(
+            matches!(
+                &port.interface,
+                v1::PortInterface::PanelIo {
+                    standard,
+                    gender: PortGender::Female,
+                } if standard == "microsd"
+            ),
+            "{}",
+            p.key
+        );
+    }
+    Ok(())
+}

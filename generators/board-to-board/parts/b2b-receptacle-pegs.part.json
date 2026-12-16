@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "b2b-receptacle-pegs",
+  "title": "Dual-row SMD mezzanine receptacle with alignment pins",
+  "summary": "Dual-row SMD female mezzanine receptacle with two tin alignment pins tapering from the insulator's bottom into the board on the centre line; otherwise as b2b-receptacle (adds peg_x, peg_diameter, peg_tip, peg_bottom).",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at a 2 × 4 receptacle of 2.54 mm); the board-to-board generator gives every value. Mating proportions follow Samtec's public SSM dual-row SMD socket strip series with alignment pins. No vendor CAD, image or EDA library data copied."
+}

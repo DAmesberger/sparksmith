@@ -49,7 +49,7 @@ fn golden_hashes_match_natively() -> Result<(), String> {
 #[test]
 fn presets_all_generate_with_a_lead_per_pad() -> Result<(), Vec<Problem>> {
     let description = description();
-    assert_eq!(description.presets().len(), 80);
+    assert_eq!(description.presets().len(), 90);
     for p in description.presets() {
         for scope in [Scope::Component, Scope::Package] {
             let g = BoardToBoard::generate(&request(scope, &preset(&p.key)))?;
@@ -189,6 +189,8 @@ fn the_part_file_hashes_are_the_bundles_files() -> Result<(), String> {
     for (stem, hash) in [
         ("b2b-dual-row", parts::B2B_DUAL_ROW),
         ("b2b-dual-row-pegs", parts::B2B_DUAL_ROW_PEGS),
+        ("b2b-receptacle", parts::B2B_RECEPTACLE),
+        ("b2b-receptacle-pegs", parts::B2B_RECEPTACLE_PEGS),
     ] {
         let path = format!("{}/parts/{stem}.solidcraft", env!("CARGO_MANIFEST_DIR"));
         let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -307,6 +309,9 @@ fn families() -> Vec<&'static str> {
         "b2b-tsm-5-01",
         "b2b-tsm-5-03-a",
         "b2b-tsm-5-03",
+        "b2b-clp-5-02",
+        "b2b-ssm-5-01",
+        "b2b-ssm-4-01-a",
     ]
 }
 
@@ -356,4 +361,98 @@ fn a_preset_needs_no_suggestion() {
         values.get("alignment"),
         Some(&ParamValue::Text("none".into()))
     );
+}
+
+#[test]
+fn all_b2b_presets_emit_valid_mezzanine_ports_and_male_female_mate_cleanly() -> Result<(), String> {
+    for p in description().presets() {
+        let g = BoardToBoard::generate(&request(Scope::Component, &preset(&p.key)))
+            .map_err(|e| format!("{}: {e:?}", p.key))?;
+        let terminals = g
+            .component
+            .as_ref()
+            .map(|c| c.terminals.as_slice())
+            .unwrap_or(&[]);
+        assert_eq!(g.package.ports.len(), 1, "{}", p.key);
+        ports::validate_ports(&g.package.ports, terminals)
+            .map_err(|e| format!("{}: {e:?}", p.key))?;
+        let port = &g.package.ports[0];
+        assert_eq!(port.name, "mating", "{}", p.key);
+        assert!(!port.external, "{}", p.key);
+        assert_eq!(port.frame.mating_axis_ppm, ports::POS_Z, "{}", p.key);
+        assert_eq!(port.frame.index_axis_ppm, ports::POS_X, "{}", p.key);
+        assert_eq!(port.contacts.len(), terminals.len(), "{}", p.key);
+        assert!(port.keepout.is_some(), "{}", p.key);
+    }
+
+    // 1.27 mm male FTSH-105-01 + female CLP-105-02 mate cleanly:
+    // stack_a (2.92 mm) + stack_b (4.06 mm) = 6.98 mm exact mated stack height!
+    let male = BoardToBoard::generate(&request(Scope::Component, &preset("b2b-ftsh-5-01")))
+        .map_err(|e| format!("{e:?}"))?;
+    let female = BoardToBoard::generate(&request(Scope::Component, &preset("b2b-clp-5-02")))
+        .map_err(|e| format!("{e:?}"))?;
+    let mp = &male.package.ports[0];
+    let fp = &female.package.ports[0];
+    assert_eq!(mp.keying, Keying::Symmetric180);
+    assert_eq!(fp.keying, Keying::Symmetric180);
+    match (&mp.interface, &fp.interface) {
+        (
+            v1::PortInterface::Mezzanine {
+                family: mf,
+                pitch_nm: mpitch,
+                positions: mpos,
+                rows: mrows,
+                gender: mg,
+                stack_height_contribution_nm: mstack,
+            },
+            v1::PortInterface::Mezzanine {
+                family: ff,
+                pitch_nm: fpitch,
+                positions: fpos,
+                rows: frows,
+                gender: fg,
+                stack_height_contribution_nm: fstack,
+            },
+        ) => {
+            assert_eq!(mf, "b2b-dual-1.27mm");
+            assert_eq!(mf, ff);
+            assert_eq!(mpitch, fpitch);
+            assert_eq!(*mpos, 10);
+            assert_eq!(mpos, fpos);
+            assert_eq!((*mrows, *frows), (2, 2));
+            assert_eq!((*mg, *fg), (PortGender::Male, PortGender::Female));
+            assert_eq!(*mstack, 2_920_000);
+            assert_eq!(*fstack, 4_060_000);
+            assert_eq!(mstack + fstack, 6_980_000);
+        }
+        other => return Err(format!("unexpected interfaces: {other:?}")),
+    }
+    // Female cavity depth accepts male post length.
+    assert!(fp.engagement_nm >= mp.engagement_nm);
+    // Male and female XY contact grids match exactly.
+    for (mc, fc) in mp.contacts.iter().zip(&fp.contacts) {
+        assert_eq!(mc.index, fc.index);
+        assert_eq!(mc.terminal, fc.terminal);
+        assert_eq!(mc.position_nm[0], fc.position_nm[0]);
+        assert_eq!(mc.position_nm[1], fc.position_nm[1]);
+        assert_eq!(mc.position_nm[2], 2_920_000);
+        assert_eq!(fc.position_nm[2], 4_060_000);
+    }
+
+    // Alignment pegs force Polarized keying (2.54 mm TSM-03-A + SSM-01-A).
+    let male_pegs = BoardToBoard::generate(&request(Scope::Component, &preset("b2b-tsm-4-03-a")))
+        .map_err(|e| format!("{e:?}"))?;
+    let female_pegs = BoardToBoard::generate(&request(Scope::Component, &preset("b2b-ssm-4-01-a")))
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(male_pegs.package.ports[0].keying, Keying::Polarized);
+    assert_eq!(female_pegs.package.ports[0].keying, Keying::Polarized);
+    assert!(matches!(
+        &female_pegs.model,
+        Some(v1::Model::PartFile { asset, .. }) if asset == parts::B2B_RECEPTACLE_PEGS
+    ));
+    assert!(matches!(
+        &female.model,
+        Some(v1::Model::PartFile { asset, .. }) if asset == parts::B2B_RECEPTACLE
+    ));
+    Ok(())
 }

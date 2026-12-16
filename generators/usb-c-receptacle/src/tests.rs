@@ -177,3 +177,58 @@ fn the_form_opens_to_a_few_primary_parameters() {
         );
     }
 }
+
+#[test]
+fn all_presets_emit_valid_external_usb_c_panel_io_port() -> Result<(), String> {
+    let d = description();
+    for preset in d.presets() {
+        let mut params = v1::Params::new();
+        for p in d.params() {
+            params.insert(p.key.clone(), p.default.clone());
+        }
+        params.extend(preset.params.clone());
+        let g = UsbCReceptacle::generate(&Request {
+            abi: v1::ABI,
+            scope: Scope::Component,
+            params,
+        })
+        .map_err(|e| format!("{}: {e:?}", preset.key))?;
+        let terminals = g
+            .component
+            .as_ref()
+            .map(|c| c.terminals.as_slice())
+            .unwrap_or(&[]);
+        assert_eq!(g.package.ports.len(), 1, "{}", preset.key);
+        ports::validate_ports(&g.package.ports, terminals)
+            .map_err(|e| format!("{}: {e:?}", preset.key))?;
+        let port = &g.package.ports[0];
+        assert_eq!(port.name, "opening", "{}", preset.key);
+        assert!(port.external, "{}", preset.key);
+        assert_eq!(port.frame.mating_axis_ppm, ports::NEG_Y, "{}", preset.key);
+        assert_eq!(port.frame.index_axis_ppm, ports::POS_X, "{}", preset.key);
+        assert_eq!(port.keying, Keying::Symmetric180, "{}", preset.key);
+        assert!(port.keepout.is_some(), "{}", preset.key);
+        assert!(
+            matches!(
+                &port.interface,
+                v1::PortInterface::PanelIo {
+                    standard,
+                    gender: PortGender::Female,
+                } if standard == "usb-c"
+            ),
+            "{}",
+            preset.key
+        );
+        // Every contact terminal must also exist in package.terminals.
+        assert!(!port.contacts.is_empty(), "{}", preset.key);
+        for c in &port.contacts {
+            assert!(
+                g.package.terminals.contains(&c.terminal),
+                "{}: contact {} missing from package terminals",
+                preset.key,
+                c.terminal
+            );
+        }
+    }
+    Ok(())
+}

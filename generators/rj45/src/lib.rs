@@ -17,18 +17,19 @@ use alloc::vec::Vec;
 use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
+use sparksmith_generator_sdk::ports::{self, PanelIoSpec};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
 use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
-    Footprint, Generation, Grammar, Hole, HoleShape, Lead, Opening, Package, PackageGeometry, Pad,
-    PadShape, Param, ParamType, ParamValue, PartOffer, Preset, Primitive, Problem, Request, Rule,
-    Scope, Side, Symbol, SymbolPin, Terminal,
+    Footprint, Generation, Grammar, Hole, HoleShape, Keying, Lead, MatingPort, Opening, Package,
+    PackageGeometry, Pad, PadShape, Param, ParamType, ParamValue, PartOffer, PortGender, Preset,
+    Primitive, Problem, Request, Rule, Scope, Side, Symbol, SymbolPin, Terminal,
 };
 use sparksmith_generator_sdk::{Generator, export_generator};
 
 const PRESETS: &str = include_str!("../presets.json");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const PIN_ONE_DOT_RADIUS_NM: i64 = 250_000;
 const SHIELD_POST_WX_NM: i64 = 350_000;
 const SHIELD_POST_WY_NM: i64 = 1_200_000;
@@ -634,6 +635,33 @@ fn model(d: &Dims) -> v1::Model {
     }
 }
 
+/// First-class external panel I/O mating port at the front 8P8C modular opening.
+fn opening_port(d: &Dims) -> MatingPort {
+    let front_y = -half(d.body_d);
+    let z_bottom = 1_500_000;
+    let z_top = 11_700_000.min(d.body_h - 300_000);
+    let origin_z = half(z_bottom + z_top);
+    let aperture_h = (z_top - z_bottom).max(6_800_000);
+    let engagement_nm = 11_200_000.min((d.body_d - 1_000_000).max(4_000_000));
+    let contact_y = front_y + 5_800_000;
+    let contacts = (1..=8)
+        .map(|k| {
+            let index = u32::try_from(k).unwrap_or(u32::MAX);
+            ports::contact(index, k.to_string(), [d.pin_x(k), contact_y, 3_500_000])
+        })
+        .collect();
+    ports::panel_io(PanelIoSpec {
+        name: "opening".into(),
+        frame: ports::frame([0, front_y, origin_z], ports::NEG_Y, ports::POS_X),
+        standard: "rj45".into(),
+        gender: PortGender::Female,
+        keying: Keying::Polarized,
+        engagement_nm,
+        keepout: Some(ports::keepout([11_800_000, aperture_h], 300_000, 20 * MM)),
+        contacts,
+    })
+}
+
 fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let description = description_with(Vec::new());
     let args = checked(&description, &request.params)?;
@@ -695,24 +723,6 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         });
     }
 
-    let package = Package {
-        ports: Vec::new(),
-        terminals: pkg_terminals.clone(),
-        geometry: PackageGeometry {
-            envelope_nm: d.envelope(),
-            seating_nm: 0,
-            leads,
-            pin1: "1".into(),
-        },
-    };
-    let footprint = Footprint {
-        bridges: Vec::new(),
-        pads,
-        courtyard,
-        silk,
-        assembly: land::assembly(body),
-        keepouts: Vec::new(),
-    };
     let component_part = request.scope == Scope::Component;
     let mut comp_terminals: Vec<Terminal> = (1..=8)
         .map(|k| Terminal {
@@ -746,6 +756,27 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
             unconnected: None,
         });
     }
+
+    let mating_ports = vec![opening_port(&d)];
+    ports::validate_ports(&mating_ports, &comp_terminals)?;
+    let package = Package {
+        ports: mating_ports,
+        terminals: pkg_terminals.clone(),
+        geometry: PackageGeometry {
+            envelope_nm: d.envelope(),
+            seating_nm: 0,
+            leads,
+            pin1: "1".into(),
+        },
+    };
+    let footprint = Footprint {
+        bridges: Vec::new(),
+        pads,
+        courtyard,
+        silk,
+        assembly: land::assembly(body),
+        keepouts: Vec::new(),
+    };
     let binding = if component_part {
         pkg_terminals
             .iter()

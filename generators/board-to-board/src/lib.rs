@@ -26,13 +26,14 @@ use alloc::vec::Vec;
 use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, LEFT, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
+use sparksmith_generator_sdk::ports::{self, MezzanineSpec};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
 use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
-    Footprint, Generation, Grammar, Graphic, Hole, HoleShape, Lead, Opening, Package,
-    PackageGeometry, Pad, PadShape, Param, ParamType, ParamValue, PartOffer, Preset, Primitive,
-    Problem, Request, Rule, Scope, Side, Symbol, SymbolPin, Terminal,
+    Footprint, Generation, Grammar, Graphic, Hole, HoleShape, Keying, Lead, MatingPort, Opening,
+    Package, PackageGeometry, Pad, PadShape, Param, ParamType, ParamValue, PartOffer, PortGender,
+    Preset, Primitive, Problem, Request, Rule, Scope, Side, Symbol, SymbolPin, Terminal,
 };
 use sparksmith_generator_sdk::{Generator, export_generator};
 
@@ -42,7 +43,8 @@ const PRESETS: &str = include_str!("../presets.json");
 /// The generator's version (`Description::version`).
 /// 5: the SDK's pin table (`pin_table`) and part numbers
 /// (`part_numbers`).
-const VERSION: u32 = 6;
+/// 7: female mezzanine receptacle style/presets + first-class `MatingPort`.
+const VERSION: u32 = 7;
 
 /// Most positions per row.
 const MAX_POSITIONS: i64 = 50;
@@ -100,6 +102,20 @@ fn description() -> Description {
 fn description_with(presets: Vec<Preset>) -> Description {
     let params = vec![
         land::mask_expansion_param(include!("../../standalone-mask-expansion-nm.json")),
+        Param {
+            key: "gender".into(),
+            label: "Gender".into(),
+            help: Some("Male plug (terminal strip) or female receptacle (socket strip).".into()),
+            ty: ParamType::Enum {
+                choices: vec![
+                    choice("male", "Male plug (terminal strip)"),
+                    choice("female", "Female receptacle (socket strip)"),
+                ],
+            },
+            default: ParamValue::Text("male".into()),
+            group: Some("pins".into()),
+            ..Param::BLANK
+        },
         Param {
             key: "positions".into(),
             label: "Positions per row".into(),
@@ -199,7 +215,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             3_050_000,
             "pins",
         )
-        .advanced(),
+        .advanced()
+        .visible_when_is("gender", &["male"]),
         length(
             "tail_span",
             "Tails' span, tip to tip",
@@ -338,8 +355,26 @@ fn description_with(presets: Vec<Preset>) -> Description {
     }
 }
 
+/// Mechanical gender of a dual-row board-to-board connector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gender {
+    Male,
+    Female,
+}
+
+impl Gender {
+    fn of(key: &str) -> Option<Self> {
+        match key {
+            "male" | "plug" => Some(Self::Male),
+            "female" | "receptacle" => Some(Self::Female),
+            _ => None,
+        }
+    }
+}
+
 /// A strip's values, checked.
 struct Dims {
+    gender: Gender,
     positions: i64,
     pitch: i64,
     row_pitch: i64,
@@ -381,9 +416,36 @@ impl Dims {
     fn post_top(&self) -> i64 {
         self.body_top() + self.post_height
     }
-    /// Where a post (gold) meets its tail (tin), inside the insulator.
+    /// Where a post (male) or contact cavity (female) meets its tail inside
+    /// the insulator.
     fn z_split(&self) -> i64 {
-        self.standoff + half(self.body_height)
+        match self.gender {
+            Gender::Male => self.standoff + half(self.body_height),
+            Gender::Female => {
+                (self.standoff + 2 * self.post_side).min(self.standoff + half(self.body_height))
+            }
+        }
+    }
+    /// Square contact cavity side inside a female receptacle.
+    fn receptacle_cavity(&self) -> i64 {
+        (self.post_side * 15 / 10)
+            .min(self.pitch * 65 / 100)
+            .min(self.row_pitch * 65 / 100)
+            .max(self.post_side + 20 * UM)
+    }
+    /// Gold contact leaf thickness inside a female receptacle cavity.
+    fn receptacle_leaf(&self) -> i64 {
+        (self.receptacle_cavity() / 6)
+            .min(self.body_height / 8)
+            .max(20 * UM)
+    }
+    /// Canonical mezzanine interface family shared by mating plugs and receptacles.
+    fn family(&self) -> String {
+        if self.pitch == self.row_pitch {
+            format!("b2b-dual-{}mm", mm(self.pitch))
+        } else {
+            format!("b2b-dual-{}x{}mm", mm(self.pitch), mm(self.row_pitch))
+        }
     }
     fn tail_tip(&self) -> i64 {
         half(self.tail_span)
@@ -455,7 +517,16 @@ fn mm(nm: i64) -> String {
 fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
     let one = |p: Problem| vec![p];
     let int = |k: &str| args.int(k).map_err(one);
+    let gender_str = args.text("gender").map_err(one)?;
+    let gender = Gender::of(gender_str).ok_or_else(|| {
+        one(problem(
+            "param.out_of_range",
+            "gender",
+            format!("Unknown board-to-board gender \"{gender_str}\"."),
+        ))
+    })?;
     let d = Dims {
+        gender,
         positions: int("positions")?,
         pitch: int("pitch")?,
         row_pitch: int("row_pitch")?,
@@ -662,7 +733,12 @@ fn model(d: &Dims) -> v1::Model {
     set("standoff", d.standoff);
     set("body_top", d.body_top());
     set("post_side", d.post_side);
-    set("post_top", d.post_top());
+    if d.gender == Gender::Male {
+        set("post_top", d.post_top());
+    } else {
+        set("cavity", d.receptacle_cavity());
+        set("leaf_t", d.receptacle_leaf());
+    }
     set("z_split", d.z_split());
     set("tail_tip", d.tail_tip());
     set("bend_r", d.bend_r());
@@ -677,15 +753,66 @@ fn model(d: &Dims) -> v1::Model {
         set("peg_tip", d.peg_tip);
         set("peg_bottom", d.standoff - d.peg_length);
     }
+    let asset = match (d.gender, d.pegs) {
+        (Gender::Male, false) => parts::B2B_DUAL_ROW,
+        (Gender::Male, true) => parts::B2B_DUAL_ROW_PEGS,
+        (Gender::Female, false) => parts::B2B_RECEPTACLE,
+        (Gender::Female, true) => parts::B2B_RECEPTACLE_PEGS,
+    };
     v1::Model::PartFile {
-        asset: if d.pegs {
-            parts::B2B_DUAL_ROW_PEGS
-        } else {
-            parts::B2B_DUAL_ROW
-        }
-        .into(),
+        asset: asset.into(),
         values,
     }
+}
+
+/// First-class mezzanine mating port on the connector's top mating plane.
+///
+/// `stack_height_contribution_nm = body_top()` on both plug and receptacle so
+/// `stack_a + stack_b` equals the exact mated board-to-board stack height.
+fn mating_port(d: &Dims) -> MatingPort {
+    let origin_z = d.body_top();
+    let (gender, engagement_nm, reach_nm) = match d.gender {
+        Gender::Male => (PortGender::Male, d.post_height, d.post_height),
+        Gender::Female => {
+            let cavity_depth = (d.body_top() - d.z_split()).max(0);
+            (PortGender::Female, cavity_depth, d.body_height)
+        }
+    };
+    let contacts = (0..d.pins())
+        .map(|k| {
+            let (column, row) = (k / 2, k % 2);
+            let x = centred(column, d.positions, d.pitch);
+            let y = if row == 0 {
+                -half(d.row_pitch)
+            } else {
+                half(d.row_pitch)
+            };
+            let index = u32::try_from(k + 1).unwrap_or(u32::MAX);
+            ports::contact(index, (k + 1).to_string(), [x, y, origin_z])
+        })
+        .collect();
+    ports::mezzanine(MezzanineSpec {
+        name: "mating".into(),
+        frame: ports::frame([0, 0, origin_z], ports::POS_Z, ports::POS_X),
+        family: d.family(),
+        pitch_nm: d.pitch,
+        positions: u32::try_from(d.pins()).unwrap_or(4),
+        rows: 2,
+        gender,
+        stack_height_contribution_nm: origin_z,
+        keying: if d.pegs {
+            Keying::Polarized
+        } else {
+            Keying::Symmetric180
+        },
+        engagement_nm,
+        keepout: Some(ports::keepout(
+            [d.body_length(), d.body_width],
+            d.corner_round(),
+            reach_nm.max(1),
+        )),
+        contacts,
+    })
 }
 
 fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
@@ -733,11 +860,27 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
             contact: [p.at[0], p.at[1].signum() * contact_y, 0],
         })
         .collect();
+    let terminals: Vec<Terminal> = (1..=d.pins())
+        .map(|k| Terminal {
+            key: k.to_string(),
+            name: k.to_string(),
+            direction: Direction::Passive,
+            alternates: Vec::new(),
+            drive: None,
+            unconnected: None,
+        })
+        .collect();
+    let mating_ports = vec![mating_port(&d)];
+    ports::validate_ports(&mating_ports, &terminals)?;
+    let z_top = match d.gender {
+        Gender::Male => d.post_top(),
+        Gender::Female => d.body_top(),
+    };
     let package = Package {
-        ports: Vec::new(),
+        ports: mating_ports,
         terminals: keys.clone(),
         geometry: PackageGeometry {
-            envelope_nm: [d.body_length(), d.body_width.max(d.tail_span), d.post_top()],
+            envelope_nm: [d.body_length(), d.body_width.max(d.tail_span), z_top],
             seating_nm: 0,
             leads,
             pin1: "1".into(),
@@ -752,22 +895,16 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         keepouts: Vec::new(),
     };
     let component_part = request.scope == Scope::Component;
+    let kind = match d.gender {
+        Gender::Male => "Board-to-board strip",
+        Gender::Female => "Board-to-board receptacle",
+    };
     let name = format!(
-        "Board-to-board strip 2×{} {} mm{}",
+        "{kind} 2×{} {} mm{}",
         d.positions,
         mm(d.pitch),
         if d.pegs { " with alignment pins" } else { "" }
     );
-    let terminals: Vec<Terminal> = (1..=d.pins())
-        .map(|k| Terminal {
-            key: k.to_string(),
-            name: k.to_string(),
-            direction: Direction::Passive,
-            alternates: Vec::new(),
-            drive: None,
-            unconnected: None,
-        })
-        .collect();
     let mut notes = vec![
         "Lands are the land parameters as given: the maker's recommended layout only where they were taken from it. The insulator's grooves and pockets are drawn to typical proportions."
             .into(),
@@ -888,7 +1025,16 @@ fn derive_params(params: &v1::Params) -> v1::Params {
     if let Some(mut tail) = int("tail_span") {
         let foot = half(tail) - half(rp);
         let standoff = int("standoff").unwrap_or(0);
-        let drop = standoff.saturating_add(half(int("body_height").unwrap_or(0))) - half(post);
+        let body_h = int("body_height").unwrap_or(0);
+        let female = ux::text(params, "gender") == Some("female");
+        let z_split = if female {
+            standoff
+                .saturating_add(post.saturating_mul(2))
+                .min(standoff.saturating_add(half(body_h)))
+        } else {
+            standoff.saturating_add(half(body_h))
+        };
+        let drop = z_split - half(post);
         let bend = post.min(foot * 2 / 5).min(drop * 2 / 5);
         if foot < post.saturating_mul(2) || bend.saturating_mul(5) < post.saturating_mul(3) {
             let foot = FTSH_FOOT_NM.max(post.saturating_mul(2));

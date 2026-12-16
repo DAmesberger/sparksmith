@@ -2,29 +2,39 @@
  "cases": [
   {
    "name": "FTSH 2x5 1.27 mm (FTSH-105-01-S-DV), component",
-   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "positions": 5, "pitch": 1270000, "row_pitch": 1270000, "alignment": "none", "body_trim": 0, "body_width": 3430000, "body_height": 2510000, "standoff": 410000, "post_side": 410000, "post_height": 3050000, "tail_span": 5800000, "land_width": 740000, "land_length": 2790000, "land_span": 6860000, "peg_diameter": 1600000, "peg_tip": 1210000, "peg_length": 2540000, "peg_inset": 635000}},
-   "result": "0b09022ee33f23b37f3848973007be616cece0068d00192de9ec003d6c392469"
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "gender": "male", "positions": 5, "pitch": 1270000, "row_pitch": 1270000, "alignment": "none", "body_trim": 0, "body_width": 3430000, "body_height": 2510000, "standoff": 410000, "post_side": 410000, "post_height": 3050000, "tail_span": 5800000, "land_width": 740000, "land_length": 2790000, "land_span": 6860000, "peg_diameter": 1600000, "peg_tip": 1210000, "peg_length": 2540000, "peg_inset": 635000}},
+   "result": "3b305d928b7524ff11cf634a655ee7fa1a23b704b788cc7f80d68bc886b1a49a"
   },
   {
    "name": "FTSH 2x13 1.27 mm, package",
-   "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "positions": 13, "pitch": 1270000, "row_pitch": 1270000, "alignment": "none", "body_trim": 0, "body_width": 3430000, "body_height": 2510000, "standoff": 410000, "post_side": 410000, "post_height": 3050000, "tail_span": 5800000, "land_width": 740000, "land_length": 2790000, "land_span": 6860000, "peg_diameter": 1600000, "peg_tip": 1210000, "peg_length": 2540000, "peg_inset": 635000}},
-   "result": "be3b1440cd158375ef6876d2e8dead0493acc5dc2acb1a19c17908f0edd05520"
+   "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "gender": "male", "positions": 13, "pitch": 1270000, "row_pitch": 1270000, "alignment": "none", "body_trim": 0, "body_width": 3430000, "body_height": 2510000, "standoff": 410000, "post_side": 410000, "post_height": 3050000, "tail_span": 5800000, "land_width": 740000, "land_length": 2790000, "land_span": 6860000, "peg_diameter": 1600000, "peg_tip": 1210000, "peg_length": 2540000, "peg_inset": 635000}},
+   "result": "dced1d6eff4519a14943a0ec88f806d95b4f0f443cbdaa5c7345ad0850c2d35d"
   },
   {
    "name": "TSM 2x4 -03 with alignment pins (TSM-104-03-L-DV-A), component",
-   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "positions": 4, "pitch": 2540000, "row_pitch": 2540000, "alignment": "pins", "body_trim": 0, "body_width": 5080000, "body_height": 2540000, "standoff": 1270000, "post_side": 640000, "post_height": 10670000, "tail_span": 7440000, "land_width": 1020000, "land_length": 2790000, "land_span": 7690000, "peg_diameter": 1600000, "peg_tip": 1210000, "peg_length": 2540000, "peg_inset": 1270000}},
-   "result": "0f04db83254ebbd301d3cea457bfa5421f35231c53cef788a608deb310847438"
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "gender": "male", "positions": 4, "pitch": 2540000, "row_pitch": 2540000, "alignment": "pins", "body_trim": 0, "body_width": 5080000, "body_height": 2540000, "standoff": 1270000, "post_side": 640000, "post_height": 10670000, "tail_span": 7440000, "land_width": 1020000, "land_length": 2790000, "land_span": 7690000, "peg_diameter": 1600000, "peg_tip": 1210000, "peg_length": 2540000, "peg_inset": 1270000}},
+   "result": "fa8c992726be9070cc0966d708d016a3e19df6c41a9e8343d4d87d860919b899"
   },
   {
    "name": "TSM 2x8 -03 with alignment pins (TSM-108-03-L-DV-A), package",
-   "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "positions": 8, "pitch": 2540000, "row_pitch": 2540000, "alignment": "pins", "body_trim": 0, "body_width": 5080000, "body_height": 2540000, "standoff": 1270000, "post_side": 640000, "post_height": 10670000, "tail_span": 7440000, "land_width": 1020000, "land_length": 2790000, "land_span": 7690000, "peg_diameter": 1600000, "peg_tip": 1210000, "peg_length": 2540000, "peg_inset": 1270000}},
-   "result": "daee5e1af597fc8e32ee63bb5402bd87630501d516474cd9bb901c9f587b1b8c"
+   "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "gender": "male", "positions": 8, "pitch": 2540000, "row_pitch": 2540000, "alignment": "pins", "body_trim": 0, "body_width": 5080000, "body_height": 2540000, "standoff": 1270000, "post_side": 640000, "post_height": 10670000, "tail_span": 7440000, "land_width": 1020000, "land_length": 2790000, "land_span": 7690000, "peg_diameter": 1600000, "peg_tip": 1210000, "peg_length": 2540000, "peg_inset": 1270000}},
+   "result": "111c2850148753b0acae445fd3cde0b60220f35b269d776a102078f66cfac159"
   },
   {
    "name": "TSM 2x20 -01 (two-digit pins), component",
-   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "positions": 20, "pitch": 2540000, "row_pitch": 2540000, "alignment": "none", "body_trim": 0, "body_width": 5080000, "body_height": 2540000, "standoff": 1270000, "post_side": 640000, "post_height": 5840000, "tail_span": 7700000, "land_width": 1020000, "land_length": 2790000, "land_span": 7950000, "peg_diameter": 1600000, "peg_tip": 1210000, "peg_length": 2540000, "peg_inset": 1270000}},
-   "result": "5247e1476fee3998b796fd95fd85f744947a77acd01f70141ee0ce8d4dd4dca2"
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "gender": "male", "positions": 20, "pitch": 2540000, "row_pitch": 2540000, "alignment": "none", "body_trim": 0, "body_width": 5080000, "body_height": 2540000, "standoff": 1270000, "post_side": 640000, "post_height": 5840000, "tail_span": 7700000, "land_width": 1020000, "land_length": 2790000, "land_span": 7950000, "peg_diameter": 1600000, "peg_tip": 1210000, "peg_length": 2540000, "peg_inset": 1270000}},
+   "result": "942ba547e13980eaf738aa330a159c3a776853f1ffecad56b1ca350afa144eed"
+  },
+  {
+   "name": "CLP 2x5 1.27 mm female receptacle (CLP-105-02-L-D), component",
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "gender": "female", "positions": 5, "pitch": 1270000, "row_pitch": 1270000, "alignment": "none", "body_trim": 0, "body_width": 3430000, "body_height": 3960000, "standoff": 100000, "post_side": 410000, "post_height": 3050000, "tail_span": 5800000, "land_width": 740000, "land_length": 2790000, "land_span": 6860000, "peg_diameter": 1600000, "peg_tip": 1210000, "peg_length": 2540000, "peg_inset": 635000}},
+   "result": "3fded9613d97faf3b63bf1e9dd7f7621e6d26debb515fc3a96bbe1962ddcaef5"
+  },
+  {
+   "name": "SSM 2x4 2.54 mm female receptacle with alignment pins (SSM-104-L-DV-A), package",
+   "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "gender": "female", "positions": 4, "pitch": 2540000, "row_pitch": 2540000, "alignment": "pins", "body_trim": 0, "body_width": 5080000, "body_height": 8510000, "standoff": 250000, "post_side": 640000, "post_height": 5840000, "tail_span": 7700000, "land_width": 1020000, "land_length": 2790000, "land_span": 7950000, "peg_diameter": 1600000, "peg_tip": 1210000, "peg_length": 2540000, "peg_inset": 1270000}},
+   "result": "6e0e3c327302b0c690779a819c588ea641a288ec48b9b61d53ff55c4e11be8b2"
   }
  ],
- "outputs": "d6dc33c67bdf3c513999e4830f1088b72d959180b1e763c9b47f655a90b721a2"
+ "outputs": "e35f66e8d56ec709bdc35592da5ca783bb35cc1c145b70f6d1400f83c104a53b"
 }

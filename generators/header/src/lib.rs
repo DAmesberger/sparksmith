@@ -29,13 +29,14 @@ use alloc::vec::Vec;
 use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{self, Drawing, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
+use sparksmith_generator_sdk::ports::{self, PinHeaderSpec};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
 use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
-    Footprint, Generation, Grammar, Graphic, Hole, HoleShape, Lead, Opening, Package,
-    PackageGeometry, Pad, PadShape, Param, ParamType, ParamValue, PartOffer, Preset, Primitive,
-    Problem, Request, Rule, Scope, Side, Symbol, SymbolPin, Terminal,
+    Footprint, Generation, Grammar, Graphic, Hole, HoleShape, Keying, Lead, MatingPort, Opening,
+    Package, PackageGeometry, Pad, PadShape, Param, ParamType, ParamValue, PartOffer, PortGender,
+    Preset, Primitive, Problem, Request, Rule, Scope, Side, Symbol, SymbolPin, Terminal,
 };
 use sparksmith_generator_sdk::{Generator, export_generator};
 
@@ -45,7 +46,8 @@ const PRESETS: &str = include_str!("../presets.json");
 /// The generator's version (`Description::version`).
 /// 5: the SDK's pin table (`pin_table`) and part numbers
 /// (`part_numbers`).
-const VERSION: u32 = 6;
+/// 7: first-class `MatingPort` on all styles.
+const VERSION: u32 = 7;
 
 /// Most rows and pins per row.
 const MAX_ROWS: i64 = 4;
@@ -1098,6 +1100,77 @@ fn socket_model(d: &Dims) -> v1::Model {
     }
 }
 
+/// First-class mating port for the header or socket.
+///
+/// Frame convention:
+/// - `Style::Pin`: mating plane at insulator top `z = body_height`, `+Z` outward.
+/// - `Style::Socket`: mating plane at socket top `z = body_height`, `+Z` outward.
+/// - `Style::SocketSmdBottom`: bottom-entry mating plane at board seating `z = 0`, `-Z` outward.
+///
+/// Every electrical pin `(row, col)` gets a contact on the mating plane bound to its
+/// 1-based terminal key (`1..=rows*columns`), so male/female contacts align cleanly at
+/// distance 0 when their mating planes seat flush.
+fn mating_port(d: &Dims) -> MatingPort {
+    let (gender, origin_z, mating_axis_ppm, post_length_nm, engagement_nm, keepout_reach_nm) =
+        match d.style {
+            Style::Pin => (
+                PortGender::Male,
+                d.body_height,
+                ports::POS_Z,
+                Some(d.pin_above),
+                d.pin_above,
+                d.pin_above,
+            ),
+            Style::Socket => {
+                let cavity_depth = (d.body_height - floor(d)).max(0);
+                (
+                    PortGender::Female,
+                    d.body_height,
+                    ports::POS_Z,
+                    None,
+                    cavity_depth,
+                    d.body_height,
+                )
+            }
+            Style::SocketSmdBottom => {
+                let cavity_depth = (d.body_height - d.standoff).max(0);
+                (
+                    PortGender::Female,
+                    0,
+                    ports::NEG_Z,
+                    None,
+                    cavity_depth,
+                    d.body_height,
+                )
+            }
+        };
+
+    let contacts = (0..d.pins())
+        .map(|k| {
+            let [x, y] = d.at(k);
+            let index = u32::try_from(k + 1).unwrap_or(u32::MAX);
+            ports::contact(index, (k + 1).to_string(), [x, y, origin_z])
+        })
+        .collect();
+
+    let aperture = [d.columns * d.pitch, d.rows * d.row_pitch];
+    ports::pin_header(PinHeaderSpec {
+        name: "mating".into(),
+        frame: ports::frame([0, 0, origin_z], mating_axis_ppm, ports::POS_X),
+        pitch_nm: d.pitch,
+        row_pitch_nm: (d.rows > 1).then_some(d.row_pitch),
+        rows: u32::try_from(d.rows).unwrap_or(1),
+        columns: u32::try_from(d.columns).unwrap_or(1),
+        gender,
+        shrouded: false,
+        post_length_nm,
+        keying: Keying::Symmetric180,
+        engagement_nm,
+        keepout: Some(ports::keepout(aperture, 0, keepout_reach_nm.max(1))),
+        contacts,
+    })
+}
+
 fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let description = description_with(Vec::new());
     let args = checked(&description, &request.params)?;
@@ -1131,8 +1204,21 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         });
     }
     let keys: Vec<String> = (1..=d.pins()).map(|k| k.to_string()).collect();
+    let terminals: Vec<Terminal> = keys
+        .iter()
+        .map(|key| Terminal {
+            key: key.clone(),
+            name: key.clone(),
+            direction: Direction::Passive,
+            alternates: Vec::new(),
+            drive: None,
+            unconnected: None,
+        })
+        .collect();
+    let mating_ports = vec![mating_port(&d)];
+    ports::validate_ports(&mating_ports, &terminals)?;
     let package = Package {
-        ports: Vec::new(),
+        ports: mating_ports,
         terminals: keys.clone(),
         geometry: PackageGeometry {
             // Posts below the seating plane are not part of the envelope;
@@ -1184,17 +1270,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         component: component_part.then(|| Component {
             ties: Default::default(),
             assembly: Default::default(),
-            terminals: keys
-                .iter()
-                .map(|key| Terminal {
-                    key: key.clone(),
-                    name: key.clone(),
-                    direction: Direction::Passive,
-                    alternates: Vec::new(),
-                    drive: None,
-                    unconnected: None,
-                })
-                .collect(),
+            terminals,
             prefix: "J".into(),
             name,
             fields: Vec::new(),

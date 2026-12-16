@@ -7,7 +7,12 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 /// The part files, by file stem; each becomes `<STEM>` in upper case.
-const PARTS: [&str; 2] = ["b2b-dual-row", "b2b-dual-row-pegs"];
+const PARTS: [&str; 4] = [
+    "b2b-dual-row",
+    "b2b-dual-row-pegs",
+    "b2b-receptacle",
+    "b2b-receptacle-pegs",
+];
 
 fn main() -> Result<(), Box<dyn Error>> {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?).join("parts");

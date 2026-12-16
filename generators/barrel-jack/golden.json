@@ -3,18 +3,18 @@
   {
    "name": "barrel-jack PJ-102AH, component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "style": "tht_3pin", "body_width": 9000000, "body_depth": 14400000, "body_height": 11000000, "bezel_depth": 3500000, "bore_diameter": 6500000, "bore_z": 6500000, "bore_depth": 9500000, "pin_diameter": 2000000, "tail_length": 3500000, "p1_x": 0, "p1_y": 6500000, "p1_pad_w": 2600000, "p1_pad_l": 2000000, "p1_slot_w": 1600000, "p1_slot_l": 1000000, "p2_x": 0, "p2_y": 500000, "p2_pad_w": 2600000, "p2_pad_l": 2000000, "p2_slot_w": 1600000, "p2_slot_l": 1000000, "p3_x": 4700000, "p3_y": 3500000, "p3_pad_w": 2000000, "p3_pad_l": 4000000, "p3_slot_w": 1000000, "p3_slot_l": 3000000, "shield_x": 4500000, "shield_y": -1500000, "shield_pad_w": 2000000, "shield_pad_l": 3500000, "shield_slot_w": 1000000, "shield_slot_l": 2500000, "peg_y1": -3500000, "peg_y2": 4800000, "peg_hole": 1600000}},
-   "result": "5f09b975ba3be3d1afc671c1e6d031e406a7ef699ec348d6bad4b8a877916806"
+   "result": "e960fda72f6c9c5f0bbe7f643db2f3c851a1ffede2a189ac4b594ea91bed1fca"
   },
   {
    "name": "barrel-jack PJ-063AH shielded, component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "style": "tht_shielded", "body_width": 10000000, "body_depth": 13000000, "body_height": 9000000, "bezel_depth": 2000000, "bore_diameter": 6500000, "bore_z": 5000000, "bore_depth": 8300000, "pin_diameter": 2000000, "tail_length": 3000000, "p1_x": 0, "p1_y": 6000000, "p1_pad_w": 4000000, "p1_pad_l": 2000000, "p1_slot_w": 3000000, "p1_slot_l": 1000000, "p2_x": 0, "p2_y": -500000, "p2_pad_w": 3300000, "p2_pad_l": 2000000, "p2_slot_w": 2300000, "p2_slot_l": 1000000, "p3_x": 4700000, "p3_y": 3500000, "p3_pad_w": 2000000, "p3_pad_l": 4000000, "p3_slot_w": 1000000, "p3_slot_l": 3000000, "shield_x": 4500000, "shield_y": -1500000, "shield_pad_w": 2000000, "shield_pad_l": 3500000, "shield_slot_w": 1000000, "shield_slot_l": 2500000, "peg_y1": -3500000, "peg_y2": 4800000, "peg_hole": 1600000}},
-   "result": "1e5dce3322383f00b7121ac684e24ad4d85b25e37372a414d4a95c804926c86f"
+   "result": "a44ee076dc6675c66677ab042cb3cbacd88498ee55e688a0619316352c0142ad"
   },
   {
    "name": "barrel-jack SMD 3-pin, package",
    "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "style": "smd_3pin", "body_width": 9000000, "body_depth": 14400000, "body_height": 11000000, "bezel_depth": 3500000, "bore_diameter": 6500000, "bore_z": 6500000, "bore_depth": 9500000, "pin_diameter": 2000000, "tail_length": 3500000, "p1_x": 0, "p1_y": 7800000, "p1_pad_w": 2600000, "p1_pad_l": 2600000, "p1_slot_w": 1600000, "p1_slot_l": 1000000, "p2_x": -5200000, "p2_y": 1200000, "p2_pad_w": 2600000, "p2_pad_l": 3000000, "p2_slot_w": 1600000, "p2_slot_l": 1000000, "p3_x": 5200000, "p3_y": 3600000, "p3_pad_w": 2600000, "p3_pad_l": 3000000, "p3_slot_w": 1000000, "p3_slot_l": 3000000, "shield_x": 4500000, "shield_y": -1500000, "shield_pad_w": 2000000, "shield_pad_l": 3500000, "shield_slot_w": 1000000, "shield_slot_l": 2500000, "peg_y1": -2200000, "peg_y2": 4800000, "peg_hole": 1600000}},
-   "result": "5a205af0d908b08dd7133854c8bb10e6635aab99f401e6a538f00a8dd3bd2cac"
+   "result": "090c22ee3e11d5bc019a75ce432708889bc354ddfc55351dbafd296468a08ad6"
   }
  ],
- "outputs": "9e528df068bb31b0fe34e6be46dc84d4807aa433d32032851f5441c2079dc211"
+ "outputs": "924811c61dab02be4cc8d66384d9acc4b56004aee49f2993627ff95c957ac413"
 }
