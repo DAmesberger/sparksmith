@@ -47,18 +47,29 @@ fn golden_hashes_match_natively() -> Result<(), String> {
 }
 
 #[test]
-fn presets_all_generate_with_a_lead_per_pad() -> Result<(), Vec<Problem>> {
+fn presets_all_generate_with_a_lead_per_signal_pad() -> Result<(), Vec<Problem>> {
     let description = description();
     assert_eq!(description.presets().len(), 57);
     for p in description.presets() {
         for scope in [Scope::Component, Scope::Package] {
             let g = WireToBoard::generate(&request(scope, &preset(&p.key)))?;
-            assert_eq!(
-                g.package.geometry.leads.len(),
-                g.footprint.pads.len(),
-                "{}",
-                p.key
-            );
+            let signal_pads = g
+                .footprint
+                .pads
+                .iter()
+                .filter(|pad| pad.kind.is_none())
+                .count();
+            let mech_pads = g
+                .footprint
+                .pads
+                .iter()
+                .filter(|pad| pad.kind == Some(PadKind::Mechanical))
+                .count();
+            assert_eq!(mech_pads, 2, "{}", p.key);
+            assert_eq!(g.package.geometry.leads.len(), signal_pads, "{}", p.key);
+            assert_eq!(g.package.terminals.len(), signal_pads, "{}", p.key);
+            assert_eq!(g.package.ports.len(), 1, "{}", p.key);
+            assert_eq!(g.package.ports[0].contacts.len(), signal_pads, "{}", p.key);
         }
     }
     Ok(())
@@ -401,4 +412,66 @@ fn a_series_keeps_its_presets_lengths() {
     for key in ["body_length", "cavity_width", "latch_width"] {
         assert_eq!(values.get(key), nine.get(key), "{key}");
     }
+}
+
+#[test]
+fn mounting_tabs_are_mechanical_and_mating_port_is_valid() -> Result<(), Vec<Problem>> {
+    // Side-entry 15-way: strictly 15 electrical pins, MP1/MP2 mechanical, NEG_Y mating port.
+    let side = WireToBoard::generate(&request(Scope::Component, &preset("wtb-sh-side-15")))?;
+    let comp = side.component.as_ref().ok_or_else(Vec::new)?;
+    assert_eq!(comp.terminals.len(), 15);
+    assert!(!comp.terminals.iter().any(|t| t.key == "MP"));
+    assert_eq!(side.package.terminals.len(), 15);
+    assert!(!side.package.terminals.iter().any(|t| t.starts_with("MP")));
+    assert_eq!(side.binding.len(), 15);
+    let mp_pads: Vec<&Pad> = side
+        .footprint
+        .pads
+        .iter()
+        .filter(|p| p.key.starts_with("MP"))
+        .collect();
+    assert_eq!(mp_pads.len(), 2);
+    for mp in mp_pads {
+        assert_eq!(mp.kind, Some(PadKind::Mechanical));
+        assert!(mp.terminal.is_empty());
+    }
+    assert_eq!(side.package.ports.len(), 1);
+    let port = &side.package.ports[0];
+    assert_eq!(port.name, "mating");
+    assert_eq!(port.frame.origin_nm, [0, -4_575_000, 1_525_000]);
+    assert_eq!(port.frame.mating_axis_ppm, ports::NEG_Y);
+    assert_eq!(port.frame.index_axis_ppm, ports::POS_X);
+    assert_eq!(port.engagement_nm, 3_500_000);
+    assert_eq!(port.contacts.len(), 15);
+    assert_eq!(port.contacts[0].index, 1);
+    assert_eq!(port.contacts[0].terminal, "1");
+    assert_eq!(
+        port.contacts[0].position_nm,
+        [-7_000_000, -2_075_000, 1_525_000]
+    );
+    assert_eq!(port.contacts[14].index, 15);
+    assert_eq!(
+        port.contacts[14].position_nm,
+        [7_000_000, -2_075_000, 1_525_000]
+    );
+    assert_eq!(
+        ports::validate_ports(&side.package.ports, &comp.terminals),
+        Ok(())
+    );
+
+    // Top-entry 4-way: POS_Z mating port at cavity opening z = body_height.
+    let top = WireToBoard::generate(&request(Scope::Component, &preset("wtb-sh-top-4")))?;
+    let top_comp = top.component.as_ref().ok_or_else(Vec::new)?;
+    assert_eq!(top_comp.terminals.len(), 4);
+    let top_port = &top.package.ports[0];
+    assert_eq!(top_port.name, "mating");
+    assert_eq!(top_port.frame.origin_nm, [0, -1_775_000, 4_250_000]);
+    assert_eq!(top_port.frame.mating_axis_ppm, ports::POS_Z);
+    assert_eq!(top_port.frame.index_axis_ppm, ports::POS_X);
+    assert_eq!(top_port.contacts.len(), 4);
+    assert_eq!(
+        ports::validate_ports(&top.package.ports, &top_comp.terminals),
+        Ok(())
+    );
+    Ok(())
 }

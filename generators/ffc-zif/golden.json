@@ -1,0 +1,30 @@
+{
+ "cases": [
+  {
+   "name": "Wurth 68711614522 16p 0.5 mm horizontal bottom-contact, component",
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "positions": 16, "pitch": 500000, "contact_side": "bottom", "entry": "horizontal", "body_length": 13500000, "body_depth": 5400000, "body_height": 2000000, "slot_z": 900000, "engagement": 2200000, "land_width": 300000, "land_length": 1300000, "tab_land_width": 1800000, "tab_land_length": 2200000}},
+   "result": "bf9c53f9aadd3c9bfffeb1b30202e7b334f10326b3a44fb44bc7e35056e961d9"
+  },
+  {
+   "name": "16p 0.5 mm horizontal top-contact, package",
+   "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "positions": 16, "pitch": 500000, "contact_side": "top", "entry": "horizontal", "body_length": 13500000, "body_depth": 5400000, "body_height": 2000000, "slot_z": 900000, "engagement": 2200000, "land_width": 300000, "land_length": 1300000, "tab_land_width": 1800000, "tab_land_length": 2200000}},
+   "result": "f501358cfb1a318d90608d114fa35ccaad8e6ee605c00b2919f220e80664f594"
+  },
+  {
+   "name": "16p 0.5 mm vertical top-entry, component",
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "positions": 16, "pitch": 500000, "contact_side": "bottom", "entry": "vertical", "body_length": 13500000, "body_depth": 3800000, "body_height": 4200000, "slot_z": 900000, "engagement": 2200000, "land_width": 300000, "land_length": 1300000, "tab_land_width": 1600000, "tab_land_length": 2000000}},
+   "result": "61799b5933f6d99cd59d6c5f39fb79435a4dd2a0a4dfbd980f058b2e1bcf6bfb"
+  },
+  {
+   "name": "20p 1.0 mm horizontal bottom-contact, component",
+   "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "positions": 20, "pitch": 1000000, "contact_side": "bottom", "entry": "horizontal", "body_length": 26000000, "body_depth": 6200000, "body_height": 2600000, "slot_z": 1150000, "engagement": 2500000, "land_width": 600000, "land_length": 1800000, "tab_land_width": 2000000, "tab_land_length": 2600000}},
+   "result": "57eeb64592ef4f5b8d58c8099b7f7b650a28d54433f53d97e87965060da971a4"
+  },
+  {
+   "name": "20p 0.5 mm horizontal dual-contact, package",
+   "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "positions": 20, "pitch": 500000, "contact_side": "dual", "entry": "horizontal", "body_length": 15500000, "body_depth": 5400000, "body_height": 2000000, "slot_z": 900000, "engagement": 2200000, "land_width": 300000, "land_length": 1300000, "tab_land_width": 1800000, "tab_land_length": 2200000}},
+   "result": "aa74d180c27a314d75bbd638a588a7f9cff4e02e683eb9dbc9f1dcbeaae81b6a"
+  }
+ ],
+ "outputs": "b78dd3ec4039d6d88abd9372ef5c1f843edb33ee51cb0d8b0151572f48be6048"
+}

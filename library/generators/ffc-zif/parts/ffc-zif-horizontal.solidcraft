@@ -1,0 +1,1524 @@
+{
+  "format": "solidcraft/57",
+  "format_pending": [
+    "cell-grid-margin",
+    "extrude-to-object-keeps-picked-placements",
+    "hole-thread-class",
+    "linked-configuration",
+    "linked-cosmetic-threads",
+    "plane-at-angle-follows-named-axis",
+    "thread-multiple-faces"
+  ],
+  "name": "FFC/FPC ZIF receptacle, horizontal flip-lock",
+  "units": "mm",
+  "params": [
+    {
+      "name": "pins",
+      "expr": "16",
+      "unit": "",
+      "comment": "contact positions along x",
+      "model": false
+    },
+    {
+      "name": "pitch",
+      "expr": "0.5 mm",
+      "unit": "mm",
+      "comment": "contact pitch along x",
+      "model": false
+    },
+    {
+      "name": "body_length",
+      "expr": "13.5 mm",
+      "unit": "mm",
+      "comment": "housing length along x, centred",
+      "model": false
+    },
+    {
+      "name": "body_depth",
+      "expr": "5.4 mm",
+      "unit": "mm",
+      "comment": "housing depth along y, centred",
+      "model": false
+    },
+    {
+      "name": "body_height",
+      "expr": "2 mm",
+      "unit": "mm",
+      "comment": "housing top height above z = 0",
+      "model": false
+    },
+    {
+      "name": "standoff",
+      "expr": "0.05 mm",
+      "unit": "mm",
+      "comment": "housing bottom clearance above z = 0",
+      "model": false
+    },
+    {
+      "name": "slot_width",
+      "expr": "8.6 mm",
+      "unit": "mm",
+      "comment": "recessed FFC slot width along x",
+      "model": false
+    },
+    {
+      "name": "slot_bottom",
+      "expr": "0.55 mm",
+      "unit": "mm",
+      "comment": "FFC slot floor height",
+      "model": false
+    },
+    {
+      "name": "slot_top",
+      "expr": "1.25 mm",
+      "unit": "mm",
+      "comment": "FFC slot roof height",
+      "model": false
+    },
+    {
+      "name": "slot_depth",
+      "expr": "2.6 mm",
+      "unit": "mm",
+      "comment": "FFC slot cavity depth from front face (-y)",
+      "model": false
+    },
+    {
+      "name": "actuator_width",
+      "expr": "9.6 mm",
+      "unit": "mm",
+      "comment": "flip-lock actuator width along x",
+      "model": false
+    },
+    {
+      "name": "actuator_y0",
+      "expr": "0.1 mm",
+      "unit": "mm",
+      "comment": "actuator front hinge edge in y",
+      "model": false
+    },
+    {
+      "name": "actuator_y1",
+      "expr": "2.5 mm",
+      "unit": "mm",
+      "comment": "actuator rear edge in y",
+      "model": false
+    },
+    {
+      "name": "actuator_z0",
+      "expr": "1.35 mm",
+      "unit": "mm",
+      "comment": "actuator bottom height",
+      "model": false
+    },
+    {
+      "name": "lead_width",
+      "expr": "0.22 mm",
+      "unit": "mm",
+      "comment": "gold contact and SMD tail width along x",
+      "model": false
+    },
+    {
+      "name": "lead_thickness",
+      "expr": "0.12 mm",
+      "unit": "mm",
+      "comment": "gold contact thickness",
+      "model": false
+    },
+    {
+      "name": "lead_tip_y",
+      "expr": "3.6 mm",
+      "unit": "mm",
+      "comment": "outer tip of SMD signal lead foot (+y)",
+      "model": false
+    },
+    {
+      "name": "contact_z",
+      "expr": "0.61 mm",
+      "unit": "mm",
+      "comment": "gold contact beam centreline height inside slot",
+      "model": false
+    },
+    {
+      "name": "contact_front_y",
+      "expr": "-2.2 mm",
+      "unit": "mm",
+      "comment": "front tip of gold contact finger inside slot",
+      "model": false
+    },
+    {
+      "name": "tab_x",
+      "expr": "5.85 mm",
+      "unit": "mm",
+      "comment": "retention tab centre offset along +/-x",
+      "model": false
+    },
+    {
+      "name": "tab_width",
+      "expr": "1.8 mm",
+      "unit": "mm",
+      "comment": "retention tab solder foot width along x",
+      "model": false
+    },
+    {
+      "name": "tab_y0",
+      "expr": "-2.5 mm",
+      "unit": "mm",
+      "comment": "retention tab front edge in y",
+      "model": false
+    },
+    {
+      "name": "tab_y1",
+      "expr": "-0.3 mm",
+      "unit": "mm",
+      "comment": "retention tab rear edge in y",
+      "model": false
+    },
+    {
+      "name": "tab_height",
+      "expr": "1.2 mm",
+      "unit": "mm",
+      "comment": "retention tab ear height into housing",
+      "model": false
+    },
+    {
+      "name": "tab_thickness",
+      "expr": "0.15 mm",
+      "unit": "mm",
+      "comment": "retention tab sheet thickness",
+      "model": false
+    },
+    {
+      "name": "marking_top_u",
+      "expr": "slot_width * 0.6",
+      "unit": "mm",
+      "comment": "marking area along u",
+      "model": false
+    },
+    {
+      "name": "marking_top_v",
+      "expr": "(actuator_y0 + body_depth / 2) * 0.5",
+      "unit": "mm",
+      "comment": "marking area along v",
+      "model": false
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "housing",
+      "suppressed": false,
+      "param_names": [
+        "d1",
+        "d2",
+        "d3"
+      ],
+      "type": "box",
+      "corner": [
+        "- body_length / 2",
+        "- body_depth / 2",
+        "standoff"
+      ],
+      "length": "(body_length / 2) - (- body_length / 2)",
+      "width": "(body_depth / 2) - (- body_depth / 2)",
+      "height": "(body_height) - (standoff)",
+      "operation": "new_body",
+      "body_names": [
+        "housing"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "slot cavity",
+      "suppressed": false,
+      "param_names": [
+        "d4",
+        "d5",
+        "d6"
+      ],
+      "type": "box",
+      "corner": [
+        "- slot_width / 2",
+        "- body_depth / 2 - 0.5 mm",
+        "slot_bottom"
+      ],
+      "length": "(slot_width / 2) - (- slot_width / 2)",
+      "width": "(- body_depth / 2 + slot_depth) - (- body_depth / 2 - 0.5 mm)",
+      "height": "(slot_top) - (slot_bottom)",
+      "operation": "cut",
+      "participants": [
+        "housing"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "slot mouth",
+      "suppressed": false,
+      "param_names": [
+        "d7",
+        "d8",
+        "d9"
+      ],
+      "type": "box",
+      "corner": [
+        "- slot_width / 2 - 0.1 mm",
+        "- body_depth / 2 - 0.5 mm",
+        "slot_bottom - 0.08 mm"
+      ],
+      "length": "(slot_width / 2 + 0.1 mm) - (- slot_width / 2 - 0.1 mm)",
+      "width": "(- body_depth / 2 + 0.3 mm) - (- body_depth / 2 - 0.5 mm)",
+      "height": "(slot_top + 0.08 mm) - (slot_bottom - 0.08 mm)",
+      "operation": "cut",
+      "participants": [
+        "housing"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "actuator pocket",
+      "suppressed": false,
+      "param_names": [
+        "d10",
+        "d11",
+        "d12"
+      ],
+      "type": "box",
+      "corner": [
+        "- actuator_width / 2 - 0.05 mm",
+        "actuator_y0 - 0.05 mm",
+        "actuator_z0 - 0.02 mm"
+      ],
+      "length": "(actuator_width / 2 + 0.05 mm) - (- actuator_width / 2 - 0.05 mm)",
+      "width": "(actuator_y1 + 0.05 mm) - (actuator_y0 - 0.05 mm)",
+      "height": "(body_height + 0.5 mm) - (actuator_z0 - 0.02 mm)",
+      "operation": "cut",
+      "participants": [
+        "housing"
+      ]
+    },
+    {
+      "id": 5,
+      "name": "actuator",
+      "suppressed": false,
+      "param_names": [
+        "d13",
+        "d14",
+        "d15"
+      ],
+      "type": "box",
+      "corner": [
+        "- actuator_width / 2",
+        "actuator_y0",
+        "actuator_z0"
+      ],
+      "length": "(actuator_width / 2) - (- actuator_width / 2)",
+      "width": "(actuator_y1) - (actuator_y0)",
+      "height": "(body_height) - (actuator_z0)",
+      "operation": "new_body",
+      "body_names": [
+        "actuator"
+      ]
+    },
+    {
+      "id": 6,
+      "name": "actuator hinge",
+      "suppressed": false,
+      "param_names": [
+        "d16",
+        "d17",
+        "d18"
+      ],
+      "type": "box",
+      "corner": [
+        "- actuator_width / 2 - 0.3 mm",
+        "actuator_y0",
+        "actuator_z0 + 0.05 mm"
+      ],
+      "length": "(actuator_width / 2 + 0.3 mm) - (- actuator_width / 2 - 0.3 mm)",
+      "width": "(actuator_y0 + 0.5 mm) - (actuator_y0)",
+      "height": "(body_height - 0.15 mm) - (actuator_z0 + 0.05 mm)",
+      "operation": "join",
+      "participants": [
+        "actuator"
+      ]
+    },
+    {
+      "id": 7,
+      "name": "contact foot",
+      "suppressed": false,
+      "param_names": [
+        "d19",
+        "d20",
+        "d21"
+      ],
+      "type": "box",
+      "corner": [
+        "- (pins - 1) / 2 * pitch - lead_width / 2",
+        "body_depth / 2 - lead_thickness",
+        "0 mm"
+      ],
+      "length": "(- (pins - 1) / 2 * pitch + lead_width / 2) - (- (pins - 1) / 2 * pitch - lead_width / 2)",
+      "width": "(lead_tip_y) - (body_depth / 2 - lead_thickness)",
+      "height": "(lead_thickness) - (0 mm)",
+      "operation": "new_body",
+      "body_names": [
+        "contact"
+      ]
+    },
+    {
+      "id": 8,
+      "name": "contact riser",
+      "suppressed": false,
+      "param_names": [
+        "d22",
+        "d23",
+        "d24"
+      ],
+      "type": "box",
+      "corner": [
+        "- (pins - 1) / 2 * pitch - lead_width / 2",
+        "body_depth / 2 - lead_thickness",
+        "0 mm"
+      ],
+      "length": "(- (pins - 1) / 2 * pitch + lead_width / 2) - (- (pins - 1) / 2 * pitch - lead_width / 2)",
+      "width": "(body_depth / 2) - (body_depth / 2 - lead_thickness)",
+      "height": "(contact_z + lead_thickness / 2) - (0 mm)",
+      "operation": "join",
+      "participants": [
+        "contact"
+      ]
+    },
+    {
+      "id": 9,
+      "name": "contact beam",
+      "suppressed": false,
+      "param_names": [
+        "d25",
+        "d26",
+        "d27"
+      ],
+      "type": "box",
+      "corner": [
+        "- (pins - 1) / 2 * pitch - lead_width / 2",
+        "contact_front_y",
+        "contact_z - lead_thickness / 2"
+      ],
+      "length": "(- (pins - 1) / 2 * pitch + lead_width / 2) - (- (pins - 1) / 2 * pitch - lead_width / 2)",
+      "width": "(body_depth / 2) - (contact_front_y)",
+      "height": "(contact_z + lead_thickness / 2) - (contact_z - lead_thickness / 2)",
+      "operation": "join",
+      "participants": [
+        "contact"
+      ]
+    },
+    {
+      "id": 10,
+      "name": "contact pattern",
+      "suppressed": false,
+      "body_names": [
+        "contact (2)",
+        "contact (3)",
+        "contact (4)",
+        "contact (5)",
+        "contact (6)",
+        "contact (7)",
+        "contact (8)",
+        "contact (9)",
+        "contact (10)",
+        "contact (11)",
+        "contact (12)",
+        "contact (13)",
+        "contact (14)",
+        "contact (15)",
+        "contact (16)",
+        "contact (17)",
+        "contact (18)",
+        "contact (19)",
+        "contact (20)",
+        "contact (21)",
+        "contact (22)",
+        "contact (23)",
+        "contact (24)",
+        "contact (25)",
+        "contact (26)",
+        "contact (27)",
+        "contact (28)",
+        "contact (29)",
+        "contact (30)",
+        "contact (31)",
+        "contact (32)",
+        "contact (33)",
+        "contact (34)",
+        "contact (35)",
+        "contact (36)",
+        "contact (37)",
+        "contact (38)",
+        "contact (39)",
+        "contact (40)",
+        "contact (41)",
+        "contact (42)",
+        "contact (43)",
+        "contact (44)",
+        "contact (45)",
+        "contact (46)",
+        "contact (47)",
+        "contact (48)",
+        "contact (49)",
+        "contact (50)",
+        "contact (51)",
+        "contact (52)",
+        "contact (53)",
+        "contact (54)",
+        "contact (55)",
+        "contact (56)",
+        "contact (57)",
+        "contact (58)",
+        "contact (59)",
+        "contact (60)"
+      ],
+      "param_names": [
+        "d28",
+        "d29"
+      ],
+      "type": "pattern",
+      "features": [],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [
+          1,
+          0,
+          0
+        ],
+        "count1": "pins",
+        "spacing1": "pitch"
+      },
+      "bodies": [
+        "contact"
+      ]
+    },
+    {
+      "id": 11,
+      "name": "tab 1 foot",
+      "suppressed": false,
+      "param_names": [
+        "d30",
+        "d31",
+        "d32"
+      ],
+      "type": "box",
+      "corner": [
+        "- (tab_x + tab_width / 2)",
+        "tab_y0",
+        "0 mm"
+      ],
+      "length": "(- (tab_x - tab_width / 2)) - (- (tab_x + tab_width / 2))",
+      "width": "(tab_y1) - (tab_y0)",
+      "height": "(tab_thickness) - (0 mm)",
+      "operation": "new_body",
+      "body_names": [
+        "tab 1"
+      ]
+    },
+    {
+      "id": 12,
+      "name": "tab 1 ear",
+      "suppressed": false,
+      "param_names": [
+        "d33",
+        "d34",
+        "d35"
+      ],
+      "type": "box",
+      "corner": [
+        "- (tab_x + tab_thickness / 2)",
+        "tab_y0 + 0.15 mm",
+        "0 mm"
+      ],
+      "length": "(- (tab_x - tab_thickness / 2)) - (- (tab_x + tab_thickness / 2))",
+      "width": "(tab_y1 - 0.15 mm) - (tab_y0 + 0.15 mm)",
+      "height": "(tab_height) - (0 mm)",
+      "operation": "join",
+      "participants": [
+        "tab 1"
+      ]
+    },
+    {
+      "id": 13,
+      "name": "tab 2 foot",
+      "suppressed": false,
+      "param_names": [
+        "d36",
+        "d37",
+        "d38"
+      ],
+      "type": "box",
+      "corner": [
+        "tab_x - tab_width / 2",
+        "tab_y0",
+        "0 mm"
+      ],
+      "length": "(tab_x + tab_width / 2) - (tab_x - tab_width / 2)",
+      "width": "(tab_y1) - (tab_y0)",
+      "height": "(tab_thickness) - (0 mm)",
+      "operation": "new_body",
+      "body_names": [
+        "tab 2"
+      ]
+    },
+    {
+      "id": 14,
+      "name": "tab 2 ear",
+      "suppressed": false,
+      "param_names": [
+        "d39",
+        "d40",
+        "d41"
+      ],
+      "type": "box",
+      "corner": [
+        "tab_x - tab_thickness / 2",
+        "tab_y0 + 0.15 mm",
+        "0 mm"
+      ],
+      "length": "(tab_x + tab_thickness / 2) - (tab_x - tab_thickness / 2)",
+      "width": "(tab_y1 - 0.15 mm) - (tab_y0 + 0.15 mm)",
+      "height": "(tab_height) - (0 mm)",
+      "operation": "join",
+      "participants": [
+        "tab 2"
+      ]
+    },
+    {
+      "id": 15,
+      "name": "marking-top",
+      "suppressed": false,
+      "param_names": [
+        "d42"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "(- body_depth / 2 + actuator_y0) / 2",
+            "body_height"
+          ],
+          "x_dir": [
+            1,
+            0,
+            0
+          ],
+          "y_dir": [
+            0,
+            1,
+            0
+          ]
+        },
+        "distance": "0 mm"
+      }
+    }
+  ],
+  "next_id": 16,
+  "next_component_color_index": 0,
+  "appearances": {
+    "bodies": {
+      "actuator": {
+        "name": "pa-natural",
+        "color": [
+          221,
+          209,
+          179
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 0,
+          "roughness": 0.5,
+          "dielectric_ior": 1.53
+        }
+      },
+      "contact": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (10)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (11)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (12)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (13)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (14)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (15)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (16)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (17)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (18)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (19)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (2)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (20)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (21)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (22)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (23)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (24)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (25)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (26)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (27)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (28)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (29)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (3)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (30)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (31)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (32)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (33)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (34)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (35)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (36)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (37)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (38)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (39)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (4)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (40)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (41)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (42)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (43)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (44)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (45)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (46)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (47)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (48)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (49)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (5)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (50)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (51)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (52)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (53)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (54)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (55)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (56)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (57)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (58)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (59)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (6)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (60)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (7)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (8)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (9)": {
+        "name": "gold",
+        "color": [
+          255,
+          229,
+          158
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "housing": {
+        "name": "lcp",
+        "color": [
+          44,
+          44,
+          47
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 0,
+          "roughness": 0.35,
+          "dielectric_ior": 1.6
+        }
+      },
+      "tab 1": {
+        "name": "tin-matte",
+        "color": [
+          229,
+          229,
+          231
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tab 2": {
+        "name": "tin-matte",
+        "color": [
+          229,
+          229,
+          231
+        ],
+        "opacity": 1,
+        "pbr": {
+          "metallic": 1,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      }
+    }
+  }
+}

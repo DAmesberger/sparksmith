@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "ffc-zif-horizontal",
+  "title": "FFC/FPC ZIF receptacle, horizontal flip-lock",
+  "summary": "Right-angle surface-mount FFC/FPC zero-insertion-force receptacle: dark LCP housing with recessed front (-y) ribbon slot cavity and lead-in mouth, contrast cream polyamide back-flip actuator bar with hinge ears, patterned gold-plated contacts and SMD signal tails (+y), and two tin-plated solder-down retention tabs.",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original parametric SolidCraft model authored for Sparksmith's ffc-zif generator over plain parameters (saved at 16-position 0.5 mm horizontal bottom-contact defaults); proportions follow standard WR-FPC / Easy-On / FH12 horizontal ZIF catalogue envelopes, with internal slot, actuator and contact details estimated. No vendor CAD, image or EDA library data copied."
+}

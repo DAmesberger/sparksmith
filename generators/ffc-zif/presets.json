@@ -1,0 +1,485 @@
+[
+ {
+  "key": "ffc-zif-16p-0.5-bottom",
+  "name": "Würth WR-FPC 16p 0.5 mm horizontal bottom-contact (68711614522)",
+  "aliases": [
+   "68711614522",
+   "WR-FPC 68711614522",
+   "FFC ZIF 16p 0.5mm",
+   "FPC 16p 0.5mm bottom"
+  ],
+  "description": "16-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact, dark LCP housing with cream actuator and mechanical retention tabs.",
+  "params": {
+   "positions": 16,
+   "pitch": 500000,
+   "contact_side": "bottom",
+   "entry": "horizontal",
+   "body_length": 13500000,
+   "body_depth": 5400000,
+   "body_height": 2000000,
+   "slot_z": 900000,
+   "engagement": 2200000,
+   "land_width": 300000,
+   "land_length": 1300000,
+   "tab_land_width": 1800000,
+   "tab_land_length": 2200000
+  },
+  "citation": {
+   "document": "Würth Elektronik WR-FPC 0.50 mm SMT ZIF Horizontal Bottom Contact (68711614522)",
+   "page": 1
+  },
+  "basis": "cited",
+  "note": "0.50 mm pitch, 16 positions, 2.0 mm height, 0.30 mm nominal FFC thickness (0.27–0.33 mm); envelope and recommended land pattern follow WR-FPC 6871xx14522 series with internal slot and actuator details estimated."
+ },
+ {
+  "key": "ffc-zif-10p-0.5-bottom",
+  "name": "Würth WR-FPC 10p 0.5 mm horizontal bottom-contact (68711014522)",
+  "aliases": [
+   "68711014522",
+   "FFC ZIF 10p 0.5mm"
+  ],
+  "description": "10-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+  "params": {
+   "positions": 10,
+   "pitch": 500000,
+   "contact_side": "bottom",
+   "entry": "horizontal",
+   "body_length": 10500000,
+   "body_depth": 5400000,
+   "body_height": 2000000,
+   "slot_z": 900000,
+   "engagement": 2200000,
+   "land_width": 300000,
+   "land_length": 1300000,
+   "tab_land_width": 1800000,
+   "tab_land_length": 2200000
+  },
+  "citation": {
+   "document": "Würth Elektronik WR-FPC 0.50 mm SMT ZIF Horizontal Bottom Contact (6871xx14522 series)",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "Scaled along WR-FPC 6871xx14522 family formula B = (N-1)*0.5 + 6.0 mm."
+ },
+ {
+  "key": "ffc-zif-20p-0.5-bottom",
+  "name": "Würth WR-FPC 20p 0.5 mm horizontal bottom-contact (68712014522)",
+  "aliases": [
+   "68712014522",
+   "FFC ZIF 20p 0.5mm"
+  ],
+  "description": "20-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+  "params": {
+   "positions": 20,
+   "pitch": 500000,
+   "contact_side": "bottom",
+   "entry": "horizontal",
+   "body_length": 15500000,
+   "body_depth": 5400000,
+   "body_height": 2000000,
+   "slot_z": 900000,
+   "engagement": 2200000,
+   "land_width": 300000,
+   "land_length": 1300000,
+   "tab_land_width": 1800000,
+   "tab_land_length": 2200000
+  },
+  "citation": {
+   "document": "Würth Elektronik WR-FPC 0.50 mm SMT ZIF Horizontal Bottom Contact (6871xx14522 series)",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "Scaled along WR-FPC 6871xx14522 family formula B = (N-1)*0.5 + 6.0 mm."
+ },
+ {
+  "key": "ffc-zif-24p-0.5-bottom",
+  "name": "Hirose FH12 24p 0.5 mm horizontal bottom-contact (FH12-24S-0.5SH)",
+  "aliases": [
+   "FH12-24S-0.5SH",
+   "FFC ZIF 24p 0.5mm"
+  ],
+  "description": "24-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+  "params": {
+   "positions": 24,
+   "pitch": 500000,
+   "contact_side": "bottom",
+   "entry": "horizontal",
+   "body_length": 17500000,
+   "body_depth": 5400000,
+   "body_height": 2000000,
+   "slot_z": 900000,
+   "engagement": 2200000,
+   "land_width": 300000,
+   "land_length": 1300000,
+   "tab_land_width": 1800000,
+   "tab_land_length": 2200000
+  },
+  "citation": {
+   "document": "Hirose FH12 Series 0.5 mm Pitch Flip-Lock FPC/FFC Connector (FH12-24S-0.5SH)",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "Follows FH12-xxS-0.5SH 2.0 mm height horizontal bottom-contact envelope; internal details estimated."
+ },
+ {
+  "key": "ffc-zif-30p-0.5-bottom",
+  "name": "Hirose FH12 30p 0.5 mm horizontal bottom-contact (FH12-30S-0.5SH)",
+  "aliases": [
+   "FH12-30S-0.5SH",
+   "FFC ZIF 30p 0.5mm"
+  ],
+  "description": "30-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+  "params": {
+   "positions": 30,
+   "pitch": 500000,
+   "contact_side": "bottom",
+   "entry": "horizontal",
+   "body_length": 20500000,
+   "body_depth": 5400000,
+   "body_height": 2000000,
+   "slot_z": 900000,
+   "engagement": 2200000,
+   "land_width": 300000,
+   "land_length": 1300000,
+   "tab_land_width": 1800000,
+   "tab_land_length": 2200000
+  },
+  "citation": {
+   "document": "Hirose FH12 Series 0.5 mm Pitch Flip-Lock FPC/FFC Connector (FH12-30S-0.5SH)",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "Follows FH12-xxS-0.5SH 2.0 mm height horizontal bottom-contact envelope; internal details estimated."
+ },
+ {
+  "key": "ffc-zif-40p-0.5-bottom",
+  "name": "Hirose FH12 40p 0.5 mm horizontal bottom-contact (FH12-40S-0.5SH)",
+  "aliases": [
+   "FH12-40S-0.5SH",
+   "FFC ZIF 40p 0.5mm"
+  ],
+  "description": "40-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+  "params": {
+   "positions": 40,
+   "pitch": 500000,
+   "contact_side": "bottom",
+   "entry": "horizontal",
+   "body_length": 25500000,
+   "body_depth": 5400000,
+   "body_height": 2000000,
+   "slot_z": 900000,
+   "engagement": 2200000,
+   "land_width": 300000,
+   "land_length": 1300000,
+   "tab_land_width": 1800000,
+   "tab_land_length": 2200000
+  },
+  "citation": {
+   "document": "Hirose FH12 Series 0.5 mm Pitch Flip-Lock FPC/FFC Connector (FH12-40S-0.5SH)",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "Follows FH12-xxS-0.5SH 2.0 mm height horizontal bottom-contact envelope; internal details estimated."
+ },
+ {
+  "key": "ffc-zif-16p-0.5-top",
+  "name": "Molex Easy-On 16p 0.5 mm horizontal top-contact (54132-1633)",
+  "aliases": [
+   "54132-1633",
+   "Easy-On 16p 0.5mm top"
+  ],
+  "description": "16-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, top contact.",
+  "params": {
+   "positions": 16,
+   "pitch": 500000,
+   "contact_side": "top",
+   "entry": "horizontal",
+   "body_length": 13500000,
+   "body_depth": 5400000,
+   "body_height": 2000000,
+   "slot_z": 900000,
+   "engagement": 2200000,
+   "land_width": 300000,
+   "land_length": 1300000,
+   "tab_land_width": 1800000,
+   "tab_land_length": 2200000
+  },
+  "citation": {
+   "document": "Molex Easy-On 0.50 mm Pitch FFC/FPC Connector Series 54132",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "0.5 mm horizontal top-contact ZIF receptacle; internal slot and actuator details estimated."
+ },
+ {
+  "key": "ffc-zif-24p-0.5-top",
+  "name": "Molex Easy-On 24p 0.5 mm horizontal top-contact (54132-2433)",
+  "aliases": [
+   "54132-2433",
+   "Easy-On 24p 0.5mm top"
+  ],
+  "description": "24-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, top contact.",
+  "params": {
+   "positions": 24,
+   "pitch": 500000,
+   "contact_side": "top",
+   "entry": "horizontal",
+   "body_length": 17500000,
+   "body_depth": 5400000,
+   "body_height": 2000000,
+   "slot_z": 900000,
+   "engagement": 2200000,
+   "land_width": 300000,
+   "land_length": 1300000,
+   "tab_land_width": 1800000,
+   "tab_land_length": 2200000
+  },
+  "citation": {
+   "document": "Molex Easy-On 0.50 mm Pitch FFC/FPC Connector Series 54132",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "0.5 mm horizontal top-contact ZIF receptacle; internal slot and actuator details estimated."
+ },
+ {
+  "key": "ffc-zif-20p-0.5-dual",
+  "name": "Molex Easy-On 20p 0.5 mm horizontal dual-contact (505110-2091)",
+  "aliases": [
+   "505110-2091",
+   "Easy-On 20p 0.5mm dual"
+  ],
+  "description": "20-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, dual contact (top and bottom).",
+  "params": {
+   "positions": 20,
+   "pitch": 500000,
+   "contact_side": "dual",
+   "entry": "horizontal",
+   "body_length": 15500000,
+   "body_depth": 5400000,
+   "body_height": 2000000,
+   "slot_z": 900000,
+   "engagement": 2200000,
+   "land_width": 300000,
+   "land_length": 1300000,
+   "tab_land_width": 1800000,
+   "tab_land_length": 2200000
+  },
+  "citation": {
+   "document": "Molex Easy-On 0.50 mm Pitch Dual-Contact BackFlip Series 505110",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "0.5 mm horizontal dual-contact ZIF receptacle; internal slot and actuator details estimated."
+ },
+ {
+  "key": "ffc-zif-16p-0.5-vertical",
+  "name": "Molex Easy-On 16p 0.5 mm vertical top-entry (52808-1671)",
+  "aliases": [
+   "52808-1671",
+   "Easy-On 16p 0.5mm vertical",
+   "FFC ZIF 16p 0.5mm vertical"
+  ],
+  "description": "16-position 0.5 mm pitch vertical top-entry FFC/FPC ZIF receptacle.",
+  "params": {
+   "positions": 16,
+   "pitch": 500000,
+   "contact_side": "bottom",
+   "entry": "vertical",
+   "body_length": 13500000,
+   "body_depth": 3800000,
+   "body_height": 4200000,
+   "slot_z": 900000,
+   "engagement": 2200000,
+   "land_width": 300000,
+   "land_length": 1300000,
+   "tab_land_width": 1600000,
+   "tab_land_length": 2000000
+  },
+  "citation": {
+   "document": "Molex Easy-On 0.50 mm Pitch Vertical ZIF Series 52808",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "0.5 mm vertical top-entry ZIF receptacle; internal slot and slider details estimated."
+ },
+ {
+  "key": "ffc-zif-24p-0.5-vertical",
+  "name": "Hirose FH12 24p 0.5 mm vertical top-entry (FH12-24S-0.5SV)",
+  "aliases": [
+   "FH12-24S-0.5SV",
+   "FFC ZIF 24p 0.5mm vertical"
+  ],
+  "description": "24-position 0.5 mm pitch vertical top-entry FFC/FPC ZIF receptacle.",
+  "params": {
+   "positions": 24,
+   "pitch": 500000,
+   "contact_side": "bottom",
+   "entry": "vertical",
+   "body_length": 17500000,
+   "body_depth": 3800000,
+   "body_height": 4200000,
+   "slot_z": 900000,
+   "engagement": 2200000,
+   "land_width": 300000,
+   "land_length": 1300000,
+   "tab_land_width": 1600000,
+   "tab_land_length": 2000000
+  },
+  "citation": {
+   "document": "Hirose FH12 Series 0.5 mm Pitch Vertical FPC/FFC Connector (FH12-24S-0.5SV)",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "0.5 mm vertical top-entry ZIF receptacle; internal slot and slider details estimated."
+ },
+ {
+  "key": "ffc-zif-10p-1.0-bottom",
+  "name": "Molex Easy-On 10p 1.0 mm horizontal bottom-contact (52271-1079)",
+  "aliases": [
+   "52271-1079",
+   "FFC ZIF 10p 1.0mm"
+  ],
+  "description": "10-position 1.0 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+  "params": {
+   "positions": 10,
+   "pitch": 1000000,
+   "contact_side": "bottom",
+   "entry": "horizontal",
+   "body_length": 16000000,
+   "body_depth": 6200000,
+   "body_height": 2600000,
+   "slot_z": 1150000,
+   "engagement": 2500000,
+   "land_width": 600000,
+   "land_length": 1800000,
+   "tab_land_width": 2000000,
+   "tab_land_length": 2600000
+  },
+  "citation": {
+   "document": "Molex Easy-On 1.00 mm Pitch Slider/Flip FFC/FPC Series 52271",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "1.0 mm pitch horizontal bottom-contact ZIF receptacle; internal details estimated."
+ },
+ {
+  "key": "ffc-zif-16p-1.0-bottom",
+  "name": "Hirose FH12 16p 1.0 mm horizontal bottom-contact (FH12-16S-1SH)",
+  "aliases": [
+   "FH12-16S-1SH",
+   "FFC ZIF 16p 1.0mm"
+  ],
+  "description": "16-position 1.0 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+  "params": {
+   "positions": 16,
+   "pitch": 1000000,
+   "contact_side": "bottom",
+   "entry": "horizontal",
+   "body_length": 22000000,
+   "body_depth": 6200000,
+   "body_height": 2600000,
+   "slot_z": 1150000,
+   "engagement": 2500000,
+   "land_width": 600000,
+   "land_length": 1800000,
+   "tab_land_width": 2000000,
+   "tab_land_length": 2600000
+  },
+  "citation": {
+   "document": "Hirose FH12 Series 1.0 mm Pitch Flip-Lock FPC/FFC Connector (FH12-16S-1SH)",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "1.0 mm pitch horizontal bottom-contact ZIF receptacle; internal details estimated."
+ },
+ {
+  "key": "ffc-zif-20p-1.0-bottom",
+  "name": "Molex Easy-On 20p 1.0 mm horizontal bottom-contact (52271-2079)",
+  "aliases": [
+   "52271-2079",
+   "FFC ZIF 20p 1.0mm"
+  ],
+  "description": "20-position 1.0 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+  "params": {
+   "positions": 20,
+   "pitch": 1000000,
+   "contact_side": "bottom",
+   "entry": "horizontal",
+   "body_length": 26000000,
+   "body_depth": 6200000,
+   "body_height": 2600000,
+   "slot_z": 1150000,
+   "engagement": 2500000,
+   "land_width": 600000,
+   "land_length": 1800000,
+   "tab_land_width": 2000000,
+   "tab_land_length": 2600000
+  },
+  "citation": {
+   "document": "Molex Easy-On 1.00 mm Pitch Slider/Flip FFC/FPC Series 52271",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "1.0 mm pitch horizontal bottom-contact ZIF receptacle; internal details estimated."
+ },
+ {
+  "key": "ffc-zif-10p-1.0-vertical",
+  "name": "Molex Easy-On 10p 1.0 mm vertical top-entry (52806-1010)",
+  "aliases": [
+   "52806-1010",
+   "FFC ZIF 10p 1.0mm vertical"
+  ],
+  "description": "10-position 1.0 mm pitch vertical top-entry FFC/FPC ZIF receptacle.",
+  "params": {
+   "positions": 10,
+   "pitch": 1000000,
+   "contact_side": "bottom",
+   "entry": "vertical",
+   "body_length": 16000000,
+   "body_depth": 4400000,
+   "body_height": 5200000,
+   "slot_z": 1150000,
+   "engagement": 2500000,
+   "land_width": 600000,
+   "land_length": 1800000,
+   "tab_land_width": 1800000,
+   "tab_land_length": 2400000
+  },
+  "citation": {
+   "document": "Molex Easy-On 1.00 mm Pitch Vertical ZIF Series 52806",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "1.0 mm pitch vertical top-entry ZIF receptacle; internal details estimated."
+ },
+ {
+  "key": "ffc-zif-20p-1.0-vertical",
+  "name": "Hirose FH12 20p 1.0 mm vertical top-entry (FH12-20S-1SV)",
+  "aliases": [
+   "FH12-20S-1SV",
+   "FFC ZIF 20p 1.0mm vertical"
+  ],
+  "description": "20-position 1.0 mm pitch vertical top-entry FFC/FPC ZIF receptacle.",
+  "params": {
+   "positions": 20,
+   "pitch": 1000000,
+   "contact_side": "bottom",
+   "entry": "vertical",
+   "body_length": 26000000,
+   "body_depth": 4400000,
+   "body_height": 5200000,
+   "slot_z": 1150000,
+   "engagement": 2500000,
+   "land_width": 600000,
+   "land_length": 1800000,
+   "tab_land_width": 1800000,
+   "tab_land_length": 2400000
+  },
+  "citation": {
+   "document": "Hirose FH12 Series 1.0 mm Pitch Vertical FPC/FFC Connector (FH12-20S-1SV)",
+   "page": 1
+  },
+  "basis": "cited_unverified",
+  "note": "1.0 mm pitch vertical top-entry ZIF receptacle; internal details estimated."
+ }
+]

@@ -135,3 +135,37 @@ fn the_form_opens_to_a_few_primary_parameters() {
         );
     }
 }
+
+#[test]
+fn standoff_emits_bottom_and_top_mount_ports() -> Result<(), Vec<Problem>> {
+    let g = Standoff::generate(&request(Scope::Component, &[kv("length", 15_000_000)]))?;
+    assert_eq!(g.package.ports.len(), 2);
+    let bottom = &g.package.ports[0];
+    let top = &g.package.ports[1];
+    assert_eq!(bottom.name, "bottom_mount");
+    assert_eq!(bottom.frame.origin_nm, [0, 0, 0]);
+    assert_eq!(bottom.frame.mating_axis_ppm, ports::NEG_Z);
+    assert_eq!(bottom.frame.index_axis_ppm, ports::POS_X);
+    assert_eq!(bottom.keying, v1::Keying::FreeRotation);
+    assert!(bottom.contacts.is_empty());
+    assert!(!bottom.external);
+
+    assert_eq!(top.name, "top_mount");
+    assert_eq!(top.frame.origin_nm, [0, 0, 15_000_000]);
+    assert_eq!(top.frame.mating_axis_ppm, ports::POS_Z);
+    assert_eq!(top.frame.index_axis_ppm, ports::POS_X);
+    assert_eq!(top.keying, v1::Keying::FreeRotation);
+    assert!(top.contacts.is_empty());
+    assert!(!top.external);
+    assert_eq!(
+        top.interface,
+        v1::PortInterface::ThreadedFastener {
+            thread: String::from("M3"),
+            gender: PortGender::Female,
+            outer_diameter_nm: 3_000_000,
+            standoff_height_nm: Some(15_000_000),
+        }
+    );
+    assert_eq!(ports::validate_ports(&g.package.ports, &[]), Ok(()));
+    Ok(())
+}

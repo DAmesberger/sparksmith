@@ -8224,6 +8224,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparksmith-gen-ffc-zif"
+version = "0.2.0-beta.2"
+dependencies = [
+ "sparksmith-generator-abi",
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
 name = "sparksmith-gen-fiducial"
 version = "0.2.0-beta.2"
 dependencies = [
