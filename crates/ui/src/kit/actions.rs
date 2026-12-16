@@ -5,6 +5,14 @@ use crate::kit::type_face::RichTextExt as _;
 use crate::tokens::Tokens;
 use egui::{Response, RichText, Ui, vec2};
 
+/// Paint a visible keyboard focus ring on a custom control, separate from
+/// `selected_bg` fill so focus stays distinct even when the control is selected.
+pub fn paint_focus_ring(painter: &egui::Painter, rect: egui::Rect, corner_radius: impl Into<egui::CornerRadius>) {
+    let t = Tokens::get();
+    let stroke = egui::Stroke::new(2.0, t.accent);
+    painter.rect_stroke(rect, corner_radius.into(), stroke, egui::StrokeKind::Inside);
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Action {
     #[default]

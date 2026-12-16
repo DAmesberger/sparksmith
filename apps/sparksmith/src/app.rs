@@ -3359,10 +3359,11 @@ impl App {
             // How to move the view; the Fit view button's hover help lists
             // every binding.
             if let Some(rect) = self.scene.viewport.rect() {
-                crate::kit::canvas_hint(
+                crate::kit::canvas_hint_clearing(
                     &ui.painter_at(rect),
                     rect,
                     sparksmith_ui::theme::Tokens::get().space_16,
+                    4,
                     crate::navigation::hint_3d(crate::navigation::Device::last(ui.ctx())),
                 );
                 self.follow_pill(ui, rect);

@@ -579,11 +579,11 @@ fn undo_steps_carry_their_title_and_area() -> Result<()> {
     let part = Step {
         title: "Move several parts together",
         area: Area::Pcb,
-        subject: None,
-        label: None,
+        subject: Some("R1".into()),
+        label: Some("Move R1".into()),
     };
     assert_eq!(engine.undo_step(), Some(part.clone()));
-    assert_eq!(part.line(), "Move several parts together");
+    assert_eq!(part.line(), "Move R1");
     engine.undo()?;
     assert_eq!(
         (engine.undo_step(), engine.redo_step()),

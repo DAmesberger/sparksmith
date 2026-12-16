@@ -446,9 +446,37 @@ fn undo_names_the_one_part_it_took_back() -> Fallible {
         }),
     )?;
     h.app.history(false);
-    assert_eq!(toasts(&h.app), ["Undid: Move several parts together · PCB"]);
+    assert_eq!(toasts(&h.app), ["Undid: Move R1 · PCB"]);
     h.app.history(true);
-    assert_eq!(toasts(&h.app), ["Redid: Move several parts together · PCB"]);
+    assert_eq!(toasts(&h.app), ["Redid: Move R1 · PCB"]);
+    let project = h.app.engine.project();
+    let r2 = project.instance_by_designator("R2").ok_or("R2")?.id;
+    let placed_r1 = project.placement_of(r1).ok_or("R1 placed")?.clone();
+    let placed_r2 = project.placement_of(r2).ok_or("R2 placed")?.clone();
+    h.app.engine.apply(
+        h.app.engine.revision(),
+        Operation::Layout(LayoutCommand::MoveParts {
+            moves: vec![
+                sparksmith_core::layout::arrange::PartMove {
+                    instance: r1,
+                    position: [placed_r1.position_mm()[0] + 1.0, placed_r1.position_mm()[1]],
+                    rotation_deg: placed_r1.rotation_deg(),
+                    layer: placed_r1.layer,
+                },
+                sparksmith_core::layout::arrange::PartMove {
+                    instance: r2,
+                    position: [placed_r2.position_mm()[0] + 1.0, placed_r2.position_mm()[1]],
+                    rotation_deg: placed_r2.rotation_deg(),
+                    layer: placed_r2.layer,
+                },
+            ],
+            copper: None,
+        }),
+    )?;
+    h.app.history(false);
+    assert_eq!(toasts(&h.app), ["Undid: Move 2 parts · PCB"]);
+    h.app.history(true);
+    assert_eq!(toasts(&h.app), ["Redid: Move 2 parts · PCB"]);
     Ok(())
 }
 
@@ -1140,6 +1168,170 @@ fn a_move_that_shorts_two_nets_says_so_at_once() -> Fallible {
                 && *level == Level::Warning
                 && actions.contains(&ToastAction::Undo)),
         "{said:?}"
+    );
+    Ok(())
+}
+
+/// DD1 end-to-end regression: from an empty PCB, `10k 0603` via both Enter and
+/// click transitions cleanly to Schematic preserving explicit `10 kΩ`
+/// Resistance with 0 premature PCB placements; Esc cancel creates 0 unused
+/// definitions; a board-only `fiducial` still places directly on the PCB.
+#[test]
+fn dd1_pcb_place_10k_0603_preserves_value_and_fiducial_stays_on_pcb() -> Fallible {
+    use crate::app::ax_harness::Ax;
+    use egui::accesskit::Role;
+
+    let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+    let (mut engine, _) = crate::file_ui::new_project()?;
+    engine.set_context(sparksmith_io::standards::shipped_context()?);
+    let mut ax = Ax::with_engine(engine, Workspace::Pcb)?;
+    ax.app.enter_project();
+    ax.until("shipped generators ready", |ax| {
+        ax.app.schematic.palette_ref().shelf_ready()
+    })?;
+    assert_eq!(ax.app.workspace, Workspace::Pcb);
+    assert!(ax.app.engine.project().instances.is_empty());
+    assert!(ax.app.engine.project().library.components.is_empty());
+
+    let has_10k_resistance = |inst: &sparksmith_core::model::ComponentInstance| -> bool {
+        inst.properties.values().any(|v| {
+            matches!(
+                v,
+                sparksmith_core::fields::FieldOverride::Assigned(
+                    sparksmith_core::fields::FieldValue::Quantity { si, .. }
+                ) if (si.to_f64() - 10_000.0).abs() < 1e-6
+            )
+        })
+    };
+
+    // 1. Open Place from PCB, type `10k 0603`, press Esc -> 0 unused definitions.
+    ax.app.schematic.open_board_place();
+    ax.settle();
+    ax.frame(vec![egui::Event::Text("10k 0603".into())]);
+    ax.settle();
+    assert!(
+        ax.texts
+            .iter()
+            .any(|t| t.contains("Enter: Place in Schematic")),
+        "PCB Place footer must advertise Place in Schematic: {:?}",
+        ax.texts
+    );
+    ax.key(egui::Key::Escape);
+    ax.settle();
+    assert!(ax.app.engine.project().instances.is_empty());
+    assert!(
+        ax.app.engine.project().library.components.is_empty(),
+        "cancelling must leave 0 unused definitions"
+    );
+
+    // Helper: click centre of schematic canvas once Place tool is armed.
+    let place_on_sheet = |ax: &mut Ax, expected_instances: usize| -> Fallible {
+        ax.until("component created and Place tool armed", |ax| {
+            ax.app.workspace == Workspace::Schematic
+                && ax.app.schematic.making().is_none()
+                && !ax.app.engine.project().library.components.is_empty()
+        })?;
+        // Click clear centre of the schematic canvas to place the armed component.
+        let center = egui::pos2(ax.window.x * 0.45, ax.window.y * 0.55);
+        ax.click_at(center);
+        ax.until("instance placed on schematic", |ax| {
+            ax.app.engine.project().instances.len() == expected_instances
+        })?;
+        Ok(())
+    };
+
+    // 2. Enter path: from empty PCB, run `10k 0603` via Enter -> transitions to
+    //    Schematic, 0 premature PCB placements, R1 keeps explicit 10 kΩ Resistance.
+    ax.app.schematic.open_board_place();
+    ax.settle();
+    ax.frame(vec![egui::Event::Text("10k 0603".into())]);
+    ax.settle();
+    ax.key(egui::Key::Enter);
+    ax.settle();
+    assert_eq!(
+        ax.app.workspace,
+        Workspace::Schematic,
+        "Enter on 10k 0603 from PCB must transition to Schematic"
+    );
+    assert!(
+        ax.app.engine.project().placements.is_empty(),
+        "PCB must have 0 premature placements"
+    );
+    place_on_sheet(&mut ax, 1)?;
+    assert!(
+        ax.app.engine.project().placements.is_empty(),
+        "PCB must still have 0 premature placements before Update PCB"
+    );
+    let r1 = ax
+        .app
+        .engine
+        .project()
+        .instances
+        .first()
+        .ok_or("R1 placed")?;
+    assert!(
+        has_10k_resistance(r1),
+        "R1 must preserve explicit 10 kΩ Resistance, got {:?}",
+        r1.properties
+    );
+
+    // 3. Click path: return to PCB, open Place, type `10k 0603`, click the row ->
+    //    transitions to Schematic and places R2 with explicit 10 kΩ Resistance.
+    ax.app.window().show_workspace(Workspace::Pcb);
+    ax.settle();
+    ax.app.schematic.open_board_place();
+    ax.settle();
+    ax.frame(vec![egui::Event::Text("10k 0603".into())]);
+    ax.settle();
+    let row = ax
+        .find_prefix(Role::Button, "Chip resistor")
+        .or_else(|_| ax.find_prefix(Role::Button, "10 k"))
+        .or_else(|_| ax.find_prefix(Role::Button, "Resistor"))?;
+    ax.click_at(row.rect.center());
+    ax.settle();
+    assert_eq!(
+        ax.app.workspace,
+        Workspace::Schematic,
+        "Click on 10k 0603 from PCB must transition to Schematic"
+    );
+    place_on_sheet(&mut ax, 2)?;
+    let r2 = ax
+        .app
+        .engine
+        .project()
+        .instances
+        .get(1)
+        .ok_or("R2 placed")?;
+    assert!(
+        has_10k_resistance(r2),
+        "R2 placed via click must preserve explicit 10 kΩ Resistance, got {:?}",
+        r2.properties
+    );
+
+    // 4. Board-only mechanical part (`fiducial`) from PCB still places directly on PCB.
+    ax.app.window().show_workspace(Workspace::Pcb);
+    ax.settle();
+    ax.app.schematic.open_board_place();
+    ax.settle();
+    ax.frame(vec![egui::Event::Text("fiducial".into())]);
+    ax.settle();
+    ax.key(egui::Key::Enter);
+    ax.until("fiducial placed directly on PCB", |ax| {
+        ax.app
+            .engine
+            .project()
+            .instances
+            .iter()
+            .any(|i| i.board_only)
+    })?;
+    assert_eq!(
+        ax.app.workspace,
+        Workspace::Pcb,
+        "board-only fiducial must stay on PCB workspace"
+    );
+    assert!(
+        !ax.app.engine.project().placements.is_empty(),
+        "fiducial must be placed directly on the PCB"
     );
     Ok(())
 }

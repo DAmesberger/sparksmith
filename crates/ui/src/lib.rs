@@ -71,7 +71,7 @@ pub mod text {
 
 /// The UI kit's controls (SolidCraft's `crates/ui-kit`).
 pub mod ui_kit {
-    pub use crate::kit::actions::{Button, button};
+    pub use crate::kit::actions::{Button, button, paint_focus_ring};
     pub use crate::kit::assistant::{
         ModeControlStyle, ModeSegment, ModeTooltips, StarterRow, mode_control_style, mode_segmented_control, starter_list_row,
     };

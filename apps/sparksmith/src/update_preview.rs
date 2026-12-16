@@ -276,13 +276,9 @@ impl UpdatePreview {
         if let Some(plan) = &self.plan {
             post(ctx, Level::Ok, applied_line(plan), vec![ToastAction::Undo]);
             let new = plan.findings.new.len();
-            if new > 0 {
-                post(
-                    ctx,
-                    Level::Warning,
-                    new_issues_line(new),
-                    vec![ToastAction::Undo, ToastAction::Show],
-                );
+            if let Some(line) = new_issues_line(new, &plan.deferred_staging_findings) {
+                let level = if new > 0 { Level::Warning } else { Level::Info };
+                post(ctx, level, line, vec![ToastAction::Undo, ToastAction::Show]);
             }
         }
         self.close(Closed::Applied);
@@ -559,11 +555,55 @@ fn staged_line(count: usize) -> String {
     }
 }
 
-fn new_issues_line(new: usize) -> String {
-    if new == 1 {
-        "1 new issue after this update".into()
+/// Human-readable clause explaining temporary board findings suppressed while
+/// staged parts wait beside the board edge (e.g. `"2 temporary pad errors until
+/// R1 is placed"`).
+fn deferred_staging_clause(
+    deferred: &sparksmith_core::updates::DeferredStagingFindings,
+) -> Option<String> {
+    if deferred.is_empty() {
+        return None;
+    }
+    let kind = if deferred.off_board == deferred.total {
+        if deferred.total == 1 {
+            "1 temporary pad error".to_owned()
+        } else {
+            format!("{} temporary pad errors", deferred.total)
+        }
+    } else if deferred.total == 1 {
+        "1 temporary staging issue".to_owned()
     } else {
-        format!("{new} new issues after this update")
+        format!("{} temporary staging issues", deferred.total)
+    };
+    let target = match deferred.parts.as_slice() {
+        [one] => format!("until {one} is placed"),
+        [a, b] => format!("until {a} and {b} are placed"),
+        many if !many.is_empty() => format!("until {} parts are placed", many.len()),
+        _ => "until staged parts are placed".to_owned(),
+    };
+    Some(format!("{kind} {target}"))
+}
+
+fn new_issues_line(
+    new: usize,
+    deferred: &sparksmith_core::updates::DeferredStagingFindings,
+) -> Option<String> {
+    let clause = deferred_staging_clause(deferred);
+    if new > 0 {
+        if let Some(clause) = clause {
+            let head = if new == 1 {
+                "1 new issue".to_owned()
+            } else {
+                format!("{new} new issues")
+            };
+            Some(refusal::clip(&format!("{head} · {clause}"), MAX_LINE))
+        } else if new == 1 {
+            Some("1 new issue after this update".into())
+        } else {
+            Some(format!("{new} new issues after this update"))
+        }
+    } else {
+        clause.map(|c| refusal::clip(&c, MAX_LINE))
     }
 }
 
@@ -734,6 +774,19 @@ pub fn content(
             staged,
         );
     }
+    let deferred_clause = deferred_staging_clause(&plan.deferred_staging_findings);
+    if let Some(clause) = &deferred_clause {
+        let deferred_refs = plan.deferred_staging_findings.refs.clone();
+        push(
+            ReviewLine {
+                level: Level::Info,
+                title: refusal::clip(clause, MAX_LINE),
+                ack: None,
+                locate: !deferred_refs.is_empty(),
+            },
+            deferred_refs,
+        );
+    }
     let mut groups = Vec::new();
     for area in [
         ChangeArea::Component,
@@ -775,7 +828,11 @@ pub fn content(
         }
     }
     let findings = &plan.findings;
-    if !findings.line.is_empty() || !findings.new.is_empty() || !findings.resolved.is_empty() {
+    if !findings.line.is_empty()
+        || !findings.new.is_empty()
+        || !findings.resolved.is_empty()
+        || deferred_clause.is_some()
+    {
         // Issues' own titles, as core words them; the raw message only
         // for a plan made without them.
         let titled = |rows: &[sparksmith_core::updates::FindingRow], raw: &[Finding]| {
@@ -794,9 +851,19 @@ pub fn content(
                 .into_iter()
                 .map(|t| refusal::clip(&format!("{t} (resolved)"), MAX_LINE)),
         );
+        if let Some(clause) = &deferred_clause {
+            lines.push(refusal::clip(clause, MAX_LINE));
+        }
+        let after_summary = match (findings.line.as_str(), deferred_clause.as_deref()) {
+            (line, Some(clause)) if !line.is_empty() => {
+                refusal::clip(&format!("{line} · {clause}"), MAX_LINE)
+            }
+            (_, Some(clause)) => refusal::clip(clause, MAX_LINE),
+            (line, None) => line.to_owned(),
+        };
         groups.push(ReviewGroup {
             title: "After this update".into(),
-            summary: findings.line.clone(),
+            summary: after_summary,
             lines,
         });
     }
@@ -1190,11 +1257,19 @@ mod tests {
         assert!(pcb.lines.iter().any(|l| l.contains("R3")), "{pcb:?}");
         let after = content.groups.last().ok_or("an After group")?;
         assert_eq!(after.title, "After this update");
-        assert_eq!(after.summary, plan.findings.line);
+        assert!(
+            after.summary.starts_with(&plan.findings.line),
+            "after summary '{}' should start with '{}'",
+            after.summary,
+            plan.findings.line
+        );
+        let expected_after_lines = plan.findings.new.len()
+            + plan.findings.resolved.len()
+            + usize::from(!plan.deferred_staging_findings.is_empty());
         assert_eq!(
             after.lines.len(),
-            plan.findings.new.len() + plan.findings.resolved.len(),
-            "every new and resolved finding is listed"
+            expected_after_lines,
+            "every new, resolved, and deferred-staging summary line is listed"
         );
         check_style(&content);
         // Copy report keeps the full engine wording of every change.
@@ -1834,6 +1909,123 @@ mod tests {
         assert_eq!(
             project.net_of(vbus_pin).map(|n| n.id),
             project.net_of(gnd_pin).map(|n| n.id)
+        );
+        Ok(())
+    }
+
+    /// DD4: Update PCB preview and post-Apply toast explicitly surface
+    /// deferred temporary findings from staged parts, link to the staged part,
+    /// and those temporary errors clear once the part is moved onto the board.
+    #[test]
+    fn dd4_deferred_staging_findings_appear_in_preview_toast_and_clear_when_placed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut engine = with_unplaced()?;
+        let r3 = engine
+            .project()
+            .instance_by_designator("R3")
+            .ok_or("R3")?
+            .id;
+        let plan = engine.preview_update(Change::SyncPcb {});
+        let deferred = &plan.deferred_staging_findings;
+        assert!(
+            deferred.total > 0 && deferred.off_board > 0,
+            "staged R3 must report deferred off-board findings: {deferred:?}"
+        );
+        assert_eq!(deferred.parts, vec!["R3".to_owned()]);
+        assert_eq!(deferred.refs, vec![ObjectRef::Instance { id: r3 }]);
+
+        let rendered = content(&plan, engine.project(), None, &[]);
+        check_style(&rendered);
+        let deferred_row = rendered
+            .lines
+            .iter()
+            .position(|l| l.title.contains("until R3 is placed"))
+            .ok_or("deferred staging row missing from review preview")?;
+        assert!(rendered.lines[deferred_row].locate);
+        assert_eq!(
+            rendered.refs[deferred_row],
+            vec![ObjectRef::Instance { id: r3 }]
+        );
+        let after = rendered.groups.last().ok_or("After group")?;
+        assert!(
+            after.summary.contains("until R3 is placed"),
+            "After summary must disclose deferred findings: {:?}",
+            after.summary
+        );
+
+        // Apply through UpdatePreview and check post-Apply toast.
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let mut review = UpdatePreview::default();
+        review.begin(&engine, Change::SyncPcb {});
+        frame(&mut review, &engine, &ctx, vec![]);
+        let op = click(&mut review, &engine, &ctx, "Apply update")?.ok_or("apply")?;
+        engine.apply(engine.revision(), op)?;
+        frame(&mut review, &engine, &ctx, vec![]);
+        let posted = crate::kit::toast::take_posted(&ctx);
+        assert!(
+            posted.iter().any(|t| t.text.contains("until R3 is placed")),
+            "post-Apply toast must disclose deferred staging findings: {posted:?}"
+        );
+
+        // Live checks immediately report the exact deferred off-board findings.
+        let off_board_after_apply = layout::checks(engine.project(), &Default::default())
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.code.as_str(),
+                    "board.outside_outline" | "board.edge_clearance"
+                ) && f.objects.iter().any(|o| {
+                    matches!(
+                        o,
+                        ObjectRef::Pad { instance, .. } | ObjectRef::Instance { id: instance }
+                            if *instance == r3
+                    )
+                })
+            })
+            .count();
+        assert_eq!(
+            off_board_after_apply, deferred.off_board,
+            "deferred off-board count must match live board checks"
+        );
+
+        // Moving R3 onto the board clears the temporary off-board findings.
+        let placed_r3 = engine
+            .project()
+            .placement_of(r3)
+            .ok_or("R3 placed")?
+            .clone();
+        let [bw, bh] = engine.project().board_size_mm();
+        engine.apply(
+            engine.revision(),
+            Operation::Layout(sparksmith_core::layout::LayoutCommand::MoveParts {
+                moves: vec![sparksmith_core::layout::arrange::PartMove {
+                    instance: r3,
+                    position: [bw * 0.5, bh * 0.5],
+                    rotation_deg: placed_r3.rotation_deg(),
+                    layer: placed_r3.layer,
+                }],
+                copper: None,
+            }),
+        )?;
+        let off_board_after_move = layout::checks(engine.project(), &Default::default())
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.code.as_str(),
+                    "board.outside_outline" | "board.edge_clearance"
+                ) && f.objects.iter().any(|o| {
+                    matches!(
+                        o,
+                        ObjectRef::Pad { instance, .. } | ObjectRef::Instance { id: instance }
+                            if *instance == r3
+                    )
+                })
+            })
+            .count();
+        assert_eq!(
+            off_board_after_move, 0,
+            "moving R3 onto the board must clear its temporary off-board errors"
         );
         Ok(())
     }
