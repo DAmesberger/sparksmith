@@ -3811,6 +3811,7 @@ pub(crate) mod tests {
         let ffc_part = sparksmith_assembly::AssemblyMeshPart {
             name: "ffc1_polyimide".into(),
             material: sparksmith_assembly::AssemblyMaterialKind::KaptonPolyimide,
+            conductor: None,
             positions_mm: vec![
                 [0.0, 0.0, 2.0],
                 [10.0, 0.0, 2.0],

@@ -8566,6 +8566,7 @@ dependencies = [
  "solidcraft-color",
  "solidcraft-engine",
  "solidcraft-viewport",
+ "sparksmith-assembly",
  "sparksmith-core",
  "sparksmith-generators",
  "tempfile",

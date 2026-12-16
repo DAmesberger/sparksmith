@@ -610,7 +610,7 @@ fn collect_valid_node_keys(loaded: &LoadedAssembly) -> BTreeSet<String> {
     for m in &loaded.spec.linked_mechanicals {
         keys.insert(sparksmith_assist::hub_org::mech_node_key(&m.id));
     }
-    for ic in &loaded.spec.interconnects {
+    for ic in &loaded.spec.connections {
         keys.insert(sparksmith_assist::hub_org::ic_node_key(ic.id()));
     }
     keys
@@ -1141,7 +1141,7 @@ mod tests {
     use super::*;
     use crate::assembly_ui::{BoardReferenceStatus, hash_project_revision};
     use sparksmith_assembly::{
-        AssemblySpec, BoardEntry, BoardPlacement, ResolvedAssembly, build_unified_bom,
+        AssemblySpec, BoardEntry, ResolvedAssembly, TransformSpec, build_unified_bom,
         check_assembly,
     };
     use sparksmith_assist::hub_org::{BoardSummary, OrgSlug, Visibility};
@@ -1359,10 +1359,8 @@ mod tests {
                     prefix: Some("B1".into()),
                     board_id: Some("main".into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO; 3],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::IDENTITY,
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -1373,10 +1371,11 @@ mod tests {
                     prefix: Some("B2".into()),
                     board_id: Some("daughter".into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::new(60_000_000)?, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::new(
+                        [Nm::new(60_000_000)?, Nm::ZERO, Nm::ZERO],
+                        [Angle::ZERO; 3],
+                    ),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -1914,10 +1913,8 @@ mod tests {
                     prefix: Some("B1".into()),
                     board_id: Some("controller".into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO; 3],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::IDENTITY,
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -1928,10 +1925,11 @@ mod tests {
                     prefix: Some("S1".into()),
                     board_id: Some("sensor".into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::new(80_000_000)?, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::new(
+                        [Nm::new(80_000_000)?, Nm::ZERO, Nm::ZERO],
+                        [Angle::ZERO; 3],
+                    ),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -1942,10 +1940,11 @@ mod tests {
                     prefix: Some("S2".into()),
                     board_id: Some("sensor".into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::new(160_000_000)?, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::new(
+                        [Nm::new(160_000_000)?, Nm::ZERO, Nm::ZERO],
+                        [Angle::ZERO; 3],
+                    ),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),

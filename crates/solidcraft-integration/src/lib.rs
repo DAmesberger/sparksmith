@@ -5,8 +5,10 @@
 //! meshes in Solidcraft's mesh type ([`appearance`]), never saved.
 
 pub mod appearance;
+pub mod assembly_solver;
 pub mod board;
 pub mod export;
+pub mod flex;
 pub mod footprint;
 pub mod interface;
 pub mod linked_design;
@@ -28,6 +30,7 @@ pub mod svg;
 /// Solidcraft's span profiler: records only when this crate's `profile`
 /// feature compiles it in (the build profile benchmark turns it on) and
 /// it is switched on; otherwise every call is empty.
+pub use assembly_solver::SolidCraftAssemblySolver;
 pub use solidcraft_engine::profile;
 pub use solidcraft_engine::render;
 /// Solidcraft's shared viewport renderer: camera, standard views, the CPU

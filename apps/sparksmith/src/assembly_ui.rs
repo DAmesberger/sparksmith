@@ -22,12 +22,12 @@ use crate::scene::{
 };
 use crate::shell::{Group as RibbonGroup, Ribbon, Tab as RibbonTab, Tool as RibbonTool};
 use sparksmith_assembly::{
-    AssemblyCheckReport, AssemblyMaterialKind, AssemblyMeshPart, AssemblySpec, BoardEntry,
-    BoardPlacement, BoardSubstrate, BoardToBoardLink, ConductorKind, ContactSide, FfcCableType,
-    FfcPinOrder, FfcRibbonLink, FindingSeverity, FoldAxis, HarnessWire, Interconnect,
-    MateConstraint, NetDomain, PinMapMode, ResolvedAssembly, ResolvedFfc, ResolvedHarness,
-    ResolvedInterconnect, UnifiedAssemblyBom, WireHarnessLink, bom, build_unified_bom,
-    check_assembly, collect_assembly_mesh_parts,
+    AssemblyCheckReport, AssemblyConnection, AssemblyMate, AssemblyMaterialKind, AssemblyMeshPart,
+    AssemblySpec, BoardEntry, BoardSubstrate, CableHarnessInput, ConductorKind, CrossBoardNetGraph,
+    FfcCableType, FfcPinOrder, FindingSeverity, FlexInterconnectInput, HarnessWire, MateKind,
+    NetDomain, PinMapMode, PortRef, ResolvedAssembly, ResolvedFfc, ResolvedHarness,
+    ResolvedInterconnect, TransformSpec, UnifiedAssemblyBom, bom, build_unified_bom_with_solver,
+    check_assembly_with_solver, collect_assembly_mesh_parts,
 };
 use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
 use sparksmith_core::fabrication::panel_suggest::DepanelPreference;
@@ -36,11 +36,12 @@ use sparksmith_core::geometry::Transform3;
 use sparksmith_core::layout::CheckSettings;
 use sparksmith_core::library::Drafts;
 use sparksmith_core::model::Project;
-use sparksmith_core::units::{Angle, Nm, SignedAngle};
+use sparksmith_core::units::{Angle, Nm};
 use sparksmith_io::fabrication::{
     MixedPanelBoard, MixedPanelExportRequest, MixedPanelPlan, export_mixed_panel_staged,
     mixed_panel_input_fingerprint, plan_mixed_panel,
 };
+use sparksmith_solidcraft::SolidCraftAssemblySolver;
 use sparksmith_solidcraft::export::{
     AssemblyFlexBend, AssemblyGlbBoard, AssemblyGlbMeshPart, AssemblyGlbScene, WireHarnessScSpec,
     export_assembly_glb, export_wire_harness_sc,
@@ -189,35 +190,31 @@ impl AssemblyPanelPrefer {
     }
 }
 
-/// Mate constraint type selector in the inline Board Mate Editor.
+/// Mate / pose editing mode in the inline Board Mate Editor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MateKindChoice {
     #[default]
-    Explicit,
-    StackedBoardToBoard,
-    RightAngle,
-    MountingBossOffset,
+    GroundedPose,
+    RigidPortMate,
+    CoaxialPortMate,
+    PlanarFlushMate,
 }
 
-/// Inline editable state for editing one board's 3D placement / mate constraint.
+/// Inline editable state for editing one board's grounded pose or creating a port-to-port mate.
 #[derive(Clone, Debug)]
 pub struct MateEditorDraft {
     pub board_id: String,
     pub kind: MateKindChoice,
+    pub grounded: bool,
     pub origin_mm: [String; 3],
     pub rot_deg: [String; 3],
     pub parent_board: String,
     pub parent_connector: String,
+    pub parent_port: String,
     pub child_connector: String,
-    pub mated_height_mm: String,
-    pub mate_rotation_deg: String,
-    pub face_to_face: bool,
-    pub right_angle_offset_mm: [String; 3],
-    pub fold_axis: FoldAxis,
-    pub angle_deg: String,
-    pub parent_datum_mm: [String; 3],
-    pub child_datum_mm: [String; 3],
-    pub standoff_height_mm: String,
+    pub child_port: String,
+    pub offset_mm: String,
+    pub clocking_deg: String,
 }
 
 impl MateEditorDraft {
@@ -229,10 +226,22 @@ impl MateEditorDraft {
         let default_parent = other_boards.first().cloned().unwrap_or_default();
         let (default_origin, default_rot) = resolved
             .map(|t| (t.translation, transform3_to_intrinsic_xyz_deg(t)))
-            .unwrap_or(([0.0; 3], [0.0; 3]));
-        let mut draft = Self {
+            .unwrap_or((
+                [
+                    entry.initial_pose.origin_nm[0].to_mm_f64(),
+                    entry.initial_pose.origin_nm[1].to_mm_f64(),
+                    entry.initial_pose.origin_nm[2].to_mm_f64(),
+                ],
+                [
+                    entry.initial_pose.rotation_mdeg[0].to_degrees_f64(),
+                    entry.initial_pose.rotation_mdeg[1].to_degrees_f64(),
+                    entry.initial_pose.rotation_mdeg[2].to_degrees_f64(),
+                ],
+            ));
+        Self {
             board_id: entry.id.clone(),
-            kind: MateKindChoice::Explicit,
+            kind: MateKindChoice::GroundedPose,
+            grounded: entry.grounded,
             origin_mm: [
                 format!("{:.3}", default_origin[0]),
                 format!("{:.3}", default_origin[1]),
@@ -245,178 +254,61 @@ impl MateEditorDraft {
             ],
             parent_board: default_parent,
             parent_connector: "J1".into(),
+            parent_port: "mating".into(),
             child_connector: "J1".into(),
-            mated_height_mm: "8.5".into(),
-            mate_rotation_deg: "0.0".into(),
-            face_to_face: true,
-            right_angle_offset_mm: ["0.0".into(), "0.0".into(), "0.0".into()],
-            fold_axis: FoldAxis::X,
-            angle_deg: "90.0".into(),
-            parent_datum_mm: ["5.0".into(), "5.0".into(), "0.0".into()],
-            child_datum_mm: ["5.0".into(), "5.0".into(), "0.0".into()],
-            standoff_height_mm: "10.0".into(),
-        };
-        match &entry.placement {
-            BoardPlacement::Explicit {
-                origin_nm,
-                rotation_mdeg,
-            } => {
-                draft.kind = MateKindChoice::Explicit;
-                draft.origin_mm = [
-                    format!("{:.3}", origin_nm[0].to_mm_f64()),
-                    format!("{:.3}", origin_nm[1].to_mm_f64()),
-                    format!("{:.3}", origin_nm[2].to_mm_f64()),
-                ];
-                draft.rot_deg = [
-                    format!("{:.2}", rotation_mdeg[0].to_degrees_f64()),
-                    format!("{:.2}", rotation_mdeg[1].to_degrees_f64()),
-                    format!("{:.2}", rotation_mdeg[2].to_degrees_f64()),
-                ];
-            }
-            BoardPlacement::Mate(MateConstraint::StackedBoardToBoard {
-                parent_board,
-                parent_connector,
-                child_connector,
-                mated_height_nm,
-                rotation_mdeg,
-                face_to_face,
-            }) => {
-                draft.kind = MateKindChoice::StackedBoardToBoard;
-                draft.parent_board = parent_board.clone();
-                draft.parent_connector = parent_connector.clone();
-                draft.child_connector = child_connector.clone();
-                draft.mated_height_mm = format!("{:.3}", mated_height_nm.to_mm_f64());
-                draft.mate_rotation_deg = format!("{:.2}", rotation_mdeg.to_degrees_f64());
-                draft.face_to_face = *face_to_face;
-            }
-            BoardPlacement::Mate(MateConstraint::RightAngle {
-                parent_board,
-                parent_connector,
-                child_connector,
-                offset_nm,
-                fold_axis,
-                angle_mdeg,
-            }) => {
-                draft.kind = MateKindChoice::RightAngle;
-                draft.parent_board = parent_board.clone();
-                draft.parent_connector = parent_connector.clone();
-                draft.child_connector = child_connector.clone();
-                draft.right_angle_offset_mm = [
-                    format!("{:.3}", offset_nm[0].to_mm_f64()),
-                    format!("{:.3}", offset_nm[1].to_mm_f64()),
-                    format!("{:.3}", offset_nm[2].to_mm_f64()),
-                ];
-                draft.fold_axis = *fold_axis;
-                draft.angle_deg = format!("{:.2}", angle_mdeg.to_degrees_f64());
-            }
-            BoardPlacement::Mate(MateConstraint::MountingBossOffset {
-                parent_board,
-                parent_datum_nm,
-                child_datum_nm,
-                standoff_height_nm,
-                rotation_mdeg,
-            }) => {
-                draft.kind = MateKindChoice::MountingBossOffset;
-                draft.parent_board = parent_board.clone();
-                draft.parent_datum_mm = [
-                    format!("{:.3}", parent_datum_nm[0].to_mm_f64()),
-                    format!("{:.3}", parent_datum_nm[1].to_mm_f64()),
-                    format!("{:.3}", parent_datum_nm[2].to_mm_f64()),
-                ];
-                draft.child_datum_mm = [
-                    format!("{:.3}", child_datum_nm[0].to_mm_f64()),
-                    format!("{:.3}", child_datum_nm[1].to_mm_f64()),
-                    format!("{:.3}", child_datum_nm[2].to_mm_f64()),
-                ];
-                draft.standoff_height_mm = format!("{:.3}", standoff_height_nm.to_mm_f64());
-                draft.mate_rotation_deg = format!("{:.2}", rotation_mdeg.to_degrees_f64());
-            }
+            child_port: "mating".into(),
+            offset_mm: "0.0".into(),
+            clocking_deg: "0.0".into(),
         }
-        draft
     }
 
-    fn build_placement(&self) -> Result<BoardPlacement, String> {
-        match self.kind {
-            MateKindChoice::Explicit => {
-                let origin_nm = [
-                    parse_nm_mm(&self.origin_mm[0], "Origin X")?,
-                    parse_nm_mm(&self.origin_mm[1], "Origin Y")?,
-                    parse_nm_mm(&self.origin_mm[2], "Origin Z")?,
-                ];
-                let rotation_mdeg = [
-                    parse_angle_deg(&self.rot_deg[0], "Rotation X")?,
-                    parse_angle_deg(&self.rot_deg[1], "Rotation Y")?,
-                    parse_angle_deg(&self.rot_deg[2], "Rotation Z")?,
-                ];
-                Ok(BoardPlacement::Explicit {
-                    origin_nm,
-                    rotation_mdeg,
-                })
-            }
-            MateKindChoice::StackedBoardToBoard => {
-                if self.parent_board.trim().is_empty() {
-                    return Err("Select a parent board for the stacked mate".into());
-                }
-                let mated_height_nm = parse_pos_nm_mm(&self.mated_height_mm, "Mated height")?;
-                let rotation_mdeg = parse_angle_deg(&self.mate_rotation_deg, "Rotation")?;
-                Ok(BoardPlacement::Mate(MateConstraint::StackedBoardToBoard {
-                    parent_board: self.parent_board.trim().to_owned(),
-                    parent_connector: self.parent_connector.trim().to_owned(),
-                    child_connector: self.child_connector.trim().to_owned(),
-                    mated_height_nm,
-                    rotation_mdeg,
-                    face_to_face: self.face_to_face,
-                }))
-            }
-            MateKindChoice::RightAngle => {
-                if self.parent_board.trim().is_empty() {
-                    return Err("Select a parent board for the right-angle mate".into());
-                }
-                let offset_nm = [
-                    parse_nm_mm(&self.right_angle_offset_mm[0], "Offset X")?,
-                    parse_nm_mm(&self.right_angle_offset_mm[1], "Offset Y")?,
-                    parse_nm_mm(&self.right_angle_offset_mm[2], "Offset Z")?,
-                ];
-                let angle_mdeg = parse_signed_angle_deg(&self.angle_deg, "Fold angle")?;
-                Ok(BoardPlacement::Mate(MateConstraint::RightAngle {
-                    parent_board: self.parent_board.trim().to_owned(),
-                    parent_connector: self.parent_connector.trim().to_owned(),
-                    child_connector: self.child_connector.trim().to_owned(),
-                    offset_nm,
-                    fold_axis: self.fold_axis,
-                    angle_mdeg,
-                }))
-            }
-            MateKindChoice::MountingBossOffset => {
-                if self.parent_board.trim().is_empty() {
-                    return Err("Select a parent board for the mounting standoff mate".into());
-                }
-                let parent_datum_nm = [
-                    parse_nm_mm(&self.parent_datum_mm[0], "Parent datum X")?,
-                    parse_nm_mm(&self.parent_datum_mm[1], "Parent datum Y")?,
-                    parse_nm_mm(&self.parent_datum_mm[2], "Parent datum Z")?,
-                ];
-                let child_datum_nm = [
-                    parse_nm_mm(&self.child_datum_mm[0], "Child datum X")?,
-                    parse_nm_mm(&self.child_datum_mm[1], "Child datum Y")?,
-                    parse_nm_mm(&self.child_datum_mm[2], "Child datum Z")?,
-                ];
-                let standoff_height_nm =
-                    parse_pos_nm_mm(&self.standoff_height_mm, "Standoff height")?;
-                let rotation_mdeg = parse_angle_deg(&self.mate_rotation_deg, "Rotation")?;
-                Ok(BoardPlacement::Mate(MateConstraint::MountingBossOffset {
-                    parent_board: self.parent_board.trim().to_owned(),
-                    parent_datum_nm,
-                    child_datum_nm,
-                    standoff_height_nm,
-                    rotation_mdeg,
-                }))
-            }
+    fn build_pose(&self) -> Result<TransformSpec, String> {
+        let origin_nm = [
+            parse_nm_mm(&self.origin_mm[0], "Origin X")?,
+            parse_nm_mm(&self.origin_mm[1], "Origin Y")?,
+            parse_nm_mm(&self.origin_mm[2], "Origin Z")?,
+        ];
+        let rotation_mdeg = [
+            parse_angle_deg(&self.rot_deg[0], "Rotation X")?,
+            parse_angle_deg(&self.rot_deg[1], "Rotation Y")?,
+            parse_angle_deg(&self.rot_deg[2], "Rotation Z")?,
+        ];
+        Ok(TransformSpec::new(origin_nm, rotation_mdeg))
+    }
+
+    fn build_mate(&self, mate_id: String) -> Result<AssemblyMate, String> {
+        if self.parent_board.trim().is_empty() {
+            return Err("Select a parent board for the port mate".into());
         }
+        let kind = match self.kind {
+            MateKindChoice::RigidPortMate => MateKind::Rigid,
+            MateKindChoice::CoaxialPortMate => MateKind::Coaxial,
+            MateKindChoice::PlanarFlushMate => MateKind::PlanarFlush,
+            MateKindChoice::GroundedPose => MateKind::Rigid,
+        };
+        let clocking_mdeg = parse_angle_deg(&self.clocking_deg, "Clocking")?;
+        let offset_nm = parse_nm_mm(&self.offset_mm, "Axial offset")?;
+        Ok(AssemblyMate {
+            id: mate_id,
+            port_a: PortRef::component(
+                self.parent_board.trim(),
+                self.parent_connector.trim(),
+                self.parent_port.trim(),
+            ),
+            port_b: PortRef::component(
+                self.board_id.trim(),
+                self.child_connector.trim(),
+                self.child_port.trim(),
+            ),
+            kind,
+            clocking_mdeg,
+            offset_nm,
+            suppressed: false,
+        })
     }
 }
 
-/// Kind selector in the Add / Edit Interconnect form.
+/// Kind selector in the Add / Edit Connection form.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InterconnectKindChoice {
     #[default]
@@ -425,53 +317,54 @@ pub enum InterconnectKindChoice {
     BoardToBoard,
 }
 
-/// Pin-mapping selector for Board-to-Board interconnects.
+/// Pin-mapping selector for DirectMate connections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum B2bPinMapChoice {
     #[default]
+    AutoFromGeometry,
     OneToOne,
     Reversed,
 }
 
-/// Editable single wire row inside the Wire Harness authoring form.
+/// Editable single wire row inside the Cable Harness authoring form.
 #[derive(Clone, Debug)]
 pub struct WireRowDraft {
     pub wire_id: String,
     pub from_board: String,
     pub from_connector: String,
+    pub from_port: String,
     pub from_pin: String,
     pub to_board: String,
     pub to_connector: String,
+    pub to_port: String,
     pub to_pin: String,
     pub awg: String,
     pub color: String,
 }
 
-/// Editable Add / Edit Interconnect draft form.
+/// Editable Add / Edit Connection draft form.
 #[derive(Clone, Debug)]
 pub struct InterconnectEditorDraft {
-    /// Original ID if editing an existing interconnect; `None` when adding new.
+    /// Original ID if editing an existing connection; `None` when adding new.
     pub editing_id: Option<String>,
     pub kind: InterconnectKindChoice,
     pub id: String,
     pub isolated: bool,
-    // Shared board/connector A & B fields (used for FFC, B2B, and Harness 1:1 auto-fill)
+    // Shared board/connector/port A & B fields
     pub board_a: String,
     pub connector_a: String,
+    pub port_a: String,
     pub board_b: String,
     pub connector_b: String,
-    // Board-to-Board fields
+    pub port_b: String,
+    // DirectMate fields
     pub b2b_pin_map: B2bPinMapChoice,
-    // FFC/FPC Ribbon fields
-    pub contact_side_a: ContactSide,
-    pub contact_side_b: ContactSide,
+    // FlexInterconnect (FFC/FPC) fields — contact sides & pitch come from MatingPorts!
     pub cable_type: FfcCableType,
-    pub pin_count: String,
-    pub pitch_mm: String,
     pub nominal_length_mm: String,
     pub min_bend_radius_mm: String,
     pub expect_pin1_to_pin1: bool,
-    // Wire Harness (JST jumper cable) fields
+    // CableHarness fields
     pub harness_name: String,
     pub harness_sleeve: String,
     pub harness_termination_mm: String,
@@ -503,7 +396,13 @@ impl InterconnectEditorDraft {
             .into_iter()
             .next()
             .unwrap_or_else(|| "J1".into());
-        let next_idx = loaded.spec.interconnects.len() + 1;
+        let default_port = match kind {
+            InterconnectKindChoice::FfcRibbon => "ffc_slot".to_owned(),
+            InterconnectKindChoice::WireHarness | InterconnectKindChoice::BoardToBoard => {
+                "mating".to_owned()
+            }
+        };
+        let next_idx = loaded.spec.connections.len() + 1;
         let id = match kind {
             InterconnectKindChoice::WireHarness => format!("harness-{next_idx}"),
             InterconnectKindChoice::FfcRibbon => format!("ffc-{next_idx}"),
@@ -513,9 +412,11 @@ impl InterconnectEditorDraft {
             wire_id: "W1".into(),
             from_board: b1.clone(),
             from_connector: c1.clone(),
+            from_port: default_port.clone(),
             from_pin: "1".into(),
             to_board: b2.clone(),
             to_connector: c2.clone(),
+            to_port: default_port.clone(),
             to_pin: "1".into(),
             awg: "26".into(),
             color: "RED".into(),
@@ -527,14 +428,12 @@ impl InterconnectEditorDraft {
             isolated: false,
             board_a: b1,
             connector_a: c1,
+            port_a: default_port.clone(),
             board_b: b2,
             connector_b: c2,
-            b2b_pin_map: B2bPinMapChoice::OneToOne,
-            contact_side_a: ContactSide::BottomContact,
-            contact_side_b: ContactSide::BottomContact,
+            port_b: default_port,
+            b2b_pin_map: B2bPinMapChoice::AutoFromGeometry,
             cable_type: FfcCableType::SameSideTypeA,
-            pin_count: "10".into(),
-            pitch_mm: "0.50".into(),
             nominal_length_mm: "50.0".into(),
             min_bend_radius_mm: "2.0".into(),
             expect_pin1_to_pin1: true,
@@ -546,79 +445,129 @@ impl InterconnectEditorDraft {
         }
     }
 
-    fn from_interconnect(ic: &Interconnect, loaded: &LoadedAssembly) -> Self {
-        let mut draft = match ic {
-            Interconnect::WireHarness(_) => {
+    fn from_connection(conn: &AssemblyConnection, loaded: &LoadedAssembly) -> Self {
+        let mut draft = match conn {
+            AssemblyConnection::CableHarness { .. } => {
                 Self::new_default(loaded, InterconnectKindChoice::WireHarness)
             }
-            Interconnect::FfcRibbon(_) => {
+            AssemblyConnection::FlexInterconnect { .. } => {
                 Self::new_default(loaded, InterconnectKindChoice::FfcRibbon)
             }
-            Interconnect::BoardToBoard(_) => {
+            AssemblyConnection::DirectMate { .. } => {
                 Self::new_default(loaded, InterconnectKindChoice::BoardToBoard)
             }
         };
-        draft.editing_id = Some(ic.id().to_owned());
-        draft.id = ic.id().to_owned();
-        match ic {
-            Interconnect::BoardToBoard(l) => {
+        draft.editing_id = Some(conn.id().to_owned());
+        draft.id = conn.id().to_owned();
+        let split_port = |pr: &PortRef| -> (String, String, String) {
+            match pr {
+                PortRef::Component {
+                    board,
+                    designator,
+                    port,
+                } => (board.clone(), designator.clone(), port.clone()),
+                PortRef::BoardHole { board, .. } => {
+                    (board.clone(), String::new(), pr.display_label())
+                }
+                PortRef::Mechanical { mechanical, port } => {
+                    (mechanical.clone(), String::new(), port.clone())
+                }
+            }
+        };
+        match conn {
+            AssemblyConnection::DirectMate {
+                port_a,
+                port_b,
+                pin_map,
+                isolated,
+                ..
+            } => {
                 draft.kind = InterconnectKindChoice::BoardToBoard;
-                draft.board_a = l.board_a.clone();
-                draft.connector_a = l.connector_a.clone();
-                draft.board_b = l.board_b.clone();
-                draft.connector_b = l.connector_b.clone();
-                draft.b2b_pin_map = match l.pin_map {
+                let (ba, ca, pa) = split_port(port_a);
+                let (bb, cb, pb) = split_port(port_b);
+                draft.board_a = ba;
+                draft.connector_a = ca;
+                draft.port_a = pa;
+                draft.board_b = bb;
+                draft.connector_b = cb;
+                draft.port_b = pb;
+                draft.b2b_pin_map = match pin_map {
+                    PinMapMode::AutoFromGeometry => B2bPinMapChoice::AutoFromGeometry,
                     PinMapMode::Reversed => B2bPinMapChoice::Reversed,
                     PinMapMode::OneToOne | PinMapMode::Explicit(_) => B2bPinMapChoice::OneToOne,
                 };
-                draft.isolated = l.isolated;
+                draft.isolated = *isolated;
             }
-            Interconnect::FfcRibbon(l) => {
+            AssemblyConnection::FlexInterconnect {
+                port_a,
+                port_b,
+                cable_type,
+                min_bend_radius_nm,
+                nominal_length_nm,
+                expect_pin1_to_pin1,
+                isolated,
+                ..
+            } => {
                 draft.kind = InterconnectKindChoice::FfcRibbon;
-                draft.board_a = l.board_a.clone();
-                draft.connector_a = l.connector_a.clone();
-                draft.contact_side_a = l.contact_side_a;
-                draft.board_b = l.board_b.clone();
-                draft.connector_b = l.connector_b.clone();
-                draft.contact_side_b = l.contact_side_b;
-                draft.cable_type = l.cable_type;
-                draft.pin_count = l.pin_count.to_string();
-                draft.pitch_mm = format!("{:.3}", l.pitch_nm.to_mm_f64());
-                draft.nominal_length_mm = l
-                    .nominal_length_nm
+                let (ba, ca, pa) = split_port(port_a);
+                let (bb, cb, pb) = split_port(port_b);
+                draft.board_a = ba;
+                draft.connector_a = ca;
+                draft.port_a = pa;
+                draft.board_b = bb;
+                draft.connector_b = cb;
+                draft.port_b = pb;
+                draft.cable_type = *cable_type;
+                draft.nominal_length_mm = nominal_length_nm
                     .map(|n| format!("{:.1}", n.to_mm_f64()))
                     .unwrap_or_default();
-                draft.min_bend_radius_mm = format!("{:.2}", l.min_bend_radius_nm.to_mm_f64());
-                draft.expect_pin1_to_pin1 = l.expect_pin1_to_pin1;
-                draft.isolated = l.isolated;
+                draft.min_bend_radius_mm = format!("{:.2}", min_bend_radius_nm.to_mm_f64());
+                draft.expect_pin1_to_pin1 = *expect_pin1_to_pin1;
+                draft.isolated = *isolated;
             }
-            Interconnect::WireHarness(l) => {
+            AssemblyConnection::CableHarness {
+                name,
+                wires,
+                extra_termination_length_nm,
+                sleeve,
+                isolated,
+                ..
+            } => {
                 draft.kind = InterconnectKindChoice::WireHarness;
-                draft.harness_name = l.name.clone();
-                draft.harness_sleeve = l.sleeve.clone().unwrap_or_default();
+                draft.harness_name = name.clone();
+                draft.harness_sleeve = sleeve.clone().unwrap_or_default();
                 draft.harness_termination_mm =
-                    format!("{:.1}", l.extra_termination_length_nm.to_mm_f64());
-                draft.isolated = l.isolated;
-                if let Some(first) = l.wires.first() {
-                    draft.board_a = first.from_board.clone();
-                    draft.connector_a = first.from_connector.clone();
-                    draft.board_b = first.to_board.clone();
-                    draft.connector_b = first.to_connector.clone();
+                    format!("{:.1}", extra_termination_length_nm.to_mm_f64());
+                draft.isolated = *isolated;
+                if let Some(first) = wires.first() {
+                    let (ba, ca, pa) = split_port(&first.from_port);
+                    let (bb, cb, pb) = split_port(&first.to_port);
+                    draft.board_a = ba;
+                    draft.connector_a = ca;
+                    draft.port_a = pa;
+                    draft.board_b = bb;
+                    draft.connector_b = cb;
+                    draft.port_b = pb;
                     draft.harness_default_awg = first.awg.to_string();
                 }
-                draft.wires = l
-                    .wires
+                draft.wires = wires
                     .iter()
-                    .map(|w| WireRowDraft {
-                        wire_id: w.wire_id.clone(),
-                        from_board: w.from_board.clone(),
-                        from_connector: w.from_connector.clone(),
-                        from_pin: w.from_pin.clone(),
-                        to_board: w.to_board.clone(),
-                        to_connector: w.to_connector.clone(),
-                        to_pin: w.to_pin.clone(),
-                        awg: w.awg.to_string(),
-                        color: w.color.clone(),
+                    .map(|w| {
+                        let (ba, ca, pa) = split_port(&w.from_port);
+                        let (bb, cb, pb) = split_port(&w.to_port);
+                        WireRowDraft {
+                            wire_id: w.wire_id.clone(),
+                            from_board: ba,
+                            from_connector: ca,
+                            from_port: pa,
+                            from_pin: w.from_pin.clone(),
+                            to_board: bb,
+                            to_connector: cb,
+                            to_port: pb,
+                            to_pin: w.to_pin.clone(),
+                            awg: w.awg.to_string(),
+                            color: w.color.clone(),
+                        }
                     })
                     .collect();
             }
@@ -652,9 +601,11 @@ impl InterconnectEditorDraft {
                 wire_id: format!("W{}", idx + 1),
                 from_board: self.board_a.clone(),
                 from_connector: self.connector_a.clone(),
+                from_port: self.port_a.clone(),
                 from_pin,
                 to_board: self.board_b.clone(),
                 to_connector: self.connector_b.clone(),
+                to_port: self.port_b.clone(),
                 to_pin,
                 awg: awg.clone(),
                 color,
@@ -663,67 +614,67 @@ impl InterconnectEditorDraft {
         self.wires = wires;
     }
 
-    fn build_ffc_link(&self) -> Result<FfcRibbonLink, String> {
+    fn build_flex_connection(&self) -> Result<AssemblyConnection, String> {
         let id = self.id.trim();
         if id.is_empty() {
-            return Err("Interconnect ID cannot be empty".into());
+            return Err("Connection ID cannot be empty".into());
         }
-        let pin_count: u32 = self
-            .pin_count
-            .trim()
-            .parse()
-            .map_err(|_| "Pin count must be a positive integer (1–256)".to_owned())?;
-        let pitch_nm = parse_pos_nm_mm(&self.pitch_mm, "Pitch")?;
         let min_bend_radius_nm = parse_pos_nm_mm(&self.min_bend_radius_mm, "Min bend radius")?;
         let nominal_length_nm = if self.nominal_length_mm.trim().is_empty() {
             None
         } else {
             Some(parse_pos_nm_mm(&self.nominal_length_mm, "Nominal length")?)
         };
-        Ok(FfcRibbonLink {
+        Ok(AssemblyConnection::FlexInterconnect {
             id: id.to_owned(),
-            board_a: self.board_a.trim().to_owned(),
-            connector_a: self.connector_a.trim().to_owned(),
-            contact_side_a: self.contact_side_a,
-            board_b: self.board_b.trim().to_owned(),
-            connector_b: self.connector_b.trim().to_owned(),
-            contact_side_b: self.contact_side_b,
+            port_a: PortRef::component(
+                self.board_a.trim(),
+                self.connector_a.trim(),
+                self.port_a.trim(),
+            ),
+            port_b: PortRef::component(
+                self.board_b.trim(),
+                self.connector_b.trim(),
+                self.port_b.trim(),
+            ),
             cable_type: self.cable_type,
-            pin_count,
-            pitch_nm,
             thickness_nm: Nm::try_new(300_000).unwrap_or(Nm::ZERO),
             min_bend_radius_nm,
             nominal_length_nm,
             slack_nm: Nm::try_new(8_000_000).unwrap_or(Nm::ZERO),
+            waypoints_nm: Vec::new(),
             part_number: None,
             expect_pin1_to_pin1: self.expect_pin1_to_pin1,
             isolated: self.isolated,
         })
     }
 
-    fn build_interconnect(&self) -> Result<Interconnect, String> {
+    fn build_connection(&self) -> Result<AssemblyConnection, String> {
         let id = self.id.trim();
         if id.is_empty() {
-            return Err("Interconnect ID cannot be empty".into());
+            return Err("Connection ID cannot be empty".into());
         }
         match self.kind {
-            InterconnectKindChoice::BoardToBoard => {
-                Ok(Interconnect::BoardToBoard(BoardToBoardLink {
-                    id: id.to_owned(),
-                    board_a: self.board_a.trim().to_owned(),
-                    connector_a: self.connector_a.trim().to_owned(),
-                    board_b: self.board_b.trim().to_owned(),
-                    connector_b: self.connector_b.trim().to_owned(),
-                    pin_map: match self.b2b_pin_map {
-                        B2bPinMapChoice::OneToOne => PinMapMode::OneToOne,
-                        B2bPinMapChoice::Reversed => PinMapMode::Reversed,
-                    },
-                    isolated: self.isolated,
-                }))
-            }
-            InterconnectKindChoice::FfcRibbon => {
-                Ok(Interconnect::FfcRibbon(self.build_ffc_link()?))
-            }
+            InterconnectKindChoice::BoardToBoard => Ok(AssemblyConnection::DirectMate {
+                id: id.to_owned(),
+                port_a: PortRef::component(
+                    self.board_a.trim(),
+                    self.connector_a.trim(),
+                    self.port_a.trim(),
+                ),
+                port_b: PortRef::component(
+                    self.board_b.trim(),
+                    self.connector_b.trim(),
+                    self.port_b.trim(),
+                ),
+                pin_map: match self.b2b_pin_map {
+                    B2bPinMapChoice::AutoFromGeometry => PinMapMode::AutoFromGeometry,
+                    B2bPinMapChoice::OneToOne => PinMapMode::OneToOne,
+                    B2bPinMapChoice::Reversed => PinMapMode::Reversed,
+                },
+                isolated: self.isolated,
+            }),
+            InterconnectKindChoice::FfcRibbon => self.build_flex_connection(),
             InterconnectKindChoice::WireHarness => {
                 if self.wires.is_empty() {
                     return Err("Add at least one wire to the harness".into());
@@ -748,11 +699,17 @@ impl InterconnectEditorDraft {
                         .map_err(|_| format!("Wire '{}' AWG must be 1–40", w.wire_id))?;
                     wires.push(HarnessWire {
                         wire_id: w.wire_id.trim().to_owned(),
-                        from_board: w.from_board.trim().to_owned(),
-                        from_connector: w.from_connector.trim().to_owned(),
+                        from_port: PortRef::component(
+                            w.from_board.trim(),
+                            w.from_connector.trim(),
+                            w.from_port.trim(),
+                        ),
                         from_pin: w.from_pin.trim().to_owned(),
-                        to_board: w.to_board.trim().to_owned(),
-                        to_connector: w.to_connector.trim().to_owned(),
+                        to_port: PortRef::component(
+                            w.to_board.trim(),
+                            w.to_connector.trim(),
+                            w.to_port.trim(),
+                        ),
                         to_pin: w.to_pin.trim().to_owned(),
                         awg,
                         color: w.color.trim().to_owned(),
@@ -761,15 +718,15 @@ impl InterconnectEditorDraft {
                         conductor_kind: ConductorKind::DiscreteWire,
                     });
                 }
-                Ok(Interconnect::WireHarness(WireHarnessLink {
+                Ok(AssemblyConnection::CableHarness {
                     id: id.to_owned(),
                     name,
                     wires,
-                    route_waypoints_nm: Vec::new(),
+                    waypoints_nm: Vec::new(),
                     extra_termination_length_nm,
                     sleeve,
                     isolated: self.isolated,
-                }))
+                })
             }
         }
     }
@@ -1361,10 +1318,8 @@ impl AssemblyInspectorState {
             prefix: Some(prefix),
             board_id: None,
             project_path: Some(stored_path),
-            placement: BoardPlacement::Explicit {
-                origin_nm: [origin_x_nm, Nm::ZERO, Nm::ZERO],
-                rotation_mdeg: [Angle::ZERO; 3],
-            },
+            grounded: true,
+            initial_pose: TransformSpec::new([origin_x_nm, Nm::ZERO, Nm::ZERO], [Angle::ZERO; 3]),
             thickness_override_nm: None,
             substrate: BoardSubstrate::Rigid,
             bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -1402,26 +1357,18 @@ impl AssemblyInspectorState {
         loaded.drafts.remove(board_id);
         loaded.board_revisions.remove(board_id);
         loaded.board_statuses.remove(board_id);
-        // Reset any child board mated to the removed board back to Explicit origin.
-        for b in &mut loaded.spec.boards {
-            if let BoardPlacement::Mate(m) = &b.placement
-                && m.parent_board() == board_id
-            {
-                b.placement = BoardPlacement::Explicit {
-                    origin_nm: [Nm::ZERO; 3],
-                    rotation_mdeg: [Angle::ZERO; 3],
-                };
-            }
-        }
-        // Remove interconnects referencing the removed board.
-        loaded.spec.interconnects.retain(|ic| match ic {
-            Interconnect::BoardToBoard(l) => l.board_a != board_id && l.board_b != board_id,
-            Interconnect::FfcRibbon(l) => l.board_a != board_id && l.board_b != board_id,
-            Interconnect::WireHarness(l) => !l
-                .wires
-                .iter()
-                .any(|w| w.from_board == board_id || w.to_board == board_id),
+        // Remove mates, connections, and net bridges referencing the removed board.
+        loaded.spec.mates.retain(|m| {
+            m.port_a.board_id() != Some(board_id) && m.port_b.board_id() != Some(board_id)
         });
+        loaded
+            .spec
+            .connections
+            .retain(|c| !c.references_board(board_id));
+        loaded
+            .spec
+            .net_bridges
+            .retain(|br| br.board_a != board_id && br.board_b != board_id);
         loaded.dirty = true;
         if self
             .mate_editor
@@ -1438,19 +1385,22 @@ impl AssemblyInspectorState {
         Ok(())
     }
 
-    /// Apply a new [`BoardPlacement`] to `board_id`, validating and live re-solving.
-    pub fn apply_board_placement(
+    /// Apply an explicit grounded pose (`TransformSpec`) to `board_id`, validating
+    /// and live re-solving via [`SolidCraftAssemblySolver`].
+    pub fn apply_board_pose(
         &mut self,
         board_id: &str,
-        placement: BoardPlacement,
+        grounded: bool,
+        pose: TransformSpec,
     ) -> Result<(), String> {
-        self.apply_board_placement_inner(board_id, placement, true)
+        self.apply_board_pose_inner(board_id, grounded, pose, true)
     }
 
-    fn apply_board_placement_inner(
+    fn apply_board_pose_inner(
         &mut self,
         board_id: &str,
-        placement: BoardPlacement,
+        grounded: bool,
+        pose: TransformSpec,
         record_undo: bool,
     ) -> Result<(), String> {
         let Some(loaded) = self.loaded.as_mut() else {
@@ -1463,16 +1413,19 @@ impl AssemblyInspectorState {
             .iter_mut()
             .find(|b| b.id == board_id)
             .ok_or_else(|| format!("Board '{board_id}' not found"))?;
-        entry.placement = placement;
+        entry.grounded = grounded;
+        entry.initial_pose = pose;
         candidate.validate()?;
         let refs: BTreeMap<String, &Project> = loaded
             .projects
             .iter()
             .map(|(k, v)| (k.clone(), v))
             .collect();
-        let resolved = ResolvedAssembly::solve(&candidate, &refs)?;
-        let report = check_assembly(&candidate, &refs)?;
-        let unified_bom = build_unified_bom(&candidate, &refs)?;
+        let resolved =
+            ResolvedAssembly::solve_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let report = check_assembly_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let unified_bom =
+            build_unified_bom_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1484,7 +1437,7 @@ impl AssemblyInspectorState {
                 self.undo_stack.remove(0);
             }
             self.undo_stack.push(AssemblyUndoEntry {
-                label: format!("placement edit on '{board_id}'"),
+                label: format!("pose edit on '{board_id}'"),
                 spec: prev_spec,
             });
             self.redo_stack.clear();
@@ -1492,84 +1445,41 @@ impl AssemblyInspectorState {
         self.mark_mutated();
         self.panel_plan = None;
         self.error = None;
-        self.status_note = Some(format!("Updated mate for '{board_id}'"));
+        self.status_note = Some(format!("Updated pose for '{board_id}'"));
         Ok(())
     }
 
-    /// Explicitly detach a parametrically mated board into [`BoardPlacement::Explicit`]
-    /// while preserving its exact resolved 3D transform (both position AND rotation!).
-    pub fn detach_board_mate(&mut self, board_id: &str) -> Result<(), String> {
-        let Some(loaded) = &self.loaded else {
-            return Err("No active assembly".into());
-        };
-        let entry = loaded
-            .spec
-            .board(board_id)
-            .ok_or_else(|| format!("Board '{board_id}' not found"))?;
-        if matches!(entry.placement, BoardPlacement::Explicit { .. }) {
-            self.status_note = Some(format!(
-                "Board '{board_id}' already uses explicit placement."
-            ));
-            return Ok(());
-        }
-        let rb = loaded.resolved.boards.get(board_id).ok_or_else(|| {
-            format!("Board '{board_id}' transform is unresolved; cannot detach mate.")
-        })?;
-        let origin_mm = rb.transform.translation;
-        let rot_deg = transform3_to_intrinsic_xyz_deg(&rb.transform);
-        let placement = BoardPlacement::Explicit {
-            origin_nm: [
-                Nm::from_mm_f64_rounded(origin_mm[0]).map_err(|e| e.to_string())?,
-                Nm::from_mm_f64_rounded(origin_mm[1]).map_err(|e| e.to_string())?,
-                Nm::from_mm_f64_rounded(origin_mm[2]).map_err(|e| e.to_string())?,
-            ],
-            rotation_mdeg: [
-                Angle::from_degrees_f64_rounded(rot_deg[0]).map_err(|e| e.to_string())?,
-                Angle::from_degrees_f64_rounded(rot_deg[1]).map_err(|e| e.to_string())?,
-                Angle::from_degrees_f64_rounded(rot_deg[2]).map_err(|e| e.to_string())?,
-            ],
-        };
-        self.apply_board_placement(board_id, placement)?;
-        self.status_note = Some(format!(
-            "Detached mate for '{board_id}' (preserved resolved 3D transform)."
-        ));
-        Ok(())
-    }
-
-    /// Add or update an [`Interconnect`] in the loaded assembly and live re-solve.
-    pub fn upsert_interconnect(
+    /// Add an [`AssemblyMate`] positioning `child_board_id` (marking it ungrounded)
+    /// and live re-solve via [`SolidCraftAssemblySolver`].
+    pub fn add_board_mate(
         &mut self,
-        editing_id: Option<&str>,
-        interconnect: Interconnect,
+        child_board_id: &str,
+        mate: AssemblyMate,
     ) -> Result<(), String> {
         let Some(loaded) = self.loaded.as_mut() else {
             return Err("No active assembly".into());
         };
         let prev_spec = loaded.spec.clone();
         let mut candidate = loaded.spec.clone();
-        let ic_id = interconnect.id().to_owned();
-        if let Some(orig) = editing_id {
-            if let Some(slot) = candidate
-                .interconnects
-                .iter_mut()
-                .find(|ic| ic.id() == orig)
-            {
-                *slot = interconnect;
-            } else {
-                candidate.interconnects.push(interconnect);
-            }
-        } else {
-            candidate.interconnects.push(interconnect);
-        }
+        let entry = candidate
+            .boards
+            .iter_mut()
+            .find(|b| b.id == child_board_id)
+            .ok_or_else(|| format!("Board '{child_board_id}' not found"))?;
+        entry.grounded = false;
+        let mate_id = mate.id.clone();
+        candidate.mates.push(mate);
         candidate.validate()?;
         let refs: BTreeMap<String, &Project> = loaded
             .projects
             .iter()
             .map(|(k, v)| (k.clone(), v))
             .collect();
-        let resolved = ResolvedAssembly::solve(&candidate, &refs)?;
-        let report = check_assembly(&candidate, &refs)?;
-        let unified_bom = build_unified_bom(&candidate, &refs)?;
+        let resolved =
+            ResolvedAssembly::solve_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let report = check_assembly_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let unified_bom =
+            build_unified_bom_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1580,31 +1490,164 @@ impl AssemblyInspectorState {
             self.undo_stack.remove(0);
         }
         self.undo_stack.push(AssemblyUndoEntry {
-            label: format!("interconnect '{ic_id}'"),
+            label: format!("add mate '{mate_id}'"),
+            spec: prev_spec,
+        });
+        self.redo_stack.clear();
+        self.mark_mutated();
+        self.panel_plan = None;
+        self.error = None;
+        self.status_note = Some(format!("Added mate '{mate_id}' for '{child_board_id}'"));
+        Ok(())
+    }
+
+    /// Explicitly detach a parametrically mated board into a grounded explicit pose
+    /// while preserving its exact resolved 3D transform (both position AND rotation!).
+    pub fn detach_board_mate(&mut self, board_id: &str) -> Result<(), String> {
+        let Some(loaded) = &self.loaded else {
+            return Err("No active assembly".into());
+        };
+        let _entry = loaded
+            .spec
+            .board(board_id)
+            .ok_or_else(|| format!("Board '{board_id}' not found"))?;
+        if !board_is_mated(&loaded.spec, board_id) {
+            self.status_note = Some(format!(
+                "Board '{board_id}' already uses a grounded explicit pose."
+            ));
+            return Ok(());
+        }
+        let rb = loaded.resolved.boards.get(board_id).ok_or_else(|| {
+            format!("Board '{board_id}' transform is unresolved; cannot detach mate.")
+        })?;
+        let origin_mm = rb.transform.translation;
+        let rot_deg = transform3_to_intrinsic_xyz_deg(&rb.transform);
+        let pose = TransformSpec::new(
+            [
+                Nm::from_mm_f64_rounded(origin_mm[0]).map_err(|e| e.to_string())?,
+                Nm::from_mm_f64_rounded(origin_mm[1]).map_err(|e| e.to_string())?,
+                Nm::from_mm_f64_rounded(origin_mm[2]).map_err(|e| e.to_string())?,
+            ],
+            [
+                Angle::from_degrees_f64_rounded(rot_deg[0]).map_err(|e| e.to_string())?,
+                Angle::from_degrees_f64_rounded(rot_deg[1]).map_err(|e| e.to_string())?,
+                Angle::from_degrees_f64_rounded(rot_deg[2]).map_err(|e| e.to_string())?,
+            ],
+        );
+
+        let Some(loaded_mut) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        let prev_spec = loaded_mut.spec.clone();
+        let mut candidate = loaded_mut.spec.clone();
+        candidate.mates.retain(|m| {
+            m.port_a.board_id() != Some(board_id) && m.port_b.board_id() != Some(board_id)
+        });
+        if let Some(entry) = candidate.boards.iter_mut().find(|b| b.id == board_id) {
+            entry.grounded = true;
+            entry.initial_pose = pose;
+        }
+        candidate.validate()?;
+        let refs: BTreeMap<String, &Project> = loaded_mut
+            .projects
+            .iter()
+            .map(|(k, v)| (k.clone(), v))
+            .collect();
+        let resolved =
+            ResolvedAssembly::solve_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let report = check_assembly_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let unified_bom =
+            build_unified_bom_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        loaded_mut.spec = candidate;
+        loaded_mut.resolved = resolved;
+        loaded_mut.report = report;
+        loaded_mut.unified_bom = unified_bom;
+        loaded_mut.solve_error = None;
+        loaded_mut.dirty = true;
+        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(AssemblyUndoEntry {
+            label: format!("detach mate on '{board_id}'"),
+            spec: prev_spec,
+        });
+        self.redo_stack.clear();
+        self.mark_mutated();
+        self.panel_plan = None;
+        self.error = None;
+        self.status_note = Some(format!(
+            "Detached mate for '{board_id}' (preserved resolved 3D transform)."
+        ));
+        Ok(())
+    }
+
+    /// Add or update an [`AssemblyConnection`] in the loaded assembly and live re-solve.
+    pub fn upsert_connection(
+        &mut self,
+        editing_id: Option<&str>,
+        connection: AssemblyConnection,
+    ) -> Result<(), String> {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        let prev_spec = loaded.spec.clone();
+        let mut candidate = loaded.spec.clone();
+        let ic_id = connection.id().to_owned();
+        if let Some(orig) = editing_id {
+            if let Some(slot) = candidate.connections.iter_mut().find(|ic| ic.id() == orig) {
+                *slot = connection;
+            } else {
+                candidate.connections.push(connection);
+            }
+        } else {
+            candidate.connections.push(connection);
+        }
+        candidate.validate()?;
+        let refs: BTreeMap<String, &Project> = loaded
+            .projects
+            .iter()
+            .map(|(k, v)| (k.clone(), v))
+            .collect();
+        let resolved =
+            ResolvedAssembly::solve_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let report = check_assembly_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let unified_bom =
+            build_unified_bom_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        loaded.spec = candidate;
+        loaded.resolved = resolved;
+        loaded.report = report;
+        loaded.unified_bom = unified_bom;
+        loaded.solve_error = None;
+        loaded.dirty = true;
+        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(AssemblyUndoEntry {
+            label: format!("connection '{ic_id}'"),
             spec: prev_spec,
         });
         self.redo_stack.clear();
         self.mark_mutated();
         self.error = None;
-        self.status_note = Some(format!("Saved interconnect '{ic_id}'"));
+        self.status_note = Some(format!("Saved connection '{ic_id}'"));
         Ok(())
     }
 
-    /// Delete an interconnect by ID and live re-solve.
-    pub fn remove_interconnect(&mut self, id: &str) -> Result<(), String> {
+    /// Delete a connection by ID and live re-solve.
+    pub fn remove_connection(&mut self, id: &str) -> Result<(), String> {
         if self.loaded.is_none() {
             return Err("No active assembly".into());
         }
-        self.record_undo_snapshot(format!("remove interconnect '{id}'"));
+        self.record_undo_snapshot(format!("remove connection '{id}'"));
         let Some(loaded) = self.loaded.as_mut() else {
             return Err("No active assembly".into());
         };
-        loaded.spec.interconnects.retain(|ic| ic.id() != id);
+        loaded.spec.connections.retain(|ic| ic.id() != id);
         loaded.dirty = true;
         recompute_loaded(loaded)?;
         self.mark_mutated();
         self.error = None;
-        self.status_note = Some(format!("Removed interconnect '{id}'"));
+        self.status_note = Some(format!("Removed connection '{id}'"));
         Ok(())
     }
 
@@ -1978,12 +2021,17 @@ impl AssemblyInspectorState {
     }
 }
 
+fn board_is_mated(spec: &AssemblySpec, board_id: &str) -> bool {
+    let is_grounded = spec.board(board_id).is_some_and(|b| b.grounded);
+    !is_grounded
+        && spec.mates.iter().any(|m| {
+            !m.suppressed
+                && (m.port_a.board_id() == Some(board_id) || m.port_b.board_id() == Some(board_id))
+        })
+}
+
 fn empty_resolved_assembly() -> ResolvedAssembly {
-    ResolvedAssembly {
-        boards: BTreeMap::new(),
-        mechanicals: BTreeMap::new(),
-        solve_order: Vec::new(),
-    }
+    ResolvedAssembly::default()
 }
 
 fn empty_check_report() -> AssemblyCheckReport {
@@ -1993,6 +2041,7 @@ fn empty_check_report() -> AssemblyCheckReport {
         interconnect_count: 0,
         findings: Vec::new(),
         cross_board_nets: Vec::new(),
+        net_graph: CrossBoardNetGraph::default(),
         resolved_interconnects: Vec::new(),
         resolved_ffcs: Vec::new(),
         resolved_harnesses: Vec::new(),
@@ -2053,9 +2102,9 @@ fn recompute_loaded(loaded: &mut LoadedAssembly) -> Result<(), String> {
         .map(|(k, v)| (k.clone(), v))
         .collect();
     match (
-        ResolvedAssembly::solve(&loaded.spec, &refs),
-        check_assembly(&loaded.spec, &refs),
-        build_unified_bom(&loaded.spec, &refs),
+        ResolvedAssembly::solve_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver),
+        check_assembly_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver),
+        build_unified_bom_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver),
     ) {
         (Ok(resolved), Ok(report), Ok(unified_bom)) => {
             loaded.resolved = resolved;
@@ -2119,9 +2168,10 @@ pub fn load_assembly(asm_path: &Path) -> Result<LoadedAssembly, String> {
     }
 
     let refs: BTreeMap<String, &Project> = projects.iter().map(|(k, v)| (k.clone(), v)).collect();
-    let resolved = ResolvedAssembly::solve(&spec, &refs)?;
-    let report = check_assembly(&spec, &refs)?;
-    let unified_bom = build_unified_bom(&spec, &refs)?;
+    let solver = SolidCraftAssemblySolver;
+    let resolved = ResolvedAssembly::solve_with_solver(&spec, &refs, &solver)?;
+    let report = check_assembly_with_solver(&spec, &refs, &solver)?;
+    let unified_bom = build_unified_bom_with_solver(&spec, &refs, &solver)?;
 
     Ok(LoadedAssembly {
         path: Some(asm_path.to_path_buf()),
@@ -2332,11 +2382,31 @@ fn build_wire_harness_sc_specs(loaded: &LoadedAssembly) -> Result<Vec<WireHarnes
         .map(|(k, v)| (k.clone(), v))
         .collect();
     let mut specs = Vec::new();
-    for ic in &loaded.spec.interconnects {
-        let Interconnect::WireHarness(link) = ic else {
+    for conn in &loaded.spec.connections {
+        let AssemblyConnection::CableHarness {
+            id,
+            name,
+            wires,
+            waypoints_nm,
+            extra_termination_length_nm,
+            sleeve,
+            ..
+        } = conn
+        else {
             continue;
         };
-        let resolved = ResolvedHarness::resolve(link, &loaded.resolved, &refs)?;
+        let resolved = ResolvedHarness::resolve(
+            CableHarnessInput {
+                id,
+                name,
+                wires,
+                waypoints_nm,
+                extra_termination_length_nm: *extra_termination_length_nm,
+                sleeve: sleeve.as_deref(),
+            },
+            &loaded.resolved,
+            &refs,
+        )?;
         let Some(first_wire) = resolved.wires.first() else {
             continue;
         };
@@ -2461,28 +2531,6 @@ fn connector_pin_numbers(project: Option<&Project>, designator: &str) -> Vec<Str
     pins
 }
 
-/// Discover mounting hole / boss datum coordinates (in mm) on `project`.
-fn board_mounting_holes_mm(project: Option<&Project>) -> Vec<(String, [f64; 3])> {
-    let Some(project) = project else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for pl in &project.placements {
-        let Some(inst) = project.instance(pl.instance) else {
-            continue;
-        };
-        let upper = inst.designator.to_ascii_uppercase();
-        if upper.starts_with('H') || upper.starts_with("MH") || upper.starts_with("MT") {
-            let pos = pl.position_mm();
-            out.push((
-                format!("{} ({:.1}, {:.1}) mm", inst.designator, pos[0], pos[1]),
-                [pos[0], pos[1], 0.0],
-            ));
-        }
-    }
-    out
-}
-
 fn parse_nm_mm(raw: &str, label: &str) -> Result<Nm, String> {
     let v: f64 = raw
         .trim()
@@ -2511,17 +2559,6 @@ fn parse_angle_deg(raw: &str, label: &str) -> Result<Angle, String> {
         return Err(format!("{label} must be finite"));
     }
     Angle::from_degrees_f64_rounded(v).map_err(|e| format!("{label}: {e}"))
-}
-
-fn parse_signed_angle_deg(raw: &str, label: &str) -> Result<SignedAngle, String> {
-    let v: f64 = raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("{label} must be a finite angle in degrees"))?;
-    if !v.is_finite() {
-        return Err(format!("{label} must be finite"));
-    }
-    SignedAngle::from_degrees_f64_rounded(v).map_err(|e| format!("{label}: {e}"))
 }
 
 /// Render the Multi-Board Assembly Authoring & Inspector window while open.
@@ -2622,7 +2659,7 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
         let Some(loaded_summary) = state.loaded.as_ref().map(|l| {
             (
                 l.spec.boards.len(),
-                l.spec.interconnects.len(),
+                l.spec.connections.len(),
                 l.report.errors().count(),
                 l.report.warnings().count(),
                 l.report.passed(),
@@ -2777,8 +2814,8 @@ pub fn assembly_window_ui(ctx: &egui::Context, state: &mut AssemblyInspectorStat
             Some(true) => {
                 if let Some(draft) = state.ic_editor.clone() {
                     match draft
-                        .build_interconnect()
-                        .and_then(|ic| state.upsert_interconnect(draft.editing_id.as_deref(), ic))
+                        .build_connection()
+                        .and_then(|ic| state.upsert_connection(draft.editing_id.as_deref(), ic))
                     {
                         Ok(()) => state.ic_editor = None,
                         Err(e) => state.error = Some(e),
@@ -2847,43 +2884,37 @@ fn render_boards_tab(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut Assembl
             for entry in &loaded.spec.boards {
                 let title = entry.title.as_deref().unwrap_or(entry.id.as_str());
                 let prefix = entry.effective_prefix();
-                let mate_desc = match &entry.placement {
-                    BoardPlacement::Explicit { origin_nm, .. } => format!(
-                        "Root / Explicit @ ({:.1}, {:.1}, {:.1}) mm",
-                        origin_nm[0].to_mm_f64(),
-                        origin_nm[1].to_mm_f64(),
-                        origin_nm[2].to_mm_f64(),
-                    ),
-                    BoardPlacement::Mate(MateConstraint::StackedBoardToBoard {
-                        parent_board,
-                        parent_connector,
-                        child_connector,
-                        mated_height_nm,
-                        face_to_face,
-                        ..
-                    }) => format!(
-                        "↳ Stacked over {parent_board}.{parent_connector} ↔ {child_connector} @ {:.2} mm{}",
-                        mated_height_nm.to_mm_f64(),
-                        if *face_to_face { " (face-to-face)" } else { "" },
-                    ),
-                    BoardPlacement::Mate(MateConstraint::RightAngle {
-                        parent_board,
-                        parent_connector,
-                        child_connector,
-                        angle_mdeg,
-                        ..
-                    }) => format!(
-                        "↳ Right-angle {:.1}° on {parent_board}.{parent_connector} ↔ {child_connector}",
-                        angle_mdeg.to_degrees_f64(),
-                    ),
-                    BoardPlacement::Mate(MateConstraint::MountingBossOffset {
-                        parent_board,
-                        standoff_height_nm,
-                        ..
-                    }) => format!(
-                        "↳ Mounting boss over {parent_board} @ {:.2} mm standoff",
-                        standoff_height_nm.to_mm_f64()
-                    ),
+                let board_mates: Vec<&AssemblyMate> = loaded
+                    .spec
+                    .mates
+                    .iter()
+                    .filter(|m| {
+                        !m.suppressed
+                            && (m.port_a.board_id() == Some(entry.id.as_str())
+                                || m.port_b.board_id() == Some(entry.id.as_str()))
+                    })
+                    .collect();
+                let is_mated = board_is_mated(&loaded.spec, &entry.id);
+                let mate_desc = if is_mated {
+                    let labels: Vec<String> = board_mates
+                        .iter()
+                        .map(|m| {
+                            format!(
+                                "{} ↔ {}",
+                                m.port_a.display_label(),
+                                m.port_b.display_label()
+                            )
+                        })
+                        .collect();
+                    format!("↳ Mated ({})", labels.join(", "))
+                } else {
+                    format!(
+                        "{} @ ({:.1}, {:.1}, {:.1}) mm",
+                        if entry.grounded { "Grounded" } else { "Free" },
+                        entry.initial_pose.origin_nm[0].to_mm_f64(),
+                        entry.initial_pose.origin_nm[1].to_mm_f64(),
+                        entry.initial_pose.origin_nm[2].to_mm_f64(),
+                    )
                 };
                 kit::value_row(ui, &format!("{prefix} · {title}"), &mate_desc);
                 let substrate_desc = match &entry.substrate {
@@ -2934,9 +2965,7 @@ fn render_boards_tab(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut Assembl
                     {
                         edit_board = Some(entry.id.clone());
                     }
-                    if matches!(entry.placement, BoardPlacement::Mate(_))
-                        && ui_kit::button(ui, "Detach mate", Button::Small).clicked()
-                    {
+                    if is_mated && ui_kit::button(ui, "Detach mate", Button::Small).clicked() {
                         detach_board = Some(entry.id.clone());
                     }
                     if ui_kit::button(ui, format!("Remove ({})", entry.id), Button::Small).clicked()
@@ -2973,8 +3002,9 @@ fn render_boards_tab(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut Assembl
         state.error = Some(e);
     }
 
-    // Inline Mate Editor section
-    let mut apply_mate: Option<(String, Result<BoardPlacement, String>)> = None;
+    // Inline Pose / Port Mate Editor section
+    let mut apply_pose: Option<(String, bool, Result<TransformSpec, String>)> = None;
+    let mut apply_port_mate: Option<(String, Result<AssemblyMate, String>)> = None;
     let mut close_mate = false;
     if let (Some(loaded), Some(draft)) = (&state.loaded, state.mate_editor.as_mut()) {
         let board_id = draft.board_id.clone();
@@ -2987,35 +3017,35 @@ fn render_boards_tab(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut Assembl
             .collect();
         let parent_conns = board_connector_designators(loaded.projects.get(&draft.parent_board));
         let child_conns = board_connector_designators(loaded.projects.get(&board_id));
-        let parent_holes = board_mounting_holes_mm(loaded.projects.get(&draft.parent_board));
-        let child_holes = board_mounting_holes_mm(loaded.projects.get(&board_id));
+        let next_mate_id = format!("mate-{}", loaded.spec.mates.len() + 1);
 
         kit::section(
             ui,
             "asm-mate-editor",
-            &format!("Mate editor · {board_id}"),
+            &format!("Pose & port mate editor · {board_id}"),
             true,
             None,
             |ui| {
                 let kinds = [
-                    (MateKindChoice::Explicit, "Explicit XYZ + Euler".to_owned()),
                     (
-                        MateKindChoice::StackedBoardToBoard,
-                        "Stacked Board-to-Board".to_owned(),
+                        MateKindChoice::GroundedPose,
+                        "Grounded / Initial Pose (XYZ + Euler)".to_owned(),
+                    ),
+                    (MateKindChoice::RigidPortMate, "Rigid Port Mate".to_owned()),
+                    (
+                        MateKindChoice::CoaxialPortMate,
+                        "Coaxial Port Mate (Standoff / Hole)".to_owned(),
                     ),
                     (
-                        MateKindChoice::RightAngle,
-                        "Right-Angle Connector".to_owned(),
-                    ),
-                    (
-                        MateKindChoice::MountingBossOffset,
-                        "Mounting Boss / Standoff".to_owned(),
+                        MateKindChoice::PlanarFlushMate,
+                        "Planar Flush Port Mate".to_owned(),
                     ),
                 ];
-                kit::choice_row(ui, "Mate kind", &mut draft.kind, &kinds);
+                kit::choice_row(ui, "Mode", &mut draft.kind, &kinds);
 
                 match draft.kind {
-                    MateKindChoice::Explicit => {
+                    MateKindChoice::GroundedPose => {
+                        kit::check_row(ui, "Grounded (fixed)", &mut draft.grounded);
                         kit::text_row(ui, "Origin X (mm)", &mut draft.origin_mm[0]);
                         kit::text_row(ui, "Origin Y (mm)", &mut draft.origin_mm[1]);
                         kit::text_row(ui, "Origin Z (mm)", &mut draft.origin_mm[2]);
@@ -3023,7 +3053,9 @@ fn render_boards_tab(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut Assembl
                         kit::text_row(ui, "Rotation Y (deg)", &mut draft.rot_deg[1]);
                         kit::text_row(ui, "Rotation Z (deg)", &mut draft.rot_deg[2]);
                     }
-                    MateKindChoice::StackedBoardToBoard => {
+                    MateKindChoice::RigidPortMate
+                    | MateKindChoice::CoaxialPortMate
+                    | MateKindChoice::PlanarFlushMate => {
                         if !other_boards.is_empty() {
                             if !other_boards.iter().any(|(id, _)| *id == draft.parent_board) {
                                 draft.parent_board = other_boards[0].0.clone();
@@ -3035,134 +3067,41 @@ fn render_boards_tab(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut Assembl
                                 &other_boards,
                             );
                         } else {
-                            kit::note(ui, "Add another board to create a parent-child mate.");
+                            kit::note(ui, "Add another board to create a port-to-port mate.");
                         }
                         connector_picker_row(
                             ui,
-                            "Parent connector",
+                            "Parent component",
                             &mut draft.parent_connector,
                             &parent_conns,
                         );
+                        kit::text_row(ui, "Parent port", &mut draft.parent_port);
                         connector_picker_row(
                             ui,
-                            "Child connector",
+                            "Child component",
                             &mut draft.child_connector,
                             &child_conns,
                         );
-                        kit::text_row(ui, "Mated height (mm)", &mut draft.mated_height_mm);
-                        kit::text_row(ui, "Rotation Z (deg)", &mut draft.mate_rotation_deg);
-                        kit::check_row(ui, "Face-to-face", &mut draft.face_to_face);
-                    }
-                    MateKindChoice::RightAngle => {
-                        if !other_boards.is_empty() {
-                            if !other_boards.iter().any(|(id, _)| *id == draft.parent_board) {
-                                draft.parent_board = other_boards[0].0.clone();
-                            }
-                            kit::choice_row(
-                                ui,
-                                "Parent board",
-                                &mut draft.parent_board,
-                                &other_boards,
-                            );
-                        } else {
-                            kit::note(ui, "Add another board to create a parent-child mate.");
-                        }
-                        connector_picker_row(
-                            ui,
-                            "Parent connector",
-                            &mut draft.parent_connector,
-                            &parent_conns,
-                        );
-                        connector_picker_row(
-                            ui,
-                            "Child connector",
-                            &mut draft.child_connector,
-                            &child_conns,
-                        );
-                        kit::text_row(ui, "Offset X (mm)", &mut draft.right_angle_offset_mm[0]);
-                        kit::text_row(ui, "Offset Y (mm)", &mut draft.right_angle_offset_mm[1]);
-                        kit::text_row(ui, "Offset Z (mm)", &mut draft.right_angle_offset_mm[2]);
-                        let axes = [
-                            (FoldAxis::X, "X axis".to_owned()),
-                            (FoldAxis::Y, "Y axis".to_owned()),
-                        ];
-                        kit::choice_row(ui, "Fold axis", &mut draft.fold_axis, &axes);
-                        kit::text_row(ui, "Angle (deg)", &mut draft.angle_deg);
-                    }
-                    MateKindChoice::MountingBossOffset => {
-                        if !other_boards.is_empty() {
-                            if !other_boards.iter().any(|(id, _)| *id == draft.parent_board) {
-                                draft.parent_board = other_boards[0].0.clone();
-                            }
-                            kit::choice_row(
-                                ui,
-                                "Parent board",
-                                &mut draft.parent_board,
-                                &other_boards,
-                            );
-                        } else {
-                            kit::note(ui, "Add another board to create a parent-child mate.");
-                        }
-                        if !parent_holes.is_empty() {
-                            let mut picked = usize::MAX;
-                            let hole_opts: Vec<(usize, String)> = std::iter::once((
-                                usize::MAX,
-                                "Pick parent mounting hole…".to_owned(),
-                            ))
-                            .chain(
-                                parent_holes
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, (label, _))| (i, label.clone())),
-                            )
-                            .collect();
-                            if kit::choice_row(ui, "Parent hole", &mut picked, &hole_opts)
-                                && let Some((_, pos)) = parent_holes.get(picked)
-                            {
-                                draft.parent_datum_mm = [
-                                    format!("{:.3}", pos[0]),
-                                    format!("{:.3}", pos[1]),
-                                    format!("{:.3}", pos[2]),
-                                ];
-                            }
-                        }
-                        kit::text_row(ui, "Parent datum X (mm)", &mut draft.parent_datum_mm[0]);
-                        kit::text_row(ui, "Parent datum Y (mm)", &mut draft.parent_datum_mm[1]);
-                        kit::text_row(ui, "Parent datum Z (mm)", &mut draft.parent_datum_mm[2]);
-                        if !child_holes.is_empty() {
-                            let mut picked = usize::MAX;
-                            let hole_opts: Vec<(usize, String)> = std::iter::once((
-                                usize::MAX,
-                                "Pick child mounting hole…".to_owned(),
-                            ))
-                            .chain(
-                                child_holes
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, (label, _))| (i, label.clone())),
-                            )
-                            .collect();
-                            if kit::choice_row(ui, "Child hole", &mut picked, &hole_opts)
-                                && let Some((_, pos)) = child_holes.get(picked)
-                            {
-                                draft.child_datum_mm = [
-                                    format!("{:.3}", pos[0]),
-                                    format!("{:.3}", pos[1]),
-                                    format!("{:.3}", pos[2]),
-                                ];
-                            }
-                        }
-                        kit::text_row(ui, "Child datum X (mm)", &mut draft.child_datum_mm[0]);
-                        kit::text_row(ui, "Child datum Y (mm)", &mut draft.child_datum_mm[1]);
-                        kit::text_row(ui, "Child datum Z (mm)", &mut draft.child_datum_mm[2]);
-                        kit::text_row(ui, "Standoff height (mm)", &mut draft.standoff_height_mm);
-                        kit::text_row(ui, "Rotation Z (deg)", &mut draft.mate_rotation_deg);
+                        kit::text_row(ui, "Child port", &mut draft.child_port);
+                        kit::text_row(ui, "Axial offset (mm)", &mut draft.offset_mm);
+                        kit::text_row(ui, "Clocking (deg)", &mut draft.clocking_deg);
                     }
                 }
 
                 kit::actions(ui, |ui| {
-                    if ui_kit::button(ui, "Apply mate", Button::Primary).clicked() {
-                        apply_mate = Some((board_id.clone(), draft.build_placement()));
+                    if ui_kit::button(ui, "Apply", Button::Primary).clicked() {
+                        match draft.kind {
+                            MateKindChoice::GroundedPose => {
+                                apply_pose =
+                                    Some((board_id.clone(), draft.grounded, draft.build_pose()));
+                            }
+                            _ => {
+                                apply_port_mate = Some((
+                                    board_id.clone(),
+                                    draft.build_mate(next_mate_id.clone()),
+                                ));
+                            }
+                        }
                     }
                     if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
                         close_mate = true;
@@ -3172,8 +3111,13 @@ fn render_boards_tab(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut Assembl
         );
     }
 
-    if let Some((board_id, built)) = apply_mate {
-        match built.and_then(|p| state.apply_board_placement(&board_id, p)) {
+    if let Some((board_id, grounded, built)) = apply_pose {
+        match built.and_then(|p| state.apply_board_pose(&board_id, grounded, p)) {
+            Ok(()) => state.mate_editor = None,
+            Err(e) => state.error = Some(e),
+        }
+    } else if let Some((board_id, built)) = apply_port_mate {
+        match built.and_then(|m| state.add_board_mate(&board_id, m)) {
             Ok(()) => state.mate_editor = None,
             Err(e) => state.error = Some(e),
         }
@@ -3236,10 +3180,10 @@ fn render_interconnects_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorStat
         });
     });
 
-    if loaded.spec.interconnects.is_empty() {
-        kit::note(ui, "No interconnects declared in this assembly manifest.");
+    if loaded.spec.connections.is_empty() {
+        kit::note(ui, "No connections declared in this assembly manifest.");
     } else {
-        // Group resolved interconnects uniformly by `kind_label`.
+        // Group resolved connections uniformly by `kind_label`.
         let mut by_id: BTreeMap<&str, &ResolvedInterconnect> = BTreeMap::new();
         for ric in &loaded.report.resolved_interconnects {
             by_id.insert(ric.id.as_str(), ric);
@@ -3247,11 +3191,11 @@ fn render_interconnects_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorStat
         kit::section(
             ui,
             "asm-interconnects-list",
-            "Declared interconnects",
+            "Declared connections",
             true,
-            Some(loaded.spec.interconnects.len()),
+            Some(loaded.spec.connections.len()),
             |ui| {
-                for ic in &loaded.spec.interconnects {
+                for ic in &loaded.spec.connections {
                     let id = ic.id();
                     if let Some(ric) = by_id.get(id) {
                         let summary = if ric.summary.is_empty() {
@@ -3294,18 +3238,18 @@ fn render_interconnects_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorStat
     }
     if let Some(id) = edit_id
         && let Some(loaded) = &state.loaded
-        && let Some(ic) = loaded.spec.interconnects.iter().find(|ic| ic.id() == id)
+        && let Some(ic) = loaded.spec.connections.iter().find(|ic| ic.id() == id)
     {
-        state.ic_editor = Some(InterconnectEditorDraft::from_interconnect(ic, loaded));
+        state.ic_editor = Some(InterconnectEditorDraft::from_connection(ic, loaded));
     }
     if let Some(id) = delete_id
-        && let Err(e) = state.remove_interconnect(&id)
+        && let Err(e) = state.remove_connection(&id)
     {
         state.error = Some(e);
     }
 
-    // Inline Add / Edit Interconnect Form
-    let mut save_ic: Option<(Option<String>, Result<Interconnect, String>)> = None;
+    // Inline Add / Edit Connection Form
+    let mut save_ic: Option<(Option<String>, Result<AssemblyConnection, String>)> = None;
     let mut close_ic = false;
     if let (Some(loaded), Some(draft)) = (&state.loaded, state.ic_editor.as_mut()) {
         let board_opts: Vec<(String, String)> = loaded
@@ -3317,23 +3261,23 @@ fn render_interconnects_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorStat
         let conns_a = board_connector_designators(loaded.projects.get(&draft.board_a));
         let conns_b = board_connector_designators(loaded.projects.get(&draft.board_b));
         let heading = match &draft.editing_id {
-            Some(orig) => format!("Edit interconnect · {orig}"),
-            None => "New interconnect".to_owned(),
+            Some(orig) => format!("Edit connection · {orig}"),
+            None => "New connection".to_owned(),
         };
 
         kit::section(ui, "asm-ic-editor", &heading, true, None, |ui| {
             let kinds = [
                 (
                     InterconnectKindChoice::WireHarness,
-                    "Wire Harness (JST jumper cable)".to_owned(),
+                    "Cable Harness (wire bundle)".to_owned(),
                 ),
                 (
                     InterconnectKindChoice::FfcRibbon,
-                    "FFC / FPC Ribbon".to_owned(),
+                    "Flex Interconnect (FFC / FPC)".to_owned(),
                 ),
                 (
                     InterconnectKindChoice::BoardToBoard,
-                    "Board-to-Board Header".to_owned(),
+                    "Direct Mate (B2B Header / Mezzanine)".to_owned(),
                 ),
             ];
             kit::choice_row(ui, "Type", &mut draft.kind, &kinds);
@@ -3344,10 +3288,16 @@ fn render_interconnects_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorStat
                     if !board_opts.is_empty() {
                         kit::choice_row(ui, "Board A", &mut draft.board_a, &board_opts);
                         connector_picker_row(ui, "Connector A", &mut draft.connector_a, &conns_a);
+                        kit::text_row(ui, "Port A", &mut draft.port_a);
                         kit::choice_row(ui, "Board B", &mut draft.board_b, &board_opts);
                         connector_picker_row(ui, "Connector B", &mut draft.connector_b, &conns_b);
+                        kit::text_row(ui, "Port B", &mut draft.port_b);
                     }
                     let maps = [
+                        (
+                            B2bPinMapChoice::AutoFromGeometry,
+                            "Auto from 3D geometry".to_owned(),
+                        ),
                         (B2bPinMapChoice::OneToOne, "One-to-One (1 ↔ 1)".to_owned()),
                         (B2bPinMapChoice::Reversed, "Reversed (1 ↔ N)".to_owned()),
                     ];
@@ -3358,17 +3308,11 @@ fn render_interconnects_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorStat
                     if !board_opts.is_empty() {
                         kit::choice_row(ui, "Board A", &mut draft.board_a, &board_opts);
                         connector_picker_row(ui, "Connector A", &mut draft.connector_a, &conns_a);
-                    }
-                    let sides = [
-                        (ContactSide::TopContact, "Top contact".to_owned()),
-                        (ContactSide::BottomContact, "Bottom contact".to_owned()),
-                    ];
-                    kit::choice_row(ui, "Contact side A", &mut draft.contact_side_a, &sides);
-                    if !board_opts.is_empty() {
+                        kit::text_row(ui, "Port A", &mut draft.port_a);
                         kit::choice_row(ui, "Board B", &mut draft.board_b, &board_opts);
                         connector_picker_row(ui, "Connector B", &mut draft.connector_b, &conns_b);
+                        kit::text_row(ui, "Port B", &mut draft.port_b);
                     }
-                    kit::choice_row(ui, "Contact side B", &mut draft.contact_side_b, &sides);
                     let types = [
                         (
                             FfcCableType::SameSideTypeA,
@@ -3380,21 +3324,45 @@ fn render_interconnects_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorStat
                         ),
                     ];
                     kit::choice_row(ui, "Cable type", &mut draft.cable_type, &types);
-                    kit::text_row(ui, "Pin count", &mut draft.pin_count);
-                    kit::text_row(ui, "Pitch (mm)", &mut draft.pitch_mm);
                     kit::text_row(ui, "Nominal length (mm)", &mut draft.nominal_length_mm);
                     kit::text_row(ui, "Min bend radius (mm)", &mut draft.min_bend_radius_mm);
                     kit::check_row(ui, "Expect Pin 1 → Pin 1", &mut draft.expect_pin1_to_pin1);
                     kit::check_row(ui, "Isolated", &mut draft.isolated);
 
-                    // Live Straight vs FLIPPED! feedback from the real assembly FFC solver.
-                    if let Ok(ffc_link) = draft.build_ffc_link() {
+                    // Live Straight vs FLIPPED! feedback directly from the port-anchored FFC solver.
+                    if let Ok(AssemblyConnection::FlexInterconnect {
+                        id,
+                        port_a,
+                        port_b,
+                        cable_type,
+                        thickness_nm,
+                        min_bend_radius_nm,
+                        nominal_length_nm,
+                        slack_nm,
+                        waypoints_nm,
+                        ..
+                    }) = draft.build_flex_connection()
+                    {
                         let refs: BTreeMap<String, &Project> = loaded
                             .projects
                             .iter()
                             .map(|(k, v)| (k.clone(), v))
                             .collect();
-                        match ResolvedFfc::resolve(&ffc_link, &loaded.resolved, &refs) {
+                        match ResolvedFfc::resolve(
+                            FlexInterconnectInput {
+                                id: &id,
+                                port_a: &port_a,
+                                port_b: &port_b,
+                                cable_type,
+                                thickness_nm,
+                                min_bend_radius_nm,
+                                nominal_length_nm,
+                                slack_nm,
+                                waypoints_nm: &waypoints_nm,
+                            },
+                            &loaded.resolved,
+                            &refs,
+                        ) {
                             Ok(resolved_ffc) => match resolved_ffc.pin_order {
                                 FfcPinOrder::Straight => {
                                     kit::value_row(
@@ -3459,9 +3427,11 @@ fn render_interconnects_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorStat
                                 wire_id: format!("W{next}"),
                                 from_board: draft.board_a.clone(),
                                 from_connector: draft.connector_a.clone(),
+                                from_port: draft.port_a.clone(),
                                 from_pin: next.to_string(),
                                 to_board: draft.board_b.clone(),
                                 to_connector: draft.connector_b.clone(),
+                                to_port: draft.port_b.clone(),
                                 to_pin: next.to_string(),
                                 awg: draft.harness_default_awg.clone(),
                                 color,
@@ -3511,7 +3481,7 @@ fn render_interconnects_tab(ui: &mut egui::Ui, state: &mut AssemblyInspectorStat
     let _ = (&mut save_ic, &mut close_ic);
 
     if let Some((editing_id, built)) = save_ic {
-        match built.and_then(|ic| state.upsert_interconnect(editing_id.as_deref(), ic)) {
+        match built.and_then(|ic| state.upsert_connection(editing_id.as_deref(), ic)) {
             Ok(()) => state.ic_editor = None,
             Err(e) => state.error = Some(e),
         }
@@ -4186,9 +4156,9 @@ fn render_bom_panel_tab(
         .is_some_and(|l| !l.spec.boards.is_empty());
     let has_harnesses = state.loaded.as_ref().is_some_and(|l| {
         l.spec
-            .interconnects
+            .connections
             .iter()
-            .any(|ic| matches!(ic, Interconnect::WireHarness(_)))
+            .any(|ic| matches!(ic, AssemblyConnection::CableHarness { .. }))
     });
     kit::section(
         ui,
@@ -4430,14 +4400,15 @@ impl AssemblyInspectorState {
                         prefix: Some(format!("B{}", idx + 1)),
                         board_id: Some(id.clone()),
                         project_path: None,
-                        placement: BoardPlacement::Explicit {
-                            origin_nm: [
+                        grounded: true,
+                        initial_pose: TransformSpec::new(
+                            [
                                 Nm::from_mm_f64_rounded(ox).unwrap_or(Nm::ZERO),
                                 Nm::ZERO,
                                 Nm::ZERO,
                             ],
-                            rotation_mdeg: [Angle::ZERO; 3],
-                        },
+                            [Angle::ZERO; 3],
+                        ),
                         thickness_override_nm: None,
                         substrate: BoardSubstrate::Rigid,
                         bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -4466,10 +4437,11 @@ impl AssemblyInspectorState {
                     prefix: Some(format!("B{}", idx + 1)),
                     board_id: Some(id.clone()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [origin_x, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::new(
+                        [origin_x, Nm::ZERO, Nm::ZERO],
+                        [Angle::ZERO; 3],
+                    ),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -4570,9 +4542,9 @@ impl AssemblyInspectorState {
             )
         } else {
             match (
-                ResolvedAssembly::solve(&spec, &refs),
-                check_assembly(&spec, &refs),
-                build_unified_bom(&spec, &refs),
+                ResolvedAssembly::solve_with_solver(&spec, &refs, &SolidCraftAssemblySolver),
+                check_assembly_with_solver(&spec, &refs, &SolidCraftAssemblySolver),
+                build_unified_bom_with_solver(&spec, &refs, &SolidCraftAssemblySolver),
             ) {
                 (Ok(r), Ok(rep), Ok(bom)) => (r, rep, bom, None),
                 (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => (
@@ -4830,7 +4802,7 @@ impl AssemblyInspectorState {
     /// keeping `KeptBoard` caches warm (transform-only repack).
     ///
     /// Refuses fail-closed if `board_id` is currently positioned by a parametric
-    /// [`BoardPlacement::Mate`] — the user must click **Detach mate** first so a
+    /// [`AssemblyMate`] — the user must click **Detach mate** first so a
     /// rotated mated board can never be silently un-mated or have its rotation zeroed.
     #[cfg(test)]
     pub fn apply_gizmo_delta(
@@ -4865,28 +4837,23 @@ impl AssemblyInspectorState {
             .get(board_id)
             .ok_or_else(|| format!("Board '{board_id}' transform unresolved"))?;
 
-        let (mut origin_mm, mut rot_deg) = match &entry.placement {
-            BoardPlacement::Explicit {
-                origin_nm,
-                rotation_mdeg,
-            } => (
-                [
-                    origin_nm[0].to_mm_f64(),
-                    origin_nm[1].to_mm_f64(),
-                    origin_nm[2].to_mm_f64(),
-                ],
-                [
-                    rotation_mdeg[0].to_degrees_f64(),
-                    rotation_mdeg[1].to_degrees_f64(),
-                    rotation_mdeg[2].to_degrees_f64(),
-                ],
-            ),
-            BoardPlacement::Mate(_) => {
-                return Err(format!(
-                    "Board '{board_id}' is positioned by a parametric mate. Click 'Detach mate' first to convert it to explicit placement before moving or rotating with the gizmo."
-                ));
-            }
-        };
+        if board_is_mated(&loaded.spec, board_id) {
+            return Err(format!(
+                "Board '{board_id}' is positioned by a parametric mate. Click 'Detach mate' first to convert it to a grounded explicit pose before moving or rotating with the gizmo."
+            ));
+        }
+
+        let mut origin_mm = [
+            entry.initial_pose.origin_nm[0].to_mm_f64(),
+            entry.initial_pose.origin_nm[1].to_mm_f64(),
+            entry.initial_pose.origin_nm[2].to_mm_f64(),
+        ];
+        let mut rot_deg = [
+            entry.initial_pose.rotation_mdeg[0].to_degrees_f64(),
+            entry.initial_pose.rotation_mdeg[1].to_degrees_f64(),
+            entry.initial_pose.rotation_mdeg[2].to_degrees_f64(),
+        ];
+        let grounded = entry.grounded;
 
         let axis_idx = match axis {
             GizmoAxis::X => 0,
@@ -4903,19 +4870,19 @@ impl AssemblyInspectorState {
             GizmoMode::None => return Ok(()),
         }
 
-        let placement = BoardPlacement::Explicit {
-            origin_nm: [
+        let pose = TransformSpec::new(
+            [
                 Nm::from_mm_f64_rounded(origin_mm[0]).map_err(|e| e.to_string())?,
                 Nm::from_mm_f64_rounded(origin_mm[1]).map_err(|e| e.to_string())?,
                 Nm::from_mm_f64_rounded(origin_mm[2]).map_err(|e| e.to_string())?,
             ],
-            rotation_mdeg: [
+            [
                 Angle::from_degrees_f64_rounded(rot_deg[0]).map_err(|e| e.to_string())?,
                 Angle::from_degrees_f64_rounded(rot_deg[1]).map_err(|e| e.to_string())?,
                 Angle::from_degrees_f64_rounded(rot_deg[2]).map_err(|e| e.to_string())?,
             ],
-        };
-        self.apply_board_placement_inner(board_id, placement, record_undo)?;
+        );
+        self.apply_board_pose_inner(board_id, grounded, pose, record_undo)?;
         self.update_connector_snap_preview(board_id);
         Ok(())
     }
@@ -4997,7 +4964,7 @@ impl AssemblyInspectorState {
     }
 
     /// Snap the selected board's nearest connector to its sibling board's connector via a
-    /// parametric `StackedBoardToBoard` mate (8.5 mm mated stack height).
+    /// parametric port-to-port `AssemblyMate`.
     pub fn snap_selected_board_connectors(&mut self) -> Result<String, String> {
         let board_id = match &self.selected_member {
             Some(AssemblyMemberRef::Board(id)) => id.clone(),
@@ -5006,18 +4973,28 @@ impl AssemblyInspectorState {
         let cand = self.find_nearest_connector_pair(&board_id).ok_or_else(|| {
             format!("No mating connector pair found for board '{board_id}' against sibling boards.")
         })?;
-        let placement = BoardPlacement::Mate(MateConstraint::StackedBoardToBoard {
-            parent_board: cand.parent_board.clone(),
-            parent_connector: cand.parent_connector.clone(),
-            child_connector: cand.child_connector.clone(),
-            mated_height_nm: Nm::from_mm_f64_rounded(8.5).map_err(|e| e.to_string())?,
-            rotation_mdeg: Angle::ZERO,
-            face_to_face: true,
-        });
-        self.apply_board_placement(&board_id, placement)?;
+        let next_idx = self.loaded.as_ref().map_or(1, |l| l.spec.mates.len() + 1);
+        let mate = AssemblyMate {
+            id: format!("snap-mate-{next_idx}"),
+            port_a: PortRef::component(
+                cand.parent_board.clone(),
+                cand.parent_connector.clone(),
+                "mating",
+            ),
+            port_b: PortRef::component(
+                cand.child_board.clone(),
+                cand.child_connector.clone(),
+                "mating",
+            ),
+            kind: MateKind::Rigid,
+            clocking_mdeg: Angle::ZERO,
+            offset_nm: Nm::ZERO,
+            suppressed: false,
+        };
+        self.add_board_mate(&board_id, mate)?;
         self.snap_guide = None;
         let msg = format!(
-            "Snapped {}.{} ↔ {}.{} (8.5 mm stacked mate)",
+            "Snapped {}.{} ↔ {}.{} (Rigid port mate)",
             cand.child_board, cand.child_connector, cand.parent_board, cand.parent_connector
         );
         self.status_note = Some(msg.clone());
@@ -5053,8 +5030,7 @@ impl AssemblyInspectorState {
             if let Some(AssemblyMemberRef::Board(occ_id)) = &self.selected_member {
                 self.loaded
                     .as_ref()
-                    .and_then(|l| l.spec.board(occ_id))
-                    .is_some_and(|e| matches!(e.placement, BoardPlacement::Mate(_)))
+                    .is_some_and(|l| board_is_mated(&l.spec, occ_id))
             } else {
                 false
             };
@@ -5574,8 +5550,7 @@ fn render_assembly_dock_inspector(
                 let is_mated = state
                     .loaded
                     .as_ref()
-                    .and_then(|l| l.spec.board(&occ_id))
-                    .is_some_and(|e| matches!(e.placement, BoardPlacement::Mate(_)));
+                    .is_some_and(|l| board_is_mated(&l.spec, &occ_id));
                 let resolved_board = state
                     .loaded
                     .as_ref()
@@ -5724,17 +5699,93 @@ fn render_assembly_dock_inspector(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sparksmith_assembly::{BoardEntry, BoardPlacement};
+    use sparksmith_assembly::{
+        AssemblyConnection, AssemblyMate, BoardEntry, MateKind, PortRef, TransformSpec,
+    };
     use sparksmith_core::Engine;
     use sparksmith_core::format::{EditorFile, FILE_VERSION};
+    use sparksmith_core::ids::PackageTerminalId;
+    use sparksmith_core::library::port::{
+        Keying, MatingPort, PortContact, PortFrame, PortGender, PortInterface, PortOrigin,
+    };
     use sparksmith_core::units::{Angle, Nm, PointNm};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    fn attach_demo_ports(proj: &mut Project, gender: PortGender) -> TestResult {
+        let Some(first_pkg) = proj.library.packages.first_mut() else {
+            return Ok(());
+        };
+        let pitch = Nm::from_mm_f64_rounded(2.54)?;
+        let t1 = first_pkg
+            .definition
+            .terminals
+            .first()
+            .map(|t| t.id)
+            .unwrap_or(PackageTerminalId(1));
+        let t2 = first_pkg
+            .definition
+            .terminals
+            .get(1)
+            .map(|t| t.id)
+            .unwrap_or(PackageTerminalId(2));
+        let port = MatingPort {
+            name: "mate".into(),
+            frame: PortFrame {
+                origin_nm: [Nm::ZERO, Nm::ZERO, Nm::from_mm_f64_rounded(2.0)?],
+                mating_axis: [0.0, 0.0, 1.0],
+                index_axis: [1.0, 0.0, 0.0],
+            },
+            interface: PortInterface::PinHeader {
+                pitch_nm: pitch,
+                row_pitch_nm: None,
+                rows: 1,
+                columns: 2,
+                gender,
+                shrouded: false,
+                post_length_nm: None,
+            },
+            keying: Keying::Polarized,
+            engagement_nm: Nm::from_mm_f64_rounded(2.0)?,
+            keepout: None,
+            contacts: vec![
+                PortContact {
+                    index: 1,
+                    terminal: t1,
+                    position_nm: [Nm::from_mm_f64_rounded(-1.27)?, Nm::ZERO, Nm::ZERO],
+                    contact_side: None,
+                },
+                PortContact {
+                    index: 2,
+                    terminal: t2,
+                    position_nm: [Nm::from_mm_f64_rounded(1.27)?, Nm::ZERO, Nm::ZERO],
+                    contact_side: None,
+                },
+            ],
+            external: false,
+            origin: PortOrigin::Authored,
+        };
+        if !first_pkg.definition.ports.iter().any(|p| p.name == "mate") {
+            first_pkg.definition.ports.push(port);
+        }
+        Ok(())
+    }
+
     fn write_demo_board(path: &Path, name: &str, w_mm: f64, h_mm: f64) -> TestResult {
+        write_demo_board_with_gender(path, name, w_mm, h_mm, PortGender::Male)
+    }
+
+    fn write_demo_board_with_gender(
+        path: &Path,
+        name: &str,
+        w_mm: f64,
+        h_mm: f64,
+        gender: PortGender,
+    ) -> TestResult {
         let mut proj = Engine::demo()?.project().clone();
         proj.name = name.into();
         proj.board_size = PointNm::from_mm_f64_rounded([w_mm, h_mm])?;
+        attach_demo_ports(&mut proj, gender)?;
         sparksmith_io::persistence::write_project(
             path,
             &EditorFile {
@@ -5783,10 +5834,8 @@ mod tests {
                     prefix: Some("B1".into()),
                     board_id: None,
                     project_path: Some("main.sparksmith".into()),
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO; 3],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::identity(),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -5797,10 +5846,11 @@ mod tests {
                     prefix: Some("B2".into()),
                     board_id: None,
                     project_path: Some("ui.sparksmith".into()),
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::new(70_000_000)?, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::new(
+                        [Nm::new(70_000_000)?, Nm::ZERO, Nm::ZERO],
+                        [Angle::ZERO; 3],
+                    ),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -5874,8 +5924,8 @@ mod tests {
         let asm_path = dir.path().join("authored.sparksmith-asm.json");
         let out_dir = dir.path().join("exports");
 
-        write_demo_board(&p1, "Controller", 45.0, 35.0)?;
-        write_demo_board(&p2, "Sensor", 30.0, 25.0)?;
+        write_demo_board_with_gender(&p1, "Controller", 45.0, 35.0, PortGender::Male)?;
+        write_demo_board_with_gender(&p2, "Sensor", 30.0, 25.0, PortGender::Female)?;
 
         let mut state = AssemblyInspectorState {
             open: true,
@@ -5885,19 +5935,7 @@ mod tests {
         let b1 = state.add_board_from_path(p1)?;
         let b2 = state.add_board_from_path(p2)?;
 
-        // Edit mate to MountingBossOffset (spacer-bolt standoff)
-        state.apply_board_placement(
-            &b2,
-            BoardPlacement::Mate(MateConstraint::MountingBossOffset {
-                parent_board: b1.clone(),
-                parent_datum_nm: [Nm::new(5_000_000)?, Nm::new(5_000_000)?, Nm::ZERO],
-                child_datum_nm: [Nm::new(5_000_000)?, Nm::new(5_000_000)?, Nm::ZERO],
-                standoff_height_nm: Nm::new(12_000_000)?,
-                rotation_mdeg: Angle::ZERO,
-            }),
-        )?;
-
-        // Discover real placed designators on the demo boards so wire harness resolves cleanly.
+        // Discover real placed designators on the demo boards so mate + wire harness resolve cleanly.
         let (conn1, conn2) = {
             let loaded = state.loaded.as_ref().ok_or("missing loaded assembly")?;
             let c1 = board_connector_designators(loaded.projects.get(&b1))
@@ -5911,18 +5949,46 @@ mod tests {
             (c1, c2)
         };
 
+        // Add a Rigid port-to-port mate with a 12 mm axial offset.
+        state.add_board_mate(
+            &b2,
+            AssemblyMate {
+                id: "M1".into(),
+                port_a: PortRef::Component {
+                    board: b1.clone(),
+                    designator: conn1.clone(),
+                    port: "mate".into(),
+                },
+                port_b: PortRef::Component {
+                    board: b2.clone(),
+                    designator: conn2.clone(),
+                    port: "mate".into(),
+                },
+                kind: MateKind::Rigid,
+                clocking_mdeg: Angle::ZERO,
+                offset_nm: Nm::new(12_000_000)?,
+                suppressed: false,
+            },
+        )?;
+
         // Add Wire Harness (JST jumper cable) interconnect
-        let harness = Interconnect::WireHarness(WireHarnessLink {
+        let harness = AssemblyConnection::CableHarness {
             id: "jst-link".into(),
             name: "JST Power & Signal".into(),
             wires: vec![
                 HarnessWire {
                     wire_id: "W1".into(),
-                    from_board: b1.clone(),
-                    from_connector: conn1.clone(),
+                    from_port: PortRef::Component {
+                        board: b1.clone(),
+                        designator: conn1.clone(),
+                        port: "mate".into(),
+                    },
                     from_pin: "1".into(),
-                    to_board: b2.clone(),
-                    to_connector: conn2.clone(),
+                    to_port: PortRef::Component {
+                        board: b2.clone(),
+                        designator: conn2.clone(),
+                        port: "mate".into(),
+                    },
                     to_pin: "1".into(),
                     awg: 26,
                     color: "RED".into(),
@@ -5932,11 +5998,17 @@ mod tests {
                 },
                 HarnessWire {
                     wire_id: "W2".into(),
-                    from_board: b1.clone(),
-                    from_connector: conn1.clone(),
+                    from_port: PortRef::Component {
+                        board: b1.clone(),
+                        designator: conn1.clone(),
+                        port: "mate".into(),
+                    },
                     from_pin: "2".into(),
-                    to_board: b2.clone(),
-                    to_connector: conn2.clone(),
+                    to_port: PortRef::Component {
+                        board: b2.clone(),
+                        designator: conn2.clone(),
+                        port: "mate".into(),
+                    },
                     to_pin: "2".into(),
                     awg: 26,
                     color: "BLK".into(),
@@ -5945,14 +6017,14 @@ mod tests {
                     conductor_kind: ConductorKind::DiscreteWire,
                 },
             ],
-            route_waypoints_nm: Vec::new(),
+            waypoints_nm: Vec::new(),
             extra_termination_length_nm: Nm::new(10_000_000)?,
             sleeve: Some("PET 3mm".into()),
             isolated: false,
-        });
-        state.upsert_interconnect(None, harness)?;
+        };
+        state.upsert_connection(None, harness)?;
 
-        // Save authored Layout B manifest & verify round-trip reload
+        // Save authored v2 manifest & verify round-trip reload
         let saved = state.save_manifest(Some(asm_path.clone()))?;
         assert_eq!(saved, asm_path);
 
@@ -5977,7 +6049,8 @@ mod tests {
         state.load_manifest(asm_path)?;
         let reloaded = state.loaded.as_ref().ok_or("reloaded missing")?;
         assert_eq!(reloaded.spec.boards.len(), 2);
-        assert_eq!(reloaded.spec.interconnects.len(), 1);
+        assert_eq!(reloaded.spec.mates.len(), 1);
+        assert_eq!(reloaded.spec.connections.len(), 1);
         Ok(())
     }
 
@@ -5997,14 +6070,8 @@ mod tests {
         let b1 = state.add_board_from_path(p1)?;
         let b2 = state.add_board_from_path(p2)?;
 
-        // Move b2 into collision with b1 via explicit placement so collision AABB overlay triggers.
-        state.apply_board_placement(
-            &b2,
-            BoardPlacement::Explicit {
-                origin_nm: [Nm::ZERO, Nm::ZERO, Nm::ZERO],
-                rotation_mdeg: [Angle::ZERO; 3],
-            },
-        )?;
+        // Move b2 into collision with b1 via explicit pose so collision AABB overlay triggers.
+        state.apply_board_pose(&b2, true, TransformSpec::identity())?;
         let loaded = state.loaded.as_ref().ok_or("loaded")?;
         assert!(
             !loaded.report.passed(),
@@ -6115,10 +6182,8 @@ mod tests {
                     prefix: Some("B1".into()),
                     board_id: Some("main".into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO; 3],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::identity(),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -6129,10 +6194,11 @@ mod tests {
                     prefix: Some("B2".into()),
                     board_id: Some("sensor".into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::new(80_000_000)?, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::new(
+                        [Nm::new(80_000_000)?, Nm::ZERO, Nm::ZERO],
+                        [Angle::ZERO; 3],
+                    ),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -6148,10 +6214,8 @@ mod tests {
                     prefix: Some("B1".into()),
                     board_id: Some("main".into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO; 3],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::identity(),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -6162,10 +6226,11 @@ mod tests {
                     prefix: Some("B2".into()),
                     board_id: Some("sensor".into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::new(120_000_000)?, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::new(
+                        [Nm::new(120_000_000)?, Nm::ZERO, Nm::ZERO],
+                        [Angle::ZERO; 3],
+                    ),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -6203,16 +6268,17 @@ mod tests {
         assert!(loaded.spec.board("sensor-a").is_none());
 
         // Move sensor-b in Assembly #2, commit to workspace, verify undo/redo & view-switch persistence!
-        state.apply_board_placement(
+        state.apply_board_pose(
             "sensor-b",
-            BoardPlacement::Explicit {
-                origin_nm: [
+            true,
+            TransformSpec::new(
+                [
                     Nm::new(145_000_000)?,
                     Nm::new(25_000_000)?,
                     Nm::new(10_000_000)?,
                 ],
-                rotation_mdeg: [Angle::ZERO; 3],
-            },
+                [Angle::ZERO; 3],
+            ),
         )?;
         assert!(state.can_undo());
         assert!(state.commit_to_workspace(&mut ws, &engine, 1)?);
@@ -6319,10 +6385,8 @@ mod tests {
                     prefix: Some("B1".into()),
                     board_id: Some("main".into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO; 3],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::identity(),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -6333,10 +6397,11 @@ mod tests {
                     prefix: Some("S1".into()),
                     board_id: Some("sensor".into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::new(70_000_000)?, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::new(
+                        [Nm::new(70_000_000)?, Nm::ZERO, Nm::ZERO],
+                        [Angle::ZERO; 3],
+                    ),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -6347,10 +6412,11 @@ mod tests {
                     prefix: Some("S2".into()),
                     board_id: Some("sensor".into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::new(140_000_000)?, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::new(
+                        [Nm::new(140_000_000)?, Nm::ZERO, Nm::ZERO],
+                        [Angle::ZERO; 3],
+                    ),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -6434,8 +6500,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let p1 = dir.path().join("base.sparksmith");
         let p2 = dir.path().join("mezz.sparksmith");
-        write_demo_board(&p1, "Base", 50.0, 40.0)?;
-        write_demo_board(&p2, "Mezzanine", 30.0, 25.0)?;
+        write_demo_board_with_gender(&p1, "Base", 50.0, 40.0, PortGender::Male)?;
+        write_demo_board_with_gender(&p2, "Mezzanine", 30.0, 25.0, PortGender::Female)?;
 
         let mut state = AssemblyInspectorState::default();
         state.new_assembly("mated-rig");
@@ -6455,17 +6521,26 @@ mod tests {
             (c1, c2)
         };
 
-        // Create a face-to-face stacked mate with 90° Z rotation (non-trivial 3D rotation!).
-        state.apply_board_placement(
+        // Create a face-to-face Rigid port mate with 90° clocking (non-trivial 3D rotation!).
+        state.add_board_mate(
             &b2,
-            BoardPlacement::Mate(MateConstraint::StackedBoardToBoard {
-                parent_board: b1,
-                parent_connector: conn1,
-                child_connector: conn2,
-                mated_height_nm: Nm::new(10_000_000)?,
-                rotation_mdeg: Angle::from_degrees_f64_rounded(90.0)?,
-                face_to_face: true,
-            }),
+            AssemblyMate {
+                id: "M_MEZZ".into(),
+                port_a: PortRef::Component {
+                    board: b1,
+                    designator: conn1,
+                    port: "mate".into(),
+                },
+                port_b: PortRef::Component {
+                    board: b2.clone(),
+                    designator: conn2,
+                    port: "mate".into(),
+                },
+                kind: MateKind::Rigid,
+                clocking_mdeg: Angle::from_degrees_f64_rounded(90.0)?,
+                offset_nm: Nm::new(10_000_000)?,
+                suppressed: false,
+            },
         )?;
 
         let mated_tf = state
@@ -6483,25 +6558,21 @@ mod tests {
             refused.err().unwrap_or_default().contains("Detach mate"),
             "refusal should instruct user to Detach mate"
         );
-        assert!(matches!(
+        assert!(
             state
                 .loaded
                 .as_ref()
-                .and_then(|l| l.spec.board(&b2))
-                .map(|e| &e.placement),
-            Some(BoardPlacement::Mate(_))
-        ));
+                .is_some_and(|l| board_is_mated(&l.spec, &b2))
+        );
 
-        // Explicit Detach mate converts to Explicit preserving BOTH translation AND rotation matrix!
+        // Explicit Detach mate converts to grounded explicit pose preserving BOTH translation AND rotation matrix!
         state.detach_board_mate(&b2)?;
-        assert!(matches!(
+        assert!(
             state
                 .loaded
                 .as_ref()
-                .and_then(|l| l.spec.board(&b2))
-                .map(|e| &e.placement),
-            Some(BoardPlacement::Explicit { .. })
-        ));
+                .is_some_and(|l| !board_is_mated(&l.spec, &b2))
+        );
         let detached_tf = state
             .loaded
             .as_ref()

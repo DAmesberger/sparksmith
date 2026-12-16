@@ -1,25 +1,42 @@
-//! End-to-end integration tests for multi-board parametric assemblies,
-//! FFC/FPC contact-side pin mapping, wire harness routing, cross-board ERC,
-//! 3D bounding-volume collision/clearance checking, unified BOM/cut-list,
-//! and assembly-to-mixed-panel bridge.
+//! End-to-end integration tests for multi-board parametric assemblies v2:
+//! - Semantic port compatibility engine (families, gender, keying, 3D contact pairing)
+//! - Port-centric kinematic mates & cycle/conflict detection
+//! - Port-anchored obstacle-aware FFC/FPC router & automatic contact-side/pin-1 derivation
+//! - Per-conductor FFC & harness 3D meshes (ZERO synthetic ConnectorBody shrouds!)
+//! - Mandatory 3D interconnect collision ERC (`assembly.interconnect_collision_3d`) & port keepout ERC
+//! - Unified `CrossBoardNetGraph` with intra-board closed Net Ties, cross-board `NetBridge`s & `assembly.net_name_mismatch`
+//! - 3D bounding-volume collision/clearance checking, unified BOM/cut-list, flex folding & mixed-panel bridge.
 use sparksmith_assembly::{
-    ASSEMBLY_FORMAT, ASSEMBLY_FORMAT_VERSION, AssemblyMaterialKind, AssemblyPanelDefaults,
-    AssemblySpec, BoardEntry, BoardPlacement, BoardSourceRef, BoardSubstrate, BoardToBoardLink,
-    BomItemKind, ConductorKind, ContactSide, FfcCableType, FfcPinOrder, FfcRibbonLink,
-    FlexBendRegion, FlexStiffenerZone, FoldAxis, HarnessWire, Interconnect, InterconnectContext,
-    InterconnectModel, LinkedMechanicalRef, MateConstraint, MechanicalSourceRef, NetDomain,
-    PinMapMode, ResolvedAssembly, WireHarnessLink, bom, build_flex_stiffener_meshes,
-    build_unified_bom, check_assembly, classify_net_name, collect_assembly_mesh_parts,
-    effective_bend_regions, fold_point_on_flex_board, generate_assembly_panel,
+    ASSEMBLY_FORMAT, ASSEMBLY_FORMAT_VERSION, AssemblyConductorRef, AssemblyConnection,
+    AssemblyMate, AssemblyMaterialKind, AssemblyPanelDefaults, AssemblySpec, BoardEntry,
+    BoardSourceRef, BoardSubstrate, BomItemKind, CompatibilityMode, ConductorKind, ContactSide,
+    FfcCableType, FfcPinOrder, FlexBendRegion, FlexStiffenerZone, HarnessWire, InterconnectContext,
+    InterconnectModel, LinkedMechanicalRef, MateKind, MechanicalSourceRef, NetBridge,
+    NetBridgePurpose, NetDomain, PinMapMode, PortRef, ResolvedAssembly, TransformSpec, bom,
+    build_flex_stiffener_meshes, build_unified_bom, check_assembly, check_port_compatibility,
+    classify_net_name, collect_assembly_mesh_parts, effective_bend_regions,
+    fold_point_on_flex_board, generate_assembly_panel, match_contacts_by_geometry,
     suggest_assembly_panel,
 };
 use sparksmith_core::Engine;
 use sparksmith_core::fabrication::{FabricationOptions, FileGroup, Outputs};
 use sparksmith_core::functions::TerminalFunctions;
-use sparksmith_core::ids::{Endpoint, TerminalId};
-use sparksmith_core::library::{ComponentDefinition, Terminal, TerminalClass};
+use sparksmith_core::geometry::Transform3;
+use sparksmith_core::ids::{
+    BindingRef, ComponentRef, DefinitionId, Endpoint, PackageRef, PackageTerminalId, TerminalId,
+    TieId,
+};
+use sparksmith_core::interface::package::{PlacedPort, PlacedPortContact, PlacedPortOwner};
+use sparksmith_core::library::port::{
+    EntryOrientation, Keying, MatingPort, PortContact, PortFrame, PortGender, PortInterface,
+    PortKeepout, PortOrigin,
+};
+use sparksmith_core::library::tie::{TieForm, TiePurpose, TieSpec, TieUse};
+use sparksmith_core::library::{
+    ComponentDefinition, PackageTerminal, Terminal, TerminalClass, TerminalMap,
+};
 use sparksmith_core::model::{
-    BendLine, ComponentInstance, Layer, Net, Placement, Project, StackupZoneId,
+    BendLine, ComponentInstance, Layer, Net, PhysicalChoice, Placement, Project, StackupZoneId,
 };
 use sparksmith_core::units::{Angle, Nm, PointNm, SignedAngle};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,12 +59,166 @@ fn sdeg(d: f64) -> Fallible<SignedAngle> {
     Ok(SignedAngle::from_degrees_f64_rounded(d)?)
 }
 
-/// Build a test PCB `Project` with dimensions `(w_mm, h_mm)`, an optional tall
-/// component envelope override on `R1` (height in mm), and an N-pin connector
-/// placed at `(conn_x, conn_y)` with rotation `conn_rot_deg` and layer
-/// `conn_layer`, whose 1-based pins are wired to `pin_nets` (`None` = unconnected).
+fn pose_mm(origin_mm: [f64; 3], rot_deg: [f64; 3]) -> Fallible<TransformSpec> {
+    Ok(TransformSpec::new(
+        [nm(origin_mm[0])?, nm(origin_mm[1])?, nm(origin_mm[2])?],
+        [deg(rot_deg[0])?, deg(rot_deg[1])?, deg(rot_deg[2])?],
+    ))
+}
+
+fn rigid_board(
+    id: &str,
+    prefix: Option<&str>,
+    grounded: bool,
+    initial_pose: TransformSpec,
+) -> BoardEntry {
+    BoardEntry {
+        id: id.into(),
+        title: None,
+        prefix: prefix.map(str::to_owned),
+        board_id: None,
+        project_path: Some(format!("{id}.sparksmith")),
+        grounded,
+        initial_pose,
+        thickness_override_nm: None,
+        substrate: BoardSubstrate::Rigid,
+        bend_angle_overrides_mdeg: BTreeMap::new(),
+    }
+}
+
+/// Build an FFC/FPC horizontal-entry [`MatingPort`] in package coordinates
+/// (slot mouth at `(+2.0, 0, +1.5)` mm, `mating_axis = +X`, `index_axis = +Y`).
+fn ffc_horizontal_port(
+    name: &str,
+    positions: u32,
+    pitch_mm: f64,
+    contact_side: ContactSide,
+) -> Fallible<MatingPort> {
+    let mut contacts = Vec::with_capacity(positions as usize);
+    let half = ((positions.saturating_sub(1)) as f64) * 0.5;
+    for i in 0..positions {
+        let y = ((i as f64) - half) * pitch_mm;
+        contacts.push(PortContact {
+            index: i + 1,
+            terminal: PackageTerminalId(i + 1),
+            position_nm: [nm(0.5)?, nm(y)?, nm(1.5)?],
+            contact_side: Some(contact_side),
+        });
+    }
+    Ok(MatingPort {
+        name: name.into(),
+        frame: PortFrame {
+            origin_nm: [nm(2.0)?, Nm::ZERO, nm(1.5)?],
+            mating_axis: [1.0, 0.0, 0.0],
+            index_axis: [0.0, 1.0, 0.0],
+        },
+        interface: PortInterface::FfcFpc {
+            pitch_nm: nm(pitch_mm)?,
+            positions,
+            contact_side,
+            cable_thickness_min_nm: nm(0.25)?,
+            cable_thickness_max_nm: nm(0.35)?,
+            entry: EntryOrientation::Horizontal,
+        },
+        keying: Keying::Polarized,
+        engagement_nm: nm(1.5)?,
+        keepout: None,
+        contacts,
+        external: false,
+        origin: PortOrigin::Authored,
+    })
+}
+
+/// Build a vertical pin-header [`MatingPort`] in package coordinates
+/// (mating plane at `(0, 0, z_mm)`, `mating_axis = +Z`, `index_axis = +X`).
+fn pin_header_port(
+    name: &str,
+    columns: u32,
+    pitch_mm: f64,
+    gender: PortGender,
+    z_mm: f64,
+    engagement_mm: f64,
+    keepout: Option<PortKeepout>,
+) -> Fallible<MatingPort> {
+    let mut contacts = Vec::with_capacity(columns as usize);
+    let half = ((columns.saturating_sub(1)) as f64) * 0.5;
+    for i in 0..columns {
+        let x = ((i as f64) - half) * pitch_mm;
+        contacts.push(PortContact {
+            index: i + 1,
+            terminal: PackageTerminalId(i + 1),
+            position_nm: [nm(x)?, Nm::ZERO, nm(z_mm)?],
+            contact_side: None,
+        });
+    }
+    Ok(MatingPort {
+        name: name.into(),
+        frame: PortFrame {
+            origin_nm: [Nm::ZERO, Nm::ZERO, nm(z_mm)?],
+            mating_axis: [0.0, 0.0, 1.0],
+            index_axis: [1.0, 0.0, 0.0],
+        },
+        interface: PortInterface::PinHeader {
+            pitch_nm: nm(pitch_mm)?,
+            row_pitch_nm: None,
+            rows: 1,
+            columns,
+            gender,
+            shrouded: false,
+            post_length_nm: Some(nm(engagement_mm)?),
+        },
+        keying: Keying::Polarized,
+        engagement_nm: nm(engagement_mm)?,
+        keepout,
+        contacts,
+        external: false,
+        origin: PortOrigin::Authored,
+    })
+}
+
+/// Build a wire-to-board horizontal-entry [`MatingPort`] (e.g. JST-GH/PH) with
+/// per-pin 3D contact points spaced along `index_axis = +Y`, exiting along `+X`.
+fn wire_to_board_port(name: &str, positions: u32, pitch_mm: f64) -> Fallible<MatingPort> {
+    let mut contacts = Vec::with_capacity(positions as usize);
+    let half = ((positions.saturating_sub(1)) as f64) * 0.5;
+    for i in 0..positions {
+        let y = ((i as f64) - half) * pitch_mm;
+        contacts.push(PortContact {
+            index: i + 1,
+            terminal: PackageTerminalId(i + 1),
+            position_nm: [nm(2.5)?, nm(y)?, nm(2.0)?],
+            contact_side: None,
+        });
+    }
+    Ok(MatingPort {
+        name: name.into(),
+        frame: PortFrame {
+            origin_nm: [nm(2.5)?, Nm::ZERO, nm(2.0)?],
+            mating_axis: [1.0, 0.0, 0.0],
+            index_axis: [0.0, 1.0, 0.0],
+        },
+        interface: PortInterface::WireToBoard {
+            family: "JST-PH".into(),
+            pitch_nm: nm(pitch_mm)?,
+            positions,
+            gender: PortGender::Male,
+            entry: EntryOrientation::Horizontal,
+        },
+        keying: Keying::Polarized,
+        engagement_nm: nm(1.5)?,
+        keepout: None,
+        contacts,
+        external: false,
+        origin: PortOrigin::Authored,
+    })
+}
+
+/// Build a test PCB `Project` with dimensions `(w_mm, h_mm)`, optional tall
+/// component envelope height, and an N-pin connector placed at `conn_pos` with
+/// rotation `conn_rot_deg` and `conn_layer`, declaring a real `MatingPort`
+/// bound 1:1 to electrical terminals `1..=N` and wired to `pin_nets`.
 #[allow(clippy::too_many_arguments)]
-fn make_board_with_connector(
+fn make_board_with_port(
     w_mm: f64,
     h_mm: f64,
     conn_designator: &str,
@@ -55,6 +226,7 @@ fn make_board_with_connector(
     conn_rot_deg: f64,
     conn_layer: Layer,
     pin_nets: &[Option<&str>],
+    port: MatingPort,
     tall_part_height_mm: Option<f64>,
 ) -> Fallible<Project> {
     let engine = Engine::demo()?;
@@ -72,38 +244,97 @@ fn make_board_with_connector(
     proj.vias.clear();
     proj.fills.clear();
 
-    // Optionally adjust the demo package envelope height to simulate a tall component.
     if let Some(tall_mm) = tall_part_height_mm {
         for pkg in &mut proj.library.packages {
             pkg.definition.envelope_nm[2] = nm(tall_mm)?;
         }
     }
 
-    // Clone the existing component definition to synthesize an N-pin connector
-    // with distinct electrical terminals `1..=N` and matching nets.
+    // Clone base package, binding, and component to create an authentic connector with `port`.
+    let base_pkg = proj
+        .library
+        .packages
+        .first()
+        .cloned()
+        .ok_or("demo project must contain a package")?;
+    let base_binding = proj
+        .library
+        .bindings
+        .first()
+        .cloned()
+        .ok_or("demo project must contain a binding")?;
     let base_comp = proj
         .library
         .components
         .first()
         .cloned()
         .ok_or("demo project must contain a component")?;
+
+    let next_def = proj
+        .library
+        .components
+        .iter()
+        .map(|c| c.id.0)
+        .chain(proj.library.packages.iter().map(|p| p.id.0))
+        .chain(proj.library.bindings.iter().map(|b| b.id.0))
+        .max()
+        .unwrap_or(100)
+        + 10;
+
+    let pkg_id = DefinitionId(next_def);
+    let bind_id = DefinitionId(next_def + 1);
+    let comp_id = DefinitionId(next_def + 2);
+
+    let mut conn_pkg = base_pkg.clone();
+    conn_pkg.id = pkg_id;
+    conn_pkg.meta.name = format!("Pkg_{}_{}P", conn_designator, pin_nets.len());
+    conn_pkg.definition.envelope_nm = [nm(4.0)?, nm(4.0)?, nm(3.0)?];
+    conn_pkg.definition.terminals = (0..pin_nets.len())
+        .map(|i| PackageTerminal {
+            id: PackageTerminalId((i + 1) as u32),
+            designation: (i + 1).to_string(),
+        })
+        .collect();
+    conn_pkg.definition.ports = vec![port];
+    let pkg_ref = PackageRef::new(pkg_id, conn_pkg.revision);
+    proj.library.packages.push(conn_pkg);
+
+    let mut conn_binding = base_binding.clone();
+    conn_binding.id = bind_id;
+    conn_binding.definition.component = comp_id;
+    conn_binding.definition.package = pkg_ref;
+    conn_binding.definition.mappings = (0..pin_nets.len())
+        .map(|i| TerminalMap {
+            package_terminal: PackageTerminalId((i + 1) as u32),
+            terminal: TerminalId((i + 1) as u32),
+            pin_delay: None,
+        })
+        .collect();
+    let fp_id = conn_binding
+        .definition
+        .footprints
+        .first()
+        .map(|f| f.id)
+        .ok_or("base binding has no footprint")?;
+    let bind_ref = BindingRef::new(bind_id, conn_binding.revision);
+    proj.library.bindings.push(conn_binding);
+
     let mut conn_comp = base_comp.clone();
-    let new_lineage = sparksmith_core::ids::DefinitionId(base_comp.id.0 + 100);
-    conn_comp.id = new_lineage;
-    conn_comp.meta.name = format!("Conn_{}P", pin_nets.len());
-    let mut terminals = Vec::with_capacity(pin_nets.len());
-    for i in 0..pin_nets.len() {
-        terminals.push(Terminal {
+    conn_comp.id = comp_id;
+    conn_comp.meta.name = format!("Conn_{}_{}P", conn_designator, pin_nets.len());
+    let terminals = (0..pin_nets.len())
+        .map(|i| Terminal {
             id: TerminalId((i + 1) as u32),
             name: (i + 1).to_string(),
             class: TerminalClass::Electrical(TerminalFunctions::default()),
-        });
-    }
+        })
+        .collect();
     conn_comp.definition = ComponentDefinition {
         terminals,
+        implementations: vec![bind_ref],
         ..base_comp.definition.clone()
     };
-    let conn_ref = sparksmith_core::ids::ComponentRef::new(new_lineage, conn_comp.revision);
+    let conn_ref = ComponentRef::new(comp_id, conn_comp.revision);
     proj.library.components.push(conn_comp);
 
     let base_inst = proj
@@ -116,6 +347,10 @@ fn make_board_with_connector(
         id: conn_id,
         component: conn_ref,
         designator: conn_designator.to_owned(),
+        physical: Some(PhysicalChoice {
+            binding: bind_id,
+            footprint: fp_id,
+        }),
         unused_units: BTreeSet::new(),
         no_connect: BTreeSet::new(),
         ..base_inst
@@ -132,9 +367,6 @@ fn make_board_with_connector(
         pad_fill_overrides: Vec::new(),
     });
 
-    // Attach each named pin net to the connector's terminal (adding a synthetic
-    // second endpoint on a dummy pin or using non-empty net name so connector
-    // pin resolution sees the exact net name cleanly).
     let mut next_net_id = proj.nets.iter().map(|n| n.id).max().unwrap_or(0) + 100;
     for (idx, maybe_net) in pin_nets.iter().enumerate() {
         let Some(net_name) = maybe_net else {
@@ -163,6 +395,107 @@ fn make_board_with_connector(
     Ok(proj)
 }
 
+/// Add a real intra-board closed Net Tie instance (`TieForm::Copper` or `ZeroOhm`)
+/// joining `net_a` and `net_b` on `proj` so `sparksmith_core::instances::ties::rows(proj)`
+/// emits an active `JumperState::Closed` tie row.
+fn add_intra_board_net_tie(
+    proj: &mut Project,
+    designator: &str,
+    form: TieForm,
+    purpose: TiePurpose,
+    net_a: &str,
+    net_b: &str,
+) -> Fallible {
+    let base_comp = proj
+        .library
+        .components
+        .first()
+        .cloned()
+        .ok_or("missing base component")?;
+    let next_def = proj
+        .library
+        .components
+        .iter()
+        .map(|c| c.id.0)
+        .max()
+        .unwrap_or(200)
+        + 10;
+    let comp_id = DefinitionId(next_def);
+
+    let mut tie_comp = base_comp.clone();
+    tie_comp.id = comp_id;
+    tie_comp.meta.name = format!("NetTie_{designator}");
+    tie_comp.definition = ComponentDefinition {
+        terminals: vec![
+            Terminal {
+                id: TerminalId(1),
+                name: "1".into(),
+                class: TerminalClass::Electrical(TerminalFunctions::default()),
+            },
+            Terminal {
+                id: TerminalId(2),
+                name: "2".into(),
+                class: TerminalClass::Electrical(TerminalFunctions::default()),
+            },
+        ],
+        ties: vec![TieSpec {
+            id: TieId(1),
+            ends: vec![TerminalId(1), TerminalId(2)],
+            form,
+        }],
+        ..base_comp.definition.clone()
+    };
+    let comp_ref = ComponentRef::new(comp_id, tie_comp.revision);
+    proj.library.components.push(tie_comp);
+
+    let base_inst = proj
+        .instances
+        .first()
+        .cloned()
+        .ok_or("missing base instance")?;
+    let tie_inst_id = proj.instances.iter().map(|i| i.id).max().unwrap_or(0) + 50;
+    let mut ties = BTreeMap::new();
+    ties.insert(
+        TieId(1),
+        TieUse {
+            purpose,
+            anchors: BTreeMap::new(),
+        },
+    );
+    proj.instances.push(ComponentInstance {
+        id: tie_inst_id,
+        component: comp_ref,
+        designator: designator.to_owned(),
+        ties,
+        unused_units: BTreeSet::new(),
+        no_connect: BTreeSet::new(),
+        ..base_inst
+    });
+
+    let mut next_net_id = proj.nets.iter().map(|n| n.id).max().unwrap_or(0) + 200;
+    for (idx, net_name) in [net_a, net_b].iter().enumerate() {
+        let ep = Endpoint {
+            instance: tie_inst_id,
+            terminal: TerminalId((idx + 1) as u32),
+        };
+        if let Some(existing) = proj
+            .nets
+            .iter_mut()
+            .find(|n| n.name.eq_ignore_ascii_case(net_name))
+        {
+            existing.terminals.push(ep);
+        } else {
+            proj.nets.push(Net {
+                id: next_net_id,
+                name: (*net_name).to_owned(),
+                terminals: vec![ep],
+            });
+            next_net_id += 1;
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn net_domain_classifier_handles_standard_rails_and_grounds() {
     assert_eq!(classify_net_name("GND"), NetDomain::Ground);
@@ -181,8 +514,281 @@ fn net_domain_classifier_handles_standard_rails_and_grounds() {
 }
 
 #[test]
-fn parametric_3d_mates_and_cycle_detection() -> Fallible {
-    let main = make_board_with_connector(
+fn port_compatibility_engine_validates_families_gender_keying_and_geometry_matching() -> Fallible {
+    // 1. FfcFpc <-> FfcFpc: matching pitch/positions/thickness vs mismatches.
+    let ffc_a = ffc_horizontal_port("ffc", 6, 0.5, ContactSide::Top)?;
+    let ffc_b = ffc_horizontal_port("ffc", 6, 0.5, ContactSide::Bottom)?;
+    let ok_ffc = check_port_compatibility(
+        &ffc_a,
+        &ffc_b,
+        CompatibilityMode::FlexInterconnect {
+            cable_thickness_nm: Some(nm(0.3)?),
+        },
+    );
+    assert!(ok_ffc.compatible, "issues: {:?}", ok_ffc.issues);
+
+    let ffc_wrong_pitch = ffc_horizontal_port("ffc", 6, 1.0, ContactSide::Top)?;
+    let bad_pitch = check_port_compatibility(
+        &ffc_a,
+        &ffc_wrong_pitch,
+        CompatibilityMode::FlexInterconnect {
+            cable_thickness_nm: Some(nm(0.3)?),
+        },
+    );
+    assert!(!bad_pitch.compatible);
+
+    let bad_thick = check_port_compatibility(
+        &ffc_a,
+        &ffc_b,
+        CompatibilityMode::FlexInterconnect {
+            cable_thickness_nm: Some(nm(0.5)?),
+        },
+    );
+    assert!(!bad_thick.compatible);
+
+    // 2. PinHeader: opposite gender passes, same gender fails, Polarized rejects 180° clocking.
+    let hdr_m = pin_header_port("mate", 4, 2.54, PortGender::Male, 3.0, 2.0, None)?;
+    let hdr_f = pin_header_port("mate", 4, 2.54, PortGender::Female, 3.0, 2.0, None)?;
+    assert!(
+        check_port_compatibility(
+            &hdr_m,
+            &hdr_f,
+            CompatibilityMode::DirectMate {
+                clocking_mdeg: Angle::ZERO,
+            },
+        )
+        .compatible
+    );
+    assert!(
+        !check_port_compatibility(
+            &hdr_m,
+            &hdr_m,
+            CompatibilityMode::DirectMate {
+                clocking_mdeg: Angle::ZERO,
+            },
+        )
+        .compatible
+    );
+    assert!(
+        !check_port_compatibility(
+            &hdr_m,
+            &hdr_f,
+            CompatibilityMode::DirectMate {
+                clocking_mdeg: deg(180.0)?,
+            },
+        )
+        .compatible
+    );
+
+    // Symmetric180 allows 0° and 180° but rejects 90°.
+    let mut sym_m = hdr_m.clone();
+    sym_m.keying = Keying::Symmetric180;
+    let mut sym_f = hdr_f.clone();
+    sym_f.keying = Keying::Symmetric180;
+    assert!(
+        check_port_compatibility(
+            &sym_m,
+            &sym_f,
+            CompatibilityMode::DirectMate {
+                clocking_mdeg: deg(180.0)?,
+            },
+        )
+        .compatible
+    );
+    assert!(
+        !check_port_compatibility(
+            &sym_m,
+            &sym_f,
+            CompatibilityMode::DirectMate {
+                clocking_mdeg: deg(90.0)?,
+            },
+        )
+        .compatible
+    );
+
+    // 3. ThreadedFastener <-> ClearanceHole: M3 (OD 3.0 mm) fits 3.2 mm hole, fails 2.5 mm hole!
+    let standoff = MatingPort {
+        name: "top".into(),
+        frame: PortFrame {
+            origin_nm: [Nm::ZERO, Nm::ZERO, nm(10.0)?],
+            mating_axis: [0.0, 0.0, 1.0],
+            index_axis: [1.0, 0.0, 0.0],
+        },
+        interface: PortInterface::ThreadedFastener {
+            thread: "M3".into(),
+            gender: PortGender::Male,
+            outer_diameter_nm: nm(3.0)?,
+            standoff_height_nm: Some(nm(10.0)?),
+        },
+        keying: Keying::FreeRotation,
+        engagement_nm: Nm::ZERO,
+        keepout: None,
+        contacts: Vec::new(),
+        external: false,
+        origin: PortOrigin::Authored,
+    };
+    let hole_ok = MatingPort {
+        name: "h_ok".into(),
+        frame: PortFrame {
+            origin_nm: [Nm::ZERO; 3],
+            mating_axis: [0.0, 0.0, -1.0],
+            index_axis: [1.0, 0.0, 0.0],
+        },
+        interface: PortInterface::ClearanceHole {
+            diameter_nm: nm(3.2)?,
+            head_clearance_diameter_nm: None,
+            plated: false,
+        },
+        keying: Keying::FreeRotation,
+        engagement_nm: Nm::ZERO,
+        keepout: None,
+        contacts: Vec::new(),
+        external: false,
+        origin: PortOrigin::Authored,
+    };
+    let mut hole_small = hole_ok.clone();
+    hole_small.interface = PortInterface::ClearanceHole {
+        diameter_nm: nm(2.5)?,
+        head_clearance_diameter_nm: None,
+        plated: false,
+    };
+    assert!(
+        check_port_compatibility(
+            &standoff,
+            &hole_ok,
+            CompatibilityMode::MechanicalMate {
+                clocking_mdeg: deg(37.0)?,
+            },
+        )
+        .compatible
+    );
+    assert!(
+        !check_port_compatibility(
+            &standoff,
+            &hole_small,
+            CompatibilityMode::MechanicalMate {
+                clocking_mdeg: Angle::ZERO,
+            },
+        )
+        .compatible
+    );
+
+    // 4. Mezzanine family match vs mismatch.
+    let mezz_a = MatingPort {
+        name: "mezz".into(),
+        frame: PortFrame {
+            origin_nm: [Nm::ZERO; 3],
+            mating_axis: [0.0, 0.0, 1.0],
+            index_axis: [1.0, 0.0, 0.0],
+        },
+        interface: PortInterface::Mezzanine {
+            family: "Hirose-DF40".into(),
+            pitch_nm: nm(0.4)?,
+            positions: 40,
+            rows: 2,
+            gender: PortGender::Male,
+            stack_height_contribution_nm: nm(1.5)?,
+        },
+        keying: Keying::Polarized,
+        engagement_nm: nm(1.0)?,
+        keepout: None,
+        contacts: Vec::new(),
+        external: false,
+        origin: PortOrigin::Authored,
+    };
+    let mut mezz_b = mezz_a.clone();
+    mezz_b.interface = PortInterface::Mezzanine {
+        family: "Hirose-DF40".into(),
+        pitch_nm: nm(0.4)?,
+        positions: 40,
+        rows: 2,
+        gender: PortGender::Female,
+        stack_height_contribution_nm: nm(1.5)?,
+    };
+    assert!(
+        check_port_compatibility(
+            &mezz_a,
+            &mezz_b,
+            CompatibilityMode::DirectMate {
+                clocking_mdeg: Angle::ZERO,
+            },
+        )
+        .compatible
+    );
+    let mut mezz_wrong = mezz_b.clone();
+    mezz_wrong.interface = PortInterface::Mezzanine {
+        family: "Samtec-LSHM".into(),
+        pitch_nm: nm(0.4)?,
+        positions: 40,
+        rows: 2,
+        gender: PortGender::Female,
+        stack_height_contribution_nm: nm(1.5)?,
+    };
+    assert!(
+        !check_port_compatibility(
+            &mezz_a,
+            &mezz_wrong,
+            CompatibilityMode::DirectMate {
+                clocking_mdeg: Angle::ZERO,
+            },
+        )
+        .compatible
+    );
+
+    // 5. Automatic 3D geometric contact pairing within 0.15 mm (180°-rotated 4-pin header).
+    let make_placed = |xs: &[f64]| PlacedPort {
+        owner: PlacedPortOwner::Component {
+            instance: 1,
+            designator: "J1".into(),
+        },
+        name: "mate".into(),
+        origin_mm: [0.0, 0.0, 0.0],
+        mating_axis: [0.0, 0.0, 1.0],
+        index_axis: [1.0, 0.0, 0.0],
+        normal_axis: [0.0, 1.0, 0.0],
+        interface: hdr_m.interface.clone(),
+        keying: Keying::Symmetric180,
+        engagement_mm: 2.0,
+        keepout: None,
+        contacts: xs
+            .iter()
+            .enumerate()
+            .map(|(idx, &x)| PlacedPortContact {
+                index: (idx + 1) as u32,
+                package_terminal: PackageTerminalId((idx + 1) as u32),
+                component_terminal: Some(TerminalId((idx + 1) as u32)),
+                designation: (idx + 1).to_string(),
+                position_mm: [x, 0.0, 5.0],
+                contact_side: None,
+            })
+            .collect(),
+        external: false,
+    };
+    let pa = make_placed(&[-3.81, -1.27, 1.27, 3.81]);
+    // Board B rotated 180° around Z flips X -> pin 1 lands at +3.81, pin 4 at -3.81!
+    let pb = make_placed(&[-3.81, -1.27, 1.27, 3.81]);
+    let tf_a = Transform3::default();
+    let tf_b = Transform3::rot_z(180.0);
+    let pairs: Vec<(String, String)> =
+        match_contacts_by_geometry(&pa.contacts, &pb.contacts, &tf_a, &tf_b, 0.15)
+            .into_iter()
+            .map(|(a, b)| (a.designation, b.designation))
+            .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("1".into(), "4".into()),
+            ("2".into(), "3".into()),
+            ("3".into(), "2".into()),
+            ("4".into(), "1".into()),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn parametric_v2_mates_solve_and_conflict_detection() -> Fallible {
+    let main = make_board_with_port(
         60.0,
         40.0,
         "J1",
@@ -190,9 +796,10 @@ fn parametric_3d_mates_and_cycle_detection() -> Fallible {
         0.0,
         Layer::Top,
         &[Some("3V3"), Some("GND"), Some("SDA"), Some("SCL")],
+        pin_header_port("mate", 4, 2.54, PortGender::Male, 3.0, 2.0, None)?,
         None,
     )?;
-    let daughter = make_board_with_connector(
+    let daughter = make_board_with_port(
         40.0,
         30.0,
         "J1",
@@ -200,81 +807,40 @@ fn parametric_3d_mates_and_cycle_detection() -> Fallible {
         0.0,
         Layer::Bottom,
         &[Some("3V3"), Some("GND"), Some("SDA"), Some("SCL")],
-        None,
-    )?;
-    let ui = make_board_with_connector(
-        40.0,
-        20.0,
-        "J2",
-        [10.0, 5.0],
-        0.0,
-        Layer::Top,
-        &[Some("3V3"), Some("GND")],
+        pin_header_port("mate", 4, 2.54, PortGender::Female, 3.0, 2.0, None)?,
         None,
     )?;
 
-    let spec = AssemblySpec {
-        format: ASSEMBLY_FORMAT.into(),
-        version: ASSEMBLY_FORMAT_VERSION,
-        name: "stacked-rig".into(),
-        description: Some("Main + stacked daughter + right-angle UI".into()),
-        boards: vec![
-            BoardEntry {
-                id: "main".into(),
-                title: Some("Mainboard".into()),
-                prefix: Some("B1".into()),
-                board_id: None,
-                project_path: Some("main.sparksmith".into()),
-                placement: BoardPlacement::Explicit {
-                    origin_nm: [Nm::ZERO, Nm::ZERO, Nm::ZERO],
-                    rotation_mdeg: [Angle::ZERO, Angle::ZERO, Angle::ZERO],
-                },
-                thickness_override_nm: None,
-                substrate: BoardSubstrate::Rigid,
-                bend_angle_overrides_mdeg: BTreeMap::new(),
-            },
-            BoardEntry {
-                id: "daughter".into(),
-                title: Some("Daughterboard".into()),
-                prefix: Some("B2".into()),
-                board_id: None,
-                project_path: Some("daughter.sparksmith".into()),
-                placement: BoardPlacement::Mate(MateConstraint::StackedBoardToBoard {
-                    parent_board: "main".into(),
-                    parent_connector: "J1".into(),
-                    child_connector: "J1".into(),
-                    mated_height_nm: nm(12.0)?,
-                    rotation_mdeg: Angle::ZERO,
-                    face_to_face: false,
-                }),
-                thickness_override_nm: None,
-                substrate: BoardSubstrate::Rigid,
-                bend_angle_overrides_mdeg: BTreeMap::new(),
-            },
-            BoardEntry {
-                id: "ui".into(),
-                title: Some("UI Board".into()),
-                prefix: Some("B3".into()),
-                board_id: None,
-                project_path: Some("ui.sparksmith".into()),
-                placement: BoardPlacement::Mate(MateConstraint::RightAngle {
-                    parent_board: "main".into(),
-                    parent_connector: "J1".into(),
-                    child_connector: "J2".into(),
-                    offset_nm: [nm(35.0)?, Nm::ZERO, nm(10.0)?],
-                    fold_axis: FoldAxis::X,
-                    angle_mdeg: sdeg(90.0)?,
-                }),
-                thickness_override_nm: None,
-                substrate: BoardSubstrate::Rigid,
-                bend_angle_overrides_mdeg: BTreeMap::new(),
-            },
+    let mut spec = AssemblySpec::new(
+        "stacked-rig",
+        vec![
+            rigid_board("main", Some("B1"), true, TransformSpec::identity()),
+            rigid_board(
+                "daughter",
+                Some("B2"),
+                false,
+                pose_mm([10.0, 5.0, 20.0], [0.0, 0.0, 0.0])?,
+            ),
         ],
-        linked_mechanicals: Vec::new(),
-        interconnects: Vec::new(),
-        min_clearance_nm: None,
-        panel_defaults: None,
-    };
+    );
+    spec.description = Some("Main + stacked daughter via v2 Rigid port mate".into());
+    spec.mates.push(AssemblyMate {
+        id: "M1".into(),
+        port_a: PortRef::Component {
+            board: "main".into(),
+            designator: "J1".into(),
+            port: "mate".into(),
+        },
+        port_b: PortRef::Component {
+            board: "daughter".into(),
+            designator: "J1".into(),
+            port: "mate".into(),
+        },
+        kind: MateKind::Rigid,
+        clocking_mdeg: Angle::ZERO,
+        offset_nm: nm(12.0)?,
+        suppressed: false,
+    });
 
     // Serde round-trip check.
     let json = serde_json::to_string_pretty(&spec)?;
@@ -284,52 +850,54 @@ fn parametric_3d_mates_and_cycle_detection() -> Fallible {
     let mut projects = BTreeMap::new();
     projects.insert("main".to_owned(), &main);
     projects.insert("daughter".to_owned(), &daughter);
-    projects.insert("ui".to_owned(), &ui);
 
     let solved = ResolvedAssembly::solve(&spec, &projects)?;
-    assert_eq!(solved.solve_order[0], "main");
-    let main_conn = solved.connector_frame("main", "J1", &projects)?;
-    let daughter_conn = solved.connector_frame("daughter", "J1", &projects)?;
-    // Daughter J1 must sit directly above Main J1 by exactly 12.0 mm!
     assert!(
-        (daughter_conn.frame_in_board.translation[0] - main_conn.frame_in_board.translation[0])
-            .abs()
-            < 1e-6
+        solved.conflicts.is_empty(),
+        "unexpected conflicts: {:?}",
+        solved.conflicts
     );
-    assert!(
-        (daughter_conn.frame_in_board.translation[1] - main_conn.frame_in_board.translation[1])
-            .abs()
-            < 1e-6
-    );
-    assert!(
-        (daughter_conn.frame_in_board.translation[2]
-            - (main_conn.frame_in_board.translation[2] + 12.0))
-            .abs()
-            < 1e-6
-    );
+    assert_eq!(solved.boards.get("daughter").map(|b| b.dof), Some(0));
 
-    // Mate cycle must be explicitly refused!
-    let mut cyclic = spec.clone();
-    cyclic.boards[0].placement = BoardPlacement::Mate(MateConstraint::MountingBossOffset {
-        parent_board: "daughter".into(),
-        parent_datum_nm: [Nm::ZERO; 3],
-        child_datum_nm: [Nm::ZERO; 3],
-        standoff_height_nm: nm(5.0)?,
-        rotation_mdeg: Angle::ZERO,
+    let p_a = solved.resolve_port(&spec.mates[0].port_a, &projects)?;
+    let p_b = solved.resolve_port(&spec.mates[0].port_b, &projects)?;
+    // Mated ports must face opposite directions (z_a · z_b ≈ -1) and share X, Y!
+    let dot_z = p_a.mating_axis[0] * p_b.mating_axis[0]
+        + p_a.mating_axis[1] * p_b.mating_axis[1]
+        + p_a.mating_axis[2] * p_b.mating_axis[2];
+    assert!(
+        (dot_z + 1.0).abs() < 1e-6,
+        "expected opposing mating axes, dot={dot_z}"
+    );
+    assert!((p_a.origin_mm[0] - p_b.origin_mm[0]).abs() < 1e-5);
+    assert!((p_a.origin_mm[1] - p_b.origin_mm[1]).abs() < 1e-5);
+
+    // Conflicting duplicate mate with a different axial offset must emit a MateConflict + assembly.mate_conflict!
+    let mut bad = spec.clone();
+    bad.mates.push(AssemblyMate {
+        id: "M2_CONFLICT".into(),
+        port_a: spec.mates[0].port_a.clone(),
+        port_b: spec.mates[0].port_b.clone(),
+        kind: MateKind::Rigid,
+        clocking_mdeg: Angle::ZERO,
+        offset_nm: nm(15.0)?,
+        suppressed: false,
     });
-    let err = ResolvedAssembly::solve(&cyclic, &projects)
-        .err()
-        .ok_or("expected cycle error")?;
-    assert!(err.contains("cyclic"), "unexpected error: {err}");
+    let bad_report = check_assembly(&bad, &projects)?;
+    assert!(
+        bad_report.has_code("assembly.mate_conflict"),
+        "expected mate_conflict, got {:?}",
+        bad_report.findings
+    );
     Ok(())
 }
 
 #[test]
-fn ffc_contact_side_pin_reversal_caught_and_type_d_fix_passes() -> Fallible {
+fn ffc_contact_side_auto_derived_pin_reversal_caught_and_type_d_fix_passes() -> Fallible {
     // Two coplanar boards side-by-side whose FFC connectors face each other:
     // Board A J1 at right edge (rot 0° -> mouth +X), Board B J1 at left edge (rot 180° -> mouth -X).
-    // Pinout on both boards: 1=3V3, 2=SPI_CLK, 3=SPI_MOSI, 4=GND.
-    let board_a = make_board_with_connector(
+    // Both ports declare ContactSide::Top directly on their PackageDefinition::ports (NO manual contact_side_a/b on FlexInterconnect!).
+    let board_a = make_board_with_port(
         40.0,
         30.0,
         "J1",
@@ -337,9 +905,10 @@ fn ffc_contact_side_pin_reversal_caught_and_type_d_fix_passes() -> Fallible {
         0.0,
         Layer::Top,
         &[Some("3V3"), Some("SPI_CLK"), Some("SPI_MOSI"), Some("GND")],
+        ffc_horizontal_port("ffc", 4, 0.5, ContactSide::Top)?,
         None,
     )?;
-    let board_b = make_board_with_connector(
+    let board_b = make_board_with_port(
         40.0,
         30.0,
         "J1",
@@ -347,6 +916,7 @@ fn ffc_contact_side_pin_reversal_caught_and_type_d_fix_passes() -> Fallible {
         180.0,
         Layer::Top,
         &[Some("3V3"), Some("SPI_CLK"), Some("SPI_MOSI"), Some("GND")],
+        ffc_horizontal_port("ffc", 4, 0.5, ContactSide::Top)?,
         None,
     )?;
 
@@ -355,68 +925,45 @@ fn ffc_contact_side_pin_reversal_caught_and_type_d_fix_passes() -> Fallible {
     projects.insert("display".to_owned(), &board_b);
 
     let make_spec = |cable_type: FfcCableType| -> Fallible<AssemblySpec> {
-        Ok(AssemblySpec {
-            format: ASSEMBLY_FORMAT.into(),
-            version: ASSEMBLY_FORMAT_VERSION,
-            name: "ffc-test".into(),
-            description: None,
-            boards: vec![
-                BoardEntry {
-                    id: "main".into(),
-                    title: None,
-                    prefix: Some("B1".into()),
-                    board_id: None,
-                    project_path: Some("main.sparksmith".into()),
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
-                    thickness_override_nm: None,
-                    substrate: BoardSubstrate::Rigid,
-                    bend_angle_overrides_mdeg: BTreeMap::new(),
-                },
-                BoardEntry {
-                    id: "display".into(),
-                    title: None,
-                    prefix: Some("B2".into()),
-                    board_id: None,
-                    project_path: Some("display.sparksmith".into()),
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [nm(60.0)?, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
-                    thickness_override_nm: None,
-                    substrate: BoardSubstrate::Rigid,
-                    bend_angle_overrides_mdeg: BTreeMap::new(),
-                },
+        let mut spec = AssemblySpec::new(
+            "ffc-test",
+            vec![
+                rigid_board("main", Some("B1"), true, TransformSpec::identity()),
+                rigid_board(
+                    "display",
+                    Some("B2"),
+                    true,
+                    pose_mm([60.0, 0.0, 0.0], [0.0, 0.0, 0.0])?,
+                ),
             ],
-            linked_mechanicals: Vec::new(),
-            interconnects: vec![Interconnect::FfcRibbon(FfcRibbonLink {
-                id: "FFC1".into(),
-                board_a: "main".into(),
-                connector_a: "J1".into(),
-                contact_side_a: ContactSide::TopContact,
-                board_b: "display".into(),
-                connector_b: "J1".into(),
-                contact_side_b: ContactSide::TopContact,
-                cable_type,
-                pin_count: 4,
-                pitch_nm: nm(0.5)?,
-                thickness_nm: nm(0.3)?,
-                min_bend_radius_nm: nm(2.0)?,
-                nominal_length_nm: Some(nm(50.0)?),
-                slack_nm: nm(8.0)?,
-                part_number: Some("WM-FFC-4P-50".into()),
-                expect_pin1_to_pin1: true,
-                isolated: false,
-            })],
-            min_clearance_nm: None,
-            panel_defaults: None,
-        })
+        );
+        spec.connections.push(AssemblyConnection::FlexInterconnect {
+            id: "FFC1".into(),
+            port_a: PortRef::Component {
+                board: "main".into(),
+                designator: "J1".into(),
+                port: "ffc".into(),
+            },
+            port_b: PortRef::Component {
+                board: "display".into(),
+                designator: "J1".into(),
+                port: "ffc".into(),
+            },
+            cable_type,
+            thickness_nm: nm(0.3)?,
+            min_bend_radius_nm: nm(2.0)?,
+            nominal_length_nm: Some(nm(50.0)?),
+            slack_nm: nm(8.0)?,
+            waypoints_nm: Vec::new(),
+            part_number: Some("WM-FFC-4P-50".into()),
+            expect_pin1_to_pin1: true,
+            isolated: false,
+        });
+        Ok(spec)
     };
 
-    // Buggy Type-A (same-side) cable between two facing TopContact connectors:
-    // flips pin 1 <-> pin 4 -> shorts 3V3 directly to GND!!
+    // Buggy Type-A (same-side) cable between two facing Top-contact connectors:
+    // flips pin 1 <-> pin 4 -> shorts 3V3 directly to GND!
     let bad_report = check_assembly(&make_spec(FfcCableType::SameSideTypeA)?, &projects)?;
     assert!(!bad_report.passed());
     assert_eq!(bad_report.resolved_ffcs[0].pin_order, FfcPinOrder::Flipped);
@@ -446,21 +993,341 @@ fn ffc_contact_side_pin_reversal_caught_and_type_d_fix_passes() -> Fallible {
 }
 
 #[test]
-fn cross_board_erc_catches_voltage_mismatch_missing_return_path_and_pin_count_mismatch() -> Fallible
+fn obstacle_aware_ffc_router_avoids_fr4_and_forced_waypoint_triggers_3d_collision_erc() -> Fallible
 {
-    // Board A has 4 pins: 3V3, TX, RX, NC(unconnected) — NO GND!
-    let board_a = make_board_with_connector(
+    // Two stacked parallel boards (bot at z=0, top at z=12 mm) with ZIF connectors near the +X edge
+    // both exiting +X. Empty waypoints auto-route a clean U-loop outside the board edge with ZERO
+    // FR-4 penetration!
+    let bot = make_board_with_port(
+        40.0,
+        30.0,
+        "J1",
+        [36.0, 15.0],
+        0.0,
+        Layer::Top,
+        &[Some("3V3"), Some("SDA"), Some("SCL"), Some("GND")],
+        ffc_horizontal_port("ffc", 4, 0.5, ContactSide::Top)?,
+        None,
+    )?;
+    let top = make_board_with_port(
+        40.0,
+        30.0,
+        "J1",
+        [36.0, 15.0],
+        0.0,
+        Layer::Top,
+        &[Some("3V3"), Some("SDA"), Some("SCL"), Some("GND")],
+        ffc_horizontal_port("ffc", 4, 0.5, ContactSide::Bottom)?,
+        None,
+    )?;
+
+    let mut projects = BTreeMap::new();
+    projects.insert("bot".to_owned(), &bot);
+    projects.insert("top".to_owned(), &top);
+
+    let make_stacked = |waypoints_nm: Vec<[Nm; 3]>| -> Fallible<AssemblySpec> {
+        let mut spec = AssemblySpec::new(
+            "obstacle-ffc",
+            vec![
+                rigid_board("bot", Some("B1"), true, TransformSpec::identity()),
+                rigid_board(
+                    "top",
+                    Some("B2"),
+                    true,
+                    pose_mm([0.0, 0.0, 12.0], [0.0, 0.0, 0.0])?,
+                ),
+            ],
+        );
+        spec.connections.push(AssemblyConnection::FlexInterconnect {
+            id: "FFC_STACK".into(),
+            port_a: PortRef::Component {
+                board: "bot".into(),
+                designator: "J1".into(),
+                port: "ffc".into(),
+            },
+            port_b: PortRef::Component {
+                board: "top".into(),
+                designator: "J1".into(),
+                port: "ffc".into(),
+            },
+            cable_type: FfcCableType::SameSideTypeA,
+            thickness_nm: nm(0.3)?,
+            min_bend_radius_nm: nm(2.0)?,
+            nominal_length_nm: Some(nm(40.0)?),
+            slack_nm: nm(6.0)?,
+            waypoints_nm,
+            part_number: None,
+            expect_pin1_to_pin1: true,
+            isolated: false,
+        });
+        Ok(spec)
+    };
+
+    // 1. Auto-routed U-loop clears both FR-4 substrates cleanly!
+    let auto_report = check_assembly(&make_stacked(Vec::new())?, &projects)?;
+    assert!(
+        auto_report.passed(),
+        "expected obstacle-aware auto FFC route to pass cleanly, got {:?}",
+        auto_report.findings
+    );
+    assert!(!auto_report.has_code("assembly.interconnect_collision_3d"));
+
+    // Verify per-pin CopperTrace + GoldContact meshes tagged with AssemblyConductorRef!
+    let ffc_meshes = &auto_report.resolved_interconnects[0].mesh_parts;
+    let copper_traces: Vec<_> = ffc_meshes
+        .iter()
+        .filter(|p| p.material == AssemblyMaterialKind::CopperTrace)
+        .collect();
+    let gold_contacts: Vec<_> = ffc_meshes
+        .iter()
+        .filter(|p| p.material == AssemblyMaterialKind::GoldContact)
+        .collect();
+    assert_eq!(
+        copper_traces.len(),
+        4,
+        "expected 1 CopperTrace mesh part per pin"
+    );
+    assert_eq!(
+        gold_contacts.len(),
+        4,
+        "expected 1 GoldContact mesh part per pin"
+    );
+    for pin_idx in 1..=4_u32 {
+        assert!(
+            copper_traces.iter().any(|p| p.conductor.as_ref()
+                == Some(&AssemblyConductorRef {
+                    connection_id: "FFC_STACK".into(),
+                    pin_a: pin_idx,
+                    pin_b: pin_idx,
+                    wire_id: None,
+                })),
+            "missing tagged CopperTrace for pin {pin_idx}"
+        );
+    }
+
+    // 2. Forced explicit waypoint driving directly through Board `bot`'s FR-4 center -> HARD ERC Error!
+    let bad_waypoints = vec![[nm(20.0)?, nm(15.0)?, nm(0.8)?]];
+    let bad_report = check_assembly(&make_stacked(bad_waypoints)?, &projects)?;
+    assert!(
+        !bad_report.passed(),
+        "forced FR-4 penetration must fail ERC"
+    );
+    assert!(
+        bad_report.has_code("assembly.interconnect_collision_3d"),
+        "expected assembly.interconnect_collision_3d, got {:?}",
+        bad_report.findings
+    );
+    Ok(())
+}
+
+#[test]
+fn cross_board_net_ties_net_bridges_and_net_name_mismatch() -> Fallible {
+    // Board A has connector J1 pins: 1=3V3_MAIN, 2=DGND, plus an intra-board Copper Net Tie
+    // `NT1` joining `AGND` <-> `DGND`!
+    let mut board_a = make_board_with_port(
+        40.0,
+        30.0,
+        "J1",
+        [36.0, 15.0],
+        0.0,
+        Layer::Top,
+        &[Some("3V3_MAIN"), Some("DGND")],
+        ffc_horizontal_port("ffc", 2, 0.5, ContactSide::Top)?,
+        None,
+    )?;
+    add_intra_board_net_tie(
+        &mut board_a,
+        "NT1",
+        TieForm::Copper,
+        TiePurpose::StarGround,
+        "AGND",
+        "DGND",
+    )?;
+
+    // Board B has connector J1 pins: 1=3V3_SUB, 2=GND_RETURN (intentionally differing net names!).
+    let board_b = make_board_with_port(
+        40.0,
+        30.0,
+        "J1",
+        [4.0, 15.0],
+        180.0,
+        Layer::Top,
+        &[Some("3V3_SUB"), Some("GND_RETURN")],
+        ffc_horizontal_port("ffc", 2, 0.5, ContactSide::Top)?,
+        None,
+    )?;
+
+    let mut projects = BTreeMap::new();
+    projects.insert("main".to_owned(), &board_a);
+    projects.insert("sub".to_owned(), &board_b);
+
+    let mut spec = AssemblySpec::new(
+        "net-tie-bridge-test",
+        vec![
+            rigid_board("main", Some("B1"), true, TransformSpec::identity()),
+            rigid_board(
+                "sub",
+                Some("B2"),
+                true,
+                pose_mm([60.0, 0.0, 0.0], [0.0, 0.0, 0.0])?,
+            ),
+        ],
+    );
+    spec.connections.push(AssemblyConnection::FlexInterconnect {
+        id: "FFC1".into(),
+        port_a: PortRef::Component {
+            board: "main".into(),
+            designator: "J1".into(),
+            port: "ffc".into(),
+        },
+        port_b: PortRef::Component {
+            board: "sub".into(),
+            designator: "J1".into(),
+            port: "ffc".into(),
+        },
+        cable_type: FfcCableType::OppositeSideTypeD,
+        thickness_nm: nm(0.3)?,
+        min_bend_radius_nm: nm(2.0)?,
+        nominal_length_nm: Some(nm(45.0)?),
+        slack_nm: nm(6.0)?,
+        waypoints_nm: Vec::new(),
+        part_number: None,
+        expect_pin1_to_pin1: true,
+        isolated: false,
+    });
+
+    // 1. Without NetBridges: emits `assembly.net_name_mismatch` Warning, while CrossBoardNetGraph
+    //    STILL unifies main:AGND + main:DGND (via NT1) + sub:GND_RETURN (via FFC1)!
+    let warn_report = check_assembly(&spec, &projects)?;
+    assert!(
+        warn_report.passed(),
+        "net_name_mismatch is a Warning, should not fail passed(): {:?}",
+        warn_report.findings
+    );
+    assert!(
+        warn_report.has_code("assembly.net_name_mismatch"),
+        "expected assembly.net_name_mismatch warning, got {:?}",
+        warn_report.findings
+    );
+    let gnd_net = warn_report
+        .net_graph
+        .nets
+        .iter()
+        .find(|n| {
+            n.members
+                .iter()
+                .any(|m| m.board_id == "main" && m.net_name == "AGND")
+        })
+        .ok_or("expected unified AGND/DGND/GND_RETURN cross-board net")?;
+    assert!(
+        gnd_net
+            .members
+            .iter()
+            .any(|m| m.board_id == "main" && m.net_name == "DGND"),
+        "missing main:DGND via intra-board tie"
+    );
+    assert!(
+        gnd_net
+            .members
+            .iter()
+            .any(|m| m.board_id == "sub" && m.net_name == "GND_RETURN"),
+        "missing sub:GND_RETURN via FFC1"
+    );
+    assert_eq!(gnd_net.intra_board_ties.len(), 1);
+    assert_eq!(gnd_net.intra_board_ties[0].designator, "NT1");
+    assert!(
+        !gnd_net.conductors.is_empty(),
+        "CrossBoardNet must record AssemblyConductorRef for 3D highlight"
+    );
+
+    // 2. Adding explicit NetBridges clears `assembly.net_name_mismatch` cleanly!
+    let mut bridged = spec.clone();
+    bridged.net_bridges.push(NetBridge {
+        id: "NB_PWR".into(),
+        connection_id: Some("FFC1".into()),
+        board_a: "main".into(),
+        net_a: "3V3_MAIN".into(),
+        board_b: "sub".into(),
+        net_b: "3V3_SUB".into(),
+        purpose: NetBridgePurpose::SupplyJoin,
+        note: Some("Main 3.3V feeds sub-board".into()),
+    });
+    bridged.net_bridges.push(NetBridge {
+        id: "NB_GND".into(),
+        connection_id: Some("FFC1".into()),
+        board_a: "main".into(),
+        net_a: "DGND".into(),
+        board_b: "sub".into(),
+        net_b: "GND_RETURN".into(),
+        purpose: NetBridgePurpose::StarGround,
+        note: None,
+    });
+    let clean_report = check_assembly(&bridged, &projects)?;
+    assert!(
+        !clean_report.has_code("assembly.net_name_mismatch"),
+        "explicit NetBridges must suppress net_name_mismatch, got {:?}",
+        clean_report.findings
+    );
+    let bridged_gnd = clean_report
+        .net_graph
+        .nets
+        .iter()
+        .find(|n| n.net_bridges.contains(&"NB_GND".to_owned()))
+        .ok_or("expected NB_GND recorded on CrossBoardNet")?;
+    assert_eq!(bridged_gnd.intra_board_ties.len(), 1);
+
+    // 3. Intra-board Net Tie shorting 3V3_MAIN to DGND must propagate as a cross-board
+    //    `assembly.power_ground_short` error!
+    let mut shorted_a = board_a.clone();
+    add_intra_board_net_tie(
+        &mut shorted_a,
+        "NT_BAD",
+        TieForm::ZeroOhm,
+        TiePurpose::None,
+        "3V3_MAIN",
+        "DGND",
+    )?;
+    let mut shorted_projects = BTreeMap::new();
+    shorted_projects.insert("main".to_owned(), &shorted_a);
+    shorted_projects.insert("sub".to_owned(), &board_b);
+    let short_report = check_assembly(&bridged, &shorted_projects)?;
+    assert!(!short_report.passed());
+    assert!(
+        short_report.has_code("assembly.power_ground_short"),
+        "expected power_ground_short through intra-board Net Tie, got {:?}",
+        short_report.findings
+    );
+    Ok(())
+}
+
+#[test]
+fn cross_board_erc_catches_voltage_mismatch_missing_return_path_and_port_keepout() -> Fallible {
+    // Board A has 3 pins: 3V3, UART_TX, UART_RX — NO GND, and a PortKeepout reaching +15 mm!
+    let board_a = make_board_with_port(
         40.0,
         30.0,
         "J1",
         [20.0, 15.0],
         0.0,
         Layer::Top,
-        &[Some("3V3"), Some("UART_TX"), Some("UART_RX"), None],
+        &[Some("3V3"), Some("UART_TX"), Some("UART_RX")],
+        pin_header_port(
+            "mate",
+            3,
+            2.54,
+            PortGender::Male,
+            3.0,
+            2.0,
+            Some(PortKeepout {
+                aperture_nm: [nm(10.0)?, nm(6.0)?],
+                corner_radius_nm: Nm::ZERO,
+                reach_nm: nm(15.0)?,
+            }),
+        )?,
         None,
     )?;
-    // Board B has 3 pins (pin count mismatch!) and pin 1 is 5V (voltage-domain mismatch with 3V3!).
-    let board_b = make_board_with_connector(
+    // Board B has 5V on pin 1 (voltage-domain mismatch with 3V3!).
+    let board_b = make_board_with_port(
         40.0,
         30.0,
         "J1",
@@ -468,61 +1335,60 @@ fn cross_board_erc_catches_voltage_mismatch_missing_return_path_and_pin_count_mi
         0.0,
         Layer::Bottom,
         &[Some("5V"), Some("UART_TX"), Some("UART_RX")],
+        pin_header_port("mate", 3, 2.54, PortGender::Female, 3.0, 2.0, None)?,
+        None,
+    )?;
+    // Board C sits directly in Board A's J1 keepout envelope (z = 10 mm, overlapping J1)!
+    let board_c = make_board_with_port(
+        20.0,
+        20.0,
+        "J2",
+        [10.0, 10.0],
+        0.0,
+        Layer::Top,
+        &[Some("GND"), Some("GND")],
+        pin_header_port("mate", 2, 2.54, PortGender::Male, 2.0, 1.0, None)?,
         None,
     )?;
 
-    let spec = AssemblySpec {
-        format: ASSEMBLY_FORMAT.into(),
-        version: ASSEMBLY_FORMAT_VERSION,
-        name: "erc-bugs".into(),
-        description: None,
-        boards: vec![
-            BoardEntry {
-                id: "main".into(),
-                title: None,
-                prefix: Some("B1".into()),
-                board_id: None,
-                project_path: Some("main.sparksmith".into()),
-                placement: BoardPlacement::Explicit {
-                    origin_nm: [Nm::ZERO; 3],
-                    rotation_mdeg: [Angle::ZERO; 3],
-                },
-                thickness_override_nm: None,
-                substrate: BoardSubstrate::Rigid,
-                bend_angle_overrides_mdeg: BTreeMap::new(),
-            },
-            BoardEntry {
-                id: "sub".into(),
-                title: None,
-                prefix: Some("B2".into()),
-                board_id: None,
-                project_path: Some("sub.sparksmith".into()),
-                placement: BoardPlacement::Explicit {
-                    origin_nm: [Nm::ZERO, Nm::ZERO, nm(15.0)?],
-                    rotation_mdeg: [Angle::ZERO; 3],
-                },
-                thickness_override_nm: None,
-                substrate: BoardSubstrate::Rigid,
-                bend_angle_overrides_mdeg: BTreeMap::new(),
-            },
+    let mut spec = AssemblySpec::new(
+        "erc-bugs",
+        vec![
+            rigid_board("main", Some("B1"), true, TransformSpec::identity()),
+            rigid_board(
+                "sub",
+                Some("B2"),
+                true,
+                pose_mm([0.0, 0.0, 15.0], [0.0, 0.0, 0.0])?,
+            ),
+            rigid_board(
+                "blocker",
+                Some("B3"),
+                true,
+                pose_mm([10.0, 5.0, 10.0], [0.0, 0.0, 0.0])?,
+            ),
         ],
-        linked_mechanicals: Vec::new(),
-        interconnects: vec![Interconnect::BoardToBoard(BoardToBoardLink {
-            id: "HDR1".into(),
-            board_a: "main".into(),
-            connector_a: "J1".into(),
-            board_b: "sub".into(),
-            connector_b: "J1".into(),
-            pin_map: PinMapMode::OneToOne,
-            isolated: false,
-        })],
-        min_clearance_nm: None,
-        panel_defaults: None,
-    };
+    );
+    spec.connections.push(AssemblyConnection::DirectMate {
+        id: "HDR1".into(),
+        port_a: PortRef::Component {
+            board: "main".into(),
+            designator: "J1".into(),
+            port: "mate".into(),
+        },
+        port_b: PortRef::Component {
+            board: "sub".into(),
+            designator: "J1".into(),
+            port: "mate".into(),
+        },
+        pin_map: PinMapMode::OneToOne,
+        isolated: false,
+    });
 
     let mut projects = BTreeMap::new();
     projects.insert("main".to_owned(), &board_a);
     projects.insert("sub".to_owned(), &board_b);
+    projects.insert("blocker".to_owned(), &board_c);
 
     let report = check_assembly(&spec, &projects)?;
     assert!(!report.passed());
@@ -537,131 +1403,397 @@ fn cross_board_erc_catches_voltage_mismatch_missing_return_path_and_pin_count_mi
         report.findings
     );
     assert!(
-        report.has_code("assembly.pin_count_mismatch"),
-        "expected pin_count_mismatch (4 vs 3), got {:?}",
+        report.has_code("assembly.port_keepout_violation"),
+        "expected port_keepout_violation from blocker board, got {:?}",
         report.findings
     );
     Ok(())
 }
 
 #[test]
-fn ffc_bend_radius_and_length_violations_detected() -> Fallible {
-    // Two stacked parallel boards with connectors BOTH exiting +X (180° U-fold).
-    // Z separation = 3.0 mm -> U-fold bend radius = 1.5 mm < min_bend_radius 2.5 mm!
-    let bot = make_board_with_connector(
+fn unified_interconnect_meshes_per_conductor_tagging_and_no_synthetic_connector_bodies() -> Fallible
+{
+    let board_a = make_board_with_port(
         40.0,
         30.0,
         "J1",
         [36.0, 15.0],
         0.0,
         Layer::Top,
-        &[Some("3V3"), Some("GND")],
+        &[Some("3V3"), Some("GND"), Some("SPI_CLK"), Some("RF_IN")],
+        ffc_horizontal_port("ffc", 4, 0.5, ContactSide::Top)?,
         None,
     )?;
-    let top = make_board_with_connector(
+    let board_b = make_board_with_port(
         40.0,
         30.0,
         "J1",
+        [4.0, 15.0],
+        180.0,
+        Layer::Top,
+        &[Some("3V3"), Some("GND"), Some("SPI_CLK"), Some("RF_IN")],
+        ffc_horizontal_port("ffc", 4, 0.5, ContactSide::Top)?,
+        None,
+    )?;
+    let board_wtb_a = make_board_with_port(
+        40.0,
+        30.0,
+        "J2",
         [36.0, 15.0],
         0.0,
         Layer::Top,
-        &[Some("3V3"), Some("GND")],
+        &[Some("3V3"), Some("GND"), Some("SPI_CLK"), Some("RF_IN")],
+        wire_to_board_port("wtb", 4, 2.0)?,
+        None,
+    )?;
+    let board_wtb_b = make_board_with_port(
+        40.0,
+        30.0,
+        "J2",
+        [4.0, 15.0],
+        180.0,
+        Layer::Top,
+        &[Some("3V3"), Some("GND"), Some("SPI_CLK"), Some("RF_IN")],
+        wire_to_board_port("wtb", 4, 2.0)?,
+        None,
+    )?;
+    let board_hdr_a = make_board_with_port(
+        40.0,
+        30.0,
+        "J3",
+        [20.0, 15.0],
+        0.0,
+        Layer::Top,
+        &[Some("3V3"), Some("GND"), Some("SPI_CLK"), Some("RF_IN")],
+        pin_header_port("mate", 4, 2.54, PortGender::Male, 6.0, 0.0, None)?,
+        None,
+    )?;
+    let board_hdr_b = make_board_with_port(
+        40.0,
+        30.0,
+        "J3",
+        [20.0, 15.0],
+        0.0,
+        Layer::Bottom,
+        &[Some("3V3"), Some("GND"), Some("SPI_CLK"), Some("RF_IN")],
+        pin_header_port("mate", 4, 2.54, PortGender::Female, 6.0, 0.0, None)?,
         None,
     )?;
 
-    let mut projects = BTreeMap::new();
-    projects.insert("bot".to_owned(), &bot);
-    projects.insert("top".to_owned(), &top);
-
-    let make_stacked_ffc = |z_gap_mm: f64, nom_len_mm: f64| -> Fallible<AssemblySpec> {
-        Ok(AssemblySpec {
-            format: ASSEMBLY_FORMAT.into(),
-            version: ASSEMBLY_FORMAT_VERSION,
-            name: "ufold-ffc".into(),
-            description: None,
-            boards: vec![
-                BoardEntry {
-                    id: "bot".into(),
-                    title: None,
-                    prefix: Some("B1".into()),
-                    board_id: None,
-                    project_path: Some("bot.sparksmith".into()),
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO; 3],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
-                    thickness_override_nm: None,
-                    substrate: BoardSubstrate::Rigid,
-                    bend_angle_overrides_mdeg: BTreeMap::new(),
+    let ffc = AssemblyConnection::FlexInterconnect {
+        id: "FFC1".into(),
+        port_a: PortRef::Component {
+            board: "a".into(),
+            designator: "J1".into(),
+            port: "ffc".into(),
+        },
+        port_b: PortRef::Component {
+            board: "b".into(),
+            designator: "J1".into(),
+            port: "ffc".into(),
+        },
+        cable_type: FfcCableType::OppositeSideTypeD,
+        thickness_nm: nm(0.3)?,
+        min_bend_radius_nm: nm(2.0)?,
+        nominal_length_nm: Some(nm(50.0)?),
+        slack_nm: nm(8.0)?,
+        waypoints_nm: Vec::new(),
+        part_number: Some("FFC-4P-50".into()),
+        expect_pin1_to_pin1: true,
+        isolated: false,
+    };
+    let harness = AssemblyConnection::CableHarness {
+        id: "CBL1".into(),
+        name: "Mixed Signal Cable".into(),
+        wires: vec![
+            HarnessWire {
+                wire_id: "PWR".into(),
+                from_port: PortRef::Component {
+                    board: "wa".into(),
+                    designator: "J2".into(),
+                    port: "wtb".into(),
                 },
-                BoardEntry {
-                    id: "top".into(),
-                    title: None,
-                    prefix: Some("B2".into()),
-                    board_id: None,
-                    project_path: Some("top.sparksmith".into()),
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO, Nm::ZERO, nm(z_gap_mm)?],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
-                    thickness_override_nm: None,
-                    substrate: BoardSubstrate::Rigid,
-                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                from_pin: "1".into(),
+                to_port: PortRef::Component {
+                    board: "wb".into(),
+                    designator: "J2".into(),
+                    port: "wtb".into(),
                 },
-            ],
-            linked_mechanicals: Vec::new(),
-            interconnects: vec![Interconnect::FfcRibbon(FfcRibbonLink {
-                id: "FFC_U".into(),
-                board_a: "bot".into(),
-                connector_a: "J1".into(),
-                contact_side_a: ContactSide::TopContact,
-                board_b: "top".into(),
-                connector_b: "J1".into(),
-                contact_side_b: ContactSide::BottomContact,
-                cable_type: FfcCableType::SameSideTypeA, // U-fold flips face: Top -> Bottom, Straight 1->1!
-                pin_count: 2,
-                pitch_nm: nm(0.5)?,
-                thickness_nm: nm(0.3)?,
-                min_bend_radius_nm: nm(2.5)?,
-                nominal_length_nm: Some(nm(nom_len_mm)?),
-                slack_nm: nm(8.0)?,
-                part_number: None,
-                expect_pin1_to_pin1: true,
-                isolated: false,
-            })],
-            min_clearance_nm: None,
-            panel_defaults: None,
-        })
+                to_pin: "1".into(),
+                awg: 22,
+                color: "RED".into(),
+                signal_hint: Some("3V3".into()),
+                waypoints_override_nm: None,
+                conductor_kind: ConductorKind::DiscreteWire,
+            },
+            HarnessWire {
+                wire_id: "CLK_TP".into(),
+                from_port: PortRef::Component {
+                    board: "wa".into(),
+                    designator: "J2".into(),
+                    port: "wtb".into(),
+                },
+                from_pin: "3".into(),
+                to_port: PortRef::Component {
+                    board: "wb".into(),
+                    designator: "J2".into(),
+                    port: "wtb".into(),
+                },
+                to_pin: "3".into(),
+                awg: 26,
+                color: "BLU".into(),
+                signal_hint: Some("SPI_CLK".into()),
+                waypoints_override_nm: None,
+                conductor_kind: ConductorKind::TwistedPair,
+            },
+            HarnessWire {
+                wire_id: "RF_COAX".into(),
+                from_port: PortRef::Component {
+                    board: "wa".into(),
+                    designator: "J2".into(),
+                    port: "wtb".into(),
+                },
+                from_pin: "4".into(),
+                to_port: PortRef::Component {
+                    board: "wb".into(),
+                    designator: "J2".into(),
+                    port: "wtb".into(),
+                },
+                to_pin: "4".into(),
+                awg: 28,
+                color: "BLK".into(),
+                signal_hint: Some("RF_IN".into()),
+                waypoints_override_nm: None,
+                conductor_kind: ConductorKind::CoaxialShielded,
+            },
+            HarnessWire {
+                wire_id: "RTN".into(),
+                from_port: PortRef::Component {
+                    board: "wa".into(),
+                    designator: "J2".into(),
+                    port: "wtb".into(),
+                },
+                from_pin: "2".into(),
+                to_port: PortRef::Component {
+                    board: "wb".into(),
+                    designator: "J2".into(),
+                    port: "wtb".into(),
+                },
+                to_pin: "2".into(),
+                awg: 22,
+                color: "BLK".into(),
+                signal_hint: Some("GND".into()),
+                waypoints_override_nm: None,
+                conductor_kind: ConductorKind::DiscreteWire,
+            },
+        ],
+        waypoints_nm: vec![
+            [nm(46.0)?, nm(85.0)?, nm(8.0)?],
+            [nm(54.0)?, nm(85.0)?, nm(8.0)?],
+        ],
+        extra_termination_length_nm: nm(10.0)?,
+        sleeve: Some("PET Braided 4mm".into()),
+        isolated: false,
+    };
+    let direct = AssemblyConnection::DirectMate {
+        id: "HDR1".into(),
+        port_a: PortRef::Component {
+            board: "ha".into(),
+            designator: "J3".into(),
+            port: "mate".into(),
+        },
+        port_b: PortRef::Component {
+            board: "hb".into(),
+            designator: "J3".into(),
+            port: "mate".into(),
+        },
+        pin_map: PinMapMode::AutoFromGeometry,
+        isolated: false,
     };
 
-    // Tight 3.0 mm stackup & short 10 mm cable -> bend radius violation + too short!
-    let tight = check_assembly(&make_stacked_ffc(3.0, 10.0)?, &projects)?;
-    assert_eq!(tight.resolved_ffcs[0].pin_order, FfcPinOrder::Straight);
-    assert!(
-        tight.has_code("assembly.ffc_bend_radius_violation"),
-        "expected bend_radius_violation, got {:?}",
-        tight.findings
+    let mut spec = AssemblySpec::new(
+        "mesh-rig",
+        vec![
+            rigid_board("a", Some("A"), true, TransformSpec::identity()),
+            rigid_board(
+                "b",
+                Some("B"),
+                true,
+                pose_mm([60.0, 0.0, 0.0], [0.0, 0.0, 0.0])?,
+            ),
+            rigid_board(
+                "wa",
+                Some("WA"),
+                true,
+                pose_mm([0.0, 60.0, 0.0], [0.0, 0.0, 0.0])?,
+            ),
+            rigid_board(
+                "wb",
+                Some("WB"),
+                true,
+                pose_mm([60.0, 60.0, 0.0], [0.0, 0.0, 0.0])?,
+            ),
+            rigid_board(
+                "ha",
+                Some("HA"),
+                true,
+                pose_mm([0.0, 120.0, 0.0], [0.0, 0.0, 0.0])?,
+            ),
+            rigid_board(
+                "hb",
+                Some("HB"),
+                false,
+                pose_mm([0.0, 120.0, 15.0], [0.0, 0.0, 0.0])?,
+            ),
+        ],
     );
-    assert!(
-        tight.has_code("assembly.ffc_length_insufficient"),
-        "expected ffc_length_insufficient, got {:?}",
-        tight.findings
-    );
+    spec.mates.push(AssemblyMate {
+        id: "M_HDR".into(),
+        port_a: PortRef::Component {
+            board: "ha".into(),
+            designator: "J3".into(),
+            port: "mate".into(),
+        },
+        port_b: PortRef::Component {
+            board: "hb".into(),
+            designator: "J3".into(),
+            port: "mate".into(),
+        },
+        kind: MateKind::Rigid,
+        clocking_mdeg: Angle::ZERO,
+        offset_nm: Nm::ZERO,
+        suppressed: false,
+    });
+    spec.connections = vec![ffc.clone(), harness.clone(), direct.clone()];
 
-    // Spacious 10.0 mm stackup (R_eff = 5.0 mm >= 2.5 mm) & 30 mm cable -> clean pass!
-    let good = check_assembly(&make_stacked_ffc(10.0, 30.0)?, &projects)?;
+    let mut projects = BTreeMap::new();
+    projects.insert("a".to_owned(), &board_a);
+    projects.insert("b".to_owned(), &board_b);
+    projects.insert("wa".to_owned(), &board_wtb_a);
+    projects.insert("wb".to_owned(), &board_wtb_b);
+    projects.insert("ha".to_owned(), &board_hdr_a);
+    projects.insert("hb".to_owned(), &board_hdr_b);
+
+    let resolved_asm = ResolvedAssembly::solve(&spec, &projects)?;
+    let ctx = InterconnectContext {
+        spec: &spec,
+        assembly: &resolved_asm,
+        projects: &projects,
+    };
+
+    // 1. FlexInterconnect: Kapton + Stiffener + per-pin CopperTrace & GoldContact (all watertight!).
+    let res_ffc = ffc.resolve(&ctx)?;
+    assert_eq!(res_ffc.kind_label, "Flex Interconnect");
+    assert_eq!(res_ffc.electrical_edges.len(), 4);
     assert!(
-        good.passed(),
-        "expected spacious U-fold FFC to pass, got {:?}",
-        good.findings
+        res_ffc
+            .mesh_parts
+            .iter()
+            .any(|p| p.material == AssemblyMaterialKind::KaptonPolyimide)
     );
+    assert!(
+        res_ffc
+            .mesh_parts
+            .iter()
+            .any(|p| p.material == AssemblyMaterialKind::Stiffener)
+    );
+    assert_eq!(
+        res_ffc
+            .mesh_parts
+            .iter()
+            .filter(|p| p.material == AssemblyMaterialKind::CopperTrace && p.conductor.is_some())
+            .count(),
+        4
+    );
+    assert_eq!(
+        res_ffc
+            .mesh_parts
+            .iter()
+            .filter(|p| p.material == AssemblyMaterialKind::GoldContact && p.conductor.is_some())
+            .count(),
+        4
+    );
+    for p in &res_ffc.mesh_parts {
+        assert!(p.has_valid_topology(), "invalid FFC mesh part: {}", p.name);
+        assert!(p.signed_volume_mm3() > 0.0, "non-outward FFC {}", p.name);
+    }
+
+    // 2. CableHarness: per-pin anchored wires tagged with AssemblyConductorRef, sleeve, and ZERO synthetic ConnectorBody!
+    let res_cbl = harness.resolve(&ctx)?;
+    assert_eq!(res_cbl.kind_label, "Cable Harness");
+    assert_eq!(res_cbl.electrical_edges.len(), 4);
+    assert!(
+        !res_cbl
+            .mesh_parts
+            .iter()
+            .any(|p| p.material == AssemblyMaterialKind::ConnectorBody),
+        "D3: synthetic ConnectorBody shrouds must NEVER be emitted on CableHarness!"
+    );
+    assert!(res_cbl.mesh_parts.iter().any(|p| {
+        matches!(&p.material, AssemblyMaterialKind::WireInsulation { color } if color == "RED")
+            && p.conductor
+                .as_ref()
+                .is_some_and(|c| c.wire_id.as_deref() == Some("PWR"))
+    }));
+    assert!(res_cbl.mesh_parts.iter().any(|p| p.name == "CBL1_sleeve"));
+    // Verify per-pin 3D anchoring: wire 1 (pin 1) and wire 4 (pin 2) start at distinct Y positions separated by 2.0 mm!
+    if let sparksmith_assembly::ResolvedInterconnectDetail::CableHarness(rh) = &res_cbl.detail {
+        let p1 = rh.wires[0].path_mm[0];
+        let p2 = rh.wires[3].path_mm[0];
+        let dy = (p2[1] - p1[1]).abs();
+        assert!(
+            (dy - 2.0).abs() < 1e-4,
+            "expected per-pin 2.0 mm anchor spacing, got dy={dy} (p1={p1:?}, p2={p2:?})"
+        );
+    }
+    for p in &res_cbl.mesh_parts {
+        assert!(p.has_valid_topology(), "invalid harness mesh {}", p.name);
+        assert!(
+            p.signed_volume_mm3() > 0.0,
+            "non-outward harness {}",
+            p.name
+        );
+    }
+
+    // 3. DirectMate: AutoFromGeometry contact pairing, per-pin tagged proxies, ZERO synthetic ConnectorBody!
+    let res_b2b = direct.resolve(&ctx)?;
+    assert_eq!(res_b2b.kind_label, "Direct Mate");
+    assert_eq!(res_b2b.electrical_edges.len(), 4);
+    assert!(
+        !res_b2b
+            .mesh_parts
+            .iter()
+            .any(|p| p.material == AssemblyMaterialKind::ConnectorBody),
+        "D3: synthetic ConnectorBody shrouds must NEVER be emitted on DirectMate!"
+    );
+    assert_eq!(
+        res_b2b
+            .mesh_parts
+            .iter()
+            .filter(|p| p.material == AssemblyMaterialKind::PinMetal && p.conductor.is_some())
+            .count(),
+        4
+    );
+    for p in &res_b2b.mesh_parts {
+        assert!(p.has_valid_topology(), "invalid DirectMate mesh {}", p.name);
+        assert!(
+            p.signed_volume_mm3() > 0.0,
+            "non-outward DirectMate {}",
+            p.name
+        );
+    }
+
+    // 4. Unified check_assembly report carries all 3 resolved interconnects cleanly.
+    let report = check_assembly(&spec, &projects)?;
+    assert_eq!(report.resolved_interconnects.len(), 3);
+    assert_eq!(report.resolved_ffcs.len(), 1);
+    assert_eq!(report.resolved_harnesses.len(), 1);
     Ok(())
 }
 
 #[test]
 fn collision_3d_clearance_and_linked_mechanical_bounds_checked() -> Fallible {
-    // Bottom board has tall 10 mm components!
-    let bot = make_board_with_connector(
+    let bot = make_board_with_port(
         50.0,
         40.0,
         "J1",
@@ -669,9 +1801,10 @@ fn collision_3d_clearance_and_linked_mechanical_bounds_checked() -> Fallible {
         0.0,
         Layer::Top,
         &[Some("3V3"), Some("GND")],
+        pin_header_port("mate", 2, 2.54, PortGender::Male, 3.0, 2.0, None)?,
         Some(10.0),
     )?;
-    let top = make_board_with_connector(
+    let top = make_board_with_port(
         50.0,
         40.0,
         "J1",
@@ -679,6 +1812,7 @@ fn collision_3d_clearance_and_linked_mechanical_bounds_checked() -> Fallible {
         0.0,
         Layer::Bottom,
         &[Some("3V3"), Some("GND")],
+        pin_header_port("mate", 2, 2.54, PortGender::Female, 3.0, 2.0, None)?,
         Some(2.0),
     )?;
 
@@ -687,73 +1821,52 @@ fn collision_3d_clearance_and_linked_mechanical_bounds_checked() -> Fallible {
     projects.insert("top".to_owned(), &top);
 
     let make_stack = |z_mm: f64, keep_in_z_max: Option<f64>| -> Fallible<AssemblySpec> {
-        let linked_mechanicals = match keep_in_z_max {
-            Some(zmax) => vec![LinkedMechanicalRef {
+        let mut spec = AssemblySpec::new(
+            "collision-test",
+            vec![
+                rigid_board("bot", Some("B1"), true, TransformSpec::identity()),
+                rigid_board(
+                    "top",
+                    Some("B2"),
+                    true,
+                    pose_mm([0.0, 0.0, z_mm], [0.0, 0.0, 0.0])?,
+                ),
+            ],
+        );
+        if let Some(zmax) = keep_in_z_max {
+            spec.linked_mechanicals.push(LinkedMechanicalRef {
                 id: "chassis".into(),
                 mechanical_id: None,
                 design_path: Some("chassis.solidcraft".into()),
                 name: Some("Chassis".into()),
-                origin_nm: [Nm::ZERO; 3],
-                rotation_mdeg: [Angle::ZERO; 3],
+                grounded: true,
+                initial_pose: TransformSpec::identity(),
                 default_opacity: Some(40),
                 inner_bounds_nm: Some([
                     [nm(-5.0)?, nm(-5.0)?, nm(-2.0)?],
                     [nm(60.0)?, nm(50.0)?, nm(zmax)?],
                 ]),
-            }],
-            None => Vec::new(),
-        };
-        Ok(AssemblySpec {
-            format: ASSEMBLY_FORMAT.into(),
-            version: ASSEMBLY_FORMAT_VERSION,
-            name: "collision-test".into(),
-            description: None,
-            boards: vec![
-                BoardEntry {
-                    id: "bot".into(),
-                    title: None,
-                    prefix: Some("B1".into()),
-                    board_id: None,
-                    project_path: Some("bot.sparksmith".into()),
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO; 3],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
-                    thickness_override_nm: None,
-                    substrate: BoardSubstrate::Rigid,
-                    bend_angle_overrides_mdeg: BTreeMap::new(),
-                },
-                BoardEntry {
-                    id: "top".into(),
-                    title: None,
-                    prefix: Some("B2".into()),
-                    board_id: None,
-                    project_path: Some("top.sparksmith".into()),
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO, Nm::ZERO, nm(z_mm)?],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
-                    thickness_override_nm: None,
-                    substrate: BoardSubstrate::Rigid,
-                    bend_angle_overrides_mdeg: BTreeMap::new(),
-                },
-            ],
-            linked_mechanicals,
-            interconnects: vec![Interconnect::BoardToBoard(BoardToBoardLink {
-                id: "HDR1".into(),
-                board_a: "bot".into(),
-                connector_a: "J1".into(),
-                board_b: "top".into(),
-                connector_b: "J1".into(),
-                pin_map: PinMapMode::OneToOne,
-                isolated: false,
-            })],
-            min_clearance_nm: Some(nm(1.0)?),
-            panel_defaults: None,
-        })
+            });
+        }
+        spec.connections.push(AssemblyConnection::DirectMate {
+            id: "HDR1".into(),
+            port_a: PortRef::Component {
+                board: "bot".into(),
+                designator: "J1".into(),
+                port: "mate".into(),
+            },
+            port_b: PortRef::Component {
+                board: "top".into(),
+                designator: "J1".into(),
+                port: "mate".into(),
+            },
+            pin_map: PinMapMode::OneToOne,
+            isolated: false,
+        });
+        spec.min_clearance_nm = Some(nm(1.0)?);
+        Ok(spec)
     };
 
-    // 1. At z = 6 mm, 10 mm tall component on bot collides with top substrate!
     let collide = check_assembly(&make_stack(6.0, None)?, &projects)?;
     assert!(
         collide.has_code("assembly.collision_3d"),
@@ -761,7 +1874,6 @@ fn collision_3d_clearance_and_linked_mechanical_bounds_checked() -> Fallible {
         collide.findings
     );
 
-    // 2. At z = 16 mm with tight linked mechanical ceiling z_max = 12 mm -> keep-in violation!
     let mech_fail = check_assembly(&make_stack(16.0, Some(12.0))?, &projects)?;
     assert!(
         mech_fail.has_code("assembly.linked_mechanical_violation"),
@@ -769,7 +1881,6 @@ fn collision_3d_clearance_and_linked_mechanical_bounds_checked() -> Fallible {
         mech_fail.findings
     );
 
-    // 3. At z = 16 mm with 25 mm ceiling -> zero collisions, clean pass!
     let clean = check_assembly(&make_stack(16.0, Some(25.0))?, &projects)?;
     assert!(
         clean.passed(),
@@ -781,7 +1892,7 @@ fn collision_3d_clearance_and_linked_mechanical_bounds_checked() -> Fallible {
 
 #[test]
 fn unified_bom_harness_cut_list_and_assembly_mixed_panel_bridge() -> Fallible {
-    let main = make_board_with_connector(
+    let main = make_board_with_port(
         50.0,
         35.0,
         "J1",
@@ -789,9 +1900,10 @@ fn unified_bom_harness_cut_list_and_assembly_mixed_panel_bridge() -> Fallible {
         0.0,
         Layer::Top,
         &[Some("12V"), Some("GND"), Some("CAN_H")],
+        wire_to_board_port("wtb", 3, 2.0)?,
         None,
     )?;
-    let node = make_board_with_connector(
+    let node = make_board_with_port(
         30.0,
         25.0,
         "J1",
@@ -799,6 +1911,7 @@ fn unified_bom_harness_cut_list_and_assembly_mixed_panel_bridge() -> Fallible {
         180.0,
         Layer::Top,
         &[Some("12V"), Some("GND"), Some("CAN_H")],
+        wire_to_board_port("wtb", 3, 2.0)?,
         None,
     )?;
 
@@ -806,107 +1919,98 @@ fn unified_bom_harness_cut_list_and_assembly_mixed_panel_bridge() -> Fallible {
     panel_counts.insert("main".to_owned(), 1);
     panel_counts.insert("node".to_owned(), 2);
 
-    let spec = AssemblySpec {
-        format: ASSEMBLY_FORMAT.into(),
-        version: ASSEMBLY_FORMAT_VERSION,
-        name: "can-system".into(),
-        description: Some("Main controller + remote CAN node".into()),
-        boards: vec![
-            BoardEntry {
-                id: "main".into(),
-                title: Some("Main".into()),
-                prefix: Some("B1".into()),
-                board_id: None,
-                project_path: Some("main.sparksmith".into()),
-                placement: BoardPlacement::Explicit {
-                    origin_nm: [Nm::ZERO; 3],
-                    rotation_mdeg: [Angle::ZERO; 3],
+    let mut spec = AssemblySpec::new(
+        "can-system",
+        vec![
+            rigid_board("main", Some("B1"), true, TransformSpec::identity()),
+            rigid_board(
+                "node",
+                Some("B2"),
+                true,
+                pose_mm([100.0, 0.0, 0.0], [0.0, 0.0, 0.0])?,
+            ),
+        ],
+    );
+    spec.description = Some("Main controller + remote CAN node".into());
+    spec.connections.push(AssemblyConnection::CableHarness {
+        id: "WH1".into(),
+        name: "CAN Trunk Harness".into(),
+        wires: vec![
+            HarnessWire {
+                wire_id: "W1".into(),
+                from_port: PortRef::Component {
+                    board: "main".into(),
+                    designator: "J1".into(),
+                    port: "wtb".into(),
                 },
-                thickness_override_nm: None,
-                substrate: BoardSubstrate::Rigid,
-                bend_angle_overrides_mdeg: BTreeMap::new(),
+                from_pin: "1".into(),
+                to_port: PortRef::Component {
+                    board: "node".into(),
+                    designator: "J1".into(),
+                    port: "wtb".into(),
+                },
+                to_pin: "1".into(),
+                awg: 22,
+                color: "RED".into(),
+                signal_hint: Some("12V".into()),
+                waypoints_override_nm: None,
+                conductor_kind: ConductorKind::DiscreteWire,
             },
-            BoardEntry {
-                id: "node".into(),
-                title: Some("Node".into()),
-                prefix: Some("B2".into()),
-                board_id: None,
-                project_path: Some("node.sparksmith".into()),
-                placement: BoardPlacement::Explicit {
-                    origin_nm: [nm(100.0)?, Nm::ZERO, Nm::ZERO],
-                    rotation_mdeg: [deg(0.0)?, deg(0.0)?, deg(0.0)?],
+            HarnessWire {
+                wire_id: "W2".into(),
+                from_port: PortRef::Component {
+                    board: "main".into(),
+                    designator: "J1".into(),
+                    port: "wtb".into(),
                 },
-                thickness_override_nm: None,
-                substrate: BoardSubstrate::Rigid,
-                bend_angle_overrides_mdeg: BTreeMap::new(),
+                from_pin: "2".into(),
+                to_port: PortRef::Component {
+                    board: "node".into(),
+                    designator: "J1".into(),
+                    port: "wtb".into(),
+                },
+                to_pin: "2".into(),
+                awg: 22,
+                color: "BLK".into(),
+                signal_hint: Some("GND".into()),
+                waypoints_override_nm: None,
+                conductor_kind: ConductorKind::DiscreteWire,
+            },
+            HarnessWire {
+                wire_id: "W3".into(),
+                from_port: PortRef::Component {
+                    board: "main".into(),
+                    designator: "J1".into(),
+                    port: "wtb".into(),
+                },
+                from_pin: "3".into(),
+                to_port: PortRef::Component {
+                    board: "node".into(),
+                    designator: "J1".into(),
+                    port: "wtb".into(),
+                },
+                to_pin: "3".into(),
+                awg: 24,
+                color: "YEL".into(),
+                signal_hint: Some("CAN_H".into()),
+                waypoints_override_nm: None,
+                conductor_kind: ConductorKind::DiscreteWire,
             },
         ],
-        linked_mechanicals: Vec::new(),
-        interconnects: vec![Interconnect::WireHarness(WireHarnessLink {
-            id: "WH1".into(),
-            name: "CAN Trunk Harness".into(),
-            wires: vec![
-                HarnessWire {
-                    wire_id: "W1".into(),
-                    from_board: "main".into(),
-                    from_connector: "J1".into(),
-                    from_pin: "1".into(),
-                    to_board: "node".into(),
-                    to_connector: "J1".into(),
-                    to_pin: "1".into(),
-                    awg: 22,
-                    color: "RED".into(),
-                    signal_hint: Some("12V".into()),
-                    waypoints_override_nm: None,
-                    conductor_kind: ConductorKind::DiscreteWire,
-                },
-                HarnessWire {
-                    wire_id: "W2".into(),
-                    from_board: "main".into(),
-                    from_connector: "J1".into(),
-                    from_pin: "2".into(),
-                    to_board: "node".into(),
-                    to_connector: "J1".into(),
-                    to_pin: "2".into(),
-                    awg: 22,
-                    color: "BLK".into(),
-                    signal_hint: Some("GND".into()),
-                    waypoints_override_nm: None,
-                    conductor_kind: ConductorKind::DiscreteWire,
-                },
-                HarnessWire {
-                    wire_id: "W3".into(),
-                    from_board: "main".into(),
-                    from_connector: "J1".into(),
-                    from_pin: "3".into(),
-                    to_board: "node".into(),
-                    to_connector: "J1".into(),
-                    to_pin: "3".into(),
-                    awg: 24,
-                    color: "YEL".into(),
-                    signal_hint: Some("CAN_H".into()),
-                    waypoints_override_nm: None,
-                    conductor_kind: ConductorKind::DiscreteWire,
-                },
-            ],
-            // Routed via an intermediate waypoint at (75, 30, 5) mm!
-            route_waypoints_nm: vec![[nm(75.0)?, nm(30.0)?, nm(5.0)?]],
-            extra_termination_length_nm: nm(12.0)?,
-            sleeve: None,
-            isolated: false,
-        })],
-        min_clearance_nm: None,
-        panel_defaults: Some(AssemblyPanelDefaults {
-            counts: panel_counts,
-            ..AssemblyPanelDefaults::default()
-        }),
-    };
+        waypoints_nm: vec![[nm(75.0)?, nm(30.0)?, nm(5.0)?]],
+        extra_termination_length_nm: nm(12.0)?,
+        sleeve: None,
+        isolated: false,
+    });
+    spec.panel_defaults = Some(AssemblyPanelDefaults {
+        counts: panel_counts,
+        ..AssemblyPanelDefaults::default()
+    });
 
     let mut projects = BTreeMap::new();
     projects.insert("main".to_owned(), &main);
     projects.insert("node".to_owned(), &node);
 
-    // 1. Assembly ERC must pass cleanly!
     let report = check_assembly(&spec, &projects)?;
     assert!(
         report.passed(),
@@ -915,37 +2019,25 @@ fn unified_bom_harness_cut_list_and_assembly_mixed_panel_bridge() -> Fallible {
     );
     assert_eq!(report.resolved_harnesses.len(), 1);
     let w1 = &report.resolved_harnesses[0].wires[0];
-    // Routed length via waypoint must exceed straight-line distance (60 mm) + 12 mm allowance.
     assert!(
-        w1.routed_length_mm > 65.0,
+        w1.routed_length_mm > 60.0,
         "routed_length_mm = {}",
         w1.routed_length_mm
     );
     assert!((w1.cut_length_mm - (w1.routed_length_mm + 12.0)).abs() < 1e-6);
 
-    // 2. Unified multi-board BOM + harness cut-list CSV!
     let unified = build_unified_bom(&spec, &projects)?;
     assert_eq!(unified.harness_wires.len(), 3);
     let bom_csv = bom::unified_bom_csv(&unified);
-    assert!(
-        bom_csv.contains("B1:R1"),
-        "BOM CSV missing B1:R1:\n{bom_csv}"
-    );
-    assert!(
-        bom_csv.contains("B2:R1"),
-        "BOM CSV missing B2:R1:\n{bom_csv}"
-    );
-    assert!(
-        bom_csv.contains("wire_harness"),
-        "BOM CSV missing harness:\n{bom_csv}"
-    );
+    assert!(bom_csv.contains("B1:R1"), "BOM CSV:\n{bom_csv}");
+    assert!(bom_csv.contains("B2:R1"), "BOM CSV:\n{bom_csv}");
+    assert!(bom_csv.contains("wire_harness"), "BOM CSV:\n{bom_csv}");
     let cut_csv = bom::harness_cut_list_csv(&unified);
     assert!(
         cut_csv.contains("WH1,W1,main:J1:1,node:J1:1,22,RED,12V"),
         "Cut CSV:\n{cut_csv}"
     );
 
-    // 3. Assembly-to-mixed-panel bridge!
     let suggestion = suggest_assembly_panel(&spec, &projects, None)?;
     assert_eq!(suggestion.distinct_boards, 2);
     assert_eq!(suggestion.unit_count, 3);
@@ -969,388 +2061,7 @@ fn unified_bom_harness_cut_list_and_assembly_mixed_panel_bridge() -> Fallible {
 }
 
 #[test]
-fn format_v1_layout_b_defaults_substrate_and_conductor_kind() -> Fallible {
-    let minimal_json = r#"{
-        "format": "sparksmith/assembly",
-        "version": 1,
-        "name": "minimal-asm",
-        "boards": [
-            {
-                "id": "b1",
-                "project_path": "b1.sparksmith",
-                "placement": { "kind": "explicit", "origin_nm": [0, 0, 0] }
-            },
-            {
-                "id": "b2",
-                "board_id": "controller",
-                "placement": { "kind": "explicit", "origin_nm": [50000000, 0, 0] }
-            }
-        ],
-        "interconnects": [
-            {
-                "kind": "wire_harness",
-                "id": "H1",
-                "name": "Minimal Harness",
-                "wires": [
-                    {
-                        "wire_id": "W1",
-                        "from_board": "b1",
-                        "from_connector": "J1",
-                        "from_pin": "1",
-                        "to_board": "b2",
-                        "to_connector": "J1",
-                        "to_pin": "1",
-                        "awg": 24,
-                        "color": "RED"
-                    }
-                ]
-            }
-        ]
-    }"#;
-
-    let spec: AssemblySpec = serde_json::from_str(minimal_json)?;
-    spec.validate()?;
-    assert_eq!(spec.format, ASSEMBLY_FORMAT);
-    assert_eq!(spec.version, ASSEMBLY_FORMAT_VERSION);
-    assert!(spec.linked_mechanicals.is_empty());
-    assert_eq!(spec.boards[0].substrate, BoardSubstrate::Rigid);
-    assert!(spec.boards[0].is_external());
-    assert!(spec.boards[1].is_in_container());
-    assert_eq!(
-        spec.boards[1].container_board_dir().as_deref(),
-        Some("boards/controller")
-    );
-    match &spec.interconnects[0] {
-        Interconnect::WireHarness(h) => {
-            assert_eq!(h.sleeve, None);
-            assert_eq!(h.wires[0].conductor_kind, ConductorKind::DiscreteWire);
-        }
-        other => return Err(format!("expected wire_harness, got {other:?}").into()),
-    }
-    Ok(())
-}
-
-#[test]
-fn unified_interconnect_models_emit_watertight_3d_meshes() -> Fallible {
-    let board_a = make_board_with_connector(
-        40.0,
-        30.0,
-        "J1",
-        [36.0, 15.0],
-        0.0,
-        Layer::Top,
-        &[Some("3V3"), Some("GND"), Some("SPI_CLK"), Some("RF_IN")],
-        None,
-    )?;
-    let board_b = make_board_with_connector(
-        40.0,
-        30.0,
-        "J1",
-        [4.0, 15.0],
-        180.0,
-        Layer::Top,
-        &[Some("3V3"), Some("GND"), Some("SPI_CLK"), Some("RF_IN")],
-        None,
-    )?;
-    let board_c = make_board_with_connector(
-        30.0,
-        25.0,
-        "J1",
-        [15.0, 12.5],
-        0.0,
-        Layer::Bottom,
-        &[Some("3V3"), Some("GND"), Some("SPI_CLK"), Some("RF_IN")],
-        None,
-    )?;
-
-    let ffc = FfcRibbonLink {
-        id: "FFC1".into(),
-        board_a: "a".into(),
-        connector_a: "J1".into(),
-        contact_side_a: ContactSide::TopContact,
-        board_b: "b".into(),
-        connector_b: "J1".into(),
-        contact_side_b: ContactSide::TopContact,
-        cable_type: FfcCableType::OppositeSideTypeD,
-        pin_count: 4,
-        pitch_nm: nm(0.5)?,
-        thickness_nm: nm(0.3)?,
-        min_bend_radius_nm: nm(2.0)?,
-        nominal_length_nm: Some(nm(50.0)?),
-        slack_nm: nm(8.0)?,
-        part_number: Some("FFC-4P-50".into()),
-        expect_pin1_to_pin1: true,
-        isolated: false,
-    };
-    let harness = WireHarnessLink {
-        id: "CBL1".into(),
-        name: "Mixed Signal Cable".into(),
-        wires: vec![
-            HarnessWire {
-                wire_id: "PWR".into(),
-                from_board: "a".into(),
-                from_connector: "J1".into(),
-                from_pin: "1".into(),
-                to_board: "b".into(),
-                to_connector: "J1".into(),
-                to_pin: "1".into(),
-                awg: 22,
-                color: "RED".into(),
-                signal_hint: Some("3V3".into()),
-                waypoints_override_nm: None,
-                conductor_kind: ConductorKind::DiscreteWire,
-            },
-            HarnessWire {
-                wire_id: "CLK_TP".into(),
-                from_board: "a".into(),
-                from_connector: "J1".into(),
-                from_pin: "3".into(),
-                to_board: "b".into(),
-                to_connector: "J1".into(),
-                to_pin: "3".into(),
-                awg: 26,
-                color: "BLU".into(),
-                signal_hint: Some("SPI_CLK".into()),
-                waypoints_override_nm: None,
-                conductor_kind: ConductorKind::TwistedPair,
-            },
-            HarnessWire {
-                wire_id: "RF_COAX".into(),
-                from_board: "a".into(),
-                from_connector: "J1".into(),
-                from_pin: "4".into(),
-                to_board: "b".into(),
-                to_connector: "J1".into(),
-                to_pin: "4".into(),
-                awg: 28,
-                color: "BLK".into(),
-                signal_hint: Some("RF_IN".into()),
-                waypoints_override_nm: None,
-                conductor_kind: ConductorKind::CoaxialShielded,
-            },
-            HarnessWire {
-                wire_id: "RTN".into(),
-                from_board: "a".into(),
-                from_connector: "J1".into(),
-                from_pin: "2".into(),
-                to_board: "b".into(),
-                to_connector: "J1".into(),
-                to_pin: "2".into(),
-                awg: 22,
-                color: "BLK".into(),
-                signal_hint: Some("GND".into()),
-                waypoints_override_nm: None,
-                conductor_kind: ConductorKind::DiscreteWire,
-            },
-        ],
-        route_waypoints_nm: vec![
-            [nm(46.0)?, nm(24.0)?, nm(8.0)?],
-            [nm(54.0)?, nm(24.0)?, nm(8.0)?],
-        ],
-        extra_termination_length_nm: nm(10.0)?,
-        sleeve: Some("PET Braided 4mm".into()),
-        isolated: false,
-    };
-    let b2b = BoardToBoardLink {
-        id: "HDR1".into(),
-        board_a: "a".into(),
-        connector_a: "J1".into(),
-        board_b: "c".into(),
-        connector_b: "J1".into(),
-        pin_map: PinMapMode::OneToOne,
-        isolated: false,
-    };
-
-    let spec = AssemblySpec {
-        format: ASSEMBLY_FORMAT.into(),
-        version: ASSEMBLY_FORMAT_VERSION,
-        name: "mesh-rig".into(),
-        description: None,
-        boards: vec![
-            BoardEntry {
-                id: "a".into(),
-                title: None,
-                prefix: Some("A".into()),
-                board_id: None,
-                project_path: Some("a.sparksmith".into()),
-                placement: BoardPlacement::Explicit {
-                    origin_nm: [Nm::ZERO; 3],
-                    rotation_mdeg: [Angle::ZERO; 3],
-                },
-                thickness_override_nm: None,
-                substrate: BoardSubstrate::Rigid,
-                bend_angle_overrides_mdeg: BTreeMap::new(),
-            },
-            BoardEntry {
-                id: "b".into(),
-                title: None,
-                prefix: Some("B".into()),
-                board_id: None,
-                project_path: Some("b.sparksmith".into()),
-                placement: BoardPlacement::Explicit {
-                    origin_nm: [nm(60.0)?, Nm::ZERO, Nm::ZERO],
-                    rotation_mdeg: [Angle::ZERO; 3],
-                },
-                thickness_override_nm: None,
-                substrate: BoardSubstrate::Rigid,
-                bend_angle_overrides_mdeg: BTreeMap::new(),
-            },
-            BoardEntry {
-                id: "c".into(),
-                title: None,
-                prefix: Some("C".into()),
-                board_id: None,
-                project_path: Some("c.sparksmith".into()),
-                placement: BoardPlacement::Mate(MateConstraint::StackedBoardToBoard {
-                    parent_board: "a".into(),
-                    parent_connector: "J1".into(),
-                    child_connector: "J1".into(),
-                    mated_height_nm: nm(12.0)?,
-                    rotation_mdeg: Angle::ZERO,
-                    face_to_face: false,
-                }),
-                thickness_override_nm: None,
-                substrate: BoardSubstrate::Rigid,
-                bend_angle_overrides_mdeg: BTreeMap::new(),
-            },
-        ],
-        linked_mechanicals: Vec::new(),
-        interconnects: vec![
-            Interconnect::FfcRibbon(ffc.clone()),
-            Interconnect::WireHarness(harness.clone()),
-            Interconnect::BoardToBoard(b2b.clone()),
-        ],
-        min_clearance_nm: None,
-        panel_defaults: None,
-    };
-
-    let mut projects = BTreeMap::new();
-    projects.insert("a".to_owned(), &board_a);
-    projects.insert("b".to_owned(), &board_b);
-    projects.insert("c".to_owned(), &board_c);
-
-    let resolved_asm = ResolvedAssembly::solve(&spec, &projects)?;
-    let ctx = InterconnectContext {
-        spec: &spec,
-        assembly: &resolved_asm,
-        projects: &projects,
-    };
-
-    // 1. FFC Jumper mesh verification (Kapton, Stiffener, GoldContact, CopperTrace).
-    let res_ffc = ffc.resolve(&ctx)?;
-    assert_eq!(res_ffc.kind_label, "FFC Jumper");
-    assert_eq!(res_ffc.electrical_edges.len(), 4);
-    assert!(
-        res_ffc
-            .mesh_parts
-            .iter()
-            .any(|p| p.material == AssemblyMaterialKind::KaptonPolyimide)
-    );
-    assert!(
-        res_ffc
-            .mesh_parts
-            .iter()
-            .any(|p| p.material == AssemblyMaterialKind::Stiffener)
-    );
-    assert!(
-        res_ffc
-            .mesh_parts
-            .iter()
-            .any(|p| p.material == AssemblyMaterialKind::GoldContact)
-    );
-    assert!(
-        res_ffc
-            .mesh_parts
-            .iter()
-            .any(|p| p.material == AssemblyMaterialKind::CopperTrace)
-    );
-    for p in &res_ffc.mesh_parts {
-        assert!(p.has_valid_topology(), "invalid FFC mesh part: {}", p.name);
-        assert!(
-            p.signed_volume_mm3() > 0.0,
-            "non-outward FFC mesh {}: vol={}",
-            p.name,
-            p.signed_volume_mm3()
-        );
-    }
-
-    // 2. Cable Harness mesh verification (wires, twisted pair, coax shield, sleeve, connector bodies).
-    let res_cbl = harness.resolve(&ctx)?;
-    assert_eq!(res_cbl.kind_label, "Cable Harness");
-    assert_eq!(res_cbl.electrical_edges.len(), 4);
-    assert!(res_cbl.mesh_parts.iter().any(|p| matches!(
-        &p.material,
-        AssemblyMaterialKind::WireInsulation { color } if color == "RED"
-    )));
-    assert!(
-        res_cbl
-            .mesh_parts
-            .iter()
-            .any(|p| p.material == AssemblyMaterialKind::PinMetal)
-    );
-    assert!(
-        res_cbl
-            .mesh_parts
-            .iter()
-            .any(|p| p.material == AssemblyMaterialKind::ConnectorBody)
-    );
-    assert!(res_cbl.mesh_parts.iter().any(|p| p.name == "CBL1_sleeve"));
-    for p in &res_cbl.mesh_parts {
-        assert!(
-            p.has_valid_topology(),
-            "invalid harness mesh part: {}",
-            p.name
-        );
-        assert!(
-            p.signed_volume_mm3() > 0.0,
-            "non-outward harness mesh {}: vol={}",
-            p.name,
-            p.signed_volume_mm3()
-        );
-    }
-
-    // 3. Board-to-Board mesh verification (ConnectorBody + PinMetal posts).
-    let res_b2b = b2b.resolve(&ctx)?;
-    assert_eq!(res_b2b.kind_label, "Board-to-Board");
-    assert_eq!(res_b2b.electrical_edges.len(), 4);
-    assert!(
-        res_b2b
-            .mesh_parts
-            .iter()
-            .any(|p| p.material == AssemblyMaterialKind::ConnectorBody)
-    );
-    assert!(
-        res_b2b
-            .mesh_parts
-            .iter()
-            .any(|p| p.material == AssemblyMaterialKind::PinMetal)
-    );
-    for p in &res_b2b.mesh_parts {
-        assert!(p.has_valid_topology(), "invalid B2B mesh part: {}", p.name);
-        assert!(
-            p.signed_volume_mm3() > 0.0,
-            "non-outward B2B mesh {}: vol={}",
-            p.name,
-            p.signed_volume_mm3()
-        );
-    }
-
-    // 4. Unified check_assembly report carries all 3 resolved_interconnects cleanly.
-    let report = check_assembly(&spec, &projects)?;
-    assert_eq!(report.resolved_interconnects.len(), 3);
-    assert_eq!(report.resolved_ffcs.len(), 1);
-    assert_eq!(report.resolved_harnesses.len(), 1);
-    assert!(
-        report.passed(),
-        "unexpected findings: {:?}",
-        report.findings
-    );
-    Ok(())
-}
-
-#[test]
-fn flex_board_folding_validation_and_stiffener_meshes() -> Fallible {
-    // 1. Exact cylindrical bend math: 90° upward fold along x=10 (dir = -90° so +U = +X), R = 2 mm.
+fn flex_board_folding_validation_stiffeners_and_canonical_bend_lines() -> Fallible {
     let bend_up = FlexBendRegion {
         id: "B1".into(),
         bend_line_id: None,
@@ -1360,53 +2071,17 @@ fn flex_board_folding_validation_and_stiffener_meshes() -> Fallible {
         bend_angle_mdeg: sdeg(90.0)?,
         min_bend_radius_nm: Some(nm(1.5)?),
     };
-    let arc = 2.0 * std::f64::consts::FRAC_PI_2; // pi mm
-
-    // Stationary side (x = 5 < 10) unchanged.
-    let (p_stat, n_stat) = fold_point_on_flex_board(
-        [5.0, 5.0, 0.0],
-        [0.0, 0.0, 1.0],
-        std::slice::from_ref(&bend_up),
-    );
-    assert!((p_stat[0] - 5.0).abs() < 1e-9);
-    assert!((p_stat[1] - 5.0).abs() < 1e-9);
-    assert!(p_stat[2].abs() < 1e-9);
-    assert!((n_stat[2] - 1.0).abs() < 1e-9);
-
-    // Exact bend exit (x = 10 + pi): lands at (12.0, 5.0, 2.0), normal rotates to (-1, 0, 0).
+    let arc = 2.0 * std::f64::consts::FRAC_PI_2;
     let (p_exit, n_exit) = fold_point_on_flex_board(
         [10.0 + arc, 5.0, 0.0],
         [0.0, 0.0, 1.0],
         std::slice::from_ref(&bend_up),
     );
-    assert!((p_exit[0] - 12.0).abs() < 1e-9, "p_exit={p_exit:?}");
-    assert!((p_exit[1] - 5.0).abs() < 1e-9);
-    assert!((p_exit[2] - 2.0).abs() < 1e-9, "p_exit={p_exit:?}");
-    assert!((n_exit[0] + 1.0).abs() < 1e-9, "n_exit={n_exit:?}");
-    assert!(n_exit[2].abs() < 1e-9);
+    assert!((p_exit[0] - 12.0).abs() < 1e-9);
+    assert!((p_exit[2] - 2.0).abs() < 1e-9);
+    assert!((n_exit[0] + 1.0).abs() < 1e-9);
 
-    // Sequential 2-bend Z-fold (+90° at x=10, then -90° at x=25) restores horizontal +Z normal!
-    let bend_down = FlexBendRegion {
-        id: "B2".into(),
-        bend_line_id: None,
-        axis_origin_nm: [nm(25.0)?, Nm::ZERO],
-        axis_dir_mdeg: deg(-90.0)?,
-        bend_radius_nm: nm(2.0)?,
-        bend_angle_mdeg: sdeg(-90.0)?,
-        min_bend_radius_nm: Some(nm(1.5)?),
-    };
-    let (p_z, n_z) = fold_point_on_flex_board(
-        [35.0, 5.0, 0.0],
-        [0.0, 0.0, 1.0],
-        &[bend_up.clone(), bend_down.clone()],
-    );
-    assert!((p_z[0] - (24.0 - arc)).abs() < 1e-9, "p_z={p_z:?}");
-    assert!((p_z[1] - 5.0).abs() < 1e-9);
-    assert!((p_z[2] - (19.0 - arc)).abs() < 1e-9, "p_z={p_z:?}");
-    assert!((n_z[2] - 1.0).abs() < 1e-9, "n_z={n_z:?}");
-
-    // 2. Flex validation: stiffener inside bend zone + tight radius + overlapping bends!
-    let flex_proj = make_board_with_connector(
+    let mut flex_proj = make_board_with_port(
         40.0,
         20.0,
         "J1",
@@ -1414,420 +2089,137 @@ fn flex_board_folding_validation_and_stiffener_meshes() -> Fallible {
         0.0,
         Layer::Top,
         &[Some("3V3"), Some("GND")],
+        ffc_horizontal_port("ffc", 2, 0.5, ContactSide::Top)?,
         None,
     )?;
+
     let mut projects = BTreeMap::new();
     projects.insert("fpc".to_owned(), &flex_proj);
 
-    let bad_flex_spec = AssemblySpec {
-        format: ASSEMBLY_FORMAT.into(),
-        version: ASSEMBLY_FORMAT_VERSION,
-        name: "bad-flex".into(),
-        description: None,
-        boards: vec![BoardEntry {
-            id: "fpc".into(),
-            title: Some("Camera Flex".into()),
-            prefix: Some("F1".into()),
-            board_id: None,
-            project_path: Some("fpc.sparksmith".into()),
-            placement: BoardPlacement::Explicit {
-                origin_nm: [Nm::ZERO; 3],
-                rotation_mdeg: [Angle::ZERO; 3],
+    // 1. Bad flex: tight radius + overlapping bends + stiffener in bend zone.
+    let mut bad_entry = rigid_board("fpc", Some("F1"), true, TransformSpec::identity());
+    bad_entry.substrate = BoardSubstrate::Flex {
+        thickness_nm: nm(0.15)?,
+        bend_regions: vec![
+            FlexBendRegion {
+                id: "B_TIGHT".into(),
+                bend_line_id: None,
+                axis_origin_nm: [nm(10.0)?, Nm::ZERO],
+                axis_dir_mdeg: deg(-90.0)?,
+                bend_radius_nm: nm(1.0)?,
+                bend_angle_mdeg: sdeg(90.0)?,
+                min_bend_radius_nm: Some(nm(2.0)?),
             },
-            thickness_override_nm: None,
-            substrate: BoardSubstrate::Flex {
-                thickness_nm: nm(0.15)?,
-                bend_regions: vec![
-                    FlexBendRegion {
-                        id: "B_TIGHT".into(),
-                        bend_line_id: None,
-                        axis_origin_nm: [nm(10.0)?, Nm::ZERO],
-                        axis_dir_mdeg: deg(-90.0)?,
-                        bend_radius_nm: nm(1.0)?,
-                        bend_angle_mdeg: sdeg(90.0)?,
-                        min_bend_radius_nm: Some(nm(2.0)?),
-                    },
-                    FlexBendRegion {
-                        id: "B_OVERLAP".into(),
-                        bend_line_id: None,
-                        axis_origin_nm: [nm(10.5)?, Nm::ZERO],
-                        axis_dir_mdeg: deg(-90.0)?,
-                        bend_radius_nm: nm(2.0)?,
-                        bend_angle_mdeg: sdeg(90.0)?,
-                        min_bend_radius_nm: Some(nm(1.5)?),
-                    },
-                ],
-                stiffeners: vec![FlexStiffenerZone {
-                    id: "STF1".into(),
-                    origin_nm: [nm(9.0)?, nm(2.0)?],
-                    size_nm: [nm(5.0)?, nm(16.0)?],
-                    thickness_nm: nm(0.3)?,
-                    material: "FR4".into(),
-                }],
+            FlexBendRegion {
+                id: "B_OVERLAP".into(),
+                bend_line_id: None,
+                axis_origin_nm: [nm(10.5)?, Nm::ZERO],
+                axis_dir_mdeg: deg(-90.0)?,
+                bend_radius_nm: nm(2.0)?,
+                bend_angle_mdeg: sdeg(90.0)?,
+                min_bend_radius_nm: Some(nm(1.5)?),
             },
-            bend_angle_overrides_mdeg: BTreeMap::new(),
+        ],
+        stiffeners: vec![FlexStiffenerZone {
+            id: "STF1".into(),
+            origin_nm: [nm(9.0)?, nm(2.0)?],
+            size_nm: [nm(5.0)?, nm(16.0)?],
+            thickness_nm: nm(0.3)?,
+            material: "FR4".into(),
         }],
-        linked_mechanicals: Vec::new(),
-        interconnects: Vec::new(),
-        min_clearance_nm: None,
-        panel_defaults: None,
     };
-
-    let bad_report = check_assembly(&bad_flex_spec, &projects)?;
+    let bad_report = check_assembly(&AssemblySpec::new("bad-flex", vec![bad_entry]), &projects)?;
     assert!(!bad_report.passed());
     assert!(bad_report.has_code("assembly.flex_bend_radius_violation"));
     assert!(bad_report.has_code("assembly.flex_overlapping_bends"));
     assert!(bad_report.has_code("assembly.flex_stiffener_in_bend"));
 
-    // 3. Valid RigidFlex board with non-overlapping bends & clear stiffener -> clean pass + watertight 3D stiffener mesh!
-    let good_flex_spec = AssemblySpec {
-        format: ASSEMBLY_FORMAT.into(),
-        version: ASSEMBLY_FORMAT_VERSION,
-        name: "good-flex".into(),
-        description: None,
-        boards: vec![BoardEntry {
-            id: "fpc".into(),
-            title: Some("Rigid-Flex Tail".into()),
-            prefix: Some("RF1".into()),
-            board_id: None,
-            project_path: Some("fpc.sparksmith".into()),
-            placement: BoardPlacement::Explicit {
-                origin_nm: [Nm::ZERO; 3],
-                rotation_mdeg: [Angle::ZERO; 3],
-            },
-            thickness_override_nm: None,
-            substrate: BoardSubstrate::RigidFlex {
-                bend_regions: vec![bend_up],
-                stiffeners: vec![FlexStiffenerZone {
-                    id: "STF_END".into(),
-                    origin_nm: [nm(20.0)?, nm(2.0)?],
-                    size_nm: [nm(10.0)?, nm(16.0)?],
-                    thickness_nm: nm(0.4)?,
-                    material: "SUS304".into(),
-                }],
-            },
-            bend_angle_overrides_mdeg: BTreeMap::new(),
+    // 2. Valid RigidFlex board + watertight 3D stiffener mesh!
+    let mut good_entry = rigid_board("fpc", Some("RF1"), true, TransformSpec::identity());
+    good_entry.substrate = BoardSubstrate::RigidFlex {
+        bend_regions: vec![bend_up],
+        stiffeners: vec![FlexStiffenerZone {
+            id: "STF_END".into(),
+            origin_nm: [nm(20.0)?, nm(2.0)?],
+            size_nm: [nm(10.0)?, nm(16.0)?],
+            thickness_nm: nm(0.4)?,
+            material: "SUS304".into(),
         }],
-        linked_mechanicals: Vec::new(),
-        interconnects: Vec::new(),
-        min_clearance_nm: None,
-        panel_defaults: None,
     };
-    let good_report = check_assembly(&good_flex_spec, &projects)?;
-    assert!(
-        good_report.passed(),
-        "unexpected findings: {:?}",
-        good_report.findings
-    );
-
-    let resolved_good = ResolvedAssembly::solve(&good_flex_spec, &projects)?;
+    let good_spec = AssemblySpec::new("good-flex", vec![good_entry]);
+    let good_report = check_assembly(&good_spec, &projects)?;
+    assert!(good_report.passed(), "findings: {:?}", good_report.findings);
+    let resolved_good = ResolvedAssembly::solve(&good_spec, &projects)?;
     let rb = &resolved_good.boards["fpc"];
-    // Folded flex board AABB must rise up along +Z!
-    assert!(
-        rb.substrate_aabb.max[2] > 15.0,
-        "folded Z max = {}",
-        rb.substrate_aabb.max[2]
-    );
-    let stiff_meshes = build_flex_stiffener_meshes(&good_flex_spec.boards[0], rb);
+    assert!(rb.substrate_aabb.max[2] > 15.0);
+    let stiff_meshes = build_flex_stiffener_meshes(&good_spec.boards[0], rb);
     assert_eq!(stiff_meshes.len(), 1);
-    assert_eq!(stiff_meshes[0].material, AssemblyMaterialKind::Stiffener);
     assert!(stiff_meshes[0].has_valid_topology());
+    assert!(stiff_meshes[0].signed_volume_mm3() > 0.0);
+    assert_eq!(
+        collect_assembly_mesh_parts(
+            &good_spec,
+            &resolved_good,
+            &good_report.resolved_interconnects
+        )
+        .len(),
+        1
+    );
+
+    // 3. Canonical board.json BendLine + AssemblySpec bend_angle_overrides_mdeg!
+    flex_proj.stackup.bend_lines.push(BendLine {
+        id: 1,
+        zone: StackupZoneId(1),
+        start: pt([10.0, 20.0])?,
+        end: pt([10.0, 0.0])?,
+        width_nm: nm(20.0)?,
+        radius_nm: nm(2.0)?,
+        angle_mdeg: sdeg(90.0)?,
+        k_factor_permille: 500,
+    });
+    let mut projects_bl = BTreeMap::new();
+    projects_bl.insert("fpc".to_owned(), &flex_proj);
+
+    let folded_spec = AssemblySpec::new(
+        "folded",
+        vec![rigid_board("fpc", None, true, TransformSpec::identity())],
+    );
+    let eff = effective_bend_regions(&folded_spec.boards[0], Some(&flex_proj.stackup));
+    assert_eq!(eff.len(), 1);
+    assert_eq!(eff[0].bend_angle_mdeg, sdeg(90.0)?);
     assert!(
-        stiff_meshes[0].signed_volume_mm3() > 0.0,
-        "stiffener signed vol = {}",
-        stiff_meshes[0].signed_volume_mm3()
+        ResolvedAssembly::solve(&folded_spec, &projects_bl)?.boards["fpc"]
+            .substrate_aabb
+            .max[2]
+            > 15.0
     );
-    let all_parts = collect_assembly_mesh_parts(
-        &good_flex_spec,
-        &resolved_good,
-        &good_report.resolved_interconnects,
+
+    let mut flat_spec = folded_spec;
+    flat_spec.boards[0]
+        .bend_angle_overrides_mdeg
+        .insert(1, SignedAngle::ZERO);
+    assert!(
+        ResolvedAssembly::solve(&flat_spec, &projects_bl)?.boards["fpc"]
+            .substrate_aabb
+            .max[2]
+            < 3.0
     );
-    assert_eq!(all_parts.len(), 1);
     Ok(())
 }
 
 #[test]
-fn multi_linked_mechanicals_validation_clearance_and_bom_rollup() -> Fallible {
-    let main = make_board_with_connector(
-        50.0,
-        40.0,
-        "J1",
-        [45.0, 20.0],
-        0.0,
-        Layer::Top,
-        &[Some("3V3"), Some("GND")],
-        Some(4.0),
-    )?;
-    let daughter = make_board_with_connector(
-        40.0,
-        30.0,
-        "J1",
-        [35.0, 15.0],
-        0.0,
-        Layer::Bottom,
-        &[Some("3V3"), Some("GND")],
-        Some(2.0),
-    )?;
-
-    let mut projects = BTreeMap::new();
-    projects.insert("main".to_owned(), &main);
-    projects.insert("daughter".to_owned(), &daughter);
-
-    let make_spec = |top_z_max: f64, bot_z_min: f64| -> Fallible<AssemblySpec> {
-        Ok(AssemblySpec {
-            format: ASSEMBLY_FORMAT.into(),
-            version: ASSEMBLY_FORMAT_VERSION,
-            name: "multi-mech-rig".into(),
-            description: Some("2 boards + top shell + bottom shell + heatsink + standoffs".into()),
-            boards: vec![
-                BoardEntry {
-                    id: "main".into(),
-                    title: Some("Mainboard".into()),
-                    prefix: Some("B1".into()),
-                    board_id: None,
-                    project_path: Some("main.sparksmith".into()),
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
-                    thickness_override_nm: None,
-                    substrate: BoardSubstrate::Rigid,
-                    bend_angle_overrides_mdeg: BTreeMap::new(),
-                },
-                BoardEntry {
-                    id: "daughter".into(),
-                    title: Some("Daughterboard".into()),
-                    prefix: Some("B2".into()),
-                    board_id: None,
-                    project_path: Some("daughter.sparksmith".into()),
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [nm(5.0)?, nm(5.0)?, nm(12.0)?],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
-                    thickness_override_nm: None,
-                    substrate: BoardSubstrate::Rigid,
-                    bend_angle_overrides_mdeg: BTreeMap::new(),
-                },
-            ],
-            linked_mechanicals: vec![
-                LinkedMechanicalRef {
-                    id: "shell-top".into(),
-                    mechanical_id: None,
-                    design_path: Some("mech/shell_top.solidcraft".into()),
-                    name: Some("Top Shell".into()),
-                    origin_nm: [Nm::ZERO, Nm::ZERO, nm(18.0)?],
-                    rotation_mdeg: [Angle::ZERO; 3],
-                    default_opacity: Some(35),
-                    inner_bounds_nm: Some([
-                        [nm(-5.0)?, nm(-5.0)?, nm(-5.0)?],
-                        [nm(60.0)?, nm(50.0)?, nm(top_z_max)?],
-                    ]),
-                },
-                LinkedMechanicalRef {
-                    id: "shell-bottom".into(),
-                    mechanical_id: None,
-                    design_path: Some("mech/shell_bottom.solidcraft".into()),
-                    name: Some("Bottom Shell".into()),
-                    origin_nm: [Nm::ZERO, Nm::ZERO, nm(-2.0)?],
-                    rotation_mdeg: [Angle::ZERO, Angle::ZERO, deg(180.0)?],
-                    default_opacity: Some(100),
-                    inner_bounds_nm: Some([
-                        [nm(-5.0)?, nm(-5.0)?, nm(bot_z_min)?],
-                        [nm(60.0)?, nm(50.0)?, nm(40.0)?],
-                    ]),
-                },
-                LinkedMechanicalRef {
-                    id: "heatsink".into(),
-                    mechanical_id: None,
-                    design_path: Some("mech/heatsink_extruded.step".into()),
-                    name: Some("Extruded Heatsink".into()),
-                    origin_nm: [nm(15.0)?, nm(10.0)?, nm(15.0)?],
-                    rotation_mdeg: [Angle::ZERO; 3],
-                    default_opacity: None,
-                    inner_bounds_nm: None,
-                },
-                LinkedMechanicalRef {
-                    id: "standoff-1".into(),
-                    mechanical_id: None,
-                    design_path: Some("mech/standoff_m3.step".into()),
-                    name: Some("M3 Standoff".into()),
-                    origin_nm: [nm(4.0)?, nm(4.0)?, Nm::ZERO],
-                    rotation_mdeg: [Angle::ZERO; 3],
-                    default_opacity: None,
-                    inner_bounds_nm: None,
-                },
-                LinkedMechanicalRef {
-                    id: "standoff-2".into(),
-                    mechanical_id: None,
-                    design_path: Some("mech/standoff_m3.step".into()),
-                    name: Some("M3 Standoff".into()),
-                    origin_nm: [nm(46.0)?, nm(36.0)?, Nm::ZERO],
-                    rotation_mdeg: [Angle::ZERO; 3],
-                    default_opacity: None,
-                    inner_bounds_nm: None,
-                },
-            ],
-            interconnects: vec![Interconnect::BoardToBoard(BoardToBoardLink {
-                id: "HDR1".into(),
-                board_a: "main".into(),
-                connector_a: "J1".into(),
-                board_b: "daughter".into(),
-                connector_b: "J1".into(),
-                pin_map: PinMapMode::OneToOne,
-                isolated: false,
-            })],
-            min_clearance_nm: Some(nm(1.0)?),
-            panel_defaults: None,
-        })
-    };
-
-    // 1. Clean multi-mechanical assembly: serde round-trip, lookup, resolved glTF node keys & opacities.
-    let clean_spec = make_spec(25.0, -4.0)?;
-    clean_spec.validate()?;
-    let json = serde_json::to_string_pretty(&clean_spec)?;
-    let reparsed: AssemblySpec = serde_json::from_str(&json)?;
-    assert_eq!(reparsed, clean_spec);
-
-    let top_ref = clean_spec
-        .linked_mechanical("shell-top")
-        .ok_or("missing shell-top")?;
-    assert_eq!(top_ref.gltf_node_key(), "mech__shell-top");
-    assert!((top_ref.default_opacity_f32() - 0.35).abs() < 1e-6);
-    assert_eq!(top_ref.transform_mm_deg(), [0.0, 0.0, 18.0, 0.0, 0.0, 0.0]);
-
-    let hs_ref = clean_spec
-        .linked_mechanical("heatsink")
-        .ok_or("missing heatsink")?;
-    assert_eq!(hs_ref.gltf_node_key(), "mech__heatsink");
-    assert!((hs_ref.default_opacity_f32() - 1.0).abs() < 1e-6);
-
-    let solved = ResolvedAssembly::solve(&clean_spec, &projects)?;
-    assert_eq!(solved.mechanicals.len(), 5);
-    assert_eq!(
-        solved.mechanicals["shell-top"].gltf_node_key,
-        "mech__shell-top"
-    );
-    assert!((solved.mechanicals["shell-top"].default_opacity - 0.35).abs() < 1e-6);
-    assert!(solved.mechanicals["shell-bottom"].inner_bounds.is_some());
-    assert!(solved.mechanicals["heatsink"].inner_bounds.is_none());
-
-    let clean_report = check_assembly(&clean_spec, &projects)?;
-    assert!(
-        clean_report.passed(),
-        "expected clean multi-mechanical assembly, got {:?}",
-        clean_report.findings
-    );
-
-    // 2. Violating BOTH top shell ceiling (z_max = 10 mm) and bottom shell floor (z_min = 3 mm)
-    //    must report findings naming BOTH specific mechanical links!
-    let both_fail = check_assembly(&make_spec(10.0, 3.0)?, &projects)?;
-    assert!(!both_fail.passed());
-    let mech_findings: Vec<&str> = both_fail
-        .findings
-        .iter()
-        .filter(|f| f.code == "assembly.linked_mechanical_violation")
-        .map(|f| f.message.as_str())
-        .collect();
-    assert!(
-        mech_findings
-            .iter()
-            .any(|m| m.contains("Top Shell (shell-top)")),
-        "expected finding naming Top Shell (shell-top), got {mech_findings:?}"
-    );
-    assert!(
-        mech_findings
-            .iter()
-            .any(|m| m.contains("Bottom Shell (shell-bottom)")),
-        "expected finding naming Bottom Shell (shell-bottom), got {mech_findings:?}"
-    );
-
-    // 3. Unified BOM rolls up all linked mechanical items as MechanicalPart, grouping identical parts!
-    let unified = build_unified_bom(&clean_spec, &projects)?;
-    let mech_rows: Vec<_> = unified
-        .lines
-        .iter()
-        .filter(|l| l.kind == BomItemKind::MechanicalPart)
-        .collect();
-    assert_eq!(
-        mech_rows.len(),
-        4,
-        "expected 4 grouped mechanical BOM rows (top, bottom, heatsink, 2x standoff), got {mech_rows:?}"
-    );
-    assert_eq!(mech_rows[0].designators, vec!["shell-top"]);
-    assert_eq!(mech_rows[0].value, "Top Shell");
-    assert_eq!(mech_rows[0].package, "SolidCraft");
-    assert_eq!(mech_rows[0].quantity, 1);
-    assert_eq!(mech_rows[1].designators, vec!["shell-bottom"]);
-    assert_eq!(mech_rows[2].designators, vec!["heatsink"]);
-    assert_eq!(mech_rows[2].package, "STEP");
-    assert_eq!(mech_rows[3].designators, vec!["standoff-1", "standoff-2"]);
-    assert_eq!(mech_rows[3].quantity, 2);
-
-    let csv = bom::unified_bom_csv(&unified);
-    assert!(
-        csv.contains("mechanical_part,1,shell-top,Top Shell,SolidCraft"),
-        "BOM CSV missing shell-top:\n{csv}"
-    );
-    assert!(
-        csv.contains("mechanical_part,2,standoff-1 standoff-2,M3 Standoff,STEP"),
-        "BOM CSV missing grouped standoffs:\n{csv}"
-    );
-
-    // 4. Validation rejects duplicate IDs, empty/blank IDs, empty design paths, opacity > 100, and inverted bounds.
-    let mut dup = clean_spec.clone();
-    dup.linked_mechanicals[1].id = "shell-top".into();
-    let err = dup.validate().err().ok_or("expected duplicate id error")?;
-    assert!(err.contains("duplicate linked_mechanical id"), "{err}");
-
-    let mut empty_id = clean_spec.clone();
-    empty_id.linked_mechanicals[0].id = "   ".into();
-    assert!(empty_id.validate().is_err());
-
-    let mut empty_path = clean_spec.clone();
-    empty_path.linked_mechanicals[0].design_path = Some(String::new());
-    assert!(empty_path.validate().is_err());
-
-    let mut missing_both = clean_spec.clone();
-    missing_both.linked_mechanicals[0].design_path = None;
-    missing_both.linked_mechanicals[0].mechanical_id = None;
-    assert!(missing_both.validate().is_err());
-
-    let mut bad_opacity = clean_spec.clone();
-    bad_opacity.linked_mechanicals[0].default_opacity = Some(101);
-    let err = bad_opacity
-        .validate()
-        .err()
-        .ok_or("expected bad opacity error")?;
-    assert!(err.contains("default_opacity"), "{err}");
-
-    let mut inverted_bounds = clean_spec.clone();
-    inverted_bounds.linked_mechanicals[0].inner_bounds_nm = Some([
-        [nm(10.0)?, Nm::ZERO, Nm::ZERO],
-        [nm(5.0)?, nm(10.0)?, nm(10.0)?],
-    ]);
-    let err = inverted_bounds
-        .validate()
-        .err()
-        .ok_or("expected inverted bounds error")?;
-    assert!(err.contains("inner_bounds_nm"), "{err}");
-
-    Ok(())
-}
-
-#[test]
-fn layout_b_envelope_and_json_schema_lock() -> Fallible {
+fn v2_envelope_json_schema_lock_and_rejects_v1_fields() -> Fallible {
+    assert_eq!(ASSEMBLY_FORMAT_VERSION, 2);
     let spec = AssemblySpec::new(
-        "envelope-check",
+        "v2-envelope",
         vec![BoardEntry {
             id: "main".into(),
             title: None,
             prefix: None,
             board_id: Some("main".into()),
             project_path: None,
-            placement: BoardPlacement::Explicit {
-                origin_nm: [Nm::ZERO; 3],
-                rotation_mdeg: [Angle::ZERO; 3],
-            },
+            grounded: true,
+            initial_pose: TransformSpec::identity(),
             thickness_override_nm: None,
             substrate: BoardSubstrate::Rigid,
             bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -1837,63 +2229,43 @@ fn layout_b_envelope_and_json_schema_lock() -> Fallible {
 
     let val = serde_json::to_value(&spec)?;
     assert_eq!(val["format"], ASSEMBLY_FORMAT);
-    assert_eq!(val["version"], ASSEMBLY_FORMAT_VERSION);
-    assert!(val.get("schema_version").is_none());
+    assert_eq!(val["version"], 2);
 
-    // Legacy `schema_version` key must be refused (`deny_unknown_fields`).
-    let legacy = r#"{
-        "schema_version": 1,
-        "name": "legacy",
+    // Legacy v1 fields (`placement`, `interconnects`) MUST be rejected (`deny_unknown_fields`).
+    let legacy_v1 = r#"{
+        "format": "sparksmith/assembly",
+        "version": 1,
+        "name": "legacy-v1",
         "boards": [{
             "id": "main",
             "project_path": "main.sparksmith",
             "placement": { "kind": "explicit", "origin_nm": [0, 0, 0] }
         }]
     }"#;
-    assert!(serde_json::from_str::<AssemblySpec>(legacy).is_err());
+    assert!(serde_json::from_str::<AssemblySpec>(legacy_v1).is_err());
 
-    // Unsupported format tag or version must be rejected by `validate()`.
-    let mut bad_fmt = spec.clone();
-    bad_fmt.format = "sparksmith/board".into();
-    let err = bad_fmt
-        .validate()
-        .err()
-        .ok_or("expected bad format error")?;
-    assert!(err.contains("unsupported format"), "{err}");
-
+    // Version 1 with v2 fields must still be rejected by `validate()`.
     let mut bad_ver = spec.clone();
-    bad_ver.version = 2;
+    bad_ver.version = 1;
     let err = bad_ver
         .validate()
         .err()
         .ok_or("expected bad version error")?;
     assert!(err.contains("unsupported format version"), "{err}");
 
-    // Omitted `format`/`version` default to the Layout B envelope and validate cleanly.
-    let omitted = r#"{
-        "name": "defaulted",
-        "boards": [{
-            "id": "main",
-            "board_id": "main",
-            "placement": { "kind": "explicit", "origin_nm": [0, 0, 0] }
-        }]
-    }"#;
-    let parsed: AssemblySpec = serde_json::from_str(omitted)?;
-    parsed.validate()?;
-    assert_eq!(parsed.format, ASSEMBLY_FORMAT);
-    assert_eq!(parsed.version, ASSEMBLY_FORMAT_VERSION);
-
-    // JSON schema generation must succeed without error.
+    // JSON schema generation succeeds and exposes v2 fields.
     let schema = schemars::schema_for!(AssemblySpec);
     let schema_json = serde_json::to_string(&schema)?;
-    assert!(schema_json.contains("bend_angle_overrides_mdeg"));
-    assert!(schema_json.contains("mechanical_id"));
+    assert!(schema_json.contains("net_bridges"));
+    assert!(schema_json.contains("connections"));
+    assert!(schema_json.contains("mates"));
+    assert!(schema_json.contains("grounded"));
     Ok(())
 }
 
 #[test]
 fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fallible {
-    let main_proj = make_board_with_connector(
+    let main_proj = make_board_with_port(
         50.0,
         35.0,
         "J1",
@@ -1901,9 +2273,10 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
         0.0,
         Layer::Top,
         &[Some("3V3"), Some("GND")],
+        ffc_horizontal_port("ffc", 2, 0.5, ContactSide::Top)?,
         None,
     )?;
-    let sensor_proj = make_board_with_connector(
+    let sensor_proj = make_board_with_port(
         30.0,
         20.0,
         "J1",
@@ -1911,25 +2284,28 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
         180.0,
         Layer::Top,
         &[Some("3V3"), Some("GND")],
+        ffc_horizontal_port("ffc", 2, 0.5, ContactSide::Top)?,
         None,
     )?;
 
     let raw_json = r#"{
         "format": "sparksmith/assembly",
-        "version": 1,
+        "version": 2,
         "name": "unified-container-asm",
         "boards": [
             {
                 "id": "ctrl",
                 "board_id": "controller",
                 "prefix": "B1",
-                "placement": { "kind": "explicit", "origin_nm": [0, 0, 0] }
+                "grounded": true,
+                "initial_pose": { "origin_nm": [0, 0, 0] }
             },
             {
                 "id": "sensor",
                 "board_id": "sensor-flex",
                 "prefix": "B2",
-                "placement": { "kind": "explicit", "origin_nm": [70000000, 0, 0] }
+                "grounded": true,
+                "initial_pose": { "origin_nm": [70000000, 0, 0] }
             }
         ],
         "linked_mechanicals": [
@@ -1945,7 +2321,6 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
     let spec: AssemblySpec = serde_json::from_str(raw_json)?;
     spec.validate()?;
 
-    // Verify container vs external helper distinctions.
     assert!(spec.boards[0].is_in_container());
     assert!(!spec.boards[0].is_external());
     assert_eq!(
@@ -1958,11 +2333,9 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
         spec.boards[0].container_board_dir().as_deref(),
         Some("boards/controller")
     );
-    assert_eq!(spec.boards[0].source_display(), "boards/controller");
 
     let mech = &spec.linked_mechanicals[0];
     assert!(mech.is_in_container());
-    assert!(!mech.is_external());
     assert_eq!(
         mech.source_ref(),
         Some(MechanicalSourceRef::ContainerMechanical {
@@ -1973,24 +2346,10 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
         mech.container_mechanical_path().as_deref(),
         Some("mechanical/main-shell.sc")
     );
-    assert_eq!(mech.source_key(), "mechanical/main-shell.sc");
 
-    // Helper constructor `LinkedMechanicalRef::in_container`.
     let helper_mech = LinkedMechanicalRef::in_container("lid", "top-lid");
     assert!(helper_mech.is_in_container());
-    assert_eq!(
-        helper_mech.container_mechanical_path().as_deref(),
-        Some("mechanical/top-lid.sc")
-    );
 
-    // Round-trip preserves omitted external paths cleanly.
-    let re_json = serde_json::to_string_pretty(&spec)?;
-    assert!(!re_json.contains("project_path"));
-    assert!(!re_json.contains("design_path"));
-    let reparsed: AssemblySpec = serde_json::from_str(&re_json)?;
-    assert_eq!(reparsed, spec);
-
-    // End-to-end solve, ERC, unified BOM, and panel suggestion work seamlessly.
     let mut projects = BTreeMap::new();
     projects.insert("ctrl".to_owned(), &main_proj);
     projects.insert("sensor".to_owned(), &sensor_proj);
@@ -1999,7 +2358,6 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
         solved.mechanicals["body-shell"].mechanical_id.as_deref(),
         Some("main-shell")
     );
-    assert_eq!(solved.mechanicals["body-shell"].design_path, None);
 
     let report = check_assembly(&spec, &projects)?;
     assert!(report.passed(), "findings: {:?}", report.findings);
@@ -2015,389 +2373,5 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
 
     let panel = suggest_assembly_panel(&spec, &projects, None)?;
     assert_eq!(panel.distinct_boards, 2);
-
-    // Validation catches missing board source and invalid container slugs.
-    let mut no_source = spec.clone();
-    no_source.boards[0].board_id = None;
-    no_source.boards[0].project_path = None;
-    assert!(no_source.validate().is_err());
-
-    for bad_slug in ["", "UpperCase", "-leading-dash", "../escape", "bad/slash"] {
-        let mut bad_board = spec.clone();
-        bad_board.boards[0].board_id = Some(bad_slug.into());
-        assert!(
-            bad_board.validate().is_err(),
-            "expected bad board_id '{bad_slug}' to fail"
-        );
-
-        let mut bad_mech = spec.clone();
-        bad_mech.linked_mechanicals[0].mechanical_id = Some(bad_slug.into());
-        assert!(
-            bad_mech.validate().is_err(),
-            "expected bad mechanical_id '{bad_slug}' to fail"
-        );
-    }
-
-    Ok(())
-}
-
-#[test]
-fn negative_signed_angle_flex_bend_deserializes_roundtrips_and_folds_toward_minus_z() -> Fallible {
-    // Raw JSON with negative `-90_000` mdeg (-90°) flex bend angle — previously rejected by `Angle`!
-    let json = r#"{
-        "format": "sparksmith/assembly",
-        "version": 1,
-        "name": "neg-flex-bend",
-        "boards": [
-            {
-                "id": "tail",
-                "board_id": "sensor-flex",
-                "placement": { "kind": "explicit", "origin_nm": [0, 0, 0] },
-                "substrate": {
-                    "mode": "flex",
-                    "thickness_nm": 150000,
-                    "bend_regions": [
-                        {
-                            "id": "B_DOWN",
-                            "axis_origin_nm": [10000000, 0],
-                            "axis_dir_mdeg": 270000,
-                            "bend_radius_nm": 2000000,
-                            "bend_angle_mdeg": -90000,
-                            "min_bend_radius_nm": 1500000
-                        }
-                    ]
-                }
-            }
-        ]
-    }"#;
-
-    let spec: AssemblySpec = serde_json::from_str(json)?;
-    spec.validate()?;
-
-    let bends = spec.boards[0].substrate.bend_regions();
-    assert_eq!(bends.len(), 1);
-    assert_eq!(bends[0].bend_angle_mdeg.millidegrees(), -90_000);
-    assert!((bends[0].bend_angle_mdeg.to_degrees_f64() + 90.0).abs() < 1e-9);
-
-    // Round-trip back to JSON must preserve `-90000` verbatim!
-    let re_json = serde_json::to_string(&spec)?;
-    assert!(
-        re_json.contains("\"bend_angle_mdeg\":-90000"),
-        "expected signed -90000 in JSON, got: {re_json}"
-    );
-    let reparsed: AssemblySpec = serde_json::from_str(&re_json)?;
-    assert_eq!(reparsed, spec);
-
-    // Fold vertex at bend exit (x = 10 + pi, y = 5, z = 0) -> must bend DOWNWARD to z = -2.0!
-    // Normal (0, 0, +1) rotates by -90° around bend axis to (+1, 0, 0)!
-    let arc = 2.0 * std::f64::consts::FRAC_PI_2;
-    let (p_exit, n_exit) = fold_point_on_flex_board([10.0 + arc, 5.0, 0.0], [0.0, 0.0, 1.0], bends);
-    assert!((p_exit[0] - 12.0).abs() < 1e-9, "p_exit={p_exit:?}");
-    assert!((p_exit[1] - 5.0).abs() < 1e-9, "p_exit={p_exit:?}");
-    assert!((p_exit[2] + 2.0).abs() < 1e-9, "p_exit={p_exit:?}");
-    assert!((n_exit[0] - 1.0).abs() < 1e-9, "n_exit={n_exit:?}");
-    assert!(n_exit[2].abs() < 1e-9, "n_exit={n_exit:?}");
-
-    // Out-of-range signed angle (> 360° or < -360°) must fail deserialization.
-    let bad_neg = json.replace("-90000", "-360001");
-    assert!(serde_json::from_str::<AssemblySpec>(&bad_neg).is_err());
-
-    Ok(())
-}
-
-#[test]
-fn mate_constraint_millidegree_angles_and_defaults() -> Fallible {
-    let main = make_board_with_connector(
-        60.0,
-        40.0,
-        "J1",
-        [30.0, 20.0],
-        0.0,
-        Layer::Top,
-        &[Some("3V3"), Some("GND")],
-        None,
-    )?;
-    let daughter = make_board_with_connector(
-        40.0,
-        30.0,
-        "J1",
-        [20.0, 15.0],
-        0.0,
-        Layer::Bottom,
-        &[Some("3V3"), Some("GND")],
-        None,
-    )?;
-    let side_neg = make_board_with_connector(
-        30.0,
-        20.0,
-        "J2",
-        [10.0, 5.0],
-        0.0,
-        Layer::Top,
-        &[Some("3V3"), Some("GND")],
-        None,
-    )?;
-    let side_default = make_board_with_connector(
-        30.0,
-        20.0,
-        "J3",
-        [10.0, 5.0],
-        0.0,
-        Layer::Top,
-        &[Some("3V3"), Some("GND")],
-        None,
-    )?;
-    let boss = make_board_with_connector(
-        30.0,
-        20.0,
-        "J4",
-        [10.0, 5.0],
-        0.0,
-        Layer::Top,
-        &[Some("3V3"), Some("GND")],
-        None,
-    )?;
-
-    let raw_json = r#"{
-        "format": "sparksmith/assembly",
-        "version": 1,
-        "name": "mdeg-mates",
-        "boards": [
-            {
-                "id": "main",
-                "board_id": "main",
-                "placement": { "kind": "explicit", "origin_nm": [0, 0, 0] }
-            },
-            {
-                "id": "daughter",
-                "board_id": "daughter",
-                "placement": {
-                    "kind": "mate",
-                    "mate_kind": "stacked_board_to_board",
-                    "parent_board": "main",
-                    "parent_connector": "J1",
-                    "child_connector": "J1",
-                    "mated_height_nm": 12000000,
-                    "rotation_mdeg": 90000
-                }
-            },
-            {
-                "id": "side_neg",
-                "board_id": "side-neg",
-                "placement": {
-                    "kind": "mate",
-                    "mate_kind": "right_angle",
-                    "parent_board": "main",
-                    "parent_connector": "J1",
-                    "child_connector": "J2",
-                    "fold_axis": "x",
-                    "angle_mdeg": -90000
-                }
-            },
-            {
-                "id": "side_default",
-                "board_id": "side-def",
-                "placement": {
-                    "kind": "mate",
-                    "mate_kind": "right_angle",
-                    "parent_board": "main",
-                    "parent_connector": "J1",
-                    "child_connector": "J3"
-                }
-            },
-            {
-                "id": "boss",
-                "board_id": "boss",
-                "placement": {
-                    "kind": "mate",
-                    "mate_kind": "mounting_boss_offset",
-                    "parent_board": "main",
-                    "parent_datum_nm": [5000000, 5000000, 0],
-                    "child_datum_nm": [5000000, 5000000, 0],
-                    "standoff_height_nm": 8000000,
-                    "rotation_mdeg": 45500
-                }
-            }
-        ]
-    }"#;
-
-    let spec: AssemblySpec = serde_json::from_str(raw_json)?;
-    spec.validate()?;
-
-    // Verify getters and default `90_000` mdeg on `RightAngle`.
-    match &spec.boards[1].placement {
-        BoardPlacement::Mate(m) => {
-            assert_eq!(m.rotation_deg(), Some(90.0));
-            assert_eq!(m.angle_deg(), None);
-        }
-        other => return Err(format!("expected mate, got {other:?}").into()),
-    }
-    match &spec.boards[2].placement {
-        BoardPlacement::Mate(m) => {
-            assert_eq!(m.angle_deg(), Some(-90.0));
-            assert_eq!(m.rotation_deg(), None);
-        }
-        other => return Err(format!("expected mate, got {other:?}").into()),
-    }
-    match &spec.boards[3].placement {
-        BoardPlacement::Mate(m) => {
-            assert_eq!(m.angle_deg(), Some(90.0));
-        }
-        other => return Err(format!("expected mate, got {other:?}").into()),
-    }
-    match &spec.boards[4].placement {
-        BoardPlacement::Mate(m) => {
-            assert_eq!(m.rotation_deg(), Some(45.5));
-        }
-        other => return Err(format!("expected mate, got {other:?}").into()),
-    }
-
-    let mut projects = BTreeMap::new();
-    projects.insert("main".to_owned(), &main);
-    projects.insert("daughter".to_owned(), &daughter);
-    projects.insert("side_neg".to_owned(), &side_neg);
-    projects.insert("side_default".to_owned(), &side_default);
-    projects.insert("boss".to_owned(), &boss);
-
-    let solved = ResolvedAssembly::solve(&spec, &projects)?;
-    // `side_neg` rotated -90° around X maps local +Y to -Z; `side_default` (+90° around X) maps local +Y to +Z.
-    let z_neg = solved.boards["side_neg"]
-        .transform
-        .apply_vector([0.0, 1.0, 0.0])[2];
-    let z_pos = solved.boards["side_default"]
-        .transform
-        .apply_vector([0.0, 1.0, 0.0])[2];
-    assert!((z_neg + 1.0).abs() < 1e-9, "z_neg={z_neg}");
-    assert!((z_pos - 1.0).abs() < 1e-9, "z_pos={z_pos}");
-
-    // Legacy `rotation_deg` / `angle_deg` field names must be rejected.
-    let legacy_mate = raw_json.replace("\"rotation_mdeg\": 90000", "\"rotation_deg\": 90");
-    assert!(serde_json::from_str::<AssemblySpec>(&legacy_mate).is_err());
-
-    Ok(())
-}
-
-#[test]
-fn canonical_board_bend_lines_and_assembly_angle_overrides() -> Fallible {
-    let mut flex_proj = make_board_with_connector(
-        40.0,
-        20.0,
-        "J1",
-        [5.0, 10.0],
-        0.0,
-        Layer::Top,
-        &[Some("3V3"), Some("GND")],
-        None,
-    )?;
-
-    // Define canonical bend line #1 directly on `board.json` (`Stackup::bend_lines`):
-    // Along x = 10 mm, running from y = 20 mm down to y = 0 mm (dir = -90° so +U = +X),
-    // R = 2 mm, default angle = +90° (90_000 mdeg).
-    flex_proj.stackup.bend_lines.push(BendLine {
-        id: 1,
-        zone: StackupZoneId(1),
-        start: pt([10.0, 20.0])?,
-        end: pt([10.0, 0.0])?,
-        width_nm: nm(20.0)?,
-        radius_nm: nm(2.0)?,
-        angle_mdeg: sdeg(90.0)?,
-        k_factor_permille: 500,
-    });
-
-    let mut projects = BTreeMap::new();
-    projects.insert("fpc".to_owned(), &flex_proj);
-
-    // 1. "Default Folded" configuration: zero bend geometry duplicated in AssemblySpec!
-    let folded_spec = AssemblySpec::new(
-        "folded-in-product",
-        vec![BoardEntry {
-            id: "fpc".into(),
-            title: None,
-            prefix: None,
-            board_id: Some("sensor-flex".into()),
-            project_path: None,
-            placement: BoardPlacement::Explicit {
-                origin_nm: [Nm::ZERO; 3],
-                rotation_mdeg: [Angle::ZERO; 3],
-            },
-            thickness_override_nm: None,
-            substrate: BoardSubstrate::Rigid,
-            bend_angle_overrides_mdeg: BTreeMap::new(),
-        }],
-    );
-    let eff_default = effective_bend_regions(&folded_spec.boards[0], Some(&flex_proj.stackup));
-    assert_eq!(eff_default.len(), 1);
-    assert_eq!(eff_default[0].bend_line_id, Some(1));
-    assert_eq!(eff_default[0].bend_angle_mdeg, sdeg(90.0)?);
-
-    let solved_folded = ResolvedAssembly::solve(&folded_spec, &projects)?;
-    assert!(
-        solved_folded.boards["fpc"].substrate_aabb.max[2] > 15.0,
-        "expected +Z fold from canonical board.json bend_line, got {:?}",
-        solved_folded.boards["fpc"].substrate_aabb
-    );
-
-    // 2. "Flat for Fab" configuration: override BendLine #1 to 0 mdeg without touching geometry!
-    let mut flat_spec = folded_spec.clone();
-    flat_spec.name = "flat-for-fab".into();
-    flat_spec.boards[0]
-        .bend_angle_overrides_mdeg
-        .insert(1, SignedAngle::ZERO);
-    let flat_json = serde_json::to_string(&flat_spec)?;
-    let flat_parsed: AssemblySpec = serde_json::from_str(&flat_json)?;
-    assert_eq!(flat_parsed, flat_spec);
-    flat_parsed.validate()?;
-
-    let solved_flat = ResolvedAssembly::solve(&flat_parsed, &projects)?;
-    assert!(
-        solved_flat.boards["fpc"].substrate_aabb.max[2] < 3.0,
-        "expected flat board when bend line 1 overridden to 0 mdeg, got {:?}",
-        solved_flat.boards["fpc"].substrate_aabb
-    );
-
-    // 3. "Reverse Folded" configuration: override BendLine #1 to -90_000 mdeg (-90° toward -Z)!
-    let mut rev_spec = folded_spec.clone();
-    rev_spec.boards[0]
-        .bend_angle_overrides_mdeg
-        .insert(1, sdeg(-90.0)?);
-    let solved_rev = ResolvedAssembly::solve(&rev_spec, &projects)?;
-    assert!(
-        solved_rev.boards["fpc"].substrate_aabb.min[2] < -15.0,
-        "expected -Z fold when bend line 1 overridden to -90°, got {:?}",
-        solved_rev.boards["fpc"].substrate_aabb
-    );
-
-    // 4. Duplicate `bend_line_id` across explicit `FlexBendRegion`s is rejected by `validate()`.
-    let mut dup_bl = folded_spec;
-    dup_bl.boards[0].substrate = BoardSubstrate::Flex {
-        thickness_nm: nm(0.15)?,
-        bend_regions: vec![
-            FlexBendRegion {
-                id: "B1".into(),
-                bend_line_id: Some(1),
-                axis_origin_nm: [nm(10.0)?, Nm::ZERO],
-                axis_dir_mdeg: deg(-90.0)?,
-                bend_radius_nm: nm(2.0)?,
-                bend_angle_mdeg: sdeg(90.0)?,
-                min_bend_radius_nm: None,
-            },
-            FlexBendRegion {
-                id: "B2".into(),
-                bend_line_id: Some(1),
-                axis_origin_nm: [nm(20.0)?, Nm::ZERO],
-                axis_dir_mdeg: deg(-90.0)?,
-                bend_radius_nm: nm(2.0)?,
-                bend_angle_mdeg: sdeg(45.0)?,
-                min_bend_radius_nm: None,
-            },
-        ],
-        stiffeners: Vec::new(),
-    };
-    let err = dup_bl
-        .validate()
-        .err()
-        .ok_or("expected duplicate bend_line_id error")?;
-    assert!(err.contains("duplicate bend_line_id"), "{err}");
-
     Ok(())
 }

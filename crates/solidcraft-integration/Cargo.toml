@@ -19,6 +19,7 @@ test-fixtures = ["sparksmith-core/test-fixtures"]
 
 [dependencies]
 sparksmith-core.workspace = true
+sparksmith-assembly.workspace = true
 solidcraft-engine.workspace = true
 solidcraft-color.workspace = true
 solidcraft-viewport.workspace = true

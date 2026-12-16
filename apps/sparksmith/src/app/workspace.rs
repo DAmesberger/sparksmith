@@ -15,7 +15,7 @@ use crate::kit;
 use crate::pcb_editor::PcbMode;
 use crate::shell::Workspace;
 use serde_json::Value;
-use sparksmith_assembly::model::{AssemblySpec, BoardPlacement, Interconnect};
+use sparksmith_assembly::model::AssemblySpec;
 use sparksmith_core::format::{
     AssemblyManifestEntry, BoardManifestEntry, DEFAULT_BOARD_ID, DEFAULT_BOARD_PREFIX,
     FILE_VERSION, MechanicalManifestEntry, MultiBoardFile, PreservedEntry, ProjectKind,
@@ -725,39 +725,34 @@ impl ProjectWorkspace {
 
             impact.affected_assemblies.push(asm.name.clone());
 
-            for board in &spec.boards {
-                if let BoardPlacement::Mate(mate) = &board.placement
-                    && (matching_occurrences.contains(board.id.as_str())
-                        || matching_occurrences.contains(mate.parent_board()))
-                {
+            for mate in &spec.mates {
+                let touches_a = mate
+                    .port_a
+                    .board_id()
+                    .is_some_and(|b| matching_occurrences.contains(b));
+                let touches_b = mate
+                    .port_b
+                    .board_id()
+                    .is_some_and(|b| matching_occurrences.contains(b));
+                if touches_a || touches_b {
                     impact.affected_mates.push(format!(
-                        "{}: {} → {}",
+                        "{}: {} ({} ↔ {})",
                         asm.name,
-                        board.id,
-                        mate.parent_board()
+                        mate.id,
+                        mate.port_a.display_label(),
+                        mate.port_b.display_label(),
                     ));
                 }
             }
 
-            for ic in &spec.interconnects {
-                let touches = match ic {
-                    Interconnect::BoardToBoard(l) => {
-                        matching_occurrences.contains(l.board_a.as_str())
-                            || matching_occurrences.contains(l.board_b.as_str())
-                    }
-                    Interconnect::FfcRibbon(l) => {
-                        matching_occurrences.contains(l.board_a.as_str())
-                            || matching_occurrences.contains(l.board_b.as_str())
-                    }
-                    Interconnect::WireHarness(l) => l.wires.iter().any(|w| {
-                        matching_occurrences.contains(w.from_board.as_str())
-                            || matching_occurrences.contains(w.to_board.as_str())
-                    }),
-                };
+            for conn in &spec.connections {
+                let touches = matching_occurrences
+                    .iter()
+                    .any(|occ| conn.references_board(occ));
                 if touches {
                     impact
                         .affected_interconnects
-                        .push(format!("{}: {}", asm.name, ic.id()));
+                        .push(format!("{}: {}", asm.name, conn.id()));
                 }
             }
         }
@@ -1506,8 +1501,8 @@ mod tests {
         sensor_id: &str,
     ) -> Fallible<sparksmith_assembly::model::AssemblySpec> {
         use sparksmith_assembly::model::{
-            ASSEMBLY_FORMAT, ASSEMBLY_FORMAT_VERSION, AssemblySpec, BoardEntry, BoardPlacement,
-            BoardSubstrate, BoardToBoardLink, Interconnect, MateConstraint, PinMapMode,
+            ASSEMBLY_FORMAT, ASSEMBLY_FORMAT_VERSION, AssemblyConnection, AssemblyMate,
+            AssemblySpec, BoardEntry, BoardSubstrate, MateKind, PinMapMode, PortRef, TransformSpec,
         };
         use sparksmith_core::units::{Angle, Nm};
         let nm = |v: i64| Nm::new(v);
@@ -1523,10 +1518,8 @@ mod tests {
                     prefix: Some("C1".into()),
                     board_id: Some(controller_id.into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO; 3],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::IDENTITY,
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -1537,13 +1530,8 @@ mod tests {
                     prefix: Some("S1".into()),
                     board_id: Some(sensor_id.into()),
                     project_path: None,
-                    placement: BoardPlacement::Mate(MateConstraint::MountingBossOffset {
-                        parent_board: "b_ctrl".into(),
-                        parent_datum_nm: [Nm::ZERO; 3],
-                        child_datum_nm: [Nm::ZERO; 3],
-                        standoff_height_nm: nm(10_000_000)?,
-                        rotation_mdeg: Angle::ZERO,
-                    }),
+                    grounded: false,
+                    initial_pose: TransformSpec::IDENTITY,
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -1554,25 +1542,34 @@ mod tests {
                     prefix: Some("S2".into()),
                     board_id: Some(sensor_id.into()),
                     project_path: None,
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [nm(50_000_000)?, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::new(
+                        [nm(50_000_000)?, Nm::ZERO, Nm::ZERO],
+                        [Angle::ZERO; 3],
+                    ),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
                 },
             ],
             linked_mechanicals: Vec::new(),
-            interconnects: vec![Interconnect::BoardToBoard(BoardToBoardLink {
+            mates: vec![AssemblyMate {
+                id: "mate_1".into(),
+                port_a: PortRef::component("b_ctrl", "J1", "mating"),
+                port_b: PortRef::component("b_sensor_1", "J1", "mating"),
+                kind: MateKind::Rigid,
+                clocking_mdeg: Angle::ZERO,
+                offset_nm: nm(10_000_000)?,
+                suppressed: false,
+            }],
+            connections: vec![AssemblyConnection::DirectMate {
                 id: "b2b_spi".into(),
-                board_a: "b_ctrl".into(),
-                connector_a: "J1".into(),
-                board_b: "b_sensor_1".into(),
-                connector_b: "J1".into(),
+                port_a: PortRef::component("b_ctrl", "J1", "mating"),
+                port_b: PortRef::component("b_sensor_1", "J1", "mating"),
                 pin_map: PinMapMode::OneToOne,
                 isolated: false,
-            })],
+            }],
+            net_bridges: Vec::new(),
             min_clearance_nm: None,
             panel_defaults: None,
         })

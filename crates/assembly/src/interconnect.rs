@@ -1,27 +1,30 @@
-//! Unified [`InterconnectModel`] abstraction and [`ResolvedInterconnect`] payload.
-//!
-//! Every interconnect kind (`BoardToBoardLink`, `FfcRibbonLink`, `WireHarnessLink`)
-//! implements [`InterconnectModel::resolve`], emitting electrical pin edges,
-//! mechanical/layout findings, BOM rows, and pure 3D [`AssemblyMeshPart`] geometry
-//! so `erc.rs`, `bom.rs`, `assembly_ui.rs`, and downstream 3D scene builders
-//! consume interconnects uniformly without duplicating per-variant match switches.
+//! Unified [`InterconnectModel`] abstraction and [`ResolvedInterconnect`] payload
+//! for v2 [`AssemblyConnection`]s (`DirectMate`, `FlexInterconnect`, `CableHarness`).
 use crate::bom::{BomItemKind, UnifiedBomRow};
+use crate::compat::{
+    CompatibilityMode, DEFAULT_CONTACT_MATCH_TOLERANCE_MM, check_placed_port_compatibility,
+    match_contacts_by_geometry,
+};
 use crate::erc::{AssemblyFinding, FindingSeverity};
-use crate::ffc::{FfcFoldTopology, FfcPinOrder, ResolvedFfc};
+use crate::ffc::{FfcFoldTopology, FfcPinOrder, FlexInterconnectInput, ResolvedFfc};
 use crate::flex::build_flex_stiffener_meshes;
-use crate::harness::ResolvedHarness;
-use crate::mates::ResolvedAssembly;
+use crate::harness::{CableHarnessInput, ResolvedHarness};
+use crate::mates::{ResolvedAssembly, ResolvedPort};
 use crate::mesh::{
-    AssemblyMeshPart, build_b2b_meshes, build_ffc_ribbon_meshes, build_wire_harness_meshes,
+    AssemblyConductorRef, AssemblyMeshPart, build_direct_mate_contact_proxies,
+    build_ffc_ribbon_meshes, build_wire_harness_meshes, cross3, dot3, len3, sub3,
+    wire_outer_radius_mm,
 };
 use crate::model::{
-    AssemblySpec, BoardToBoardLink, ConductorKind, ContactSide, FfcCableType, FfcRibbonLink,
-    Interconnect, PinMapMode, WireHarnessLink,
+    AssemblyConnection, AssemblySpec, ConductorKind, FfcCableType, PinMapMode, PortRef,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sparksmith_core::geometry::{Point3, Transform3};
 use sparksmith_core::ids::Endpoint;
+use sparksmith_core::library::port::ContactSide;
 use sparksmith_core::model::Project;
+use sparksmith_core::units::Angle;
 use std::collections::BTreeMap;
 
 /// Shared read-only context passed into [`InterconnectModel::resolve`].
@@ -31,7 +34,7 @@ pub struct InterconnectContext<'a> {
     pub projects: &'a BTreeMap<String, &'a Project>,
 }
 
-/// One resolved pin-to-pin electrical connection edge spanning two board connectors.
+/// One resolved pin-to-pin electrical connection edge spanning two board ports.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ElectricalPinEdge {
     pub from_board: String,
@@ -40,6 +43,23 @@ pub struct ElectricalPinEdge {
     pub to_board: String,
     pub to_connector: String,
     pub to_pin: String,
+    pub conductor: AssemblyConductorRef,
+    pub label: String,
+}
+
+/// One swept 3D capsule/ribbon segment outside the legal connector seating zone,
+/// tested against all board substrates and component AABBs in 3D collision ERC.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InterconnectSweepSegment {
+    pub start_mm: Point3,
+    pub end_mm: Point3,
+    /// Half-width / effective sweep clearance radius (mm).
+    pub radius_mm: f64,
+    /// Mated connector bodies `(board_id, designator)` that this interconnect
+    /// legally seats into and should not collide with inside the seating zone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mated_connectors: Vec<(String, String)>,
+    /// Human-readable segment label (e.g. `"ffc_main"`, `"harness_1:W1"`).
     pub label: String,
 }
 
@@ -47,9 +67,9 @@ pub struct ElectricalPinEdge {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ResolvedInterconnectDetail {
-    BoardToBoard,
-    FfcRibbon(Box<ResolvedFfc>),
-    WireHarness(Box<ResolvedHarness>),
+    DirectMate,
+    FlexInterconnect(Box<ResolvedFfc>),
+    CableHarness(Box<ResolvedHarness>),
 }
 
 /// Uniform resolved output produced by any [`InterconnectModel`].
@@ -62,6 +82,9 @@ pub struct ResolvedInterconnect {
     pub mechanical_findings: Vec<AssemblyFinding>,
     pub bom_items: Vec<UnifiedBomRow>,
     pub mesh_parts: Vec<AssemblyMeshPart>,
+    /// Free-span swept segments outside legal connector engagement zones for 3D collision ERC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collision_sweeps: Vec<InterconnectSweepSegment>,
     /// Concise single-line engineering summary for inspector UIs.
     #[serde(default)]
     pub summary: String,
@@ -79,42 +102,85 @@ pub struct ResolvedInterconnect {
 impl ResolvedInterconnect {
     pub fn ffc(&self) -> Option<&ResolvedFfc> {
         match &self.detail {
-            ResolvedInterconnectDetail::FfcRibbon(ffc) => Some(ffc),
+            ResolvedInterconnectDetail::FlexInterconnect(ffc) => Some(ffc),
             _ => None,
         }
     }
 
     pub fn harness(&self) -> Option<&ResolvedHarness> {
         match &self.detail {
-            ResolvedInterconnectDetail::WireHarness(harness) => Some(harness),
+            ResolvedInterconnectDetail::CableHarness(harness) => Some(harness),
             _ => None,
         }
     }
 }
 
-/// Uniform resolution trait implemented by every interconnect model.
+/// Uniform resolution trait implemented by every v2 connection model.
 pub trait InterconnectModel {
     fn resolve(&self, ctx: &InterconnectContext<'_>) -> Result<ResolvedInterconnect, String>;
 }
 
-impl Interconnect {
-    /// Borrow the underlying [`InterconnectModel`] trait object.
-    pub fn as_model(&self) -> &dyn InterconnectModel {
+impl InterconnectModel for AssemblyConnection {
+    fn resolve(&self, ctx: &InterconnectContext<'_>) -> Result<ResolvedInterconnect, String> {
         match self {
-            Self::BoardToBoard(link) => link,
-            Self::FfcRibbon(link) => link,
-            Self::WireHarness(link) => link,
+            Self::DirectMate {
+                id,
+                port_a,
+                port_b,
+                pin_map,
+                isolated,
+            } => resolve_direct_mate(id, port_a, port_b, pin_map, *isolated, ctx),
+            Self::FlexInterconnect {
+                id,
+                port_a,
+                port_b,
+                cable_type,
+                thickness_nm,
+                min_bend_radius_nm,
+                nominal_length_nm,
+                slack_nm,
+                waypoints_nm,
+                part_number,
+                expect_pin1_to_pin1,
+                isolated,
+            } => resolve_flex_interconnect(
+                id,
+                port_a,
+                port_b,
+                *cable_type,
+                *thickness_nm,
+                *min_bend_radius_nm,
+                *nominal_length_nm,
+                *slack_nm,
+                waypoints_nm,
+                part_number.as_deref(),
+                *expect_pin1_to_pin1,
+                *isolated,
+                ctx,
+            ),
+            Self::CableHarness {
+                id,
+                name,
+                wires,
+                waypoints_nm,
+                extra_termination_length_nm,
+                sleeve,
+                isolated,
+            } => resolve_cable_harness(
+                id,
+                name,
+                wires,
+                waypoints_nm,
+                *extra_termination_length_nm,
+                sleeve.as_deref(),
+                *isolated,
+                ctx,
+            ),
         }
     }
 }
 
-impl InterconnectModel for Interconnect {
-    fn resolve(&self, ctx: &InterconnectContext<'_>) -> Result<ResolvedInterconnect, String> {
-        self.as_model().resolve(ctx)
-    }
-}
-
-/// Resolve every interconnect in `spec` through the unified [`InterconnectModel`] trait.
+/// Resolve every connection in `spec` through the unified [`InterconnectModel`] trait.
 pub fn resolve_all_interconnects(
     spec: &AssemblySpec,
     assembly: &ResolvedAssembly,
@@ -125,14 +191,14 @@ pub fn resolve_all_interconnects(
         assembly,
         projects,
     };
-    let mut out = Vec::with_capacity(spec.interconnects.len());
-    for ic in &spec.interconnects {
-        out.push(ic.resolve(&ctx)?);
+    let mut out = Vec::with_capacity(spec.connections.len());
+    for conn in &spec.connections {
+        out.push(conn.resolve(&ctx)?);
     }
     Ok(out)
 }
 
-/// Collect every pure 3D [`AssemblyMeshPart`] across all resolved interconnects
+/// Collect every pure 3D [`AssemblyMeshPart`] across all resolved connections
 /// and all flex / rigid-flex board stiffeners in the assembly.
 pub fn collect_assembly_mesh_parts(
     spec: &AssemblySpec,
@@ -152,351 +218,624 @@ pub fn collect_assembly_mesh_parts(
 }
 
 // ---------------------------------------------------------------------------
-// InterconnectModel implementations
+// DirectMate resolution
 // ---------------------------------------------------------------------------
 
-impl InterconnectModel for BoardToBoardLink {
-    fn resolve(&self, ctx: &InterconnectContext<'_>) -> Result<ResolvedInterconnect, String> {
-        let mut findings = Vec::new();
-        let mut electrical_edges = Vec::new();
+fn resolve_direct_mate(
+    id: &str,
+    port_a: &PortRef,
+    port_b: &PortRef,
+    pin_map: &PinMapMode,
+    isolated: bool,
+    ctx: &InterconnectContext<'_>,
+) -> Result<ResolvedInterconnect, String> {
+    let mut findings = Vec::new();
+    let mut electrical_edges = Vec::new();
+    let mut proxy_pairs: Vec<(u32, u32, Point3, Point3)> = Vec::new();
 
-        let pins_a = lookup_connector_pins(
-            ctx.projects,
-            &self.board_a,
-            &self.connector_a,
-            &self.id,
-            &mut findings,
-        );
-        let pins_b = lookup_connector_pins(
-            ctx.projects,
-            &self.board_b,
-            &self.connector_b,
-            &self.id,
-            &mut findings,
-        );
+    let boards = port_pair_boards(port_a, port_b);
+    let rp_a = match ctx.assembly.resolve_port(port_a, ctx.projects) {
+        Ok(p) => Some(p),
+        Err(msg) => {
+            findings.push(missing_port_finding(id, port_a, &msg));
+            None
+        }
+    };
+    let rp_b = match ctx.assembly.resolve_port(port_b, ctx.projects) {
+        Ok(p) => Some(p),
+        Err(msg) => {
+            findings.push(missing_port_finding(id, port_b, &msg));
+            None
+        }
+    };
 
-        let mut pin_count = 0usize;
-        if let (Some(pa), Some(pb)) = (pins_a, pins_b) {
-            let pairs = resolve_b2b_pairs(
-                &self.id,
-                &self.board_a,
-                &self.connector_a,
-                &pa,
-                &self.board_b,
-                &self.connector_b,
-                &pb,
-                &self.pin_map,
-                &mut findings,
-            );
-            pin_count = pairs.len().max(pa.count().min(pb.count()));
-            for (pin_a, pin_b) in pairs {
-                let label = format!("pin {pin_a}↔{pin_b}");
-                electrical_edges.push(ElectricalPinEdge {
-                    from_board: self.board_a.clone(),
-                    from_connector: self.connector_a.clone(),
-                    from_pin: pin_a,
-                    to_board: self.board_b.clone(),
-                    to_connector: self.connector_b.clone(),
-                    to_pin: pin_b,
-                    label,
-                });
-            }
+    if let (Some(pa), Some(pb)) = (&rp_a, &rp_b) {
+        let clocking_mdeg = infer_clocking_mdeg(pa, pb);
+        let compat = check_placed_port_compatibility(
+            &pa.local,
+            &pb.local,
+            CompatibilityMode::DirectMate { clocking_mdeg },
+        );
+        for issue in compat.issues {
+            findings.push(AssemblyFinding {
+                code: issue.code,
+                severity: issue.severity,
+                message: format!("DirectMate '{id}': {}", issue.message),
+                hint: Some(
+                    "Verify connector gender, pitch, pin count, family, and clocking angle.".into(),
+                ),
+                boards: boards.clone(),
+                interconnect: Some(id.to_owned()),
+                at_mm: Some(pa.origin_mm),
+            });
         }
 
-        let mesh_parts = match (
-            ctx.assembly
-                .connector_frame(&self.board_a, &self.connector_a, ctx.projects),
-            ctx.assembly
-                .connector_frame(&self.board_b, &self.connector_b, ctx.projects),
-        ) {
-            (Ok(anchor_a), Ok(anchor_b)) => build_b2b_meshes(self, pin_count, &anchor_a, &anchor_b),
-            _ => Vec::new(),
-        };
+        let board_a = port_a.board_id().unwrap_or_default().to_owned();
+        let conn_a = port_a
+            .designator()
+            .map(str::to_owned)
+            .unwrap_or_else(|| port_a.display_label());
+        let board_b = port_b.board_id().unwrap_or_default().to_owned();
+        let conn_b = port_b
+            .designator()
+            .map(str::to_owned)
+            .unwrap_or_else(|| port_b.display_label());
 
-        let map_str = match &self.pin_map {
-            PinMapMode::OneToOne => "1:1 straight",
-            PinMapMode::Reversed => "Reversed (1 ↔ N)",
-            PinMapMode::Explicit(_) => "Explicit map",
-        };
-        let summary = format!(
-            "{}.{} ↔ {}.{} ({map_str})",
-            self.board_a, self.connector_a, self.board_b, self.connector_b
-        );
-        let detail_lines = vec![format!(
-            "{} pin pair(s) · {}",
-            electrical_edges.len(),
-            if self.isolated {
-                "isolated"
-            } else {
-                "shared return"
+        let tf_a = port_a
+            .board_id()
+            .and_then(|b| ctx.assembly.boards.get(b))
+            .map_or(Transform3::IDENTITY, |rb| rb.transform);
+        let tf_b = port_b
+            .board_id()
+            .and_then(|b| ctx.assembly.boards.get(b))
+            .map_or(Transform3::IDENTITY, |rb| rb.transform);
+
+        match pin_map {
+            PinMapMode::AutoFromGeometry => {
+                let matched = match_contacts_by_geometry(
+                    &pa.local.contacts,
+                    &pb.local.contacts,
+                    &tf_a,
+                    &tf_b,
+                    DEFAULT_CONTACT_MATCH_TOLERANCE_MM,
+                );
+                if matched.is_empty()
+                    && !pa.local.contacts.is_empty()
+                    && !pb.local.contacts.is_empty()
+                {
+                    findings.push(AssemblyFinding {
+                        code: "assembly.direct_mate_unaligned_contacts".into(),
+                        severity: FindingSeverity::Warning,
+                        message: format!(
+                            "DirectMate '{id}' found no geometrically coincident contacts within {:.2} mm between {} and {}",
+                            DEFAULT_CONTACT_MATCH_TOLERANCE_MM,
+                            port_a.display_label(),
+                            port_b.display_label()
+                        ),
+                        hint: Some(
+                            "Ensure a matching AssemblyMate aligns both ports, or set an explicit pin_map."
+                                .into(),
+                        ),
+                        boards: boards.clone(),
+                        interconnect: Some(id.to_owned()),
+                        at_mm: Some(pa.origin_mm),
+                    });
+                }
+                for (ca, cb) in matched {
+                    let pos_a = tf_a.apply(ca.position_mm);
+                    let pos_b = tf_b.apply(cb.position_mm);
+                    proxy_pairs.push((ca.index, cb.index, pos_a, pos_b));
+                    electrical_edges.push(ElectricalPinEdge {
+                        from_board: board_a.clone(),
+                        from_connector: conn_a.clone(),
+                        from_pin: ca.designation.clone(),
+                        to_board: board_b.clone(),
+                        to_connector: conn_b.clone(),
+                        to_pin: cb.designation.clone(),
+                        conductor: AssemblyConductorRef {
+                            connection_id: id.to_owned(),
+                            pin_a: ca.index,
+                            pin_b: cb.index,
+                            wire_id: None,
+                        },
+                        label: format!("pin {}↔{}", ca.designation, cb.designation),
+                    });
+                }
             }
-        )];
-
-        Ok(ResolvedInterconnect {
-            id: self.id.clone(),
-            kind_label: "Board-to-Board".into(),
-            isolated: self.isolated,
-            electrical_edges,
-            mechanical_findings: findings,
-            bom_items: Vec::new(),
-            mesh_parts,
-            summary,
-            detail_lines,
-            mated_connector_pairs: vec![(
-                (self.board_a.clone(), self.connector_a.clone()),
-                (self.board_b.clone(), self.connector_b.clone()),
-            )],
-            detail: ResolvedInterconnectDetail::BoardToBoard,
-        })
+            PinMapMode::OneToOne | PinMapMode::Reversed | PinMapMode::Explicit(_) => {
+                let pins_a =
+                    lookup_connector_pins(ctx.projects, &board_a, &conn_a, id, &mut findings);
+                let pins_b =
+                    lookup_connector_pins(ctx.projects, &board_b, &conn_b, id, &mut findings);
+                if let (Some(cpa), Some(cpb)) = (pins_a, pins_b) {
+                    let pairs = resolve_explicit_or_ordered_pairs(
+                        id,
+                        &board_a,
+                        &conn_a,
+                        &cpa,
+                        &board_b,
+                        &conn_b,
+                        &cpb,
+                        pin_map,
+                        &mut findings,
+                    );
+                    for (idx, (pin_a_str, pin_b_str)) in pairs.into_iter().enumerate() {
+                        let pin_a_idx = pa
+                            .local
+                            .contacts
+                            .iter()
+                            .find(|c| {
+                                c.designation.eq_ignore_ascii_case(&pin_a_str)
+                                    || c.index.to_string() == pin_a_str
+                            })
+                            .map(|c| c.index)
+                            .or_else(|| pin_a_str.parse::<u32>().ok())
+                            .unwrap_or((idx + 1) as u32);
+                        let pin_b_idx = pb
+                            .local
+                            .contacts
+                            .iter()
+                            .find(|c| {
+                                c.designation.eq_ignore_ascii_case(&pin_b_str)
+                                    || c.index.to_string() == pin_b_str
+                            })
+                            .map(|c| c.index)
+                            .or_else(|| pin_b_str.parse::<u32>().ok())
+                            .unwrap_or((idx + 1) as u32);
+                        let pos_a = pa.contact_position(&pin_a_str).unwrap_or(pa.origin_mm);
+                        let pos_b = pb.contact_position(&pin_b_str).unwrap_or(pb.origin_mm);
+                        proxy_pairs.push((pin_a_idx, pin_b_idx, pos_a, pos_b));
+                        electrical_edges.push(ElectricalPinEdge {
+                            from_board: board_a.clone(),
+                            from_connector: conn_a.clone(),
+                            from_pin: pin_a_str.clone(),
+                            to_board: board_b.clone(),
+                            to_connector: conn_b.clone(),
+                            to_pin: pin_b_str.clone(),
+                            conductor: AssemblyConductorRef {
+                                connection_id: id.to_owned(),
+                                pin_a: pin_a_idx,
+                                pin_b: pin_b_idx,
+                                wire_id: None,
+                            },
+                            label: format!("pin {pin_a_str}↔{pin_b_str}"),
+                        });
+                    }
+                }
+            }
+        }
     }
+
+    let mesh_parts = match (&rp_a, &rp_b) {
+        (Some(pa), Some(pb)) => build_direct_mate_contact_proxies(id, pa, pb, &proxy_pairs),
+        _ => Vec::new(),
+    };
+
+    let map_str = match pin_map {
+        PinMapMode::AutoFromGeometry => "Auto from 3D geometry",
+        PinMapMode::OneToOne => "1:1 straight",
+        PinMapMode::Reversed => "Reversed (1 ↔ N)",
+        PinMapMode::Explicit(_) => "Explicit map",
+    };
+    let summary = format!(
+        "{} ↔ {} ({map_str})",
+        port_a.display_label(),
+        port_b.display_label()
+    );
+    let detail_lines = vec![format!(
+        "{} pin pair(s) · {}",
+        electrical_edges.len(),
+        if isolated {
+            "isolated"
+        } else {
+            "shared return"
+        }
+    )];
+
+    let mut mated_connector_pairs = Vec::new();
+    if let (
+        PortRef::Component {
+            board: ba,
+            designator: da,
+            ..
+        },
+        PortRef::Component {
+            board: bb,
+            designator: db,
+            ..
+        },
+    ) = (port_a, port_b)
+    {
+        mated_connector_pairs.push(((ba.clone(), da.clone()), (bb.clone(), db.clone())));
+    }
+
+    Ok(ResolvedInterconnect {
+        id: id.to_owned(),
+        kind_label: "Direct Mate".into(),
+        isolated,
+        electrical_edges,
+        mechanical_findings: findings,
+        bom_items: Vec::new(),
+        mesh_parts,
+        collision_sweeps: Vec::new(),
+        summary,
+        detail_lines,
+        mated_connector_pairs,
+        detail: ResolvedInterconnectDetail::DirectMate,
+    })
 }
 
-impl InterconnectModel for FfcRibbonLink {
-    fn resolve(&self, ctx: &InterconnectContext<'_>) -> Result<ResolvedInterconnect, String> {
-        let res = ResolvedFfc::resolve(self, ctx.assembly, ctx.projects)?;
-        let mut findings = Vec::new();
+// ---------------------------------------------------------------------------
+// FlexInterconnect resolution
+// ---------------------------------------------------------------------------
 
-        // 1. Check bend radius violation.
-        if let Some(eff_r) = res.effective_bend_radius_mm
-            && eff_r < res.min_bend_radius_mm - 1e-4
-        {
-            findings.push(AssemblyFinding {
-                code: "assembly.ffc_bend_radius_violation".into(),
-                severity: FindingSeverity::Error,
-                message: format!(
-                    "FFC '{}' effective bend radius {:.2} mm is below minimum {:.2} mm ({:?})",
-                    self.id, eff_r, res.min_bend_radius_mm, res.fold_topology
-                ),
-                hint: Some(format!(
-                    "Increase board spacing / Z-offset so bend radius >= {:.2} mm or select a thinner, more flexible FPC.",
-                    res.min_bend_radius_mm
-                )),
-                boards: vec![self.board_a.clone(), self.board_b.clone()],
-                interconnect: Some(self.id.clone()),
-                at_mm: None,
-            });
-        }
+#[allow(clippy::too_many_arguments)]
+fn resolve_flex_interconnect(
+    id: &str,
+    port_a: &PortRef,
+    port_b: &PortRef,
+    cable_type: FfcCableType,
+    thickness_nm: sparksmith_core::units::Nm,
+    min_bend_radius_nm: sparksmith_core::units::Nm,
+    nominal_length_nm: Option<sparksmith_core::units::Nm>,
+    slack_nm: sparksmith_core::units::Nm,
+    waypoints_nm: &[[sparksmith_core::units::Nm; 3]],
+    part_number: Option<&str>,
+    expect_pin1_to_pin1: bool,
+    isolated: bool,
+    ctx: &InterconnectContext<'_>,
+) -> Result<ResolvedInterconnect, String> {
+    let mut findings = Vec::new();
+    let boards = port_pair_boards(port_a, port_b);
 
-        // 2. Check nominal length vs geometric minimum required length.
-        if let Some(nom) = self.nominal_length_nm
-            && nom.to_mm_f64() < res.min_required_length_mm - 1e-4
-        {
-            findings.push(AssemblyFinding {
-                code: "assembly.ffc_length_insufficient".into(),
-                severity: FindingSeverity::Error,
-                message: format!(
-                    "FFC '{}' nominal length {:.2} mm is shorter than minimum required {:.2} mm",
-                    self.id,
-                    nom.to_mm_f64(),
-                    res.min_required_length_mm
-                ),
-                hint: Some(format!(
-                    "Increase the FFC nominal length to at least {:.1} mm.",
-                    res.min_required_length_mm.ceil()
-                )),
-                boards: vec![self.board_a.clone(), self.board_b.clone()],
-                interconnect: Some(self.id.clone()),
-                at_mm: None,
-            });
-        }
+    let pa = ctx.assembly.resolve_port(port_a, ctx.projects)?;
+    let pb = ctx.assembly.resolve_port(port_b, ctx.projects)?;
 
-        // 3. Check FFC pin reversal (`pin 1 <-> pin N`).
-        if res.pin_order == FfcPinOrder::Flipped && self.expect_pin1_to_pin1 {
-            findings.push(AssemblyFinding {
-                code: "assembly.ffc_pin_reversal".into(),
-                severity: FindingSeverity::Error,
-                message: format!(
-                    "FFC '{}' ({}:{} → {}:{}) reverses pin order (Pin 1 → Pin {}) — {}",
-                    self.id,
-                    self.board_a,
-                    self.connector_a,
-                    self.board_b,
-                    self.connector_b,
-                    self.pin_count,
-                    res.explanation
-                ),
-                hint: Some(
-                    "Switch cable type between Type-A (same-side) and Type-D (opposite-side), or change one connector between top and bottom contact."
-                        .into(),
-                ),
-                boards: vec![self.board_a.clone(), self.board_b.clone()],
-                interconnect: Some(self.id.clone()),
-                at_mm: None,
-            });
-        }
-
-        // 4. Connector pin count validation & electrical pin edges.
-        let pins_a = lookup_connector_pins(
-            ctx.projects,
-            &self.board_a,
-            &self.connector_a,
-            &self.id,
-            &mut findings,
-        );
-        let pins_b = lookup_connector_pins(
-            ctx.projects,
-            &self.board_b,
-            &self.connector_b,
-            &self.id,
-            &mut findings,
-        );
-
-        let mut electrical_edges = Vec::new();
-        if let (Some(pa), Some(pb)) = (pins_a, pins_b) {
-            if pa.count() != self.pin_count as usize || pb.count() != self.pin_count as usize {
-                findings.push(AssemblyFinding {
-                    code: "assembly.pin_count_mismatch".into(),
-                    severity: FindingSeverity::Error,
-                    message: format!(
-                        "FFC '{}' specifies {} pins, but {}:{} has {} and {}:{} has {}",
-                        self.id,
-                        self.pin_count,
-                        self.board_a,
-                        self.connector_a,
-                        pa.count(),
-                        self.board_b,
-                        self.connector_b,
-                        pb.count()
-                    ),
-                    hint: Some("Match FFC pin_count and both ZIF connector footprints.".into()),
-                    boards: vec![self.board_a.clone(), self.board_b.clone()],
-                    interconnect: Some(self.id.clone()),
-                    at_mm: None,
-                });
-            }
-
-            for &(pin_a, pin_b) in &res.pin_pairs {
-                electrical_edges.push(ElectricalPinEdge {
-                    from_board: self.board_a.clone(),
-                    from_connector: self.connector_a.clone(),
-                    from_pin: pin_a.to_string(),
-                    to_board: self.board_b.clone(),
-                    to_connector: self.connector_b.clone(),
-                    to_pin: pin_b.to_string(),
-                    label: format!("pin {pin_a}→{pin_b}"),
-                });
-            }
-        }
-
-        // 5. BOM row.
-        let type_label = match res.cable_type {
-            FfcCableType::SameSideTypeA => "Type-A (same-side)",
-            FfcCableType::OppositeSideTypeD => "Type-D (opposite-side)",
-        };
-        let bom_items = vec![UnifiedBomRow {
-            kind: BomItemKind::FfcRibbon,
-            quantity: 1,
-            designators: vec![res.id.clone()],
-            value: format!(
-                "{}p {:.2}mm pitch {:.1}mm FFC",
-                res.pin_count, res.pitch_mm, res.effective_length_mm
+    // 1. Semantic port compatibility check (family, pitch, positions, thickness).
+    let compat = check_placed_port_compatibility(
+        &pa.local,
+        &pb.local,
+        CompatibilityMode::FlexInterconnect {
+            cable_thickness_nm: Some(thickness_nm),
+        },
+    );
+    for issue in compat.issues {
+        findings.push(AssemblyFinding {
+            code: issue.code,
+            severity: issue.severity,
+            message: format!("FlexInterconnect '{id}': {}", issue.message),
+            hint: Some(
+                "Match FFC/FPC connector pitch, position count, and supported cable thickness."
+                    .into(),
             ),
-            package: type_label.into(),
-            manufacturer: String::new(),
-            mpn: self.part_number.clone().unwrap_or_default(),
-            notes: format!(
-                "{}:{} <-> {}:{} (min_len={:.1}mm)",
-                self.board_a,
-                self.connector_a,
-                self.board_b,
-                self.connector_b,
+            boards: boards.clone(),
+            interconnect: Some(id.to_owned()),
+            at_mm: Some(pa.origin_mm),
+        });
+    }
+
+    let res = ResolvedFfc::resolve(
+        FlexInterconnectInput {
+            id,
+            port_a,
+            port_b,
+            cable_type,
+            thickness_nm,
+            min_bend_radius_nm,
+            nominal_length_nm,
+            slack_nm,
+            waypoints_nm,
+        },
+        ctx.assembly,
+        ctx.projects,
+    )?;
+
+    // 2. Bend radius violation.
+    if let Some(eff_r) = res.effective_bend_radius_mm
+        && eff_r < res.min_bend_radius_mm - 1e-4
+    {
+        findings.push(AssemblyFinding {
+            code: "assembly.ffc_bend_radius_violation".into(),
+            severity: FindingSeverity::Error,
+            message: format!(
+                "FFC '{}' effective bend radius {:.2} mm is below minimum {:.2} mm ({:?})",
+                id, eff_r, res.min_bend_radius_mm, res.fold_topology
+            ),
+            hint: Some(format!(
+                "Increase board spacing / Z-offset so bend radius >= {:.2} mm or select a thinner, more flexible FPC.",
+                res.min_bend_radius_mm
+            )),
+            boards: boards.clone(),
+            interconnect: Some(id.to_owned()),
+            at_mm: Some(pa.origin_mm),
+        });
+    }
+
+    // 3. Nominal length vs geometric minimum required length.
+    if let Some(nom) = nominal_length_nm
+        && nom.to_mm_f64() < res.min_required_length_mm - 1e-4
+    {
+        findings.push(AssemblyFinding {
+            code: "assembly.ffc_length_insufficient".into(),
+            severity: FindingSeverity::Error,
+            message: format!(
+                "FFC '{}' nominal length {:.2} mm is shorter than minimum required {:.2} mm",
+                id,
+                nom.to_mm_f64(),
                 res.min_required_length_mm
             ),
-        }];
-
-        // 6. Parametric 3D ribbon mesh parts.
-        let anchor_a =
-            ctx.assembly
-                .connector_frame(&self.board_a, &self.connector_a, ctx.projects)?;
-        let anchor_b =
-            ctx.assembly
-                .connector_frame(&self.board_b, &self.connector_b, ctx.projects)?;
-        let mesh_parts = build_ffc_ribbon_meshes(self, &res, &anchor_a, &anchor_b);
-
-        // 7. Human-readable summary & detail lines for uniform UI display.
-        let pin_order_badge = match res.pin_order {
-            FfcPinOrder::Straight => "Straight (Pin 1 → Pin 1)",
-            FfcPinOrder::Flipped => "FLIPPED! (Pin 1 → Pin N)",
-        };
-        let side_str = |s: ContactSide| match s {
-            ContactSide::TopContact => "Top",
-            ContactSide::BottomContact => "Bottom",
-        };
-        let fold_str = match res.fold_topology {
-            FfcFoldTopology::StraightOrSBend => "Straight / S-bend",
-            FfcFoldTopology::UFold180 => "180° U-fold",
-            FfcFoldTopology::LBend90 => "90° L-bend",
-        };
-        let bend_str = match res.effective_bend_radius_mm {
-            Some(r) => format!("R={r:.2} mm (min {:.2} mm)", res.min_bend_radius_mm),
-            None => "Flat (no bend)".into(),
-        };
-        let summary = format!(
-            "{}-pin {:.2} mm · {pin_order_badge} · {type_label}",
-            res.pin_count, res.pitch_mm
-        );
-        let mut detail_lines = vec![format!(
-            "Contacts: {} → {} · Fold: {fold_str} · Cut length: {:.1} mm (span {:.1} mm) · {bend_str}",
-            side_str(res.contact_side_a),
-            side_str(res.contact_side_b),
-            res.effective_length_mm,
-            res.span_mm,
-        )];
-        if !res.explanation.is_empty() {
-            detail_lines.push(res.explanation.clone());
-        }
-
-        Ok(ResolvedInterconnect {
-            id: self.id.clone(),
-            kind_label: "FFC Jumper".into(),
-            isolated: self.isolated,
-            electrical_edges,
-            mechanical_findings: findings,
-            bom_items,
-            mesh_parts,
-            summary,
-            detail_lines,
-            mated_connector_pairs: Vec::new(),
-            detail: ResolvedInterconnectDetail::FfcRibbon(Box::new(res)),
-        })
+            hint: Some(format!(
+                "Increase the FFC nominal length to at least {:.1} mm.",
+                res.min_required_length_mm.ceil()
+            )),
+            boards: boards.clone(),
+            interconnect: Some(id.to_owned()),
+            at_mm: Some(pa.origin_mm),
+        });
     }
+
+    // 4. Pin reversal check (`pin 1 <-> pin N`).
+    if res.pin_order == FfcPinOrder::Flipped && expect_pin1_to_pin1 {
+        findings.push(AssemblyFinding {
+            code: "assembly.ffc_pin_reversal".into(),
+            severity: FindingSeverity::Error,
+            message: format!(
+                "FFC '{}' ({} → {}) reverses pin order (Pin 1 → Pin {}) — {}",
+                id,
+                port_a.display_label(),
+                port_b.display_label(),
+                res.pin_count,
+                res.explanation
+            ),
+            hint: Some(
+                "Switch cable type between Type-A (same-side) and Type-D (opposite-side), or use opposite top/bottom contact ZIF connectors."
+                    .into(),
+            ),
+            boards: boards.clone(),
+            interconnect: Some(id.to_owned()),
+            at_mm: Some(pa.origin_mm),
+        });
+    }
+
+    // 5. Electrical pin edges (tagged with per-pin AssemblyConductorRef).
+    let board_a = port_a.board_id().unwrap_or_default().to_owned();
+    let conn_a = port_a
+        .designator()
+        .map(str::to_owned)
+        .unwrap_or_else(|| port_a.display_label());
+    let board_b = port_b.board_id().unwrap_or_default().to_owned();
+    let conn_b = port_b
+        .designator()
+        .map(str::to_owned)
+        .unwrap_or_else(|| port_b.display_label());
+
+    let mut electrical_edges = Vec::with_capacity(res.pin_pairs.len());
+    for &(pin_a, pin_b) in &res.pin_pairs {
+        let des_a = pa
+            .local
+            .contacts
+            .iter()
+            .find(|c| c.index == pin_a)
+            .map(|c| c.designation.clone())
+            .unwrap_or_else(|| pin_a.to_string());
+        let des_b = pb
+            .local
+            .contacts
+            .iter()
+            .find(|c| c.index == pin_b)
+            .map(|c| c.designation.clone())
+            .unwrap_or_else(|| pin_b.to_string());
+        electrical_edges.push(ElectricalPinEdge {
+            from_board: board_a.clone(),
+            from_connector: conn_a.clone(),
+            from_pin: des_a,
+            to_board: board_b.clone(),
+            to_connector: conn_b.clone(),
+            to_pin: des_b,
+            conductor: AssemblyConductorRef {
+                connection_id: id.to_owned(),
+                pin_a,
+                pin_b,
+                wire_id: None,
+            },
+            label: format!("pin {pin_a}→{pin_b}"),
+        });
+    }
+
+    // 6. BOM row.
+    let type_label = match res.cable_type {
+        FfcCableType::SameSideTypeA => "Type-A (same-side)",
+        FfcCableType::OppositeSideTypeD => "Type-D (opposite-side)",
+    };
+    let bom_items = vec![UnifiedBomRow {
+        kind: BomItemKind::FfcRibbon,
+        quantity: 1,
+        designators: vec![res.id.clone()],
+        value: format!(
+            "{}p {:.2}mm pitch {:.1}mm FFC",
+            res.pin_count, res.pitch_mm, res.effective_length_mm
+        ),
+        package: type_label.into(),
+        manufacturer: String::new(),
+        mpn: part_number.unwrap_or_default().to_owned(),
+        notes: format!(
+            "{} <-> {} (min_len={:.1}mm)",
+            port_a.display_label(),
+            port_b.display_label(),
+            res.min_required_length_mm
+        ),
+    }];
+
+    // 7. Parametric 3D per-conductor ribbon meshes.
+    let mesh_parts = build_ffc_ribbon_meshes(id, thickness_nm, &res, &pa, &pb);
+
+    // 8. Free-span swept segments (strictly outside legal ZIF engagement zones!)
+    //    for mandatory 3D interconnect collision ERC.
+    let mut mated_connectors = Vec::new();
+    if let PortRef::Component {
+        board, designator, ..
+    } = port_a
+    {
+        mated_connectors.push((board.clone(), designator.clone()));
+    }
+    if let PortRef::Component {
+        board, designator, ..
+    } = port_b
+    {
+        mated_connectors.push((board.clone(), designator.clone()));
+    }
+    let sweep_r = thickness_nm.to_mm_f64().max(0.1) * 0.5;
+    let mut collision_sweeps = Vec::new();
+    let free_start = res
+        .seat_end_idx_a
+        .min(res.centerline_mm.len().saturating_sub(1));
+    let free_end = res
+        .seat_start_idx_b
+        .min(res.centerline_mm.len().saturating_sub(1));
+    if free_end > free_start {
+        for seg in res.centerline_mm[free_start..=free_end].windows(2) {
+            if len3(sub3(seg[1], seg[0])) > 1e-4 {
+                collision_sweeps.push(InterconnectSweepSegment {
+                    start_mm: seg[0],
+                    end_mm: seg[1],
+                    radius_mm: sweep_r,
+                    mated_connectors: mated_connectors.clone(),
+                    label: format!("FFC '{id}'"),
+                });
+            }
+        }
+    }
+
+    // 9. Human-readable summary & detail lines.
+    let pin_order_badge = match res.pin_order {
+        FfcPinOrder::Straight => "Straight (Pin 1 → Pin 1)",
+        FfcPinOrder::Flipped => "FLIPPED! (Pin 1 → Pin N)",
+    };
+    let side_str = |s: ContactSide| match s {
+        ContactSide::Top => "Top",
+        ContactSide::Bottom => "Bottom",
+        ContactSide::Dual => "Dual",
+    };
+    let fold_str = match res.fold_topology {
+        FfcFoldTopology::StraightOrSBend => "Straight / S-bend",
+        FfcFoldTopology::UFold180 => "180° U/C-fold",
+        FfcFoldTopology::LBend90 => "90° L-bend",
+    };
+    let bend_str = match res.effective_bend_radius_mm {
+        Some(r) => format!("R={r:.2} mm (min {:.2} mm)", res.min_bend_radius_mm),
+        None => "Flat (no bend)".into(),
+    };
+    let summary = format!(
+        "{}-pin {:.2} mm · {pin_order_badge} · {type_label}",
+        res.pin_count, res.pitch_mm
+    );
+    let mut detail_lines = vec![format!(
+        "Contacts: {} → {} · Fold: {fold_str} · Cut length: {:.1} mm (span {:.1} mm) · {bend_str}",
+        side_str(res.contact_side_a),
+        side_str(res.contact_side_b),
+        res.effective_length_mm,
+        res.span_mm,
+    )];
+    if !res.explanation.is_empty() {
+        detail_lines.push(res.explanation.clone());
+    }
+
+    Ok(ResolvedInterconnect {
+        id: id.to_owned(),
+        kind_label: "Flex Interconnect".into(),
+        isolated,
+        electrical_edges,
+        mechanical_findings: findings,
+        bom_items,
+        mesh_parts,
+        collision_sweeps,
+        summary,
+        detail_lines,
+        mated_connector_pairs: Vec::new(),
+        detail: ResolvedInterconnectDetail::FlexInterconnect(Box::new(res)),
+    })
 }
 
-impl InterconnectModel for WireHarnessLink {
-    fn resolve(&self, ctx: &InterconnectContext<'_>) -> Result<ResolvedInterconnect, String> {
-        let res = ResolvedHarness::resolve(self, ctx.assembly, ctx.projects)?;
-        let mut findings = Vec::new();
-        let mut electrical_edges = Vec::new();
+// ---------------------------------------------------------------------------
+// CableHarness resolution
+// ---------------------------------------------------------------------------
 
-        for w in &self.wires {
-            let pins_a = lookup_connector_pins(
-                ctx.projects,
-                &w.from_board,
-                &w.from_connector,
-                &self.id,
-                &mut findings,
+#[allow(clippy::too_many_arguments)]
+fn resolve_cable_harness(
+    id: &str,
+    name: &str,
+    wires: &[crate::model::HarnessWire],
+    waypoints_nm: &[[sparksmith_core::units::Nm; 3]],
+    extra_termination_length_nm: sparksmith_core::units::Nm,
+    sleeve: Option<&str>,
+    isolated: bool,
+    ctx: &InterconnectContext<'_>,
+) -> Result<ResolvedInterconnect, String> {
+    let res = ResolvedHarness::resolve(
+        CableHarnessInput {
+            id,
+            name,
+            wires,
+            waypoints_nm,
+            extra_termination_length_nm,
+            sleeve,
+        },
+        ctx.assembly,
+        ctx.projects,
+    )?;
+
+    let mut findings = Vec::new();
+    let mut electrical_edges = Vec::new();
+    let mut collision_sweeps = Vec::new();
+
+    for (idx, w) in res.wires.iter().enumerate() {
+        let from_rp = ctx.assembly.resolve_port(&w.from_port, ctx.projects).ok();
+        let to_rp = ctx.assembly.resolve_port(&w.to_port, ctx.projects).ok();
+        if let (Some(pa), Some(pb)) = (&from_rp, &to_rp) {
+            let compat = check_placed_port_compatibility(
+                &pa.local,
+                &pb.local,
+                CompatibilityMode::CableHarness,
             );
-            let pins_b = lookup_connector_pins(
-                ctx.projects,
-                &w.to_board,
-                &w.to_connector,
-                &self.id,
-                &mut findings,
-            );
-            let (Some(pa), Some(pb)) = (pins_a, pins_b) else {
-                continue;
-            };
+            for issue in compat.issues {
+                findings.push(AssemblyFinding {
+                    code: issue.code,
+                    severity: issue.severity,
+                    message: format!("Harness '{id}' wire '{}': {}", w.wire_id, issue.message),
+                    hint: None,
+                    boards: port_pair_boards(&w.from_port, &w.to_port),
+                    interconnect: Some(id.to_owned()),
+                    at_mm: Some(pa.origin_mm),
+                });
+            }
+        }
+
+        let pins_a = lookup_connector_pins(
+            ctx.projects,
+            &w.from_board,
+            &w.from_connector,
+            id,
+            &mut findings,
+        );
+        let pins_b = lookup_connector_pins(
+            ctx.projects,
+            &w.to_board,
+            &w.to_connector,
+            id,
+            &mut findings,
+        );
+        if let (Some(pa), Some(pb)) = (pins_a, pins_b) {
             if !pa.has_pin(&w.from_pin) {
                 findings.push(AssemblyFinding {
                     code: "assembly.pin_count_mismatch".into(),
                     severity: FindingSeverity::Error,
                     message: format!(
                         "Harness '{}' wire '{}' references missing pin '{}' on {}:{}",
-                        self.id, w.wire_id, w.from_pin, w.from_board, w.from_connector
+                        id, w.wire_id, w.from_pin, w.from_board, w.from_connector
                     ),
                     hint: None,
                     boards: vec![w.from_board.clone()],
-                    interconnect: Some(self.id.clone()),
+                    interconnect: Some(id.to_owned()),
                     at_mm: None,
                 });
                 continue;
@@ -507,15 +846,17 @@ impl InterconnectModel for WireHarnessLink {
                     severity: FindingSeverity::Error,
                     message: format!(
                         "Harness '{}' wire '{}' references missing pin '{}' on {}:{}",
-                        self.id, w.wire_id, w.to_pin, w.to_board, w.to_connector
+                        id, w.wire_id, w.to_pin, w.to_board, w.to_connector
                     ),
                     hint: None,
                     boards: vec![w.to_board.clone()],
-                    interconnect: Some(self.id.clone()),
+                    interconnect: Some(id.to_owned()),
                     at_mm: None,
                 });
                 continue;
             }
+            let pin_a = w.from_pin.trim().parse::<u32>().unwrap_or((idx + 1) as u32);
+            let pin_b = w.to_pin.trim().parse::<u32>().unwrap_or((idx + 1) as u32);
             electrical_edges.push(ElectricalPinEdge {
                 from_board: w.from_board.clone(),
                 from_connector: w.from_connector.clone(),
@@ -523,91 +864,163 @@ impl InterconnectModel for WireHarnessLink {
                 to_board: w.to_board.clone(),
                 to_connector: w.to_connector.clone(),
                 to_pin: w.to_pin.clone(),
+                conductor: AssemblyConductorRef {
+                    connection_id: id.to_owned(),
+                    pin_a,
+                    pin_b,
+                    wire_id: Some(w.wire_id.clone()),
+                },
                 label: format!("wire '{}'", w.wire_id),
             });
         }
 
-        let sleeve_note = match &self.sleeve {
-            Some(s) if !s.trim().is_empty() => format!(" · sleeve: {s}"),
-            _ => String::new(),
-        };
-        let bom_items = vec![UnifiedBomRow {
-            kind: BomItemKind::WireHarness,
-            quantity: 1,
-            designators: vec![res.id.clone()],
-            value: format!(
-                "{} ({} wires, total {:.1} mm{sleeve_note})",
-                res.name,
-                res.wires.len(),
-                res.total_wire_length_mm
-            ),
-            package: "Wire Harness".into(),
-            manufacturer: String::new(),
-            mpn: String::new(),
-            notes: "See harness cut-list for wire-by-wire AWG, color & exact cut lengths".into(),
-        }];
+        // Sweep segments outside the first & last connector exit stubs.
+        if w.path_mm.len() >= 4 {
+            let r = wire_outer_radius_mm(w.awg, w.conductor_kind);
+            let mut mated = Vec::new();
+            if let PortRef::Component {
+                board, designator, ..
+            } = &w.from_port
+            {
+                mated.push((board.clone(), designator.clone()));
+            }
+            if let PortRef::Component {
+                board, designator, ..
+            } = &w.to_port
+            {
+                mated.push((board.clone(), designator.clone()));
+            }
+            for seg in w.path_mm[1..(w.path_mm.len() - 1)].windows(2) {
+                if len3(sub3(seg[1], seg[0])) > 1e-4 {
+                    collision_sweeps.push(InterconnectSweepSegment {
+                        start_mm: seg[0],
+                        end_mm: seg[1],
+                        radius_mm: r,
+                        mated_connectors: mated.clone(),
+                        label: format!("Harness '{id}' wire '{}'", w.wire_id),
+                    });
+                }
+            }
+        }
+    }
 
-        let mesh_parts = build_wire_harness_meshes(self, &res, ctx.assembly, ctx.projects);
-
-        let summary = format!(
-            "{} · {} wire(s) · total {:.1} mm{sleeve_note}",
+    let sleeve_note = match sleeve {
+        Some(s) if !s.trim().is_empty() => format!(" · sleeve: {s}"),
+        _ => String::new(),
+    };
+    let bom_items = vec![UnifiedBomRow {
+        kind: BomItemKind::WireHarness,
+        quantity: 1,
+        designators: vec![res.id.clone()],
+        value: format!(
+            "{} ({} wires, total {:.1} mm{sleeve_note})",
             res.name,
             res.wires.len(),
             res.total_wire_length_mm
-        );
-        let detail_lines: Vec<String> = res
-            .wires
-            .iter()
-            .map(|w| {
-                let kind_tag = match w.conductor_kind {
-                    ConductorKind::DiscreteWire => "",
-                    ConductorKind::TwistedPair => " [twisted pair]",
-                    ConductorKind::CoaxialShielded => " [coax]",
-                };
-                let color = if w.color.is_empty() {
-                    "—"
-                } else {
-                    w.color.as_str()
-                };
-                format!(
-                    "{} · {}.{}:{} ↔ {}.{}:{} · {} AWG {color}{kind_tag} · cut {:.1} mm",
-                    w.wire_id,
-                    w.from_board,
-                    w.from_connector,
-                    w.from_pin,
-                    w.to_board,
-                    w.to_connector,
-                    w.to_pin,
-                    w.awg,
-                    w.cut_length_mm,
-                )
-            })
-            .collect();
+        ),
+        package: "Cable Harness".into(),
+        manufacturer: String::new(),
+        mpn: String::new(),
+        notes: "See harness cut-list for wire-by-wire AWG, color & exact cut lengths".into(),
+    }];
 
-        Ok(ResolvedInterconnect {
-            id: self.id.clone(),
-            kind_label: "Cable Harness".into(),
-            isolated: self.isolated,
-            electrical_edges,
-            mechanical_findings: findings,
-            bom_items,
-            mesh_parts,
-            summary,
-            detail_lines,
-            mated_connector_pairs: Vec::new(),
-            detail: ResolvedInterconnectDetail::WireHarness(Box::new(res)),
+    let mesh_parts = build_wire_harness_meshes(id, waypoints_nm, sleeve, &res);
+
+    let summary = format!(
+        "{} · {} wire(s) · total {:.1} mm{sleeve_note}",
+        res.name,
+        res.wires.len(),
+        res.total_wire_length_mm
+    );
+    let detail_lines: Vec<String> = res
+        .wires
+        .iter()
+        .map(|w| {
+            let kind_tag = match w.conductor_kind {
+                ConductorKind::DiscreteWire => "",
+                ConductorKind::TwistedPair => " [twisted pair]",
+                ConductorKind::CoaxialShielded => " [coax]",
+            };
+            let color = if w.color.is_empty() {
+                "—"
+            } else {
+                w.color.as_str()
+            };
+            format!(
+                "{} · {}.{}:{} ↔ {}.{}:{} · {} AWG {color}{kind_tag} · cut {:.1} mm",
+                w.wire_id,
+                w.from_board,
+                w.from_connector,
+                w.from_pin,
+                w.to_board,
+                w.to_connector,
+                w.to_pin,
+                w.awg,
+                w.cut_length_mm,
+            )
         })
-    }
+        .collect();
+
+    Ok(ResolvedInterconnect {
+        id: id.to_owned(),
+        kind_label: "Cable Harness".into(),
+        isolated,
+        electrical_edges,
+        mechanical_findings: findings,
+        bom_items,
+        mesh_parts,
+        collision_sweeps,
+        summary,
+        detail_lines,
+        mated_connector_pairs: Vec::new(),
+        detail: ResolvedInterconnectDetail::CableHarness(Box::new(res)),
+    })
 }
 
 // ---------------------------------------------------------------------------
-// Shared connector pin lookup
+// Shared helpers & connector pin lookup
 // ---------------------------------------------------------------------------
 
+fn infer_clocking_mdeg(pa: &ResolvedPort, pb: &ResolvedPort) -> Angle {
+    let cos_a = dot3(pa.index_axis, pb.index_axis).clamp(-1.0, 1.0);
+    let sin_a = dot3(cross3(pa.index_axis, pb.index_axis), pa.mating_axis);
+    let deg = sin_a.atan2(cos_a).to_degrees().rem_euclid(360.0);
+    Angle::from_degrees_f64_rounded(deg).unwrap_or(Angle::ZERO)
+}
+
+fn port_pair_boards(a: &PortRef, b: &PortRef) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(ba) = a.board_id() {
+        out.push(ba.to_owned());
+    }
+    if let Some(bb) = b.board_id()
+        && !out.iter().any(|x| x == bb)
+    {
+        out.push(bb.to_owned());
+    }
+    out
+}
+
+fn missing_port_finding(ic_id: &str, port: &PortRef, msg: &str) -> AssemblyFinding {
+    AssemblyFinding {
+        code: "assembly.missing_port".into(),
+        severity: FindingSeverity::Error,
+        message: format!(
+            "Connection '{ic_id}' references unresolved port '{}': {msg}",
+            port.display_label()
+        ),
+        hint: Some("Check board id, component designator, and declared MatingPort name.".into()),
+        boards: port
+            .board_id()
+            .map(|b| vec![b.to_owned()])
+            .unwrap_or_default(),
+        interconnect: Some(ic_id.to_owned()),
+        at_mm: None,
+    }
+}
+
 pub(crate) struct ConnectorPins {
-    /// Ordered pin keys (1-based index strings) -> optional net name.
     ordered: Vec<(String, Option<String>)>,
-    /// Case-insensitive lookup by pin number/name OR 1-based position string.
     by_key: BTreeMap<String, Option<String>>,
 }
 
@@ -701,7 +1114,7 @@ fn lookup_connector_pins(
             code: "assembly.missing_connector".into(),
             severity: FindingSeverity::Error,
             message: format!(
-                "Interconnect '{ic_id}' references connector '{designator}' not found on board '{board_id}'"
+                "Connection '{ic_id}' references connector '{designator}' not found on board '{board_id}'"
             ),
             hint: None,
             boards: vec![board_id.to_owned()],
@@ -714,7 +1127,7 @@ fn lookup_connector_pins(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_b2b_pairs(
+fn resolve_explicit_or_ordered_pairs(
     ic_id: &str,
     board_a: &str,
     conn_a: &str,
@@ -726,13 +1139,13 @@ fn resolve_b2b_pairs(
     findings: &mut Vec<AssemblyFinding>,
 ) -> Vec<(String, String)> {
     match mode {
-        PinMapMode::OneToOne => {
+        PinMapMode::OneToOne | PinMapMode::AutoFromGeometry => {
             if pins_a.count() != pins_b.count() {
                 findings.push(AssemblyFinding {
                     code: "assembly.pin_count_mismatch".into(),
                     severity: FindingSeverity::Error,
                     message: format!(
-                        "Board-to-board '{}' mates {}:{} ({} pins) with {}:{} ({} pins)",
+                        "DirectMate '{}' mates {}:{} ({} pins) with {}:{} ({} pins)",
                         ic_id,
                         board_a,
                         conn_a,
@@ -759,7 +1172,7 @@ fn resolve_b2b_pairs(
                     code: "assembly.pin_count_mismatch".into(),
                     severity: FindingSeverity::Error,
                     message: format!(
-                        "Board-to-board '{}' mates {}:{} ({} pins) with {}:{} ({} pins)",
+                        "DirectMate '{}' mates {}:{} ({} pins) with {}:{} ({} pins)",
                         ic_id,
                         board_a,
                         conn_a,
@@ -787,8 +1200,7 @@ fn resolve_b2b_pairs(
                         code: "assembly.pin_count_mismatch".into(),
                         severity: FindingSeverity::Error,
                         message: format!(
-                            "Board-to-board '{}' explicit pin '{pa}' not found on {board_a}:{conn_a}",
-                            ic_id
+                            "DirectMate '{ic_id}' explicit pin '{pa}' not found on {board_a}:{conn_a}"
                         ),
                         hint: None,
                         boards: vec![board_a.to_owned()],
@@ -802,8 +1214,7 @@ fn resolve_b2b_pairs(
                         code: "assembly.pin_count_mismatch".into(),
                         severity: FindingSeverity::Error,
                         message: format!(
-                            "Board-to-board '{}' explicit pin '{pb}' not found on {board_b}:{conn_b}",
-                            ic_id
+                            "DirectMate '{ic_id}' explicit pin '{pb}' not found on {board_b}:{conn_b}"
                         ),
                         hint: None,
                         boards: vec![board_b.to_owned()],
