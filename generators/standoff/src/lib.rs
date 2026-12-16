@@ -348,6 +348,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     // The contact on the tube's wall, clear of the bore.
     let x = part_of(part_of(d.od, 2) + part_of(d.bore, 2), 2);
     let package = Package {
+        ports: Vec::new(),
         terminals: vec!["1".into()],
         geometry: PackageGeometry {
             envelope_nm: envelope,

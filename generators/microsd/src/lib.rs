@@ -700,6 +700,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         reach[1] = reach[1].max(b.min[1].abs()).max(b.max[1].abs());
     }
     let package = Package {
+        ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
             envelope_nm: [2 * reach[0], 2 * reach[1], d.height],

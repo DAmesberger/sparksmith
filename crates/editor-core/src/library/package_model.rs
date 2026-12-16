@@ -5,6 +5,7 @@
 //! datum D = F ∘ `Datum { offset, rotation }` → model frame M = D ∘
 //! [`ModelPlacement`]. z = 0 is the seating plane (top of land copper).
 use super::datum::{DatumName, PackageDatum, PackageDatumOrigin};
+use super::port::{MatingPort, PortOrigin};
 use super::{Datum, PackageDefinition};
 use crate::diagnostics::{Error, Result};
 use crate::geometry::{Transform3, finite_within};
@@ -550,6 +551,14 @@ pub enum PackageEdit {
     /// `package.datum.remove`: remove the datum named so. Refused when
     /// there is none.
     RemoveDatum(DatumName),
+    /// Declare a new mating port on the package. Refused when the package
+    /// already has a port of that name or the port is invalid.
+    AddPort(MatingPort),
+    /// Replace an existing mating port of the same name. The result counts as
+    /// authored. Refused when there is none or the port is invalid.
+    ReplacePort(MatingPort),
+    /// Remove the mating port with the given name. Refused when there is none.
+    RemovePort(String),
 }
 
 /// Serde adapter: a [`PackageDatum`] in a command payload takes the
@@ -632,6 +641,31 @@ pub fn edit_package(
                     return Err(no_datum(name));
                 }
             }
+            PackageEdit::AddPort(port) => {
+                if out.port(&port.name).is_some() {
+                    return Err(Error::Invalid(format!(
+                        "The package already has a mating port named {}.",
+                        port.name
+                    )));
+                }
+                out.ports.push(authored_port(port, &out.terminals)?);
+            }
+            PackageEdit::ReplacePort(port) => {
+                let port = authored_port(port, &out.terminals)?;
+                let slot = out
+                    .ports
+                    .iter_mut()
+                    .find(|p| p.name == port.name)
+                    .ok_or_else(|| no_port(&port.name))?;
+                *slot = port;
+            }
+            PackageEdit::RemovePort(name) => {
+                let before = out.ports.len();
+                out.ports.retain(|p| p.name != *name);
+                if out.ports.len() == before {
+                    return Err(no_port(name));
+                }
+            }
             // Whole nanometres and millidegrees: in range by type.
             PackageEdit::SetPlacement(placement) => out.placement = *placement,
             // Without a footprint here, the pad-relative actions refuse;
@@ -660,6 +694,24 @@ fn no_datum(name: &DatumName) -> Error {
         "package.datum: the package has no datum named {}",
         name.0
     ))
+}
+
+fn authored_port(
+    port: &MatingPort,
+    terminals: &[super::package::PackageTerminal],
+) -> Result<MatingPort> {
+    let problems = port.problems(terminals);
+    if let Some(first) = problems.first() {
+        return Err(Error::Invalid(format!("Mating port: {first}.")));
+    }
+    Ok(MatingPort {
+        origin: PortOrigin::Authored,
+        ..port.clone()
+    })
+}
+
+fn no_port(name: &str) -> Error {
+    Error::NotFound(format!("The package has no mating port named {name}."))
 }
 
 /// Model frame → footprint frame: `datum ∘ placement`. The one frame 2D,

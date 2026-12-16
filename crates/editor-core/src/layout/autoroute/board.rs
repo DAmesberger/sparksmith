@@ -5566,6 +5566,7 @@ mod tests {
                     placement: Default::default(),
                     mechanical: None,
                     datums: Vec::new(),
+                    ports: Vec::new(),
                     leads: Vec::new(),
                     joints: None,
                 };

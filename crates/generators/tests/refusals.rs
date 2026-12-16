@@ -69,6 +69,7 @@ fn generation() -> Generation {
         component: None,
         symbol: None,
         package: Package {
+            ports: Vec::new(),
             terminals: vec!["1".into()],
             geometry: PackageGeometry {
                 envelope_nm: [1_000_000, 1_000_000, 500_000],

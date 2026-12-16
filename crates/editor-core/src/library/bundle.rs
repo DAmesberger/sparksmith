@@ -403,6 +403,7 @@ pub fn rewrite_refs(definition: &mut Definition, map: &mut dyn RefMap) -> Result
                 placement,
                 mechanical: _,
                 datums: _,
+                ports: _,
                 leads: _,
                 joints: _,
             } = package;

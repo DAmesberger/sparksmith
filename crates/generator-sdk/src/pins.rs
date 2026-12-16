@@ -307,6 +307,7 @@ mod tests {
             }),
             symbol: None,
             package: Package {
+                ports: Vec::new(),
                 terminals: vec!["1".into(), "2".into(), "3".into()],
                 geometry: PackageGeometry {
                     envelope_nm: [1, 1, 1],

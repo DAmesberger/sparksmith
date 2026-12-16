@@ -32,6 +32,7 @@ pub mod land_pattern;
 pub mod marking;
 pub mod orderable;
 pub mod pins;
+pub mod ports;
 #[cfg(feature = "step")]
 pub mod step;
 pub mod units;

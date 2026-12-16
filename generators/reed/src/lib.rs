@@ -383,6 +383,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     silk.push(land::silk_designator(body, top));
     let x = d.contact_x();
     let package = Package {
+        ports: Vec::new(),
         terminals: vec!["1".into(), "2".into()],
         geometry: PackageGeometry {
             envelope_nm: envelope,

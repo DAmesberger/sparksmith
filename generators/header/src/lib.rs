@@ -1132,6 +1132,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     }
     let keys: Vec<String> = (1..=d.pins()).map(|k| k.to_string()).collect();
     let package = Package {
+        ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
             // Posts below the seating plane are not part of the envelope;

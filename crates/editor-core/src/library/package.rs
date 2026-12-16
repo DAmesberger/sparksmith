@@ -2,6 +2,7 @@
 //! contacts, the 3D model source and its placement.
 use super::datum::{PackageDatum, PackageDatumOrigin};
 use super::package_model::{ModelPlacement, PackageModel};
+use super::port::{MAX_PACKAGE_PORTS, MatingPort, PortOrigin};
 use super::publish::{issue, object};
 use super::{MAX_LABEL, MAX_PACKAGE_TERMINALS, printable};
 use crate::diagnostics::FindingCode;
@@ -37,6 +38,10 @@ pub struct PackageDefinition {
     /// copied from the part file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datums: Vec<PackageDatum>,
+    /// First-class mating ports declared in the package's model frame
+    /// (connectors, headers, ZIF slots, standoffs, panel I/O apertures).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<MatingPort>,
     /// Where each lead touches the seating plane (z = 0), in the model
     /// frame, with the terminal it belongs to: what "Fit leads to pads"
     /// fits (`package_fit`). Plain data, never inferred: `library.generate`
@@ -96,6 +101,26 @@ impl PackageDefinition {
     /// The datum named `name`.
     pub fn datum(&self, name: &str) -> Option<&PackageDatum> {
         self.datums.iter().find(|d| d.name.0 == name)
+    }
+
+    /// The mating port named `name`.
+    pub fn port(&self, name: &str) -> Option<&MatingPort> {
+        self.ports.iter().find(|p| p.name == name)
+    }
+
+    /// Replace the mating ports that came from `origin` with `ports`, each
+    /// tagged with `origin`. A port of another origin keeps its name so
+    /// authored edits are never overwritten.
+    pub fn replace_ports(&mut self, origin: PortOrigin, ports: &[MatingPort]) {
+        self.ports.retain(|p| p.origin != origin);
+        for port in ports {
+            if self.port(&port.name).is_none() {
+                self.ports.push(MatingPort {
+                    origin,
+                    ..port.clone()
+                });
+            }
+        }
     }
 
     /// Replace the datums that came from `origin` (a part file) by
@@ -163,6 +188,8 @@ impl PackageDefinition {
                 .iter()
                 .all(|t| t.designation.len() <= MAX_LABEL)
             && self.datums.len() <= super::datum::MAX_PACKAGE_DATUMS
+            && self.ports.len() <= MAX_PACKAGE_PORTS
+            && self.ports.iter().all(MatingPort::within_bounds)
             && self.leads.len() <= MAX_PACKAGE_LEADS
             && match &self.model {
                 PackageModel::PartFile(part) => {
@@ -174,7 +201,7 @@ impl PackageDefinition {
     }
 
     pub(super) fn geometry_finite(&self) -> bool {
-        finite_within(&self.envelope())
+        finite_within(&self.envelope()) && self.ports.iter().all(MatingPort::geometry_finite)
     }
 
     pub(super) fn local_ids(&self) -> Vec<u32> {
@@ -243,6 +270,13 @@ impl PackageDefinition {
             out.push(issue(
                 FindingCode::PackageDatum,
                 format!("Package datum: {problem}."),
+                vec![this],
+            ));
+        }
+        for problem in super::port::port_problems(&self.ports, &self.terminals) {
+            out.push(issue(
+                FindingCode::PackagePort,
+                format!("Package mating port: {problem}."),
                 vec![this],
             ));
         }
@@ -335,5 +369,45 @@ mod tests {
         assert_eq!(generic.envelope(), [5.0, 4.0, 1.0]);
         assert!(generic.resize_envelope([f64::NAN, 1.0, 1.0]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn invalid_mating_port_emits_package_port_finding() {
+        use crate::library::port::{
+            ContactSide, EntryOrientation, Keying, PortContact, PortFrame, PortInterface,
+            PortOrigin,
+        };
+        let mut p = chip();
+        p.ports.push(MatingPort {
+            name: "ffc_slot".into(),
+            frame: PortFrame {
+                origin_nm: [Nm::ZERO; 3],
+                mating_axis: [0.0, -1.0, 0.0],
+                index_axis: [1.0, 0.0, 0.0],
+            },
+            interface: PortInterface::FfcFpc {
+                pitch_nm: nm(0.5),
+                positions: 2,
+                contact_side: ContactSide::Bottom,
+                cable_thickness_min_nm: nm(0.27),
+                cable_thickness_max_nm: nm(0.33),
+                entry: EntryOrientation::Horizontal,
+            },
+            keying: Keying::Polarized,
+            engagement_nm: nm(2.0),
+            keepout: None,
+            contacts: vec![PortContact {
+                index: 1,
+                terminal: PackageTerminalId(1),
+                position_nm: [Nm::ZERO; 3],
+                contact_side: None,
+            }],
+            external: false,
+            origin: PortOrigin::Authored,
+        });
+        assert_eq!(codes(&p), Vec::<String>::new());
+
+        p.ports[0].contacts[0].terminal = PackageTerminalId(99);
+        assert_eq!(codes(&p), ["package.port"]);
     }
 }

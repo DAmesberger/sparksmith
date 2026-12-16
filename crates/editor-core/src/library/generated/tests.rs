@@ -226,6 +226,7 @@ fn generation_with(
             }],
         }),
         package: Package {
+            ports: Vec::new(),
             terminals: vec!["1".into(), "2".into()],
             geometry: PackageGeometry {
                 envelope_nm: [length, 800_000, 450_000],
@@ -2055,5 +2056,159 @@ fn enrich_preset_pinout_requires_explicit_verified_preset_identity() -> TestResu
     };
     assert!(!c.resources.is_empty());
     assert!(!c.pin_rules.is_empty());
+    Ok(())
+}
+
+#[test]
+fn expand_preserves_part_file_datums_and_converts_mating_ports() -> TestResult {
+    use crate::ids::{
+        BindingRef, DefinitionId, FootprintRef, ModelRef, PackageRef, Revision, SymbolRef,
+    };
+    use crate::library::datum::{
+        DatumFrame, DatumName, DatumProfile, PackageDatum, PackageDatumGeometry, PackageDatumOrigin,
+    };
+    use crate::library::generated::expand::{KeyIds, Refs, definitions};
+    use crate::library::package_model::{PartDerived, PartFileModel, PartValue};
+    use crate::library::port::{ContactSide, EntryOrientation, PortInterface, PortOrigin};
+    use crate::library::{Definition, PackageModel};
+    use crate::units::Nm;
+
+    let nm = |v: i64| Nm::new(v).unwrap_or_default();
+    let length = 1_600_000;
+    let mut generated_part = generation_with(length, 0, Scope::Component, PART, false);
+    generated_part
+        .package
+        .ports
+        .push(sparksmith_generator_abi::v1::MatingPort {
+            name: "ffc_slot".into(),
+            frame: sparksmith_generator_abi::v1::PortFrame {
+                origin_nm: [0, -2_000_000, 1_100_000],
+                mating_axis_ppm: [0, -sparksmith_generator_abi::v1::AXIS_PPM_UNIT, 0],
+                index_axis_ppm: [sparksmith_generator_abi::v1::AXIS_PPM_UNIT, 0, 0],
+            },
+            interface: sparksmith_generator_abi::v1::PortInterface::FfcFpc {
+                pitch_nm: 500_000,
+                positions: 2,
+                contact_side: sparksmith_generator_abi::v1::ContactSide::Bottom,
+                cable_thickness_min_nm: 270_000,
+                cable_thickness_max_nm: 330_000,
+                entry: sparksmith_generator_abi::v1::EntryOrientation::Horizontal,
+            },
+            keying: sparksmith_generator_abi::v1::Keying::Polarized,
+            engagement_nm: 2_200_000,
+            keepout: Some(sparksmith_generator_abi::v1::PortKeepout {
+                aperture_nm: [4_000_000, 1_800_000],
+                corner_radius_nm: 100_000,
+                reach_nm: 5_000_000,
+            }),
+            contacts: vec![
+                sparksmith_generator_abi::v1::PortContact {
+                    index: 1,
+                    terminal: "1".into(),
+                    position_nm: [-250_000, -1_000_000, 1_100_000],
+                    contact_side: Some(sparksmith_generator_abi::v1::ContactSide::Bottom),
+                },
+                sparksmith_generator_abi::v1::PortContact {
+                    index: 2,
+                    terminal: "2".into(),
+                    position_nm: [250_000, -1_000_000, 1_100_000],
+                    contact_side: Some(sparksmith_generator_abi::v1::ContactSide::Bottom),
+                },
+            ],
+            external: false,
+        });
+
+    let opening = PackageDatum {
+        name: DatumName("opening".into()),
+        geometry: PackageDatumGeometry::Volume {
+            frame: DatumFrame {
+                origin_nm: [Nm::ZERO, nm(-2_000_000), nm(1_100_000)],
+                x: [1.0, 0.0, 0.0],
+                y: [0.0, 0.0, 1.0],
+            },
+            profile: DatumProfile::Rect {
+                size_nm: [nm(4_000_000), nm(1_800_000)],
+                corner_radius_nm: nm(100_000),
+            },
+            height_nm: nm(2_000_000),
+        },
+        clearance_nm: None,
+        external: true,
+        origin: PackageDatumOrigin::Authored,
+    };
+
+    let model = PackageModel::PartFile(Box::new(PartFileModel {
+        model: ModelRef::new(DefinitionId(9), Revision::FIRST),
+        values: [("length".to_string(), PartValue::Nm(length))]
+            .into_iter()
+            .collect(),
+        derived: PartDerived {
+            bounds_nm: [
+                [nm(-length / 2), nm(-400_000), Nm::ZERO],
+                [nm(length / 2), nm(400_000), nm(450_000)],
+            ],
+            bodies: 1,
+            datums: vec![opening],
+            ..PartDerived::default()
+        },
+    }));
+
+    let refs = Refs {
+        component: Some((
+            DefinitionId(1),
+            SymbolRef::new(DefinitionId(2), Revision::FIRST),
+            BindingRef::new(DefinitionId(5), Revision::FIRST),
+        )),
+        package: PackageRef::new(DefinitionId(3), Revision::FIRST),
+        footprint: FootprintRef::new(DefinitionId(4), Revision::FIRST),
+    };
+
+    let (defs, _) = definitions(&generated_part, refs, model.clone(), &KeyIds::default())?;
+    let pkg = defs
+        .iter()
+        .find_map(|(_, d)| match d {
+            Definition::Package(p) => Some(p),
+            _ => None,
+        })
+        .ok_or("expanded package")?;
+
+    // Part-file datums survive expansion and are tagged PartFile.
+    assert_eq!(pkg.datums.len(), 1);
+    assert_eq!(pkg.datums[0].name.0, "opening");
+    assert_eq!(pkg.datums[0].origin, PackageDatumOrigin::PartFile);
+
+    // Mating ports are converted with normalized axes and resolved PackageTerminalIds.
+    assert_eq!(pkg.ports.len(), 1);
+    let port = &pkg.ports[0];
+    assert_eq!(port.name, "ffc_slot");
+    assert_eq!(port.origin, PortOrigin::Generator);
+    assert_eq!(port.frame.mating_axis, [0.0, -1.0, 0.0]);
+    assert_eq!(port.frame.index_axis, [1.0, 0.0, 0.0]);
+    assert!(matches!(
+        port.interface,
+        PortInterface::FfcFpc {
+            positions: 2,
+            contact_side: ContactSide::Bottom,
+            entry: EntryOrientation::Horizontal,
+            ..
+        }
+    ));
+    assert_eq!(port.contacts.len(), 2);
+    assert_eq!(
+        pkg.terminal(port.contacts[0].terminal)
+            .map(|t| t.designation.as_str()),
+        Some("1")
+    );
+    assert_eq!(
+        pkg.terminal(port.contacts[1].terminal)
+            .map(|t| t.designation.as_str()),
+        Some("2")
+    );
+
+    // A port contact naming an unknown terminal key is rejected cleanly.
+    let mut bad = generated_part;
+    bad.package.ports[0].contacts[1].terminal = "MP".into();
+    assert!(definitions(&bad, refs, model, &KeyIds::default()).is_err());
+
     Ok(())
 }

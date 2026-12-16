@@ -945,6 +945,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     }
     let keys: Vec<String> = pads.iter().map(|p| p.key.clone()).collect();
     let package = Package {
+        ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
             envelope_nm: [d.body[0], d.body[1], d.height + d.body[2]],

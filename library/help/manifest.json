@@ -276,6 +276,7 @@
     "findings/package.lead_off_land.md",
     "findings/package.lead_unseated.md",
     "findings/package.leads.md",
+    "findings/package.port.md",
     "findings/package.terminal_count.md",
     "findings/package.terminals_unmatched.md",
     "findings/package_row.alias.md",

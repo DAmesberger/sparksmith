@@ -32,11 +32,16 @@ use crate::ids::{
     PadId, SymbolRef, TerminalId, UnitId,
 };
 use crate::library::bundle::{AssetBytes, PackedAsset};
+use crate::library::datum::{PackageDatum, PackageDatumOrigin};
 use crate::library::graphics::{
     self, FootprintGraphic, Graphic, HAlign, Item, Justify, Pin, PinDirection, Rotation, ShapeNm,
     TextContent, VAlign,
 };
 use crate::library::package_model::PartValue;
+use crate::library::port::{
+    ContactSide, EntryOrientation, Keying, MAX_PACKAGE_PORTS, MatingPort, PortContact, PortFrame,
+    PortGender, PortInterface, PortKeepout, PortOrigin, port_problems,
+};
 use crate::library::{
     BindingDefinition, ComponentDefinition, CornerMask, Definition, DrawingLayer,
     FootprintDefinition, FootprintKeepout, Hole, HoleShape, KeepoutScope, MaskRule, ModelPlacement,
@@ -740,19 +745,33 @@ fn package(
         };
         part_values_match(values, &part.values)?;
     }
+    let pkg_terminals: Vec<PackageTerminal> = generation
+        .package
+        .terminals
+        .iter()
+        .map(|key| {
+            Ok(PackageTerminal {
+                id: PackageTerminalId(terminals.of(&format!("t:{key}"), "package terminal")?),
+                designation: key.clone(),
+            })
+        })
+        .collect::<Result<_>>()?;
+    let datums = match &model {
+        PackageModel::PartFile(part) => part
+            .derived
+            .datums
+            .iter()
+            .map(|d| PackageDatum {
+                origin: PackageDatumOrigin::PartFile,
+                ..d.clone()
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let ports = expand_ports(&generation.package.ports, terminals, &pkg_terminals)?;
     let package = PackageDefinition {
         next_local: terminals.next_local(),
-        terminals: generation
-            .package
-            .terminals
-            .iter()
-            .map(|key| {
-                Ok(PackageTerminal {
-                    id: PackageTerminalId(terminals.of(&format!("t:{key}"), "package terminal")?),
-                    designation: key.clone(),
-                })
-            })
-            .collect::<Result<_>>()?,
+        terminals: pkg_terminals,
         // The envelope is the generation's; the model is the part file
         // the generator names, at its values (slice GP2), resolved to a
         // Model revision of this project by the caller.
@@ -763,11 +782,224 @@ fn package(
             rotation_mdeg: [Angle::ZERO; 3],
         },
         mechanical: None,
-        datums: Vec::new(),
+        datums,
+        ports,
         leads: Vec::new(),
         joints: None,
     };
     Ok(package)
+}
+
+fn ppm_unit_axis(ppm: [i32; 3], label: &str) -> Result<[f64; 3]> {
+    let scale = f64::from(v1::AXIS_PPM_UNIT);
+    let raw = [
+        f64::from(ppm[0]) / scale,
+        f64::from(ppm[1]) / scale,
+        f64::from(ppm[2]) / scale,
+    ];
+    let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+    if !len.is_finite() || len < 1e-6 {
+        return Err(refused(format!("mating port {label} axis has zero length")));
+    }
+    Ok([raw[0] / len, raw[1] / len, raw[2] / len])
+}
+
+fn port_gender(g: v1::PortGender) -> PortGender {
+    match g {
+        v1::PortGender::Male => PortGender::Male,
+        v1::PortGender::Female => PortGender::Female,
+        v1::PortGender::Hermaphroditic => PortGender::Hermaphroditic,
+        v1::PortGender::Neutral => PortGender::Neutral,
+    }
+}
+
+fn contact_side(s: v1::ContactSide) -> ContactSide {
+    match s {
+        v1::ContactSide::Top => ContactSide::Top,
+        v1::ContactSide::Bottom => ContactSide::Bottom,
+        v1::ContactSide::Dual => ContactSide::Dual,
+    }
+}
+
+fn entry_orientation(e: v1::EntryOrientation) -> EntryOrientation {
+    match e {
+        v1::EntryOrientation::Horizontal => EntryOrientation::Horizontal,
+        v1::EntryOrientation::Vertical => EntryOrientation::Vertical,
+    }
+}
+
+fn expand_port_interface(interface: &v1::PortInterface) -> Result<PortInterface> {
+    Ok(match interface {
+        v1::PortInterface::FfcFpc {
+            pitch_nm,
+            positions,
+            contact_side: side,
+            cable_thickness_min_nm,
+            cable_thickness_max_nm,
+            entry,
+        } => PortInterface::FfcFpc {
+            pitch_nm: nm(*pitch_nm)?,
+            positions: *positions,
+            contact_side: contact_side(*side),
+            cable_thickness_min_nm: nm(*cable_thickness_min_nm)?,
+            cable_thickness_max_nm: nm(*cable_thickness_max_nm)?,
+            entry: entry_orientation(*entry),
+        },
+        v1::PortInterface::PinHeader {
+            pitch_nm,
+            row_pitch_nm,
+            rows,
+            columns,
+            gender,
+            shrouded,
+            post_length_nm,
+        } => PortInterface::PinHeader {
+            pitch_nm: nm(*pitch_nm)?,
+            row_pitch_nm: row_pitch_nm.map(nm).transpose()?,
+            rows: *rows,
+            columns: *columns,
+            gender: port_gender(*gender),
+            shrouded: *shrouded,
+            post_length_nm: post_length_nm.map(nm).transpose()?,
+        },
+        v1::PortInterface::Mezzanine {
+            family,
+            pitch_nm,
+            positions,
+            rows,
+            gender,
+            stack_height_contribution_nm,
+        } => PortInterface::Mezzanine {
+            family: family.clone(),
+            pitch_nm: nm(*pitch_nm)?,
+            positions: *positions,
+            rows: *rows,
+            gender: port_gender(*gender),
+            stack_height_contribution_nm: nm(*stack_height_contribution_nm)?,
+        },
+        v1::PortInterface::WireToBoard {
+            family,
+            pitch_nm,
+            positions,
+            gender,
+            entry,
+        } => PortInterface::WireToBoard {
+            family: family.clone(),
+            pitch_nm: nm(*pitch_nm)?,
+            positions: *positions,
+            gender: port_gender(*gender),
+            entry: entry_orientation(*entry),
+        },
+        v1::PortInterface::PanelIo { standard, gender } => PortInterface::PanelIo {
+            standard: standard.clone(),
+            gender: port_gender(*gender),
+        },
+        v1::PortInterface::ThreadedFastener {
+            thread,
+            gender,
+            outer_diameter_nm,
+            standoff_height_nm,
+        } => PortInterface::ThreadedFastener {
+            thread: thread.clone(),
+            gender: port_gender(*gender),
+            outer_diameter_nm: nm(*outer_diameter_nm)?,
+            standoff_height_nm: standoff_height_nm.map(nm).transpose()?,
+        },
+        v1::PortInterface::ClearanceHole {
+            diameter_nm,
+            head_clearance_diameter_nm,
+            plated,
+        } => PortInterface::ClearanceHole {
+            diameter_nm: nm(*diameter_nm)?,
+            head_clearance_diameter_nm: head_clearance_diameter_nm.map(nm).transpose()?,
+            plated: *plated,
+        },
+        v1::PortInterface::AlignmentFeature {
+            diameter_nm,
+            gender,
+        } => PortInterface::AlignmentFeature {
+            diameter_nm: nm(*diameter_nm)?,
+            gender: port_gender(*gender),
+        },
+        v1::PortInterface::Custom {
+            family,
+            gender,
+            params,
+        } => PortInterface::Custom {
+            family: family.clone(),
+            gender: port_gender(*gender),
+            params: params.clone(),
+        },
+    })
+}
+
+fn expand_ports(
+    raw_ports: &[v1::MatingPort],
+    terminals: &Ids,
+    pkg_terminals: &[PackageTerminal],
+) -> Result<Vec<MatingPort>> {
+    if raw_ports.len() > MAX_PACKAGE_PORTS {
+        return Err(refused(format!(
+            "the generator declares more than {MAX_PACKAGE_PORTS} mating ports"
+        )));
+    }
+    let mut ports = Vec::with_capacity(raw_ports.len());
+    for raw in raw_ports {
+        let [ox, oy, oz] = raw.frame.origin_nm;
+        let frame = PortFrame {
+            origin_nm: [nm(ox)?, nm(oy)?, nm(oz)?],
+            mating_axis: ppm_unit_axis(raw.frame.mating_axis_ppm, "mating")?,
+            index_axis: ppm_unit_axis(raw.frame.index_axis_ppm, "index")?,
+        };
+        let keying = match &raw.keying {
+            v1::Keying::Polarized => Keying::Polarized,
+            v1::Keying::Symmetric180 => Keying::Symmetric180,
+            v1::Keying::Discrete(angles) => Keying::Discrete(
+                angles
+                    .iter()
+                    .map(|&mdeg| Angle::normalized(i64::from(mdeg)))
+                    .collect(),
+            ),
+            v1::Keying::FreeRotation => Keying::FreeRotation,
+        };
+        let keepout = raw
+            .keepout
+            .map(|k| -> Result<PortKeepout> {
+                Ok(PortKeepout {
+                    aperture_nm: [nm(k.aperture_nm[0])?, nm(k.aperture_nm[1])?],
+                    corner_radius_nm: nm(k.corner_radius_nm)?,
+                    reach_nm: nm(k.reach_nm)?,
+                })
+            })
+            .transpose()?;
+        let mut contacts = Vec::with_capacity(raw.contacts.len());
+        for c in &raw.contacts {
+            let terminal =
+                PackageTerminalId(terminals.of(&format!("t:{}", c.terminal), "package terminal")?);
+            let [cx, cy, cz] = c.position_nm;
+            contacts.push(PortContact {
+                index: c.index,
+                terminal,
+                position_nm: [nm(cx)?, nm(cy)?, nm(cz)?],
+                contact_side: c.contact_side.map(contact_side),
+            });
+        }
+        ports.push(MatingPort {
+            name: raw.name.clone(),
+            frame,
+            interface: expand_port_interface(&raw.interface)?,
+            keying,
+            engagement_nm: nm(raw.engagement_nm)?,
+            keepout,
+            contacts,
+            external: raw.external,
+            origin: PortOrigin::Generator,
+        });
+    }
+    if let Some(problem) = port_problems(&ports, pkg_terminals).into_iter().next() {
+        return Err(refused(format!("mating port: {problem}")));
+    }
+    Ok(ports)
 }
 
 fn pad_shape(shape: &v1::PadShape) -> Result<PadShape> {

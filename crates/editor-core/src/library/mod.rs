@@ -30,6 +30,7 @@ pub mod pad_table;
 mod part;
 pub mod part_refs;
 pub mod pinout;
+pub mod port;
 mod publish;
 pub mod registry;
 pub mod rich_text;
@@ -74,6 +75,10 @@ pub use package_row::PackageRowDefinition;
 pub use part::{
     Basis, DistributorOffer, MAX_OFFERS, MAX_REFERENCES, MAX_URL, Origin, PartDefinition,
     Provenance, Reference, ReferenceKind,
+};
+pub use port::{
+    ContactSide, EntryOrientation, Keying, MAX_PACKAGE_PORTS, MatingPort, PortContact, PortFrame,
+    PortGender, PortInterface, PortKeepout, PortOrigin, port_problems,
 };
 pub use publish::{
     MAX_PUBLISH_SET, candidate, pending_revision, publish, publish_findings, publish_set, stageable,

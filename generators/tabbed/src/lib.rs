@@ -1041,6 +1041,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     }
     let keys: Vec<String> = (1..=d.lead_count()).map(|k| k.to_string()).collect();
     let package = Package {
+        ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
             envelope_nm: [length, width, height],

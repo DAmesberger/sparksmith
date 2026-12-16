@@ -1238,6 +1238,7 @@ fn generate(request: &Request, estimate_lands: bool) -> Result<Generation, Vec<P
     }
     let keys: Vec<String> = pads.iter().map(|p| p.key.clone()).collect();
     let package = Package {
+        ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
             envelope_nm: d.body,

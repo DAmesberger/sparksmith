@@ -1924,6 +1924,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     }
     let keys = d.designations();
     let package = Package {
+        ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
             envelope_nm: [d.width, d.length, d.height],

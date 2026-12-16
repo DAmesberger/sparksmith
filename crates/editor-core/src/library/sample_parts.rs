@@ -118,6 +118,7 @@ fn sample(name: &str, kind: Kind<'_>, refs: SampleRefs, layout: Layout) -> Resul
         },
         mechanical: None,
         datums: Vec::new(),
+        ports: Vec::new(),
         // A chip's terminations stand on the land centres (length / 2 −
         // termination / 2), so its leads fit its pads.
         leads: if kind.chip.is_some() {

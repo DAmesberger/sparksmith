@@ -734,6 +734,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         })
         .collect();
     let package = Package {
+        ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
             envelope_nm: [d.body_length(), d.body_width.max(d.tail_span), d.post_top()],

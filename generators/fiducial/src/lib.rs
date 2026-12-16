@@ -310,6 +310,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         });
     }
     let package = Package {
+        ports: Vec::new(),
         terminals: Vec::new(),
         geometry: PackageGeometry {
             envelope_nm: [d.copper, d.copper, DOT_THICKNESS_NM],

@@ -381,6 +381,8 @@ const NOT_LENGTHS: &[(&str, &str)] = &[
     ),
     ("library/datum.rs DatumFrame.x", "a unit direction"),
     ("library/datum.rs DatumFrame.y", "a unit direction"),
+    ("library/port.rs PortFrame.mating_axis", "a unit direction"),
+    ("library/port.rs PortFrame.index_axis", "a unit direction"),
     (
         "library/datum.rs PackageDatumGeometry::Axis.direction",
         "a unit direction",

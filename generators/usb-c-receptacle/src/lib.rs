@@ -1046,6 +1046,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         Style::Tht16 | Style::Hybrid24 => "A1",
     };
     let package = Package {
+        ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
             envelope_nm: d.envelope(),

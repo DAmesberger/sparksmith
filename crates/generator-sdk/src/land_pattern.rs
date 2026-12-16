@@ -419,6 +419,7 @@ mod tests {
                 component: None,
                 symbol: None,
                 package: Package {
+                    ports: Vec::new(),
                     terminals: vec!["1".into(), "2".into()],
                     geometry: PackageGeometry {
                         envelope_nm: [1_600_000, 800_000, 500_000],

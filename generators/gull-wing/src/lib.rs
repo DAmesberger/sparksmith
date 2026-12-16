@@ -725,6 +725,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let keys: Vec<String> = (1..=d.leads()).map(|k| k.to_string()).collect();
     let size = outline.size();
     let package = Package {
+        ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
             envelope_nm: [size[0], size[1], d.standoff + d.body_height],

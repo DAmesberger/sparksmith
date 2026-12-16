@@ -99,6 +99,7 @@ impl Generator for Fixture {
             component: None,
             symbol: None,
             package: Package {
+                ports: Vec::new(),
                 terminals: vec!["1".into()],
                 geometry: PackageGeometry {
                     envelope_nm: [2_000_000, 2_000_000, 500_000],

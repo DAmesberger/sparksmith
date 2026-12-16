@@ -507,6 +507,53 @@ fn tie_groups(component: &v1::Component) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Check the package's mating ports: bounded count, unique names, in-range
+/// coordinates and every contact naming a package terminal.
+fn ports(ports: &[v1::MatingPort], package_terminals: &BTreeSet<&str>) -> Result<(), Failure> {
+    count("mating ports", ports.len(), limits::PORTS)?;
+    unique("mating port", ports.iter().map(|p| p.name.as_str()))?;
+    for port in ports {
+        port.frame
+            .origin_nm
+            .iter()
+            .try_for_each(|v| coordinate(*v))?;
+        coordinate(port.engagement_nm)?;
+        if port.engagement_nm < 0 {
+            return Err(invalid(format!(
+                "The generator gave mating port \"{}\" a negative engagement.",
+                port.name
+            )));
+        }
+        if let Some(keepout) = port.keepout {
+            positive("port keepout width", keepout.aperture_nm[0])?;
+            positive("port keepout height", keepout.aperture_nm[1])?;
+            coordinate(keepout.corner_radius_nm)?;
+            positive("port keepout reach", keepout.reach_nm)?;
+        }
+        count("port contacts", port.contacts.len(), limits::TERMINALS)?;
+        let mut indices = BTreeSet::new();
+        for contact in &port.contacts {
+            if contact.index == 0 || !indices.insert(contact.index) {
+                return Err(invalid(format!(
+                    "The generator gave mating port \"{}\" an invalid or repeated contact index {}.",
+                    port.name, contact.index
+                )));
+            }
+            if !package_terminals.contains(contact.terminal.as_str()) {
+                return Err(invalid(format!(
+                    "The generator binds mating port \"{}\" contact {} to \"{}\", which the package does not have.",
+                    port.name, contact.index, contact.terminal
+                )));
+            }
+            contact
+                .position_nm
+                .iter()
+                .try_for_each(|v| coordinate(*v))?;
+        }
+    }
+    Ok(())
+}
+
 /// Check a generation for `scope`.
 pub fn generation(g: &Generation, scope: Scope) -> Result<(), Failure> {
     count(
@@ -541,6 +588,7 @@ pub fn generation(g: &Generation, scope: Scope) -> Result<(), Failure> {
         }
         lead.contact.iter().try_for_each(|v| coordinate(*v))?;
     }
+    ports(&g.package.ports, &package_terminals)?;
     // An anchored tie has no board footprint: no body, copper, or courtyard.
     let anchored = g.component.as_ref().is_some_and(|c| {
         !c.ties.is_empty() && c.ties.iter().all(|t| t.form == v1::TieForm::Copper)

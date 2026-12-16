@@ -782,6 +782,7 @@ pub(crate) fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     }
     let lead_x = div_round(d.length - d.termination, 2).unwrap_or(0);
     let package = Package {
+        ports: Vec::new(),
         terminals: vec!["1".into(), "2".into()],
         geometry: PackageGeometry {
             envelope_nm: [d.length, d.width, d.height],

@@ -457,6 +457,7 @@ impl Generator for TieGenerator {
                     pin1: keys.first().cloned().unwrap_or_default(),
                 },
                 terminals: keys,
+                ports: Vec::new(),
             },
             footprint: Footprint {
                 bridges,

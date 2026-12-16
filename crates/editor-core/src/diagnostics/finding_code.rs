@@ -312,6 +312,7 @@ declare_findings! {
     PackageLeadOffLand => ("package.lead_off_land", Warning, None, "Leads off their lands"),
     PackageLeadUnseated => ("package.lead_unseated", Warning, None, "Leads off the seating plane"),
     PackageLeads => ("package.leads", Error, Some(Stage::Publish), "Leads"),
+    PackagePort => ("package.port", Error, Some(Stage::Publish), "Mating Port"),
     PackageTerminalCount => ("package.terminal_count", Error, Some(Stage::Publish), "Terminal count"),
     PackageTerminalsUnmatched => ("package.terminals_unmatched", Warning, None, "Package terminals not matched by number"),
     PackageRowAlias => ("package_row.alias", Error, Some(Stage::Publish), "Alias"),

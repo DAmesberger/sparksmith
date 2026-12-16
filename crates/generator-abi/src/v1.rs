@@ -155,6 +155,8 @@ pub mod limits {
     /// Most an arc's start and end may differ in their distance from its
     /// centre: each is rounded to the nanometre once.
     pub const ARC_RADIUS_NM: i64 = 1;
+    /// Most mating ports one package declares.
+    pub const PORTS: usize = 32;
 }
 
 /// A point in nm.
@@ -1142,6 +1144,185 @@ pub struct Package {
     /// Package terminal keys.
     pub terminals: Vec<String>,
     pub geometry: PackageGeometry,
+    /// Mating ports declared on the package (connectors, headers, ZIF slots,
+    /// standoffs, panel I/O apertures). Omitted when empty so generations
+    /// without ports encode identically to before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<MatingPort>,
+}
+
+/// Unit scale for [`PortFrame`] direction vectors (`1_000_000` = `1.0`).
+pub const AXIS_PPM_UNIT: i32 = 1_000_000;
+
+/// Canonical 3D coordinate frame of a mating port in package model coordinates.
+///
+/// - `origin_nm`: exact mating reference point (ZIF slot mouth centre, header
+///   mating plane centre, standoff face centre).
+/// - `mating_axis_ppm` (+Z): outward mating / cable-exit / stud-extension unit
+///   vector scaled by [`AXIS_PPM_UNIT`].
+/// - `index_axis_ppm` (+X): pin-1 → pin-N or keying reference unit vector
+///   scaled by [`AXIS_PPM_UNIT`], perpendicular to `mating_axis_ppm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortFrame {
+    pub origin_nm: Point3,
+    pub mating_axis_ppm: [i32; 3],
+    pub index_axis_ppm: [i32; 3],
+}
+
+/// Mechanical gender of a mating port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortGender {
+    Male,
+    Female,
+    Hermaphroditic,
+    Neutral,
+}
+
+/// Contact side inside an FFC/FPC slot or on an individual contact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactSide {
+    Top,
+    Bottom,
+    Dual,
+}
+
+/// Cable or plug entry orientation relative to the board surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryOrientation {
+    Horizontal,
+    Vertical,
+}
+
+/// Allowed discrete clocking rotations about `mating_axis` when mated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Keying {
+    /// Polarized: only 0° alignment is valid.
+    Polarized,
+    /// Symmetric: 0° or 180° alignment is valid.
+    Symmetric180,
+    /// Explicit list of valid clocking angles in millidegrees.
+    Discrete(Vec<i32>),
+    /// Arbitrary rotation about `mating_axis` (standoffs, holes, coax).
+    FreeRotation,
+}
+
+/// Semantic interface family and parameters of a mating port.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PortInterface {
+    FfcFpc {
+        pitch_nm: i64,
+        positions: u32,
+        contact_side: ContactSide,
+        cable_thickness_min_nm: i64,
+        cable_thickness_max_nm: i64,
+        entry: EntryOrientation,
+    },
+    PinHeader {
+        pitch_nm: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        row_pitch_nm: Option<i64>,
+        rows: u32,
+        columns: u32,
+        gender: PortGender,
+        shrouded: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_length_nm: Option<i64>,
+    },
+    Mezzanine {
+        family: String,
+        pitch_nm: i64,
+        positions: u32,
+        rows: u32,
+        gender: PortGender,
+        stack_height_contribution_nm: i64,
+    },
+    WireToBoard {
+        family: String,
+        pitch_nm: i64,
+        positions: u32,
+        gender: PortGender,
+        entry: EntryOrientation,
+    },
+    PanelIo {
+        standard: String,
+        gender: PortGender,
+    },
+    ThreadedFastener {
+        thread: String,
+        gender: PortGender,
+        outer_diameter_nm: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        standoff_height_nm: Option<i64>,
+    },
+    ClearanceHole {
+        diameter_nm: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_clearance_diameter_nm: Option<i64>,
+        plated: bool,
+    },
+    AlignmentFeature {
+        diameter_nm: i64,
+        gender: PortGender,
+    },
+    Custom {
+        family: String,
+        gender: PortGender,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, String>,
+    },
+}
+
+/// Exact 3D contact point of one electrical terminal inside a mating port.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortContact {
+    /// 1-based physical contact position along the port.
+    pub index: u32,
+    /// Package terminal key (must name an electrical terminal).
+    pub terminal: String,
+    /// Exact 3D contact point in package model coordinates, nm.
+    pub position_nm: Point3,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_side: Option<ContactSide>,
+}
+
+/// Keepout and engagement clearance envelope in port-local coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortKeepout {
+    /// Width (along `index_axis`) × height (along `normal_axis`), nm.
+    pub aperture_nm: [i64; 2],
+    #[serde(default)]
+    pub corner_radius_nm: i64,
+    /// Insertion / plug / actuator clearance along `+mating_axis`, nm.
+    pub reach_nm: i64,
+}
+
+/// A first-class mating port declared on a generated package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatingPort {
+    /// Unique port name within the package (`[a-z][a-z0-9_]*`), e.g. `"ffc_slot"`.
+    pub name: String,
+    pub frame: PortFrame,
+    pub interface: PortInterface,
+    pub keying: Keying,
+    /// How far a cable or plug seats inside the port along `-mating_axis`, nm.
+    #[serde(default)]
+    pub engagement_nm: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepout: Option<PortKeepout>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<PortContact>,
+    /// True for enclosure-facing I/O ports exported to linked mechanical designs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub external: bool,
 }
 
 /// The package's mechanical facts, generic over families.
@@ -1518,5 +1699,63 @@ mod ux_tests {
             scope: None,
         };
         assert_eq!(invoke.request(), None, "it asks for no part");
+    }
+
+    #[test]
+    fn package_without_ports_omits_ports_field_and_round_trips() -> Result<(), CodecError> {
+        let pkg = Package {
+            terminals: vec!["1".into(), "2".into()],
+            geometry: PackageGeometry {
+                envelope_nm: [1_600_000, 800_000, 450_000],
+                seating_nm: 0,
+                leads: Vec::new(),
+                pin1: "1".into(),
+            },
+            ports: Vec::new(),
+        };
+        let bytes = codec::encode(&pkg)?;
+        let text = core::str::from_utf8(&bytes).ok();
+        assert!(text.is_some_and(|s| !s.contains("ports")));
+        let back: Package = codec::decode(&bytes, usize::MAX)?;
+        assert_eq!(back, pkg);
+        Ok(())
+    }
+
+    #[test]
+    fn mating_port_round_trips_canonically() -> Result<(), CodecError> {
+        let port = MatingPort {
+            name: "ffc_slot".into(),
+            frame: PortFrame {
+                origin_nm: [0, -2_000_000, 1_100_000],
+                mating_axis_ppm: [0, -AXIS_PPM_UNIT, 0],
+                index_axis_ppm: [AXIS_PPM_UNIT, 0, 0],
+            },
+            interface: PortInterface::FfcFpc {
+                pitch_nm: 500_000,
+                positions: 16,
+                contact_side: ContactSide::Bottom,
+                cable_thickness_min_nm: 270_000,
+                cable_thickness_max_nm: 330_000,
+                entry: EntryOrientation::Horizontal,
+            },
+            keying: Keying::Polarized,
+            engagement_nm: 2_200_000,
+            keepout: Some(PortKeepout {
+                aperture_nm: [8_500_000, 2_000_000],
+                corner_radius_nm: 100_000,
+                reach_nm: 5_000_000,
+            }),
+            contacts: vec![PortContact {
+                index: 1,
+                terminal: "1".into(),
+                position_nm: [-3_750_000, -1_000_000, 1_100_000],
+                contact_side: Some(ContactSide::Bottom),
+            }],
+            external: false,
+        };
+        let bytes = codec::encode(&port)?;
+        let back: MatingPort = codec::decode(&bytes, usize::MAX)?;
+        assert_eq!(back, port);
+        Ok(())
     }
 }
