@@ -60,6 +60,41 @@ impl Default for BoardViewState {
     }
 }
 
+/// Canonical snapshot of the project-wide shared library and project metadata
+/// used to detect real shared-library mutations without overwriting unchanged
+/// sibling undo/redo stacks on board switches.
+#[derive(Clone)]
+struct SharedLibraryState {
+    library: sparksmith_core::library::Library,
+    drafts: Arc<sparksmith_core::library::Drafts>,
+    next_definition_id: Id,
+    project_name: String,
+    material_table: u16,
+}
+
+impl SharedLibraryState {
+    fn from_engine(engine: &Engine) -> Self {
+        let project = engine.project();
+        Self {
+            library: project.library.clone(),
+            drafts: Arc::clone(&engine.document().drafts),
+            next_definition_id: project.next_definition_id,
+            project_name: project.name.clone(),
+            material_table: project.material_table,
+        }
+    }
+
+    fn matches(&self, engine: &Engine) -> bool {
+        let project = engine.project();
+        let drafts = &engine.document().drafts;
+        (Arc::ptr_eq(&self.drafts, drafts) || *self.drafts == **drafts)
+            && self.library == project.library
+            && self.next_definition_id == project.next_definition_id
+            && self.project_name == project.name
+            && self.material_table == project.material_table
+    }
+}
+
 /// One board slot held inside [`ProjectWorkspace`].
 pub(crate) struct BoardSlot {
     pub id: String,
@@ -79,6 +114,8 @@ pub(crate) struct BoardSlot {
     pub saved_document: Option<sparksmith_core::Document>,
     /// Last observed content revision of this board's engine.
     pub current_revision: u64,
+    /// Shared library generation this board's engine was last synchronized to.
+    pub library_generation: u64,
     /// Preserved selection and viewport state while parked.
     pub view: BoardViewState,
 }
@@ -181,6 +218,11 @@ pub(crate) struct ProjectWorkspace {
     pub structure_dirty: bool,
     /// Monotonic generation bumped on any workspace structural mutation or board switch.
     pub generation: u64,
+    /// Monotonic generation bumped only when the shared library / drafts /
+    /// project metadata actually changed on the active board.
+    shared_library_generation: u64,
+    /// Canonical snapshot of the latest shared library / drafts state.
+    shared_library: SharedLibraryState,
     /// Optional open board dialog or quick switcher.
     pub dialog: Option<BoardDialog>,
 }
@@ -252,6 +294,7 @@ impl ProjectWorkspace {
                 saved_revision: Some(rev),
                 saved_document: Some(saved_doc),
                 current_revision: rev,
+                library_generation: 0,
                 view: BoardViewState::default(),
             },
         );
@@ -268,6 +311,8 @@ impl ProjectWorkspace {
             extra_entries,
             structure_dirty: false,
             generation: 0,
+            shared_library_generation: 0,
+            shared_library: SharedLibraryState::from_engine(engine),
             dialog: None,
         }
     }
@@ -315,6 +360,7 @@ impl ProjectWorkspace {
                         saved_revision,
                         saved_document,
                         current_revision: rev,
+                        library_generation: 0,
                         view: BoardViewState::default(),
                     },
                 );
@@ -330,6 +376,7 @@ impl ProjectWorkspace {
                         saved_revision,
                         saved_document,
                         current_revision: rev,
+                        library_generation: 0,
                         view: BoardViewState::default(),
                     },
                 );
@@ -342,6 +389,7 @@ impl ProjectWorkspace {
             ));
         };
 
+        let shared_library = SharedLibraryState::from_engine(&engine);
         Ok((
             Self {
                 order,
@@ -356,6 +404,8 @@ impl ProjectWorkspace {
                 extra_entries: multi.extra_entries,
                 structure_dirty: recovered,
                 generation: 0,
+                shared_library_generation: 0,
+                shared_library,
                 dialog: None,
             },
             engine,
@@ -435,8 +485,19 @@ impl ProjectWorkspace {
     pub(crate) fn mark_all_saved(&mut self, active_engine: &Engine) {
         let active_rev = active_engine.content_revision();
         let active_doc = active_engine.document().clone();
+        let single_board = !self.is_multi_board();
+        let prev_project_name = self.shared_library.project_name.clone();
+        let next_project_name = active_engine.project().name.clone();
         for (id, slot) in &mut self.boards {
             if *id == self.active_board {
+                if single_board
+                    && slot.renamed_title.is_none()
+                    && slot.name == prev_project_name
+                    && !next_project_name.is_empty()
+                {
+                    slot.name = next_project_name.clone();
+                    self.shared_library.project_name = next_project_name.clone();
+                }
                 slot.current_revision = active_rev;
                 slot.saved_revision = Some(active_rev);
                 slot.saved_document = Some(active_doc.clone());
@@ -454,31 +515,69 @@ impl ProjectWorkspace {
 
     /// Propagate `first_save` name and identity onto every parked board without
     /// overwriting any board's own display name.
-    pub(crate) fn adopt_first_save(&mut self, given: &FirstSave, _active_engine: &Engine) {
+    pub(crate) fn adopt_first_save(&mut self, given: &FirstSave, active_engine: &Engine) {
+        let single_board = !self.is_multi_board();
+        let prev_project_name = self.shared_library.project_name.clone();
+        let next_project_name = active_engine.project().name.clone();
+        if single_board
+            && let Some(slot) = self.boards.get_mut(&self.active_board)
+            && slot.renamed_title.is_none()
+            && slot.name == prev_project_name
+            && !next_project_name.is_empty()
+        {
+            slot.name = next_project_name;
+        }
         for slot in self.boards.values_mut() {
             if let Some(engine) = slot.engine.as_mut() {
                 engine.adopt_first_save(given);
             }
         }
+        self.shared_library.project_name = active_engine.project().name.clone();
     }
 
     /// Propagate `Area::Component` library/draft mutations (and shared project
     /// name / material table / monotonic `next_definition_id`) from
     /// `active_engine` to every parked sibling board WITHOUT wiping any sibling
-    /// board's per-board undo/redo stack.
+    /// board's per-board undo/redo stack, and WITHOUT rewriting parked boards'
+    /// history when the active board did not change the shared library.
     pub(crate) fn propagate_shared_library(&mut self, active_engine: &Engine) {
         if self.boards.len() <= 1 {
+            self.shared_library = SharedLibraryState::from_engine(active_engine);
             return;
         }
-        let active_project = active_engine.project();
-        let active_drafts = active_engine.drafts();
-        let mut max_def = active_project.next_definition_id;
+        let mut max_def = active_engine.project().next_definition_id;
         for slot in self.boards.values() {
             if let Some(engine) = slot.engine.as_ref() {
                 max_def = max_def.max(engine.project().next_definition_id);
             }
         }
-        for slot in self.boards.values_mut() {
+        let active_changed = !self.shared_library.matches(active_engine)
+            || max_def > self.shared_library.next_definition_id;
+        if active_changed {
+            self.shared_library_generation = self.shared_library_generation.saturating_add(1);
+            let mut next_state = SharedLibraryState::from_engine(active_engine);
+            next_state.next_definition_id = next_state.next_definition_id.max(max_def);
+            self.shared_library = next_state;
+            if let Some(active_slot) = self.boards.get_mut(&self.active_board) {
+                active_slot.library_generation = self.shared_library_generation;
+            }
+        } else {
+            let any_behind = self.boards.iter().any(|(id, slot)| {
+                *id != self.active_board && slot.library_generation < self.shared_library_generation
+            });
+            if !any_behind {
+                return;
+            }
+        }
+
+        let target_gen = self.shared_library_generation;
+        let active_project = active_engine.project();
+        let active_drafts = active_engine.drafts();
+        let mut propagated = false;
+        for (id, slot) in &mut self.boards {
+            if *id == self.active_board || slot.library_generation == target_gen {
+                continue;
+            }
             if let Some(engine) = slot.engine.as_mut() {
                 engine.adopt_shared_library(
                     &active_project.library,
@@ -487,9 +586,13 @@ impl ProjectWorkspace {
                     &active_project.name,
                     active_project.material_table,
                 );
+                slot.library_generation = target_gen;
+                propagated = true;
             }
         }
-        self.generation = self.generation.saturating_add(1);
+        if propagated {
+            self.generation = self.generation.saturating_add(1);
+        }
     }
 
     /// Switch the active board to `target_id`, parking `active_engine` with its
@@ -549,6 +652,7 @@ impl ProjectWorkspace {
         active_engine: &mut Engine,
         outgoing_view: BoardViewState,
     ) -> Result<(String, BoardViewState), String> {
+        self.propagate_shared_library(active_engine);
         let name = validate_board_display_name(raw_name)?;
         let board_id = self.resolve_new_board_id(&name, raw_slug)?;
         let board_guid = self.fabrication_guid_for_new_board(&board_id, &name, active_engine);
@@ -568,6 +672,7 @@ impl ProjectWorkspace {
                 saved_revision: None,
                 saved_document: None,
                 current_revision: rev,
+                library_generation: self.shared_library_generation,
                 view: BoardViewState::default(),
             },
         );
@@ -587,6 +692,7 @@ impl ProjectWorkspace {
         active_engine: &mut Engine,
         outgoing_view: BoardViewState,
     ) -> Result<(String, BoardViewState), String> {
+        self.propagate_shared_library(active_engine);
         let name = validate_board_display_name(raw_name)?;
         let board_id = self.resolve_new_board_id(&name, raw_slug)?;
         let board_guid = self.fabrication_guid_for_new_board(&board_id, &name, active_engine);
@@ -632,6 +738,7 @@ impl ProjectWorkspace {
                 saved_revision: None,
                 saved_document: None,
                 current_revision: rev,
+                library_generation: self.shared_library_generation,
                 view: BoardViewState::default(),
             },
         );
@@ -1493,6 +1600,54 @@ mod tests {
         // Undoing `main`'s board resize keeps the shared library draft intact!
         engine.undo()?;
         assert_eq!(engine.drafts().items.len(), draft_count_before + 1);
+
+        // D3: Switching back to `sensor` after an unchanged-library visit to `main`
+        // preserves `sensor`'s Area::Component undo/redo stack!
+        let _ = ws.switch_to("sensor", &mut engine, BoardViewState::default())?;
+        assert_eq!(engine.drafts().items.len(), draft_count_before + 1);
+        engine.undo()?;
+        assert_eq!(
+            engine.drafts().items.len(),
+            draft_count_before,
+            "undo on originator board must remove the draft after A -> B -> A switch"
+        );
+        ws.propagate_shared_library(&engine);
+        engine.redo()?;
+        assert_eq!(
+            engine.drafts().items.len(),
+            draft_count_before + 1,
+            "redo on originator board must restore the draft"
+        );
+        ws.propagate_shared_library(&engine);
+
+        // D3: A newer sibling library edit on `main` must propagate to `sensor`
+        // and must NOT be silently clobbered if `sensor` subsequently undoes.
+        let _ = ws.switch_to("main", &mut engine, BoardViewState::default())?;
+        let mr = engine.revision();
+        engine.apply(
+            mr,
+            Operation::Library(LibraryCommand::NewDraft {
+                meta: DefinitionMeta {
+                    name: "Main Newer IC".into(),
+                    ..Default::default()
+                },
+                definition: Definition::Component(ComponentDefinition::default()),
+            }),
+        )?;
+        assert_eq!(engine.drafts().items.len(), draft_count_before + 2);
+        ws.propagate_shared_library(&engine);
+
+        let _ = ws.switch_to("sensor", &mut engine, BoardViewState::default())?;
+        assert_eq!(engine.drafts().items.len(), draft_count_before + 2);
+        engine.undo()?;
+        assert!(
+            engine
+                .drafts()
+                .items
+                .iter()
+                .any(|d| d.meta.name == "Main Newer IC"),
+            "undo on sensor must not silently clobber newer sibling library edit on main"
+        );
         Ok(())
     }
 
@@ -1647,7 +1802,7 @@ mod tests {
         assert_eq!(impact.affected_assemblies, vec!["Main System"]);
         assert_eq!(
             impact.affected_mates,
-            vec!["Main System: b_sensor_1 → b_ctrl"]
+            vec!["Main System: mate_1 (b_ctrl:J1:mating ↔ b_sensor_1:J1:mating)"]
         );
         assert_eq!(impact.affected_interconnects, vec!["Main System: b2b_spi"]);
 

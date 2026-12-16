@@ -47,6 +47,9 @@ struct Held {
     admitted: Admitted,
     question: Question,
     preflight: Option<export_review::Preflight>,
+    /// `(opening, board_id)` captured when the request was admitted.
+    opening: u64,
+    board_id: Option<String>,
 }
 
 /// Where the endpoint listens and keeps its token, and whether requests see
@@ -70,8 +73,8 @@ pub(super) struct LiveMcp {
     open: bool,
     /// Why turning on failed, shown in the window.
     failure: Option<String>,
-    /// Revisions assistant edits made, newest last.
-    edits: VecDeque<u64>,
+    /// `(opening, revision)` pairs assistant edits made, newest last.
+    edits: VecDeque<(u64, u64)>,
     place: Place,
     /// The online registry, kept for a session made when listening starts.
     online: Option<std::sync::Arc<dyn sparksmith_automation::session::online::OnlineSource>>,
@@ -137,15 +140,16 @@ impl LiveMcp {
         self.held.take_if(|held| held.request.ticket.is_cancelled());
     }
 
-    /// Another project was opened: a request held for the person's answer
-    /// was about the old one, so it is refused.
+    /// Another project or board was opened: invalidate live document
+    /// observation and refuse any request held for the person's answer.
     pub fn document_opened(&mut self) {
+        self.session.note_live_document_changed();
         if let Some(held) = self.held.take() {
             let refused = sparksmith_automation::gate::refusal(
                 "live.stale_approval",
                 held.admitted.subject(),
-                "Another project was opened in the window. Nothing was done.",
-                "Send the request again for the project open now.",
+                "Another project or board was opened in the window. Nothing was done.",
+                "Send the request again for the project or board open now.",
             );
             let _ = held
                 .request
@@ -282,9 +286,9 @@ impl App {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             let busy = self.live_busy(ctx);
             let policy = live::grant(self.live.mode, folders(self.files.path()));
-            let path = self.files.path().map(std::path::Path::to_path_buf);
+            let host = self.host_file();
             let (window, engine, live_mcp) = self.window_for_live(busy.clone());
-            let verdict = live_mcp.session.lend(engine, path.as_deref(), |s| {
+            let verdict = live_mcp.session.lend_readonly(engine, &host, |s| {
                 live::admit(s, &policy, &window, &request.method, &request.params)
             });
             match verdict {
@@ -296,11 +300,15 @@ impl App {
                     let preflight = admitted.native_export().map(|review| {
                         export_review::Preflight::start(std::sync::Arc::clone(review), ctx)
                     });
+                    let opening = admitted.opening();
+                    let board_id = admitted.board_id().map(str::to_owned);
                     self.live.held = Some(Held {
                         preflight,
                         request,
                         admitted,
                         question,
+                        opening,
+                        board_id,
                     });
                 }
             }
@@ -326,7 +334,7 @@ impl App {
         asked: bool,
     ) {
         let before = self.engine.revision();
-        let host = self.files.host_file();
+        let host = self.host_file();
         if busy.is_none() && crate::engine_worker::is_heavy_live_call(&admitted, &request.params) {
             match self.engine_worker.start_live(
                 ctx.clone(),
@@ -380,9 +388,10 @@ impl App {
     }
 
     pub(super) fn finish_live_edit_toast(&mut self, subject_name: &'static str) {
+        let opening = self.engine.opening();
         let now = self.engine.revision();
         let subject = spoken(subject_name);
-        self.live.edits.push_back(now);
+        self.live.edits.push_back((opening, now));
         while self.live.edits.len() > REMEMBERED {
             self.live.edits.pop_front();
         }
@@ -395,7 +404,11 @@ impl App {
 
     /// Whether an undo now takes back an assistant edit.
     pub(super) fn live_edit(&self) -> bool {
-        self.live.edits.iter().any(|r| self.engine.still_at(*r))
+        let opening = self.engine.opening();
+        self.live
+            .edits
+            .iter()
+            .any(|(o, r)| *o == opening && self.engine.still_at(*r))
     }
 
     /// The Connect AI assistants window and a held request's question.
@@ -546,6 +559,21 @@ impl App {
             return;
         };
         if allow {
+            let active_opening = self.engine.opening();
+            let active_board = self.project_workspace.active_board_id();
+            if held.opening != active_opening || held.board_id.as_deref() != Some(active_board) {
+                let refused = sparksmith_automation::gate::refusal(
+                    "live.stale_approval",
+                    held.admitted.subject(),
+                    "Another project or board was opened in the window. Nothing was done.",
+                    "Send the request again for the project or board open now.",
+                );
+                let _ = held
+                    .request
+                    .reply
+                    .send(sparksmith_automation::gate::failure(&refused));
+                return;
+            }
             let ctx = self.ctx.clone();
             self.run_live(&ctx, held.request, held.admitted, None, true);
         } else {

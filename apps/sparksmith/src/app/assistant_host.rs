@@ -2367,18 +2367,26 @@ impl App {
             });
             return;
         }
-        if self.project_workspace.is_multi_board()
+        let needs_container_io = self.project_workspace.needs_multi_board_io(&self.engine);
+        let refuses_open =
+            self.project_workspace.is_multi_board() && req_entries.contains(&"project.open");
+        let refuses_save = needs_container_io
             && req_entries
                 .iter()
-                .any(|e| matches!(*e, "project.open" | "project.save" | "project.save_as"))
-        {
+                .any(|e| matches!(*e, "project.save" | "project.save_as"));
+        if refuses_open || refuses_save {
             let rev = self.engine.revision();
+            let message = if self.project_workspace.is_multi_board() {
+                "Whole-file assistant open/save is refused while a multi-board project is active; use the desktop File menu instead. Nothing was changed."
+            } else {
+                "Whole-file assistant save is refused because this project holds container metadata (such as a custom board name, assemblies, mechanicals, or extensions) that single-board save cannot preserve; use the desktop File menu instead. Nothing was changed."
+            };
             let _ = request.reply.send(Called {
                 envelope: json!({
                     "ok": false,
                     "error": {
                         "code": "workspace.multiboard_file_op_refused",
-                        "message": "Whole-file assistant open/save is refused while a multi-board project is active; use the desktop File menu instead. Nothing was changed."
+                        "message": message
                     }
                 }),
                 before: rev,
@@ -2433,7 +2441,7 @@ impl App {
             }
         }
         let busy = if allowed { None } else { self.live_busy(ctx) };
-        let host = self.files.host_file();
+        let host = self.host_file();
         let mut unasked: Vec<String> = reach.unasked.clone();
         unasked.extend(self.assistant.allowed_session.iter().cloned());
         let mut asker = ChatAsker {
@@ -4711,6 +4719,174 @@ mod tests {
         );
         assert_eq!(ax2.app.engine.project().name, before_name);
         assert!(v_out_rx.try_recv().is_err());
+        Ok(())
+    }
+
+    /// D1: Both direct assistant chat AND `FromRun::Work` `project.save` /
+    /// `project.save_as` must refuse BEFORE any disk I/O on single-board
+    /// containers that require the full container writer:
+    /// (a) custom board display name ("Controller Rev A"), and
+    /// (b) single-board project with an embedded assembly.
+    #[test]
+    fn d1_refuses_incomplete_hosted_saves_before_disk_io_for_chat_and_workflow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_core::format::{AssemblyManifestEntry, PreservedEntry};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, mpsc};
+
+        let dir = tempfile::tempdir()?;
+        let cases: &[(&str, bool)] = &[
+            ("custom-board-name.sparksmith", false),
+            ("embedded-assembly.sparksmith", true),
+        ];
+
+        for &(filename, with_assembly) in cases {
+            let path = dir.path().join(filename);
+            let mut ax = super::super::ax_harness::Ax::new(super::super::Workspace::Pcb)?;
+            let engine = sparksmith_core::Engine::demo()?;
+            let mut ws = super::super::workspace::ProjectWorkspace::single_from_engine(&engine);
+            if with_assembly {
+                ws.assemblies.push(AssemblyManifestEntry {
+                    id: "sys".into(),
+                    name: "Main System".into(),
+                    path: "assemblies/system.json".into(),
+                });
+                ws.extra_entries.insert(
+                    "assemblies/system.json".into(),
+                    PreservedEntry::Text(Arc::from(
+                        b"{\"format\":\"sparksmith-assembly\"}".as_slice(),
+                    )),
+                );
+            } else {
+                ws.rename_board("main", "Controller Rev A", None)?;
+            }
+            assert!(!ws.is_multi_board(), "{filename} should stay single-board");
+            assert!(
+                ws.needs_multi_board_io(&engine),
+                "{filename} must require full container IO"
+            );
+
+            let multi = ws.to_multi_board_file(&engine);
+            sparksmith_io::write_multi_board_project(&path, &multi)?;
+            let original_bytes = std::fs::read(&path)?;
+
+            let (reopened, identity) = sparksmith_io::open_multi_board_project(&path)?;
+            let dk = ax.app.engine.project().stackup.dk_estimates.0.clone();
+            let (loaded_ws, loaded_engine) =
+                super::super::workspace::ProjectWorkspace::from_multi_board(
+                    reopened, None, false, None, &dk,
+                )?;
+            ax.app.engine = loaded_engine;
+            ax.app.project_workspace = loaded_ws;
+            ax.app
+                .files
+                .adopt(&ax.app.engine, Some(path.clone()), Some(identity), false)?;
+            assert!(
+                !ax.app.project_workspace.is_multi_board(),
+                "{filename}: reopened workspace is single-board"
+            );
+            assert!(
+                ax.app
+                    .project_workspace
+                    .needs_multi_board_io(&ax.app.engine),
+                "{filename}: reopened workspace needs full container IO"
+            );
+            assert!(!ax.app.host_file().container_complete);
+
+            // 1. Direct assistant chat `project.save` and `project.save_as` refuse before disk I/O.
+            let mut file_grant = sparksmith_automation::Grant::default();
+            file_grant
+                .modules
+                .insert("files".into(), sparksmith_core::Class::Ask);
+            let run_ctx = Some(crate::assistant::worker::RunCall {
+                grant: file_grant,
+                turn: None,
+                entry: false,
+                dry_run: false,
+            });
+            for entry_name in ["project.save", "project.save_as"] {
+                let (tx, rx) = mpsc::channel();
+                ax.app.run_or_prepare(
+                    &ax.ctx,
+                    crate::assistant::worker::ToolRequest {
+                        verb: "act".into(),
+                        input: json!({"name": entry_name, "params": {}}),
+                        reply: tx,
+                        run: run_ctx.clone(),
+                    },
+                    true,
+                    1,
+                );
+                let reply = rx.try_recv()?;
+                assert_eq!(
+                    reply.envelope["ok"], false,
+                    "{filename}/{entry_name}: {reply:?}"
+                );
+                assert_eq!(
+                    reply.envelope["error"]["code"], "workspace.multiboard_file_op_refused",
+                    "{filename}/{entry_name}: {reply:?}"
+                );
+                assert_eq!(
+                    std::fs::read(&path)?,
+                    original_bytes,
+                    "{filename}/{entry_name}: file on disk must remain byte-identical"
+                );
+            }
+
+            // 2. `FromRun::Work` calling `project.save` directly on the lent session
+            //    must be refused inside `Session::host_allows` BEFORE any disk I/O!
+            let (run_tx, run_rx) = mpsc::channel();
+            let (ans_tx, _ans_rx) = mpsc::channel();
+            let (control, _worker_ctl) = sparksmith_assist::chat::loop_control();
+            ax.app.assistant.run = Some(crate::assistant::worker::RunJob {
+                rx: run_rx,
+                answers: ans_tx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                control,
+                guided: Arc::new(AtomicBool::new(false)),
+                run: None,
+                result_step: String::new(),
+                waited: None,
+                started_opening: ax.app.engine.opening(),
+                started_undo_len: ax.app.engine.undo_len(),
+            });
+            let (work_reply_tx, work_reply_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let alt_path = dir.path().join(format!("save-as-{filename}"));
+            let alt_path_str = alt_path.display().to_string();
+            run_tx.send(crate::assistant::worker::FromRun::Work(
+                Box::new(move |session| {
+                    let r1 = session.dispatch(json!({"command": "project.save", "params": {}}));
+                    let r2 = session.dispatch(json!({
+                        "command": "project.save",
+                        "params": {"path": alt_path_str}
+                    }));
+                    let _ = work_reply_tx.send((r1, r2));
+                }),
+                done_tx,
+            ))?;
+            ax.app.serve_run(&ax.ctx);
+            done_rx.try_recv()?;
+            let (r1, r2) = work_reply_rx.try_recv()?;
+            assert_eq!(
+                r1["ok"], false,
+                "{filename}: FromRun::Work save must refuse: {r1}"
+            );
+            assert_eq!(
+                r2["ok"], false,
+                "{filename}: FromRun::Work save_as must refuse: {r2}"
+            );
+            assert_eq!(
+                std::fs::read(&path)?,
+                original_bytes,
+                "{filename}: file on disk must remain byte-identical after FromRun::Work"
+            );
+            assert!(
+                !alt_path.exists(),
+                "{filename}: save_as destination must not be created on refusal"
+            );
+            ax.app.assistant.run = None;
+        }
         Ok(())
     }
 }

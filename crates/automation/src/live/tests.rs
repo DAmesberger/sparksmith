@@ -826,3 +826,106 @@ fn slice_b7_live_subscribe_streams_drag_and_feature_changes() -> Fallible {
     let _endpoint = server.join().map_err(|_| "server thread panicked")?;
     Ok(())
 }
+
+/// D2: switching between two boards of the same project at the same local
+/// revision changes `document_id`, rejects stale edits prepared for board A
+/// without touching board B, and rejects admitted/held calls run against B.
+#[test]
+fn d2_board_switch_changes_document_id_and_rejects_stale_edits() -> Fallible {
+    use crate::HostFile;
+    let shared_path = std::path::PathBuf::from("/tmp/multi-board-project.sparksmith");
+    let demo_file = Engine::demo()?.to_file();
+    let mut board_a = Engine::from_file(demo_file.clone())?;
+    let mut board_b = Engine::from_file(demo_file)?;
+    let shared_rev = board_a.revision();
+    assert_eq!(board_b.revision(), shared_rev);
+    assert_ne!(board_a.opening(), board_b.opening());
+    let size_a_before = board_a.project().board_size_mm();
+    let size_b_before = board_b.project().board_size_mm();
+
+    let host_a = HostFile {
+        path: Some(shared_path.clone()),
+        board_id: Some("main".into()),
+        ..HostFile::default()
+    };
+    let host_b = HostFile {
+        path: Some(shared_path),
+        board_id: Some("sensor".into()),
+        ..HostFile::default()
+    };
+
+    let mut session = Session::lending();
+    let shown = crate::view::Fake::idle();
+    let policy = policy();
+
+    // Subscribe on board A.
+    let Verdict::Reply(sub_a) = session.lend_readonly(&mut board_a, &host_a, |s| {
+        admit(s, &policy, &shown, SUBSCRIBE, &json!({}))
+    }) else {
+        return Err("expected subscribe reply on board A".into());
+    };
+    let doc_a = sub_a["result"]["document_id"]
+        .as_str()
+        .ok_or("doc_a")?
+        .to_owned();
+    assert!(doc_a.contains("#main@"), "{doc_a}");
+
+    // Admit an edit on board A at shared_rev, then try running it against board B at shared_rev.
+    let resize = envelope(
+        "board.set_rectangle",
+        json!({"size": [88.0, 52.0]}),
+        Some(shared_rev),
+    );
+    let Verdict::Run(admitted_a) = session.lend_readonly(&mut board_a, &host_a, |s| {
+        admit(s, &policy, &shown, CALL, &resize)
+    }) else {
+        return Err("expected board A resize to be admitted".into());
+    };
+    let mut window = crate::view::Fake::idle();
+    let (run_on_b, _) =
+        session.lend_file(&mut board_b, &host_b, |s| run(s, &admitted_a, &mut window));
+    assert_eq!(code(&run_on_b), "stale_revision", "{run_on_b}");
+
+    // Now switch to board B (still at shared_rev) and submit a resize prepared for A
+    // (without re-reading B first): must be refused as stale!
+    let Verdict::Reply(refused) = session.lend_readonly(&mut board_b, &host_b, |s| {
+        admit(s, &policy, &shown, CALL, &resize)
+    }) else {
+        return Err("expected stale refusal on board B after reading board A".into());
+    };
+    assert_eq!(code(&refused), "stale_revision", "{refused}");
+
+    // Subscribing on board B yields a distinct document_id.
+    let Verdict::Reply(sub_b) = session.lend_readonly(&mut board_b, &host_b, |s| {
+        admit(s, &policy, &shown, SUBSCRIBE, &json!({}))
+    }) else {
+        return Err("expected subscribe reply on board B".into());
+    };
+    let doc_b = sub_b["result"]["document_id"]
+        .as_str()
+        .ok_or("doc_b")?
+        .to_owned();
+    assert!(doc_b.contains("#sensor@"), "{doc_b}");
+    assert_ne!(doc_a, doc_b);
+
+    // Even after subscribing to B, passing A's explicit document_id is refused.
+    let explicit_stale = json!({
+        "entry": "board.set_rectangle",
+        "params": {"size": [88.0, 52.0]},
+        "expected_revision": shared_rev,
+        "expected_document_id": doc_a,
+    });
+    let Verdict::Reply(refused_doc) = session.lend_readonly(&mut board_b, &host_b, |s| {
+        admit(s, &policy, &shown, CALL, &explicit_stale)
+    }) else {
+        return Err("expected explicit document_id mismatch refusal".into());
+    };
+    assert_eq!(code(&refused_doc), "stale_revision", "{refused_doc}");
+
+    // Neither board was mutated and neither undo stack moved.
+    assert_eq!(board_a.project().board_size_mm(), size_a_before);
+    assert_eq!(board_b.project().board_size_mm(), size_b_before);
+    assert_eq!(board_a.undo_len(), 0);
+    assert_eq!(board_b.undo_len(), 0);
+    Ok(())
+}

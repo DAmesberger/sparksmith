@@ -101,6 +101,7 @@ fn host(path: &Path, kept: Option<u64>) -> HostFile {
         unsaved: None,
         kept,
         busy: false,
+        ..HostFile::default()
     }
 }
 

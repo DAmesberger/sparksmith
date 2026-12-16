@@ -128,16 +128,47 @@ fn seconds(secs: u64) -> String {
     format!("at {secs} s after the Unix epoch")
 }
 
-/// Stable document identifier reported by [`SUBSCRIBE`] and [`Endpoint::publish_live`].
+/// Stable document identifier reported by [`SUBSCRIBE`], [`REVISION`], and
+/// [`Endpoint::publish_live`], bound to the active board identity and
+/// [`sparksmith_core::Engine::opening`] so switching between boards at the same
+/// local revision produces distinct identifiers.
 pub fn document_id(session: &Session) -> String {
-    if let Some(path) = session.path() {
-        return path.display().to_string();
+    let base = if let Some(path) = session.path() {
+        path.display().to_string()
+    } else {
+        let name = session.engine().project().name.trim();
+        if !name.is_empty() {
+            format!("project:{name}")
+        } else {
+            "untitled".to_owned()
+        }
+    };
+    let opening = session.engine().opening();
+    match session.board_id() {
+        Some(board) if !board.is_empty() => format!("{base}#{board}@{opening}"),
+        _ => format!("{base}@{opening}"),
     }
-    let name = session.engine().project().name.trim();
-    if !name.is_empty() {
-        return format!("project:{name}");
+}
+
+/// Extract an optional `expected_document_id` / `document_id` field from a
+/// `surface.call` parameter object before deserializing [`Call`] (which denies
+/// unknown fields).
+fn strip_expected_document_id(params: &Value) -> (Option<String>, Value) {
+    let Some(obj) = params.as_object() else {
+        return (None, params.clone());
+    };
+    if !obj.contains_key("expected_document_id") && !obj.contains_key("document_id") {
+        return (None, params.clone());
     }
-    "untitled".into()
+    let expected = obj
+        .get("expected_document_id")
+        .or_else(|| obj.get("document_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut cleaned = obj.clone();
+    cleaned.remove("expected_document_id");
+    cleaned.remove("document_id");
+    (expected, Value::Object(cleaned))
 }
 
 /// What the live channel's requests are, for the control server's
@@ -150,7 +181,10 @@ impl Protocol for LiveProtocol {
         // it: `project.apply_all` of `library.publish` is Ask, a read
         // naming a path is too. An unreadable one is refused at once.
         let typed = (method == CALL)
-            .then(|| serde_json::from_value::<Call>(params.clone()).ok())
+            .then(|| {
+                let (_, cleaned) = strip_expected_document_id(params);
+                serde_json::from_value::<Call>(cleaned).ok()
+            })
             .flatten()
             .and_then(|call| front::read(&call).ok())
             .map(|target| target.request);
@@ -203,13 +237,15 @@ impl Protocol for LiveProtocol {
     }
     fn is_read_only(&self, method: &str, params: &Value) -> bool {
         matches!(method, REVISION | SUBSCRIBE)
-            || (method == CALL
-                && serde_json::from_value::<Call>(params.clone())
+            || (method == CALL && {
+                let (_, cleaned) = strip_expected_document_id(params);
+                serde_json::from_value::<Call>(cleaned)
                     .ok()
                     .and_then(|call| front::read(&call).ok())
                     .is_some_and(|target| {
                         matches!(target.request.effective_class(), Class::Read | Class::Show)
-                    }))
+                    })
+            })
     }
 }
 
@@ -527,6 +563,10 @@ pub struct Admitted {
     subject: &'static str,
     class: Class,
     policy: Grant,
+    /// Engine opening this call was admitted against.
+    opening: u64,
+    /// Active board slug this call was admitted against, if any.
+    board_id: Option<String>,
     /// Held for the person ([`Verdict::Ask`]): the host runs it only after
     /// their Allow.
     asked: bool,
@@ -544,6 +584,14 @@ impl Admitted {
     }
     pub fn class(&self) -> Class {
         self.class
+    }
+    /// Engine opening (`Engine::opening`) this call was admitted against.
+    pub fn opening(&self) -> u64 {
+        self.opening
+    }
+    /// Active board slug this call was admitted against, if any.
+    pub fn board_id(&self) -> Option<&str> {
+        self.board_id.as_deref()
     }
     /// Whether it is a dry run, which keeps nothing.
     pub fn dry_run(&self) -> bool {
@@ -585,17 +633,21 @@ pub fn admit(
     params: &Value,
 ) -> Verdict {
     let engine = session.engine();
+    let current_doc = document_id(session);
     match method {
         REVISION => {
+            session.observe_live_document(&current_doc);
             return Verdict::Reply(json!({"ok": true, "result": {
                 "revision": engine.revision(),
+                "document_id": current_doc,
                 "can_undo": engine.can_undo(),
                 "can_redo": engine.can_redo(),
             }}));
         }
         SUBSCRIBE => {
+            session.observe_live_document(&current_doc);
             return Verdict::Reply(json!({"ok": true, "result": {
-                "document_id": document_id(session),
+                "document_id": current_doc,
                 "revision": engine.revision(),
                 "in_progress": window.busy().is_some(),
             }}));
@@ -609,7 +661,8 @@ pub fn admit(
             }}));
         }
     }
-    let call = match serde_json::from_value::<Call>(params.clone()) {
+    let (expected_doc, cleaned_params) = strip_expected_document_id(params);
+    let call = match serde_json::from_value::<Call>(cleaned_params) {
         Ok(call) => call,
         Err(error) => {
             return Verdict::Reply(refusal(
@@ -625,16 +678,43 @@ pub fn admit(
         Err(error) => return Verdict::Reply(failure(&error)),
     };
     let class = target.request.effective_class();
+    let is_read_only_call = matches!(class, Class::Read | Class::Show) && target.expected.is_none();
     let mut admitted = Admitted {
         subject: target.request.subject(),
         call,
         class,
         policy: policy.clone(),
+        opening: engine.opening(),
+        board_id: session.board_id().map(str::to_owned),
         asked: false,
         native_export: None,
     };
+    if let Some(expected_doc) = &expected_doc
+        && expected_doc != &current_doc
+    {
+        return Verdict::Reply(refusal(
+            "stale_revision",
+            admitted.subject,
+            format!(
+                "The active project or board changed (expected document `{expected_doc}`, active `{current_doc}`). Nothing was changed."
+            ),
+            "Read the active board's revision or subscribe again before sending edits.",
+        ));
+    }
     if let Some(busy) = front::busy(window, admitted.subject, class, admitted.call.dry_run) {
         return Verdict::Reply(failure(&busy));
+    }
+    if is_read_only_call {
+        session.observe_live_document(&current_doc);
+    } else if expected_doc.is_none() && session.live_document_mismatch(&current_doc) {
+        return Verdict::Reply(refusal(
+            "stale_revision",
+            admitted.subject,
+            format!(
+                "The active project or board changed to `{current_doc}` since it was last read. Nothing was changed."
+            ),
+            "Read the active board's revision or subscribe again before sending edits.",
+        ));
     }
     match session.decide(&agent(policy), &admitted.call) {
         Decision::Run => {
@@ -644,6 +724,7 @@ pub fn admit(
             {
                 return Verdict::Reply(failure(&front::from_diagnostic(stale.diagnostic())));
             }
+            session.observe_live_document(&current_doc);
             Verdict::Run(admitted)
         }
         // A dry run keeps nothing, so what would ask a person runs.
@@ -653,6 +734,7 @@ pub fn admit(
             {
                 return Verdict::Reply(failure(&front::from_diagnostic(stale.diagnostic())));
             }
+            session.observe_live_document(&current_doc);
             Verdict::Run(admitted)
         }
         Decision::Ask(question) => {
@@ -673,6 +755,7 @@ pub fn admit(
                 }));
             }
             admitted.asked = true;
+            session.observe_live_document(&current_doc);
             Verdict::Ask(admitted, question)
         }
         Decision::Refuse(refused) => Verdict::Reply(failure(&refused)),
@@ -686,6 +769,22 @@ pub fn admit(
 /// edited while it waited. `window` runs the `view` entries and holds the
 /// busy rule again.
 pub fn run(session: &mut Session, admitted: &Admitted, window: &mut dyn WindowHost) -> Value {
+    if admitted.opening != session.engine().opening()
+        || admitted.board_id.as_deref() != session.board_id()
+    {
+        let code = if admitted.asked {
+            "live.stale_approval"
+        } else {
+            "stale_revision"
+        };
+        return refusal(
+            code,
+            admitted.subject(),
+            "Another project or board became active after this request was admitted. Nothing was changed."
+                .into(),
+            "Read the active board's revision or subscribe again, then send the request for the board open now.",
+        );
+    }
     if admitted
         .native_export()
         .is_some_and(|review| !review.matches(session.engine()))
