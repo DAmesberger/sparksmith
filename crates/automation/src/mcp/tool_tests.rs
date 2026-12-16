@@ -1,6 +1,6 @@
-//! P2 and S3 evidence: the six tools and project handles, through rmcp's own
+//! P2 and S3 evidence: the seven tools and project handles, through rmcp's own
 //! client at `2026-07-28` against the server, as a model would call them.
-use super::tools::{ACT, APPLY, DESCRIBE, FIND, QUERY, SHOW, TOOLS_BUDGET};
+use super::tools::{ACT, APPLY, DESCRIBE, FIND, QUERY, SCRIPT, SHOW, TOOLS_BUDGET};
 use super::*;
 use crate::gate::Mode;
 use rmcp::model::{ClientCapabilities, ClientConfig, ErrorCode};
@@ -110,16 +110,16 @@ fn board_size(size: [f64; 2]) -> Value {
     json!({"op": "board.set_rectangle", "params": {"size": size}})
 }
 
-/// The list is the six verbs in order, each with the annotations of its
+/// The list is the seven verbs in order, each with the annotations of its
 /// class, `apply`'s `op` a plain string, within the design's token budget.
 #[test]
-fn the_tools_are_the_six_verbs() -> Fallible<()> {
+fn the_tools_are_the_seven_verbs() -> Fallible<()> {
     let dir = tempfile::tempdir()?;
     block_on(async move {
         let connection = Connection::open(Mode::AutoAllowEdits, dir.path()).await?;
         let listed = connection.client.list_tools(None).await?.tools;
         let names: Vec<&str> = listed.iter().map(|t| t.name.as_ref()).collect();
-        assert_eq!(names, [FIND, DESCRIBE, QUERY, APPLY, ACT, SHOW]);
+        assert_eq!(names, [FIND, DESCRIBE, QUERY, APPLY, ACT, SHOW, SCRIPT]);
         let hints = |name: &str| {
             listed
                 .iter()
@@ -152,6 +152,11 @@ fn the_tools_are_the_six_verbs() -> Fallible<()> {
             hints(SHOW),
             Some((Some(false), Some(false), None, Some(false)))
         );
+        // Sandboxed workflow script carries Edit annotations (and honors grants).
+        assert_eq!(
+            hints(SCRIPT),
+            Some((Some(false), Some(false), None, Some(false)))
+        );
         for tool in &listed {
             assert!(tool.title.is_some(), "{} has a title", tool.name);
         }
@@ -170,10 +175,10 @@ fn the_tools_are_the_six_verbs() -> Fallible<()> {
             "no operation names listed"
         );
 
-        // The extension design's budget for six verbs: the list is the
+        // The extension design's budget for seven verbs: the list is the
         // verbs and nothing else, whatever the catalog grows to.
         let bytes = wire.len();
-        assert!(bytes <= TOOLS_BUDGET, "the six tools are {bytes} bytes");
+        assert!(bytes <= TOOLS_BUDGET, "the seven tools are {bytes} bytes");
         connection.close().await
     })?
 }

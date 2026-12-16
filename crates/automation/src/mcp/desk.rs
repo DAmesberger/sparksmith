@@ -102,6 +102,10 @@ pub trait Calls {
     fn reaches(&self, _entry: &crate::session::metadata::EntryMeta) -> bool {
         true
     }
+    /// The open turn handle that calls already join, if the host opened one.
+    fn active_turn(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl Calls for Desk {

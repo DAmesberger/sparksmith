@@ -23,6 +23,8 @@ use syn::visit::Visit;
 enum Reason {
     /// The program's own interface assets: fonts, shaders, icons.
     UiAsset,
+    /// The program's own embedded QuickJS-ng Wasm sandbox engine.
+    ScriptRuntime,
 }
 
 /// `(source file, included path suffix, reason)`.
@@ -82,6 +84,12 @@ const ALLOWED: &[(&str, &str, Reason)] = &[
         "apps/sparksmith/src/pcb_renderer/renderer.rs",
         "shaders/pcb.wgsl",
         Reason::UiAsset,
+    ),
+    // Embedded QuickJS-ng Wasm sandbox engine (not library data).
+    (
+        "crates/script/src/lib.rs",
+        "quickjs_sandbox.wasm",
+        Reason::ScriptRuntime,
     ),
 ];
 

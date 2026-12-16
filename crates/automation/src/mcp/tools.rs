@@ -1,7 +1,8 @@
-//! The six tools of `docs/mcp-surface.md` §3.1 and the extension surface's
-//! verbs: `find` and `describe` over the catalog, and `query`, `apply`,
+//! The seven tools of `docs/mcp-surface.md` §3.1 and the extension surface's
+//! verbs: `find` and `describe` over the catalog, `query`, `apply`,
 //! `act` and `show`, one verb per permission class, so each tool's
-//! annotations are exact. The catalog's entries are data behind them
+//! annotations are exact, plus `script` for sandboxed QuickJS dynamic workflows
+//! over those same gated verbs. The catalog's entries are data behind them
 //! ([`super::catalog`]); a verb reaches an entry only through its own kind,
 //! and every call becomes one [`Call`] of the front door that runs on the
 //! desk ([`super::desk`]).
@@ -39,9 +40,9 @@ pub const MAX_NAME: usize = 128;
 /// `find`'s hits by default, and at most.
 pub const FIND_LIMIT: usize = 10;
 pub const MAX_FIND_LIMIT: usize = 50;
-/// The most bytes `tools/list`'s tools may take: six verbs, held near the
-/// extension design's 3.5 KB target.
-pub const TOOLS_BUDGET: usize = 3_584;
+/// The most bytes `tools/list`'s tools may take: seven verbs, held within
+/// 4 KB.
+pub const TOOLS_BUDGET: usize = 4_096;
 
 pub const FIND: &str = "find";
 pub const DESCRIBE: &str = "describe";
@@ -49,6 +50,7 @@ pub const QUERY: &str = "query";
 pub const APPLY: &str = "apply";
 pub const ACT: &str = "act";
 pub const SHOW: &str = "show";
+pub const SCRIPT: &str = "script";
 
 /// The requests that open a project of their own rather than act on one.
 const OPENS: &[&str] = &["project.new", "project.open"];
@@ -154,10 +156,20 @@ pub struct ShowArgs {
     pub params: Map<String, Value>,
 }
 
-/// The six tools, in their fixed order.
+/// The seven tools, in their fixed order.
 pub fn tools() -> Vec<Tool> {
     static TOOLS: OnceLock<Vec<Tool>> = OnceLock::new();
     TOOLS.get_or_init(build).clone()
+}
+
+/// The tools exposed when `allow_script` is true (all seven) or false
+/// (`--no-script`: the six core verbs without `script`).
+pub fn tools_for(allow_script: bool) -> Vec<Tool> {
+    let mut list = tools();
+    if !allow_script {
+        list.retain(|tool| tool.name != SCRIPT);
+    }
+    list
 }
 
 fn build() -> Vec<Tool> {
@@ -204,6 +216,13 @@ fn build() -> Vec<Tool> {
             "Changes what the window shows (view.select, view.open); never the document, no undo step. Needs the window (mcp --live).",
             schema::<ShowArgs>(),
             metadata::annotations(Class::Show, false),
+        ),
+        tool(
+            SCRIPT,
+            "Run JS workflow",
+            "Run JS (api, input): query, apply, act, find, describe, show, log, revision.",
+            schema::<super::script::ScriptArgs>(),
+            metadata::annotations(Class::Edit, false),
         ),
     ]
 }
@@ -340,7 +359,7 @@ pub async fn call(
     if !NAMES.contains(&name) {
         return Err(ErrorData::invalid_params(
             format!(
-                "unknown tool {name}: the tools are find, describe, query, apply, act and show"
+                "unknown tool {name}: the tools are find, describe, query, apply, act, show and script"
             ),
             None,
         ));
@@ -357,8 +376,8 @@ pub async fn call(
     Ok(outcome(&reply))
 }
 
-/// The six verbs' names, in their fixed order.
-pub const NAMES: [&str; 6] = [FIND, DESCRIBE, QUERY, APPLY, ACT, SHOW];
+/// The seven verbs' names, in their fixed order.
+pub const NAMES: [&str; 7] = [FIND, DESCRIBE, QUERY, APPLY, ACT, SHOW, SCRIPT];
 
 /// Runs the verb `name` with `arguments` where `desk` runs calls, and
 /// answers in the transport envelope; `None` for a name that is no verb.
@@ -386,6 +405,10 @@ pub fn dispatch(desk: &mut dyn Calls, name: &str, arguments: Value) -> Option<Va
         },
         SHOW => match parse::<ShowArgs>(name, arguments) {
             Ok(args) => show(desk, &args),
+            Err(failure) => failure,
+        },
+        SCRIPT => match parse::<super::script::ScriptArgs>(name, arguments) {
+            Ok(args) => super::script::run(desk, args),
             Err(failure) => failure,
         },
         _ => return None,

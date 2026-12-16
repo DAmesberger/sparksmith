@@ -1,6 +1,6 @@
 //! The built-in agent on the surface (extension ABI S6): a run's tools are
-//! the six verbs, `find`, `describe`, `query`, `apply`, `act` and `show`,
-//! with the definitions MCP's `tools/list` serves, built by the same
+//! the seven verbs, `find`, `describe`, `query`, `apply`, `act`, `show` and
+//! `script`, with the definitions MCP's `tools/list` serves, built by the same
 //! function ([`tools`]). Every call runs the same verb code MCP runs
 //! (`sparksmith_automation::mcp::tools::dispatch`), here on the run's own
 //! session in process: each becomes one [`Call`] through the front door as
@@ -23,9 +23,9 @@ use sparksmith_automation::mcp::tools as mcp;
 use sparksmith_automation::session::metadata::{self, EntryMeta};
 use sparksmith_automation::{Grant, Principal, Session};
 
-pub use mcp::{ACT, APPLY, DESCRIBE, FIND, NAMES, QUERY, SHOW};
+pub use mcp::{ACT, APPLY, DESCRIBE, FIND, NAMES, QUERY, SCRIPT, SHOW};
 
-/// The six verbs as a run offers them: MCP's `tools/list` tools, name,
+/// The seven verbs as a run offers them: MCP's `tools/list` tools, name,
 /// description and input schema unchanged, in their fixed order (so the
 /// prompt prefix caches).
 pub fn tools() -> Vec<ToolSpec> {
@@ -118,6 +118,10 @@ impl Calls for Agent<'_> {
                 .modules
                 .get(entry.module)
                 .is_some_and(|ceiling| entry.class <= *ceiling)
+    }
+
+    fn active_turn(&self) -> Option<&str> {
+        self.turn
     }
 }
 

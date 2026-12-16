@@ -1,7 +1,7 @@
 //! The MCP server of [MCP surface](../../../docs/mcp-surface.md), on the
 //! official Rust SDK (`rmcp`), at protocol `2026-07-28` only. `sparksmith
 //! mcp` serves it over headless projects and `sparksmith mcp --live` over the
-//! project open in the desktop window; both carry the catalog through six
+//! project open in the desktop window; both carry the catalog through seven
 //! verbs ([`tools`]) into the front door
 //! ([`crate::front::Surface::call`]).
 //!
@@ -17,8 +17,8 @@
 //!   result carries `serverInfo` in its `_meta` too, and a `resultType`.
 //! - **Lists** are fixed per build: deterministic, unpaginated (a cursor is
 //!   refused with `-32602`) and cached `public` for a day. The tools are the
-//!   six verbs of [`tools`] (`find`, `describe`, `query`, `apply`, `act`,
-//!   `show`); the catalog's entries are data behind them ([`catalog`]). The
+//!   seven verbs of [`tools`] (`find`, `describe`, `query`, `apply`, `act`,
+//!   `show`, `script`); the catalog's entries are data behind them ([`catalog`]). The
 //!   prompts are the host's workflows, generated from their data when the
 //!   server starts ([`prompts`]). Help resource reads and template completion use the same gated queries.
 //! - **Errors** use the spec's codes: `-32602` for an unknown tool or bad
@@ -47,6 +47,7 @@ mod help;
 pub mod lenient;
 pub mod prompts;
 pub mod replay;
+pub mod script;
 mod tap;
 pub mod tools;
 pub mod trace;
@@ -149,6 +150,9 @@ pub struct Server {
     instructions: String,
     /// The workflows its prompts are made from.
     workflows: Vec<Loaded>,
+    /// Whether the sandboxed `script` verb is exposed (default `true`;
+    /// `--no-script` sets `false` for 6-verb control runs).
+    allow_script: bool,
 }
 
 impl Server {
@@ -188,6 +192,7 @@ impl Server {
             wire: None,
             desk: Desk::start(session, policy, new_session)?,
             workflows: load::available(&load::host()),
+            allow_script: true,
         })
     }
 
@@ -204,6 +209,7 @@ impl Server {
             wire: None,
             desk: Desk::start_live(client)?,
             workflows: load::available(&load::host()),
+            allow_script: true,
         })
     }
 
@@ -229,6 +235,15 @@ impl Server {
     #[must_use]
     pub fn with_workflows(mut self, workflows: Vec<Loaded>) -> Self {
         self.workflows = workflows;
+        self
+    }
+
+    /// Enable or disable the `script` verb. When `false` (`--no-script`),
+    /// `script` is omitted from `tools/list` and direct calls to `script` are
+    /// refused with `script.disabled`.
+    #[must_use]
+    pub fn with_script(mut self, allow_script: bool) -> Self {
+        self.allow_script = allow_script;
         self
     }
 
@@ -310,7 +325,7 @@ impl Server {
 }
 
 /// The tools, in their fixed order: `find`, `describe`, `query`, `apply`,
-/// `act` and `show`.
+/// `act`, `show` and `script`.
 pub fn tools() -> Vec<Tool> {
     tools::tools()
 }
@@ -366,13 +381,17 @@ impl ServerHandler for Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         one_page(request.as_ref())?;
-        Ok(ListToolsResult::with_all_items(tools())
-            .with_ttl_ms(LIST_TTL_MS)
-            .with_cache_scope(CacheScope::Public))
+        Ok(
+            ListToolsResult::with_all_items(tools::tools_for(self.allow_script))
+                .with_ttl_ms(LIST_TTL_MS)
+                .with_cache_scope(CacheScope::Public),
+        )
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools().into_iter().find(|tool| tool.name == name)
+        tools::tools_for(self.allow_script)
+            .into_iter()
+            .find(|tool| tool.name == name)
     }
 
     async fn call_tool(
@@ -380,6 +399,13 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if !self.allow_script && request.name == tools::SCRIPT {
+            let refused = desk::failure(
+                "script.disabled",
+                "the script tool is disabled on this server (--no-script)".into(),
+            );
+            return Ok(CallToolResponse::from(outcome(&refused)));
+        }
         let mut args = request.arguments;
         if let Some((_, detail)) = &self.bench
             && let Some(fields) = args.as_mut()
@@ -478,6 +504,8 @@ pub fn outcome(reply: &Value) -> CallToolResult {
 
 #[cfg(test)]
 pub(crate) mod scenario;
+#[cfg(test)]
+mod script_tests;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]

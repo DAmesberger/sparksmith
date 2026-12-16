@@ -35,7 +35,7 @@
 //! the wire log's first row names) come out relative to it, so the replay
 //! runs in any copy of that folder's input files.
 use super::desk::Calls;
-use super::tools::{self, ACT, APPLY, DESCRIBE, FIND, QUERY, SHOW};
+use super::tools::{self, ACT, APPLY, DESCRIBE, FIND, QUERY, SCRIPT, SHOW};
 use super::wirelog;
 use crate::front::{self, Call};
 use crate::lines::{self, Line};
@@ -210,7 +210,13 @@ fn mapped(verb: &str, arguments: &Value, live: bool) -> Result<Option<Mapped>, S
     match verb {
         FIND | DESCRIBE | SHOW => return Ok(None),
         QUERY | APPLY | ACT => {}
-        other => return Err(format!("{other} is none of the six tools")),
+        SCRIPT => {
+            return Err(
+                "script calls are dynamic and cannot be converted into a static JSON-lines replay"
+                    .into(),
+            );
+        }
+        other => return Err(format!("{other} is none of the seven tools")),
     }
     let mut keeper = Keeper { kept: None, live };
     let reply = tools::dispatch(&mut keeper, verb, arguments.clone());

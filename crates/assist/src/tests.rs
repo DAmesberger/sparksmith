@@ -1252,3 +1252,142 @@ pub(crate) fn well_under_the_run_limits(keep: &std::path::Path) -> Fallible {
     );
     Ok(())
 }
+
+#[test]
+fn agent_script_verb_works_with_non_send_window_and_enforces_reach_profile() -> Fallible {
+    use sparksmith_automation::front::{Answer, Asker, Error as FrontError, WindowHost};
+    use sparksmith_automation::gate::{Mode, Question};
+    use sparksmith_automation::view::{Context, OpenParams, Workspace};
+    use sparksmith_core::{Engine, ObjectRef};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // Deliberately !Send via Rc<RefCell<...>> to prove std::thread::scope keeps
+    // WindowHost and Asker on the caller thread with zero unsafe.
+    struct NonSendWindow {
+        opened: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl WindowHost for NonSendWindow {
+        fn busy(&self) -> Option<String> {
+            None
+        }
+        fn context(&self, engine: &Engine) -> Context {
+            Context {
+                revision: engine.revision(),
+                workspace: Workspace::Pcb,
+                view: None,
+                sheet: None,
+                selection: Vec::new(),
+            }
+        }
+        fn select(
+            &mut self,
+            _engine: &Engine,
+            _objects: &[ObjectRef],
+        ) -> std::result::Result<(), Box<FrontError>> {
+            Ok(())
+        }
+        fn open(
+            &mut self,
+            engine: &Engine,
+            params: &OpenParams,
+        ) -> std::result::Result<Context, Box<FrontError>> {
+            self.opened
+                .borrow_mut()
+                .push(format!("{:?}", params.workspace));
+            Ok(self.context(engine))
+        }
+    }
+
+    struct NonSendAsker {
+        asked: Rc<RefCell<usize>>,
+    }
+
+    impl Asker for NonSendAsker {
+        fn ask(&mut self, _question: &Question) -> Answer {
+            *self.asked.borrow_mut() += 1;
+            Answer::Deny
+        }
+    }
+
+    // 1. Multi-step query + apply + show inside Agent::verb("script", ...) with !Send hosts.
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let asked = Rc::new(RefCell::new(0usize));
+    let mut window = NonSendWindow {
+        opened: Rc::clone(&opened),
+    };
+    let mut asker = NonSendAsker {
+        asked: Rc::clone(&asked),
+    };
+    let mut session = Session::default();
+    let grant = sparksmith_automation::Grant::new(Mode::AutoAllowEdits, []);
+    let mut agent = Agent {
+        session: &mut session,
+        grant: &grant,
+        turn: None,
+        window: Some(&mut window),
+        asker: &mut asker,
+    };
+    let reply = agent.verb(
+        verbs::SCRIPT,
+        json!({
+            "code": r#"
+                const before = api.query("project.inspect", { at: "/project/board_size" });
+                const applied = api.apply([{ op: "board.set_rectangle", params: { size: [62, 41] } }]);
+                const shown = api.show("view.open", { workspace: "pcb" });
+                api.log("ok", before.revision, "->", applied.revision);
+                return { rev: applied.revision, ws: shown.workspace };
+            "#
+        }),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["value"]["ws"], "pcb");
+    assert_eq!(reply["result"]["calls"], 3);
+    assert_eq!(opened.borrow().len(), 1);
+
+    // 2. ReachProfile (datasheet-part) restricts api.* calls inside Agent::verb("script", ...).
+    let reach = reach()?;
+    let reach_grant = reach.grant();
+    let dir = tempfile::tempdir()?;
+    let save_path = dir.path().join("denied.sparksmith").display().to_string();
+    let mut restricted = Agent {
+        session: &mut session,
+        grant: &reach_grant,
+        turn: None,
+        window: None,
+        asker: &mut sparksmith_automation::front::NoOne,
+    };
+    let refused = restricted.verb(
+        verbs::SCRIPT,
+        json!({
+            "input": {"path": save_path},
+            "code": r#"return api.act("project.save", { path: input.path });"#
+        }),
+    );
+    assert_eq!(refused["ok"], false, "{refused}");
+    let code = refused["error"]["code"].as_str().unwrap_or_default();
+    assert!(
+        code.starts_with("gate."),
+        "expected gate.* refusal under datasheet ReachProfile, got {refused}"
+    );
+    assert!(!dir.path().join("denied.sparksmith").exists());
+
+    // api.find inside script also honors Agent::reaches (no files/settings entries).
+    let found = restricted.verb(
+        verbs::SCRIPT,
+        json!({
+            "read_only": true,
+            "code": r#"return api.find("project.save", { limit: 10 });"#
+        }),
+    );
+    assert_eq!(found["ok"], true, "{found}");
+    let hits = found["result"]["value"]["hits"]
+        .as_array()
+        .ok_or("hits array")?;
+    assert!(
+        hits.iter().all(|h| h["name"] != "project.save"),
+        "project.save must not be reachable in datasheet ReachProfile: {hits:?}"
+    );
+    Ok(())
+}
