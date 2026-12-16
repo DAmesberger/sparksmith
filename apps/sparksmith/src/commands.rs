@@ -44,6 +44,8 @@ pub enum Context {
     /// The Layout view while the board shape sketch is open.
     BoardShape,
     Pcb3d,
+    /// Multi-PCB 3D Assembly Workspace.
+    Assembly,
     /// A focused list (Dimensions, Issues, the parts table): its keys
     /// replace the workspace's while it has the keyboard.
     List,
@@ -53,7 +55,7 @@ pub enum Context {
 
 impl Context {
     /// Every context, in sheet order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Global,
         Self::Component,
         Self::Symbol,
@@ -67,6 +69,7 @@ impl Context {
         Self::PcbTune,
         Self::BoardShape,
         Self::Pcb3d,
+        Self::Assembly,
         Self::List,
         Self::Help,
     ];
@@ -86,6 +89,7 @@ impl Context {
             Self::PcbTune => "PCB › Tune tool",
             Self::BoardShape => "PCB › Board shape",
             Self::Pcb3d => "PCB › 3D",
+            Self::Assembly => "Assembly › 3D",
             Self::List => "Lists",
             Self::Help => "Help",
         }
@@ -94,9 +98,12 @@ impl Context {
     pub fn parent(self) -> Option<Self> {
         match self {
             Self::Global => None,
-            Self::Component | Self::Schematic | Self::Pcb | Self::List | Self::Help => {
-                Some(Self::Global)
-            }
+            Self::Component
+            | Self::Schematic
+            | Self::Pcb
+            | Self::Assembly
+            | Self::List
+            | Self::Help => Some(Self::Global),
             Self::Symbol | Self::Footprint => Some(Self::Component),
             Self::SchematicWire => Some(Self::Schematic),
             Self::PcbLayout | Self::Pcb3d => Some(Self::Pcb),
@@ -575,6 +582,12 @@ pub enum AppCommand {
     /// Turn following the net on or off in PCB 3D: the selected net solid,
     /// everything else see-through.
     ToggleFollowNet,
+    /// Cycle the linked `.sc` enclosure 3D overlay (`Hidden → X-Ray → Solid`) in PCB 3D.
+    CycleEnclosureMode,
+    /// Toggle interactive 3D Measure / Dimension mode in Assembly 3D (`D` / `Shift+D`).
+    AssemblyMeasure,
+    /// Cycle the linked `.sc` enclosure 3D overlay (`Hidden → X-Ray → Solid`) in Assembly 3D.
+    AssemblyEnclosureMode,
     /// Arm or disarm the unified Spatial Spot Tool (`Shift+C`) for ephemeral
     /// AI chat snapshots or persistent Hub Team Review Notes.
     ToggleSpotTool,
@@ -762,9 +775,13 @@ impl Command {
                 A::AiMode => "guide/ai-setup",
                 A::ReportIssue => "panel/help",
                 A::Workspace(workspace) => workspace_page(workspace),
-                A::View3d(_) | A::ToggleFollowNet | A::ToggleRealistic | A::TogglePcb3d => {
-                    "panel/model-3d"
-                }
+                A::View3d(_)
+                | A::ToggleFollowNet
+                | A::CycleEnclosureMode
+                | A::AssemblyMeasure
+                | A::AssemblyEnclosureMode
+                | A::ToggleRealistic
+                | A::TogglePcb3d => "panel/model-3d",
                 A::ToggleParts | A::ToggleFloorplanColorMode => "panel/layout",
                 A::Cut => "panel/schematic",
                 A::Copy => "entry/schematic.copy",
@@ -815,7 +832,7 @@ impl Command {
             Action::Key => match self.context {
                 Context::Component | Context::Symbol | Context::Footprint => "panel/component",
                 Context::Schematic | Context::SchematicWire => "panel/schematic",
-                Context::Pcb3d => "panel/model-3d",
+                Context::Pcb3d | Context::Assembly => "panel/model-3d",
                 Context::Pcb
                 | Context::PcbLayout
                 | Context::PcbRoute
@@ -949,6 +966,7 @@ impl Registry {
         .with_keys(Context::PcbFill, FILL_KEYS)
         .with_keys(Context::PcbTune, crate::pcb_editor::TUNE_KEYS)
         .with_gestures(Context::Pcb3d, crate::navigation::NAVIGATION_3D)
+        .with_gestures(Context::Assembly, crate::navigation::NAVIGATION_3D)
         .with_keys(Context::List, crate::kit::list::LIST_KEYS)
     }
 
@@ -2105,6 +2123,47 @@ fn defaults() -> Vec<Command> {
         .chord(Chord::key(K::N).with_shift())
         .icon("trace")
         .keywords("transparent translucent x-ray ghost fade dim isolate net track via layers"),
+    );
+    v.push(
+        Command::new(
+            "pcb.enclosure-mode",
+            "Cycle linked enclosure (Hidden / X-Ray / Solid)",
+            C::Pcb3d,
+            Action::App(A::CycleEnclosureMode),
+        )
+        .icon("plane")
+        .keywords("enclosure mechanical shell solidcraft x-ray solid hidden housing overlay 3d"),
+    );
+    v.push(
+        Command::new(
+            "asm.measure",
+            "Measure / Dimension (Assembly 3D)",
+            C::Assembly,
+            Action::App(A::AssemblyMeasure),
+        )
+        .chord(Chord::key(K::D))
+        .also(&[Chord::key(K::D).with_shift()])
+        .icon("dimension")
+        .keywords("measure distance clearance triad delta x y z mate face enclosure 3d assembly"),
+    );
+    v.push(
+        key(
+            "asm.measure-cancel",
+            "Cancel measurement",
+            C::Assembly,
+            Chord::key(K::Escape),
+        )
+        .keywords("measure dimension clear abort esc assembly"),
+    );
+    v.push(
+        Command::new(
+            "asm.enclosure-mode",
+            "Cycle enclosure display (Hidden / X-Ray / Solid)",
+            C::Assembly,
+            Action::App(A::AssemblyEnclosureMode),
+        )
+        .icon("plane")
+        .keywords("enclosure mechanical shell solidcraft x-ray solid hidden housing assembly 3d"),
     );
     v.push(
         Command::new(

@@ -205,6 +205,77 @@
     ]
   },
   {
+    "id": "command/asm.enclosure-mode",
+    "title": "Cycle enclosure display (Hidden / X-Ray / Solid)",
+    "summary": "Assembly › 3D: Cycle enclosure display (Hidden / X-Ray / Solid).",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": null,
+      "reaches": "panel/model-3d"
+    },
+    "keywords": [
+      "enclosure",
+      "mechanical",
+      "shell",
+      "solidcraft",
+      "x-ray",
+      "solid",
+      "hidden",
+      "housing",
+      "assembly",
+      "3d"
+    ]
+  },
+  {
+    "id": "command/asm.measure",
+    "title": "Measure / Dimension (Assembly 3D)",
+    "summary": "Assembly › 3D: Measure / Dimension (Assembly 3D).",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "D, Shift+D",
+      "reaches": "panel/model-3d"
+    },
+    "keywords": [
+      "measure",
+      "distance",
+      "clearance",
+      "triad",
+      "delta",
+      "x",
+      "y",
+      "z",
+      "mate",
+      "face",
+      "enclosure",
+      "3d",
+      "assembly"
+    ]
+  },
+  {
+    "id": "command/asm.measure-cancel",
+    "title": "Cancel measurement",
+    "summary": "Assembly › 3D: Cancel measurement.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Escape",
+      "reaches": "panel/model-3d"
+    },
+    "keywords": [
+      "measure",
+      "dimension",
+      "clear",
+      "abort",
+      "esc",
+      "assembly"
+    ]
+  },
+  {
     "id": "command/assistant.toggle",
     "title": "Show or hide the Assistant",
     "summary": "Show or hide the Assistant from any workspace.",
@@ -1039,6 +1110,162 @@
       "context": "Component › Footprint",
       "default_key": "Space",
       "reaches": "panel/component"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.0",
+    "title": "Orbit (trackpad)",
+    "summary": "Assembly › 3D: Orbit (trackpad).",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Shift + two fingers",
+      "reaches": "panel/model-3d"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.1",
+    "title": "Pan (trackpad)",
+    "summary": "Assembly › 3D: Pan (trackpad).",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Two fingers",
+      "reaches": "panel/model-3d"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.10",
+    "title": "Look from that side",
+    "summary": "Assembly › 3D: Look from that side.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Click a cube face or corner",
+      "reaches": "panel/model-3d"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.11",
+    "title": "Turn the view 15° (with Shift: 90°)",
+    "summary": "Assembly › 3D: Turn the view 15° (with Shift: 90°).",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Arrow keys",
+      "reaches": "panel/model-3d"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.12",
+    "title": "Fit the board",
+    "summary": "Assembly › 3D: Fit the board.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Middle double-click",
+      "reaches": "panel/model-3d"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.2",
+    "title": "Zoom toward the pointer (trackpad)",
+    "summary": "Assembly › 3D: Zoom toward the pointer (trackpad).",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Pinch",
+      "reaches": "panel/model-3d"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.3",
+    "title": "Orbit (mouse)",
+    "summary": "Assembly › 3D: Orbit (mouse).",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Right-drag",
+      "reaches": "panel/model-3d"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.4",
+    "title": "Orbit (mouse)",
+    "summary": "Assembly › 3D: Orbit (mouse).",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Shift + middle-drag",
+      "reaches": "panel/model-3d"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.5",
+    "title": "Pan (mouse)",
+    "summary": "Assembly › 3D: Pan (mouse).",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Middle-drag",
+      "reaches": "panel/model-3d"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.6",
+    "title": "Zoom toward the pointer (mouse)",
+    "summary": "Assembly › 3D: Zoom toward the pointer (mouse).",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Wheel",
+      "reaches": "panel/model-3d"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.7",
+    "title": "Orbit",
+    "summary": "Assembly › 3D: Orbit.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Cmd/Ctrl + drag on empty space",
+      "reaches": "panel/model-3d"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.8",
+    "title": "Pan",
+    "summary": "Assembly › 3D: Pan.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Space + drag",
+      "reaches": "panel/model-3d"
+    }
+  },
+  {
+    "id": "command/gesture.assembly.9",
+    "title": "Orbit",
+    "summary": "Assembly › 3D: Orbit.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "Assembly › 3D",
+      "default_key": "Drag the cube",
+      "reaches": "panel/model-3d"
     }
   },
   {
@@ -1894,6 +2121,30 @@
       "distribute",
       "space",
       "evenly"
+    ]
+  },
+  {
+    "id": "command/pcb.enclosure-mode",
+    "title": "Cycle linked enclosure (Hidden / X-Ray / Solid)",
+    "summary": "PCB › 3D: Cycle linked enclosure (Hidden / X-Ray / Solid).",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB › 3D",
+      "default_key": null,
+      "reaches": "panel/model-3d"
+    },
+    "keywords": [
+      "enclosure",
+      "mechanical",
+      "shell",
+      "solidcraft",
+      "x-ray",
+      "solid",
+      "hidden",
+      "housing",
+      "overlay",
+      "3d"
     ]
   },
   {

@@ -171,6 +171,26 @@ pub fn is_coaxial_seated(a: &PortInterface, b: &PortInterface) -> bool {
     )
 }
 
+/// Canonical `PortInterface::Custom` family for synthetic planar face frames
+/// (`PortRef::FaceFrame`).
+pub const FACE_FRAME_PORT_FAMILY: &str = "face_frame";
+
+/// Canonical `PortInterface::Custom` family for SolidCraft `NamedOrigin`
+/// mechanical datums (`PortRef::Mechanical`).
+pub const MECHANICAL_DATUM_PORT_FAMILY: &str = "mechanical_datum";
+
+fn is_planar_datum_port(iface: &PortInterface) -> bool {
+    matches!(
+        iface,
+        PortInterface::Custom {
+            family,
+            gender: PortGender::Neutral,
+            ..
+        } if family.eq_ignore_ascii_case(FACE_FRAME_PORT_FAMILY)
+            || family.eq_ignore_ascii_case(MECHANICAL_DATUM_PORT_FAMILY)
+    )
+}
+
 /// Compute the seated axial offset (mm) along port A's `+mating_axis` for two
 /// directly mated ports, excluding any user `mate.offset_nm`.
 pub fn seated_axial_offset_mm(
@@ -179,6 +199,9 @@ pub fn seated_axial_offset_mm(
     b: &PortInterface,
     engagement_b_mm: f64,
 ) -> f64 {
+    if is_planar_datum_port(a) || is_planar_datum_port(b) {
+        return 0.0;
+    }
     match (a, b) {
         (PortInterface::ThreadedFastener { .. }, PortInterface::ClearanceHole { .. })
         | (PortInterface::ClearanceHole { .. }, PortInterface::ThreadedFastener { .. })
@@ -307,6 +330,13 @@ fn check_interface_compatibility(
                 ),
             );
         }
+        return report;
+    }
+
+    if matches!(mode, CompatibilityMode::MechanicalMate { .. })
+        && (is_planar_datum_port(if_a) || is_planar_datum_port(if_b))
+    {
+        check_clocking(name_a, keying_a, name_b, keying_b, mode, &mut report);
         return report;
     }
 

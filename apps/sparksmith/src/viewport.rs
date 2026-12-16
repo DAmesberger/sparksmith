@@ -968,9 +968,19 @@ impl Viewport {
     /// The selection: cached flat blocks of the highlighted items in the
     /// selection colour. Model geometry and its key stay as they are.
     fn publish_highlight(&mut self) {
-        let selected = crate::palette::board().selected;
-        let rgba = [selected.r(), selected.g(), selected.b(), HIGHLIGHT_ALPHA];
-        let strong = [selected.r(), selected.g(), selected.b(), SELECTED_ALPHA];
+        // When Follow-the-Net X-Ray is active, tint ALL focused net bodies
+        // (PCB tracks, pads, vias, fills, AND FFC conductors) in crisp
+        // high-contrast luminous electric-cyan so thin copper traces on both
+        // PCBs pop just as clearly as the FFC conductor.
+        let (rgba, strong) = if self.following() {
+            ([0, 232, 255, 215], [96, 248, 255, 245])
+        } else {
+            let selected = crate::palette::board().selected;
+            (
+                [selected.r(), selected.g(), selected.b(), HIGHLIGHT_ALPHA],
+                [selected.r(), selected.g(), selected.b(), SELECTED_ALPHA],
+            )
+        };
         // Solidcraft's pre-highlight: the face lifted, its outline in the
         // hover edge colour ([`surface`]).
         let t = theme::Tokens::get();
@@ -981,15 +991,7 @@ impl Viewport {
         let edge = [edge.r(), edge.g(), edge.b(), 255];
         let mut scene =
             GpuScene::with_palette(Palette::with_stable(vec![rgba, strong, face, edge]));
-        // Following the net, its bodies show in their own copper look, the
-        // only solid ones in the faded board: a tint over them (any colour,
-        // at any opacity the highlight layer draws) turned the copper grey
-        // or selection blue. Only the selected object keeps its tint.
-        let tinted = if self.following() {
-            &self.selected
-        } else {
-            &self.highlighted
-        };
+        let tinted = &self.highlighted;
         if let Some(model) = &self.model {
             let tinted: std::collections::HashSet<u64> = tinted.iter().copied().collect();
             scene.blocks = model

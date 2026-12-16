@@ -37,6 +37,32 @@ pub struct SurfaceHit {
     pub point: [f64; 3],
     /// The face's normal there (unit).
     pub normal: [f64; 3],
+    /// Whether this body belongs to the translucent pass (`geometry >= opaque_pick_count`),
+    /// such as a Mechanical X-Ray enclosure shell or dimmed board.
+    pub translucent: bool,
+}
+
+/// Choose the active [`SurfaceHit`] from a nearest-first raycast hit list under
+/// the unified X-Ray picking priority rule:
+/// - In `Solid` mode (all hits opaque), the nearest hit always wins.
+/// - In `XRay` mode, an opaque body behind a front-facing translucent shell wins
+///   *unless* (a) no opaque body lies behind the ray, (b) `alt_held` is true
+///   (force-pick front enclosure wall), or (c) `prefer_front_translucent` returns
+///   true for the nearest translucent hit (e.g. PCB 3D Dimension tool when Pick #1
+///   is already a part and the pointer hovers a traceable enclosure wall).
+pub fn resolve_xray_surface_hit(
+    hits: &[SurfaceHit],
+    alt_held: bool,
+    prefer_front_translucent: impl Fn(&SurfaceHit) -> bool,
+) -> Option<SurfaceHit> {
+    let first = hits.first().copied()?;
+    if !first.translucent || alt_held || prefer_front_translucent(&first) {
+        return Some(first);
+    }
+    hits.iter()
+        .find(|h| !h.translucent)
+        .copied()
+        .or(Some(first))
 }
 
 /// A pickable edge near the pointer ([`Viewport::edges_near`]).
@@ -90,33 +116,81 @@ impl Viewport {
         Some(self.model_ray(origin, direction))
     }
 
-    /// The shown body surface under `pos` (screen points), on shown layers.
-    pub fn surface_hit(&self, pos: egui::Pos2) -> Option<SurfaceHit> {
-        let model = self.model.as_ref()?;
-        let (origin, direction) = self.ray_at(pos)?;
-        let (d, index, triangle) = model
+    /// Every shown body surface along the pointer ray through `pos` (screen
+    /// points), on shown layers, ordered nearest-first. Each hit records
+    /// `translucent = index >= model.opaque_pick_count`.
+    pub fn surface_hits(&self, pos: egui::Pos2) -> Vec<SurfaceHit> {
+        let Some(model) = self.model.as_ref() else {
+            return Vec::new();
+        };
+        let Some((origin, direction)) = self.ray_at(pos) else {
+            return Vec::new();
+        };
+        let mut hits: Vec<(f64, SurfaceHit)> = model
             .geometry
             .iter()
             .enumerate()
             .filter(|(_, g)| self.layers.shows(g))
             .filter(|(_, g)| super::box_hit(g, origin, direction))
-            .filter_map(|(i, g)| g.raycast(origin, direction).map(|(d, t)| (d, i, t)))
-            .min_by(|a, b| a.0.total_cmp(&b.0))?;
-        let g = model.geometry.get(index)?;
-        let face = *g.mesh.tri_face.get(triangle)? as usize;
-        let corners = g.mesh.tri(g.mesh.triangles.get(triangle)?)?;
-        let n = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
-        let n = g.place.as_ref().map_or(n, |p| p.vector(n));
-        let n = n.normalized()?;
-        let point = origin + direction * d;
-        Some(SurfaceHit {
-            geometry: index,
-            item: g.item,
-            kind: g.kind,
-            face,
-            point: arr(point),
-            normal: arr(n),
-        })
+            .filter_map(|(index, g)| {
+                let (d, triangle) = g.raycast(origin, direction)?;
+                let face = *g.mesh.tri_face.get(triangle)? as usize;
+                let corners = g.mesh.tri(g.mesh.triangles.get(triangle)?)?;
+                let n = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+                let n = g.place.as_ref().map_or(n, |p| p.vector(n));
+                let n = n.normalized()?;
+                let point = origin + direction * d;
+                Some((
+                    d,
+                    SurfaceHit {
+                        geometry: index,
+                        item: g.item,
+                        kind: g.kind,
+                        face,
+                        point: arr(point),
+                        normal: arr(n),
+                        translucent: index >= model.opaque_pick_count,
+                    },
+                ))
+            })
+            .collect();
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        hits.into_iter().map(|(_, hit)| hit).collect()
+    }
+
+    /// The nearest shown body surface under `pos` (screen points), on shown layers.
+    #[cfg(test)]
+    pub fn surface_hit(&self, pos: egui::Pos2) -> Option<SurfaceHit> {
+        self.surface_hits(pos).into_iter().next()
+    }
+
+    /// World-space triangles belonging to `hit.face` on `hit.geometry` (bounded
+    /// to `max_triangles`), used by Assembly 3D Measure for exact witness-pair
+    /// minimum distance.
+    pub fn face_triangles(&self, hit: &SurfaceHit, max_triangles: usize) -> Vec<[[f64; 3]; 3]> {
+        let Some(g) = self
+            .model
+            .as_ref()
+            .and_then(|m| m.geometry.get(hit.geometry))
+        else {
+            return Vec::new();
+        };
+        let Ok(face_u32) = u32::try_from(hit.face) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (tri, f) in g.mesh.triangles.iter().zip(&g.mesh.tri_face) {
+            if *f != face_u32 {
+                continue;
+            }
+            if let Some(c) = g.mesh.tri(tri) {
+                out.push(c.map(|p| arr(placed(g, p))));
+                if out.len() >= max_triangles {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// A board point on screen, from the last draw.
@@ -227,8 +301,8 @@ impl Viewport {
         };
         let depth = (Vec3::new(p[0], p[1], p[2]) - origin).dot(direction);
         let slack = self.mm_per_point(p).unwrap_or(0.0).max(1e-3);
-        !model
-            .geometry
+        let opaque_end = model.opaque_pick_count.min(model.geometry.len());
+        !model.geometry[..opaque_end]
             .iter()
             .filter(|g| self.layers.shows(g))
             .filter(|g| super::box_hit(g, origin, direction))
@@ -363,4 +437,59 @@ fn segment_distance(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
         0.0
     };
     p.distance(a + d * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(geometry: usize, item: u64, translucent: bool) -> SurfaceHit {
+        SurfaceHit {
+            geometry,
+            item: Some(item),
+            kind: BodyKind::ModelBody,
+            face: 0,
+            point: [0.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            translucent,
+        }
+    }
+
+    #[test]
+    fn resolve_xray_surface_hit_implements_unified_priority_rules() {
+        let front_shell = hit(5, 500, true);
+        let pcb_part = hit(1, 10, false);
+        let back_shell = hit(6, 501, true);
+
+        // 1. Solid mode (all opaque): nearest hit wins.
+        let solid_front = hit(5, 500, false);
+        assert_eq!(
+            resolve_xray_surface_hit(&[solid_front, pcb_part], false, |_| false),
+            Some(solid_front)
+        );
+
+        // 2. X-Ray default: opaque PCB behind front translucent shell wins.
+        assert_eq!(
+            resolve_xray_surface_hit(&[front_shell, pcb_part, back_shell], false, |_| false),
+            Some(pcb_part)
+        );
+
+        // 3. X-Ray with Alt held: force-pick front translucent enclosure wall.
+        assert_eq!(
+            resolve_xray_surface_hit(&[front_shell, pcb_part], true, |_| false),
+            Some(front_shell)
+        );
+
+        // 4. X-Ray with no opaque body behind: translucent enclosure wall picks directly.
+        assert_eq!(
+            resolve_xray_surface_hit(&[front_shell, back_shell], false, |_| false),
+            Some(front_shell)
+        );
+
+        // 5. X-Ray when Dimension Pick #1 is a part and front hit is a traceable wall: picks wall.
+        assert_eq!(
+            resolve_xray_surface_hit(&[front_shell, pcb_part], false, |h| h.item == Some(500)),
+            Some(front_shell)
+        );
+    }
 }

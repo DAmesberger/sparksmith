@@ -110,7 +110,7 @@ impl Harness {
     fn until_shown(&mut self) -> Fallible {
         for _ in 0..24_000 {
             self.frame(vec![]);
-            let key = crate::scene::ModelKey::Project(Arc::clone(self.app.engine.project_arc()));
+            let key = crate::scene::ModelKey::project(Arc::clone(self.app.engine.project_arc()));
             if let crate::scene::Status::Failed(e) = self.app.scene.status() {
                 return Err(e.clone().into());
             }

@@ -273,6 +273,12 @@ impl LayerView {
     }
 }
 
+/// Interactive 3D linked `.sc` enclosure controls embedded inside the 3D Layers
+/// popover (`Hidden | X-Ray | Solid`), shown when the board has linked designs.
+pub struct EnclosurePopoverControls<'a> {
+    pub mode: &'a mut crate::model_scene::MechanicalDisplayMode,
+}
+
 /// Interactive 3D PDN heatmap controls embedded inside the 3D Layers popover.
 pub struct PdnPopoverControls<'a> {
     pub mode: &'a mut crate::pdn_heatmap::PdnOverlayMode,
@@ -309,6 +315,7 @@ pub fn button(
     follow: &mut bool,
     follow_label: &str,
     explode: &mut f32,
+    mut enclosure: Option<EnclosurePopoverControls<'_>>,
     mut pdn: Option<PdnPopoverControls<'_>>,
     mut studio: Option<StudioPopoverControls<'_>>,
     canvas: egui::Rect,
@@ -318,10 +325,13 @@ pub fn button(
     let any_plan = plan_overlays
         .as_ref()
         .is_some_and(|m| m.values().any(|&shown| shown));
+    let enclosure_active = enclosure
+        .as_ref()
+        .is_some_and(|e| *e.mode != crate::model_scene::MechanicalDisplayMode::Hidden);
     let pdn_active = pdn
         .as_ref()
         .is_some_and(|p| *p.mode != crate::pdn_heatmap::PdnOverlayMode::Off);
-    if view.hides_any() || *follow || any_plan || pdn_active || *explode > 0.0 {
+    if view.hides_any() || *follow || any_plan || enclosure_active || pdn_active || *explode > 0.0 {
         ui.painter().rect_stroke(
             response.rect,
             t.radius_sm,
@@ -358,6 +368,9 @@ pub fn button(
                         ui.set_width(inner_w);
                         ui.set_max_width(inner_w);
                         changed = popover_with_plan(ui, view, stack, interface, plan_overlays);
+                        if let Some(enc) = enclosure.as_mut() {
+                            enclosure_row(ui, enc);
+                        }
                         explode_row(ui, explode);
                         follow_row(ui, follow, follow_label);
                         if let Some(studio_controls) = studio.as_mut() {
@@ -404,6 +417,33 @@ fn popover_place(canvas: egui::Rect) -> (egui::Rect, f32) {
     let padding = 4.0 * t.space_8;
     let height = (bottom - canvas.top() - margin - padding).max(t.control_height);
     (egui::Rect::from_min_max(corner, corner), height)
+}
+
+fn enclosure_row(ui: &mut Ui, enc: &mut EnclosurePopoverControls<'_>) {
+    use crate::model_scene::MechanicalDisplayMode as M;
+    let t = Tokens::get();
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), CAPTION_HEIGHT), Sense::hover());
+    ui.painter().text(
+        pos2(rect.left() + t.space_4, rect.center().y),
+        Align2::LEFT_CENTER,
+        "Enclosure",
+        FontId::proportional(t.font_caption),
+        t.text_dim,
+    );
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = t.space_4;
+        for mode in [M::Hidden, M::XRay, M::Solid] {
+            if popover_pill(ui, *enc.mode == mode, mode.label()).clicked() {
+                *enc.mode = mode;
+            }
+        }
+    });
+    crate::kit::hint(
+        ui,
+        "Linked SolidCraft enclosure overlay (Alt picks front wall in X-Ray)",
+        "",
+    );
 }
 
 /// The popover's Explode slider: how far apart the layers are drawn,
@@ -1130,6 +1170,7 @@ mod tests {
                     &mut follow,
                     "Follow",
                     &mut 0.0,
+                    None,
                     None,
                     None,
                     canvas,

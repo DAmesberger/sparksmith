@@ -426,18 +426,19 @@ mod tests {
         Ok(())
     }
 
-    /// While the net is followed its bodies show in their own copper look,
-    /// untinted; only the selected object keeps the selection tint. Turning
-    /// the look off tints the whole net again.
+    /// While Follow-the-Net X-Ray is active, ALL focused net bodies (tracks,
+    /// pads, vias, fills, and FFC conductors) receive the high-contrast luminous
+    /// electric-cyan highlight tint so thin copper traces pop cleanly over faded
+    /// boards; turning Follow off restores the standard selection palette.
     #[test]
-    fn the_followed_net_shows_its_copper_untinted() -> TestResult {
+    fn the_followed_net_shows_high_contrast_electric_cyan_tint() -> TestResult {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let mut viewport = vias(8)?;
         let (net, _, _) = super::super::tests::above_via(&mut viewport, 1)?;
         let (picked, _, _) = super::super::tests::above_via(&mut viewport, 5)?;
         viewport.highlight_selected(vec![net, picked], vec![picked]);
         // The tinted placements, by colour: the net's (0), the selected (1).
-        let tinted = |v: &Viewport| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let tinted = |v: &Viewport| -> Result<(Vec<u32>, [u8; 4]), Box<dyn std::error::Error>> {
             let scene = v
                 .hl_slot
                 .lock()
@@ -456,15 +457,30 @@ mod tests {
                 .collect();
             colours.sort_unstable();
             colours.dedup();
-            Ok(colours)
+            let entry0 = scene
+                .palette
+                .entries()
+                .first()
+                .copied()
+                .ok_or("missing palette entry 0")?;
+            Ok((colours, entry0))
         };
-        assert_eq!(tinted(&viewport)?, vec![0, 1], "the net and the selected");
+        let (normal_ids, normal_rgba) = tinted(&viewport)?;
+        assert_eq!(normal_ids, vec![0, 1], "the net and the selected");
         viewport.set_follow_net(true);
         viewport.set_focus(vec![net, picked]);
         assert!(viewport.following());
-        assert_eq!(tinted(&viewport)?, vec![1], "only the selected is tinted");
+        let (follow_ids, follow_rgba) = tinted(&viewport)?;
+        assert_eq!(
+            follow_ids,
+            vec![0, 1],
+            "all highlighted net bodies receive electric-cyan tint in Follow-the-Net X-Ray"
+        );
+        assert_eq!(follow_rgba, [0, 232, 255, 215]);
         viewport.set_follow_net(false);
-        assert_eq!(tinted(&viewport)?, vec![0, 1]);
+        let (restored_ids, restored_rgba) = tinted(&viewport)?;
+        assert_eq!(restored_ids, vec![0, 1]);
+        assert_eq!(restored_rgba, normal_rgba);
         Ok(())
     }
 

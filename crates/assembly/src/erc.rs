@@ -1122,7 +1122,9 @@ fn check_3d_collisions_and_clearance(
                     designator,
                     ..
                 } => Some(designator.as_str()),
-                sparksmith_core::interface::package::PlacedPortOwner::BoardHole { .. } => None,
+                sparksmith_core::interface::package::PlacedPortOwner::BoardHole { .. }
+                | sparksmith_core::interface::package::PlacedPortOwner::Mechanical { .. }
+                | sparksmith_core::interface::package::PlacedPortOwner::FaceFrame { .. } => None,
             };
 
             let origin = rb.transform.apply(placed.origin_mm);

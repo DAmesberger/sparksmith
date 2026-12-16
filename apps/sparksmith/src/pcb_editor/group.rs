@@ -585,7 +585,9 @@ impl PcbEditor {
         if matches!(delete, Operation::Layout(_)) {
             self.first = self
                 .group_blocks()
-                .map(|ids| Operation::Block(BlockCommand::Delete { ids }));
+                .map(|ids| Operation::Block(BlockCommand::Delete { ids }))
+                .into_iter()
+                .collect();
         }
         Some(delete)
     }
@@ -599,7 +601,7 @@ impl PcbEditor {
         if objects == Objects::default() {
             return blocks;
         }
-        self.first = blocks;
+        self.first = blocks.into_iter().collect();
         Some(Operation::Layout(LayoutCommand::LockObjects {
             objects,
             locked,

@@ -66,7 +66,16 @@ pub fn build_unified_bom_with_solver(
     solver: &dyn AssemblySolver,
 ) -> Result<UnifiedAssemblyBom, String> {
     let resolved = ResolvedAssembly::solve_with_solver(spec, projects, solver)?;
+    build_unified_bom_with_resolved(spec, &resolved, projects)
+}
 
+/// Build the unified multi-board BOM, FFC ribbon schedule, and wire harness
+/// cut-list from an already-solved [`ResolvedAssembly`].
+pub fn build_unified_bom_with_resolved(
+    spec: &AssemblySpec,
+    resolved: &ResolvedAssembly,
+    projects: &BTreeMap<String, &Project>,
+) -> Result<UnifiedAssemblyBom, String> {
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     struct Key {
         mpn: String,
@@ -126,7 +135,7 @@ pub fn build_unified_bom_with_solver(
         .collect();
 
     // 2. Roll up every interconnect uniformly through `InterconnectModel`.
-    let resolved_interconnects = resolve_all_interconnects(spec, &resolved, projects)?;
+    let resolved_interconnects = resolve_all_interconnects(spec, resolved, projects)?;
     let mut ffc_ribbons = Vec::new();
     let mut harness_wires = Vec::new();
 

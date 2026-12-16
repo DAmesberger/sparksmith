@@ -104,6 +104,15 @@ pub struct PortGizmo {
     pub status: PortGizmoStatus,
 }
 
+/// Interactive 3D Assembly measurement line + orthogonal `ΔX` (red) / `ΔY`
+/// (green) / `ΔZ` (blue) triad legs drawn between two picked entities.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeasureDimension {
+    pub from_mm: [f32; 3],
+    pub to_mm: [f32; 3],
+    pub label: String,
+}
+
 /// Complete display-only overlay payload for the live 3D Assembly Viewport.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AssemblyOverlay {
@@ -111,6 +120,7 @@ pub struct AssemblyOverlay {
     pub gizmo: Option<AssemblyGizmo>,
     pub snap_guide: Option<SnapGuide>,
     pub ports: Vec<PortGizmo>,
+    pub measure: Option<MeasureDimension>,
 }
 
 /// Palette slots inside [`AssemblyOverlay::to_gpu_scene`].
@@ -127,6 +137,7 @@ const PAL_PORT_NEUTRAL: PaletteIndex = PaletteIndex(9);
 const PAL_PORT_SELECTED: PaletteIndex = PaletteIndex(10);
 const PAL_PORT_COMPAT: PaletteIndex = PaletteIndex(11);
 const PAL_PORT_INCOMPAT: PaletteIndex = PaletteIndex(12);
+const PAL_MEASURE: PaletteIndex = PaletteIndex(13);
 
 impl AssemblyOverlay {
     pub fn is_empty(&self) -> bool {
@@ -137,10 +148,12 @@ impl AssemblyOverlay {
                 .is_none_or(|g| g.mode == GizmoMode::None)
             && self.snap_guide.is_none()
             && self.ports.is_empty()
+            && self.measure.is_none()
     }
 
     /// Pack collision AABB wireframes, translucent warning/error faces, gizmo axes/rings,
-    /// snap guides, and MatingPort frame gizmos into a [`GpuScene`] ready for [`super::PcbRenderer`].
+    /// snap guides, MatingPort frame gizmos, and 3D Measure triads into a [`GpuScene`]
+    /// ready for [`super::PcbRenderer`].
     pub fn to_gpu_scene(&self) -> GpuScene {
         if self.is_empty() {
             return GpuScene::default();
@@ -150,15 +163,16 @@ impl AssemblyOverlay {
             [245, 158, 11, 255],  // 1: warning clearance wireframe (amber)
             [239, 68, 68, 42],    // 2: error translucent fill
             [245, 158, 11, 34],   // 3: warning translucent fill
-            [239, 68, 68, 255],   // 4: X axis / index_axis (red)
-            [34, 197, 94, 255],   // 5: Y axis (green)
-            [59, 130, 246, 255],  // 6: Z axis / mating_axis (blue)
+            [239, 68, 68, 255],   // 4: X axis / index_axis / ΔX leg (red)
+            [34, 197, 94, 255],   // 5: Y axis / ΔY leg (green)
+            [59, 130, 246, 255],  // 6: Z axis / mating_axis / ΔZ leg (blue)
             [250, 204, 21, 255],  // 7: active/hovered axis (gold)
             [45, 212, 191, 255],  // 8: connector-pair snap guide (teal)
             [148, 163, 184, 255], // 9: neutral port ring (slate)
             [250, 204, 21, 255],  // 10: selected port ring (gold)
             [34, 197, 94, 255],   // 11: compatible port ring (emerald green)
             [100, 116, 139, 140], // 12: incompatible port ring (dim muted)
+            [56, 189, 248, 255],  // 13: direct 3D measurement witness line (sky cyan)
         ]);
         let mut scene = GpuScene::with_palette(palette);
         let mut builder = BlockBuilder::default();
@@ -178,6 +192,10 @@ impl AssemblyOverlay {
 
         for port in &self.ports {
             emit_port_gizmo(&mut builder, port);
+        }
+
+        if let Some(measure) = &self.measure {
+            emit_measure_dimension(&mut builder, measure);
         }
 
         builder.end_body();
@@ -454,6 +472,49 @@ fn emit_port_gizmo(builder: &mut BlockBuilder, port: &PortGizmo) {
     );
 }
 
+fn emit_measure_dimension(builder: &mut BlockBuilder, m: &MeasureDimension) {
+    let a = m.from_mm;
+    let b = m.to_mm;
+    // Direct Euclidean witness segment (bright sky cyan).
+    builder.line(a, b, PAL_MEASURE, 2.6);
+
+    // Endpoint crosshairs for crisp 3D witness visibility.
+    let tick = 1.6_f32;
+    for center in [a, b] {
+        builder.line(
+            [center[0] - tick, center[1], center[2]],
+            [center[0] + tick, center[1], center[2]],
+            PAL_MEASURE,
+            2.0,
+        );
+        builder.line(
+            [center[0], center[1] - tick, center[2]],
+            [center[0], center[1] + tick, center[2]],
+            PAL_MEASURE,
+            2.0,
+        );
+        builder.line(
+            [center[0], center[1], center[2] - tick],
+            [center[0], center[1], center[2] + tick],
+            PAL_MEASURE,
+            2.0,
+        );
+    }
+
+    // Orthogonal triad legs: ΔX (red) -> ΔY (green) -> ΔZ (blue).
+    let p_x = [b[0], a[1], a[2]];
+    let p_xy = [b[0], b[1], a[2]];
+    if (b[0] - a[0]).abs() > 1e-4 {
+        builder.line(a, p_x, PAL_AXIS_X, 2.0);
+    }
+    if (b[1] - a[1]).abs() > 1e-4 {
+        builder.line(p_x, p_xy, PAL_AXIS_Y, 2.0);
+    }
+    if (b[2] - a[2]).abs() > 1e-4 {
+        builder.line(p_xy, b, PAL_AXIS_Z, 2.0);
+    }
+}
+
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
@@ -548,6 +609,7 @@ mod tests {
                 label: "J1 ↔ J2".into(),
             }),
             ports: Vec::new(),
+            measure: None,
         };
         let gpu = overlay.to_gpu_scene();
         assert_eq!(gpu.blocks.len(), 1);
@@ -575,10 +637,25 @@ mod tests {
                 radius_mm: 2.5,
                 status: PortGizmoStatus::Compatible,
             }],
+            measure: None,
         };
         let rot_gpu = rot_overlay.to_gpu_scene();
         let rot_lines = rot_gpu.blocks[0].bytes.lines.len() / LINE_SIZE;
         // 3*32 rotate rings + (20 ring + 5 mating arrow + 3 index arrow) = 96 + 28 = 124 lines.
         assert_eq!(rot_lines, 3 * 32 + 28);
+
+        let measure_overlay = AssemblyOverlay {
+            measure: Some(MeasureDimension {
+                from_mm: [0.0, 0.0, 0.0],
+                to_mm: [3.0, 4.0, 12.0],
+                label: "d = 13.00 mm".into(),
+            }),
+            ..AssemblyOverlay::default()
+        };
+        assert!(!measure_overlay.is_empty());
+        let m_gpu = measure_overlay.to_gpu_scene();
+        let m_lines = m_gpu.blocks[0].bytes.lines.len() / LINE_SIZE;
+        // 1 direct witness + 6 endpoint ticks + 3 orthogonal ΔX/ΔY/ΔZ triad legs = 10 lines.
+        assert_eq!(m_lines, 10);
     }
 }

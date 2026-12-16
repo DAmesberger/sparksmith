@@ -726,7 +726,7 @@ impl PcbEditor {
                                             self.edge.error = None;
                                             self.edge.editing = None;
                                             sent = Some(d.id);
-                                            self.first = define;
+                                            self.first = define.into_iter().collect();
                                         }
                                         Err(why) => {
                                             self.edge.error = Some((d.id, why));

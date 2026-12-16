@@ -346,7 +346,20 @@ impl AssemblySpec {
 
 /// Rigid 3D pose in assembly coordinates: translation in integer nm and
 /// intrinsic X → Y → Z Euler angles in integer millidegrees.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct TransformSpec {
     #[serde(default, skip_serializing_if = "is_zero_nm3")]
@@ -400,6 +413,62 @@ impl TransformSpec {
             self.rotation_mdeg[2].to_degrees_f64(),
         ]
     }
+
+    /// Construct a [`TransformSpec`] whose origin is `origin_mm` and whose local
+    /// `+Z` axis aligns with `z_axis` (with optional `+X` reference `x_axis`),
+    /// rounded to integer nanometres and millidegrees.
+    pub fn from_frame(origin_mm: [f64; 3], z_axis: [f64; 3], x_axis: Option<[f64; 3]>) -> Self {
+        let norm = |v: [f64; 3], fallback: [f64; 3]| -> [f64; 3] {
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if l.is_finite() && l > 1e-12 {
+                [v[0] / l, v[1] / l, v[2] / l]
+            } else {
+                fallback
+            }
+        };
+        let cross = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let dot = |a: [f64; 3], b: [f64; 3]| -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+
+        let z = norm(z_axis, [0.0, 0.0, 1.0]);
+        let fallback_x = if z[2].abs() < 0.9 {
+            norm(cross([0.0, 0.0, 1.0], z), [1.0, 0.0, 0.0])
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let x = x_axis
+            .map(|rx| {
+                let d = dot(rx, z);
+                norm(
+                    [rx[0] - z[0] * d, rx[1] - z[1] * d, rx[2] - z[2] * d],
+                    fallback_x,
+                )
+            })
+            .unwrap_or(fallback_x);
+        let y = norm(cross(z, x), [0.0, 1.0, 0.0]);
+        // Column-basis rotation matrix R = [x | y | z] stored row-major.
+        let rotation = [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]];
+        let deg = sparksmith_core::library::package_fit::intrinsic_xyz_of(&rotation);
+        let origin_nm = [
+            Nm::from_mm_f64_rounded(origin_mm[0]).unwrap_or_default(),
+            Nm::from_mm_f64_rounded(origin_mm[1]).unwrap_or_default(),
+            Nm::from_mm_f64_rounded(origin_mm[2]).unwrap_or_default(),
+        ];
+        let rotation_mdeg = [
+            Angle::from_degrees_f64_rounded(deg[0]).unwrap_or_default(),
+            Angle::from_degrees_f64_rounded(deg[1]).unwrap_or_default(),
+            Angle::from_degrees_f64_rounded(deg[2]).unwrap_or_default(),
+        ];
+        Self {
+            origin_nm,
+            rotation_mdeg,
+        }
+    }
 }
 
 /// Uniform reference to any [`sparksmith_core::library::port::MatingPort`] in the assembly.
@@ -422,6 +491,21 @@ pub enum PortRef {
     },
     /// A SolidCraft `LinkedMechanicalRef` `NamedOrigin` / interface port.
     Mechanical { mechanical: String, port: String },
+    /// A body-local planar frame picked on any board face/edge or rendered
+    /// SolidCraft `.sc` enclosure wall (driving mates without pre-authored
+    /// `NamedOrigin`s).
+    FaceFrame {
+        /// Owning rigid body id (`BoardEntry::id` when `!mechanical`, or
+        /// `LinkedMechanicalRef::id` when `mechanical`).
+        body: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mechanical: bool,
+        frame: TransformSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face_name: Option<String>,
+    },
 }
 
 impl PortRef {
@@ -452,11 +536,35 @@ impl PortRef {
         }
     }
 
-    /// Board id if this port lives on a PCB (`Component` or `BoardHole`).
+    pub fn face_frame(
+        body: impl Into<String>,
+        mechanical: bool,
+        frame: TransformSpec,
+        body_name: Option<String>,
+        face_name: Option<String>,
+    ) -> Self {
+        Self::FaceFrame {
+            body: body.into(),
+            mechanical,
+            frame,
+            body_name,
+            face_name,
+        }
+    }
+
+    /// Board id if this port lives on a PCB (`Component`, `BoardHole`, or board `FaceFrame`).
     pub fn board_id(&self) -> Option<&str> {
         match self {
             Self::Component { board, .. } | Self::BoardHole { board, .. } => Some(board.as_str()),
-            Self::Mechanical { .. } => None,
+            Self::FaceFrame {
+                body,
+                mechanical: false,
+                ..
+            } => Some(body.as_str()),
+            Self::Mechanical { .. }
+            | Self::FaceFrame {
+                mechanical: true, ..
+            } => None,
         }
     }
 
@@ -464,15 +572,24 @@ impl PortRef {
     pub fn designator(&self) -> Option<&str> {
         match self {
             Self::Component { designator, .. } => Some(designator.as_str()),
-            Self::BoardHole { .. } | Self::Mechanical { .. } => None,
+            Self::BoardHole { .. } | Self::Mechanical { .. } | Self::FaceFrame { .. } => None,
         }
     }
 
-    /// Mechanical id if this is a [`PortRef::Mechanical`].
+    /// Mechanical id if this port lives on a `LinkedMechanicalRef`.
     pub fn mechanical_id(&self) -> Option<&str> {
         match self {
             Self::Mechanical { mechanical, .. } => Some(mechanical.as_str()),
-            Self::Component { .. } | Self::BoardHole { .. } => None,
+            Self::FaceFrame {
+                body,
+                mechanical: true,
+                ..
+            } => Some(body.as_str()),
+            Self::Component { .. }
+            | Self::BoardHole { .. }
+            | Self::FaceFrame {
+                mechanical: false, ..
+            } => None,
         }
     }
 
@@ -483,6 +600,9 @@ impl PortRef {
                 (board.as_str(), false)
             }
             Self::Mechanical { mechanical, .. } => (mechanical.as_str(), true),
+            Self::FaceFrame {
+                body, mechanical, ..
+            } => (body.as_str(), *mechanical),
         }
     }
 
@@ -506,6 +626,19 @@ impl PortRef {
                 format!("{board}:hole_{}:{face_s}", feature_id.0)
             }
             Self::Mechanical { mechanical, port } => format!("{mechanical}:{port}"),
+            Self::FaceFrame {
+                body,
+                body_name,
+                face_name,
+                ..
+            } => match (body_name.as_deref(), face_name.as_deref()) {
+                (Some(bn), Some(fn_)) if !bn.is_empty() && !fn_.is_empty() => {
+                    format!("{body}:{bn}:{fn_}")
+                }
+                (_, Some(fn_)) if !fn_.is_empty() => format!("{body}:{fn_}"),
+                (Some(bn), _) if !bn.is_empty() => format!("{body}:{bn}"),
+                _ => format!("{body}:face"),
+            },
         }
     }
 
@@ -535,6 +668,29 @@ impl PortRef {
                     ));
                 }
                 check_text("port_ref.port", port, true)?;
+            }
+            Self::FaceFrame {
+                body,
+                mechanical,
+                body_name,
+                face_name,
+                ..
+            } => {
+                if *mechanical {
+                    if !mech_ids.contains(body.as_str()) {
+                        return Err(format!(
+                            "assembly: '{field}' references unknown linked_mechanical '{body}'"
+                        ));
+                    }
+                } else {
+                    check_board_ref(field, body, board_ids)?;
+                }
+                if let Some(bn) = body_name {
+                    check_text("port_ref.body_name", bn, false)?;
+                }
+                if let Some(fn_) = face_name {
+                    check_text("port_ref.face_name", fn_, false)?;
+                }
             }
         }
         Ok(())

@@ -1714,8 +1714,23 @@ pub fn build_with(
     stack: &Stack,
     cache: &mut PackedMeshCache,
 ) -> Result<ModelScene, String> {
+    build_with_shells(geometry, &[], stack, cache)
+}
+
+/// [`build_with`], additionally composing linked SolidCraft `.sc` mechanical
+/// enclosure shells via the shared [`append_mechanical_shells`] helper.
+///
+/// Passes `bounds_opt = None` so toggling `Hidden ↔ XRay ↔ Solid` never
+/// expands PCB bounds, never triggers unwanted camera re-fit, and never
+/// produces an oversized ground shadow.
+pub fn build_with_shells(
+    mut geometry: Vec<Geometry>,
+    mechanicals: &[AssemblyMechanicalSlice<'_>],
+    stack: &Stack,
+    cache: &mut PackedMeshCache,
+) -> Result<ModelScene, String> {
     let mut stats = BuildStats::default();
-    let (stream, mut pcb, runs) = pack_faded_with(
+    let (mut stream, mut pcb, runs) = pack_faded_with(
         &geometry,
         &[],
         &LayerView::default(),
@@ -1791,7 +1806,21 @@ pub fn build_with(
     cache.highlights = next_highlights;
 
     let shadows = shadows(&geometry, &bounds, stack);
+    let mut translucent_pick_geometry: Vec<Geometry> = Vec::new();
+    let mut translucent_bodies: Vec<TranslucentBody> = Vec::new();
+    append_mechanical_shells(
+        mechanicals,
+        &mut geometry,
+        &mut translucent_pick_geometry,
+        &mut translucent_bodies,
+        None,
+    )?;
+    let opaque_pick_count = geometry.len();
     let instanced = instance_with(&geometry, stack, cache, &mut stats)?;
+    if !translucent_bodies.is_empty() {
+        pack_translucent_bodies(&mut stream, &translucent_bodies, None, None);
+        geometry.extend(translucent_pick_geometry);
+    }
     let pick_grid = BoundsGrid::new(
         geometry.iter().map(|g| {
             Some(Bounds {
@@ -1802,12 +1831,11 @@ pub fn build_with(
         0.0,
     );
     cache.sweep_dead_pointers();
-    let opaque_pick_count = geometry.len();
     Ok(ModelScene {
         instanced,
         geometry,
         opaque_pick_count,
-        translucent: Vec::new(),
+        translucent: translucent_bodies,
         stream,
         pcb,
         copper_relief,
@@ -2130,28 +2158,62 @@ pub fn assembly_material_look(
     }
 }
 
-/// Calibrated translucent shell look for linked mechanical designs, respecting
-/// `default_opacity` and Mechanical X-Ray mode.
-pub fn mechanical_shell_look(default_opacity: f32, xray: bool) -> Result<AssemblyPartLook, String> {
+/// 3-state display mode for linked SolidCraft `.sc` mechanical enclosure shells,
+/// shared by single-board PCB 3D and multi-PCB Assembly 3D.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MechanicalDisplayMode {
+    Hidden,
+    #[default]
+    XRay,
+    Solid,
+}
+
+impl MechanicalDisplayMode {
+    /// Cycle `Hidden → X-Ray → Solid → Hidden`.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Hidden => Self::XRay,
+            Self::XRay => Self::Solid,
+            Self::Solid => Self::Hidden,
+        }
+    }
+
+    /// Short human-readable label for UI pills and popovers.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hidden => "Hidden",
+            Self::XRay => "X-Ray",
+            Self::Solid => "Solid",
+        }
+    }
+}
+
+/// Calibrated shell look for linked mechanical designs, respecting
+/// `default_opacity` and [`MechanicalDisplayMode`]. Returns `Ok(None)` when
+/// hidden.
+pub fn mechanical_shell_look(
+    default_opacity: f32,
+    mode: MechanicalDisplayMode,
+) -> Result<Option<AssemblyPartLook>, String> {
     let base_opacity = if default_opacity.is_finite() {
         default_opacity.clamp(0.05, 1.0)
     } else {
         0.35
     };
-    let opacity = if xray {
-        base_opacity.min(0.24)
-    } else {
-        base_opacity
+    let opacity = match mode {
+        MechanicalDisplayMode::Hidden => return Ok(None),
+        MechanicalDisplayMode::XRay => base_opacity.min(0.24),
+        MechanicalDisplayMode::Solid => 1.0,
     };
     let surface = OpaqueSurface::new(Vec3::new(0.60, 0.68, 0.78), 0.08, 0.36, 1.5)
         .map_err(|e| e.to_string())?;
-    Ok(AssemblyPartLook {
+    Ok(Some(AssemblyPartLook {
         surface,
         detail: sparksmith_solidcraft::material::Detail::NONE,
         kind: BodyKind::ModelBody,
         opacity,
         role: "shell",
-    })
+    }))
 }
 
 /// Convert a rigid [`sparksmith_core::geometry::Transform3`] plus an optional explode
@@ -2270,7 +2332,8 @@ pub fn build_box_mesh(min: [f64; 3], max: [f64; 3]) -> Arc<Mesh> {
     let mut positions = Vec::with_capacity(24);
     let mut normals = Vec::with_capacity(24);
     let mut triangles = Vec::with_capacity(12);
-    for (quad, n) in faces {
+    let mut tri_face = Vec::with_capacity(12);
+    for (face_idx, (quad, n)) in faces.into_iter().enumerate() {
         let base = positions.len() as u32;
         for p in quad {
             positions.push(p);
@@ -2278,11 +2341,14 @@ pub fn build_box_mesh(min: [f64; 3], max: [f64; 3]) -> Arc<Mesh> {
         }
         triangles.push([base, base + 1, base + 2]);
         triangles.push([base, base + 2, base + 3]);
+        tri_face.push(face_idx as u32);
+        tri_face.push(face_idx as u32);
     }
     Arc::new(Mesh {
         positions,
         normals,
         triangles,
+        tri_face,
         ..Mesh::default()
     })
 }
@@ -2395,13 +2461,72 @@ pub struct AssemblyInterconnectSlice<'a> {
     pub place: Option<Place>,
 }
 
-/// One linked mechanical shell supplied to [`compose_assembly_scene`].
+/// One linked mechanical shell supplied to [`append_mechanical_shells`] (shared
+/// by single-board PCB 3D [`build_with_shells`] and multi-board [`compose_assembly_scene`]).
 pub struct AssemblyMechanicalSlice<'a> {
     pub mesh: &'a Arc<Mesh>,
     pub place: Place,
     pub pick_id: u64,
     pub default_opacity: f32,
-    pub xray: bool,
+    pub mode: MechanicalDisplayMode,
+}
+
+/// Shared mechanical shell composer used identically by single-board PCB 3D
+/// (`bounds_opt = None` so toggling enclosure never re-fits the camera or expands
+/// board shadows) and multi-PCB Assembly 3D (`bounds_opt = Some(&mut all_bounds)`).
+pub fn append_mechanical_shells(
+    shells: &[AssemblyMechanicalSlice<'_>],
+    opaque_geometry: &mut Vec<Geometry>,
+    translucent_pick_geometry: &mut Vec<Geometry>,
+    translucent_bodies: &mut Vec<TranslucentBody>,
+    mut bounds_opt: Option<&mut Aabb3>,
+) -> Result<(), String> {
+    for mech in shells {
+        let Some(look) = mechanical_shell_look(mech.default_opacity, mech.mode)? else {
+            continue;
+        };
+        let local_bounds = mech.mesh.bounds();
+        if local_bounds.is_empty() {
+            continue;
+        }
+        let (min, max) = transformed_aabb(
+            [local_bounds.min.x, local_bounds.min.y, local_bounds.min.z],
+            [local_bounds.max.x, local_bounds.max.y, local_bounds.max.z],
+            &mech.place,
+        );
+        if let Some(bounds) = bounds_opt.as_deref_mut() {
+            bounds.add(Vec3::new(min[0], min[1], min[2]));
+            bounds.add(Vec3::new(max[0], max[1], max[2]));
+        }
+
+        let geom = Geometry {
+            item: Some(mech.pick_id),
+            kind: look.kind,
+            layer: None,
+            dielectric: None,
+            surface: look.surface,
+            detail: look.detail,
+            mesh: Arc::clone(mech.mesh),
+            place: Some(mech.place),
+            volume: sparksmith_solidcraft::scene::Volume::known(0.0),
+            min,
+            max,
+        };
+        if look.opacity < 0.999 {
+            let mut rgba = plain_colour(look.surface);
+            rgba[3] = (look.opacity.clamp(0.05, 0.98) * 255.0).round() as u8;
+            translucent_bodies.push(TranslucentBody {
+                item: Some(mech.pick_id),
+                mesh: Arc::clone(mech.mesh),
+                place: Some(mech.place),
+                rgba,
+            });
+            translucent_pick_geometry.push(geom);
+        } else {
+            opaque_geometry.push(geom);
+        }
+    }
+    Ok(())
 }
 
 /// Compose a live multi-board 3D assembly [`ModelScene`] from pre-built per-board geometry,
@@ -2495,48 +2620,14 @@ pub fn compose_assembly_scene(
         }
     }
 
-    // 3. Linked mechanical shells (translucent back-to-front pass when opacity < 1 or X-Ray)
-    for mech in mechanicals {
-        let look = mechanical_shell_look(mech.default_opacity, mech.xray)?;
-        let local_bounds = mech.mesh.bounds();
-        if local_bounds.is_empty() {
-            continue;
-        }
-        let (min, max) = transformed_aabb(
-            [local_bounds.min.x, local_bounds.min.y, local_bounds.min.z],
-            [local_bounds.max.x, local_bounds.max.y, local_bounds.max.z],
-            &mech.place,
-        );
-        all_bounds.add(Vec3::new(min[0], min[1], min[2]));
-        all_bounds.add(Vec3::new(max[0], max[1], max[2]));
-
-        let geom = Geometry {
-            item: Some(mech.pick_id),
-            kind: look.kind,
-            layer: None,
-            dielectric: None,
-            surface: look.surface,
-            detail: look.detail,
-            mesh: Arc::clone(mech.mesh),
-            place: Some(mech.place),
-            volume: sparksmith_solidcraft::scene::Volume::known(0.0),
-            min,
-            max,
-        };
-        if look.opacity < 0.999 {
-            let mut rgba = plain_colour(look.surface);
-            rgba[3] = (look.opacity.clamp(0.05, 0.98) * 255.0).round() as u8;
-            translucent_bodies.push(TranslucentBody {
-                item: Some(mech.pick_id),
-                mesh: Arc::clone(mech.mesh),
-                place: Some(mech.place),
-                rgba,
-            });
-            translucent_pick_geometry.push(geom);
-        } else {
-            opaque_geometry.push(geom);
-        }
-    }
+    // 3. Linked mechanical shells (shared composer: Hidden | XRay | Solid)
+    append_mechanical_shells(
+        mechanicals,
+        &mut opaque_geometry,
+        &mut translucent_pick_geometry,
+        &mut translucent_bodies,
+        Some(&mut all_bounds),
+    )?;
 
     let stack = Stack::none().map_err(|e| e.to_string())?;
     let mut stats = BuildStats::default();
@@ -3875,9 +3966,12 @@ pub(crate) mod tests {
         let pin = assembly_material_look(&M::PinMetal)?;
         assert_eq!(pin.kind, BodyKind::ModelLead);
 
-        let normal_shell = mechanical_shell_look(0.60, false)?;
-        assert!((normal_shell.opacity - 0.60).abs() < 1e-5);
-        let xray_shell = mechanical_shell_look(0.60, true)?;
+        assert!(mechanical_shell_look(0.60, MechanicalDisplayMode::Hidden)?.is_none());
+        let solid_shell =
+            mechanical_shell_look(0.60, MechanicalDisplayMode::Solid)?.ok_or("solid shell")?;
+        assert!((solid_shell.opacity - 1.0).abs() < 1e-5);
+        let xray_shell =
+            mechanical_shell_look(0.60, MechanicalDisplayMode::XRay)?.ok_or("xray shell")?;
         assert!(xray_shell.opacity <= 0.25);
         Ok(())
     }
@@ -3935,7 +4029,7 @@ pub(crate) mod tests {
                 place: Place::IDENTITY,
                 pick_id: 300,
                 default_opacity: 0.35,
-                xray: true,
+                mode: MechanicalDisplayMode::XRay,
             }],
             &mut cache,
         )?;
@@ -3970,7 +4064,7 @@ pub(crate) mod tests {
                 place: Place::IDENTITY,
                 pick_id: 300,
                 default_opacity: 0.35,
-                xray: true,
+                mode: MechanicalDisplayMode::XRay,
             }],
             &mut cache,
         )?;
@@ -4130,6 +4224,87 @@ pub(crate) mod tests {
         let mut faded_stream = GpuScene::default();
         pack_translucent_bodies(&mut faded_stream, &scene.translucent, None, Some(&fade));
         assert!(!faded_stream.trans.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn build_with_shells_supports_hidden_xray_solid_without_expanding_board_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let stack = Stack::none()?;
+        let pcb_mesh = build_box_mesh([0.0, 0.0, 0.0], [20.0, 15.0, 1.6]);
+        let pcb_geom = vec![Geometry {
+            item: Some(1),
+            kind: BodyKind::Substrate,
+            layer: None,
+            dielectric: None,
+            surface: OpaqueSurface::new(Vec3::new(0.1, 0.4, 0.2), 0.0, 0.4, 1.5)?,
+            detail: sparksmith_solidcraft::material::Detail::NONE,
+            mesh: pcb_mesh,
+            place: None,
+            volume: sparksmith_solidcraft::scene::Volume::known(480.0),
+            min: [0.0, 0.0, 0.0],
+            max: [20.0, 15.0, 1.6],
+        }];
+        let huge_shell = build_box_mesh([-50.0, -50.0, -20.0], [100.0, 90.0, 60.0]);
+        let mut cache = PackedMeshCache::default();
+
+        let hidden = build_with_shells(
+            pcb_geom.clone(),
+            &[AssemblyMechanicalSlice {
+                mesh: &huge_shell,
+                place: Place::IDENTITY,
+                pick_id: 999,
+                default_opacity: 0.35,
+                mode: MechanicalDisplayMode::Hidden,
+            }],
+            &stack,
+            &mut cache,
+        )?;
+        assert_eq!(hidden.geometry.len(), 1);
+        assert_eq!(hidden.opaque_pick_count, 1);
+        assert!(hidden.translucent.is_empty());
+
+        let xray = build_with_shells(
+            pcb_geom.clone(),
+            &[AssemblyMechanicalSlice {
+                mesh: &huge_shell,
+                place: Place::IDENTITY,
+                pick_id: 999,
+                default_opacity: 0.35,
+                mode: MechanicalDisplayMode::XRay,
+            }],
+            &stack,
+            &mut cache,
+        )?;
+        assert_eq!(xray.opaque_pick_count, 1);
+        assert_eq!(xray.geometry.len(), 2);
+        assert_eq!(xray.translucent.len(), 1);
+        assert!(!xray.stream.trans.is_empty());
+        assert_eq!(
+            xray.bounds, hidden.bounds,
+            "toggling XRay enclosure must never expand PCB bounds or trigger camera re-fit"
+        );
+
+        let solid = build_with_shells(
+            pcb_geom,
+            &[AssemblyMechanicalSlice {
+                mesh: &huge_shell,
+                place: Place::IDENTITY,
+                pick_id: 999,
+                default_opacity: 0.35,
+                mode: MechanicalDisplayMode::Solid,
+            }],
+            &stack,
+            &mut cache,
+        )?;
+        assert_eq!(solid.opaque_pick_count, 2);
+        assert_eq!(solid.geometry.len(), 2);
+        assert!(solid.translucent.is_empty());
+        assert_eq!(
+            solid.bounds, hidden.bounds,
+            "toggling Solid enclosure must never expand PCB bounds or trigger camera re-fit"
+        );
         Ok(())
     }
 }

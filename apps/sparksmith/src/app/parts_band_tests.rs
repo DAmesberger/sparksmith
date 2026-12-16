@@ -178,7 +178,7 @@ fn rows_and_board_share_the_selection_and_down_and_enter_locate() -> Fallible {
 fn until_shown(ax: &mut Ax) -> Fallible {
     for _ in 0..24_000 {
         ax.frame(vec![]);
-        let key = crate::scene::ModelKey::Project(Arc::clone(ax.app.engine.project_arc()));
+        let key = crate::scene::ModelKey::project(Arc::clone(ax.app.engine.project_arc()));
         if let crate::scene::Status::Failed(e) = ax.app.scene.status() {
             return Err(e.clone().into());
         }

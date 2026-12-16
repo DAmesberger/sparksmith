@@ -4,9 +4,11 @@
 use super::view_2d::Layout2d;
 use crate::pcb_editor::PcbEditor;
 use egui::{Pos2, Rect};
+use sparksmith_core::interface::assembly_link::NewReference;
 use sparksmith_core::layout::dimensions::{self, FeatureGeometry};
 use sparksmith_core::layout::outline::BoardShapeEvaluator;
 use sparksmith_core::library::footprint_source::{DimValue, SketchRef};
+use sparksmith_core::model::assembly_link::AssemblyLinkId;
 use sparksmith_core::model::board::ConstraintTarget;
 use sparksmith_core::model::dimension::{
     BoardRef, BoxSide, FeatureRef, PartDimension, PartDimensionSpec, ReferenceStatus,
@@ -31,6 +33,16 @@ pub(super) fn edit_id() -> egui::Id {
     egui::Id::unique("pcb-3d-dimension-edit")
 }
 
+/// A newly traced linked `.sc` enclosure face staged during a PCB 3D Dimension
+/// pick. Only committed (as `AssemblyCommand::RecordReference`) atomically when
+/// the user presses Enter; pressing Esc clears the draft and leaves zero orphan
+/// `FollowedFace` entries.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PendingFollowedFace {
+    pub(super) link: AssemblyLinkId,
+    pub(super) reference: NewReference,
+}
+
 /// One reference picked for the dimension being made, in either view.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Picked {
@@ -41,6 +53,9 @@ pub(super) struct Picked {
     pub(super) z: f64,
     /// The card's words for it ("J1 · front face").
     pub(super) words: String,
+    /// When picking an unfollowed `.sc` enclosure face in PCB 3D, the staged
+    /// `RecordReference` payload committed atomically with `DimensionCommand::Add`.
+    pub(super) pending_followed: Option<PendingFollowedFace>,
 }
 
 /// A dimension as drawn last frame, for hover, clicks and its value
@@ -222,7 +237,22 @@ pub(super) fn words(
             "Board · mounting hole".into()
         }
         BoardRef::Board(_) => "Board · point".into(),
-        BoardRef::FollowedFace { .. } => "the linked design".into(),
+        BoardRef::FollowedFace { link, id } => project
+            .assembly_links
+            .iter()
+            .find(|l| l.id == *link)
+            .and_then(|l| {
+                let face = l.references.iter().find(|r| r.id == *id)?;
+                let label = if !l.label.is_empty() && !face.name.is_empty() {
+                    format!("{} · {}", l.label, face.name)
+                } else if !face.name.is_empty() {
+                    face.name.clone()
+                } else {
+                    format!("{} · {}", face.body.0, face.face.0)
+                };
+                Some(label)
+            })
+            .unwrap_or_else(|| "the linked design".into()),
         BoardRef::Part(f) if f.is_model() => {
             dimensions::model_feature_words_with(project, f, local, outer)
         }
