@@ -29,6 +29,7 @@ members = [
     "generators/buzzer",
     "generators/chip",
     "generators/electrolytic",
+    "generators/ffc-zif",
     "generators/fiducial",
     "generators/tie",
     "generators/grid",

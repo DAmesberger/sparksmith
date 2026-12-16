@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "ffc-zif-vertical",
+  "title": "FFC/FPC ZIF receptacle, vertical top-entry",
+  "summary": "Top-entry surface-mount FFC/FPC zero-insertion-force receptacle: dark LCP vertical housing with top (+z) ribbon slot cavity, contrast cream polyamide top locking slider, patterned gold-plated vertical contacts and SMD signal tails (+y), and two tin-plated solder-down retention tabs.",
+  "use": "package_body",
+  "prefix": "J",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original parametric SolidCraft model authored for Sparksmith's ffc-zif generator over plain parameters (saved at 16-position 0.5 mm vertical bottom-contact defaults); proportions follow standard Easy-On / FH12 / WR-FPC vertical ZIF catalogue envelopes, with internal slot, actuator and contact details estimated. No vendor CAD, image or EDA library data copied."
+}

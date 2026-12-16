@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "module": {
+    "file": "ffc-zif.wasm",
+    "sha256": "600a2428a56222c231e41c1d03cf8986eb353c174549e183fe2dbad0033392e0"
+  },
+  "name": "ffc-zif",
+  "parts": [
+    {
+      "file": "parts/ffc-zif-horizontal.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original parametric SolidCraft model authored for Sparksmith's ffc-zif generator over plain parameters (saved at 16-position 0.5 mm horizontal bottom-contact defaults); proportions follow standard WR-FPC / Easy-On / FH12 horizontal ZIF catalogue envelopes, with internal slot, actuator and contact details estimated. No vendor CAD, image or EDA library data copied.",
+      "sha256": "57d4153fe399c0f3028621982f83998063db655fa58fc122087bf52b6acb4907",
+      "title": "FFC/FPC ZIF receptacle, horizontal flip-lock"
+    },
+    {
+      "file": "parts/ffc-zif-vertical.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original parametric SolidCraft model authored for Sparksmith's ffc-zif generator over plain parameters (saved at 16-position 0.5 mm vertical bottom-contact defaults); proportions follow standard Easy-On / FH12 / WR-FPC vertical ZIF catalogue envelopes, with internal slot, actuator and contact details estimated. No vendor CAD, image or EDA library data copied.",
+      "sha256": "24333e00171b29dc48456327c34f5b5bdec08651363607e78d3e164c596b9c47",
+      "title": "FFC/FPC ZIF receptacle, vertical top-entry"
+    }
+  ]
+}

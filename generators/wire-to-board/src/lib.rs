@@ -26,15 +26,17 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use sparksmith_generator_sdk::args::{Args, checked, problem};
-use sparksmith_generator_sdk::draw::{self, Drawing, RIGHT, UP};
+use sparksmith_generator_sdk::draw::{self, Drawing, RIGHT};
 use sparksmith_generator_sdk::land::{self, Box2};
+use sparksmith_generator_sdk::ports::{self, WireToBoardSpec};
 use sparksmith_generator_sdk::units::{MM, UM, div_round};
 use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::{
-    self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect, Fill,
-    Footprint, Generation, Grammar, Graphic, Lead, Opening, Package, PackageGeometry, Pad,
-    PadShape, Param, ParamType, ParamValue, PartOffer, Preset, Primitive, Problem, Request, Rule,
-    Scope, Side, Symbol, SymbolPin, Terminal,
+    self, BindingEntry, Capability, Choice, Component, Description, Direction, Effect,
+    EntryOrientation, Fill, Footprint, Generation, Grammar, Graphic, Keying, Lead, Opening,
+    Package, PackageGeometry, Pad, PadKind, PadShape, Param, ParamType, ParamValue, PartOffer,
+    PortGender, Preset, Primitive, Problem, Request, Rule, Scope, Side, Symbol, SymbolPin,
+    Terminal,
 };
 use sparksmith_generator_sdk::{Generator, export_generator};
 
@@ -44,7 +46,9 @@ const PRESETS: &str = include_str!("../presets.json");
 /// The generator's version (`Description::version`).
 /// 4: the SDK's pin table (`pin_table`) and part numbers
 /// (`part_numbers`).
-const VERSION: u32 = 5;
+/// 6: mechanical mounting tabs (`PadKind::Mechanical`, no electrical `MP`
+/// terminal) and first-class `mating` port.
+const VERSION: u32 = 6;
 
 /// Most contacts in the row.
 const MAX_PINS: i64 = 20;
@@ -858,7 +862,7 @@ fn pads(d: &Dims) -> Vec<Pad> {
     for (key, sign) in [("MP1", -1), ("MP2", 1)] {
         pads.push(Pad {
             key: key.into(),
-            terminal: key.into(),
+            terminal: String::new(),
             shape: PadShape::Rect { size: d.tab_land },
             at: [sign * d.tab_x(), -d.tab_land_offset],
             rot_mdeg: 0,
@@ -867,19 +871,18 @@ fn pads(d: &Dims) -> Vec<Pad> {
             mask: Opening::Default,
             paste: Opening::Default,
             number: None,
-            kind: None,
+            kind: Some(PadKind::Mechanical),
         });
     }
     pads
 }
 
-/// A narrow body with the contacts down its left side in pin order and the
-/// mounting tabs' pin under it, on the symbol grid (the header generator's
-/// drawing).
+/// A narrow body with the contacts down its left side in pin order, on the
+/// symbol grid (the header generator's drawing).
 fn symbol(pins: i64) -> Symbol {
     let module = draw::MODULE_NM;
     let mut d = Drawing::default();
-    let bottom = -(pins + 1) * module;
+    let bottom = -pins * module;
     d.shape(
         Primitive::Rect {
             min: [-module, bottom],
@@ -907,14 +910,6 @@ fn symbol(pins: i64) -> Symbol {
             show_number: true,
         });
     }
-    d.pins.push(SymbolPin {
-        terminal: "MP".into(),
-        at: [0, bottom - module],
-        length_nm: module,
-        rot_mdeg: UP,
-        show_name: true,
-        show_number: false,
-    });
     Symbol {
         units: vec![d.unit("A")],
     }
@@ -998,6 +993,79 @@ fn envelope_xy(d: &Dims) -> [i64; 2] {
     [2 * x, 2 * y]
 }
 
+/// Canonical wire-to-board interface family slug from contact pitch.
+fn wtb_family(pitch_nm: i64) -> String {
+    match pitch_nm {
+        1_000_000 => String::from("jst-sh"),
+        1_250_000 => String::from("molex-picoblade"),
+        1_500_000 => String::from("jst-zh"),
+        2_000_000 => String::from("jst-ph"),
+        2_500_000 => String::from("jst-xh"),
+        _ => format!("wtb-{}mm", mm(pitch_nm)),
+    }
+}
+
+/// Build the first-class `mating` port anchored at the cavity opening with
+/// per-pin 3D contacts inside the shroud and a plug withdrawal keepout.
+fn mating_port(d: &Dims) -> Result<v1::MatingPort, Vec<Problem>> {
+    let positions = u32::try_from(d.pins).map_err(|_| {
+        vec![problem(
+            "param.out_of_range",
+            "pins",
+            "Contact count is out of range.".into(),
+        )]
+    })?;
+    let (frame, entry, contact_y, contact_z, keepout_aperture) = match d.entry {
+        Entry::Side => (
+            ports::frame([0, d.y_front(), d.post_z()], ports::NEG_Y, ports::POS_X),
+            EntryOrientation::Horizontal,
+            d.y_front() + d.cavity_depth - half(d.post_length),
+            d.post_z(),
+            [d.body_length, d.body_height],
+        ),
+        Entry::Top => (
+            ports::frame([0, d.post_y(), d.body_height], ports::POS_Z, ports::POS_X),
+            EntryOrientation::Vertical,
+            d.post_y(),
+            d.cavity_bottom() + half(d.post_length),
+            [d.body_length, d.body_depth],
+        ),
+    };
+    let mut contacts = Vec::with_capacity(positions as usize);
+    for k in 0..d.pins {
+        let index = u32::try_from(k + 1).map_err(|_| {
+            vec![problem(
+                "param.out_of_range",
+                "pins",
+                "Contact index overflow.".into(),
+            )]
+        })?;
+        contacts.push(ports::contact(
+            index,
+            index.to_string(),
+            [centred(k, d.pins, d.pitch), contact_y, contact_z],
+        ));
+    }
+    let keepout = Some(ports::keepout(
+        keepout_aperture,
+        d.corner_round(),
+        d.cavity_depth + 2 * MM,
+    ));
+    Ok(ports::wire_to_board(WireToBoardSpec {
+        name: String::from("mating"),
+        frame,
+        family: wtb_family(d.pitch),
+        pitch_nm: d.pitch,
+        positions,
+        gender: PortGender::Male,
+        entry,
+        keying: Keying::Polarized,
+        engagement_nm: d.cavity_depth,
+        keepout,
+        contacts,
+    }))
+}
+
 fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let description = description_with(Vec::new());
     let args = checked(&description, &request.params)?;
@@ -1025,30 +1093,31 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         stroke_nm: 0,
         fill: Fill::Solid,
     });
-    let mut keys: Vec<String> = (1..=d.pins).map(|k| k.to_string()).collect();
-    keys.push("MP1".into());
-    keys.push("MP2".into());
+    let keys: Vec<String> = (1..=d.pins).map(|k| k.to_string()).collect();
     let [ex, ey] = envelope_xy(&d);
     let contact_y = d.contact_y();
-    let [tab_y0, tab_y1] = d.tab_y();
-    let foot_mid = half(d.tab_x() - half(d.tab_thickness) + d.foot_x());
     let leads: Vec<Lead> = pads
         .iter()
-        .map(|p| {
-            let contact = if p.key.starts_with("MP") {
-                let sign = if p.at[0] < 0 { -1 } else { 1 };
-                [sign * foot_mid, half(tab_y0 + tab_y1), 0]
-            } else {
-                [p.at[0], contact_y, 0]
-            };
-            Lead {
-                key: p.key.clone(),
-                contact,
-            }
+        .filter(|p| p.kind.is_none())
+        .map(|p| Lead {
+            key: p.key.clone(),
+            contact: [p.at[0], contact_y, 0],
         })
         .collect();
+    let terminals: Vec<Terminal> = (1..=d.pins)
+        .map(|k| Terminal {
+            key: k.to_string(),
+            name: k.to_string(),
+            direction: Direction::Passive,
+            alternates: Vec::new(),
+            drive: None,
+            unconnected: None,
+        })
+        .collect();
+    let ports = vec![mating_port(&d)?];
+    ports::validate_ports(&ports, &terminals)?;
     let package = Package {
-        ports: Vec::new(),
+        ports,
         terminals: keys.clone(),
         geometry: PackageGeometry {
             envelope_nm: [ex, ey, d.top()],
@@ -1075,24 +1144,6 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         d.pins,
         mm(d.pitch)
     );
-    let mut terminals: Vec<Terminal> = (1..=d.pins)
-        .map(|k| Terminal {
-            key: k.to_string(),
-            name: k.to_string(),
-            direction: Direction::Passive,
-            alternates: Vec::new(),
-            drive: None,
-            unconnected: None,
-        })
-        .collect();
-    terminals.push(Terminal {
-        key: "MP".into(),
-        name: "MP".into(),
-        direction: Direction::Passive,
-        alternates: Vec::new(),
-        drive: None,
-        unconnected: None,
-    });
     Ok(Generation {
         orderable: Vec::new(),
         marking: None,
@@ -1111,11 +1162,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
             keys.iter()
                 .map(|k| BindingEntry {
                     package_terminal: k.clone(),
-                    terminal: if k.starts_with("MP") {
-                        "MP".into()
-                    } else {
-                        k.clone()
-                    },
+                    terminal: k.clone(),
                 })
                 .collect()
         } else {

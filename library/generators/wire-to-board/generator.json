@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "wire-to-board.wasm",
-    "sha256": "a9d9305f60a5b6666681396ee09180ac96bed82ce9d04a3fa9295c90c50d022a"
+    "sha256": "f58ba318a7a0650349a417b372895703a4d5d82ab53b34c9aa8dadaf889719d0"
   },
   "name": "wire-to-board",
   "parts": [

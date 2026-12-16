@@ -19,14 +19,15 @@ use alloc::vec::Vec;
 use sparksmith_generator_sdk::args::{Args, checked, problem};
 use sparksmith_generator_sdk::draw::{Drawing, UP};
 use sparksmith_generator_sdk::land::{self, Box2};
+use sparksmith_generator_sdk::ports::{self, StandoffPairSpec};
 use sparksmith_generator_sdk::units::{MM, UM, div_round, mm_text};
 use sparksmith_generator_sdk::ux::{self, ParamUx};
 use sparksmith_generator_sdk::v1::VisibleWhen;
 use sparksmith_generator_sdk::v1::{
     self, BindingEntry, Capability, Component, Description, Direction, Effect, Fill, Footprint,
     Generation, Grammar, Hole, HoleShape, Lead, Opening, Package, PackageGeometry, Pad, PadShape,
-    Param, ParamType, ParamValue, PartOffer, Preset, Primitive, Problem, Request, Rule, Scope,
-    Side, Symbol, Terminal,
+    Param, ParamType, ParamValue, PartOffer, PortGender, Preset, Primitive, Problem, Request, Rule,
+    Scope, Side, Symbol, Terminal,
 };
 use sparksmith_generator_sdk::{Generator, export_generator};
 
@@ -36,7 +37,8 @@ const PRESETS: &str = include_str!("../presets.json");
 /// The generator's version (`Description::version`).
 /// 3: the SDK's pin table (`pin_table`) and part numbers
 /// (`part_numbers`).
-const VERSION: u32 = 4;
+/// 5: first-class `bottom_mount` and `top_mount` mating ports.
+const VERSION: u32 = 5;
 
 /// The top outer chamfer and the bore's mouth chamfer (est.), each at most
 /// an eighth of the wall.
@@ -296,6 +298,41 @@ fn model(d: &Dims) -> v1::Model {
     }
 }
 
+/// Infer the ISO metric thread designation and nominal screw major diameter
+/// (clamped within the spacer's outer diameter) from the internal thread minor
+/// diameter (`bore_diameter`).
+fn thread_spec(d: &Dims) -> (String, i64) {
+    let (label, major) = if d.bore <= 1_350_000 {
+        ("M1.6", 1_600_000)
+    } else if d.bore <= 1_800_000 {
+        ("M2", 2_000_000)
+    } else if d.bore <= 2_250_000 {
+        ("M2.5", 2_500_000)
+    } else if d.bore <= 2_850_000 {
+        ("M3", 3_000_000)
+    } else if d.bore <= 3_100_000 {
+        ("M3.5", 3_500_000)
+    } else if d.bore <= 3_750_000 {
+        ("M4", 4_000_000)
+    } else if d.bore <= 4_550_000 {
+        ("M5", 5_000_000)
+    } else if d.bore <= 5_500_000 {
+        ("M6", 6_000_000)
+    } else if d.bore <= 7_300_000 {
+        ("M8", 8_000_000)
+    } else if d.bore <= 9_200_000 {
+        ("M10", 10_000_000)
+    } else if d.bore <= 11_000_000 {
+        ("M12", 12_000_000)
+    } else {
+        return (
+            format!("B{}", mm_text(d.bore).trim_end_matches(" mm")),
+            d.bore.min(d.od),
+        );
+    };
+    (String::from(label), major.min(d.od))
+}
+
 fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let description = description_with(Vec::new());
     let args = checked(&description, &request.params)?;
@@ -347,8 +384,17 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let silk = vec![land::silk_designator(body, top)];
     // The contact on the tube's wall, clear of the bore.
     let x = part_of(part_of(d.od, 2) + part_of(d.bore, 2), 2);
+    let (thread, outer_diameter_nm) = thread_spec(&d);
+    let ports = ports::standoff_pair(StandoffPairSpec {
+        thread,
+        outer_diameter_nm,
+        length_nm: d.length,
+        top_gender: PortGender::Female,
+        bottom_gender: PortGender::Female,
+    });
+    ports::validate_ports(&ports, &[])?;
     let package = Package {
-        ports: Vec::new(),
+        ports,
         terminals: vec!["1".into()],
         geometry: PackageGeometry {
             envelope_nm: envelope,
