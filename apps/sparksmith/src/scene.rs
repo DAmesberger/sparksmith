@@ -250,6 +250,286 @@ impl AssemblyPickTable {
     }
 }
 
+/// Where a mechanical shell body in the active 3D scene came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MechanicalOwner {
+    /// Linked SolidCraft `.sc` enclosure on a single-board PCB (`Project::assembly_links`).
+    PcbAssemblyLink {
+        link_id: sparksmith_core::model::assembly_link::AssemblyLinkId,
+        label: String,
+        sc_path: std::path::PathBuf,
+        design_path: std::path::PathBuf,
+    },
+    /// Linked SolidCraft `.sc` mechanical design in a multi-PCB Assembly (`LinkedMechanicalRef::id`).
+    AssemblyMechanical {
+        mechanical_id: String,
+        sc_path: Option<std::path::PathBuf>,
+    },
+}
+
+/// One pickable mechanical body registered in [`MechanicalPickTable`].
+#[derive(Clone, Debug)]
+pub struct MechanicalPickEntry {
+    pub owner: MechanicalOwner,
+    pub body_name: String,
+    pub face_names: Arc<[String]>,
+    pub face_surfaces: Arc<[Option<sparksmith_solidcraft::mechanical_mesh::MechanicalFaceSurface>]>,
+    /// Rigid transform mapping `.sc` world coordinates into the scene's
+    /// unexploded world coordinates (board frame for PCB 3D; assembly frame
+    /// for Assembly 3D).
+    pub to_scene: sparksmith_core::geometry::Transform3,
+    /// Current explode displacement applied to this shell in scene mm.
+    pub explode_offset_mm: [f64; 3],
+}
+
+/// Resolved B-Rep face hit on a rendered SolidCraft `.sc` mechanical shell.
+#[derive(Clone, Debug)]
+pub struct MechanicalFacePick {
+    pub owner: MechanicalOwner,
+    pub body_name: String,
+    pub face_index: usize,
+    /// Persistent SolidCraft face name (`naming::face_names`), when available.
+    pub face_name: Option<String>,
+    /// Analytic surface in `.sc` world coordinates, when available.
+    pub surface: Option<sparksmith_solidcraft::mechanical_mesh::MechanicalFaceSurface>,
+    /// Pick point mapped back into `.sc` world coordinates (mm) for `LinkedDesign::trace`.
+    pub pick_sc_mm: [f64; 3],
+    /// Unexploded scene-space pick point (mm).
+    pub point_scene_mm: [f64; 3],
+    /// Unexploded scene-space unit outward normal.
+    pub normal_scene: [f64; 3],
+    /// Geometry index in `ModelScene::geometry` (for `Hovered::Face`).
+    pub geometry: usize,
+}
+
+/// Shared pick-ID → B-Rep face table for rendered SolidCraft `.sc` mechanical
+/// shells across BOTH single-board PCB 3D and multi-PCB Assembly 3D.
+#[derive(Clone, Debug, Default)]
+pub struct MechanicalPickTable {
+    by_pick: std::collections::HashMap<u64, MechanicalPickEntry>,
+}
+
+impl MechanicalPickTable {
+    pub fn insert(&mut self, pick_id: u64, entry: MechanicalPickEntry) {
+        self.by_pick.insert(pick_id, entry);
+    }
+
+    pub fn clear(&mut self) {
+        self.by_pick.clear();
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.by_pick.is_empty()
+    }
+
+    /// Resolve a viewport [`crate::viewport::surface::SurfaceHit`] on a rendered
+    /// mechanical shell into its persistent body/face name, analytic surface,
+    /// `.sc`-frame pick point, and unexploded scene normal.
+    pub fn face_at(
+        &self,
+        hit: &crate::viewport::surface::SurfaceHit,
+    ) -> Option<MechanicalFacePick> {
+        let pick_id = hit.item?;
+        let entry = self.by_pick.get(&pick_id)?;
+        let point_scene_mm = [
+            hit.point[0] - entry.explode_offset_mm[0],
+            hit.point[1] - entry.explode_offset_mm[1],
+            hit.point[2] - entry.explode_offset_mm[2],
+        ];
+        let inv = invert_rigid_transform(&entry.to_scene);
+        let pick_sc_mm = inv.apply(point_scene_mm);
+        let face_name = entry
+            .face_names
+            .get(hit.face)
+            .filter(|s| !s.is_empty())
+            .cloned();
+        let surface = entry.face_surfaces.get(hit.face).copied().flatten();
+        let normal_scene = match surface {
+            Some(sparksmith_solidcraft::mechanical_mesh::MechanicalFaceSurface::Plane {
+                normal,
+                ..
+            }) => {
+                let n = entry.to_scene.apply_vector(normal);
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if len.is_finite() && len > 1e-12 {
+                    [n[0] / len, n[1] / len, n[2] / len]
+                } else {
+                    hit.normal
+                }
+            }
+            _ => hit.normal,
+        };
+        Some(MechanicalFacePick {
+            owner: entry.owner.clone(),
+            body_name: entry.body_name.clone(),
+            face_index: hit.face,
+            face_name,
+            surface,
+            pick_sc_mm,
+            point_scene_mm,
+            normal_scene,
+            geometry: hit.geometry,
+        })
+    }
+}
+
+/// Invert a rigid [`sparksmith_core::geometry::Transform3`] (`R^T`, `-R^T t`).
+pub(crate) fn invert_rigid_transform(
+    t: &sparksmith_core::geometry::Transform3,
+) -> sparksmith_core::geometry::Transform3 {
+    let r = &t.rotation;
+    let rt = [
+        [r[0][0], r[1][0], r[2][0]],
+        [r[0][1], r[1][1], r[2][1]],
+        [r[0][2], r[1][2], r[2][2]],
+    ];
+    let tr = t.translation;
+    let inv_t = [
+        -(rt[0][0] * tr[0] + rt[0][1] * tr[1] + rt[0][2] * tr[2]),
+        -(rt[1][0] * tr[0] + rt[1][1] * tr[1] + rt[1][2] * tr[2]),
+        -(rt[2][0] * tr[0] + rt[2][1] * tr[1] + rt[2][2] * tr[2]),
+    ];
+    sparksmith_core::geometry::Transform3 {
+        rotation: rt,
+        translation: inv_t,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MechanicalCacheKey {
+    canonical_path: std::path::PathBuf,
+    modified_ns: u128,
+    file_len: u64,
+    design_hint: Option<std::path::PathBuf>,
+}
+
+/// Cache of loaded SolidCraft `.sc` mechanical designs keyed by
+/// `(canonical_path, mtime, file_len, design_hint)` so camera orbiting, board
+/// edits, gizmo drags, and `Hidden ↔ XRay ↔ Solid` toggles never re-open `.sc`
+/// files on disk.
+#[derive(Default)]
+pub struct MechanicalDesignCache {
+    entries: std::collections::HashMap<
+        MechanicalCacheKey,
+        Arc<sparksmith_solidcraft::mechanical_mesh::LoadedMechanicalDesign>,
+    >,
+}
+
+impl MechanicalDesignCache {
+    fn key_for(
+        sc_path: &std::path::Path,
+        design_hint: Option<&std::path::Path>,
+    ) -> Result<(std::path::PathBuf, MechanicalCacheKey), String> {
+        let canonical = std::fs::canonicalize(sc_path).unwrap_or_else(|_| sc_path.to_path_buf());
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("Cannot read '{}': {e}", canonical.display()))?;
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let file_len = meta.len();
+        let design_key =
+            design_hint.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let key = MechanicalCacheKey {
+            canonical_path: canonical.clone(),
+            modified_ns,
+            file_len,
+            design_hint: design_key,
+        };
+        Ok((canonical, key))
+    }
+
+    /// Load (or fetch from cache) all non-excluded mechanical body meshes and
+    /// `NamedOrigin` ports from the SolidCraft `.sc` file at `sc_path`.
+    pub fn load(
+        &mut self,
+        sc_path: &std::path::Path,
+        design_hint: Option<&std::path::Path>,
+    ) -> Result<Arc<sparksmith_solidcraft::mechanical_mesh::LoadedMechanicalDesign>, String> {
+        let (canonical, key) = Self::key_for(sc_path, design_hint)?;
+        if let Some(hit) = self.entries.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+        let copy = sparksmith_io::assembly_link::copy(&canonical)
+            .map_err(|e| format!("Cannot stage '{}': {e}", canonical.display()))?;
+        let (linked, _newer) =
+            sparksmith_solidcraft::linked_design::LinkedDesign::open(&copy.path.to_string_lossy())
+                .map_err(|e| format!("Cannot open '{}': {e}", canonical.display()))?;
+        let board_link =
+            design_hint.and_then(|design| linked.board_link(&copy.folder, design).ok());
+        let extracted = linked
+            .extract_mechanical_bodies(board_link.as_ref())
+            .map_err(|e| {
+                format!(
+                    "Cannot extract mechanical bodies from '{}': {e}",
+                    canonical.display()
+                )
+            })?;
+        let loaded = Arc::new(extracted);
+        if self.entries.len() >= 32 {
+            self.entries.clear();
+        }
+        self.entries.insert(key, Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// One linked SolidCraft `.sc` enclosure overlay attached to a single-board
+/// PCB 3D request (`Job::Project`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProjectEnclosureLink {
+    pub link_id: sparksmith_core::model::assembly_link::AssemblyLinkId,
+    pub label: String,
+    pub sc_path: std::path::PathBuf,
+    pub design_path: std::path::PathBuf,
+    pub default_opacity_milli: u16,
+}
+
+/// Enclosure overlay configuration for single-board PCB 3D (`Hidden | XRay | Solid`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ProjectEnclosureConfig {
+    pub mode: model_scene::MechanicalDisplayMode,
+    pub links: Vec<ProjectEnclosureLink>,
+}
+
+impl ProjectEnclosureConfig {
+    /// Deterministic fingerprint included in [`ModelKey::Project`] so toggling
+    /// `Hidden ↔ XRay ↔ Solid` or updating a linked `.sc` file triggers a fast
+    /// repack without rebuilding board geometry.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        if self.links.is_empty() || self.mode == model_scene::MechanicalDisplayMode::Hidden {
+            return 0;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.mode.hash(&mut h);
+        self.links.len().hash(&mut h);
+        for link in &self.links {
+            link.link_id.0.hash(&mut h);
+            link.sc_path.hash(&mut h);
+            link.design_path.hash(&mut h);
+            link.default_opacity_milli.hash(&mut h);
+            if let Ok(meta) = std::fs::metadata(&link.sc_path) {
+                meta.len().hash(&mut h);
+                if let Ok(t) = meta.modified()
+                    && let Ok(d) = t.duration_since(std::time::UNIX_EPOCH)
+                {
+                    d.as_nanos().hash(&mut h);
+                }
+            }
+        }
+        let hash = h.finish();
+        if hash == 0 { 1 } else { hash }
+    }
+}
+
 /// One child PCB participating in a live 3D multi-board assembly render.
 #[derive(Clone, Debug)]
 pub struct AssemblyBoardInput {
@@ -274,13 +554,17 @@ pub struct AssemblyMechanicalInput {
     pub explode_axis: [f64; 3],
     pub explode_distance_mm: f64,
     pub mesh: Option<Arc<sparksmith_solidcraft::geom::Mesh>>,
+    /// Optional resolved SolidCraft `.sc` file path; when present and readable,
+    /// its exact evaluated B-Rep meshes are loaded via the shared worker cache
+    /// instead of falling back to an AABB box.
+    pub design_path: Option<std::path::PathBuf>,
 }
 
 /// Display-only options for the live 3D Assembly Viewport (transform-only repack; zero board rebuild).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AssemblyDisplayOptions {
     pub explode_fraction: f32,
-    pub mechanical_xray: bool,
+    pub mechanical_mode: model_scene::MechanicalDisplayMode,
     pub isolated_board: Option<String>,
 }
 
@@ -302,11 +586,12 @@ pub struct AssemblyBuildStats {
     pub transform_only_repack: bool,
 }
 
-/// What a model was built from. Projects compare by shared identity, so a
-/// draft-only edit never rebuilds the board model.
+/// What a model was built from. Projects compare by shared identity plus
+/// enclosure overlay fingerprint, so a draft-only edit never rebuilds the board
+/// model, while toggling `Hidden ↔ XRay ↔ Solid` triggers a fast repack only.
 #[derive(Clone, Debug)]
 pub enum ModelKey {
-    Project(Arc<Project>),
+    Project(Arc<Project>, u64),
     /// A package envelope preview, keyed by its content.
     Package(Vec<u8>),
     /// A live multi-board 3D assembly snapshot, keyed by its deterministic fingerprint.
@@ -316,7 +601,7 @@ pub enum ModelKey {
 impl PartialEq for ModelKey {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Project(a), Self::Project(b)) => Arc::ptr_eq(a, b),
+            (Self::Project(a, fa), Self::Project(b, fb)) => Arc::ptr_eq(a, b) && fa == fb,
             (Self::Package(a), Self::Package(b)) => a == b,
             (Self::Assembly(a), Self::Assembly(b)) => a == b,
             _ => false,
@@ -325,13 +610,21 @@ impl PartialEq for ModelKey {
 }
 
 impl ModelKey {
+    pub fn project(project: Arc<Project>) -> Self {
+        Self::Project(project, 0)
+    }
+
+    pub fn project_with_enclosure(project: Arc<Project>, enclosure_fingerprint: u64) -> Self {
+        Self::Project(project, enclosure_fingerprint)
+    }
+
     pub fn package(package: &PackageDefinition) -> Option<Self> {
         serde_json::to_vec(package).ok().map(Self::Package)
     }
 
     fn kind_slot(&self) -> usize {
         match self {
-            Self::Project(_) => 0,
+            Self::Project(_, _) => 0,
             Self::Package(_) => 1,
             Self::Assembly(_) => 2,
         }
@@ -383,9 +676,9 @@ pub fn library_asset(
 }
 
 enum Job {
-    /// A board, with the flag that stops its build once a newer request
-    /// replaces it.
-    Project(u64, Arc<Project>, Arc<AtomicBool>),
+    /// A board, with its optional linked `.sc` enclosure overlay config and the
+    /// flag that stops its build once a newer request replaces it.
+    Project(u64, Arc<Project>, ProjectEnclosureConfig, Arc<AtomicBool>),
     Package(u64, Box<PackageDefinition>, Option<Box<LibraryAsset>>),
     /// A live multi-board 3D assembly, reusing per-board `KeptBoard` caches.
     Assembly(u64, Box<AssemblySceneInput>, Arc<AtomicBool>),
@@ -445,6 +738,9 @@ struct Kept {
     assembly_boards: std::collections::HashMap<BoardCacheKey, KeptBoard>,
     /// Shared GPU mesh/instance buffer cache across composed assembly frames.
     assembly_packed: model_scene::PackedMeshCache,
+    /// Shared cache of loaded SolidCraft `.sc` mechanical designs across both
+    /// single-board PCB 3D and multi-PCB Assembly 3D.
+    mechanicals: MechanicalDesignCache,
 }
 
 /// How the worker made a board model, for `SPARKSMITH_TIMINGS`.
@@ -476,11 +772,79 @@ impl Made {
     }
 }
 
+/// Pick-ID base for linked mechanical enclosure bodies in single-board PCB 3D
+/// (guaranteed disjoint from PCB `Source::pick_id` values).
+const PCB_MECH_PICK_BASE: u64 = 1u64 << 55;
+
+fn synthetic_box_face_table(
+    lo: [f64; 3],
+    hi: [f64; 3],
+) -> (
+    Arc<[String]>,
+    Arc<[Option<sparksmith_solidcraft::mechanical_mesh::MechanicalFaceSurface>]>,
+) {
+    use sparksmith_solidcraft::mechanical_mesh::MechanicalFaceSurface::Plane;
+    let cx = (lo[0] + hi[0]) * 0.5;
+    let cy = (lo[1] + hi[1]) * 0.5;
+    let cz = (lo[2] + hi[2]) * 0.5;
+    let names = vec![
+        "Top (+Z)".to_owned(),
+        "Bottom (-Z)".to_owned(),
+        "Right (+X)".to_owned(),
+        "Left (-X)".to_owned(),
+        "Back (+Y)".to_owned(),
+        "Front (-Y)".to_owned(),
+    ];
+    let surfaces = vec![
+        Some(Plane {
+            origin_mm: [cx, cy, hi[2]],
+            normal: [0.0, 0.0, 1.0],
+        }),
+        Some(Plane {
+            origin_mm: [cx, cy, lo[2]],
+            normal: [0.0, 0.0, -1.0],
+        }),
+        Some(Plane {
+            origin_mm: [hi[0], cy, cz],
+            normal: [1.0, 0.0, 0.0],
+        }),
+        Some(Plane {
+            origin_mm: [lo[0], cy, cz],
+            normal: [-1.0, 0.0, 0.0],
+        }),
+        Some(Plane {
+            origin_mm: [cx, hi[1], cz],
+            normal: [0.0, 1.0, 0.0],
+        }),
+        Some(Plane {
+            origin_mm: [cx, lo[1], cz],
+            normal: [0.0, -1.0, 0.0],
+        }),
+    ];
+    (Arc::from(names), Arc::from(surfaces))
+}
+
 /// Build one job's display geometry and pick sources.
 fn build(job: Job, kept: &mut Kept) -> (u64, BuiltGeometry) {
     match job {
-        Job::Project(ticket, project, cancel) => {
+        Job::Project(ticket, project, _enclosure, cancel) => {
             let started = std::time::Instant::now();
+            // Fast path: if the exact `Arc<Project>` is already cached (e.g. toggling
+            // enclosure `Hidden ↔ XRay ↔ Solid`), reuse its board geometry with ZERO rebuild!
+            if let Some((prev_proj, prev_model)) = &kept.board
+                && Arc::ptr_eq(prev_proj, &project)
+            {
+                let mut geometry = prev_model.geometry.clone();
+                geometry.extend(kept.markings.decals(
+                    &project,
+                    &prev_model.geometry,
+                    &prev_model.sources,
+                ));
+                let sources = prev_model.sources.clone();
+                let stack = Stack::of(&project.stackup, project.fabrication.pad_finish)
+                    .map_err(|e| e.to_string());
+                return (ticket, stack.map(|stack| (geometry, sources, stack)));
+            }
             let (made, how) = match kept.board.take() {
                 Some((_, previous)) => match sparksmith_solidcraft::project::update(
                     previous,
@@ -552,7 +916,12 @@ fn build(job: Job, kept: &mut Kept) -> (u64, BuiltGeometry) {
     }
 }
 
-type BuiltAssembly = (ModelScene, AssemblyPickTable, AssemblyBuildStats);
+type BuiltAssembly = (
+    ModelScene,
+    AssemblyPickTable,
+    MechanicalPickTable,
+    AssemblyBuildStats,
+);
 
 fn hash_effective_bends(bends: &[sparksmith_assembly::FlexBendRegion]) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -923,7 +1292,9 @@ fn build_assembly(
         });
     }
 
-    // Linked mechanical shells (explicit mesh or synthesized shell box from `inner_bounds_mm`)
+    // Linked mechanical shells: real `.sc` meshes via shared `kept.mechanicals` cache,
+    // falling back to synthesized AABB box only when `.sc` is absent/unreadable.
+    let mut mechanical_pick_table = MechanicalPickTable::default();
     let mut mech_meshes: Vec<(
         Arc<sparksmith_solidcraft::geom::Mesh>,
         sparksmith_solidcraft::scene::Place,
@@ -931,28 +1302,99 @@ fn build_assembly(
         f32,
     )> = Vec::with_capacity(input.mechanicals.len());
     for mech in &input.mechanicals {
-        let mesh = if let Some(explicit) = &mech.mesh {
-            Arc::clone(explicit)
-        } else if let Some((lo, hi)) = mech.inner_bounds_mm {
-            model_scene::build_box_mesh(lo, hi)
-        } else {
-            continue;
-        };
-        let pick_id = next_pick;
-        next_pick = next_pick.saturating_add(1);
-        pick_table.insert(
-            pick_id,
-            AssemblyPickTarget::Mechanical {
-                id: mech.id.clone(),
-            },
-        );
         let explode_offset = [
             mech.explode_axis[0] * mech.explode_distance_mm * explode,
             mech.explode_axis[1] * mech.explode_distance_mm * explode,
             mech.explode_axis[2] * mech.explode_distance_mm * explode,
         ];
-        let place = model_scene::transform3_to_place(&mech.transform, explode_offset);
-        mech_meshes.push((mesh, place, pick_id, mech.default_opacity));
+        if let Some(explicit) = &mech.mesh {
+            let pick_id = next_pick;
+            next_pick = next_pick.saturating_add(1);
+            pick_table.insert(
+                pick_id,
+                AssemblyPickTarget::Mechanical {
+                    id: mech.id.clone(),
+                },
+            );
+            mechanical_pick_table.insert(
+                pick_id,
+                MechanicalPickEntry {
+                    owner: MechanicalOwner::AssemblyMechanical {
+                        mechanical_id: mech.id.clone(),
+                        sc_path: mech.design_path.clone(),
+                    },
+                    body_name: mech.id.clone(),
+                    face_names: Arc::from(Vec::new()),
+                    face_surfaces: Arc::from(Vec::new()),
+                    to_scene: mech.transform,
+                    explode_offset_mm: explode_offset,
+                },
+            );
+            let place = model_scene::transform3_to_place(&mech.transform, explode_offset);
+            mech_meshes.push((Arc::clone(explicit), place, pick_id, mech.default_opacity));
+            continue;
+        }
+        if let Some(sc_path) = &mech.design_path
+            && let Ok(loaded) = kept.mechanicals.load(sc_path, None)
+            && !loaded.bodies.is_empty()
+        {
+            for body in &loaded.bodies {
+                let pick_id = next_pick;
+                next_pick = next_pick.saturating_add(1);
+                let to_scene = mech.transform.then(&body.to_world);
+                let place = model_scene::transform3_to_place(&to_scene, explode_offset);
+                pick_table.insert(
+                    pick_id,
+                    AssemblyPickTarget::Mechanical {
+                        id: mech.id.clone(),
+                    },
+                );
+                mechanical_pick_table.insert(
+                    pick_id,
+                    MechanicalPickEntry {
+                        owner: MechanicalOwner::AssemblyMechanical {
+                            mechanical_id: mech.id.clone(),
+                            sc_path: Some(sc_path.clone()),
+                        },
+                        body_name: body.body_name.clone(),
+                        face_names: Arc::clone(&body.face_names),
+                        face_surfaces: Arc::clone(&body.face_surfaces),
+                        to_scene,
+                        explode_offset_mm: explode_offset,
+                    },
+                );
+                mech_meshes.push((Arc::clone(&body.mesh), place, pick_id, mech.default_opacity));
+            }
+            continue;
+        }
+        if let Some((lo, hi)) = mech.inner_bounds_mm {
+            let mesh = model_scene::build_box_mesh(lo, hi);
+            let pick_id = next_pick;
+            next_pick = next_pick.saturating_add(1);
+            let (face_names, face_surfaces) = synthetic_box_face_table(lo, hi);
+            pick_table.insert(
+                pick_id,
+                AssemblyPickTarget::Mechanical {
+                    id: mech.id.clone(),
+                },
+            );
+            mechanical_pick_table.insert(
+                pick_id,
+                MechanicalPickEntry {
+                    owner: MechanicalOwner::AssemblyMechanical {
+                        mechanical_id: mech.id.clone(),
+                        sc_path: mech.design_path.clone(),
+                    },
+                    body_name: mech.id.clone(),
+                    face_names,
+                    face_surfaces,
+                    to_scene: mech.transform,
+                    explode_offset_mm: explode_offset,
+                },
+            );
+            let place = model_scene::transform3_to_place(&mech.transform, explode_offset);
+            mech_meshes.push((mesh, place, pick_id, mech.default_opacity));
+        }
     }
     let mech_slices: Vec<model_scene::AssemblyMechanicalSlice<'_>> = mech_meshes
         .iter()
@@ -962,7 +1404,7 @@ fn build_assembly(
                 place: *place,
                 pick_id: *pick_id,
                 default_opacity: *default_opacity,
-                xray: input.display.mechanical_xray,
+                mode: input.display.mechanical_mode,
             },
         )
         .collect();
@@ -978,7 +1420,7 @@ fn build_assembly(
             &mech_slices,
             &mut kb.packed,
         )?;
-        return Ok((scene, pick_table, stats));
+        return Ok((scene, pick_table, mechanical_pick_table, stats));
     }
     let scene = model_scene::compose_assembly_scene(
         &board_slices,
@@ -986,13 +1428,67 @@ fn build_assembly(
         &mech_slices,
         &mut kept.assembly_packed,
     )?;
-    Ok((scene, pick_table, stats))
+    Ok((scene, pick_table, mechanical_pick_table, stats))
+}
+
+type PreparedEnclosureMesh = (
+    Arc<sparksmith_solidcraft::geom::Mesh>,
+    sparksmith_solidcraft::scene::Place,
+    u64,
+    f32,
+);
+
+/// Build the single-board PCB 3D linked `.sc` enclosure shells + pick table
+/// using the shared `kept.mechanicals` cache.
+fn prepare_project_enclosure(
+    config: &ProjectEnclosureConfig,
+    kept: &mut Kept,
+) -> (Vec<PreparedEnclosureMesh>, MechanicalPickTable) {
+    let mut table = MechanicalPickTable::default();
+    let mut shells = Vec::new();
+    if config.mode == model_scene::MechanicalDisplayMode::Hidden || config.links.is_empty() {
+        return (shells, table);
+    }
+    let mut next_pick = PCB_MECH_PICK_BASE;
+    for link in &config.links {
+        let Ok(loaded) = kept
+            .mechanicals
+            .load(&link.sc_path, Some(&link.design_path))
+        else {
+            continue;
+        };
+        let default_opacity = (f32::from(link.default_opacity_milli) / 1000.0).clamp(0.05, 1.0);
+        for body in &loaded.bodies {
+            let pick_id = next_pick;
+            next_pick = next_pick.saturating_add(1);
+            let place = model_scene::transform3_to_place(&body.to_world, [0.0; 3]);
+            table.insert(
+                pick_id,
+                MechanicalPickEntry {
+                    owner: MechanicalOwner::PcbAssemblyLink {
+                        link_id: link.link_id,
+                        label: link.label.clone(),
+                        sc_path: link.sc_path.clone(),
+                        design_path: link.design_path.clone(),
+                    },
+                    body_name: body.body_name.clone(),
+                    face_names: Arc::clone(&body.face_names),
+                    face_surfaces: Arc::clone(&body.face_surfaces),
+                    to_scene: body.to_world,
+                    explode_offset_mm: [0.0; 3],
+                },
+            );
+            shells.push((Arc::clone(&body.mesh), place, pick_id, default_opacity));
+        }
+    }
+    (shells, table)
 }
 
 struct Built {
     ticket: u64,
     result: Result<(ModelScene, Vec<Source>), String>,
     assembly_pick_table: AssemblyPickTable,
+    mechanical_pick_table: MechanicalPickTable,
     assembly_stats: AssemblyBuildStats,
 }
 
@@ -1027,6 +1523,10 @@ impl Worker {
                 let ticket = job.ticket();
                 let board = matches!(job, Job::Project(..));
                 let assembly = matches!(job, Job::Assembly(..));
+                let project_enclosure = match &job {
+                    Job::Project(_, _, enclosure, _) => Some(enclosure.clone()),
+                    _ => None,
+                };
                 // A build that panics (a bug in a dependency) fails its
                 // request; the worker goes on with the next one, from no
                 // kept model, so the view never waits on a dead worker.
@@ -1038,12 +1538,17 @@ impl Worker {
                         };
                         let built = build_assembly(&input, Some(cancel), &mut kept);
                         return Some(match built {
-                            Ok((scene, pick_table, stats)) => {
-                                (Ok((scene, Vec::new())), pick_table, stats, started)
-                            }
+                            Ok((scene, pick_table, mech_table, stats)) => (
+                                Ok((scene, Vec::new())),
+                                pick_table,
+                                mech_table,
+                                stats,
+                                started,
+                            ),
                             Err(err) => (
                                 Err(err),
                                 AssemblyPickTable::default(),
+                                MechanicalPickTable::default(),
                                 AssemblyBuildStats::default(),
                                 started,
                             ),
@@ -1062,9 +1567,34 @@ impl Worker {
                         return None;
                     }
                     let started = std::time::Instant::now();
+                    let (enclosure_shells, mech_table) = match &project_enclosure {
+                        Some(cfg) if result.is_ok() => prepare_project_enclosure(cfg, &mut kept),
+                        _ => (Vec::new(), MechanicalPickTable::default()),
+                    };
+                    let enclosure_mode = project_enclosure
+                        .as_ref()
+                        .map_or(model_scene::MechanicalDisplayMode::Hidden, |c| c.mode);
+                    let mech_slices: Vec<model_scene::AssemblyMechanicalSlice<'_>> =
+                        enclosure_shells
+                            .iter()
+                            .map(|(mesh, place, pick_id, default_opacity)| {
+                                model_scene::AssemblyMechanicalSlice {
+                                    mesh,
+                                    place: *place,
+                                    pick_id: *pick_id,
+                                    default_opacity: *default_opacity,
+                                    mode: enclosure_mode,
+                                }
+                            })
+                            .collect();
                     let result = result.and_then(|(geometry, sources, stack)| {
                         let scene = if board {
-                            model_scene::build_with(geometry, &stack, &mut kept.packed)
+                            model_scene::build_with_shells(
+                                geometry,
+                                &mech_slices,
+                                &stack,
+                                &mut kept.packed,
+                            )
                         } else {
                             model_scene::build(geometry, &stack)
                         };
@@ -1073,23 +1603,26 @@ impl Worker {
                     Some((
                         result,
                         AssemblyPickTable::default(),
+                        mech_table,
                         AssemblyBuildStats::default(),
                         started,
                     ))
                 }));
-                let (result, assembly_pick_table, assembly_stats, started) = match made {
-                    Ok(Some(made)) => made,
-                    Ok(None) => continue,
-                    Err(_) => {
-                        kept = Kept::default();
-                        (
-                            Err("The 3D model could not be built (internal error)".to_owned()),
-                            AssemblyPickTable::default(),
-                            AssemblyBuildStats::default(),
-                            std::time::Instant::now(),
-                        )
-                    }
-                };
+                let (result, assembly_pick_table, mechanical_pick_table, assembly_stats, started) =
+                    match made {
+                        Ok(Some(made)) => made,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            kept = Kept::default();
+                            (
+                                Err("The 3D model could not be built (internal error)".to_owned()),
+                                AssemblyPickTable::default(),
+                                MechanicalPickTable::default(),
+                                AssemblyBuildStats::default(),
+                                std::time::Instant::now(),
+                            )
+                        }
+                    };
                 if std::env::var_os("SPARKSMITH_TIMINGS").is_some() {
                     eprintln!(
                         "sparksmith: model {ticket} packed for drawing in {:.2} s",
@@ -1101,6 +1634,7 @@ impl Worker {
                         ticket,
                         result,
                         assembly_pick_table,
+                        mechanical_pick_table,
                         assembly_stats,
                     })
                     .is_err()
@@ -1124,6 +1658,7 @@ pub(crate) fn live_board(
     let job = Job::Project(
         0,
         Arc::new(project.clone()),
+        ProjectEnclosureConfig::default(),
         Arc::new(AtomicBool::new(false)),
     );
     let (_, built) = build(job, &mut Kept::default());
@@ -1227,6 +1762,9 @@ pub struct SceneController {
     /// Hierarchical mapping from pick IDs in the active live Assembly 3D scene
     /// to board copper/component bodies, per-conductor interconnects, and shells.
     assembly_pick_table: AssemblyPickTable,
+    /// Shared pick-ID → B-Rep face table for rendered SolidCraft `.sc` mechanical
+    /// shells across both single-board PCB 3D and multi-PCB Assembly 3D.
+    mechanical_pick_table: MechanicalPickTable,
     assembly_stats: AssemblyBuildStats,
     status: Status,
     /// The camera each kind of model (board=0, package=1, assembly=2) was last seen with,
@@ -1259,6 +1797,7 @@ impl SceneController {
             shown_ticket: 0,
             sources: vec![],
             assembly_pick_table: AssemblyPickTable::default(),
+            mechanical_pick_table: MechanicalPickTable::default(),
             assembly_stats: AssemblyBuildStats::default(),
             status: Status::Idle,
             cameras: [None; 3],
@@ -1299,6 +1838,7 @@ impl SceneController {
         self.shown = None;
         self.sources.clear();
         self.assembly_pick_table.clear();
+        self.mechanical_pick_table.clear();
         self.prefetch = Prefetch::default();
     }
 
@@ -1347,9 +1887,12 @@ impl SceneController {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let job = match (&key, package) {
-            (ModelKey::Project(project), _) => {
-                Job::Project(ticket, Arc::clone(project), Arc::clone(&cancel))
-            }
+            (ModelKey::Project(project, _), _) => Job::Project(
+                ticket,
+                Arc::clone(project),
+                ProjectEnclosureConfig::default(),
+                Arc::clone(&cancel),
+            ),
             (ModelKey::Package(_), Some(package)) => match library() {
                 Ok(library) => {
                     Job::Package(ticket, Box::new(package.clone()), library.map(Box::new))
@@ -1363,6 +1906,34 @@ impl SceneController {
             },
             (ModelKey::Package(_), None) | (ModelKey::Assembly(_), _) => return,
         };
+        match self.worker.sender.send(job) {
+            Ok(()) => {
+                if let Some(previous) = self.cancel.replace(cancel) {
+                    previous.store(true, Ordering::Relaxed);
+                }
+                self.ticket = ticket;
+                self.sent.push((ticket, key.clone()));
+                self.key = Some(key);
+                self.status = Status::Building;
+            }
+            Err(error) => self.status = Status::Failed(error.to_string()),
+        }
+    }
+
+    /// Ask for a single-board PCB 3D model with optional linked `.sc` enclosure
+    /// overlay (`Hidden | XRay | Solid`). Toggling the enclosure mode reuses
+    /// the worker's cached board model and cached `.sc` meshes with zero rebuilds.
+    pub fn request_project(&mut self, project: Arc<Project>, enclosure: ProjectEnclosureConfig) {
+        let key = ModelKey::Project(Arc::clone(&project), enclosure.fingerprint());
+        if self.key.as_ref() == Some(&key) {
+            return;
+        }
+        let Some(ticket) = self.ticket.checked_add(1) else {
+            self.status = Status::Failed("model request identity exhausted".into());
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = Job::Project(ticket, project, enclosure, Arc::clone(&cancel));
         match self.worker.sender.send(job) {
             Ok(()) => {
                 if let Some(previous) = self.cancel.replace(cancel) {
@@ -1408,6 +1979,28 @@ impl SceneController {
     /// Resolve a 3D viewport pick ID in the active live Assembly scene to its top-level member.
     pub fn assembly_member(&self, pick_id: u64) -> Option<AssemblyMemberRef> {
         self.assembly_pick_table.member_of(pick_id)
+    }
+
+    /// Access the active multi-board Assembly pick table (for Measure / inspector tools).
+    pub fn assembly_pick_table(&self) -> &AssemblyPickTable {
+        &self.assembly_pick_table
+    }
+
+    /// Resolve a viewport [`crate::viewport::surface::SurfaceHit`] on a rendered
+    /// SolidCraft `.sc` mechanical shell (in either single-board PCB 3D or
+    /// multi-PCB Assembly 3D) into its persistent body/face name, analytic
+    /// surface, `.sc`-frame pick point, and unexploded scene normal.
+    pub fn mechanical_face_at(
+        &self,
+        hit: &crate::viewport::surface::SurfaceHit,
+    ) -> Option<MechanicalFacePick> {
+        self.mechanical_pick_table.face_at(hit)
+    }
+
+    /// Whether the active 3D scene currently contains any rendered mechanical shell.
+    #[cfg(test)]
+    pub fn has_mechanical_shells(&self) -> bool {
+        !self.mechanical_pick_table.is_empty()
     }
 
     /// Resolve a 3D viewport pick ID in the active live Assembly scene to its full
@@ -1578,6 +2171,7 @@ impl SceneController {
                     }
                     self.sources = sources;
                     self.assembly_pick_table = built.assembly_pick_table;
+                    self.mechanical_pick_table = built.mechanical_pick_table;
                     self.assembly_stats = built.assembly_stats;
                     self.shown = Some(key);
                     self.shown_ticket = built.ticket;
@@ -1702,7 +2296,7 @@ mod tests {
     fn project_keys_follow_identity_so_draft_edits_keep_the_board_model()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut engine = Engine::demo()?;
-        let key = ModelKey::Project(Arc::clone(engine.project_arc()));
+        let key = ModelKey::project(Arc::clone(engine.project_arc()));
         let mut draft = engine
             .drafts()
             .items
@@ -1724,7 +2318,7 @@ mod tests {
                 }],
             }),
         )?;
-        assert_eq!(key, ModelKey::Project(Arc::clone(engine.project_arc())));
+        assert_eq!(key, ModelKey::project(Arc::clone(engine.project_arc())));
         let instance = engine.project().instances[0].id;
         engine.apply(
             engine.revision(),
@@ -1738,16 +2332,16 @@ mod tests {
                 copper: None,
             }),
         )?;
-        assert_ne!(key, ModelKey::Project(Arc::clone(engine.project_arc())));
+        assert_ne!(key, ModelKey::project(Arc::clone(engine.project_arc())));
         engine.undo()?;
-        assert_eq!(key, ModelKey::Project(Arc::clone(engine.project_arc())));
+        assert_eq!(key, ModelKey::project(Arc::clone(engine.project_arc())));
         Ok(())
     }
 
     #[test]
     fn stale_models_stay_up_only_for_their_own_kind() -> Result<(), Box<dyn std::error::Error>> {
-        let project = ModelKey::Project(Arc::new(Engine::demo()?.project().clone()));
-        let newer = ModelKey::Project(Arc::new(Engine::demo()?.project().clone()));
+        let project = ModelKey::project(Arc::new(Engine::demo()?.project().clone()));
+        let newer = ModelKey::project(Arc::new(Engine::demo()?.project().clone()));
         let package = ModelKey::package(&demo_package()?).ok_or("package key")?;
         assert_eq!(display(None, &project, false), Display::Blank);
         assert_eq!(display(Some(&project), &project, true), Display::Current);
@@ -1762,8 +2356,8 @@ mod tests {
     #[test]
     fn a_settling_board_is_prepared_once_after_it_stops_changing()
     -> Result<(), Box<dyn std::error::Error>> {
-        let first = ModelKey::Project(Arc::new(Engine::demo()?.project().clone()));
-        let edited = ModelKey::Project(Arc::new(Engine::demo()?.project().clone()));
+        let first = ModelKey::project(Arc::new(Engine::demo()?.project().clone()));
+        let edited = ModelKey::project(Arc::new(Engine::demo()?.project().clone()));
         let mut prefetch = Prefetch::default();
         let delay = PREFETCH_DELAY.as_secs_f64();
         // Each change restarts the wait; nothing is built mid-gesture.
@@ -1827,13 +2421,19 @@ mod tests {
             }
         };
         let flag = || Arc::new(AtomicBool::new(false));
-        worker
-            .sender
-            .send(Job::Project(1, Arc::new(project), flag()))?;
+        worker.sender.send(Job::Project(
+            1,
+            Arc::new(project),
+            ProjectEnclosureConfig::default(),
+            flag(),
+        ))?;
         let first = wait(1)?.result?;
-        worker
-            .sender
-            .send(Job::Project(2, Arc::new(edited.clone()), flag()))?;
+        worker.sender.send(Job::Project(
+            2,
+            Arc::new(edited.clone()),
+            ProjectEnclosureConfig::default(),
+            flag(),
+        ))?;
         let (scene, sources) = wait(2)?.result?;
         let fresh = sparksmith_solidcraft::project::build_flat(
             &edited,
@@ -1880,9 +2480,17 @@ mod tests {
         let flag = || Arc::new(AtomicBool::new(false));
         let mut kept = Kept::default();
         let mut made = |board: &Arc<Project>| {
-            build(Job::Project(0, Arc::clone(board), flag()), &mut kept)
-                .1
-                .map(|(geometry, _, _)| geometry)
+            build(
+                Job::Project(
+                    0,
+                    Arc::clone(board),
+                    ProjectEnclosureConfig::default(),
+                    flag(),
+                ),
+                &mut kept,
+            )
+            .1
+            .map(|(geometry, _, _)| geometry)
         };
         // The drawn bodies' meshes, by identity.
         let meshes = |geometry: &[sparksmith_solidcraft::scene::Geometry]| {
@@ -1939,9 +2547,17 @@ mod tests {
         let flag = || Arc::new(AtomicBool::new(false));
         let mut kept = Kept::default();
         let made = |board: &Arc<Project>, kept: &mut Kept| {
-            build(Job::Project(0, Arc::clone(board), flag()), kept)
-                .1
-                .map(|(geometry, sources, _)| (geometry, sources))
+            build(
+                Job::Project(
+                    0,
+                    Arc::clone(board),
+                    ProjectEnclosureConfig::default(),
+                    flag(),
+                ),
+                kept,
+            )
+            .1
+            .map(|(geometry, sources, _)| (geometry, sources))
         };
         let copper = |kind: BodyKind| {
             matches!(
@@ -2036,17 +2652,23 @@ mod tests {
         };
         let (edited, refilled) = (board(1.0)?, board(2.0)?);
         let made = |project: &Arc<Project>| -> Result<Built, Box<dyn std::error::Error>> {
-            let job = Job::Project(0, Arc::clone(project), Arc::new(AtomicBool::new(false)));
+            let job = Job::Project(
+                0,
+                Arc::clone(project),
+                ProjectEnclosureConfig::default(),
+                Arc::new(AtomicBool::new(false)),
+            );
             let (_, built) = build(job, &mut Kept::default());
             let (geometry, sources, stack) = built?;
             Ok(Built {
                 ticket: 0,
                 result: Ok((model_scene::build(geometry, &stack)?, sources)),
                 assembly_pick_table: AssemblyPickTable::default(),
+                mechanical_pick_table: MechanicalPickTable::default(),
                 assembly_stats: AssemblyBuildStats::default(),
             })
         };
-        let key = |project: &Arc<Project>| ModelKey::Project(Arc::clone(project));
+        let key = |project: &Arc<Project>| ModelKey::project(Arc::clone(project));
         scene.request(key(&edited), None, || Ok(None));
         scene.request(key(&refilled), None, || Ok(None));
         assert_eq!(jobs.try_iter().count(), 2);
@@ -2095,9 +2717,12 @@ mod tests {
         assert_eq!(failed.ticket, 1);
         assert!(failed.result.is_err());
         let project = Arc::new(Engine::demo()?.project().clone());
-        worker
-            .sender
-            .send(Job::Project(2, project, Arc::new(AtomicBool::new(false))))?;
+        worker.sender.send(Job::Project(
+            2,
+            project,
+            ProjectEnclosureConfig::default(),
+            Arc::new(AtomicBool::new(false)),
+        ))?;
         let built = worker.receiver.recv_timeout(wait)?;
         assert_eq!(built.ticket, 2);
         assert!(built.result.is_ok());
@@ -2118,9 +2743,12 @@ mod tests {
                 .position
                 .x_nm
                 .checked_add(sparksmith_core::units::Nm::from_mm_f64_rounded(1.0)?)?;
-            worker
-                .sender
-                .send(Job::Project(ticket, Arc::new(board.clone()), flag()))?;
+            worker.sender.send(Job::Project(
+                ticket,
+                Arc::new(board.clone()),
+                ProjectEnclosureConfig::default(),
+                flag(),
+            ))?;
         }
         let mut answered = Vec::new();
         while let Ok(built) = worker
@@ -2148,6 +2776,7 @@ mod tests {
         worker.sender.send(Job::Project(
             1,
             Arc::new(broken),
+            ProjectEnclosureConfig::default(),
             Arc::new(AtomicBool::new(false)),
         ))?;
         worker
@@ -2208,7 +2837,7 @@ mod open_tests {
             egui::Context::default(),
             crate::viewport::Viewport::detached(),
         );
-        let demo = ModelKey::Project(Arc::new(Engine::demo()?.project().clone()));
+        let demo = ModelKey::project(Arc::new(Engine::demo()?.project().clone()));
         show(&mut scene, &demo)?;
         let framed = scene.viewport.camera();
         // The person looks somewhere far off the demo board.
@@ -2218,7 +2847,7 @@ mod open_tests {
         scene.viewport.set_camera(away);
         scene.document_opened();
         let opened = Engine::showcase()?;
-        let opened_key = ModelKey::Project(Arc::clone(opened.project_arc()));
+        let opened_key = ModelKey::project(Arc::clone(opened.project_arc()));
         show(&mut scene, &opened_key)?;
         let fitted = scene.viewport.camera();
         assert_ne!(fitted, away, "the opened board was not framed");
@@ -2231,7 +2860,7 @@ mod open_tests {
         let mut kept = fitted;
         kept.yaw += 0.3;
         scene.viewport.set_camera(kept);
-        show(&mut scene, &ModelKey::Project(Arc::new(edited)))?;
+        show(&mut scene, &ModelKey::project(Arc::new(edited)))?;
         assert_eq!(scene.viewport.camera(), kept);
         Ok(())
     }
@@ -2314,7 +2943,7 @@ mod open_tests {
         let demo = Engine::demo()?;
         show(
             &mut scene,
-            &ModelKey::Project(Arc::clone(demo.project_arc())),
+            &ModelKey::project(Arc::clone(demo.project_arc())),
         )?;
         // An edit of the previous project: its model is in the making.
         let mut edited = demo.project().clone();
@@ -2322,12 +2951,12 @@ mod open_tests {
             .position
             .x_nm
             .checked_add(sparksmith_core::units::Nm::from_mm_f64_rounded(1.0)?)?;
-        let edited = ModelKey::Project(Arc::new(edited));
+        let edited = ModelKey::project(Arc::new(edited));
         scene.request(edited.clone(), None, || Ok(None));
         assert_eq!(scene.display(&edited), Display::Stale);
         scene.document_opened();
         let opened = Engine::showcase()?;
-        let key = ModelKey::Project(Arc::clone(opened.project_arc()));
+        let key = ModelKey::project(Arc::clone(opened.project_arc()));
         // Before the opened project's model is even asked for, nothing of
         // the previous project is shown, also once its model arrives.
         let received = scene.received;
@@ -2406,10 +3035,10 @@ mod open_tests {
                 egui::Context::default(),
                 crate::viewport::Viewport::detached(),
             );
-            let demo = ModelKey::Project(Arc::new(Engine::demo()?.project().clone()));
+            let demo = ModelKey::project(Arc::new(Engine::demo()?.project().clone()));
             show(&mut scene, &demo)?;
             scene.viewport.take_published();
-            let key = ModelKey::Project(Arc::clone(engine.project_arc()));
+            let key = ModelKey::project(Arc::clone(engine.project_arc()));
             show(&mut scene, &key)?;
             let published = scene
                 .viewport
@@ -2512,17 +3141,22 @@ mod open_tests {
                     explode_axis: [0.0, 0.0, 1.0],
                     explode_distance_mm: 35.0,
                     mesh: None,
+                    design_path: None,
                 }],
                 display: AssemblyDisplayOptions {
                     explode_fraction: explode,
-                    mechanical_xray: xray,
+                    mechanical_mode: if xray {
+                        model_scene::MechanicalDisplayMode::XRay
+                    } else {
+                        model_scene::MechanicalDisplayMode::Solid
+                    },
                     isolated_board: None,
                 },
             };
 
         // 1. Cold build: both boards built and cached.
-        let (scene1, picks1, stats1) =
-            build_assembly(&make_input(1, 10.0, "rev-d-1", 0.0, false), None, &mut kept)?;
+        let (scene1, picks1, _mech1, stats1) =
+            build_assembly(&make_input(1, 10.0, "rev-d-1", 0.0, true), None, &mut kept)?;
         assert_eq!(stats1.boards_rebuilt, 2);
         assert_eq!(stats1.boards_reused, 0);
         assert!(!stats1.transform_only_repack);
@@ -2539,7 +3173,7 @@ mod open_tests {
         );
 
         // 2. Gizmo drag + explode slider + X-Ray: ZERO board rebuilds (transform-only repack).
-        let (scene2, _, stats2) =
+        let (scene2, _, _, stats2) =
             build_assembly(&make_input(2, 14.5, "rev-d-1", 0.5, true), None, &mut kept)?;
         assert_eq!(stats2.boards_rebuilt, 0);
         assert_eq!(stats2.boards_reused, 2);
@@ -2547,7 +3181,7 @@ mod open_tests {
         assert!(scene2.bounds.max.z > scene1.bounds.max.z);
 
         // 3. Daughter board revision hash changes: ONLY daughter rebuilds; main stays cached.
-        let (_, _, stats3) =
+        let (_, _, _, stats3) =
             build_assembly(&make_input(3, 14.5, "rev-d-2", 0.5, true), None, &mut kept)?;
         assert_eq!(stats3.boards_rebuilt, 1);
         assert_eq!(stats3.boards_reused, 1);
@@ -2710,7 +3344,7 @@ mod open_tests {
         };
 
         let mut kept = Kept::default();
-        let (scene, pick_table, _) = build_assembly(&input, None, &mut kept)?;
+        let (scene, pick_table, _, _) = build_assembly(&input, None, &mut kept)?;
 
         let graph = sparksmith_assembly::CrossBoardNetGraph {
             nets: vec![sparksmith_assembly::CrossBoardNet {
@@ -2903,8 +3537,8 @@ mod open_tests {
         };
 
         let mut kept = Kept::default();
-        let (flat_scene, _, stats_flat) = build_assembly(&flat_input, None, &mut kept)?;
-        let (folded_scene, folded_picks, stats_folded) =
+        let (flat_scene, _, _, stats_flat) = build_assembly(&flat_input, None, &mut kept)?;
+        let (folded_scene, folded_picks, _, stats_folded) =
             build_assembly(&folded_input, None, &mut kept)?;
         assert_eq!(stats_flat.boards_rebuilt, 1);
         assert_eq!(

@@ -12,15 +12,18 @@
 //! Strictly uses `ui_kit::Window`, `ui_kit::button`, and `crate::kit` rows so
 //! `xtask ui-containers`, `xtask ui-forms`, and `xtask raw-keys` all pass.
 use crate::kit::{self, severity::Level, toast};
+use crate::model_scene::MechanicalDisplayMode;
 use crate::pcb_renderer::{
     AssemblyGizmo, AssemblyOverlay, CollisionBox, CollisionSeverity, GizmoAxis, GizmoMode,
-    PortGizmo, PortGizmoStatus, SnapGuide,
+    MeasureDimension, PortGizmo, PortGizmoStatus, SnapGuide,
 };
 use crate::scene::{
     AssemblyBoardInput, AssemblyDisplayOptions, AssemblyMechanicalInput, AssemblyMemberRef,
-    AssemblySceneInput, SceneController,
+    AssemblySceneInput, MechanicalDesignCache, MechanicalOwner, SceneController,
+    invert_rigid_transform,
 };
 use crate::shell::{Group as RibbonGroup, Ribbon, Tab as RibbonTab, Tool as RibbonTool};
+use crate::viewport::surface::{Hovered, SurfaceHit, resolve_xray_surface_hit};
 use sparksmith_assembly::{
     AssemblyCheckReport, AssemblyConnection, AssemblyFinding, AssemblyMate, AssemblyMaterialKind,
     AssemblyMeshPart, AssemblySpec, BoardEntry, BoardSubstrate, CableHarnessInput,
@@ -28,7 +31,7 @@ use sparksmith_assembly::{
     FfcPinOrder, FindingSeverity, FlexInterconnectInput, HarnessWire, MateKind, NetBridge,
     NetBridgePurpose, NetDomain, PinMapMode, PortRef, ResolvedAssembly, ResolvedFfc,
     ResolvedHarness, ResolvedInterconnect, ResolvedPort, TransformSpec, UnifiedAssemblyBom, bom,
-    build_unified_bom_with_solver, check_assembly_with_solver, check_placed_port_compatibility,
+    build_unified_bom_with_resolved, check_placed_port_compatibility, check_resolved_assembly,
     classify_net_name, collect_assembly_mesh_parts,
 };
 use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
@@ -474,6 +477,9 @@ impl InterconnectEditorDraft {
                 PortRef::Mechanical { mechanical, port } => {
                     (mechanical.clone(), String::new(), port.clone())
                 }
+                PortRef::FaceFrame { body, .. } => {
+                    (body.clone(), String::new(), pr.display_label())
+                }
             }
         };
         match conn {
@@ -855,6 +861,79 @@ struct AssemblyUndoEntry {
     spec: AssemblySpec,
 }
 
+/// One picked entity in Assembly 3D Measure mode (unexploded assembly coords).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeasurePick {
+    pub label: String,
+    pub body_id: String,
+    pub is_mechanical: bool,
+    /// Unexploded assembly-space pick / anchor point (mm).
+    pub point_mm: [f64; 3],
+    /// Unexploded assembly-space unit outward normal.
+    pub normal: [f64; 3],
+    /// Unexploded assembly-space reference tangent (+X).
+    pub index_axis: [f64; 3],
+    /// Whether this entity carries a well-defined planar normal.
+    pub is_planar: bool,
+    /// Ready-to-commit [`PortRef`] in the owning rigid body's local frame.
+    pub port_ref: PortRef,
+    /// Optional unexploded assembly-space triangles of the picked B-Rep face
+    /// for exact face-to-face / point-to-face Euclidean witness distance.
+    pub face_triangles: Vec<[[f64; 3]; 3]>,
+}
+
+/// Exact 3D measurement readout between two [`MeasurePick`]s in unexploded
+/// assembly coordinates (mm).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeasureResult {
+    pub pick_a: MeasurePick,
+    pub pick_b: MeasurePick,
+    /// Closest witness point on entity A (unexploded assembly mm).
+    pub witness_a_mm: [f64; 3],
+    /// Closest witness point on entity B (unexploded assembly mm).
+    pub witness_b_mm: [f64; 3],
+    /// Exact Euclidean minimum distance `|witness_b - witness_a|` (mm).
+    pub distance_mm: f64,
+    /// Orthogonal components `witness_b - witness_a` (`[ΔX, ΔY, ΔZ]` mm).
+    pub delta_mm: [f64; 3],
+    /// True when both picked faces are parallel planes.
+    pub parallel_planes: bool,
+}
+
+impl MeasureResult {
+    /// Formatted viewport midpoint pill (`d = 12.40 mm · ΔX 0.00  ΔY 4.20  ΔZ 11.67`).
+    pub fn pill_label(&self) -> String {
+        format!(
+            "d = {:.2} mm · ΔX {:.2}  ΔY {:.2}  ΔZ {:.2}",
+            self.distance_mm,
+            self.delta_mm[0].abs(),
+            self.delta_mm[1].abs(),
+            self.delta_mm[2].abs(),
+        )
+    }
+}
+
+/// Draft form state for "Convert to Driving Mate…" in the Measure readout card.
+#[derive(Clone, Debug)]
+pub struct MeasureDrivingMateDraft {
+    pub open: bool,
+    pub kind: MateKind,
+    pub offset_mm_input: String,
+    /// When both bodies are grounded, `true` ungrounds body A; `false` ungrounds body B.
+    pub move_body_a: bool,
+}
+
+impl Default for MeasureDrivingMateDraft {
+    fn default() -> Self {
+        Self {
+            open: false,
+            kind: MateKind::PlanarFlush,
+            offset_mm_input: "0.000".into(),
+            move_body_a: false,
+        }
+    }
+}
+
 /// Draft form state for adding a cross-board [`NetBridge`] in the Assembly Inspector.
 #[derive(Clone, Debug, Default)]
 pub struct NetBridgeDraft {
@@ -887,15 +966,19 @@ pub struct AssemblyInspectorState {
     pub status_note: Option<String>,
     pub error: Option<String>,
     pub written_files: Vec<String>,
-    // --- Live 3D Assembly Viewport state (S3 + S4 + beta.3 Wave 4) ---
+    // --- Live 3D Assembly Viewport state (S3 + S4 + beta.3 Wave 4 + Track G) ---
     pub explode_fraction: f32,
-    pub mechanical_xray: bool,
+    pub mechanical_mode: MechanicalDisplayMode,
     pub show_collision_aabbs: bool,
     pub show_3d_notes: bool,
     pub show_ports: bool,
     pub mate_connect_mode: bool,
     pub selected_port_a: Option<PortRef>,
     pub hovered_port: Option<PortRef>,
+    pub measure_mode: bool,
+    pub measure_pick_a: Option<MeasurePick>,
+    pub measure_result: Option<MeasureResult>,
+    pub measure_mate_draft: MeasureDrivingMateDraft,
     pub selected_cross_net_idx: Option<usize>,
     pub selected_net_pick_id: Option<u64>,
     pub follow_net_xray: bool,
@@ -930,6 +1013,7 @@ pub struct AssemblyInspectorState {
     picking_save_as: Option<Receiver<Option<PathBuf>>>,
     picking_add_board: Option<Receiver<Option<PathBuf>>>,
     picking_export_dir: Option<Receiver<Option<PathBuf>>>,
+    mechanical_cache: MechanicalDesignCache,
 }
 
 impl Default for AssemblyInspectorState {
@@ -952,13 +1036,17 @@ impl Default for AssemblyInspectorState {
             error: None,
             written_files: Vec::new(),
             explode_fraction: 0.0,
-            mechanical_xray: false,
+            mechanical_mode: MechanicalDisplayMode::XRay,
             show_collision_aabbs: true,
             show_3d_notes: true,
             show_ports: false,
             mate_connect_mode: false,
             selected_port_a: None,
             hovered_port: None,
+            measure_mode: false,
+            measure_pick_a: None,
+            measure_result: None,
+            measure_mate_draft: MeasureDrivingMateDraft::default(),
             selected_cross_net_idx: None,
             selected_net_pick_id: None,
             follow_net_xray: false,
@@ -988,6 +1076,7 @@ impl Default for AssemblyInspectorState {
             picking_save_as: None,
             picking_add_board: None,
             picking_export_dir: None,
+            mechanical_cache: MechanicalDesignCache::default(),
         }
     }
 }
@@ -1455,11 +1544,9 @@ impl AssemblyInspectorState {
             .iter()
             .map(|(k, v)| (k.clone(), v))
             .collect();
-        let resolved =
-            ResolvedAssembly::solve_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
-        let report = check_assembly_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
-        let unified_bom =
-            build_unified_bom_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let base_dir = loaded.path.as_deref().and_then(Path::parent);
+        let (resolved, report, unified_bom) =
+            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1509,11 +1596,9 @@ impl AssemblyInspectorState {
             .iter()
             .map(|(k, v)| (k.clone(), v))
             .collect();
-        let resolved =
-            ResolvedAssembly::solve_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
-        let report = check_assembly_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
-        let unified_bom =
-            build_unified_bom_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let base_dir = loaded.path.as_deref().and_then(Path::parent);
+        let (resolved, report, unified_bom) =
+            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1587,11 +1672,9 @@ impl AssemblyInspectorState {
             .iter()
             .map(|(k, v)| (k.clone(), v))
             .collect();
-        let resolved =
-            ResolvedAssembly::solve_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
-        let report = check_assembly_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
-        let unified_bom =
-            build_unified_bom_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let base_dir = loaded_mut.path.as_deref().and_then(Path::parent);
+        let (resolved, report, unified_bom) =
+            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
         loaded_mut.spec = candidate;
         loaded_mut.resolved = resolved;
         loaded_mut.report = report;
@@ -1642,11 +1725,9 @@ impl AssemblyInspectorState {
             .iter()
             .map(|(k, v)| (k.clone(), v))
             .collect();
-        let resolved =
-            ResolvedAssembly::solve_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
-        let report = check_assembly_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
-        let unified_bom =
-            build_unified_bom_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let base_dir = loaded.path.as_deref().and_then(Path::parent);
+        let (resolved, report, unified_bom) =
+            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1706,11 +1787,9 @@ impl AssemblyInspectorState {
             .iter()
             .map(|(k, v)| (k.clone(), v))
             .collect();
-        let resolved =
-            ResolvedAssembly::solve_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
-        let report = check_assembly_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
-        let unified_bom =
-            build_unified_bom_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let base_dir = loaded.path.as_deref().and_then(Path::parent);
+        let (resolved, report, unified_bom) =
+            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1845,11 +1924,9 @@ impl AssemblyInspectorState {
             .iter()
             .map(|(k, v)| (k.clone(), v))
             .collect();
-        let resolved =
-            ResolvedAssembly::solve_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
-        let report = check_assembly_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
-        let unified_bom =
-            build_unified_bom_with_solver(&candidate, &refs, &SolidCraftAssemblySolver)?;
+        let base_dir = loaded.path.as_deref().and_then(Path::parent);
+        let (resolved, report, unified_bom) =
+            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -2443,19 +2520,17 @@ fn recompute_loaded(loaded: &mut LoadedAssembly) -> Result<(), String> {
         .iter()
         .map(|(k, v)| (k.clone(), v))
         .collect();
-    match (
-        ResolvedAssembly::solve_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver),
-        check_assembly_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver),
-        build_unified_bom_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver),
-    ) {
-        (Ok(resolved), Ok(report), Ok(unified_bom)) => {
+    let base_dir = loaded.path.as_deref().and_then(Path::parent);
+    let mut cache = MechanicalDesignCache::default();
+    match solve_assembly_full(&loaded.spec, &refs, base_dir, &mut cache) {
+        Ok((resolved, report, unified_bom)) => {
             loaded.resolved = resolved;
             loaded.report = report;
             loaded.unified_bom = unified_bom;
             loaded.solve_error = None;
             Ok(())
         }
-        (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+        Err(err) => {
             loaded.solve_error = Some(err.clone());
             Err(err)
         }
@@ -2510,10 +2585,9 @@ pub fn load_assembly(asm_path: &Path) -> Result<LoadedAssembly, String> {
     }
 
     let refs: BTreeMap<String, &Project> = projects.iter().map(|(k, v)| (k.clone(), v)).collect();
-    let solver = SolidCraftAssemblySolver;
-    let resolved = ResolvedAssembly::solve_with_solver(&spec, &refs, &solver)?;
-    let report = check_assembly_with_solver(&spec, &refs, &solver)?;
-    let unified_bom = build_unified_bom_with_solver(&spec, &refs, &solver)?;
+    let mut cache = MechanicalDesignCache::default();
+    let (resolved, report, unified_bom) =
+        solve_assembly_full(&spec, &refs, Some(base_dir), &mut cache)?;
 
     Ok(LoadedAssembly {
         path: Some(asm_path.to_path_buf()),
@@ -5043,13 +5117,9 @@ impl AssemblyInspectorState {
                 Some(err),
             )
         } else {
-            match (
-                ResolvedAssembly::solve_with_solver(&spec, &refs, &SolidCraftAssemblySolver),
-                check_assembly_with_solver(&spec, &refs, &SolidCraftAssemblySolver),
-                build_unified_bom_with_solver(&spec, &refs, &SolidCraftAssemblySolver),
-            ) {
-                (Ok(r), Ok(rep), Ok(bom)) => (r, rep, bom, None),
-                (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => (
+            match solve_assembly_full(&spec, &refs, None, &mut self.mechanical_cache) {
+                Ok((r, rep, bom)) => (r, rep, bom, None),
+                Err(err) => (
                     empty_resolved_assembly(),
                     empty_check_report(),
                     empty_unified_bom(),
@@ -5092,7 +5162,7 @@ impl AssemblyInspectorState {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         loaded.spec.name.hash(&mut hasher);
         ((self.explode_fraction * 1000.0).round() as i32).hash(&mut hasher);
-        self.mechanical_xray.hash(&mut hasher);
+        self.mechanical_mode.hash(&mut hasher);
         self.isolated_board.hash(&mut hasher);
 
         let mut boards = Vec::with_capacity(loaded.spec.boards.len());
@@ -5168,12 +5238,30 @@ impl AssemblyInspectorState {
             }
         }
 
+        let base_dir = loaded.path.as_deref().and_then(Path::parent);
         let mut mechanicals = Vec::with_capacity(loaded.resolved.mechanicals.len());
         for (idx, (id, mech)) in loaded.resolved.mechanicals.iter().enumerate() {
             id.hash(&mut hasher);
             mech.default_opacity.to_bits().hash(&mut hasher);
+            for row in &mech.transform.rotation {
+                for v in row {
+                    v.to_bits().hash(&mut hasher);
+                }
+            }
             for v in &mech.transform.translation {
                 v.to_bits().hash(&mut hasher);
+            }
+            let design_path = resolve_mechanical_design_path(mech.design_path.as_deref(), base_dir);
+            if let Some(p) = &design_path {
+                p.hash(&mut hasher);
+                if let Ok(meta) = std::fs::metadata(p) {
+                    meta.len().hash(&mut hasher);
+                    if let Ok(t) = meta.modified()
+                        && let Ok(d) = t.duration_since(std::time::UNIX_EPOCH)
+                    {
+                        d.as_nanos().hash(&mut hasher);
+                    }
+                }
             }
             let inner_bounds_mm = mech.inner_bounds.map(|b| (b.min, b.max));
             mechanicals.push(AssemblyMechanicalInput {
@@ -5184,6 +5272,7 @@ impl AssemblyInspectorState {
                 explode_axis: [0.0, 0.0, 1.0],
                 explode_distance_mm: (boards.len() + idx) as f64 * 24.0 + 18.0,
                 mesh: None,
+                design_path,
             });
         }
 
@@ -5194,7 +5283,7 @@ impl AssemblyInspectorState {
             mechanicals,
             display: AssemblyDisplayOptions {
                 explode_fraction: self.explode_fraction.clamp(0.0, 1.0),
-                mechanical_xray: self.mechanical_xray,
+                mechanical_mode: self.mechanical_mode,
                 isolated_board: self.isolated_board.clone(),
             },
         })
@@ -5307,6 +5396,34 @@ impl AssemblyInspectorState {
         }
 
         overlay.snap_guide = self.snap_guide.clone();
+
+        if let Some(res) = &self.measure_result {
+            let ea = body_explode_z(
+                loaded,
+                &res.pick_a.body_id,
+                res.pick_a.is_mechanical,
+                explode,
+            );
+            let eb = body_explode_z(
+                loaded,
+                &res.pick_b.body_id,
+                res.pick_b.is_mechanical,
+                explode,
+            );
+            overlay.measure = Some(MeasureDimension {
+                from_mm: [
+                    res.witness_a_mm[0] as f32,
+                    res.witness_a_mm[1] as f32,
+                    (res.witness_a_mm[2] + ea) as f32,
+                ],
+                to_mm: [
+                    res.witness_b_mm[0] as f32,
+                    res.witness_b_mm[1] as f32,
+                    (res.witness_b_mm[2] + eb) as f32,
+                ],
+                label: res.pill_label(),
+            });
+        }
 
         if self.show_ports || self.mate_connect_mode {
             let refs: BTreeMap<String, &Project> = loaded
@@ -5628,9 +5745,12 @@ impl AssemblyInspectorState {
             RibbonGroup {
                 label: "Inspect",
                 tools: vec![
-                    RibbonTool::new("asm-xray", "plane", "X-Ray")
-                        .selected(self.mechanical_xray)
-                        .tip("Toggle translucent Mechanical X-Ray shells"),
+                    RibbonTool::new("asm-measure", "dimension", "Measure")
+                        .selected(self.measure_mode)
+                        .tip("Measure 3D distance + ΔX/ΔY/ΔZ and convert to a driving mate (D)"),
+                    RibbonTool::new("asm-xray", "plane", self.mechanical_mode.label())
+                        .selected(self.mechanical_mode != MechanicalDisplayMode::Hidden)
+                        .tip("Cycle linked enclosure shells: Hidden → X-Ray → Solid"),
                     RibbonTool::new("asm-aabb", "sketch", "Collisions")
                         .selected(self.show_collision_aabbs)
                         .tip("Toggle live 3D collision & clearance AABB wireframes"),
@@ -5715,8 +5835,11 @@ impl AssemblyInspectorState {
                     self.error = Some(e);
                 }
             }
+            "asm-measure" => {
+                self.toggle_measure_mode();
+            }
             "asm-xray" => {
-                self.mechanical_xray = !self.mechanical_xray;
+                self.cycle_mechanical_mode();
             }
             "asm-aabb" => {
                 self.show_collision_aabbs = !self.show_collision_aabbs;
@@ -5820,9 +5943,23 @@ pub fn assembly_workspace_canvas_ui(
             scene.highlight_assembly_member(state.selected_member.as_ref());
         }
 
+        // Escape cancels active measurement picks (or exits Measure mode).
+        if state.measure_mode && crate::keys::pressed(ui.ctx(), "asm.measure-cancel") {
+            state.cancel_measure();
+        }
+
         // Handle interactive screen-space gizmo dragging before normal viewport click.
         let gizmo_consumed = handle_gizmo_drag(ui, state, scene, &overlay);
-        let port_consumed = if !gizmo_consumed && (state.show_ports || state.mate_connect_mode) {
+        let measure_consumed = if !gizmo_consumed && state.measure_mode {
+            handle_measure_interaction(ui, state, scene)
+        } else {
+            scene.viewport.set_hover(None);
+            false
+        };
+        let port_consumed = if !gizmo_consumed
+            && !measure_consumed
+            && (state.show_ports || state.mate_connect_mode)
+        {
             handle_port_gizmo_interaction(ui, state, scene)
         } else {
             state.hovered_port = None;
@@ -5831,6 +5968,7 @@ pub fn assembly_workspace_canvas_ui(
 
         let pick = scene.viewport.show(ui, crate::viewport::NavCaps::BOARD);
         if !gizmo_consumed
+            && !measure_consumed
             && !port_consumed
             && let Some(picked) = pick
         {
@@ -5854,6 +5992,11 @@ pub fn assembly_workspace_canvas_ui(
         // Render projected 3D Hub `ProjectNote` pins cleanly over the 3D viewport.
         if state.show_3d_notes && !state.hub_notes.is_empty() {
             paint_3d_note_pins(ui, state, scene);
+        }
+
+        // Render projected midpoint pill for active 3D Measure readout.
+        if let Some(measure) = &overlay.measure {
+            paint_measure_midpoint_pill(ui, scene, measure);
         }
 
         // Top-left compact status, selected-member, & live Cross-Board Net HUD pills.
@@ -6206,10 +6349,25 @@ fn render_assembly_dock_inspector(
             }) {
                 state.explode_fraction = (explode_pct / 100.0).clamp(0.0, 1.0);
             }
-            kit::check_row(ui, "Mechanical X-Ray", &mut state.mechanical_xray);
+            let enc_choices = [
+                (MechanicalDisplayMode::Hidden, "Hidden".to_owned()),
+                (MechanicalDisplayMode::XRay, "X-Ray".to_owned()),
+                (MechanicalDisplayMode::Solid, "Solid".to_owned()),
+            ];
+            kit::choice_row(ui, "Enclosure", &mut state.mechanical_mode, &enc_choices);
             kit::check_row(ui, "Follow-the-Net X-Ray", &mut state.follow_net_xray);
             kit::check_row(ui, "Collision AABBs", &mut state.show_collision_aabbs);
             kit::check_row(ui, "Show Ports", &mut state.show_ports);
+            if kit::check_row(ui, "Measure / Dimension (D)", &mut state.measure_mode)
+                && !state.measure_mode
+            {
+                state.measure_pick_a = None;
+                state.measure_result = None;
+                state.measure_mate_draft.open = false;
+            }
+            if state.measure_mode || state.measure_result.is_some() {
+                render_measure_panel(ui, state);
+            }
             if kit::check_row(ui, "Mate / Connect Port", &mut state.mate_connect_mode) {
                 if state.mate_connect_mode {
                     state.show_ports = true;
@@ -6658,11 +6816,917 @@ fn render_port_mate_connect_panel(ui: &mut egui::Ui, state: &mut AssemblyInspect
     }
 }
 
+/// Resolve a `LinkedMechanicalRef::design_path` relative to `base_dir` (when relative).
+fn resolve_mechanical_design_path(
+    design_path: Option<&str>,
+    base_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let raw = design_path?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else if let Some(dir) = base_dir {
+        Some(dir.join(p))
+    } else {
+        Some(p.to_path_buf())
+    }
+}
+
+/// Extract SolidCraft `NamedOrigin` ports for every `LinkedMechanicalRef` whose
+/// `.sc` file resolves on disk, reusing `cache` so unchanged files are never
+/// re-opened.
+fn extract_mechanical_ports(
+    spec: &AssemblySpec,
+    base_dir: Option<&Path>,
+    cache: &mut MechanicalDesignCache,
+) -> BTreeMap<String, Vec<sparksmith_core::interface::package::PlacedPort>> {
+    let mut out = BTreeMap::new();
+    for lm in &spec.linked_mechanicals {
+        let Some(sc_path) = resolve_mechanical_design_path(lm.design_path.as_deref(), base_dir)
+        else {
+            continue;
+        };
+        if let Ok(loaded) = cache.load(&sc_path, None)
+            && !loaded.named_origins.is_empty()
+        {
+            out.insert(lm.id.clone(), loaded.named_origins.clone());
+        }
+    }
+    out
+}
+
+/// Solve an assembly with real SolidCraft `NamedOrigin` mechanical ports wired
+/// into [`ResolvedAssembly::solve_with`], then run ERC and unified BOM rollup
+/// against the exact solved poses.
+fn solve_assembly_full(
+    spec: &AssemblySpec,
+    projects: &BTreeMap<String, &Project>,
+    base_dir: Option<&Path>,
+    cache: &mut MechanicalDesignCache,
+) -> Result<(ResolvedAssembly, AssemblyCheckReport, UnifiedAssemblyBom), String> {
+    let mech_ports = extract_mechanical_ports(spec, base_dir, cache);
+    let resolved =
+        ResolvedAssembly::solve_with(spec, projects, &mech_ports, &SolidCraftAssemblySolver)?;
+    let report = check_resolved_assembly(spec, &resolved, projects)?;
+    let bom = build_unified_bom_with_resolved(spec, &resolved, projects)?;
+    Ok((resolved, report, bom))
+}
+
+fn body_explode_z(
+    loaded: &LoadedAssembly,
+    body_id: &str,
+    is_mechanical: bool,
+    explode: f64,
+) -> f64 {
+    if is_mechanical {
+        loaded
+            .resolved
+            .mechanicals
+            .keys()
+            .position(|k| k == body_id)
+            .map_or(0.0, |idx| {
+                ((loaded.spec.boards.len() + idx) as f64 * 24.0 + 18.0) * explode
+            })
+    } else {
+        loaded
+            .spec
+            .boards
+            .iter()
+            .position(|b| b.id == body_id)
+            .map_or(0.0, |idx| (idx as f64) * 24.0 * explode)
+    }
+}
+
+impl AssemblyInspectorState {
+    /// Toggle interactive 3D Measure / Dimension mode (`D` / `Shift+D`).
+    pub fn toggle_measure_mode(&mut self) {
+        self.measure_mode = !self.measure_mode;
+        if self.measure_mode {
+            self.gizmo_mode = GizmoMode::None;
+            self.mate_connect_mode = false;
+            self.status_note = Some(
+                "Measure mode: click two ports, board faces, or enclosure walls (Esc cancels)."
+                    .into(),
+            );
+        } else {
+            self.measure_pick_a = None;
+            self.measure_mate_draft.open = false;
+        }
+    }
+
+    /// Cancel active measurement picks first, or exit Measure mode if empty (`Escape`).
+    pub fn cancel_measure(&mut self) {
+        if self.measure_pick_a.is_some()
+            || self.measure_result.is_some()
+            || self.measure_mate_draft.open
+        {
+            self.measure_pick_a = None;
+            self.measure_result = None;
+            self.measure_mate_draft.open = false;
+        } else {
+            self.measure_mode = false;
+        }
+    }
+
+    /// Cycle linked `.sc` enclosure display mode (`Hidden → X-Ray → Solid → Hidden`).
+    pub fn cycle_mechanical_mode(&mut self) -> MechanicalDisplayMode {
+        self.mechanical_mode = self.mechanical_mode.next();
+        self.mechanical_mode
+    }
+
+    /// Record one picked entity in Measure mode; the second pick computes the
+    /// exact Euclidean minimum distance + `ΔX/ΔY/ΔZ` in unexploded coordinates.
+    pub fn record_measure_pick(&mut self, pick: MeasurePick) {
+        match self.measure_pick_a.take() {
+            None => {
+                self.measure_result = None;
+                self.measure_mate_draft.open = false;
+                self.status_note = Some(format!(
+                    "Measure from {}: click second face, port, or enclosure wall.",
+                    pick.label
+                ));
+                self.measure_pick_a = Some(pick);
+            }
+            Some(pick_a) => {
+                let result = compute_measure_result(pick_a, pick);
+                self.measure_mate_draft.offset_mm_input = format!("{:.3}", result.distance_mm);
+                self.measure_mate_draft.kind = if result.parallel_planes {
+                    MateKind::PlanarFlush
+                } else {
+                    MateKind::Rigid
+                };
+                self.measure_mate_draft.open = false;
+                self.status_note = Some(result.pill_label());
+                self.measure_result = Some(result);
+            }
+        }
+    }
+
+    /// Convert the active 3D measurement into a parametric driving [`AssemblyMate`]
+    /// (`PlanarFlush` or `Rigid` with `offset_mm`) solved live via
+    /// [`SolidCraftAssemblySolver`]. When both bodies are grounded, ungrounds
+    /// body A (`move_body_a == true`) or body B (`move_body_a == false`).
+    pub fn convert_measurement_to_driving_mate(
+        &mut self,
+        kind: MateKind,
+        offset_mm: f64,
+        move_body_a: bool,
+    ) -> Result<String, String> {
+        let Some(result) = self.measure_result.clone() else {
+            return Err("No active measurement to convert into a driving mate".into());
+        };
+        if !offset_mm.is_finite() {
+            return Err("Offset must be a finite number in millimetres".into());
+        }
+        let key_a = (result.pick_a.body_id.clone(), result.pick_a.is_mechanical);
+        let key_b = (result.pick_b.body_id.clone(), result.pick_b.is_mechanical);
+        if key_a == key_b {
+            return Err("Pick faces on two different bodies to create a driving mate".into());
+        }
+        let offset_nm = Nm::from_mm_f64_rounded(offset_mm).map_err(|e| e.to_string())?;
+
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err("No active assembly".into());
+        };
+        let prev_spec = loaded.spec.clone();
+        let mut candidate = loaded.spec.clone();
+
+        let is_grounded = |spec: &AssemblySpec, id: &str, is_mech: bool| -> bool {
+            if is_mech {
+                spec.linked_mechanicals
+                    .iter()
+                    .find(|m| m.id == id)
+                    .is_some_and(|m| m.grounded)
+            } else {
+                spec.boards
+                    .iter()
+                    .find(|b| b.id == id)
+                    .is_some_and(|b| b.grounded)
+            }
+        };
+        let set_grounded = |spec: &mut AssemblySpec, id: &str, is_mech: bool, grounded: bool| {
+            if is_mech {
+                if let Some(m) = spec.linked_mechanicals.iter_mut().find(|m| m.id == id) {
+                    m.grounded = grounded;
+                }
+            } else if let Some(b) = spec.boards.iter_mut().find(|b| b.id == id) {
+                b.grounded = grounded;
+            }
+        };
+
+        let a_grounded = is_grounded(&candidate, &key_a.0, key_a.1);
+        let b_grounded = is_grounded(&candidate, &key_b.0, key_b.1);
+        if a_grounded && b_grounded {
+            if move_body_a {
+                set_grounded(&mut candidate, &key_a.0, key_a.1, false);
+            } else {
+                set_grounded(&mut candidate, &key_b.0, key_b.1, false);
+            }
+        }
+
+        let mut idx = candidate.mates.len() + 1;
+        let mate_id = loop {
+            let id = format!("mate_dim_{idx}");
+            if !candidate.mates.iter().any(|m| m.id == id) {
+                break id;
+            }
+            idx += 1;
+        };
+
+        // Ensure face normals oppose each other for PlanarFlush / Rigid face-to-face
+        // mating (`z_a · z_b = -1` in SolidCraft `Snap::Frame` with `flip = false`).
+        let dot_n = dot3_f64(result.pick_a.normal, result.pick_b.normal);
+        let port_b = if dot_n > 0.0
+            && let PortRef::FaceFrame {
+                body,
+                mechanical,
+                frame,
+                body_name,
+                face_name,
+            } = result.pick_b.port_ref.clone()
+        {
+            let tf = frame.to_transform3();
+            let neg_z = [-tf.rotation[0][2], -tf.rotation[1][2], -tf.rotation[2][2]];
+            let x = [tf.rotation[0][0], tf.rotation[1][0], tf.rotation[2][0]];
+            PortRef::FaceFrame {
+                body,
+                mechanical,
+                frame: TransformSpec::from_frame(tf.translation, neg_z, Some(x)),
+                body_name,
+                face_name,
+            }
+        } else {
+            result.pick_b.port_ref.clone()
+        };
+
+        // SolidCraft `Joint.offset` shifts B along A's `+Z` (`mating_axis`).
+        // Sign the offset so positive user clearance preserves the measured side of A.
+        let sign = {
+            let d = [
+                result.witness_b_mm[0] - result.witness_a_mm[0],
+                result.witness_b_mm[1] - result.witness_a_mm[1],
+                result.witness_b_mm[2] - result.witness_a_mm[2],
+            ];
+            let proj = dot3_f64(d, result.pick_a.normal);
+            if proj < -1e-6 { -1.0 } else { 1.0 }
+        };
+        let signed_offset_nm =
+            Nm::from_mm_f64_rounded(offset_nm.to_mm_f64() * sign).map_err(|e| e.to_string())?;
+
+        candidate.mates.push(AssemblyMate {
+            id: mate_id.clone(),
+            port_a: result.pick_a.port_ref.clone(),
+            port_b,
+            kind,
+            clocking_mdeg: Angle::ZERO,
+            offset_nm: signed_offset_nm,
+            suppressed: false,
+        });
+        candidate.validate()?;
+
+        let refs: BTreeMap<String, &Project> = loaded
+            .projects
+            .iter()
+            .map(|(k, v)| (k.clone(), v))
+            .collect();
+        let base_dir = loaded.path.as_deref().and_then(Path::parent);
+        let (resolved, report, unified_bom) =
+            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
+        loaded.spec = candidate;
+        loaded.resolved = resolved;
+        loaded.report = report;
+        loaded.unified_bom = unified_bom;
+        loaded.solve_error = None;
+        loaded.dirty = true;
+        if self.undo_stack.len() >= MAX_ASSEMBLY_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(AssemblyUndoEntry {
+            label: format!("driving mate '{mate_id}'"),
+            spec: prev_spec,
+        });
+        self.redo_stack.clear();
+        self.mark_mutated();
+        self.panel_plan = None;
+        self.measure_mate_draft.open = false;
+        self.error = None;
+        self.status_note = Some(format!(
+            "Created driving mate '{mate_id}' ({:.2} mm) solved live.",
+            offset_mm
+        ));
+        Ok(mate_id)
+    }
+}
+
+fn dot3_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn sub3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale3_f64(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn cross3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dist2_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d = sub3_f64(a, b);
+    dot3_f64(d, d)
+}
+
+fn norm_f64(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let l = dot3_f64(v, v).sqrt();
+    if l.is_finite() && l > 1e-12 {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        fallback
+    }
+}
+
+fn tangent_for_normal(n: [f64; 3]) -> [f64; 3] {
+    if n[2].abs() < 0.9 {
+        norm_f64(cross3_f64([0.0, 0.0, 1.0], n), [1.0, 0.0, 0.0])
+    } else {
+        [1.0, 0.0, 0.0]
+    }
+}
+
+/// Closest point on triangle `(a, b, c)` to query point `p` (Ericson, Real-Time Collision Detection).
+fn closest_point_on_triangle(p: [f64; 3], tri: [[f64; 3]; 3]) -> [f64; 3] {
+    let [a, b, c] = tri;
+    let ab = sub3_f64(b, a);
+    let ac = sub3_f64(c, a);
+    let ap = sub3_f64(p, a);
+    let d1 = dot3_f64(ab, ap);
+    let d2 = dot3_f64(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = sub3_f64(p, b);
+    let d3 = dot3_f64(ab, bp);
+    let d4 = dot3_f64(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return add3_f64(a, scale3_f64(ab, v));
+    }
+
+    let cp = sub3_f64(p, c);
+    let d5 = dot3_f64(ab, cp);
+    let d6 = dot3_f64(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return add3_f64(a, scale3_f64(ac, w));
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return add3_f64(b, scale3_f64(sub3_f64(c, b), w));
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    add3_f64(a, add3_f64(scale3_f64(ab, v), scale3_f64(ac, w)))
+}
+
+/// Closest point pair between two 3D line segments `p0..p1` and `q0..q1`.
+fn closest_points_segments(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    q0: [f64; 3],
+    q1: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
+    let d1 = sub3_f64(p1, p0);
+    let d2 = sub3_f64(q1, q0);
+    let r = sub3_f64(p0, q0);
+    let a = dot3_f64(d1, d1);
+    let e = dot3_f64(d2, d2);
+    let f = dot3_f64(d2, r);
+    let (s, t) = if a <= 1e-18 && e <= 1e-18 {
+        (0.0, 0.0)
+    } else if a <= 1e-18 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = dot3_f64(d1, r);
+        if e <= 1e-18 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = dot3_f64(d1, d2);
+            let denom = a * e - b * b;
+            let mut s = if denom.abs() > 1e-18 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    (
+        add3_f64(p0, scale3_f64(d1, s)),
+        add3_f64(q0, scale3_f64(d2, t)),
+    )
+}
+
+/// Exact closest witness point pair between two 3D triangles.
+fn closest_points_triangles(ta: [[f64; 3]; 3], tb: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3], f64) {
+    let mut best_a = ta[0];
+    let mut best_b = tb[0];
+    let mut best_d2 = dist2_f64(best_a, best_b);
+
+    let mut consider = |pa: [f64; 3], pb: [f64; 3]| {
+        let d2 = dist2_f64(pa, pb);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = pa;
+            best_b = pb;
+        }
+    };
+
+    // 1. Vertices of A to triangle B, and vertices of B to triangle A.
+    for v in ta {
+        consider(v, closest_point_on_triangle(v, tb));
+    }
+    for v in tb {
+        consider(closest_point_on_triangle(v, ta), v);
+    }
+    // 2. All 9 edge-edge pairs.
+    let edges_a = [(ta[0], ta[1]), (ta[1], ta[2]), (ta[2], ta[0])];
+    let edges_b = [(tb[0], tb[1]), (tb[1], tb[2]), (tb[2], tb[0])];
+    for (a0, a1) in edges_a {
+        for (b0, b1) in edges_b {
+            let (pa, pb) = closest_points_segments(a0, a1, b0, b1);
+            consider(pa, pb);
+        }
+    }
+    (best_a, best_b, best_d2)
+}
+
+/// Compute exact Euclidean minimum distance + orthogonal `ΔX/ΔY/ΔZ` between
+/// two picked entities in unexploded assembly coordinates.
+pub fn compute_measure_result(pick_a: MeasurePick, pick_b: MeasurePick) -> MeasureResult {
+    let parallel_planes = pick_a.is_planar
+        && pick_b.is_planar
+        && dot3_f64(pick_a.normal, pick_b.normal).abs() >= 1.0 - 1e-4;
+
+    let (witness_a_mm, witness_b_mm) = if parallel_planes {
+        // Exact perpendicular plane-to-plane clearance anchored at pick A's witness point.
+        let n = norm_f64(pick_a.normal, [0.0, 0.0, 1.0]);
+        let signed = dot3_f64(sub3_f64(pick_b.point_mm, pick_a.point_mm), n);
+        let b_proj = add3_f64(pick_a.point_mm, scale3_f64(n, signed));
+        (pick_a.point_mm, b_proj)
+    } else if !pick_a.face_triangles.is_empty() && !pick_b.face_triangles.is_empty() {
+        let mut best = (pick_a.point_mm, pick_b.point_mm, f64::INFINITY);
+        for &ta in pick_a.face_triangles.iter().take(128) {
+            for &tb in pick_b.face_triangles.iter().take(128) {
+                let (pa, pb, d2) = closest_points_triangles(ta, tb);
+                if d2 < best.2 {
+                    best = (pa, pb, d2);
+                }
+            }
+        }
+        (best.0, best.1)
+    } else if !pick_a.face_triangles.is_empty() {
+        let mut best = (pick_a.point_mm, f64::INFINITY);
+        for &ta in &pick_a.face_triangles {
+            let pa = closest_point_on_triangle(pick_b.point_mm, ta);
+            let d2 = dist2_f64(pa, pick_b.point_mm);
+            if d2 < best.1 {
+                best = (pa, d2);
+            }
+        }
+        (best.0, pick_b.point_mm)
+    } else if !pick_b.face_triangles.is_empty() {
+        let mut best = (pick_b.point_mm, f64::INFINITY);
+        for &tb in &pick_b.face_triangles {
+            let pb = closest_point_on_triangle(pick_a.point_mm, tb);
+            let d2 = dist2_f64(pick_a.point_mm, pb);
+            if d2 < best.1 {
+                best = (pb, d2);
+            }
+        }
+        (pick_a.point_mm, best.0)
+    } else {
+        (pick_a.point_mm, pick_b.point_mm)
+    };
+
+    let delta_mm = sub3_f64(witness_b_mm, witness_a_mm);
+    let distance_mm = dot3_f64(delta_mm, delta_mm).sqrt();
+
+    MeasureResult {
+        pick_a,
+        pick_b,
+        witness_a_mm,
+        witness_b_mm,
+        distance_mm,
+        delta_mm,
+        parallel_planes,
+    }
+}
+
+/// Interactive hover & click handler for Assembly 3D Measure mode (`D`).
+/// Picks resolved ports, board faces/edges, or rendered `.sc` enclosure faces
+/// using the unified X-Ray raycast priority rule and highlights hovered B-Rep faces.
+fn handle_measure_interaction(
+    ui: &egui::Ui,
+    state: &mut AssemblyInspectorState,
+    scene: &mut SceneController,
+) -> bool {
+    let Some(loaded) = state.loaded.as_ref() else {
+        scene.viewport.set_hover(None);
+        return false;
+    };
+    let (pointer_pos, primary_clicked, alt_held, any_down) = ui.input(|i| {
+        (
+            i.pointer.hover_pos(),
+            i.pointer.primary_clicked(),
+            i.modifiers.alt,
+            i.pointer.any_down(),
+        )
+    });
+    let Some(rect) = scene.viewport.rect() else {
+        scene.viewport.set_hover(None);
+        return false;
+    };
+    let Some(pointer) = pointer_pos.filter(|p| rect.contains(*p)) else {
+        scene.viewport.set_hover(None);
+        return false;
+    };
+
+    let explode = f64::from(state.explode_fraction.clamp(0.0, 1.0));
+    let refs: BTreeMap<String, &Project> = loaded
+        .projects
+        .iter()
+        .map(|(k, v)| (k.clone(), v))
+        .collect();
+
+    // 1. Check resolved ports within 14 pt if ports are shown (or close to pointer).
+    let mut nearest_port: Option<(f32, ResolvedPort)> = None;
+    for rp in loaded.resolved.all_resolved_ports(&loaded.spec, &refs) {
+        let (bid, is_mech) = rp.port_ref.body_key();
+        let mut origin = rp.origin_mm;
+        origin[2] += body_explode_z(loaded, bid, is_mech, explode);
+        let Some(screen) = scene.viewport.project_world_to_screen(origin) else {
+            continue;
+        };
+        let dist = pointer.distance(screen);
+        if dist <= 14.0 && nearest_port.as_ref().is_none_or(|(best, _)| dist < *best) {
+            nearest_port = Some((dist, rp));
+        }
+    }
+
+    if let Some((_, rp)) = nearest_port {
+        scene.viewport.set_hover(None);
+        state.hovered_port = Some(rp.port_ref.clone());
+        if primary_clicked {
+            let (body_id, is_mechanical) = rp.port_ref.body_key();
+            let pick = MeasurePick {
+                label: rp.port_ref.display_label(),
+                body_id: body_id.to_owned(),
+                is_mechanical,
+                point_mm: rp.origin_mm,
+                normal: rp.mating_axis,
+                index_axis: rp.index_axis,
+                is_planar: true,
+                port_ref: rp.port_ref.clone(),
+                face_triangles: Vec::new(),
+            };
+            state.record_measure_pick(pick);
+            return true;
+        }
+        return false;
+    }
+
+    // 2. Raycast all surfaces under pointer using unified X-Ray priority.
+    let hits = scene.viewport.surface_hits(pointer);
+    let chosen = resolve_xray_surface_hit(&hits, alt_held, |_| false);
+    if !any_down {
+        scene.viewport.set_hover(chosen.map(|h| Hovered::Face {
+            geometry: h.geometry,
+            face: h.face,
+        }));
+    }
+
+    if !primary_clicked {
+        return false;
+    }
+    let Some(hit) = chosen else {
+        return false;
+    };
+
+    if let Some(pick) = build_measure_pick_from_hit(loaded, scene, &hit, explode) {
+        state.record_measure_pick(pick);
+        return true;
+    }
+    false
+}
+
+/// Convert a viewport [`SurfaceHit`] on either a rendered `.sc` mechanical shell
+/// or a child PCB body into an unexploded [`MeasurePick`] carrying a local
+/// [`PortRef::FaceFrame`].
+fn build_measure_pick_from_hit(
+    loaded: &LoadedAssembly,
+    scene: &SceneController,
+    hit: &SurfaceHit,
+    explode: f64,
+) -> Option<MeasurePick> {
+    // 1. Rendered `.sc` enclosure / mechanical shell face via shared `MechanicalPickTable`.
+    if let Some(mech) = scene.mechanical_face_at(hit)
+        && let MechanicalOwner::AssemblyMechanical { mechanical_id, .. } = mech.owner
+        && let Some(rm) = loaded.resolved.mechanicals.get(&mechanical_id)
+    {
+        let inv_mech = invert_rigid_transform(&rm.transform);
+        let local_origin = inv_mech.apply(mech.point_scene_mm);
+        let local_normal = norm_f64(inv_mech.apply_vector(mech.normal_scene), [0.0, 0.0, 1.0]);
+        let local_x = tangent_for_normal(local_normal);
+        let frame = TransformSpec::from_frame(local_origin, local_normal, Some(local_x));
+        let label = match &mech.face_name {
+            Some(fn_) if !fn_.is_empty() => format!("{mechanical_id} · {} · {fn_}", mech.body_name),
+            _ => format!(
+                "{mechanical_id} · {} · face {}",
+                mech.body_name, mech.face_index
+            ),
+        };
+        let is_planar = matches!(
+            mech.surface,
+            Some(sparksmith_solidcraft::mechanical_mesh::MechanicalFaceSurface::Plane { .. })
+                | None
+        );
+        let ez = body_explode_z(loaded, &mechanical_id, true, explode);
+        let face_triangles = scene
+            .viewport
+            .face_triangles(hit, 256)
+            .into_iter()
+            .map(|tri| tri.map(|p| [p[0], p[1], p[2] - ez]))
+            .collect();
+        return Some(MeasurePick {
+            label,
+            body_id: mechanical_id.clone(),
+            is_mechanical: true,
+            point_mm: mech.point_scene_mm,
+            normal: mech.normal_scene,
+            index_axis: tangent_for_normal(mech.normal_scene),
+            is_planar,
+            port_ref: PortRef::face_frame(
+                mechanical_id,
+                true,
+                frame,
+                Some(mech.body_name),
+                mech.face_name,
+            ),
+            face_triangles,
+        });
+    }
+
+    // 2. Child PCB board face via `AssemblyPickTable`.
+    let pick_id = hit.item?;
+    let member = scene.assembly_pick_table().member_of(pick_id)?;
+    let AssemblyMemberRef::Board(board_id) = member else {
+        return None;
+    };
+    let rb = loaded.resolved.boards.get(&board_id)?;
+    let ez = body_explode_z(loaded, &board_id, false, explode);
+    let point_unexploded = [hit.point[0], hit.point[1], hit.point[2] - ez];
+    let normal_unexploded = norm_f64(hit.normal, [0.0, 0.0, 1.0]);
+    let inv_board = invert_rigid_transform(&rb.transform);
+    let local_origin = inv_board.apply(point_unexploded);
+    let local_normal = norm_f64(inv_board.apply_vector(normal_unexploded), [0.0, 0.0, 1.0]);
+    let local_x = tangent_for_normal(local_normal);
+    let frame = TransformSpec::from_frame(local_origin, local_normal, Some(local_x));
+    let body_name = match scene.assembly_pick_table().member_of(pick_id) {
+        Some(AssemblyMemberRef::Board(b)) => Some(b),
+        _ => None,
+    };
+    let face_tag = format!("face_{}", hit.face);
+    let label = format!("{board_id} · face {}", hit.face);
+    let face_triangles = scene
+        .viewport
+        .face_triangles(hit, 256)
+        .into_iter()
+        .map(|tri| tri.map(|p| [p[0], p[1], p[2] - ez]))
+        .collect();
+    Some(MeasurePick {
+        label,
+        body_id: board_id.clone(),
+        is_mechanical: false,
+        point_mm: point_unexploded,
+        normal: normal_unexploded,
+        index_axis: tangent_for_normal(normal_unexploded),
+        is_planar: true,
+        port_ref: PortRef::face_frame(board_id, false, frame, body_name, Some(face_tag)),
+        face_triangles,
+    })
+}
+
+/// Paint the projected 3D midpoint pill (`d = 12.40 mm · ΔX ... ΔY ... ΔZ ...`)
+/// over the Assembly 3D viewport.
+fn paint_measure_midpoint_pill(ui: &egui::Ui, scene: &SceneController, measure: &MeasureDimension) {
+    let mid = [
+        f64::from(measure.from_mm[0] + measure.to_mm[0]) * 0.5,
+        f64::from(measure.from_mm[1] + measure.to_mm[1]) * 0.5,
+        f64::from(measure.from_mm[2] + measure.to_mm[2]) * 0.5,
+    ];
+    let Some(pos) = scene.viewport.to_screen(mid) else {
+        return;
+    };
+    let t = sparksmith_ui::theme::Tokens::get();
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(
+        measure.label.clone(),
+        egui::FontId::proportional(t.font_small),
+        t.text,
+    );
+    let pad = egui::vec2(8.0, 4.0);
+    let rect =
+        egui::Rect::from_center_size(pos + egui::vec2(0.0, -14.0), galley.size() + pad * 2.0);
+    painter.rect_filled(rect, t.radius_sm, t.toolbar);
+    painter.rect_stroke(
+        rect,
+        t.radius_sm,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 189, 248)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, t.text);
+}
+
+/// Inspector Measure readout card & "Convert to Driving Mate…" controls.
+fn render_measure_panel(ui: &mut egui::Ui, state: &mut AssemblyInspectorState) {
+    if let Some(pick_a) = &state.measure_pick_a {
+        kit::value_row(ui, "From", &pick_a.label);
+        kit::note(ui, "Click a second port, board face, or enclosure wall.");
+        return;
+    }
+    let Some(res) = state.measure_result.clone() else {
+        kit::note(
+            ui,
+            "Click two ports, board faces, or enclosure walls to measure (Alt picks front X-Ray wall).",
+        );
+        return;
+    };
+
+    kit::value_row(ui, "From", &res.pick_a.label);
+    kit::value_row(ui, "To", &res.pick_b.label);
+    kit::value_row(ui, "Distance", &format!("{:.3} mm", res.distance_mm));
+    kit::value_row(
+        ui,
+        "ΔX / ΔY / ΔZ",
+        &format!(
+            "{:.3} / {:.3} / {:.3} mm",
+            res.delta_mm[0].abs(),
+            res.delta_mm[1].abs(),
+            res.delta_mm[2].abs(),
+        ),
+    );
+
+    let different_bodies = (res.pick_a.body_id.as_str(), res.pick_a.is_mechanical)
+        != (res.pick_b.body_id.as_str(), res.pick_b.is_mechanical);
+
+    kit::actions(ui, |ui| {
+        if different_bodies
+            && ui_kit::button(ui, "Convert to Driving Mate…", Button::Small).clicked()
+        {
+            state.measure_mate_draft.open = !state.measure_mate_draft.open;
+        }
+        if ui_kit::button(ui, "Clear", Button::Small).clicked() {
+            state.measure_pick_a = None;
+            state.measure_result = None;
+            state.measure_mate_draft.open = false;
+        }
+    });
+
+    if state.measure_mate_draft.open && different_bodies {
+        let kind_choices = [
+            (MateKind::PlanarFlush, "Planar Flush (3 DOF)".to_owned()),
+            (MateKind::Rigid, "Rigid (0 DOF)".to_owned()),
+        ];
+        kit::choice_row(
+            ui,
+            "Mate kind",
+            &mut state.measure_mate_draft.kind,
+            &kind_choices,
+        );
+        kit::text_row(
+            ui,
+            "Offset (mm)",
+            &mut state.measure_mate_draft.offset_mm_input,
+        );
+
+        let both_grounded = state.loaded.as_ref().is_some_and(|l| {
+            let g_a = if res.pick_a.is_mechanical {
+                l.spec
+                    .linked_mechanicals
+                    .iter()
+                    .find(|m| m.id == res.pick_a.body_id)
+                    .is_some_and(|m| m.grounded)
+            } else {
+                l.spec
+                    .boards
+                    .iter()
+                    .find(|b| b.id == res.pick_a.body_id)
+                    .is_some_and(|b| b.grounded)
+            };
+            let g_b = if res.pick_b.is_mechanical {
+                l.spec
+                    .linked_mechanicals
+                    .iter()
+                    .find(|m| m.id == res.pick_b.body_id)
+                    .is_some_and(|m| m.grounded)
+            } else {
+                l.spec
+                    .boards
+                    .iter()
+                    .find(|b| b.id == res.pick_b.body_id)
+                    .is_some_and(|b| b.grounded)
+            };
+            g_a && g_b
+        });
+        if both_grounded {
+            let move_choices = [
+                (false, format!("Move {}", res.pick_b.body_id)),
+                (true, format!("Move {}", res.pick_a.body_id)),
+            ];
+            kit::choice_row(
+                ui,
+                "Both grounded",
+                &mut state.measure_mate_draft.move_body_a,
+                &move_choices,
+            );
+        }
+
+        let mut apply_mate = false;
+        kit::actions(ui, |ui| {
+            if ui_kit::button(ui, "Apply Driving Mate", Button::Primary).clicked() {
+                apply_mate = true;
+            }
+            if ui_kit::button(ui, "Cancel", Button::Small).clicked() {
+                state.measure_mate_draft.open = false;
+            }
+        });
+        if apply_mate {
+            match state
+                .measure_mate_draft
+                .offset_mm_input
+                .trim()
+                .parse::<f64>()
+            {
+                Ok(offset_mm) => {
+                    let kind = state.measure_mate_draft.kind;
+                    let move_a = state.measure_mate_draft.move_body_a;
+                    if let Err(err) =
+                        state.convert_measurement_to_driving_mate(kind, offset_mm, move_a)
+                    {
+                        state.error = Some(err);
+                    }
+                }
+                Err(_) => {
+                    state.error = Some("Enter a valid numeric offset in millimetres.".into());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sparksmith_assembly::{
         AssemblyConnection, AssemblyMate, BoardEntry, MateKind, PortRef, TransformSpec,
+        build_unified_bom_with_solver, check_assembly_with_solver,
     };
     use sparksmith_core::Engine;
     use sparksmith_core::format::{EditorFile, FILE_VERSION};
@@ -7054,7 +8118,7 @@ mod tests {
         state.gizmo_mode = GizmoMode::Translate;
         state.show_collision_aabbs = true;
         state.explode_fraction = 0.5;
-        state.mechanical_xray = true;
+        state.mechanical_mode = MechanicalDisplayMode::XRay;
         let overlay = state.build_overlay();
         assert!(!overlay.collisions.is_empty());
         assert!(overlay.gizmo.is_some());
@@ -7063,7 +8127,10 @@ mod tests {
         state.apply_gizmo_delta(&b2, GizmoAxis::Z, 12.0)?;
         let scene_input = state.build_scene_input().ok_or("scene input")?;
         assert!((scene_input.display.explode_fraction - 0.5).abs() < 1e-4);
-        assert!(scene_input.display.mechanical_xray);
+        assert_eq!(
+            scene_input.display.mechanical_mode,
+            MechanicalDisplayMode::XRay
+        );
 
         // Verify canonical hop trace formatting.
         let hop = CrossBoardHop {
@@ -7821,6 +8888,200 @@ mod tests {
         };
         let saved: AssemblySpec = serde_json::from_slice(bytes.as_ref())?;
         assert!(saved.net_bridges.iter().any(|b| b.id == bridge_id));
+        Ok(())
+    }
+
+    /// Track G2 headless integration test:
+    /// - Real `.sc` enclosure file loads evaluated B-Rep meshes (cached across repacks)
+    ///   AND real SolidCraft `NamedOrigin`s wired into `ResolvedAssembly::solve_with`.
+    /// - Interactive 3D Measure computes exact Euclidean distance + `ΔX/ΔY/ΔZ` + overlay pill.
+    /// - "Convert to Driving Mate…" pushes a `PortRef::FaceFrame` `PlanarFlush` mate
+    ///   solved cleanly via `SolidCraftAssemblySolver`.
+    #[test]
+    fn assembly_3d_measure_real_sc_enclosure_and_convert_to_driving_mate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_assembly::LinkedMechanicalRef;
+        use sparksmith_solidcraft::linked_design::LinkedDesign;
+
+        let dir = tempfile::tempdir()?;
+        let sc_path = dir.path().join("housing.solidcraft");
+        let mut sc = LinkedDesign::new("Housing")?;
+        sc.solid_box("Shell", [0.0, 0.0, 0.0], [60.0, 40.0, 20.0])?;
+        sc.add_named_origin(
+            "housing.boss_top",
+            [10.0, 10.0, 20.0],
+            [0.0, 0.0, -1.0],
+            Some([1.0, 0.0, 0.0]),
+        )?;
+        let write_sc = |target: &str,
+                        write: &mut dyn FnMut(&str) -> sparksmith_solidcraft::Result<()>|
+         -> sparksmith_solidcraft::Result<()> { write(target) };
+        let sc_str = sc_path.to_str().ok_or("non-utf8 sc path")?;
+        sc.save(sparksmith_solidcraft::native::files::NewFile::new(
+            sc_str, &write_sc,
+        ))?;
+
+        let project = Engine::demo()?.project().clone();
+        let mut spec = AssemblySpec::new(
+            "MeasureDrivingMate",
+            vec![BoardEntry {
+                id: "main".into(),
+                title: Some("Main PCB".into()),
+                prefix: None,
+                board_id: None,
+                project_path: Some("main.sparksmith".into()),
+                grounded: true,
+                initial_pose: TransformSpec::IDENTITY,
+                substrate: BoardSubstrate::Rigid,
+                thickness_override_nm: None,
+                bend_angle_overrides_mdeg: BTreeMap::new(),
+            }],
+        );
+        spec.linked_mechanicals.push(LinkedMechanicalRef {
+            id: "housing".into(),
+            mechanical_id: None,
+            design_path: Some(sc_path.to_string_lossy().into_owned()),
+            name: Some("Housing".into()),
+            grounded: true,
+            initial_pose: TransformSpec::IDENTITY,
+            default_opacity: Some(35),
+            inner_bounds_nm: None,
+        });
+
+        let mut projects = BTreeMap::new();
+        projects.insert("main".to_owned(), project);
+        let refs: BTreeMap<String, &Project> =
+            projects.iter().map(|(k, v)| (k.clone(), v)).collect();
+
+        let mut cache = MechanicalDesignCache::default();
+        let (resolved, report, unified_bom) =
+            solve_assembly_full(&spec, &refs, Some(dir.path()), &mut cache)?;
+        assert_eq!(cache.len(), 1, ".sc design must be cached after solve");
+
+        // 1. Real SolidCraft NamedOrigin resolves through `PortRef::Mechanical`!
+        let origin_port =
+            resolved.resolve_port(&PortRef::mechanical("housing", "housing.boss_top"), &refs)?;
+        assert!((origin_port.origin_mm[0] - 10.0).abs() < 1e-4);
+        assert!((origin_port.origin_mm[2] - 20.0).abs() < 1e-4);
+
+        let mut state = AssemblyInspectorState {
+            loaded: Some(LoadedAssembly {
+                path: Some(dir.path().join("asm.sparksmith-asm.json")),
+                dirty: false,
+                spec,
+                projects,
+                drafts: BTreeMap::new(),
+                board_revisions: BTreeMap::new(),
+                board_statuses: BTreeMap::new(),
+                solve_error: None,
+                resolved,
+                report,
+                unified_bom,
+            }),
+            mechanical_cache: cache,
+            ..AssemblyInspectorState::default()
+        };
+
+        // 2. Scene input carries real `.sc` path (not AABB box fallback) and 3-state display mode.
+        let scene_input = state.build_scene_input().ok_or("scene input")?;
+        assert_eq!(scene_input.mechanicals.len(), 1);
+        assert_eq!(
+            scene_input.mechanicals[0].design_path.as_deref(),
+            Some(sc_path.as_path())
+        );
+        assert_eq!(
+            scene_input.display.mechanical_mode,
+            MechanicalDisplayMode::XRay
+        );
+
+        // 3. Enter Measure mode, pick main board top face (z=1.6, +Z) and housing interior ceiling (z=20.0, -Z).
+        state.toggle_measure_mode();
+        assert!(state.measure_mode);
+        let pick_board = MeasurePick {
+            label: "main · top face".into(),
+            body_id: "main".into(),
+            is_mechanical: false,
+            point_mm: [10.0, 10.0, 1.6],
+            normal: [0.0, 0.0, 1.0],
+            index_axis: [1.0, 0.0, 0.0],
+            is_planar: true,
+            port_ref: PortRef::face_frame(
+                "main",
+                false,
+                TransformSpec::from_frame(
+                    [10.0, 10.0, 1.6],
+                    [0.0, 0.0, 1.0],
+                    Some([1.0, 0.0, 0.0]),
+                ),
+                Some("main".into()),
+                Some("top_face".into()),
+            ),
+            face_triangles: Vec::new(),
+        };
+        let pick_wall = MeasurePick {
+            label: "housing · Shell · ceiling".into(),
+            body_id: "housing".into(),
+            is_mechanical: true,
+            point_mm: [10.0, 10.0, 20.0],
+            normal: [0.0, 0.0, -1.0],
+            index_axis: [1.0, 0.0, 0.0],
+            is_planar: true,
+            port_ref: PortRef::face_frame(
+                "housing",
+                true,
+                TransformSpec::from_frame(
+                    [10.0, 10.0, 20.0],
+                    [0.0, 0.0, -1.0],
+                    Some([1.0, 0.0, 0.0]),
+                ),
+                Some("Shell".into()),
+                Some("F1:end".into()),
+            ),
+            face_triangles: Vec::new(),
+        };
+        state.record_measure_pick(pick_board);
+        state.record_measure_pick(pick_wall);
+        let res = state.measure_result.as_ref().ok_or("measure result")?;
+        assert!(
+            (res.distance_mm - 18.4).abs() < 1e-4,
+            "d={}",
+            res.distance_mm
+        );
+        assert!((res.delta_mm[0]).abs() < 1e-4);
+        assert!((res.delta_mm[1]).abs() < 1e-4);
+        assert!((res.delta_mm[2] - 18.4).abs() < 1e-4);
+        assert!(res.parallel_planes);
+
+        // Verify MeasureDimension overlay & pill formatting.
+        let overlay = state.build_overlay();
+        let m_ov = overlay.measure.as_ref().ok_or("measure overlay")?;
+        assert!(
+            m_ov.label.contains("d = 18.40 mm") && m_ov.label.contains("ΔZ 18.40"),
+            "unexpected pill label: {}",
+            m_ov.label
+        );
+
+        // 4. Convert to Driving Mate (PlanarFlush, 5.0 mm clearance, move body A = "main" while housing stays grounded).
+        let mate_id =
+            state.convert_measurement_to_driving_mate(MateKind::PlanarFlush, 5.0, true)?;
+        let loaded = state.loaded.as_ref().ok_or("loaded")?;
+        assert!(loaded.spec.mates.iter().any(|m| m.id == mate_id));
+        assert!(
+            loaded.resolved.conflicts.is_empty(),
+            "conflicts: {:?}",
+            loaded.resolved.conflicts
+        );
+        assert!(
+            loaded.resolved.solver_errors.is_empty(),
+            "errors: {:?}",
+            loaded.resolved.solver_errors
+        );
+        let main_rb = loaded.resolved.boards.get("main").ok_or("main board")?;
+        let solved_top_z = main_rb.transform.apply([10.0, 10.0, 1.6])[2];
+        assert!(
+            (solved_top_z - 15.0).abs() < 1e-2,
+            "expected main top face at z=15.0 mm (5.0 mm clearance from housing z=20.0), got {solved_top_z:.4}"
+        );
         Ok(())
     }
 }

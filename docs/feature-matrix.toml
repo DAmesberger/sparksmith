@@ -4,7 +4,7 @@
 
 [meta]
 schema_version = 1
-walked_ui_commands = 213
+walked_ui_commands = 217
 walked_panels = 16
 walked_core_operations = 15
 walked_core_queries = 53
@@ -915,8 +915,12 @@ title = "Native Parametric SolidCraft 3D Export & Linked Assemblies"
 workspace = "pcb-3d"
 unique_differentiator = true
 commands = [
+    "asm.enclosure-mode",
+    "asm.measure",
+    "asm.measure-cancel",
     "file.export",
     "file.export-studio-render",
+    "pcb.enclosure-mode",
     "project.assembly",
 ]
 panels = []

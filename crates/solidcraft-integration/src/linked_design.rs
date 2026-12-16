@@ -253,6 +253,27 @@ impl LinkedDesign {
         })
     }
 
+    /// Add a named joint origin (`doc.assembly.origins`) on the root occurrence.
+    pub fn add_named_origin(
+        &mut self,
+        name: &str,
+        point: [f64; 3],
+        z: [f64; 3],
+        x: Option<[f64; 3]>,
+    ) -> Result<()> {
+        let mut params = json!({
+            "name": name,
+            "occurrence": 0,
+            "point": point,
+            "z": z,
+        });
+        if let Some(x_dir) = x {
+            params["x"] = json!(x_dir);
+        }
+        self.native.call("joint.origin", params)?;
+        Ok(())
+    }
+
     /// A sketch `name` on the plane `[origin, x, y]` projecting the face of
     /// the linked `body` at `at` (the edges follow that face when the link
     /// is updated), extruded by `distance` along the plane's normal into a
@@ -659,6 +680,17 @@ impl LinkedDesign {
     /// Save this design as a new file (test fixtures).
     pub fn save(&self, output: crate::native::files::NewFile<'_>) -> Result<()> {
         self.native.save_new(output)
+    }
+
+    /// Extract all non-excluded mechanical body meshes (preserving `tri_face`,
+    /// `edges`, `edge_faces`, persistent face names, and analytic face surfaces)
+    /// plus non-excluded `doc.assembly.origins` (`NamedOrigin`s) as
+    /// [`sparksmith_core::interface::package::PlacedPort`]s.
+    pub fn extract_mechanical_bodies(
+        &self,
+        exclude_board: Option<&BoardLink>,
+    ) -> Result<crate::mechanical_mesh::LoadedMechanicalDesign> {
+        crate::mechanical_mesh::extract_mechanical_bodies(&self.native, exclude_board)
     }
 
     /// The component that links `design` (the board's published design),

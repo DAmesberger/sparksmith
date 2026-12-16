@@ -504,4 +504,105 @@ mod tests {
         assert_eq!(solved.board_dof.get("daughter"), Some(&1));
         Ok(())
     }
+
+    /// `PortRef::FaceFrame` + `SolidCraftAssemblySolver` solves a `PlanarFlush`
+    /// mate with `offset_nm` cleanly against a grounded enclosure wall, and
+    /// `LoadedMechanicalDesign::named_origins` wires `PortRef::Mechanical`!
+    #[test]
+    fn face_frame_and_named_origin_solve_against_enclosure_via_solidcraft_solver()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_assembly::{
+            AssemblyMate, AssemblySpec, BoardEntry, BoardSubstrate, LinkedMechanicalRef, MateKind,
+            PortRef, ResolvedAssembly, TransformSpec,
+        };
+        use sparksmith_core::Engine;
+        use sparksmith_core::units::{Angle, Nm};
+
+        let mut sc = crate::linked_design::LinkedDesign::new("Chassis")?;
+        sc.solid_box("Wall", [0.0, 0.0, 0.0], [80.0, 50.0, 20.0])?;
+        sc.native_mut().call(
+            "joint.origin",
+            serde_json::json!({
+                "name": "wall.datum_z",
+                "occurrence": 0,
+                "point": [10.0, 10.0, 20.0],
+                "z": [0.0, 0.0, -1.0],
+                "x": [1.0, 0.0, 0.0],
+            }),
+        )?;
+        let loaded_mech = sc.extract_mechanical_bodies(None)?;
+        let mut mech_ports = BTreeMap::new();
+        mech_ports.insert("chassis".to_owned(), loaded_mech.named_origins);
+
+        let project = Engine::demo()?.project().clone();
+        let mut projects = BTreeMap::new();
+        projects.insert("main".to_owned(), &project);
+
+        let mut spec = AssemblySpec::new(
+            "EnclosureFlush",
+            vec![BoardEntry {
+                id: "main".into(),
+                title: None,
+                prefix: None,
+                board_id: None,
+                project_path: Some("main.sparksmith".into()),
+                grounded: false,
+                initial_pose: TransformSpec::IDENTITY,
+                substrate: BoardSubstrate::Rigid,
+                thickness_override_nm: None,
+                bend_angle_overrides_mdeg: BTreeMap::new(),
+            }],
+        );
+        spec.linked_mechanicals.push(LinkedMechanicalRef {
+            id: "chassis".into(),
+            mechanical_id: None,
+            design_path: Some("chassis.sc".into()),
+            name: Some("Chassis".into()),
+            grounded: true,
+            initial_pose: TransformSpec::IDENTITY,
+            default_opacity: Some(35),
+            inner_bounds_nm: None,
+        });
+        spec.mates.push(AssemblyMate {
+            id: "board_to_wall".into(),
+            port_a: PortRef::mechanical("chassis", "wall.datum_z"),
+            port_b: PortRef::face_frame(
+                "main",
+                false,
+                TransformSpec::from_frame(
+                    [10.0, 10.0, 1.6],
+                    [0.0, 0.0, 1.0],
+                    Some([1.0, 0.0, 0.0]),
+                ),
+                Some("main".into()),
+                Some("top_face".into()),
+            ),
+            kind: MateKind::PlanarFlush,
+            clocking_mdeg: Angle::ZERO,
+            offset_nm: Nm::from_mm_f64_rounded(5.0)?,
+            suppressed: false,
+        });
+
+        let resolved =
+            ResolvedAssembly::solve_with(&spec, &projects, &mech_ports, &SolidCraftAssemblySolver)?;
+        assert!(
+            resolved.conflicts.is_empty(),
+            "conflicts: {:?}",
+            resolved.conflicts
+        );
+        assert!(
+            resolved.solver_errors.is_empty(),
+            "errors: {:?}",
+            resolved.solver_errors
+        );
+        let rb = resolved.boards.get("main").ok_or("main board")?;
+        // NamedOrigin at z=20 facing -Z with +5 mm offset along -Z => board top (local z=1.6) sits at z=15.0 => board origin z=13.4!
+        let board_top_z = rb.transform.apply([10.0, 10.0, 1.6])[2];
+        assert!(
+            (board_top_z - 15.0).abs() < 1e-3,
+            "expected board top at z=15.0 mm (5 mm below wall z=20), got {board_top_z:.4}"
+        );
+        assert_eq!(rb.dof, 3, "PlanarFlush leaves 3 in-plane DOF");
+        Ok(())
+    }
 }

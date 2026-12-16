@@ -191,7 +191,7 @@ impl PcbEditor {
                 None
             }
             Ok((value, define)) => {
-                self.first = define;
+                self.first = define.into_iter().collect();
                 let mut next = d.clone();
                 next.value = Some(value);
                 edit.sent = Some(engine.revision());

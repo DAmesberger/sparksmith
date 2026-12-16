@@ -1524,6 +1524,8 @@ impl App {
             let mut pdn_mode = self.pdn_heatmap.mode();
             let mut pdn_rail = self.pdn_heatmap.selected_rail();
             let mut explode = self.scene.viewport.explode();
+            let has_enclosure = !project.assembly_links.is_empty();
+            let mut enclosure_mode = self.pcb.enclosure_mode();
             let prev_backdrop = self.scene.viewport.backdrop();
             let prev_studio = self.scene.viewport.studio_preset();
             let mut backdrop = prev_backdrop;
@@ -1538,6 +1540,9 @@ impl App {
                 &mut follow,
                 &follow_label,
                 &mut explode,
+                has_enclosure.then_some(crate::layer_view::EnclosurePopoverControls {
+                    mode: &mut enclosure_mode,
+                }),
                 Some(crate::layer_view::PdnPopoverControls {
                     mode: &mut pdn_mode,
                     selected_rail: &mut pdn_rail,
@@ -1553,6 +1558,9 @@ impl App {
             ) {
                 self.scene.viewport.set_layers(view.clone());
                 self.pcb.set_layer_view(view);
+            }
+            if has_enclosure && enclosure_mode != self.pcb.enclosure_mode() {
+                self.pcb.set_enclosure_mode(enclosure_mode);
             }
             if backdrop != prev_backdrop || studio_preset != prev_studio {
                 self.scene.viewport.set_backdrop(backdrop);

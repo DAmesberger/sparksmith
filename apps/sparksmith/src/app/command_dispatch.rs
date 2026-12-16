@@ -180,6 +180,9 @@ impl App {
     }
 
     pub(super) fn workspace_contexts(&self) -> Vec<Context> {
+        if self.assembly.workspace_active {
+            return crate::commands::active_contexts(Context::Assembly);
+        }
         let inner = match self.workspace {
             Workspace::Part => self.part.shortcut_context(),
             Workspace::Schematic => self.schematic.shortcut_context(),
@@ -229,6 +232,16 @@ impl App {
                     Err("No recent projects".into())
                 }
 
+                AppCommand::CycleEnclosureMode
+                    if self.engine.project().assembly_links.is_empty() =>
+                {
+                    Err("Link a SolidCraft enclosure design first".into())
+                }
+                AppCommand::AssemblyMeasure | AppCommand::AssemblyEnclosureMode
+                    if !self.assembly.workspace_active =>
+                {
+                    Err("Switch to the Assembly 3D workspace to use it".into())
+                }
                 AppCommand::Home if self.in_home() => Err("Already on the Home screen".into()),
                 AppCommand::Home
                 | AppCommand::New
@@ -490,6 +503,18 @@ impl App {
             AppCommand::View3d(view) => self.view_3d(view),
             AppCommand::ToggleRealistic => self.toggle_realistic(),
             AppCommand::ToggleFollowNet => self.toggle_follow_net(),
+            AppCommand::CycleEnclosureMode => {
+                self.window().show_pcb(true);
+                let mode = self.pcb.cycle_enclosure_mode();
+                self.say(Level::Info, format!("Enclosure overlay: {}", mode.label()));
+            }
+            AppCommand::AssemblyMeasure => {
+                self.assembly.toggle_measure_mode();
+            }
+            AppCommand::AssemblyEnclosureMode => {
+                let mode = self.assembly.cycle_mechanical_mode();
+                self.say(Level::Info, format!("Assembly enclosure: {}", mode.label()));
+            }
             AppCommand::ToggleSpotTool => {
                 crate::spot_tool::toggle();
             }

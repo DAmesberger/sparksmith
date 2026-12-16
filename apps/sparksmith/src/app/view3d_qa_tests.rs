@@ -107,7 +107,7 @@ fn the_pdn_dropdowns_in_the_layers_popover_choose_mode_and_rail() -> Fallible {
 /// The board's model shown in PCB 3D, waited for.
 fn model_shown(ax: &mut Ax) -> Fallible {
     let shown = |ax: &Ax| {
-        let key = crate::scene::ModelKey::Project(Arc::clone(ax.app.engine.project_arc()));
+        let key = crate::scene::ModelKey::project(Arc::clone(ax.app.engine.project_arc()));
         ax.app.scene.display(&key) == crate::scene::Display::Current
     };
     for _ in 0..24_000 {

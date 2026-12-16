@@ -198,6 +198,15 @@ pub enum PlacedPortOwner {
         feature_id: BoardFeatureId,
         face: Layer,
     },
+    /// A SolidCraft `NamedOrigin` extracted from a linked `.sc` mechanical design.
+    Mechanical { name: String },
+    /// A synthetic planar frame picked on a board or linked mechanical face.
+    FaceFrame {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face: Option<String>,
+    },
 }
 
 /// One electrical contact of a placed mating port, in board coordinates (mm).

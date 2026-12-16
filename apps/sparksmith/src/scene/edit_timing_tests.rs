@@ -59,7 +59,7 @@ pub(super) fn frame(
     if let Some(error) = polled.errors.into_iter().next() {
         return Err(error.into());
     }
-    let key = ModelKey::Project(Arc::clone(engine.project_arc()));
+    let key = ModelKey::project(Arc::clone(engine.project_arc()));
     scene.request(key.clone(), None, || Ok(None));
     scene.receive();
     if let Status::Failed(error) = scene.status() {
@@ -224,7 +224,7 @@ fn esp32_track_width_edit_in_the_app() -> Fallible {
         if polled.stored > 0 && refilled.is_none() {
             refilled = Some(Instant::now());
         }
-        let key = ModelKey::Project(Arc::clone(engine.project_arc()));
+        let key = ModelKey::project(Arc::clone(engine.project_arc()));
         scene.request(key.clone(), None, || Ok(None));
         scene.receive();
         if let Status::Failed(error) = scene.status() {

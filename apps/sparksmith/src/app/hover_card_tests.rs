@@ -125,7 +125,7 @@ fn the_board_and_3d_say_the_same_of_a_part() -> Fallible {
         let project = Arc::clone(ax.app.engine.project_arc());
         ax.app
             .scene
-            .display(&crate::scene::ModelKey::Project(project))
+            .display(&crate::scene::ModelKey::project(project))
             == crate::scene::Display::Current
     })?;
     ax.settle();

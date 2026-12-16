@@ -23,7 +23,7 @@ pub mod solver;
 
 pub use bom::{
     BomItemKind, UnifiedAssemblyBom, UnifiedBomLine, UnifiedBomRow, build_unified_bom,
-    build_unified_bom_with_solver,
+    build_unified_bom_with_resolved, build_unified_bom_with_solver,
 };
 pub use compat::{
     CompatibilityIssue, CompatibilityMode, CompatibilityReport, DEFAULT_CONTACT_MATCH_TOLERANCE_MM,

@@ -11,23 +11,28 @@
 //! words, before anything is committed. Hover reads the cached meshes
 //! only; nothing here rebuilds geometry or traces a model but a pick.
 use super::draw::Surface;
-use super::state::{Picked, seat, words};
+use super::state::{PendingFollowedFace, Picked, seat, words};
 use crate::pcb_editor::floorplan_paint::{FloorplanPaintCtx, paint_floorplan_layer};
 use crate::pcb_editor::plan_card::FloorplanSelection;
 use crate::pcb_editor::{PcbEditor, Tool};
 use crate::refusal;
-use crate::scene::SceneController;
+use crate::scene::{MechanicalFacePick, MechanicalOwner, SceneController};
 use crate::viewport::Viewport;
-use crate::viewport::surface::{Hovered, SurfaceHit};
+use crate::viewport::surface::{Hovered, SurfaceHit, resolve_xray_surface_hit};
 use egui::{Pos2, Ui};
+use sparksmith_core::interface::assembly_link::NewReference;
 use sparksmith_core::layout::dimensions::view;
 use sparksmith_core::layout::dimensions::{FeatureGeometry, features, model};
 #[cfg(test)]
 use sparksmith_core::layout::outline::BoardShapeEvaluator;
 use sparksmith_core::library::footprint_source::{SketchCurveId, SketchRef};
-use sparksmith_core::model::board::ConstraintTarget;
-use sparksmith_core::model::dimension::{BoardRef, FeatureRef, PadPoint};
+use sparksmith_core::model::assembly_link::{AssemblyLinkId, Consumer};
+use sparksmith_core::model::board::{BoardShape, ConstraintTarget};
+use sparksmith_core::model::dimension::{
+    BoardRef, BodyName, FaceName, FeatureRef, FollowedFaceId, PadPoint,
+};
 use sparksmith_core::{Engine, Id, Layer, Operation, PadId, Project};
+use std::path::PathBuf;
 
 /// How near the pointer an edge is taken instead of the face under it
 /// (screen points): Solidcraft's edge pick reach (`viewport.rs`, `pick`).
@@ -65,6 +70,71 @@ enum Target {
         curve: SketchCurveId,
         geometry: FeatureGeometry,
     },
+    /// A B-Rep face on a rendered linked SolidCraft `.sc` enclosure shell.
+    EnclosureFace {
+        link: AssemblyLinkId,
+        label: String,
+        sc_path: PathBuf,
+        design_path: PathBuf,
+        body: String,
+        face: String,
+        pick_sc_mm: [f64; 3],
+        geometry: usize,
+        name: String,
+    },
+}
+
+/// Whether a mechanical face pick is likely traceable in the board plane
+/// (vertical wall square to the board or vertical cylinder/cone axis).
+fn is_traceable_enclosure_face(pick: &MechanicalFacePick) -> bool {
+    use sparksmith_solidcraft::mechanical_mesh::MechanicalFaceSurface as S;
+    if pick.face_name.is_none() {
+        return false;
+    }
+    match pick.surface {
+        Some(S::Plane { .. }) => pick.normal_scene[2].abs() <= 1e-3,
+        Some(S::Cylinder { .. } | S::Cone { .. }) => true,
+        None => true,
+        Some(S::Sphere { .. } | S::Torus { .. }) => false,
+    }
+}
+
+/// Friendly display name for a newly traced linked `.sc` enclosure face.
+fn enclosure_face_display_name(body: &str, face: &str, geometry: &FeatureGeometry) -> String {
+    match geometry {
+        FeatureGeometry::Line { a, b } => {
+            let pa = a.to_mm_f64();
+            let pb = b.to_mm_f64();
+            let dx = pb[0] - pa[0];
+            let dy = pb[1] - pa[1];
+            let role = if dx.abs() < 1e-3 {
+                "vertical wall"
+            } else if dy.abs() < 1e-3 {
+                "horizontal wall"
+            } else {
+                "wall"
+            };
+            if body.is_empty() {
+                format!("{role} ({face})")
+            } else {
+                format!("{body} · {role}")
+            }
+        }
+        FeatureGeometry::Point { .. } => {
+            if body.is_empty() {
+                format!("axis ({face})")
+            } else {
+                format!("{body} · axis")
+            }
+        }
+        _ => {
+            if body.is_empty() {
+                face.to_owned()
+            } else {
+                format!("{body} · {face}")
+            }
+        }
+    }
 }
 
 impl PcbEditor {
@@ -83,6 +153,7 @@ impl PcbEditor {
         project: &Project,
         scene: &SceneController,
         pos: Pos2,
+        alt_held: bool,
     ) -> Option<(Target, Hovered)> {
         let viewport = &scene.viewport;
         // The part a body is the 3D model of; pads, copper and fills are
@@ -100,11 +171,71 @@ impl PcbEditor {
                 board_reach(at),
             )
         };
+        // Unified X-Ray picking priority: in Solid mode nearest hit wins; in
+        // X-Ray mode opaque PCB bodies win over front translucent enclosure
+        // shells unless no opaque body lies behind, Alt is held, or Pick #1 is
+        // already a part and the pointer hovers a traceable enclosure wall.
+        let hits = viewport.surface_hits(pos);
+        let pick1_is_part = self
+            .dims
+            .picks
+            .first()
+            .is_some_and(|p| matches!(p.reference, BoardRef::Part(_)));
+        let under = resolve_xray_surface_hit(&hits, alt_held, |h| {
+            pick1_is_part
+                && scene.mechanical_face_at(h).is_some_and(|m| {
+                    matches!(m.owner, MechanicalOwner::PcbAssemblyLink { .. })
+                        && is_traceable_enclosure_face(&m)
+                })
+        });
+        let under_enclosure = under.and_then(|hit| {
+            let mech = scene.mechanical_face_at(&hit)?;
+            let MechanicalOwner::PcbAssemblyLink {
+                link_id,
+                label,
+                sc_path,
+                design_path,
+            } = mech.owner
+            else {
+                return None;
+            };
+            let face = mech.face_name?;
+            let existing_name = project
+                .assembly_links
+                .iter()
+                .find(|l| l.id == link_id)
+                .and_then(|l| {
+                    l.references
+                        .iter()
+                        .find(|r| r.body.0 == mech.body_name && r.face.0 == face)
+                        .map(|r| r.name.clone())
+                });
+            let name = existing_name.unwrap_or_else(|| format!("{} · {}", mech.body_name, face));
+            Some((
+                Target::EnclosureFace {
+                    link: link_id,
+                    label,
+                    sc_path,
+                    design_path,
+                    body: mech.body_name,
+                    face,
+                    pick_sc_mm: mech.pick_sc_mm,
+                    geometry: mech.geometry,
+                    name,
+                },
+                Hovered::Face {
+                    geometry: mech.geometry,
+                    face: mech.face_index,
+                },
+            ))
+        });
+        if let Some((target, hovered)) = under_enclosure {
+            return Some((target, hovered));
+        }
         // What the pointer is over. On a part's body, a board edge flush
         // with it (J1's front on the bottom edge) is not taken: the part's
         // face or edges are. A board edge is taken off the parts: over the
         // board's own bodies, or just off the board.
-        let under = viewport.surface_hit(pos);
         let over_part = under
             .and_then(|hit| hit.item)
             .is_some_and(|item| part_of(item).is_some());
@@ -192,7 +323,147 @@ impl PcbEditor {
             Target::Board { curve, geometry } => {
                 Ok(self.pick_board(project, SketchRef::Curve(curve.clone()), *geometry))
             }
+            Target::EnclosureFace {
+                link,
+                label,
+                sc_path,
+                design_path,
+                body,
+                face,
+                pick_sc_mm,
+                ..
+            } => self.pick_enclosure_face(
+                project,
+                *link,
+                label,
+                sc_path,
+                design_path,
+                body,
+                face,
+                *pick_sc_mm,
+            ),
         }
+    }
+
+    /// Resolve a clicked linked `.sc` enclosure B-Rep face: reuses an existing
+    /// [`FollowedFaceId`] if `(body, face)` is already followed on `link`, or
+    /// traces it via `LinkedDesign::trace` and stages a [`PendingFollowedFace`]
+    /// for atomic commit on Enter (leaving zero orphan `FollowedFace` on Esc).
+    #[allow(clippy::too_many_arguments)]
+    fn pick_enclosure_face(
+        &self,
+        project: &Project,
+        link: AssemblyLinkId,
+        label: &str,
+        sc_path: &std::path::Path,
+        design_path: &std::path::Path,
+        body: &str,
+        face: &str,
+        pick_sc_mm: [f64; 3],
+    ) -> Result<Picked, String> {
+        let asm_link = project
+            .assembly_links
+            .iter()
+            .find(|l| l.id == link)
+            .ok_or_else(|| "The linked design is no longer attached to this board".to_owned())?;
+
+        // 1. Reuse existing FollowedFace if this (body, face) is already followed.
+        if let Some(existing) = asm_link
+            .references
+            .iter()
+            .find(|r| r.body.0 == body && r.face.0 == face)
+        {
+            let reference = BoardRef::FollowedFace {
+                link,
+                id: existing.id,
+            };
+            return Ok(Picked {
+                words: words(project, self.shape.evaluator, &reference, None, true),
+                reference,
+                geometry: existing.geometry,
+                z: seat(project, Layer::Top),
+                pending_followed: None,
+            });
+        }
+
+        // 2. Following a new enclosure face adds fixed geometry to the board sketch.
+        if !matches!(project.board_shape, BoardShape::Sketch(_)) {
+            return Err(
+                "Convert the board outline to a sketch before dimensioning to an enclosure wall"
+                    .into(),
+            );
+        }
+
+        let copy = sparksmith_io::assembly_link::copy(sc_path).map_err(|e| {
+            format!(
+                "Could not read the linked design at {}: {e}",
+                sc_path.display()
+            )
+        })?;
+        let (linked, newer) =
+            sparksmith_solidcraft::linked_design::LinkedDesign::open(&copy.path.to_string_lossy())
+                .map_err(|e| format!("Could not open the linked design: {e}"))?;
+        if newer {
+            return Err(
+                "This linked design was saved by a newer SolidCraft than this Sparksmith can read"
+                    .into(),
+            );
+        }
+        let board_link = linked
+            .board_link(&copy.folder, design_path)
+            .map_err(|e| format!("Could not locate this board inside the linked design: {e}"))?;
+        let (traced, trace_pick) = linked
+            .trace(&board_link, body, face, pick_sc_mm)
+            .map_err(|e| refusal::shown_error(&e))?;
+
+        let built_on = sparksmith_io::interface::Publication::open(design_path)
+            .ok()
+            .and_then(|pub_| pub_.sidecar().ok().flatten())
+            .map(|sidecar| {
+                linked
+                    .built_on(&board_link, &sidecar, face)
+                    .into_iter()
+                    .filter_map(|u| {
+                        let d = sidecar.datums.iter().find(|d| d.token == u.token)?;
+                        Some(Consumer {
+                            feature: u.feature,
+                            datum: d.id,
+                            slot: d.slot,
+                            via: u.via,
+                            token: u.token,
+                            name: d.name.clone(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let face_name = enclosure_face_display_name(body, face, &traced.geometry);
+        let card_words = if label.is_empty() {
+            face_name.clone()
+        } else {
+            format!("{label} · {face_name}")
+        };
+        let next_id = FollowedFaceId(asm_link.next_ref);
+        let reference = BoardRef::FollowedFace { link, id: next_id };
+
+        Ok(Picked {
+            reference,
+            geometry: traced.geometry,
+            z: seat(project, Layer::Top),
+            words: card_words,
+            pending_followed: Some(PendingFollowedFace {
+                link,
+                reference: NewReference {
+                    body: BodyName(body.to_owned()),
+                    face: FaceName(face.to_owned()),
+                    pick: trace_pick,
+                    name: face_name,
+                    geometry: traced.geometry,
+                    built_on,
+                },
+            }),
+        })
     }
 
     /// A model pick at `at`, a board point on `instance`'s 3D model (on
@@ -229,6 +500,7 @@ impl PcbEditor {
             ),
             reference,
             geometry,
+            pending_followed: None,
         })
     }
 
@@ -251,6 +523,7 @@ impl PcbEditor {
             z: seat(project, placement.layer),
             words: words(project, self.shape.evaluator, &reference, None, true),
             reference,
+            pending_followed: None,
         })
     }
 
@@ -267,6 +540,7 @@ impl PcbEditor {
             reference,
             geometry,
             z: seat(project, Layer::Top),
+            pending_followed: None,
         }
     }
 
@@ -298,8 +572,9 @@ impl PcbEditor {
         let over_label = pointer.is_some_and(|p| self.over_dimension_label(p));
         // The tool's hover: highlighted while nothing but the pointer moves.
         let moving = ui.input(|i| i.pointer.any_down());
+        let alt_held = ui.input(|i| i.modifiers.alt);
         let hovered = if armed && !moving && !over_label {
-            pointer.and_then(|p| self.target_at(project, scene, p).map(|(_, h)| h))
+            pointer.and_then(|p| self.target_at(project, scene, p, alt_held).map(|(_, h)| h))
         } else {
             None
         };
@@ -330,7 +605,7 @@ impl PcbEditor {
                 if let Some(at) = at {
                     self.begin_pick();
                     let found = self
-                        .target_at(project, scene, at)
+                        .target_at(project, scene, at, alt_held)
                         .map(|(target, _)| self.pick_target(project, &target));
                     self.take_pick(found);
                 }

@@ -16,6 +16,7 @@ pub mod look_graph;
 pub mod looks;
 pub mod marking;
 pub mod material;
+pub mod mechanical_mesh;
 pub mod models;
 pub mod native;
 pub mod pad_outline;

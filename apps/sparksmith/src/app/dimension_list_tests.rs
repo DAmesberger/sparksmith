@@ -25,7 +25,7 @@ fn esp32() -> Fallible<Engine> {
 fn until_shown(ax: &mut Ax) -> Fallible {
     for _ in 0..24_000 {
         ax.frame(vec![]);
-        let key = crate::scene::ModelKey::Project(Arc::clone(ax.app.engine.project_arc()));
+        let key = crate::scene::ModelKey::project(Arc::clone(ax.app.engine.project_arc()));
         if let crate::scene::Status::Failed(e) = ax.app.scene.status() {
             return Err(e.clone().into());
         }
@@ -285,7 +285,7 @@ fn the_updating_chip_sits_beside_the_issues_badge() -> Fallible {
         .wait_current(&ax.app.engine)
         .map_err(|why| format!("the issues of the moved part are checked: {why}"))?;
     ax.frame(vec![]);
-    let now = crate::scene::ModelKey::Project(Arc::clone(ax.app.engine.project_arc()));
+    let now = crate::scene::ModelKey::project(Arc::clone(ax.app.engine.project_arc()));
     assert_eq!(
         ax.app.scene.display(&now),
         crate::scene::Display::Stale,

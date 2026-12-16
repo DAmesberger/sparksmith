@@ -7,11 +7,12 @@
 //! the plugged-in [`AssemblySolver`] (`SolidCraftAssemblySolver` in production,
 //! or [`AcyclicTreeSolver`] in pure-Rust unit tests).
 use crate::compat::{
-    CompatibilityMode, CompatibilityReport, check_placed_port_compatibility, is_coaxial_seated,
+    CompatibilityMode, CompatibilityReport, FACE_FRAME_PORT_FAMILY,
+    check_placed_port_compatibility, is_coaxial_seated,
 };
 use crate::flex::{effective_bend_regions, fold_point_on_flex_board, folded_board_aabb};
 use crate::mesh::{cross3, dot3, normalize_or};
-use crate::model::{AssemblySpec, BoardSubstrate, FlexBendRegion, PortRef};
+use crate::model::{AssemblySpec, BoardSubstrate, FlexBendRegion, PortRef, TransformSpec};
 use crate::solver::{
     AcyclicTreeSolver, AssemblySolveRequest, AssemblySolver, MateConflict, MateSolveError,
     SolverBody, SolverMateInput, SolverPortFrame,
@@ -21,6 +22,7 @@ use sparksmith_core::interface::package::{
     PlacedPort, PlacedPortContact, PlacedPortOwner, all_board_ports, board_feature_ports,
     instance_ports,
 };
+use sparksmith_core::library::port::{Keying, PortGender, PortInterface};
 use sparksmith_core::model::Project;
 use std::collections::BTreeMap;
 
@@ -535,6 +537,47 @@ impl ResolvedAssembly {
                     })?;
                 (local, rm.transform)
             }
+            PortRef::FaceFrame {
+                body,
+                mechanical: false,
+                frame,
+                body_name,
+                face_name,
+            } => {
+                let rb = self
+                    .boards
+                    .get(body)
+                    .ok_or_else(|| format!("assembly.mates: unknown board '{body}'"))?;
+                let mut local = face_frame_local_port(
+                    body,
+                    false,
+                    *frame,
+                    body_name.as_deref(),
+                    face_name.as_deref(),
+                );
+                fold_placed_port(&mut local, &rb.effective_bends);
+                (local, rb.transform)
+            }
+            PortRef::FaceFrame {
+                body,
+                mechanical: true,
+                frame,
+                body_name,
+                face_name,
+            } => {
+                let rm = self
+                    .mechanicals
+                    .get(body)
+                    .ok_or_else(|| format!("assembly.mates: unknown linked_mechanical '{body}'"))?;
+                let local = face_frame_local_port(
+                    body,
+                    true,
+                    *frame,
+                    body_name.as_deref(),
+                    face_name.as_deref(),
+                );
+                (local, rm.transform)
+            }
         };
 
         let origin_mm = world_tf.apply(local.origin_mm);
@@ -588,6 +631,9 @@ impl ResolvedAssembly {
                     PlacedPortOwner::BoardHole { feature_id, face } => {
                         PortRef::board_hole(entry.id.clone(), *feature_id, *face)
                     }
+                    PlacedPortOwner::Mechanical { .. } | PlacedPortOwner::FaceFrame { .. } => {
+                        continue;
+                    }
                 };
                 if let Ok(rp) = self.resolve_port(&port_ref, projects) {
                     out.push(rp);
@@ -634,6 +680,101 @@ fn resolve_local_port(
                     "assembly.mates: port '{port}' not found on linked_mechanical '{mechanical}'"
                 )
             }),
+        PortRef::FaceFrame {
+            body,
+            mechanical,
+            frame,
+            body_name,
+            face_name,
+        } => {
+            let mut local = face_frame_local_port(
+                body,
+                *mechanical,
+                *frame,
+                body_name.as_deref(),
+                face_name.as_deref(),
+            );
+            if !*mechanical {
+                let bends = bends_by_board.get(body).map(Vec::as_slice).unwrap_or(&[]);
+                fold_placed_port(&mut local, bends);
+            }
+            Ok(local)
+        }
+    }
+}
+
+/// Synthesize a planar [`PlacedPort`] (`seated_axial_offset_mm == 0.0`) from a
+/// [`PortRef::FaceFrame`] in its owning rigid body's local frame.
+pub fn face_frame_local_port(
+    body: &str,
+    mechanical: bool,
+    frame: TransformSpec,
+    body_name: Option<&str>,
+    face_name: Option<&str>,
+) -> PlacedPort {
+    let tf = frame.to_transform3();
+    let origin_mm = tf.translation;
+    let mating_axis = normalize_or(
+        [tf.rotation[0][2], tf.rotation[1][2], tf.rotation[2][2]],
+        [0.0, 0.0, 1.0],
+    );
+    let raw_x = [tf.rotation[0][0], tf.rotation[1][0], tf.rotation[2][0]];
+    let fallback_x = if mating_axis[2].abs() < 0.9 {
+        normalize_or(cross3([0.0, 0.0, 1.0], mating_axis), [1.0, 0.0, 0.0])
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let x_perp = [
+        raw_x[0] - mating_axis[0] * dot3(raw_x, mating_axis),
+        raw_x[1] - mating_axis[1] * dot3(raw_x, mating_axis),
+        raw_x[2] - mating_axis[2] * dot3(raw_x, mating_axis),
+    ];
+    let index_axis = normalize_or(x_perp, fallback_x);
+    let normal_axis = normalize_or(cross3(mating_axis, index_axis), [0.0, 1.0, 0.0]);
+    let name = match (body_name, face_name) {
+        (Some(bn), Some(fn_)) if !bn.is_empty() && !fn_.is_empty() => format!("{bn}:{fn_}"),
+        (_, Some(fn_)) if !fn_.is_empty() => fn_.to_owned(),
+        (Some(bn), _) if !bn.is_empty() => bn.to_owned(),
+        _ => format!("{body}:face"),
+    };
+    PlacedPort {
+        owner: PlacedPortOwner::FaceFrame {
+            body: body_name.map(str::to_owned),
+            face: face_name.map(str::to_owned),
+        },
+        name,
+        origin_mm,
+        mating_axis,
+        index_axis,
+        normal_axis,
+        interface: PortInterface::Custom {
+            family: FACE_FRAME_PORT_FAMILY.to_owned(),
+            gender: PortGender::Neutral,
+            params: BTreeMap::new(),
+        },
+        keying: Keying::FreeRotation,
+        engagement_mm: 0.0,
+        keepout: None,
+        contacts: Vec::new(),
+        external: !mechanical,
+    }
+}
+
+fn fold_placed_port(placed: &mut PlacedPort, bends: &[FlexBendRegion]) {
+    if bends.is_empty() {
+        return;
+    }
+    let p0 = placed.origin_mm;
+    let (p_f, mating_f) = fold_point_on_flex_board(p0, placed.mating_axis, bends);
+    let (_, index_f) = fold_point_on_flex_board(p0, placed.index_axis, bends);
+    let (_, normal_f) = fold_point_on_flex_board(p0, placed.normal_axis, bends);
+    placed.origin_mm = p_f;
+    placed.mating_axis = mating_f;
+    placed.index_axis = index_f;
+    placed.normal_axis = normal_f;
+    for c in &mut placed.contacts {
+        let (cp, _) = fold_point_on_flex_board(c.position_mm, [0.0, 0.0, 1.0], bends);
+        c.position_mm = cp;
     }
 }
 
@@ -695,22 +836,151 @@ pub fn board_local_port(
                 "assembly.mates: expected board port, got mechanical port '{mechanical}:{port}'"
             ));
         }
+        PortRef::FaceFrame {
+            body,
+            mechanical: false,
+            frame,
+            body_name,
+            face_name,
+        } => face_frame_local_port(
+            body,
+            false,
+            *frame,
+            body_name.as_deref(),
+            face_name.as_deref(),
+        ),
+        PortRef::FaceFrame {
+            body,
+            mechanical: true,
+            ..
+        } => {
+            return Err(format!(
+                "assembly.mates: expected board port, got mechanical face frame on '{body}'"
+            ));
+        }
     };
 
-    if !bends.is_empty() {
-        let p0 = placed.origin_mm;
-        let (p_f, mating_f) = fold_point_on_flex_board(p0, placed.mating_axis, bends);
-        let (_, index_f) = fold_point_on_flex_board(p0, placed.index_axis, bends);
-        let (_, normal_f) = fold_point_on_flex_board(p0, placed.normal_axis, bends);
-        placed.origin_mm = p_f;
-        placed.mating_axis = mating_f;
-        placed.index_axis = index_f;
-        placed.normal_axis = normal_f;
-        for c in &mut placed.contacts {
-            let (cp, _) = fold_point_on_flex_board(c.position_mm, [0.0, 0.0, 1.0], bends);
-            c.position_mm = cp;
-        }
-    }
+    fold_placed_port(&mut placed, bends);
 
     Ok(placed)
+}
+
+#[cfg(test)]
+mod face_frame_tests {
+    use super::*;
+    use crate::model::{AssemblyMate, BoardEntry, LinkedMechanicalRef, MateKind};
+    use sparksmith_core::Engine;
+    use sparksmith_core::units::{Angle, Nm};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn port_ref_face_frame_serde_roundtrip_and_planar_port_resolution() -> TestResult {
+        let frame =
+            TransformSpec::from_frame([12.5, -4.0, 3.0], [0.0, 0.0, 1.0], Some([1.0, 0.0, 0.0]));
+        let pr = PortRef::face_frame(
+            "chassis",
+            true,
+            frame,
+            Some("Housing".into()),
+            Some("F3:side:0".into()),
+        );
+        let json = serde_json::to_string(&pr)?;
+        let decoded: PortRef = serde_json::from_str(&json)?;
+        assert_eq!(decoded, pr);
+        assert_eq!(decoded.body_key(), ("chassis", true));
+        assert_eq!(decoded.mechanical_id(), Some("chassis"));
+        assert_eq!(decoded.board_id(), None);
+        assert_eq!(decoded.display_label(), "chassis:Housing:F3:side:0");
+
+        let placed =
+            face_frame_local_port("chassis", true, frame, Some("Housing"), Some("F3:side:0"));
+        assert!((placed.origin_mm[0] - 12.5).abs() < 1e-4);
+        assert!((placed.origin_mm[1] - -4.0).abs() < 1e-4);
+        assert!((placed.origin_mm[2] - 3.0).abs() < 1e-4);
+        assert!((placed.mating_axis[2] - 1.0).abs() < 1e-4);
+
+        let compat = check_placed_port_compatibility(
+            &placed,
+            &placed,
+            CompatibilityMode::MechanicalMate {
+                clocking_mdeg: Angle::ZERO,
+            },
+        );
+        assert!(compat.compatible, "issues: {:?}", compat.issues);
+        assert_eq!(compat.seated_axial_offset_mm, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn face_frame_planar_flush_mate_validates_and_resolves_in_assembly() -> TestResult {
+        let project = Engine::demo()?.project().clone();
+        let mut projects = BTreeMap::new();
+        projects.insert("main".to_owned(), &project);
+
+        let mut spec = AssemblySpec::new(
+            "FaceFrameTest",
+            vec![BoardEntry {
+                id: "main".into(),
+                title: None,
+                prefix: None,
+                board_id: None,
+                project_path: Some("main.sparksmith".into()),
+                grounded: false,
+                initial_pose: TransformSpec::IDENTITY,
+                substrate: BoardSubstrate::Rigid,
+                thickness_override_nm: None,
+                bend_angle_overrides_mdeg: BTreeMap::new(),
+            }],
+        );
+        spec.linked_mechanicals.push(LinkedMechanicalRef {
+            id: "case".into(),
+            mechanical_id: None,
+            design_path: Some("case.sc".into()),
+            name: Some("Case".into()),
+            grounded: true,
+            initial_pose: TransformSpec::IDENTITY,
+            default_opacity: Some(35),
+            inner_bounds_nm: None,
+        });
+        spec.mates.push(AssemblyMate {
+            id: "flush_wall".into(),
+            port_a: PortRef::face_frame(
+                "case",
+                true,
+                TransformSpec::from_frame([0.0, 0.0, 10.0], [0.0, 0.0, -1.0], None),
+                Some("Shell".into()),
+                Some("F1:top".into()),
+            ),
+            port_b: PortRef::face_frame(
+                "main",
+                false,
+                TransformSpec::from_frame([0.0, 0.0, 1.6], [0.0, 0.0, 1.0], None),
+                Some("main".into()),
+                Some("face_top".into()),
+            ),
+            kind: MateKind::PlanarFlush,
+            clocking_mdeg: Angle::ZERO,
+            offset_nm: Nm::from_mm_f64_rounded(2.0)?,
+            suppressed: false,
+        });
+
+        let resolved = ResolvedAssembly::solve(&spec, &projects)?;
+        assert!(resolved.conflicts.is_empty());
+        assert!(resolved.solver_errors.is_empty());
+        let port_a = resolved.resolve_port(&spec.mates[0].port_a, &projects)?;
+        let port_b = resolved.resolve_port(&spec.mates[0].port_b, &projects)?;
+        // Case top interior face at z=10 facing -Z, offset +2 along -Z => board top face at z=8!
+        assert!(
+            (port_a.origin_mm[2] - 10.0).abs() < 1e-3,
+            "port_a z={}",
+            port_a.origin_mm[2]
+        );
+        assert!(
+            (port_b.origin_mm[2] - 8.0).abs() < 1e-3,
+            "port_b z={}",
+            port_b.origin_mm[2]
+        );
+        Ok(())
+    }
 }

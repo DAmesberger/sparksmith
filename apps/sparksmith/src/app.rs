@@ -642,18 +642,22 @@ impl App {
         let Some(operation) = operation else {
             return;
         };
-        // A dimension whose value defines a board parameter brings its edit,
-        // a selection's Delete or Lock its blocks'.
-        let first = self.pcb.first.take().filter(|first| {
-            use sparksmith_core::layout::LayoutCommand as L;
-            match &operation {
-                Operation::Dimension(_) => !matches!(first, Operation::Block(_)),
-                Operation::Layout(L::DeleteObjects { .. } | L::LockObjects { .. }) => {
-                    matches!(first, Operation::Block(_))
+        // A dimension whose value defines a board parameter or follows a new
+        // enclosure face brings its prerequisite ops; a selection's Delete or
+        // Lock brings its blocks'. All apply together in one atomic undo step.
+        let first: Vec<Operation> = std::mem::take(&mut self.pcb.first)
+            .into_iter()
+            .filter(|first| {
+                use sparksmith_core::layout::LayoutCommand as L;
+                match &operation {
+                    Operation::Dimension(_) => !matches!(first, Operation::Block(_)),
+                    Operation::Layout(L::DeleteObjects { .. } | L::LockObjects { .. }) => {
+                        matches!(first, Operation::Block(_))
+                    }
+                    _ => false,
                 }
-                _ => false,
-            }
-        });
+            })
+            .collect();
         if self.opening != self.engine.opening() {
             // Made for a document that is no longer the open one.
             self.document_replaced();
@@ -779,13 +783,11 @@ impl App {
         )
         .then(|| Box::new(operation.clone()));
         let coop_ops: Option<Vec<Operation>> =
-            self.project_sync
-                .coop
-                .is_editing_live()
-                .then(|| match &first {
-                    Some(f) => vec![f.clone(), operation.clone()],
-                    None => vec![operation.clone()],
-                });
+            self.project_sync.coop.is_editing_live().then(|| {
+                let mut ops = first.clone();
+                ops.push(operation.clone());
+                ops
+            });
         let propagates_shared = operation.area() == sparksmith_core::Area::Component
             || matches!(
                 operation,
@@ -793,19 +795,26 @@ impl App {
                     sparksmith_core::schematic::SchematicCommand::RenameProject { .. }
                 )
             );
-        let applied = match first {
-            None => self.engine.apply_hosted(revision, operation, evaluators),
-            Some(first) => {
-                let mut fork = self.engine.fork();
-                let batch = vec![first.clone(), operation.clone()];
-                fork.apply_hosted(revision, first, evaluators)
-                    .and_then(|_| fork.apply_hosted(fork.revision(), operation, evaluators))
-                    .and_then(|outcome| {
-                        self.engine
-                            .apply_all_hosted(revision, batch, evaluators)
-                            .map(|_| outcome)
-                    })
+        let applied = if first.is_empty() {
+            self.engine.apply_hosted(revision, operation, evaluators)
+        } else {
+            let mut fork = self.engine.fork();
+            let mut batch = first.clone();
+            batch.push(operation.clone());
+            let mut check = Ok(());
+            for pre in first {
+                if let Err(err) = fork.apply_hosted(fork.revision(), pre, evaluators) {
+                    check = Err(err);
+                    break;
+                }
             }
+            check
+                .and_then(|()| fork.apply_hosted(fork.revision(), operation, evaluators))
+                .and_then(|outcome| {
+                    self.engine
+                        .apply_all_hosted(revision, batch, evaluators)
+                        .map(|_| outcome)
+                })
         };
         match applied {
             Err(_) if self.generators.runtime.take_met() && again.is_some() => {
@@ -2947,7 +2956,14 @@ impl App {
                 .as_ref()
                 .and_then(ModelKey::package),
             Workspace::Pcb if self.pcb.is_3d() => {
-                Some(ModelKey::Project(Arc::clone(self.engine.project_arc())))
+                let enclosure_fp = self
+                    .pcb
+                    .enclosure_config(self.engine.project())
+                    .fingerprint();
+                Some(ModelKey::project_with_enclosure(
+                    Arc::clone(self.engine.project_arc()),
+                    enclosure_fp,
+                ))
             }
             _ => None,
         }
@@ -2963,6 +2979,12 @@ impl App {
             }
             return;
         }
+        if self.workspace == Workspace::Pcb && self.pcb.is_3d() {
+            let enclosure = self.pcb.enclosure_config(self.engine.project());
+            self.scene
+                .request_project(Arc::clone(self.engine.project_arc()), enclosure);
+            return;
+        }
         if let Some(key) = self.model_key() {
             if self.workspace == Workspace::Part {
                 self.scene.package_subject(self.part.shown_component());
@@ -2975,7 +2997,7 @@ impl App {
                     None => Ok(None),
                 });
         } else if self.workspace == Workspace::Pcb {
-            let key = ModelKey::Project(Arc::clone(self.engine.project_arc()));
+            let key = ModelKey::project(Arc::clone(self.engine.project_arc()));
             if let Some(wait) = self.scene.prefetch(key, self.now) {
                 ctx.request_repaint_after(wait);
             }

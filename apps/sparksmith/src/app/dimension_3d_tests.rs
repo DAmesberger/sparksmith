@@ -163,7 +163,15 @@ impl Harness {
     fn until_shown(&mut self) -> Fallible {
         for _ in 0..24_000 {
             self.frame(vec![]);
-            let key = crate::scene::ModelKey::Project(Arc::clone(self.app.engine.project_arc()));
+            let fp = self
+                .app
+                .pcb
+                .enclosure_config(self.app.engine.project())
+                .fingerprint();
+            let key = crate::scene::ModelKey::project_with_enclosure(
+                Arc::clone(self.app.engine.project_arc()),
+                fp,
+            );
             if let crate::scene::Status::Failed(e) = self.app.scene.status() {
                 return Err(e.clone().into());
             }
@@ -804,7 +812,7 @@ fn a_3d_click_selects_after_a_space_was_typed_into_a_field() -> Fallible {
         let mut ax = super::ax_harness::Ax::with_engine(Engine::showcase()?, Workspace::Pcb)?;
         ax.button("3D")?;
         let shown = |ax: &super::ax_harness::Ax| {
-            let key = crate::scene::ModelKey::Project(Arc::clone(ax.app.engine.project_arc()));
+            let key = crate::scene::ModelKey::project(Arc::clone(ax.app.engine.project_arc()));
             ax.app.scene.display(&key) == crate::scene::Display::Current
         };
         for _ in 0..24_000 {
@@ -1104,7 +1112,7 @@ fn j1s_dimensions_are_drawn_and_edited_in_place_in_3d() -> Fallible {
         assert!((span - 1.0).abs() < 1e-6, "{span}");
         Ok(())
     };
-    let now = crate::scene::ModelKey::Project(Arc::clone(h.app.engine.project_arc()));
+    let now = crate::scene::ModelKey::project(Arc::clone(h.app.engine.project_arc()));
     assert_eq!(
         h.app.scene.display(&now),
         crate::scene::Display::Stale,
@@ -1185,5 +1193,289 @@ fn j1s_dimensions_are_drawn_and_edited_in_place_in_3d() -> Fallible {
             .any(|d| d.id == face_dim && d.value == Some(DimValue::Fixed(0.0)))
     );
     assert_eq!(h.app.engine.project().placement_of(j1), Some(&placement));
+    Ok(())
+}
+
+/// Track G1 headless integration test:
+/// - Render a linked SolidCraft `.sc` enclosure overlay in single-board PCB 3D (`Hidden | XRay | Solid`).
+/// - Arm `Shift+D` (`pcb.dimension`), pick J1's front face + hover & click a vertical `.sc` enclosure wall.
+/// - Verify Esc leaves ZERO orphan `FollowedFace` on `AssemblyLink::references`.
+/// - Re-pick and press Enter → verify atomic `[RecordReference, DimensionCommand::Add]` in ONE undo step,
+///   part moves to target distance, and 1 Undo reverts BOTH the dimension AND the `FollowedFace`.
+#[test]
+fn a_3d_pick_dimensions_part_to_linked_sc_enclosure_wall_atomically() -> Fallible {
+    use crate::model_scene::MechanicalDisplayMode;
+    use sparksmith_core::interface::assembly_link::{AssemblyCommand, AssemblyRead};
+    use sparksmith_solidcraft::linked_design::LinkedDesign;
+
+    let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+    let _serial = serial();
+
+    let mut engine = esp32()?;
+    let project = engine.project();
+    let j1 = project
+        .instances
+        .iter()
+        .find(|i| i.designator == "J1")
+        .map(|i| i.id)
+        .ok_or("no J1")?;
+    // Remove J1's existing bottom-edge dimension so J1 is free to move along Y.
+    let held = project
+        .part_dimensions
+        .iter()
+        .find(|d| {
+            d.refs
+                .iter()
+                .any(|r| matches!(r, BoardRef::Part(f) if f.is_model() && f.target() == sparksmith_core::model::board::ConstraintTarget::Placement(j1)))
+                && d.refs.iter().any(|r| matches!(r, BoardRef::Board(_)))
+        })
+        .map(|d| d.id)
+        .ok_or("J1 is not held on the bottom edge")?;
+    let eval = sparksmith_core::Evaluators {
+        footprint: None,
+        board: Some(&SketchBoardEvaluator),
+    };
+    engine.apply_hosted(
+        engine.revision(),
+        Operation::Dimension(DimensionCommand::Delete { id: held }),
+        eval,
+    )?;
+
+    let before_j1 = engine
+        .project()
+        .placement_of(j1)
+        .cloned()
+        .ok_or("J1 placement")?;
+    let seat = engine
+        .project()
+        .stackup
+        .copper_span(sparksmith_core::CopperLayer::Top)
+        .map_or(0.0, |s| s.1);
+
+    // Find J1's front edge midpoint on the board outline bottom edge.
+    let j1_pos = before_j1.position_mm();
+    let board_bounds = engine.project().board().bounds();
+    let front_y = board_bounds.min[1];
+
+    // Create a linked SolidCraft `.sc` enclosure with a vertical wall at `y = front_y - 10.0`.
+    let dir = tempfile::tempdir()?;
+    let board_sc = dir.path().join("board_iface.solidcraft");
+    let enclosure_sc = dir.path().join("enclosure.solidcraft");
+    let mut board_doc = LinkedDesign::new("Board")?;
+    board_doc.solid_box(
+        "BoardSlab",
+        [board_bounds.min[0], board_bounds.min[1], 0.0],
+        [
+            board_bounds.max[0] - board_bounds.min[0],
+            board_bounds.max[1] - board_bounds.min[1],
+            1.6,
+        ],
+    )?;
+    let write_sc = |target: &str,
+                    write: &mut dyn FnMut(&str) -> sparksmith_solidcraft::Result<()>|
+     -> sparksmith_solidcraft::Result<()> { write(target) };
+    let board_sc_str = board_sc.to_str().ok_or("non-utf8 board path")?;
+    board_doc.save(sparksmith_solidcraft::native::files::NewFile::new(
+        board_sc_str,
+        &write_sc,
+    ))?;
+
+    let wall_y = front_y - 10.0;
+    let mut enc_doc = LinkedDesign::new("Main Chassis")?;
+    enc_doc.solid_box(
+        "Wall",
+        [j1_pos[0] - 12.0, wall_y - 2.0, -2.0],
+        [24.0, 2.0, 12.0],
+    )?;
+    enc_doc.link(board_sc_str, "Board")?;
+    let enclosure_sc_str = enclosure_sc.to_str().ok_or("non-utf8 enclosure path")?;
+    enc_doc.save(sparksmith_solidcraft::native::files::NewFile::new(
+        enclosure_sc_str,
+        &write_sc,
+    ))?;
+
+    let enc_hash = sparksmith_io::assembly_link::copy(&enclosure_sc)?.hash;
+    engine.apply_hosted(
+        engine.revision(),
+        Operation::Assembly(AssemblyCommand::RecordLink {
+            read: AssemblyRead {
+                label: "Main Chassis".into(),
+                assembly_hint: enclosure_sc.to_string_lossy().into_owned(),
+                design_hint: board_sc.to_string_lossy().into_owned(),
+                component: "Board".into(),
+                file_sha256: enc_hash,
+                board_revision: None,
+                references: Vec::new(),
+                bindings: Vec::new(),
+                consumers: Vec::new(),
+                board_sha256: None,
+                unexported: Vec::new(),
+                clearance: None,
+                connector_poses: Vec::new(),
+                link_parameters: Vec::new(),
+            },
+        }),
+        eval,
+    )?;
+    assert_eq!(engine.project().assembly_links.len(), 1);
+    assert!(engine.project().assembly_links[0].references.is_empty());
+
+    let mut h = Harness::new(engine)?;
+    h.app.pcb.set_enclosure_mode(MechanicalDisplayMode::XRay);
+    h.until_shown()?;
+    assert!(
+        h.app.scene.has_mechanical_shells(),
+        "XRay enclosure must load linked .sc shells"
+    );
+
+    // Cycle Hidden -> Solid -> XRay without error.
+    h.app.pcb.set_enclosure_mode(MechanicalDisplayMode::Hidden);
+    h.until_shown()?;
+    assert!(!h.app.scene.has_mechanical_shells());
+    h.app.pcb.set_enclosure_mode(MechanicalDisplayMode::Solid);
+    h.until_shown()?;
+    assert!(h.app.scene.has_mechanical_shells());
+    h.app.pcb.set_enclosure_mode(MechanicalDisplayMode::XRay);
+    h.until_shown()?;
+    assert!(h.app.scene.has_mechanical_shells());
+
+    // Frame camera from slightly above and front-right so both J1's front face
+    // and the vertical enclosure wall at `y = wall_y` are clearly on screen.
+    h.app
+        .scene
+        .viewport
+        .view_from(sparksmith_solidcraft::geom::Vec3::new(0.25, -0.85, 0.55));
+    let mut cam = h.app.scene.viewport.camera();
+    cam.target = sparksmith_solidcraft::geom::Vec3::new(j1_pos[0], front_y - 4.0, seat + 1.5);
+    cam.distance = 36.0;
+    h.app.scene.viewport.set_camera(cam);
+    h.frame(vec![]);
+    h.frame(vec![]);
+
+    let on_j1 = h
+        .app
+        .scene
+        .viewport
+        .to_screen([j1_pos[0] + 1.0, front_y, seat + 0.3])
+        .ok_or("J1 off screen")?;
+    // Pick the enclosure wall's vertical `+Y` face at `y = wall_y` (or `-Y` front face at `y = wall_y - 2.0`,
+    // both square to the board and clear of the PCB). Looking from -Y, the `-Y` face at `wall_y - 2.0` is directly facing camera!
+    let on_wall = h
+        .app
+        .scene
+        .viewport
+        .to_screen([j1_pos[0] + 2.0, wall_y - 2.0, 5.0])
+        .ok_or("wall off screen")?;
+
+    // Arm Dimension tool (`Shift+D`).
+    let _ = h.app.pcb.on_tool("dimension", &h.app.engine);
+    h.frame(vec![]);
+
+    // Pick #1: J1's front face.
+    h.click(on_j1);
+    assert_eq!(
+        h.app.pcb.dimension_draft().0,
+        1,
+        "J1 face pick failed: {:?}",
+        h.app.pcb.dimension_draft()
+    );
+
+    // Hover the enclosure wall: exact B-Rep face highlight must activate!
+    h.frame(vec![egui::Event::PointerMoved(on_wall)]);
+    assert!(
+        matches!(h.app.scene.viewport.hovered(), Some(Hovered::Face { .. })),
+        "hovering enclosure wall must highlight B-Rep face"
+    );
+
+    // Pick #2: click enclosure wall face.
+    h.click(on_wall);
+    let (pick_count, measured, err) = h.app.pcb.dimension_draft();
+    assert_eq!(
+        (pick_count, err),
+        (2, None),
+        "enclosure wall pick failed: {:?}",
+        h.app.pcb.dimension_draft()
+    );
+    assert!(measured.is_some(), "value input must open after 2nd pick");
+
+    // 1. Esc rollback test: pressing Esc before Enter leaves ZERO orphan FollowedFace!
+    h.frame(vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+    h.frame(vec![]);
+    assert_eq!(h.app.pcb.dimension_draft().0, 0);
+    assert!(
+        h.app.engine.project().assembly_links[0]
+            .references
+            .is_empty(),
+        "Esc must leave zero orphan FollowedFace entries"
+    );
+
+    // 2. Re-pick J1 + enclosure wall, type "13 mm" and press Enter -> atomic single undo step!
+    let rev_before = h.app.engine.revision();
+    h.click(on_j1);
+    h.click(on_wall);
+    assert_eq!(h.app.pcb.dimension_draft().0, 2);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(
+        h.ctx.text_edit_focused(),
+        "the dimension value field must take keyboard focus"
+    );
+    h.frame(vec![
+        key(egui::Key::A, egui::Modifiers::COMMAND),
+        egui::Event::Text("13 mm".into()),
+    ]);
+    h.frame(vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+    h.frame(vec![]);
+    h.frame(vec![]);
+
+    assert!(
+        h.app.engine.revision() > rev_before,
+        "Enter must commit atomic [RecordReference, DimensionCommand::Add] (draft={:?})",
+        h.app.pcb.dimension_draft()
+    );
+    let after_proj = h.app.engine.project();
+    assert_eq!(
+        after_proj.assembly_links[0].references.len(),
+        1,
+        "FollowedFace must be recorded on the assembly link"
+    );
+    let followed_ref = &after_proj.assembly_links[0].references[0];
+    assert_eq!(followed_ref.body.0, "Wall");
+    let added_dim = after_proj
+        .part_dimensions
+        .iter()
+        .find(|d| {
+            d.refs
+                .iter()
+                .any(|r| matches!(r, BoardRef::FollowedFace { id, .. } if *id == followed_ref.id))
+        })
+        .ok_or("missing dimension referencing FollowedFace")?;
+    let added_dim_id = added_dim.id;
+    assert_eq!(added_dim.value, Some(DimValue::Fixed(13.0)));
+
+    let moved_j1 = after_proj.placement_of(j1).ok_or("moved J1")?.position_mm();
+    // Original distance to `wall_y - 2.0` was 12.0 mm; setting to 13.0 mm moves J1 +1.0 mm inward!
+    assert!(
+        (moved_j1[1] - (before_j1.position_mm()[1] + 1.0)).abs() < 0.2,
+        "expected J1 Y to move by +1.0 mm (from {:.3} to {:.3}), got {:.3}",
+        before_j1.position_mm()[1],
+        before_j1.position_mm()[1] + 1.0,
+        moved_j1[1]
+    );
+
+    // 3. One single Undo reverts BOTH the dimension AND the FollowedFace!
+    let ctx = h.ctx.clone();
+    h.app.run_command(&ctx, "edit.undo");
+    h.frame(vec![]);
+    let undone = h.app.engine.project();
+    assert!(
+        undone.assembly_links[0].references.is_empty(),
+        "1 Undo must revert the atomically recorded FollowedFace"
+    );
+    assert!(
+        !undone.part_dimensions.iter().any(|d| d.id == added_dim_id),
+        "1 Undo must revert the added dimension"
+    );
+    assert_eq!(undone.placement_of(j1), Some(&before_j1));
     Ok(())
 }

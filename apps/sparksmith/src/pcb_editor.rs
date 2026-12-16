@@ -409,11 +409,14 @@ struct DragAirwires {
 }
 
 pub struct PcbEditor {
-    /// What the operation returned this frame needs first: the board edit of
-    /// a dimension (the parameter its value defines), or the blocks' part of
-    /// a selection's Delete or Lock. `App::apply` applies both in one undo
-    /// step, or neither.
-    pub(crate) first: Option<Operation>,
+    /// What the operation returned this frame needs first: e.g. recording a
+    /// newly picked enclosure [`FollowedFace`] (`AssemblyCommand::RecordReference`),
+    /// defining a board parameter (`BoardCommand::AddParam`), or the blocks' part
+    /// of a selection's Delete or Lock. `App::apply` applies all of `first` plus
+    /// the returned operation in one atomic undo step, or none.
+    pub(crate) first: Vec<Operation>,
+    /// 3-state display mode for linked `.sc` mechanical enclosure shells in PCB 3D.
+    enclosure_mode: crate::model_scene::MechanicalDisplayMode,
     /// Pending off-thread `layout.fanout` request queued by the Ribbon or palette.
     pending_fanout: Option<layout::autoroute::FanoutRequest>,
     /// Why the last Ribbon or palette tool did nothing, for a toast
@@ -715,7 +718,8 @@ pub struct PcbEditor {
 impl Default for PcbEditor {
     fn default() -> Self {
         Self {
-            first: None,
+            first: Vec::new(),
+            enclosure_mode: crate::model_scene::MechanicalDisplayMode::XRay,
             pending_fanout: None,
             tool_refused: None,
             unroute_confirm: false,
@@ -1126,6 +1130,50 @@ impl PcbEditor {
     }
     pub fn is_3d(&self) -> bool {
         self.mode == PcbMode::ThreeD
+    }
+
+    pub fn enclosure_mode(&self) -> crate::model_scene::MechanicalDisplayMode {
+        self.enclosure_mode
+    }
+
+    pub fn set_enclosure_mode(&mut self, mode: crate::model_scene::MechanicalDisplayMode) {
+        self.enclosure_mode = mode;
+    }
+
+    pub fn cycle_enclosure_mode(&mut self) -> crate::model_scene::MechanicalDisplayMode {
+        self.enclosure_mode = self.enclosure_mode.next();
+        self.enclosure_mode
+    }
+
+    /// Build the active single-board PCB 3D linked `.sc` enclosure overlay
+    /// configuration for `project`, resolving relative hints against the open
+    /// project path.
+    pub fn enclosure_config(&self, project: &Project) -> crate::scene::ProjectEnclosureConfig {
+        if project.assembly_links.is_empty() {
+            return crate::scene::ProjectEnclosureConfig {
+                mode: crate::model_scene::MechanicalDisplayMode::Hidden,
+                links: Vec::new(),
+            };
+        }
+        let base = self
+            .project_path
+            .as_deref()
+            .or(self.project_origin.as_deref());
+        let links = project
+            .assembly_links
+            .iter()
+            .map(|link| crate::scene::ProjectEnclosureLink {
+                link_id: link.id,
+                label: link.label.clone(),
+                sc_path: interface_card::resolved(base, &link.assembly_hint),
+                design_path: interface_card::resolved(base, &link.design_hint),
+                default_opacity_milli: 350,
+            })
+            .collect();
+        crate::scene::ProjectEnclosureConfig {
+            mode: self.enclosure_mode,
+            links,
+        }
     }
     /// Switch between Layout and 3D. 3D has no 2D tools: an armed Route
     /// ends, so no 2D tool card shows there; selection is kept. The

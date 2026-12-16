@@ -12,6 +12,7 @@ use crate::refusal::{self, Origin};
 use egui::{Pos2, Rect, Ui, vec2};
 #[cfg(test)]
 use sparksmith_core::Id;
+use sparksmith_core::interface::assembly_link::AssemblyCommand;
 use sparksmith_core::layout::dimensions::DimensionCommand;
 use sparksmith_core::layout::dimensions::view::{self, Shown};
 use sparksmith_core::library::footprint_source::DimKind;
@@ -49,7 +50,8 @@ impl PcbEditor {
             None => {
                 // Say so: a click that picks nothing is not lost silently.
                 self.dims.error = Some(if self.is_3d() {
-                    "Nothing to dimension there: pick a part's face, edge or pad, or a board edge"
+                    "Nothing to dimension there: pick a part's face, edge or pad, a board edge, \
+                     or a linked enclosure face"
                         .into()
                 } else {
                     "Nothing to dimension there: pick a part's face, edge or pad, a board edge or \
@@ -241,7 +243,19 @@ impl PcbEditor {
         }
         match self.draft_spec(project) {
             Ok((spec, define)) => {
-                self.first = define;
+                let mut pre_ops = Vec::new();
+                for pick in &self.dims.picks {
+                    if let Some(pending) = &pick.pending_followed {
+                        pre_ops.push(Operation::Assembly(AssemblyCommand::RecordReference {
+                            link: pending.link,
+                            reference: pending.reference.clone(),
+                        }));
+                    }
+                }
+                if let Some(define_op) = define {
+                    pre_ops.push(define_op);
+                }
+                self.first = pre_ops;
                 self.dims.sent = Some(spec.clone());
                 self.dims.clear();
                 refusal::mark(ui.ctx(), Origin::Field(field_id()));
