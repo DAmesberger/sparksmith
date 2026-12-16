@@ -22,7 +22,7 @@ pub mod studio_render;
 
 pub use assembly_overlay::{
     AssemblyGizmo, AssemblyOverlay, CollisionBox, CollisionSeverity, GizmoAxis, GizmoMode,
-    SnapGuide,
+    PortGizmo, PortGizmoStatus, SnapGuide,
 };
 pub use copper_relief::CopperReliefMap;
 #[allow(unused_imports)]

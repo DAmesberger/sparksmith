@@ -31,11 +31,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-/// Cache key identifying one exact board revision in a multi-board assembly.
+/// Cache key identifying one exact board revision + rigid-flex bend state in a
+/// multi-board assembly.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BoardCacheKey {
     pub board_slug: String,
     pub revision_hash: String,
+    pub bends_hash: u64,
 }
 
 /// Identifies a selectable 3D member inside the live Assembly Viewport.
@@ -57,6 +59,197 @@ impl AssemblyMemberRef {
     }
 }
 
+/// Hierarchical target identified by a 3D viewport pick ID in a live multi-board
+/// assembly scene.
+#[derive(Clone, Debug)]
+pub enum AssemblyPickTarget {
+    /// One specific copper/component/tie/hole body on `board_id`, carrying its
+    /// board-local [`Source`] metadata.
+    BoardBody { board_id: String, source: Source },
+    /// Blank PCB substrate or soldermask body belonging to `board_id`.
+    BoardSubstrate { board_id: String },
+    /// One individual electrical conductor mesh (per-pin FFC copper trace or gold
+    /// contact tab, discrete harness wire, or DirectMate pin contact proxy).
+    InterconnectConductor {
+        connection_id: String,
+        conductor: sparksmith_assembly::AssemblyConductorRef,
+    },
+    /// Non-conductor interconnect body (e.g. Kapton polyimide coverlay or stiffener).
+    InterconnectBody { connection_id: String },
+    /// Linked mechanical design shell.
+    Mechanical { id: String },
+}
+
+impl AssemblyPickTarget {
+    /// Top-level selectable assembly member owning this pick target.
+    pub fn member(&self) -> AssemblyMemberRef {
+        match self {
+            Self::BoardBody { board_id, .. } | Self::BoardSubstrate { board_id } => {
+                AssemblyMemberRef::Board(board_id.clone())
+            }
+            Self::InterconnectConductor { connection_id, .. }
+            | Self::InterconnectBody { connection_id } => {
+                AssemblyMemberRef::Interconnect(connection_id.clone())
+            }
+            Self::Mechanical { id } => AssemblyMemberRef::Mechanical(id.clone()),
+        }
+    }
+}
+
+/// Hierarchical pick-ID registry for the active live 3D Assembly scene, enabling
+/// O(1) resolution from any clicked 3D body to its board/net/conductor and fast
+/// collection of all pick IDs for live cross-board net highlighting + X-ray.
+#[derive(Clone, Debug, Default)]
+pub struct AssemblyPickTable {
+    by_pick: std::collections::HashMap<u64, AssemblyPickTarget>,
+    board_net_names: std::collections::HashMap<(String, Id), String>,
+    by_member: std::collections::HashMap<AssemblyMemberRef, Vec<u64>>,
+    by_board_net: std::collections::HashMap<(String, String), Vec<u64>>,
+    by_conductor: std::collections::HashMap<sparksmith_assembly::AssemblyConductorRef, Vec<u64>>,
+}
+
+impl AssemblyPickTable {
+    pub fn insert(&mut self, pick_id: u64, target: AssemblyPickTarget) {
+        let member = target.member();
+        self.by_member.entry(member).or_default().push(pick_id);
+        if let AssemblyPickTarget::InterconnectConductor { conductor, .. } = &target {
+            self.by_conductor
+                .entry(conductor.clone())
+                .or_default()
+                .push(pick_id);
+        }
+        self.by_pick.insert(pick_id, target);
+    }
+
+    pub fn register_board_net_name(&mut self, board_id: &str, net_id: Id, net_name: String) {
+        self.board_net_names
+            .insert((board_id.to_owned(), net_id), net_name);
+    }
+
+    pub fn index_board_net_pick(&mut self, board_id: &str, net_name: &str, pick_id: u64) {
+        if net_name.is_empty() {
+            return;
+        }
+        self.by_board_net
+            .entry((board_id.to_owned(), net_name.to_ascii_lowercase()))
+            .or_default()
+            .push(pick_id);
+    }
+
+    #[cfg(test)]
+    pub fn get(&self, pick_id: u64) -> Option<&AssemblyPickTarget> {
+        self.by_pick.get(&pick_id)
+    }
+
+    pub fn member_of(&self, pick_id: u64) -> Option<AssemblyMemberRef> {
+        self.by_pick.get(&pick_id).map(AssemblyPickTarget::member)
+    }
+
+    pub fn pick_ids_for_member(&self, member: &AssemblyMemberRef) -> Vec<u64> {
+        self.by_member.get(member).cloned().unwrap_or_default()
+    }
+
+    pub fn pick_ids_for_board_net(&self, board_id: &str, net_name: &str) -> &[u64] {
+        self.by_board_net
+            .get(&(board_id.to_owned(), net_name.to_ascii_lowercase()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn pick_ids_for_conductor(
+        &self,
+        conductor: &sparksmith_assembly::AssemblyConductorRef,
+    ) -> &[u64] {
+        self.by_conductor
+            .get(conductor)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Resolve a clicked 3D pick ID to its index inside `graph.nets`, if the
+    /// clicked body is a copper track/pad/via/fill/closed-Net-Tie on a board or
+    /// an individual FFC/harness/DirectMate electrical conductor.
+    pub fn resolve_cross_board_net(
+        &self,
+        pick_id: u64,
+        graph: &sparksmith_assembly::CrossBoardNetGraph,
+    ) -> Option<usize> {
+        match self.by_pick.get(&pick_id)? {
+            AssemblyPickTarget::BoardBody { board_id, source } => {
+                if let Some(net_id) = source.net
+                    && let Some(net_name) = self.board_net_names.get(&(board_id.clone(), net_id))
+                    && let Some(idx) = graph.nets.iter().position(|n| {
+                        n.members.iter().any(|m| {
+                            m.board_id == *board_id && m.net_name.eq_ignore_ascii_case(net_name)
+                        })
+                    })
+                {
+                    return Some(idx);
+                }
+                if let Some(tie) = &source.tie {
+                    for net_id in &tie.nets {
+                        if let Some(net_name) =
+                            self.board_net_names.get(&(board_id.clone(), *net_id))
+                            && let Some(idx) = graph.nets.iter().position(|n| {
+                                n.members.iter().any(|m| {
+                                    m.board_id == *board_id
+                                        && m.net_name.eq_ignore_ascii_case(net_name)
+                                })
+                            })
+                        {
+                            return Some(idx);
+                        }
+                    }
+                }
+                None
+            }
+            AssemblyPickTarget::InterconnectConductor { conductor, .. } => graph
+                .nets
+                .iter()
+                .position(|n| n.conductors.iter().any(|c| c == conductor)),
+            AssemblyPickTarget::BoardSubstrate { .. }
+            | AssemblyPickTarget::InterconnectBody { .. }
+            | AssemblyPickTarget::Mechanical { .. } => None,
+        }
+    }
+
+    /// Collect every pick ID across all boards (tracks, pads, vias, fills, closed
+    /// Net Tie bridges) and all per-pin FFC traces, harness wires, and DirectMate
+    /// contact proxies belonging to `cross_net`.
+    pub fn collect_cross_board_net_picks(
+        &self,
+        cross_net: &sparksmith_assembly::CrossBoardNet,
+    ) -> Vec<u64> {
+        let mut ids: Vec<u64> = Vec::new();
+        for member in &cross_net.members {
+            ids.extend_from_slice(self.pick_ids_for_board_net(&member.board_id, &member.net_name));
+        }
+        for tie in &cross_net.intra_board_ties {
+            ids.extend_from_slice(self.pick_ids_for_board_net(&tie.board_id, &tie.net_a));
+            ids.extend_from_slice(self.pick_ids_for_board_net(&tie.board_id, &tie.net_b));
+        }
+        for conductor in &cross_net.conductors {
+            ids.extend_from_slice(self.pick_ids_for_conductor(conductor));
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    pub fn clear(&mut self) {
+        self.by_pick.clear();
+        self.board_net_names.clear();
+        self.by_member.clear();
+        self.by_board_net.clear();
+        self.by_conductor.clear();
+    }
+
+    #[cfg(test)]
+    pub fn iter(&self) -> impl Iterator<Item = (&u64, &AssemblyPickTarget)> {
+        self.by_pick.iter()
+    }
+}
+
 /// One child PCB participating in a live 3D multi-board assembly render.
 #[derive(Clone, Debug)]
 pub struct AssemblyBoardInput {
@@ -67,6 +260,8 @@ pub struct AssemblyBoardInput {
     pub transform: sparksmith_core::geometry::Transform3,
     pub explode_axis: [f64; 3],
     pub explode_distance_mm: f64,
+    /// Effective cylindrical bend regions for live rigid-flex 3D folding.
+    pub effective_bends: Vec<sparksmith_assembly::FlexBendRegion>,
 }
 
 /// One linked mechanical shell participating in a live 3D assembly render.
@@ -357,11 +552,152 @@ fn build(job: Job, kept: &mut Kept) -> (u64, BuiltGeometry) {
     }
 }
 
-type BuiltAssembly = (
-    ModelScene,
-    Vec<(u64, AssemblyMemberRef)>,
-    AssemblyBuildStats,
-);
+type BuiltAssembly = (ModelScene, AssemblyPickTable, AssemblyBuildStats);
+
+fn hash_effective_bends(bends: &[sparksmith_assembly::FlexBendRegion]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bends.len().hash(&mut h);
+    for b in bends {
+        b.id.hash(&mut h);
+        b.bend_line_id.hash(&mut h);
+        b.axis_origin_nm[0].get().hash(&mut h);
+        b.axis_origin_nm[1].get().hash(&mut h);
+        b.axis_dir_mdeg.millidegrees().hash(&mut h);
+        b.bend_radius_nm.get().hash(&mut h);
+        b.bend_angle_mdeg.millidegrees().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Fold a single board-local `Geometry` smoothly through `bends` (in `order`),
+/// preserving `g.item` pick ID so curved rigid-flex copper traces stay both
+/// individually pickable and cross-board net-highlightable!
+fn fold_geometry_for_bends(
+    g: &mut sparksmith_solidcraft::scene::Geometry,
+    bends: &[sparksmith_solidcraft::flex::PreparedBend],
+    order: &[usize],
+) {
+    use sparksmith_solidcraft::flex::{FlatVertex, fold_point_and_normal, subdivide_for_bends};
+    use sparksmith_solidcraft::geom::{Mesh, Vec3, Vec3Geom};
+
+    if bends.is_empty() || g.mesh.triangles.is_empty() {
+        return;
+    }
+
+    // Fast path: if all 4 XY corners lie strictly on the proximal rigid side (`s <= 0`)
+    // of every bend, leave the shared `Arc<Mesh>` and `g.place` untouched.
+    let corners_xy = [
+        [g.min[0], g.min[1]],
+        [g.max[0], g.min[1]],
+        [g.min[0], g.max[1]],
+        [g.max[0], g.max[1]],
+    ];
+    let touches_bend = bends.iter().any(|b| {
+        corners_xy
+            .iter()
+            .any(|&[x, y]| b.signed_distance_xy(x, y) > 1e-6)
+    });
+    if !touches_bend {
+        return;
+    }
+
+    let mesh = &g.mesh;
+    let n_verts = mesh.positions.len();
+    let has_normals = mesh.normals.len() == n_verts;
+    let place = g.place;
+
+    let mut positions: Vec<Vec3> = Vec::with_capacity(n_verts);
+    let mut normals: Vec<Vec3> = Vec::with_capacity(n_verts);
+    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(mesh.triangles.len());
+    let mut sub_tris: Vec<[FlatVertex; 3]> = Vec::new();
+
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+
+    for &[ia_u, ib_u, ic_u] in &mesh.triangles {
+        let (ia, ib, ic) = (ia_u as usize, ib_u as usize, ic_u as usize);
+        if ia >= n_verts || ib >= n_verts || ic >= n_verts {
+            continue;
+        }
+        let raw_pts = [mesh.positions[ia], mesh.positions[ib], mesh.positions[ic]];
+        let pts = match place {
+            Some(pl) => [
+                pl.point(raw_pts[0]),
+                pl.point(raw_pts[1]),
+                pl.point(raw_pts[2]),
+            ],
+            None => raw_pts,
+        };
+        let face_n = {
+            let e1 = pts[1] - pts[0];
+            let e2 = pts[2] - pts[0];
+            let c = e1.cross(e2);
+            let l = (c.x * c.x + c.y * c.y + c.z * c.z).sqrt();
+            if l > 1e-12 {
+                [c.x / l, c.y / l, c.z / l]
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        };
+        let idxs = [ia, ib, ic];
+        let mut flat_tri = [FlatVertex {
+            pos_mm: [0.0; 3],
+            norm_zup: face_n,
+        }; 3];
+        for k in 0..3 {
+            let norm = if has_normals {
+                let raw_n = mesh.normals[idxs[k]];
+                let v = match place {
+                    Some(pl) => pl.vector(raw_n),
+                    None => raw_n,
+                };
+                [v.x, v.y, v.z]
+            } else {
+                face_n
+            };
+            flat_tri[k] = FlatVertex {
+                pos_mm: [pts[k].x, pts[k].y, pts[k].z],
+                norm_zup: norm,
+            };
+        }
+
+        sub_tris.clear();
+        subdivide_for_bends(flat_tri, bends, 0, &mut sub_tris);
+
+        for sub in &sub_tris {
+            let base = positions.len() as u32;
+            for vert in sub {
+                let (fp, fnm) = fold_point_and_normal(vert.pos_mm, vert.norm_zup, bends, order);
+                let nlen = (fnm[0] * fnm[0] + fnm[1] * fnm[1] + fnm[2] * fnm[2]).sqrt();
+                let unit_n = if nlen > 1e-12 {
+                    Vec3::new(fnm[0] / nlen, fnm[1] / nlen, fnm[2] / nlen)
+                } else {
+                    Vec3::Z
+                };
+                for axis in 0..3 {
+                    lo[axis] = lo[axis].min(fp[axis]);
+                    hi[axis] = hi[axis].max(fp[axis]);
+                }
+                positions.push(Vec3::new(fp[0], fp[1], fp[2]));
+                normals.push(unit_n);
+            }
+            triangles.push([base, base + 1, base + 2]);
+        }
+    }
+
+    if !triangles.is_empty() && lo[0].is_finite() {
+        g.mesh = Arc::new(Mesh {
+            positions,
+            normals,
+            triangles,
+            ..Mesh::default()
+        });
+        g.place = None;
+        g.min = lo;
+        g.max = hi;
+    }
+}
 
 /// Build or transform-only repack a live multi-board 3D assembly using `kept.assembly_boards`.
 fn build_assembly(
@@ -372,25 +708,54 @@ fn build_assembly(
     let mut stats = AssemblyBuildStats::default();
     let mut active_keys: Vec<BoardCacheKey> = Vec::with_capacity(input.boards.len());
 
-    // 1. Ensure each board revision is present in `kept.assembly_boards` (cache hit skips build_flat).
+    // 1. Ensure each board revision (+ bend configuration) is present in `kept.assembly_boards`.
     for board in &input.boards {
         let key = BoardCacheKey {
             board_slug: board.board_slug.clone(),
             revision_hash: board.revision_hash.clone(),
+            bends_hash: hash_effective_bends(&board.effective_bends),
         };
         if kept.assembly_boards.contains_key(&key) {
             stats.boards_reused += 1;
         } else {
-            let model = sparksmith_solidcraft::project::build_flat(
+            let mut model = sparksmith_solidcraft::project::build_flat(
                 &board.project,
                 &kept.sources,
                 cancel.clone(),
                 Flat::Meshed,
             )
             .map_err(|e| format!("Board '{}' 3D build failed: {e}", board.id))?;
-            let decals = kept
+            let mut decals = kept
                 .markings
                 .decals(&board.project, &model.geometry, &model.sources);
+            if !board.effective_bends.is_empty() {
+                let prepared: Vec<sparksmith_solidcraft::flex::PreparedBend> = board
+                    .effective_bends
+                    .iter()
+                    .filter_map(|b| {
+                        let fb = sparksmith_solidcraft::flex::AssemblyFlexBend {
+                            axis_origin_mm: [
+                                b.axis_origin_nm[0].to_mm_f64(),
+                                b.axis_origin_nm[1].to_mm_f64(),
+                            ],
+                            axis_dir_deg: b.axis_dir_mdeg.to_degrees_f64(),
+                            bend_radius_mm: b.bend_radius_nm.to_mm_f64(),
+                            bend_angle_deg: b.bend_angle_mdeg.to_degrees_f64(),
+                        };
+                        sparksmith_solidcraft::flex::PreparedBend::from_bend(&fb)
+                    })
+                    .collect();
+                if !prepared.is_empty() {
+                    let order =
+                        sparksmith_solidcraft::flex::reverse_bend_dependency_order(&prepared);
+                    for g in &mut model.geometry {
+                        fold_geometry_for_bends(g, &prepared, &order);
+                    }
+                    for d in &mut decals {
+                        fold_geometry_for_bends(d, &prepared, &order);
+                    }
+                }
+            }
             let stack = Stack::of(&board.project.stackup, board.project.fabrication.pad_finish)
                 .map_err(|e| format!("Board '{}' stackup error: {e}", board.id))?;
             kept.assembly_boards.insert(
@@ -415,13 +780,15 @@ fn build_assembly(
     stats.transform_only_repack = stats.boards_rebuilt == 0 && stats.boards_reused > 0;
 
     let explode = f64::from(input.display.explode_fraction.clamp(0.0, 1.0));
-    let mut pick_map: Vec<(u64, AssemblyMemberRef)> = Vec::new();
+    let mut pick_table = AssemblyPickTable::default();
     let mut next_pick: u64 = 10_000;
 
-    // Combine cached board geometry + decals per board without cloning underlying `Arc<Mesh>` data.
+    // Combine cached board geometry + decals per board with disjoint pick-ID ranges so every
+    // copper trace, pad, via, fill, component body, and closed Net Tie stays individually pickable!
     let mut per_board_geoms: Vec<(
         Vec<sparksmith_solidcraft::scene::Geometry>,
         sparksmith_solidcraft::scene::Place,
+        u64,
         u64,
         bool,
     )> = Vec::with_capacity(input.boards.len());
@@ -429,9 +796,72 @@ fn build_assembly(
         let Some(cached) = kept.assembly_boards.get(key) else {
             continue;
         };
-        let pick_id = next_pick;
+        let board_pick_id = next_pick;
         next_pick = next_pick.saturating_add(1);
-        pick_map.push((pick_id, AssemblyMemberRef::Board(board.id.clone())));
+        pick_table.insert(
+            board_pick_id,
+            AssemblyPickTarget::BoardSubstrate {
+                board_id: board.id.clone(),
+            },
+        );
+
+        let max_local_pick = cached
+            .model
+            .sources
+            .iter()
+            .map(|s| s.pick_id)
+            .chain(cached.model.geometry.iter().filter_map(|g| g.item))
+            .chain(cached.decals.iter().filter_map(|d| d.item))
+            .max()
+            .unwrap_or(0);
+        let pick_offset = next_pick;
+        next_pick = next_pick.saturating_add(max_local_pick).saturating_add(16);
+
+        let mut net_name_by_id: std::collections::HashMap<Id, String> =
+            std::collections::HashMap::with_capacity(board.project.nets.len());
+        for net in &board.project.nets {
+            net_name_by_id.insert(net.id, net.name.clone());
+            pick_table.register_board_net_name(&board.id, net.id, net.name.clone());
+        }
+
+        let mut registered_sources = std::collections::HashSet::new();
+        for src in &cached.model.sources {
+            let global_pick = pick_offset.saturating_add(src.pick_id);
+            registered_sources.insert(global_pick);
+            pick_table.insert(
+                global_pick,
+                AssemblyPickTarget::BoardBody {
+                    board_id: board.id.clone(),
+                    source: src.clone(),
+                },
+            );
+            if let Some(net_id) = src.net
+                && let Some(net_name) = net_name_by_id.get(&net_id)
+            {
+                pick_table.index_board_net_pick(&board.id, net_name, global_pick);
+            }
+            if let Some(tie) = &src.tie {
+                for net_id in &tie.nets {
+                    if let Some(net_name) = net_name_by_id.get(net_id) {
+                        pick_table.index_board_net_pick(&board.id, net_name, global_pick);
+                    }
+                }
+            }
+        }
+        // Any geometry item lacking a Source entry still maps cleanly to the board.
+        for g in cached.model.geometry.iter().chain(cached.decals.iter()) {
+            if let Some(local_id) = g.item {
+                let global_pick = pick_offset.saturating_add(local_id);
+                if registered_sources.insert(global_pick) {
+                    pick_table.insert(
+                        global_pick,
+                        AssemblyPickTarget::BoardSubstrate {
+                            board_id: board.id.clone(),
+                        },
+                    );
+                }
+            }
+        }
 
         let explode_offset = [
             board.explode_axis[0] * board.explode_distance_mm * explode,
@@ -447,32 +877,45 @@ fn build_assembly(
         let mut combined = Vec::with_capacity(cached.model.geometry.len() + cached.decals.len());
         combined.extend(cached.model.geometry.iter().cloned());
         combined.extend(cached.decals.iter().cloned());
-        per_board_geoms.push((combined, place, pick_id, dimmed));
+        per_board_geoms.push((combined, place, board_pick_id, pick_offset, dimmed));
     }
 
     let board_slices: Vec<model_scene::AssemblyBoardSlice<'_>> = per_board_geoms
         .iter()
         .map(
-            |(geom, place, pick_id, dimmed)| model_scene::AssemblyBoardSlice {
+            |(geom, place, board_pick_id, pick_offset, dimmed)| model_scene::AssemblyBoardSlice {
                 geometry: geom.as_slice(),
                 place: *place,
-                pick_id: *pick_id,
+                board_pick_id: *board_pick_id,
+                pick_offset: *pick_offset,
                 dimmed: *dimmed,
             },
         )
         .collect();
 
-    // Interconnects
+    // Interconnects: every per-conductor mesh part (FFC pin copper trace / gold contact,
+    // harness wire, DirectMate pin contact proxy) gets its own distinct pick ID!
     let mut ic_slices: Vec<model_scene::AssemblyInterconnectSlice<'_>> =
         Vec::with_capacity(input.interconnects.len());
-    let mut ic_pick_by_id: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
     for (ic_id, part) in &input.interconnects {
-        let pick_id = *ic_pick_by_id.entry(ic_id.as_str()).or_insert_with(|| {
-            let p = next_pick;
-            next_pick = next_pick.saturating_add(1);
-            pick_map.push((p, AssemblyMemberRef::Interconnect(ic_id.clone())));
-            p
-        });
+        let pick_id = next_pick;
+        next_pick = next_pick.saturating_add(1);
+        if let Some(conductor) = &part.conductor {
+            pick_table.insert(
+                pick_id,
+                AssemblyPickTarget::InterconnectConductor {
+                    connection_id: ic_id.clone(),
+                    conductor: conductor.clone(),
+                },
+            );
+        } else {
+            pick_table.insert(
+                pick_id,
+                AssemblyPickTarget::InterconnectBody {
+                    connection_id: ic_id.clone(),
+                },
+            );
+        }
         ic_slices.push(model_scene::AssemblyInterconnectSlice {
             part,
             pick_id,
@@ -497,7 +940,12 @@ fn build_assembly(
         };
         let pick_id = next_pick;
         next_pick = next_pick.saturating_add(1);
-        pick_map.push((pick_id, AssemblyMemberRef::Mechanical(mech.id.clone())));
+        pick_table.insert(
+            pick_id,
+            AssemblyPickTarget::Mechanical {
+                id: mech.id.clone(),
+            },
+        );
         let explode_offset = [
             mech.explode_axis[0] * mech.explode_distance_mm * explode,
             mech.explode_axis[1] * mech.explode_distance_mm * explode,
@@ -530,7 +978,7 @@ fn build_assembly(
             &mech_slices,
             &mut kb.packed,
         )?;
-        return Ok((scene, pick_map, stats));
+        return Ok((scene, pick_table, stats));
     }
     let scene = model_scene::compose_assembly_scene(
         &board_slices,
@@ -538,13 +986,13 @@ fn build_assembly(
         &mech_slices,
         &mut kept.assembly_packed,
     )?;
-    Ok((scene, pick_map, stats))
+    Ok((scene, pick_table, stats))
 }
 
 struct Built {
     ticket: u64,
     result: Result<(ModelScene, Vec<Source>), String>,
-    assembly_picks: Vec<(u64, AssemblyMemberRef)>,
+    assembly_pick_table: AssemblyPickTable,
     assembly_stats: AssemblyBuildStats,
 }
 
@@ -590,12 +1038,15 @@ impl Worker {
                         };
                         let built = build_assembly(&input, Some(cancel), &mut kept);
                         return Some(match built {
-                            Ok((scene, picks, stats)) => {
-                                (Ok((scene, Vec::new())), picks, stats, started)
+                            Ok((scene, pick_table, stats)) => {
+                                (Ok((scene, Vec::new())), pick_table, stats, started)
                             }
-                            Err(err) => {
-                                (Err(err), Vec::new(), AssemblyBuildStats::default(), started)
-                            }
+                            Err(err) => (
+                                Err(err),
+                                AssemblyPickTable::default(),
+                                AssemblyBuildStats::default(),
+                                started,
+                            ),
                         });
                     }
                     let (_, result) = build(job, &mut kept);
@@ -619,16 +1070,21 @@ impl Worker {
                         };
                         scene.map(|scene| (scene, sources))
                     });
-                    Some((result, Vec::new(), AssemblyBuildStats::default(), started))
+                    Some((
+                        result,
+                        AssemblyPickTable::default(),
+                        AssemblyBuildStats::default(),
+                        started,
+                    ))
                 }));
-                let (result, assembly_picks, assembly_stats, started) = match made {
+                let (result, assembly_pick_table, assembly_stats, started) = match made {
                     Ok(Some(made)) => made,
                     Ok(None) => continue,
                     Err(_) => {
                         kept = Kept::default();
                         (
                             Err("The 3D model could not be built (internal error)".to_owned()),
-                            Vec::new(),
+                            AssemblyPickTable::default(),
                             AssemblyBuildStats::default(),
                             std::time::Instant::now(),
                         )
@@ -644,7 +1100,7 @@ impl Worker {
                     .send(Built {
                         ticket,
                         result,
-                        assembly_picks,
+                        assembly_pick_table,
                         assembly_stats,
                     })
                     .is_err()
@@ -768,8 +1224,9 @@ pub struct SceneController {
     /// The request whose model is shown.
     shown_ticket: u64,
     sources: Vec<Source>,
-    /// Mapping from pick IDs in the active live Assembly 3D scene to member refs.
-    assembly_picks: Vec<(u64, AssemblyMemberRef)>,
+    /// Hierarchical mapping from pick IDs in the active live Assembly 3D scene
+    /// to board copper/component bodies, per-conductor interconnects, and shells.
+    assembly_pick_table: AssemblyPickTable,
     assembly_stats: AssemblyBuildStats,
     status: Status,
     /// The camera each kind of model (board=0, package=1, assembly=2) was last seen with,
@@ -801,7 +1258,7 @@ impl SceneController {
             shown: None,
             shown_ticket: 0,
             sources: vec![],
-            assembly_picks: Vec::new(),
+            assembly_pick_table: AssemblyPickTable::default(),
             assembly_stats: AssemblyBuildStats::default(),
             status: Status::Idle,
             cameras: [None; 3],
@@ -841,7 +1298,7 @@ impl SceneController {
         self.sent.clear();
         self.shown = None;
         self.sources.clear();
-        self.assembly_picks.clear();
+        self.assembly_pick_table.clear();
         self.prefetch = Prefetch::default();
     }
 
@@ -948,21 +1405,31 @@ impl SceneController {
         }
     }
 
-    /// Resolve a 3D viewport pick ID in the active live Assembly scene to its member.
-    pub fn assembly_member(&self, pick_id: u64) -> Option<&AssemblyMemberRef> {
-        self.assembly_picks
-            .iter()
-            .find(|(id, _)| *id == pick_id)
-            .map(|(_, member)| member)
+    /// Resolve a 3D viewport pick ID in the active live Assembly scene to its top-level member.
+    pub fn assembly_member(&self, pick_id: u64) -> Option<AssemblyMemberRef> {
+        self.assembly_pick_table.member_of(pick_id)
+    }
+
+    /// Resolve a 3D viewport pick ID in the active live Assembly scene to its full
+    /// hierarchical target (board body + `Source`, per-conductor interconnect, or shell).
+    #[cfg(test)]
+    pub fn assembly_pick_target(&self, pick_id: u64) -> Option<&AssemblyPickTarget> {
+        self.assembly_pick_table.get(pick_id)
+    }
+
+    /// Resolve a clicked 3D pick ID to its [`sparksmith_assembly::CrossBoardNet`] index.
+    pub fn resolve_assembly_cross_net(
+        &self,
+        pick_id: u64,
+        graph: &sparksmith_assembly::CrossBoardNetGraph,
+    ) -> Option<usize> {
+        self.assembly_pick_table
+            .resolve_cross_board_net(pick_id, graph)
     }
 
     /// Pick IDs belonging to `member` in the active live Assembly scene.
     pub fn assembly_pick_ids_for(&self, member: &AssemblyMemberRef) -> Vec<u64> {
-        self.assembly_picks
-            .iter()
-            .filter(|(_, m)| m == member)
-            .map(|(id, _)| *id)
-            .collect()
+        self.assembly_pick_table.pick_ids_for_member(member)
     }
 
     /// Highlight one selected member in the live Assembly 3D scene without rebuilding geometry.
@@ -972,7 +1439,41 @@ impl SceneController {
             .unwrap_or_default();
         self.viewport
             .highlight_selected_grouped(ids.clone(), ids, Vec::new());
+        self.viewport.set_follow_net(false);
         self.viewport.set_focus(Vec::new());
+    }
+
+    /// Highlight every copper trace, pad, via, fill, and closed Net Tie bridge across
+    /// all boards PLUS every matching per-pin FFC copper trace/gold contact, discrete
+    /// harness wire, and DirectMate contact proxy belonging to `graph.nets[cross_net_idx]`,
+    /// optionally enabling Follow-the-Net X-ray fade!
+    pub fn highlight_assembly_net(
+        &mut self,
+        graph: &sparksmith_assembly::CrossBoardNetGraph,
+        cross_net_idx: usize,
+        clicked_pick_id: Option<u64>,
+        follow_net: bool,
+    ) -> Vec<u64> {
+        let Some(cross_net) = graph.nets.get(cross_net_idx) else {
+            self.viewport
+                .highlight_selected_grouped(Vec::new(), Vec::new(), Vec::new());
+            self.viewport.set_follow_net(false);
+            self.viewport.set_focus(Vec::new());
+            return Vec::new();
+        };
+        let ids = self
+            .assembly_pick_table
+            .collect_cross_board_net_picks(cross_net);
+        let selected = clicked_pick_id
+            .filter(|id| ids.contains(id))
+            .map(|id| vec![id])
+            .unwrap_or_default();
+        self.viewport
+            .highlight_selected_grouped(ids.clone(), selected, Vec::new());
+        self.viewport.set_follow_net(follow_net);
+        self.viewport
+            .set_focus(if follow_net { ids.clone() } else { Vec::new() });
+        ids
     }
 
     /// Center the 3D camera on `at_mm` without triggering any geometry rebuild.
@@ -1076,7 +1577,7 @@ impl SceneController {
                         }
                     }
                     self.sources = sources;
-                    self.assembly_picks = built.assembly_picks;
+                    self.assembly_pick_table = built.assembly_pick_table;
                     self.assembly_stats = built.assembly_stats;
                     self.shown = Some(key);
                     self.shown_ticket = built.ticket;
@@ -1541,7 +2042,7 @@ mod tests {
             Ok(Built {
                 ticket: 0,
                 result: Ok((model_scene::build(geometry, &stack)?, sources)),
-                assembly_picks: Vec::new(),
+                assembly_pick_table: AssemblyPickTable::default(),
                 assembly_stats: AssemblyBuildStats::default(),
             })
         };
@@ -1986,6 +2487,7 @@ mod open_tests {
                         transform: sparksmith_core::geometry::Transform3::IDENTITY,
                         explode_axis: [0.0, 0.0, 1.0],
                         explode_distance_mm: 0.0,
+                        effective_bends: Vec::new(),
                     },
                     AssemblyBoardInput {
                         id: "daughter".into(),
@@ -1998,6 +2500,7 @@ mod open_tests {
                         },
                         explode_axis: [0.0, 0.0, 1.0],
                         explode_distance_mm: 20.0,
+                        effective_bends: Vec::new(),
                     },
                 ],
                 interconnects: Vec::new(),
@@ -2027,12 +2530,12 @@ mod open_tests {
         assert!(
             picks1
                 .iter()
-                .any(|(_, m)| *m == AssemblyMemberRef::Board("main".into()))
+                .any(|(_, t)| t.member() == AssemblyMemberRef::Board("main".into()))
         );
         assert!(
             picks1
                 .iter()
-                .any(|(_, m)| *m == AssemblyMemberRef::Mechanical("case".into()))
+                .any(|(_, t)| t.member() == AssemblyMemberRef::Mechanical("case".into()))
         );
 
         // 2. Gizmo drag + explode slider + X-Ray: ZERO board rebuilds (transform-only repack).
@@ -2066,6 +2569,366 @@ mod open_tests {
             "camera orbit/focus must not trigger assembly geometry rebuild"
         );
         assert_eq!(ctrl.assembly_stats().boards_rebuilt, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn highlight_assembly_net_collects_board_a_net_tie_single_ffc_pin_and_bridged_board_b_copper()
+    -> Fallible<()> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+
+        // Board A: rename existing valid demo nets so tracks sit on "SPI_MOSI",
+        // "SPI_MOSI_TIE" (joined by intra-board Net Tie!), and unrelated "I2C_SDA".
+        let mut proj_a = Engine::demo()?.project().clone();
+        if proj_a.nets.len() < 3 {
+            return Err("demo project expected at least 3 nets".into());
+        }
+        proj_a.nets[0].name = "SPI_MOSI".into();
+        proj_a.nets[1].name = "SPI_MOSI_TIE".into();
+        proj_a.nets[2].name = "I2C_SDA".into();
+        let net_a1 = proj_a.nets[0].id;
+        let net_a2 = proj_a.nets[1].id;
+        let net_other = proj_a.nets[2].id;
+        let add_track = |proj: &mut Project, net: Id, y_mm: f64| -> Fallible<()> {
+            let id = proj.allocate()?;
+            proj.tracks.push(sparksmith_core::Track {
+                id,
+                net,
+                start: sparksmith_core::units::PointNm::from_mm_f64_rounded([4.0, y_mm])?,
+                end: sparksmith_core::units::PointNm::from_mm_f64_rounded([16.0, y_mm])?,
+                width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.3)?,
+                layer: sparksmith_core::CopperLayer::Top,
+                arc: None,
+                teardrop: None,
+                locked: false,
+            });
+            Ok(())
+        };
+        add_track(&mut proj_a, net_a1, 4.0)?;
+        add_track(&mut proj_a, net_a2, 6.0)?;
+        add_track(&mut proj_a, net_other, 10.0)?;
+
+        // Board B: track on "LCD_DIN" (bridged via cross-board NetBridge!) + unrelated "CLK".
+        let mut proj_b = Engine::demo()?.project().clone();
+        if proj_b.nets.len() < 2 {
+            return Err("demo project expected at least 2 nets".into());
+        }
+        proj_b.nets[0].name = "LCD_DIN".into();
+        proj_b.nets[1].name = "CLK".into();
+        let net_b1 = proj_b.nets[0].id;
+        let net_b_other = proj_b.nets[1].id;
+        add_track(&mut proj_b, net_b1, 5.0)?;
+        add_track(&mut proj_b, net_b_other, 9.0)?;
+
+        // FFC ribbon with translucent Kapton + pin 1 conductor (on our net) + pin 2 sibling conductor!
+        let ffc_kapton = sparksmith_assembly::AssemblyMeshPart {
+            name: "ffc1_kapton".into(),
+            material: sparksmith_assembly::AssemblyMaterialKind::KaptonPolyimide,
+            conductor: None,
+            positions_mm: vec![
+                [0.0, 0.0, 4.0],
+                [12.0, 0.0, 4.0],
+                [12.0, 4.0, 4.0],
+                [0.0, 4.0, 4.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        let cond_pin1 = sparksmith_assembly::AssemblyConductorRef {
+            connection_id: "ffc1".into(),
+            pin_a: 1,
+            pin_b: 1,
+            wire_id: None,
+        };
+        let cond_pin2 = sparksmith_assembly::AssemblyConductorRef {
+            connection_id: "ffc1".into(),
+            pin_a: 2,
+            pin_b: 2,
+            wire_id: None,
+        };
+        let ffc_pin1 = sparksmith_assembly::AssemblyMeshPart {
+            name: "ffc1_pin1_cu".into(),
+            material: sparksmith_assembly::AssemblyMaterialKind::CopperTrace,
+            conductor: Some(cond_pin1.clone()),
+            positions_mm: vec![
+                [0.0, 0.5, 4.05],
+                [12.0, 0.5, 4.05],
+                [12.0, 0.8, 4.05],
+                [0.0, 0.8, 4.05],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        let ffc_pin2 = sparksmith_assembly::AssemblyMeshPart {
+            name: "ffc1_pin2_cu".into(),
+            material: sparksmith_assembly::AssemblyMaterialKind::CopperTrace,
+            conductor: Some(cond_pin2.clone()),
+            positions_mm: vec![
+                [0.0, 1.5, 4.05],
+                [12.0, 1.5, 4.05],
+                [12.0, 1.8, 4.05],
+                [0.0, 1.8, 4.05],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+
+        let input = AssemblySceneInput {
+            fingerprint: 777,
+            boards: vec![
+                AssemblyBoardInput {
+                    id: "board_a".into(),
+                    board_slug: "board_a".into(),
+                    revision_hash: "rev-a".into(),
+                    project: Arc::new(proj_a),
+                    transform: sparksmith_core::geometry::Transform3::IDENTITY,
+                    explode_axis: [0.0, 0.0, 1.0],
+                    explode_distance_mm: 0.0,
+                    effective_bends: Vec::new(),
+                },
+                AssemblyBoardInput {
+                    id: "board_b".into(),
+                    board_slug: "board_b".into(),
+                    revision_hash: "rev-b".into(),
+                    project: Arc::new(proj_b),
+                    transform: sparksmith_core::geometry::Transform3::translation([0.0, 0.0, 10.0]),
+                    explode_axis: [0.0, 0.0, 1.0],
+                    explode_distance_mm: 20.0,
+                    effective_bends: Vec::new(),
+                },
+            ],
+            interconnects: vec![
+                ("ffc1".into(), ffc_kapton),
+                ("ffc1".into(), ffc_pin1),
+                ("ffc1".into(), ffc_pin2),
+            ],
+            mechanicals: Vec::new(),
+            display: AssemblyDisplayOptions::default(),
+        };
+
+        let mut kept = Kept::default();
+        let (scene, pick_table, _) = build_assembly(&input, None, &mut kept)?;
+
+        let graph = sparksmith_assembly::CrossBoardNetGraph {
+            nets: vec![sparksmith_assembly::CrossBoardNet {
+                canonical_name: "SPI_MOSI".into(),
+                members: vec![
+                    sparksmith_assembly::BoardNetMember {
+                        board_id: "board_a".into(),
+                        net_name: "SPI_MOSI".into(),
+                        domain: sparksmith_assembly::NetDomain::Signal,
+                    },
+                    sparksmith_assembly::BoardNetMember {
+                        board_id: "board_a".into(),
+                        net_name: "SPI_MOSI_TIE".into(),
+                        domain: sparksmith_assembly::NetDomain::Signal,
+                    },
+                    sparksmith_assembly::BoardNetMember {
+                        board_id: "board_b".into(),
+                        net_name: "LCD_DIN".into(),
+                        domain: sparksmith_assembly::NetDomain::Signal,
+                    },
+                ],
+                via_interconnects: vec!["ffc1".into()],
+                conductors: vec![cond_pin1.clone()],
+                intra_board_ties: vec![sparksmith_assembly::IntraBoardTieEdge {
+                    board_id: "board_a".into(),
+                    designator: "NT1".into(),
+                    net_a: "SPI_MOSI".into(),
+                    net_b: "SPI_MOSI_TIE".into(),
+                }],
+                net_bridges: vec!["br_mosi".into()],
+            }],
+        };
+
+        let mut ctrl = SceneController::new(
+            egui::Context::default(),
+            crate::viewport::Viewport::detached(),
+        );
+        ctrl.viewport.set_model(scene);
+        ctrl.assembly_pick_table = pick_table;
+
+        let board_a_mosi = ctrl
+            .assembly_pick_table
+            .pick_ids_for_board_net("board_a", "SPI_MOSI")
+            .to_vec();
+        let board_a_tie = ctrl
+            .assembly_pick_table
+            .pick_ids_for_board_net("board_a", "SPI_MOSI_TIE")
+            .to_vec();
+        let board_a_other = ctrl
+            .assembly_pick_table
+            .pick_ids_for_board_net("board_a", "I2C_SDA")
+            .to_vec();
+        let board_b_din = ctrl
+            .assembly_pick_table
+            .pick_ids_for_board_net("board_b", "LCD_DIN")
+            .to_vec();
+        let board_b_other = ctrl
+            .assembly_pick_table
+            .pick_ids_for_board_net("board_b", "CLK")
+            .to_vec();
+        let pin1_picks = ctrl
+            .assembly_pick_table
+            .pick_ids_for_conductor(&cond_pin1)
+            .to_vec();
+        let pin2_picks = ctrl
+            .assembly_pick_table
+            .pick_ids_for_conductor(&cond_pin2)
+            .to_vec();
+
+        assert!(!board_a_mosi.is_empty());
+        assert!(!board_a_tie.is_empty());
+        assert!(!board_a_other.is_empty());
+        assert!(!board_b_din.is_empty());
+        assert!(!board_b_other.is_empty());
+        assert_eq!(pin1_picks.len(), 1);
+        assert_eq!(pin2_picks.len(), 1);
+        assert_ne!(pin1_picks[0], pin2_picks[0]);
+
+        // Clicking FFC pin 1 resolves to cross-board net 0; clicking sibling pin 2 does NOT.
+        assert!(matches!(
+            ctrl.assembly_pick_target(pin1_picks[0]),
+            Some(AssemblyPickTarget::InterconnectConductor { .. })
+        ));
+        assert_eq!(
+            ctrl.resolve_assembly_cross_net(pin1_picks[0], &graph),
+            Some(0)
+        );
+        assert_eq!(ctrl.resolve_assembly_cross_net(pin2_picks[0], &graph), None);
+        assert_eq!(
+            ctrl.resolve_assembly_cross_net(board_a_mosi[0], &graph),
+            Some(0)
+        );
+
+        let highlighted = ctrl.highlight_assembly_net(&graph, 0, Some(pin1_picks[0]), true);
+        for &id in &board_a_mosi {
+            assert!(highlighted.contains(&id), "missing Board A SPI_MOSI pick");
+        }
+        for &id in &board_a_tie {
+            assert!(
+                highlighted.contains(&id),
+                "missing Board A intra-board Net Tie pick"
+            );
+        }
+        assert!(
+            highlighted.contains(&pin1_picks[0]),
+            "missing FFC pin 1 copper trace pick"
+        );
+        assert!(
+            !highlighted.contains(&pin2_picks[0]),
+            "sibling FFC pin 2 must NOT be highlighted!"
+        );
+        for &id in &board_b_din {
+            assert!(
+                highlighted.contains(&id),
+                "missing Board B NetBridge LCD_DIN pick"
+            );
+        }
+        for &id in &board_a_other {
+            assert!(!highlighted.contains(&id), "unrelated Board A net leaked");
+        }
+        for &id in &board_b_other {
+            assert!(!highlighted.contains(&id), "unrelated Board B net leaked");
+        }
+        assert!(
+            ctrl.viewport.following(),
+            "Follow-the-Net X-ray must activate when follow_net=true"
+        );
+        assert_eq!(ctrl.viewport.highlighted(), highlighted.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn live_rigid_flex_folding_bends_board_geometry_and_preserves_pick_ids() -> Fallible<()> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut proj = Engine::demo()?.project().clone();
+        let first_net = proj.nets.first_mut().ok_or("demo project net")?;
+        first_net.name = "FLEX_SIG".into();
+        let net_id = first_net.id;
+        let tid = proj.allocate()?;
+        proj.tracks.push(sparksmith_core::Track {
+            id: tid,
+            net: net_id,
+            start: sparksmith_core::units::PointNm::from_mm_f64_rounded([5.0, 10.0])?,
+            end: sparksmith_core::units::PointNm::from_mm_f64_rounded([30.0, 10.0])?,
+            width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.4)?,
+            layer: sparksmith_core::CopperLayer::Top,
+            arc: None,
+            teardrop: None,
+            locked: false,
+        });
+
+        let proj_arc = Arc::new(proj);
+        let flat_input = AssemblySceneInput {
+            fingerprint: 1,
+            boards: vec![AssemblyBoardInput {
+                id: "flex".into(),
+                board_slug: "flex".into(),
+                revision_hash: "rev-1".into(),
+                project: Arc::clone(&proj_arc),
+                transform: sparksmith_core::geometry::Transform3::IDENTITY,
+                explode_axis: [0.0, 0.0, 1.0],
+                explode_distance_mm: 0.0,
+                effective_bends: Vec::new(),
+            }],
+            interconnects: Vec::new(),
+            mechanicals: Vec::new(),
+            display: AssemblyDisplayOptions::default(),
+        };
+        let bend = sparksmith_assembly::FlexBendRegion {
+            id: "b1".into(),
+            bend_line_id: None,
+            axis_origin_nm: [
+                sparksmith_core::units::Nm::from_mm_f64_rounded(15.0)?,
+                sparksmith_core::units::Nm::ZERO,
+            ],
+            axis_dir_mdeg: sparksmith_core::units::Angle::from_degrees_f64_rounded(90.0)?,
+            bend_radius_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(3.0)?,
+            bend_angle_mdeg: sparksmith_core::units::SignedAngle::from_degrees_f64_rounded(90.0)?,
+            min_bend_radius_nm: None,
+        };
+        let folded_input = AssemblySceneInput {
+            fingerprint: 2,
+            boards: vec![AssemblyBoardInput {
+                effective_bends: vec![bend],
+                ..flat_input.boards[0].clone()
+            }],
+            interconnects: Vec::new(),
+            mechanicals: Vec::new(),
+            display: AssemblyDisplayOptions::default(),
+        };
+
+        let mut kept = Kept::default();
+        let (flat_scene, _, stats_flat) = build_assembly(&flat_input, None, &mut kept)?;
+        let (folded_scene, folded_picks, stats_folded) =
+            build_assembly(&folded_input, None, &mut kept)?;
+        assert_eq!(stats_flat.boards_rebuilt, 1);
+        assert_eq!(
+            stats_folded.boards_rebuilt, 1,
+            "changing effective_bends must miss KeptBoard cache and rebuild folded geometry"
+        );
+        assert!(
+            folded_scene.bounds.max.z > flat_scene.bounds.max.z + 5.0,
+            "90° rigid-flex fold must lift distal board & copper geometry into +Z (flat={}, folded={})",
+            flat_scene.bounds.max.z,
+            folded_scene.bounds.max.z
+        );
+        let sig_picks = folded_picks.pick_ids_for_board_net("flex", "FLEX_SIG");
+        assert!(
+            !sig_picks.is_empty(),
+            "folded copper trace must keep its net pick ID"
+        );
+        assert!(
+            folded_scene
+                .geometry
+                .iter()
+                .any(|g| g.item == Some(sig_picks[0])),
+            "folded scene geometry must retain the copper trace's pick ID"
+        );
         Ok(())
     }
 }

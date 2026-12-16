@@ -81,12 +81,36 @@ pub struct SnapGuide {
     pub label: String,
 }
 
+/// Visual status of a 3D MatingPort gizmo in the live Assembly Viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PortGizmoStatus {
+    #[default]
+    Neutral,
+    Selected,
+    Compatible,
+    Incompatible,
+}
+
+/// 3D MatingPort coordinate frame gizmo drawn in the live Assembly Viewport:
+/// `mating_axis` (+Z, blue arrow), `index_axis` (+X, red arrow), and a
+/// status-colored orientation ring in the port's mating plane.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortGizmo {
+    pub label: String,
+    pub origin_mm: [f32; 3],
+    pub mating_axis: [f32; 3],
+    pub index_axis: [f32; 3],
+    pub radius_mm: f32,
+    pub status: PortGizmoStatus,
+}
+
 /// Complete display-only overlay payload for the live 3D Assembly Viewport.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AssemblyOverlay {
     pub collisions: Vec<CollisionBox>,
     pub gizmo: Option<AssemblyGizmo>,
     pub snap_guide: Option<SnapGuide>,
+    pub ports: Vec<PortGizmo>,
 }
 
 /// Palette slots inside [`AssemblyOverlay::to_gpu_scene`].
@@ -99,6 +123,10 @@ const PAL_AXIS_Y: PaletteIndex = PaletteIndex(5);
 const PAL_AXIS_Z: PaletteIndex = PaletteIndex(6);
 const PAL_AXIS_ACTIVE: PaletteIndex = PaletteIndex(7);
 const PAL_SNAP: PaletteIndex = PaletteIndex(8);
+const PAL_PORT_NEUTRAL: PaletteIndex = PaletteIndex(9);
+const PAL_PORT_SELECTED: PaletteIndex = PaletteIndex(10);
+const PAL_PORT_COMPAT: PaletteIndex = PaletteIndex(11);
+const PAL_PORT_INCOMPAT: PaletteIndex = PaletteIndex(12);
 
 impl AssemblyOverlay {
     pub fn is_empty(&self) -> bool {
@@ -108,24 +136,29 @@ impl AssemblyOverlay {
                 .as_ref()
                 .is_none_or(|g| g.mode == GizmoMode::None)
             && self.snap_guide.is_none()
+            && self.ports.is_empty()
     }
 
     /// Pack collision AABB wireframes, translucent warning/error faces, gizmo axes/rings,
-    /// and snap guides into a [`GpuScene`] ready for [`super::PcbRenderer`].
+    /// snap guides, and MatingPort frame gizmos into a [`GpuScene`] ready for [`super::PcbRenderer`].
     pub fn to_gpu_scene(&self) -> GpuScene {
         if self.is_empty() {
             return GpuScene::default();
         }
         let palette = Palette::with_stable(vec![
-            [239, 68, 68, 255],  // 0: error collision wireframe (crimson)
-            [245, 158, 11, 255], // 1: warning clearance wireframe (amber)
-            [239, 68, 68, 42],   // 2: error translucent fill
-            [245, 158, 11, 34],  // 3: warning translucent fill
-            [239, 68, 68, 255],  // 4: X axis (red)
-            [34, 197, 94, 255],  // 5: Y axis (green)
-            [59, 130, 246, 255], // 6: Z axis (blue)
-            [250, 204, 21, 255], // 7: active/hovered axis (gold)
-            [45, 212, 191, 255], // 8: connector-pair snap guide (teal)
+            [239, 68, 68, 255],   // 0: error collision wireframe (crimson)
+            [245, 158, 11, 255],  // 1: warning clearance wireframe (amber)
+            [239, 68, 68, 42],    // 2: error translucent fill
+            [245, 158, 11, 34],   // 3: warning translucent fill
+            [239, 68, 68, 255],   // 4: X axis / index_axis (red)
+            [34, 197, 94, 255],   // 5: Y axis (green)
+            [59, 130, 246, 255],  // 6: Z axis / mating_axis (blue)
+            [250, 204, 21, 255],  // 7: active/hovered axis (gold)
+            [45, 212, 191, 255],  // 8: connector-pair snap guide (teal)
+            [148, 163, 184, 255], // 9: neutral port ring (slate)
+            [250, 204, 21, 255],  // 10: selected port ring (gold)
+            [34, 197, 94, 255],   // 11: compatible port ring (emerald green)
+            [100, 116, 139, 140], // 12: incompatible port ring (dim muted)
         ]);
         let mut scene = GpuScene::with_palette(palette);
         let mut builder = BlockBuilder::default();
@@ -141,6 +174,10 @@ impl AssemblyOverlay {
 
         if let Some(snap) = &self.snap_guide {
             emit_snap_guide(&mut builder, snap);
+        }
+
+        for port in &self.ports {
+            emit_port_gizmo(&mut builder, port);
         }
 
         builder.end_body();
@@ -323,12 +360,131 @@ fn emit_snap_guide(builder: &mut BlockBuilder, snap: &SnapGuide) {
     }
 }
 
+fn emit_port_gizmo(builder: &mut BlockBuilder, port: &PortGizmo) {
+    const RING_SEGS: usize = 20;
+    let r = port.radius_mm.clamp(0.8, 12.0);
+    let o = port.origin_mm;
+    let z = normalize3(port.mating_axis, [0.0, 0.0, 1.0]);
+    let x_raw = sub3(port.index_axis, scale3(z, dot3(port.index_axis, z)));
+    let x = normalize3(
+        x_raw,
+        if z[2].abs() < 0.9 {
+            normalize3(cross3([0.0, 0.0, 1.0], z), [1.0, 0.0, 0.0])
+        } else {
+            [1.0, 0.0, 0.0]
+        },
+    );
+    let y = normalize3(cross3(z, x), [0.0, 1.0, 0.0]);
+
+    let (ring_col, ring_width, axis_width) = match port.status {
+        PortGizmoStatus::Neutral => (PAL_PORT_NEUTRAL, 1.8, 2.0),
+        PortGizmoStatus::Selected => (PAL_PORT_SELECTED, 3.0, 2.6),
+        PortGizmoStatus::Compatible => (PAL_PORT_COMPAT, 2.8, 2.4),
+        PortGizmoStatus::Incompatible => (PAL_PORT_INCOMPAT, 1.2, 1.2),
+    };
+
+    // Status-colored orientation ring in the port's mating plane (X-Y).
+    let mut prev = add3(o, scale3(x, r));
+    for step in 1..=RING_SEGS {
+        let angle = (step as f32 / RING_SEGS as f32) * std::f32::consts::TAU;
+        let (s, c) = angle.sin_cos();
+        let next = add3(o, add3(scale3(x, r * c), scale3(y, r * s)));
+        builder.line(prev, next, ring_col, ring_width);
+        prev = next;
+    }
+
+    // Blue outward mating_axis (+Z) arrow with arrowhead barbs.
+    let mating_col = if port.status == PortGizmoStatus::Incompatible {
+        PAL_PORT_INCOMPAT
+    } else {
+        PAL_AXIS_Z
+    };
+    let z_len = r * 2.2;
+    let z_tip = add3(o, scale3(z, z_len));
+    let z_neck = add3(o, scale3(z, z_len * 0.76));
+    let z_barb = r * 0.28;
+    builder.line(o, z_tip, mating_col, axis_width);
+    builder.line(
+        z_tip,
+        add3(z_neck, scale3(x, z_barb)),
+        mating_col,
+        axis_width,
+    );
+    builder.line(
+        z_tip,
+        add3(z_neck, scale3(x, -z_barb)),
+        mating_col,
+        axis_width,
+    );
+    builder.line(
+        z_tip,
+        add3(z_neck, scale3(y, z_barb)),
+        mating_col,
+        axis_width,
+    );
+    builder.line(
+        z_tip,
+        add3(z_neck, scale3(y, -z_barb)),
+        mating_col,
+        axis_width,
+    );
+
+    // Red index_axis (+X, pin-1 -> pin-N) arrow with arrowhead barbs.
+    let index_col = if port.status == PortGizmoStatus::Incompatible {
+        PAL_PORT_INCOMPAT
+    } else {
+        PAL_AXIS_X
+    };
+    let x_len = r * 1.5;
+    let x_tip = add3(o, scale3(x, x_len));
+    let x_neck = add3(o, scale3(x, x_len * 0.74));
+    let x_barb = r * 0.22;
+    builder.line(o, x_tip, index_col, axis_width);
+    builder.line(
+        x_tip,
+        add3(x_neck, scale3(y, x_barb)),
+        index_col,
+        axis_width,
+    );
+    builder.line(
+        x_tip,
+        add3(x_neck, scale3(y, -x_barb)),
+        index_col,
+        axis_width,
+    );
+}
+
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
 fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = dot3(v, v).sqrt();
+    if len.is_finite() && len > 1e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
 }
 
 #[cfg(test)]
@@ -391,6 +547,7 @@ mod tests {
                 to_mm: [5.0, 5.0, 12.0],
                 label: "J1 ↔ J2".into(),
             }),
+            ports: Vec::new(),
         };
         let gpu = overlay.to_gpu_scene();
         assert_eq!(gpu.blocks.len(), 1);
@@ -410,9 +567,18 @@ mod tests {
                 hovered_axis: Some(GizmoAxis::X),
             }),
             snap_guide: None,
+            ports: vec![PortGizmo {
+                label: "main:J4:ffc_slot".into(),
+                origin_mm: [10.0, 0.0, 2.0],
+                mating_axis: [0.0, -1.0, 0.0],
+                index_axis: [1.0, 0.0, 0.0],
+                radius_mm: 2.5,
+                status: PortGizmoStatus::Compatible,
+            }],
         };
         let rot_gpu = rot_overlay.to_gpu_scene();
         let rot_lines = rot_gpu.blocks[0].bytes.lines.len() / LINE_SIZE;
-        assert_eq!(rot_lines, 3 * 32);
+        // 3*32 rotate rings + (20 ring + 5 mating arrow + 3 index arrow) = 96 + 28 = 124 lines.
+        assert_eq!(rot_lines, 3 * 32 + 28);
     }
 }

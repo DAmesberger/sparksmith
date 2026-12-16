@@ -436,8 +436,26 @@ fn patch_instance_buffer(
     (reused, patched)
 }
 
+/// Pre-composed translucent surface (semi-translucent amber Kapton polyimide,
+/// translucent mechanical enclosure shells, dimmed non-isolated boards) kept
+/// on [`ModelScene`] so Follow-the-Net X-ray and layer-view repacks preserve
+/// translucency cleanly instead of dropping or turning shells opaque.
+#[derive(Clone)]
+pub struct TranslucentBody {
+    pub item: Option<u64>,
+    pub mesh: Arc<Mesh>,
+    pub place: Option<Place>,
+    pub rgba: [u8; 4],
+}
+
 pub struct ModelScene {
     pub geometry: Vec<sparksmith_solidcraft::scene::Geometry>,
+    /// Number of leading entries in [`Self::geometry`] that belong to the opaque
+    /// pass (indices `0..opaque_pick_count` match [`Instanced::bodies`] 1-to-1;
+    /// indices `>= opaque_pick_count` are translucent pick bodies).
+    pub opaque_pick_count: usize,
+    /// Pre-composed translucent surfaces re-packed on Follow-the-Net / layer repacks.
+    pub translucent: Vec<TranslucentBody>,
     /// Every body's opaque vertices (`tris`, grouped by view layer in
     /// [`ViewLayer`] order) and its palette. The viewport takes it.
     pub stream: GpuScene,
@@ -1225,9 +1243,37 @@ impl Fade {
         g.kind != BodyKind::MaskCap && g.item.is_some_and(|item| self.focus.contains(&item))
     }
 
+    /// Whether a pick identity belongs to the focused net.
+    pub fn keeps_item(&self, item: u64) -> bool {
+        self.focus.contains(&item)
+    }
+
     /// The faded colour of a body of plain colour `rgba`.
     pub fn faded(&self, rgba: [u8; 4]) -> [u8; 4] {
-        [rgba[0], rgba[1], rgba[2], self.alpha]
+        [rgba[0], rgba[1], rgba[2], rgba[3].min(self.alpha)]
+    }
+}
+
+/// Pack pre-composed translucent surfaces (translucent Kapton coverlay,
+/// translucent mechanical enclosure shells, dimmed boards) into `scene.trans`,
+/// respecting optional display transform and Follow-the-Net X-ray `fade`.
+pub fn pack_translucent_bodies(
+    scene: &mut GpuScene,
+    bodies: &[TranslucentBody],
+    display: Option<&Place>,
+    fade: Option<&Fade>,
+) {
+    for tb in bodies {
+        let rgba = match fade {
+            Some(f) if !tb.item.is_some_and(|id| f.keeps_item(id)) => f.faded(tb.rgba),
+            _ => tb.rgba,
+        };
+        let place = match (display, tb.place) {
+            (Some(d), Some(p)) => Some(d.then(&p)),
+            (Some(d), None) => Some(*d),
+            (None, p) => p,
+        };
+        pack_translucent_mesh(scene, &tb.mesh, place, rgba);
     }
 }
 
@@ -1756,9 +1802,12 @@ pub fn build_with(
         0.0,
     );
     cache.sweep_dead_pointers();
+    let opaque_pick_count = geometry.len();
     Ok(ModelScene {
         instanced,
         geometry,
+        opaque_pick_count,
+        translucent: Vec::new(),
         stream,
         pcb,
         copper_relief,
@@ -2018,7 +2067,7 @@ pub fn assembly_material_look(
             surface: make_surface([0.78, 0.45, 0.08], 0.0, 0.30, 1.55)?,
             detail: Detail::NONE,
             kind: BodyKind::MaskTop,
-            opacity: 1.0,
+            opacity: 0.68,
             role: "ffc",
         }),
         M::CopperTrace => Ok(AssemblyPartLook {
@@ -2329,7 +2378,12 @@ pub fn pack_translucent_mesh(
 pub struct AssemblyBoardSlice<'a> {
     pub geometry: &'a [Geometry],
     pub place: Place,
-    pub pick_id: u64,
+    /// Fallback pick ID assigned to board substrate/mask bodies where `g.item.is_none()`.
+    pub board_pick_id: u64,
+    /// Disjoint offset added to every board body's local `g.item` pick ID so tracks,
+    /// pads, vias, fills, components, and closed Net Ties stay individually pickable
+    /// and cross-board net-highlightable across multiple boards.
+    pub pick_offset: u64,
     /// When another board is isolated, dimmed boards render into the translucent pass.
     pub dimmed: bool,
 }
@@ -2363,12 +2417,14 @@ pub fn compose_assembly_scene(
     cache: &mut PackedMeshCache,
 ) -> Result<ModelScene, String> {
     let mut opaque_geometry: Vec<Geometry> = Vec::new();
-    let mut translucent_draws: Vec<(Arc<Mesh>, Option<Place>, [u8; 4])> = Vec::new();
+    let mut translucent_pick_geometry: Vec<Geometry> = Vec::new();
+    let mut translucent_bodies: Vec<TranslucentBody> = Vec::new();
     let mut all_bounds = Aabb3::EMPTY;
-    let mut all_pick_geometry: Vec<Geometry> = Vec::new();
 
     // 1. Child PCBs — keep exact `Arc<Mesh>` with composed `Place` so `PackedMeshCache`
-    // gets 100% cache hits across gizmo drags & explode scrubbing.
+    // gets 100% cache hits across gizmo drags & explode scrubbing, while preserving each
+    // body's disjoint pick ID (`board.pick_offset + local_pick_id`, or `board.board_pick_id`
+    // for untagged substrate/mask).
     for board in boards {
         for g in board.geometry {
             let local_place = g.place.unwrap_or(Place::IDENTITY);
@@ -2387,7 +2443,11 @@ pub fn compose_assembly_scene(
             all_bounds.add(Vec3::new(max[0], max[1], max[2]));
 
             let mut placed = g.clone();
-            placed.item = Some(board.pick_id);
+            let resolved_pick_id = match g.item {
+                Some(local_id) => board.pick_offset.saturating_add(local_id),
+                None => board.board_pick_id,
+            };
+            placed.item = Some(resolved_pick_id);
             placed.place = Some(combined_place);
             placed.min = min;
             placed.max = max;
@@ -2395,16 +2455,23 @@ pub fn compose_assembly_scene(
             if board.dimmed {
                 let mut rgba = plain_colour(placed.surface);
                 rgba[3] = 48;
-                translucent_draws.push((Arc::clone(&placed.mesh), placed.place, rgba));
+                translucent_bodies.push(TranslucentBody {
+                    item: placed.item,
+                    mesh: Arc::clone(&placed.mesh),
+                    place: placed.place,
+                    rgba,
+                });
+                translucent_pick_geometry.push(placed);
             } else {
-                opaque_geometry.push(placed.clone());
+                opaque_geometry.push(placed);
             }
-            all_pick_geometry.push(placed);
         }
     }
 
-    // 2. Interconnects (FFC polyimide/copper, wire-harness jackets/crimps, B2B connectors)
+    // 2. Interconnects (semi-translucent amber Kapton polyimide + opaque per-pin copper/gold
+    // traces, discrete harness wires, DirectMate pin contact proxies, stiffeners)
     for ic in interconnects {
+        let look = assembly_material_look(&ic.part.material)?;
         let Some(mut geom) = assembly_part_to_geometry(ic.part, Some(ic.pick_id), ic.place)? else {
             continue;
         };
@@ -2413,8 +2480,19 @@ pub fn compose_assembly_scene(
         }
         all_bounds.add(Vec3::new(geom.min[0], geom.min[1], geom.min[2]));
         all_bounds.add(Vec3::new(geom.max[0], geom.max[1], geom.max[2]));
-        opaque_geometry.push(geom.clone());
-        all_pick_geometry.push(geom);
+        if look.opacity < 0.999 {
+            let mut rgba = plain_colour(look.surface);
+            rgba[3] = (look.opacity.clamp(0.05, 0.98) * 255.0).round() as u8;
+            translucent_bodies.push(TranslucentBody {
+                item: geom.item,
+                mesh: Arc::clone(&geom.mesh),
+                place: geom.place,
+                rgba,
+            });
+            translucent_pick_geometry.push(geom);
+        } else {
+            opaque_geometry.push(geom);
+        }
     }
 
     // 3. Linked mechanical shells (translucent back-to-front pass when opacity < 1 or X-Ray)
@@ -2448,11 +2526,16 @@ pub fn compose_assembly_scene(
         if look.opacity < 0.999 {
             let mut rgba = plain_colour(look.surface);
             rgba[3] = (look.opacity.clamp(0.05, 0.98) * 255.0).round() as u8;
-            translucent_draws.push((Arc::clone(mech.mesh), Some(mech.place), rgba));
+            translucent_bodies.push(TranslucentBody {
+                item: Some(mech.pick_id),
+                mesh: Arc::clone(mech.mesh),
+                place: Some(mech.place),
+                rgba,
+            });
+            translucent_pick_geometry.push(geom);
         } else {
-            opaque_geometry.push(geom.clone());
+            opaque_geometry.push(geom);
         }
-        all_pick_geometry.push(geom);
     }
 
     let stack = Stack::none().map_err(|e| e.to_string())?;
@@ -2463,9 +2546,13 @@ pub fn compose_assembly_scene(
     for group in &instanced {
         group.shade(&mut pcb, &group.mesh);
     }
-    for (mesh, place, rgba) in translucent_draws {
-        pack_translucent_mesh(&mut stream, &mesh, place, rgba);
-    }
+    pack_translucent_bodies(&mut stream, &translucent_bodies, None, None);
+
+    // Keep opaque bodies at `0..opaque_pick_count` so every `Instanced::bodies` index
+    // maps 1-to-1 into `ModelScene::geometry`, with translucent pick bodies appended after.
+    let opaque_pick_count = opaque_geometry.len();
+    let mut all_pick_geometry = opaque_geometry;
+    all_pick_geometry.extend(translucent_pick_geometry);
 
     let mut shadows = Shadows::default();
     ground(&mut shadows.ground, &all_bounds);
@@ -2484,6 +2571,8 @@ pub fn compose_assembly_scene(
     Ok(ModelScene {
         instanced,
         geometry: all_pick_geometry,
+        opaque_pick_count,
+        translucent: translucent_bodies,
         stream,
         pcb,
         copper_relief: Arc::new(CopperReliefMap::disabled()),
@@ -3756,7 +3845,10 @@ pub(crate) mod tests {
         let kapton = assembly_material_look(&M::KaptonPolyimide)?;
         assert_eq!(kapton.role, "ffc");
         assert!(kapton.surface.base_color().x > kapton.surface.base_color().z);
-        assert_eq!(kapton.opacity, 1.0);
+        assert!(
+            (kapton.opacity - 0.68).abs() < 1e-5,
+            "Kapton polyimide must render semi-translucent amber (0.68) so embedded copper traces read through"
+        );
 
         let copper = assembly_material_look(&M::CopperTrace)?;
         assert_eq!(copper.role, "ffc");
@@ -3829,7 +3921,8 @@ pub(crate) mod tests {
             &[AssemblyBoardSlice {
                 geometry: &board_geom,
                 place: Place::IDENTITY,
-                pick_id: 100,
+                board_pick_id: 100,
+                pick_offset: 1_000,
                 dimmed: false,
             }],
             &[AssemblyInterconnectSlice {
@@ -3847,9 +3940,14 @@ pub(crate) mod tests {
             &mut cache,
         )?;
         assert!(!first.instanced.is_empty());
+        assert_eq!(
+            first.translucent.len(),
+            2,
+            "both translucent Kapton polyimide and translucent mechanical shell must be tracked"
+        );
         assert!(
             !first.stream.trans.is_empty(),
-            "translucent mechanical shell must emit back-to-front translucent triangles"
+            "translucent Kapton and mechanical shell must emit back-to-front translucent triangles"
         );
         assert!(first.bounds.max.z >= 11.9);
 
@@ -3858,7 +3956,8 @@ pub(crate) mod tests {
             &[AssemblyBoardSlice {
                 geometry: &board_geom,
                 place: Place::translation([15.0, 0.0, 10.0]),
-                pick_id: 100,
+                board_pick_id: 100,
+                pick_offset: 1_000,
                 dimmed: false,
             }],
             &[AssemblyInterconnectSlice {
@@ -3880,6 +3979,157 @@ pub(crate) mod tests {
             "transform-only repack must reuse cached board mesh"
         );
         assert!(moved.bounds.max.x >= 44.9);
+        Ok(())
+    }
+
+    #[test]
+    fn compose_assembly_scene_preserves_per_copper_and_per_conductor_pick_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let make_geom = |item: Option<u64>, kind: BodyKind, x0: f64| -> Result<Geometry, String> {
+            let mesh = build_box_mesh([x0, 0.0, 0.0], [x0 + 5.0, 2.0, 0.5]);
+            Ok(Geometry {
+                item,
+                kind,
+                layer: None,
+                dielectric: None,
+                surface: OpaqueSurface::new(Vec3::new(0.8, 0.5, 0.2), 0.9, 0.25, 1.5)
+                    .map_err(|e| e.to_string())?,
+                detail: sparksmith_solidcraft::material::Detail::NONE,
+                mesh,
+                place: None,
+                volume: sparksmith_solidcraft::scene::Volume::known(5.0),
+                min: [x0, 0.0, 0.0],
+                max: [x0 + 5.0, 2.0, 0.5],
+            })
+        };
+        let board_a = vec![
+            make_geom(None, BodyKind::Substrate, 0.0)?,
+            make_geom(Some(11), BodyKind::CopperTrack, 1.0)?,
+            make_geom(Some(12), BodyKind::PadFinish, 8.0)?,
+        ];
+        let board_b = vec![
+            make_geom(None, BodyKind::Substrate, 0.0)?,
+            make_geom(Some(11), BodyKind::CopperTrack, 1.0)?,
+        ];
+        let ffc_kapton = sparksmith_assembly::AssemblyMeshPart {
+            name: "ffc1_kapton".into(),
+            material: sparksmith_assembly::AssemblyMaterialKind::KaptonPolyimide,
+            conductor: None,
+            positions_mm: vec![
+                [0.0, 0.0, 2.0],
+                [10.0, 0.0, 2.0],
+                [10.0, 4.0, 2.0],
+                [0.0, 4.0, 2.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        let ffc_pin1 = sparksmith_assembly::AssemblyMeshPart {
+            name: "ffc1_pin1_cu".into(),
+            material: sparksmith_assembly::AssemblyMaterialKind::CopperTrace,
+            conductor: Some(sparksmith_assembly::AssemblyConductorRef {
+                connection_id: "ffc1".into(),
+                pin_a: 1,
+                pin_b: 1,
+                wire_id: None,
+            }),
+            positions_mm: vec![
+                [0.0, 0.5, 2.05],
+                [10.0, 0.5, 2.05],
+                [10.0, 0.8, 2.05],
+                [0.0, 0.8, 2.05],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        let ffc_pin2 = sparksmith_assembly::AssemblyMeshPart {
+            name: "ffc1_pin2_cu".into(),
+            material: sparksmith_assembly::AssemblyMaterialKind::CopperTrace,
+            conductor: Some(sparksmith_assembly::AssemblyConductorRef {
+                connection_id: "ffc1".into(),
+                pin_a: 2,
+                pin_b: 2,
+                wire_id: None,
+            }),
+            positions_mm: vec![
+                [0.0, 1.5, 2.05],
+                [10.0, 1.5, 2.05],
+                [10.0, 1.8, 2.05],
+                [0.0, 1.8, 2.05],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+
+        let mut cache = PackedMeshCache::default();
+        let scene = compose_assembly_scene(
+            &[
+                AssemblyBoardSlice {
+                    geometry: &board_a,
+                    place: Place::IDENTITY,
+                    board_pick_id: 100,
+                    pick_offset: 1_000,
+                    dimmed: false,
+                },
+                AssemblyBoardSlice {
+                    geometry: &board_b,
+                    place: Place::translation([0.0, 0.0, 10.0]),
+                    board_pick_id: 200,
+                    pick_offset: 2_000,
+                    dimmed: false,
+                },
+            ],
+            &[
+                AssemblyInterconnectSlice {
+                    part: &ffc_kapton,
+                    pick_id: 3_001,
+                    place: None,
+                },
+                AssemblyInterconnectSlice {
+                    part: &ffc_pin1,
+                    pick_id: 3_002,
+                    place: None,
+                },
+                AssemblyInterconnectSlice {
+                    part: &ffc_pin2,
+                    pick_id: 3_003,
+                    place: None,
+                },
+            ],
+            &[],
+            &mut cache,
+        )?;
+
+        let picks: std::collections::BTreeSet<u64> =
+            scene.geometry.iter().filter_map(|g| g.item).collect();
+        // Board A: substrate 100, track 1011, pad 1012
+        // Board B: substrate 200, track 2011 (disjoint from Board A's local 11!)
+        // FFC: Kapton 3001 (translucent), pin 1 copper 3002, pin 2 copper 3003
+        for expected in [100, 1_011, 1_012, 200, 2_011, 3_001, 3_002, 3_003] {
+            assert!(
+                picks.contains(&expected),
+                "missing expected pick id {expected} in {picks:?}"
+            );
+        }
+        assert_eq!(scene.translucent.len(), 1);
+        assert_eq!(scene.translucent[0].item, Some(3_001));
+        // Opaque bodies come first so `Instanced::bodies` indices match `scene.geometry`.
+        assert_eq!(scene.opaque_pick_count, 7);
+        for inst in &scene.instanced {
+            for &bi in &inst.bodies {
+                assert!(bi < scene.opaque_pick_count);
+                assert!(scene.geometry.get(bi).is_some());
+            }
+        }
+        // Follow-the-Net fade keeps translucent Kapton translucent (not opaque or dropped).
+        let fade = Fade::new([1_011, 3_002, 2_011]).ok_or("fade")?;
+        let mut faded_stream = GpuScene::default();
+        pack_translucent_bodies(&mut faded_stream, &scene.translucent, None, Some(&fade));
+        assert!(!faded_stream.trans.is_empty());
         Ok(())
     }
 }

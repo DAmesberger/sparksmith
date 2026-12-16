@@ -197,6 +197,10 @@ impl PartEditor {
                 }
             }
         }
+        // Mating port frame arrows (`mating_axis` blue, `index_axis` red) on the 3D preview.
+        if !package.ports.is_empty() {
+            paint_package_ports(&painter, &package, &shown.transform(), to_screen, &tk);
+        }
         if tab.point_to_point != PointToPoint::Off {
             if escape {
                 tab.point_to_point = PointToPoint::Off;
@@ -361,4 +365,124 @@ fn dashed(painter: &egui::Painter, a: Pos2, b: Pos2, color: Color32) {
         let t1 = ((k + 1) as f32 / steps as f32).min(1.0);
         painter.line_segment([a.lerp(b, t0), a.lerp(b, t1)], Stroke::new(1.5, color));
     }
+}
+
+/// Draw each [`sparksmith_core::library::port::MatingPort`]'s 3D frame arrows
+/// (`mating_axis` blue, `index_axis` red), optional keepout aperture, and name
+/// over the Part Editor's 3D model preview.
+fn paint_package_ports(
+    painter: &egui::Painter,
+    package: &sparksmith_core::library::PackageDefinition,
+    tf: &Transform3,
+    to_screen: impl Fn(Point3) -> Option<Pos2>,
+    tk: &Tokens,
+) {
+    let [len, wid, ht] = package.envelope();
+    let span = len.max(wid).max(ht).clamp(2.0, 24.0);
+    let mating_len = (span * 0.42).clamp(1.6, 8.0);
+    let index_len = mating_len * 0.72;
+    let mating_col = Color32::from_rgb(59, 130, 246);
+    let index_col = Color32::from_rgb(239, 68, 68);
+    let keepout_col = Color32::from_rgba_unmultiplied(59, 130, 246, 150);
+
+    for port in &package.ports {
+        let origin = tf.apply(port.frame.origin_mm());
+        let z = tf.apply_vector(port.frame.mating_axis);
+        let x = tf.apply_vector(port.frame.index_axis);
+        let y = [
+            z[1] * x[2] - z[2] * x[1],
+            z[2] * x[0] - z[0] * x[2],
+            z[0] * x[1] - z[1] * x[0],
+        ];
+
+        let Some(p_origin) = to_screen(origin) else {
+            continue;
+        };
+        let tip_z = [
+            origin[0] + z[0] * mating_len,
+            origin[1] + z[1] * mating_len,
+            origin[2] + z[2] * mating_len,
+        ];
+        let tip_x = [
+            origin[0] + x[0] * index_len,
+            origin[1] + x[1] * index_len,
+            origin[2] + x[2] * index_len,
+        ];
+
+        if let Some(p_z) = to_screen(tip_z) {
+            draw_screen_arrow(painter, p_origin, p_z, mating_col, 2.2);
+            painter.text(
+                p_z + egui::vec2(4.0, -4.0),
+                egui::Align2::LEFT_BOTTOM,
+                &port.name,
+                egui::FontId::proportional(tk.font_small),
+                mating_col,
+            );
+        }
+        if let Some(p_x) = to_screen(tip_x) {
+            draw_screen_arrow(painter, p_origin, p_x, index_col, 1.9);
+        }
+        painter.circle(
+            p_origin,
+            3.5,
+            mating_col,
+            Stroke::new(1.0, Color32::from_gray(25)),
+        );
+
+        if let Some(ko) = &port.keepout {
+            let hw = ko.aperture_nm[0].to_mm_f64() * 0.5;
+            let hh = ko.aperture_nm[1].to_mm_f64() * 0.5;
+            let reach = ko.reach_nm.to_mm_f64().max(0.0);
+            let corner = |sx: f64, sy: f64, sz: f64| -> Point3 {
+                [
+                    origin[0] + x[0] * (sx * hw) + y[0] * (sy * hh) + z[0] * sz,
+                    origin[1] + x[1] * (sx * hw) + y[1] * (sy * hh) + z[1] * sz,
+                    origin[2] + x[2] * (sx * hw) + y[2] * (sy * hh) + z[2] * sz,
+                ]
+            };
+            let near = [
+                corner(-1.0, -1.0, 0.0),
+                corner(1.0, -1.0, 0.0),
+                corner(1.0, 1.0, 0.0),
+                corner(-1.0, 1.0, 0.0),
+            ];
+            let far = [
+                corner(-1.0, -1.0, reach),
+                corner(1.0, -1.0, reach),
+                corner(1.0, 1.0, reach),
+                corner(-1.0, 1.0, reach),
+            ];
+            let stroke = Stroke::new(1.0, keepout_col);
+            for i in 0..4 {
+                let j = (i + 1) % 4;
+                if let (Some(a), Some(b)) = (to_screen(near[i]), to_screen(near[j])) {
+                    painter.line_segment([a, b], stroke);
+                }
+                if reach > 1e-4 {
+                    if let (Some(a), Some(b)) = (to_screen(far[i]), to_screen(far[j])) {
+                        painter.line_segment([a, b], stroke);
+                    }
+                    if let (Some(a), Some(b)) = (to_screen(near[i]), to_screen(far[i])) {
+                        painter.line_segment([a, b], stroke);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_screen_arrow(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32, width: f32) {
+    painter.line_segment([from, to], Stroke::new(width, color));
+    let delta = to - from;
+    let len = delta.length();
+    if len < 4.0 {
+        return;
+    }
+    let dir = delta / len;
+    let perp = egui::vec2(-dir.y, dir.x);
+    let head = (len * 0.25).clamp(4.0, 8.0);
+    let spread = head * 0.5;
+    let base = to - dir * head;
+    painter.line_segment([to, base + perp * spread], Stroke::new(width, color));
+    painter.line_segment([to, base - perp * spread], Stroke::new(width, color));
 }
