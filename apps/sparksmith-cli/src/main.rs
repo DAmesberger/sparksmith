@@ -16,6 +16,7 @@ mod render;
 mod replay;
 mod review_diff;
 mod run_inspect;
+mod script;
 mod stackup;
 mod sync;
 mod workflow_driver;
@@ -45,15 +46,16 @@ const USAGE: &str = concat!(
                                    not a model; every class runs (settings, library
                                    sources, any path), as at the command line
   mcp [--permission-mode MODE] [--allow-folder DIR]... [FILE.sparksmith]
-      [--wire-log NEW_FILE] [--bench-trace NEW_FILE [--bench-detail line|input|full]]
+      [--no-script] [--wire-log NEW_FILE] [--bench-trace NEW_FILE [--bench-detail line|input|full]]
                                    MCP server on stdio (protocol 2026-07-28), always
                                    gated: the mode (ask-every-time, auto-allow-edits
                                    by default, allow-all) decides what runs, paths are
                                    limited to the given folders and FILE's, what would
                                    need a person is refused (gate.needs_person), and
-                                   settings never change; --wire-log records every
+                                   settings never change; --no-script omits the script
+                                   verb (6-verb control mode); --wire-log records every
                                    line in and out, byte for byte, in a new file
-  mcp --live [--port PORT] [--wire-log NEW_FILE]
+  mcp --live [--port PORT] [--no-script] [--wire-log NEW_FILE]
                                    MCP server for the project open in the ",
     sparksmith_core::product_name!(),
     "
@@ -110,6 +112,7 @@ fn usage() -> String {
         render::USAGE,
         replay::USAGE,
         run_inspect::USAGE,
+        script::USAGE,
         sync::USAGE,
     ]
     .into_iter()
@@ -230,6 +233,9 @@ struct McpOptions {
     bench_detail: Option<session::SchemaDetail>,
     /// `--wire-log`: every line in and out, in a new file (`mcp` only).
     wire_log: Option<std::path::PathBuf>,
+    /// `--no-script`: omit the `script` verb from `tools/list` and refuse calls
+    /// with `script.disabled` (`mcp` only).
+    no_script: bool,
 }
 
 impl McpOptions {
@@ -248,6 +254,7 @@ impl McpOptions {
                 "--allow-folder" => options.folders.push(value("--allow-folder")?.clone()),
                 "--bench-trace" => options.bench_trace = Some(value("--bench-trace")?.into()),
                 "--wire-log" => options.wire_log = Some(value("--wire-log")?.into()),
+                "--no-script" => options.no_script = true,
                 "--bench-detail" => {
                     options.bench_detail = Some(serde_json::from_value(serde_json::json!(value(
                         "--bench-detail"
@@ -291,8 +298,8 @@ impl McpOptions {
     /// The gate for `stdio`: [`McpOptions::policy`], as for `mcp`, unless
     /// `--operator` names the person's own script.
     fn stdio_policy(&self) -> Result<Option<Grant>> {
-        if self.bench_trace.is_some() || self.wire_log.is_some() {
-            return Err("--bench-trace and --wire-log are available for mcp".into());
+        if self.bench_trace.is_some() || self.wire_log.is_some() || self.no_script {
+            return Err("--bench-trace, --wire-log and --no-script are available for mcp".into());
         }
         if self.operator {
             Ok(None)
@@ -332,23 +339,32 @@ fn run() -> Result<()> {
             )
         }
         [command, live, rest @ ..] if command == "mcp" && live == "--live" => {
-            let (mut port, mut wire_log) = (None, None);
+            let (mut port, mut wire_log, mut no_script) = (None, None, false);
             let mut flags = rest.iter();
             while let Some(flag) = flags.next() {
-                match (flag.as_str(), flags.next()) {
-                    ("--port", Some(given)) => {
+                match flag.as_str() {
+                    "--port" => {
+                        let Some(given) = flags.next() else {
+                            return Err(format!("--port needs a value\n{USAGE}").into());
+                        };
                         port = Some(
                             given
                                 .parse::<u16>()
                                 .map_err(|_| format!("--port takes a port number, not {given}"))?,
                         );
                     }
-                    ("--wire-log", Some(path)) => wire_log = Some(std::path::PathBuf::from(path)),
+                    "--wire-log" => {
+                        let Some(path) = flags.next() else {
+                            return Err(format!("--wire-log needs a value\n{USAGE}").into());
+                        };
+                        wire_log = Some(std::path::PathBuf::from(path));
+                    }
+                    "--no-script" => no_script = true,
                     _ => return Err(format!("unexpected arguments after --live\n{USAGE}").into()),
                 }
             }
             let client = live::Client::find(&live::APP, port, None)?;
-            let server = mcp::Server::live(client)?;
+            let server = mcp::Server::live(client)?.with_script(!no_script);
             let server = match wire_log {
                 Some(path) => wire_logged(server, &path)?,
                 None => server,
@@ -372,7 +388,8 @@ fn run() -> Result<()> {
                 }
             };
             let server =
-                mcp::Server::with_new_projects(session, options.policy()?, Box::new(new_session))?;
+                mcp::Server::with_new_projects(session, options.policy()?, Box::new(new_session))?
+                    .with_script(!options.no_script);
             let server = match options.bench_trace {
                 Some(path) => {
                     server.with_bench_trace(&path, options.bench_detail.unwrap_or_default())?
@@ -495,6 +512,7 @@ fn run() -> Result<()> {
         [command, rest @ ..] if command == "mcp-replay" => replay::run(rest),
         [command, rest @ ..] if command == "run-inspect" => run_inspect::inspect(rest),
         [command, rest @ ..] if command == "run-faults" => run_inspect::faults(rest),
+        [command, rest @ ..] if command == "script" => script::run(rest),
         [command, rest @ ..] if command == "sync" => sync::run(rest),
         _ => Err(usage().into()),
     }
@@ -667,6 +685,10 @@ mod mcp_option_tests {
         assert!(options.policy().is_ok());
         assert!(options.stdio_policy().is_err());
         assert!(parse(&[])?.wire_log.is_none());
+        let no_script = parse(&["--no-script"])?;
+        assert!(no_script.no_script);
+        assert!(no_script.policy().is_ok());
+        assert!(no_script.stdio_policy().is_err());
         Ok(())
     }
 

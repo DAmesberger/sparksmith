@@ -8120,6 +8120,7 @@ dependencies = [
  "sparksmith-io",
  "sparksmith-items",
  "sparksmith-kicad",
+ "sparksmith-script",
  "sparksmith-solidcraft",
  "tempfile",
  "thiserror 2.0.21",
@@ -8556,6 +8557,15 @@ dependencies = [
  "sparksmith-io",
  "tempfile",
  "wgpu",
+]
+
+[[package]]
+name = "sparksmith-script"
+version = "0.2.0-beta.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wasmi",
 ]
 
 [[package]]

@@ -952,10 +952,14 @@ impl InspectDedupe {
         }
         let is_mutating_verb = matches!(
             verb,
-            crate::verbs::APPLY | crate::verbs::ACT | crate::subagent::APPLY_CANDIDATE_TOOL
+            crate::verbs::APPLY
+                | crate::verbs::ACT
+                | crate::verbs::SCRIPT
+                | crate::subagent::APPLY_CANDIDATE_TOOL
         );
         if is_mutating_verb {
             let dry_run = input.get("dry_run") == Some(&Value::Bool(true))
+                || input.get("read_only") == Some(&Value::Bool(true))
                 || result.get("dry_run") == Some(&Value::Bool(true));
             if ok && !dry_run {
                 self.clear();

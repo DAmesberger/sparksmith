@@ -58,6 +58,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("sparksmith-firmware", 2),
     ("sparksmith-solidcraft", 3),
     ("sparksmith-generators", 1),
+    ("sparksmith-script", 1),
     ("sparksmith-generators-probe", 4),
     ("sparksmith-automation", 4),
     ("sparksmith-assist", 5),

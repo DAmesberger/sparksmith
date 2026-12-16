@@ -1,0 +1,15 @@
+[package]
+name = "sparksmith-script"
+description = "Pure, deterministic QuickJS-in-Wasm sandbox running on wasmi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+wasmi.workspace = true

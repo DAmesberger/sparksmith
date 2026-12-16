@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/editor-core",
+    "crates/script",
     "crates/units-derive",
     "crates/items",
     "crates/hub-contract",
@@ -69,6 +70,7 @@ license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 sparksmith-core = { path = "crates/editor-core" }
+sparksmith-script = { path = "crates/script" }
 sparksmith-units-derive = { path = "crates/units-derive" }
 sparksmith-items = { path = "crates/items" }
 sparksmith-hub-contract = { path = "crates/hub-contract" }
@@ -107,6 +109,7 @@ pdf-writer = "0.15"
 i_overlay = { version = "9.1", default-features = false }
 spade = "2.15.1"
 rhai = { version = "=1.27.0", default-features = false, features = ["std", "sync", "no_time"] }
+wasmi = { version = "=2.0.2", default-features = false, features = ["std", "validate", "deterministic", "portable-dispatch"] }
 egui = "0.37"
 egui-wgpu = "0.37"
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12"] }
