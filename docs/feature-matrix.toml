@@ -408,6 +408,7 @@ generators = [
     "barrel-jack",
     "board-to-board",
     "buzzer",
+    "ffc-zif",
     "fiducial",
     "header",
     "microsd",

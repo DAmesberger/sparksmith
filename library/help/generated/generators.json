@@ -2277,6 +2277,27 @@
           "tier": "advanced"
         },
         {
+          "key": "gender",
+          "label": "Gender",
+          "help": "Male plug (terminal strip) or female receptacle (socket strip).",
+          "type": {
+            "enum": {
+              "choices": [
+                {
+                  "key": "male",
+                  "label": "Male plug (terminal strip)"
+                },
+                {
+                  "key": "female",
+                  "label": "Female receptacle (socket strip)"
+                }
+              ]
+            }
+          },
+          "default": "male",
+          "group": "pins"
+        },
+        {
           "key": "positions",
           "label": "Positions per row",
           "type": {
@@ -2434,7 +2455,14 @@
           },
           "default": 3050000,
           "group": "pins",
-          "tier": "advanced"
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "gender",
+            "values": [
+              "male"
+            ]
+          }
         },
         {
           "key": "tail_span",
@@ -5632,11 +5660,382 @@
           },
           "basis": "cited_unverified",
           "note": "Outline (insulator (positions x 2.54) mm long, 5.08 mm wide, 2.54 mm high on a 1.27 mm standoff, 0.64 mm square posts, post height and tail span 'C' max by lead style, Table 1; alignment pins 1.60 mm tapering to 1.21 mm, 2.54 mm under the insulator, (positions - 2) x 2.54 mm apart, Fig 3) from Samtec's TSM-1XX-XX-XXX-XX-X-XXX-X-MKT print (rev. DJ) and the TSM catalogue page (F-226), retrieved 18 November 2026. Estimated: the lands (1.02 x 2.79 mm, outer edges 0.25 mm past the tails' span; Samtec's TSM layout print was not reachable), the alignment pins' holes, grooves and pockets."
+        },
+        {
+          "key": "b2b-clp-5-02",
+          "name": "1.27 mm dual-row receptacle 2x5 (mates FTSH-01)",
+          "aliases": [
+            "CLP-105-02-L-D",
+            "CLP-105-02-S-D",
+            "CLP-105-02-F-D"
+          ],
+          "description": "Surface-mount 1.27 mm dual-row female mezzanine receptacle, 2 x 5, 4.06 mm seated height (mates FTSH-105-01 for 6.98 mm stack).",
+          "params": {
+            "alignment": "none",
+            "body_height": 3960000,
+            "body_trim": 0,
+            "body_width": 3430000,
+            "gender": "female",
+            "land_length": 2790000,
+            "land_span": 6860000,
+            "land_width": 740000,
+            "peg_diameter": 1600000,
+            "peg_inset": 635000,
+            "peg_length": 2540000,
+            "peg_tip": 1210000,
+            "pitch": 1270000,
+            "positions": 5,
+            "post_height": 3050000,
+            "post_side": 410000,
+            "row_pitch": 1270000,
+            "standoff": 100000,
+            "tail_span": 5800000
+          },
+          "citation": {
+            "document": "Samtec CLP-1XX-02-X-D dual-row 1.27 mm SMD socket strip series (mating with FTSH-1XX-01-X-DV)",
+            "revision": "catalogue"
+          },
+          "basis": "estimated",
+          "note": "Female dual-row 1.27 mm SMD mezzanine receptacle mating directly with FTSH-105-01-DV (body 6.35 x 3.43 mm, top 4.06 mm over seating plane for 6.98 mm mated board-to-board stack)."
+        },
+        {
+          "key": "b2b-clp-8-02",
+          "name": "1.27 mm dual-row receptacle 2x8 (mates FTSH-01)",
+          "aliases": [
+            "CLP-108-02-L-D",
+            "CLP-108-02-S-D",
+            "CLP-108-02-F-D"
+          ],
+          "description": "Surface-mount 1.27 mm dual-row female mezzanine receptacle, 2 x 8, 4.06 mm seated height (mates FTSH-108-01 for 6.98 mm stack).",
+          "params": {
+            "alignment": "none",
+            "body_height": 3960000,
+            "body_trim": 0,
+            "body_width": 3430000,
+            "gender": "female",
+            "land_length": 2790000,
+            "land_span": 6860000,
+            "land_width": 740000,
+            "peg_diameter": 1600000,
+            "peg_inset": 635000,
+            "peg_length": 2540000,
+            "peg_tip": 1210000,
+            "pitch": 1270000,
+            "positions": 8,
+            "post_height": 3050000,
+            "post_side": 410000,
+            "row_pitch": 1270000,
+            "standoff": 100000,
+            "tail_span": 5800000
+          },
+          "citation": {
+            "document": "Samtec CLP-1XX-02-X-D dual-row 1.27 mm SMD socket strip series (mating with FTSH-1XX-01-X-DV)",
+            "revision": "catalogue"
+          },
+          "basis": "estimated",
+          "note": "Female dual-row 1.27 mm SMD mezzanine receptacle mating directly with FTSH-108-01-DV (body 10.16 x 3.43 mm, top 4.06 mm over seating plane for 6.98 mm mated board-to-board stack)."
+        },
+        {
+          "key": "b2b-clp-10-02",
+          "name": "1.27 mm dual-row receptacle 2x10 (mates FTSH-01)",
+          "aliases": [
+            "CLP-110-02-L-D",
+            "CLP-110-02-S-D",
+            "CLP-110-02-F-D"
+          ],
+          "description": "Surface-mount 1.27 mm dual-row female mezzanine receptacle, 2 x 10, 4.06 mm seated height (mates FTSH-110-01 for 6.98 mm stack).",
+          "params": {
+            "alignment": "none",
+            "body_height": 3960000,
+            "body_trim": 0,
+            "body_width": 3430000,
+            "gender": "female",
+            "land_length": 2790000,
+            "land_span": 6860000,
+            "land_width": 740000,
+            "peg_diameter": 1600000,
+            "peg_inset": 635000,
+            "peg_length": 2540000,
+            "peg_tip": 1210000,
+            "pitch": 1270000,
+            "positions": 10,
+            "post_height": 3050000,
+            "post_side": 410000,
+            "row_pitch": 1270000,
+            "standoff": 100000,
+            "tail_span": 5800000
+          },
+          "citation": {
+            "document": "Samtec CLP-1XX-02-X-D dual-row 1.27 mm SMD socket strip series (mating with FTSH-1XX-01-X-DV)",
+            "revision": "catalogue"
+          },
+          "basis": "estimated",
+          "note": "Female dual-row 1.27 mm SMD mezzanine receptacle mating directly with FTSH-110-01-DV (body 12.70 x 3.43 mm, top 4.06 mm over seating plane for 6.98 mm mated board-to-board stack)."
+        },
+        {
+          "key": "b2b-clp-15-02",
+          "name": "1.27 mm dual-row receptacle 2x15 (mates FTSH-01)",
+          "aliases": [
+            "CLP-115-02-L-D",
+            "CLP-115-02-S-D",
+            "CLP-115-02-F-D"
+          ],
+          "description": "Surface-mount 1.27 mm dual-row female mezzanine receptacle, 2 x 15, 4.06 mm seated height (mates FTSH-115-01 for 6.98 mm stack).",
+          "params": {
+            "alignment": "none",
+            "body_height": 3960000,
+            "body_trim": 0,
+            "body_width": 3430000,
+            "gender": "female",
+            "land_length": 2790000,
+            "land_span": 6860000,
+            "land_width": 740000,
+            "peg_diameter": 1600000,
+            "peg_inset": 635000,
+            "peg_length": 2540000,
+            "peg_tip": 1210000,
+            "pitch": 1270000,
+            "positions": 15,
+            "post_height": 3050000,
+            "post_side": 410000,
+            "row_pitch": 1270000,
+            "standoff": 100000,
+            "tail_span": 5800000
+          },
+          "citation": {
+            "document": "Samtec CLP-1XX-02-X-D dual-row 1.27 mm SMD socket strip series (mating with FTSH-1XX-01-X-DV)",
+            "revision": "catalogue"
+          },
+          "basis": "estimated",
+          "note": "Female dual-row 1.27 mm SMD mezzanine receptacle mating directly with FTSH-115-01-DV (body 19.05 x 3.43 mm, top 4.06 mm over seating plane for 6.98 mm mated board-to-board stack)."
+        },
+        {
+          "key": "b2b-clp-20-02",
+          "name": "1.27 mm dual-row receptacle 2x20 (mates FTSH-01)",
+          "aliases": [
+            "CLP-120-02-L-D",
+            "CLP-120-02-S-D",
+            "CLP-120-02-F-D"
+          ],
+          "description": "Surface-mount 1.27 mm dual-row female mezzanine receptacle, 2 x 20, 4.06 mm seated height (mates FTSH-120-01 for 6.98 mm stack).",
+          "params": {
+            "alignment": "none",
+            "body_height": 3960000,
+            "body_trim": 0,
+            "body_width": 3430000,
+            "gender": "female",
+            "land_length": 2790000,
+            "land_span": 6860000,
+            "land_width": 740000,
+            "peg_diameter": 1600000,
+            "peg_inset": 635000,
+            "peg_length": 2540000,
+            "peg_tip": 1210000,
+            "pitch": 1270000,
+            "positions": 20,
+            "post_height": 3050000,
+            "post_side": 410000,
+            "row_pitch": 1270000,
+            "standoff": 100000,
+            "tail_span": 5800000
+          },
+          "citation": {
+            "document": "Samtec CLP-1XX-02-X-D dual-row 1.27 mm SMD socket strip series (mating with FTSH-1XX-01-X-DV)",
+            "revision": "catalogue"
+          },
+          "basis": "estimated",
+          "note": "Female dual-row 1.27 mm SMD mezzanine receptacle mating directly with FTSH-120-01-DV (body 25.40 x 3.43 mm, top 4.06 mm over seating plane for 6.98 mm mated board-to-board stack)."
+        },
+        {
+          "key": "b2b-ssm-4-01-a",
+          "name": "2.54 mm dual-row receptacle 2x4, alignment pins (mates TSM-01)",
+          "aliases": [
+            "SSM-104-L-DV-A",
+            "SSM-104-S-DV-A",
+            "SSM-104-F-DV-A"
+          ],
+          "description": "Surface-mount 2.54 mm dual-row female mezzanine receptacle with alignment pins, 2 x 4, 8.76 mm seated height (mates TSM-104-01 for 12.57 mm stack).",
+          "params": {
+            "alignment": "pins",
+            "body_height": 8510000,
+            "body_trim": 0,
+            "body_width": 5080000,
+            "gender": "female",
+            "land_length": 2790000,
+            "land_span": 7950000,
+            "land_width": 1020000,
+            "peg_diameter": 1600000,
+            "peg_inset": 1270000,
+            "peg_length": 2540000,
+            "peg_tip": 1210000,
+            "pitch": 2540000,
+            "positions": 4,
+            "post_height": 5840000,
+            "post_side": 640000,
+            "row_pitch": 2540000,
+            "standoff": 250000,
+            "tail_span": 7700000
+          },
+          "citation": {
+            "document": "Samtec SSM-1XX-X-DV-A dual-row 2.54 mm SMD socket strip series (mating with TSM-1XX-01-X-DV)",
+            "revision": "catalogue"
+          },
+          "basis": "estimated",
+          "note": "Female dual-row 2.54 mm SMD mezzanine receptacle with alignment pins mating directly with TSM-104-01-DV (body 10.16 x 5.08 mm, top 8.76 mm over seating plane for 12.57 mm mated stack)."
+        },
+        {
+          "key": "b2b-ssm-5-01",
+          "name": "2.54 mm dual-row receptacle 2x5 (mates TSM-01)",
+          "aliases": [
+            "SSM-105-L-DV",
+            "SSM-105-S-DV",
+            "SSM-105-F-DV"
+          ],
+          "description": "Surface-mount 2.54 mm dual-row female mezzanine receptacle, 2 x 5, 8.76 mm seated height (mates TSM-105-01 for 12.57 mm stack).",
+          "params": {
+            "alignment": "none",
+            "body_height": 8510000,
+            "body_trim": 0,
+            "body_width": 5080000,
+            "gender": "female",
+            "land_length": 2790000,
+            "land_span": 7950000,
+            "land_width": 1020000,
+            "peg_diameter": 1600000,
+            "peg_inset": 1270000,
+            "peg_length": 2540000,
+            "peg_tip": 1210000,
+            "pitch": 2540000,
+            "positions": 5,
+            "post_height": 5840000,
+            "post_side": 640000,
+            "row_pitch": 2540000,
+            "standoff": 250000,
+            "tail_span": 7700000
+          },
+          "citation": {
+            "document": "Samtec SSM-1XX-X-DV dual-row 2.54 mm SMD socket strip series (mating with TSM-1XX-01-X-DV)",
+            "revision": "catalogue"
+          },
+          "basis": "estimated",
+          "note": "Female dual-row 2.54 mm SMD mezzanine receptacle mating directly with TSM-105-01-DV (body 12.70 x 5.08 mm, top 8.76 mm over seating plane for 12.57 mm mated stack)."
+        },
+        {
+          "key": "b2b-ssm-8-01-a",
+          "name": "2.54 mm dual-row receptacle 2x8, alignment pins (mates TSM-01)",
+          "aliases": [
+            "SSM-108-L-DV-A",
+            "SSM-108-S-DV-A",
+            "SSM-108-F-DV-A"
+          ],
+          "description": "Surface-mount 2.54 mm dual-row female mezzanine receptacle with alignment pins, 2 x 8, 8.76 mm seated height (mates TSM-108-01 for 12.57 mm stack).",
+          "params": {
+            "alignment": "pins",
+            "body_height": 8510000,
+            "body_trim": 0,
+            "body_width": 5080000,
+            "gender": "female",
+            "land_length": 2790000,
+            "land_span": 7950000,
+            "land_width": 1020000,
+            "peg_diameter": 1600000,
+            "peg_inset": 1270000,
+            "peg_length": 2540000,
+            "peg_tip": 1210000,
+            "pitch": 2540000,
+            "positions": 8,
+            "post_height": 5840000,
+            "post_side": 640000,
+            "row_pitch": 2540000,
+            "standoff": 250000,
+            "tail_span": 7700000
+          },
+          "citation": {
+            "document": "Samtec SSM-1XX-X-DV-A dual-row 2.54 mm SMD socket strip series (mating with TSM-1XX-01-X-DV)",
+            "revision": "catalogue"
+          },
+          "basis": "estimated",
+          "note": "Female dual-row 2.54 mm SMD mezzanine receptacle with alignment pins mating directly with TSM-108-01-DV (body 20.32 x 5.08 mm, top 8.76 mm over seating plane for 12.57 mm mated stack)."
+        },
+        {
+          "key": "b2b-ssm-10-01",
+          "name": "2.54 mm dual-row receptacle 2x10 (mates TSM-01)",
+          "aliases": [
+            "SSM-110-L-DV",
+            "SSM-110-S-DV",
+            "SSM-110-F-DV"
+          ],
+          "description": "Surface-mount 2.54 mm dual-row female mezzanine receptacle, 2 x 10, 8.76 mm seated height (mates TSM-110-01 for 12.57 mm stack).",
+          "params": {
+            "alignment": "none",
+            "body_height": 8510000,
+            "body_trim": 0,
+            "body_width": 5080000,
+            "gender": "female",
+            "land_length": 2790000,
+            "land_span": 7950000,
+            "land_width": 1020000,
+            "peg_diameter": 1600000,
+            "peg_inset": 1270000,
+            "peg_length": 2540000,
+            "peg_tip": 1210000,
+            "pitch": 2540000,
+            "positions": 10,
+            "post_height": 5840000,
+            "post_side": 640000,
+            "row_pitch": 2540000,
+            "standoff": 250000,
+            "tail_span": 7700000
+          },
+          "citation": {
+            "document": "Samtec SSM-1XX-X-DV dual-row 2.54 mm SMD socket strip series (mating with TSM-1XX-01-X-DV)",
+            "revision": "catalogue"
+          },
+          "basis": "estimated",
+          "note": "Female dual-row 2.54 mm SMD mezzanine receptacle mating directly with TSM-110-01-DV (body 25.40 x 5.08 mm, top 8.76 mm over seating plane for 12.57 mm mated stack)."
+        },
+        {
+          "key": "b2b-ssm-20-01",
+          "name": "2.54 mm dual-row receptacle 2x20 (mates TSM-01)",
+          "aliases": [
+            "SSM-120-L-DV",
+            "SSM-120-S-DV",
+            "SSM-120-F-DV"
+          ],
+          "description": "Surface-mount 2.54 mm dual-row female mezzanine receptacle, 2 x 20, 8.76 mm seated height (mates TSM-120-01 for 12.57 mm stack).",
+          "params": {
+            "alignment": "none",
+            "body_height": 8510000,
+            "body_trim": 0,
+            "body_width": 5080000,
+            "gender": "female",
+            "land_length": 2790000,
+            "land_span": 7950000,
+            "land_width": 1020000,
+            "peg_diameter": 1600000,
+            "peg_inset": 1270000,
+            "peg_length": 2540000,
+            "peg_tip": 1210000,
+            "pitch": 2540000,
+            "positions": 20,
+            "post_height": 5840000,
+            "post_side": 640000,
+            "row_pitch": 2540000,
+            "standoff": 250000,
+            "tail_span": 7700000
+          },
+          "citation": {
+            "document": "Samtec SSM-1XX-X-DV dual-row 2.54 mm SMD socket strip series (mating with TSM-1XX-01-X-DV)",
+            "revision": "catalogue"
+          },
+          "basis": "estimated",
+          "note": "Female dual-row 2.54 mm SMD mezzanine receptacle mating directly with TSM-120-01-DV (body 50.80 x 5.08 mm, top 8.76 mm over seating plane for 12.57 mm mated stack)."
         }
       ]
     },
     "related": [
       "generator/board-to-board#board_mask_expansion_nm",
+      "generator/board-to-board#gender",
       "generator/board-to-board#positions",
       "generator/board-to-board#pitch",
       "generator/board-to-board#row_pitch",
@@ -5814,6 +6213,42 @@
             "row_pitch",
             "pitch"
           ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/board-to-board"
+    ]
+  },
+  {
+    "id": "generator/board-to-board#gender",
+    "title": "Gender",
+    "summary": "Male plug (terminal strip) or female receptacle (socket strip).",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "gender",
+          "label": "Gender",
+          "help": "Male plug (terminal strip) or female receptacle (socket strip).",
+          "type": {
+            "enum": {
+              "choices": [
+                {
+                  "key": "male",
+                  "label": "Male plug (terminal strip)"
+                },
+                {
+                  "key": "female",
+                  "label": "Female receptacle (socket strip)"
+                }
+              ]
+            }
+          },
+          "default": "male",
+          "group": "pins"
         }
       ],
       "presets": []
@@ -6245,7 +6680,14 @@
           },
           "default": 3050000,
           "group": "pins",
-          "tier": "advanced"
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "gender",
+            "values": [
+              "male"
+            ]
+          }
         }
       ],
       "presets": []
@@ -9588,6 +10030,1394 @@
     },
     "related": [
       "generator/electrolytic"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif",
+    "title": "FFC/FPC ZIF receptacles",
+    "summary": "Make an FFC/FPC ZIF receptacle",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "board_mask_expansion_nm",
+          "label": "Inherited solder mask expansion",
+          "help": "The board's mask expansion per side. Without a board profile the generator uses its stand-alone estimate.",
+          "type": {
+            "length": {
+              "min_nm": -1000000000,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 50000,
+          "group": "lands",
+          "context": "project.mask.expansion",
+          "tier": "advanced"
+        },
+        {
+          "key": "positions",
+          "label": "Positions",
+          "type": {
+            "count": {
+              "min": 4,
+              "max": 60
+            }
+          },
+          "default": 16,
+          "group": "interface",
+          "quick_values": [
+            6,
+            10,
+            16,
+            20,
+            24,
+            30,
+            40
+          ]
+        },
+        {
+          "key": "pitch",
+          "label": "Pitch",
+          "type": {
+            "length": {
+              "min_nm": 300000,
+              "max_nm": 1250000
+            }
+          },
+          "default": 500000,
+          "group": "interface",
+          "quick_values": [
+            500000,
+            1000000
+          ]
+        },
+        {
+          "key": "contact_side",
+          "label": "Contact side",
+          "type": {
+            "enum": {
+              "choices": [
+                {
+                  "key": "bottom",
+                  "label": "Bottom contact"
+                },
+                {
+                  "key": "top",
+                  "label": "Top contact"
+                },
+                {
+                  "key": "dual",
+                  "label": "Dual contact (top & bottom)"
+                }
+              ]
+            }
+          },
+          "default": "bottom",
+          "group": "interface"
+        },
+        {
+          "key": "entry",
+          "label": "Entry",
+          "type": {
+            "enum": {
+              "choices": [
+                {
+                  "key": "horizontal",
+                  "label": "Horizontal (right-angle flip-lock)"
+                },
+                {
+                  "key": "vertical",
+                  "label": "Vertical (top-entry)"
+                }
+              ]
+            }
+          },
+          "default": "horizontal",
+          "group": "interface"
+        },
+        {
+          "key": "body_length",
+          "label": "Housing length (along pins)",
+          "type": {
+            "length": {
+              "min_nm": 4000000,
+              "max_nm": 100000000
+            }
+          },
+          "default": 13500000,
+          "group": "housing",
+          "tier": "advanced",
+          "derived_from": [
+            "positions",
+            "pitch"
+          ]
+        },
+        {
+          "key": "body_depth",
+          "label": "Housing depth (across pins)",
+          "type": {
+            "length": {
+              "min_nm": 2500000,
+              "max_nm": 15000000
+            }
+          },
+          "default": 5400000,
+          "group": "housing",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch",
+            "entry"
+          ]
+        },
+        {
+          "key": "body_height",
+          "label": "Housing height above board",
+          "type": {
+            "length": {
+              "min_nm": 1200000,
+              "max_nm": 12000000
+            }
+          },
+          "default": 2000000,
+          "group": "housing",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch",
+            "entry"
+          ]
+        },
+        {
+          "key": "slot_z",
+          "label": "Slot mouth centre height",
+          "type": {
+            "length": {
+              "min_nm": 500000,
+              "max_nm": 8000000
+            }
+          },
+          "default": 900000,
+          "group": "housing",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "entry",
+            "values": [
+              "horizontal"
+            ]
+          },
+          "derived_from": [
+            "pitch",
+            "entry"
+          ]
+        },
+        {
+          "key": "engagement",
+          "label": "ZIF cable insertion depth",
+          "type": {
+            "length": {
+              "min_nm": 1000000,
+              "max_nm": 6000000
+            }
+          },
+          "default": 2200000,
+          "group": "housing",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch"
+          ]
+        },
+        {
+          "key": "land_width",
+          "label": "Signal land width",
+          "type": {
+            "length": {
+              "min_nm": 120000,
+              "max_nm": 1000000
+            }
+          },
+          "default": 300000,
+          "group": "lands",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch"
+          ]
+        },
+        {
+          "key": "land_length",
+          "label": "Signal land length",
+          "type": {
+            "length": {
+              "min_nm": 600000,
+              "max_nm": 4000000
+            }
+          },
+          "default": 1300000,
+          "group": "lands",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch"
+          ]
+        },
+        {
+          "key": "tab_land_width",
+          "label": "Retention tab land width",
+          "type": {
+            "length": {
+              "min_nm": 600000,
+              "max_nm": 5000000
+            }
+          },
+          "default": 1800000,
+          "group": "lands",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch",
+            "entry"
+          ]
+        },
+        {
+          "key": "tab_land_length",
+          "label": "Retention tab land length",
+          "type": {
+            "length": {
+              "min_nm": 800000,
+              "max_nm": 5000000
+            }
+          },
+          "default": 2200000,
+          "group": "lands",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch",
+            "entry"
+          ]
+        },
+        {
+          "key": "land_pattern",
+          "label": "Land pattern",
+          "help": "The lands as given (a manufacturer's land pattern, or a board's own lands), one pad per item, each the generator ABI's pad in JSON in the package frame: key, terminal (a package terminal, or empty for a non-plated hole or a mechanical or fiducial pad), shape, at, rot_mdeg, side, hole, mask, paste, number, kind. Empty: the generator's own lands.",
+          "type": {
+            "list": {
+              "of": {
+                "text": {
+                  "max_chars": 1024
+                }
+              },
+              "max_len": 1024
+            }
+          },
+          "default": [],
+          "group": "lands",
+          "tier": "advanced"
+        },
+        {
+          "key": "pin_table",
+          "label": "Pin table",
+          "help": "The part's pins from its datasheet's pin table, one NUMBER=NAME:KIND per entry: the package terminal's number as the footprint numbers it, the pin's name as the datasheet writes it, and its kind: power_input (supply and ground pins), power_output (a regulator's output), input, output, open_drain or open_source (an output that only sinks or only sources, as a power-good flag), io (a GPIO: an input that can be an output), bidirectional, nc (a pin the datasheet says is not connected: never wired), reserved (a pin the datasheet reserves: never wired) or passive (analog and anything else). A terminal not listed keeps the generator's number as its name and is passive. Empty: no pin table.",
+          "type": {
+            "list": {
+              "of": {
+                "text": {
+                  "max_chars": 128
+                }
+              },
+              "max_len": 1024
+            }
+          },
+          "default": [],
+          "group": "pin_table",
+          "tier": "advanced"
+        },
+        {
+          "key": "part_numbers",
+          "label": "Orderable part numbers",
+          "help": "The manufacturer part numbers this part is exactly, one MANUFACTURER=MPN per entry, as the maker's ordering information prints them (Texas Instruments=TLV75733PDBVR); each becomes a manufacturer Part of the component, for the BOM. Empty: a generic part.",
+          "type": {
+            "list": {
+              "of": {
+                "text": {
+                  "max_chars": 257
+                }
+              },
+              "max_len": 64
+            }
+          },
+          "default": [],
+          "group": "ordering",
+          "tier": "advanced"
+        }
+      ],
+      "presets": [
+        {
+          "key": "ffc-zif-16p-0.5-bottom",
+          "name": "Würth WR-FPC 16p 0.5 mm horizontal bottom-contact (68711614522)",
+          "aliases": [
+            "68711614522",
+            "WR-FPC 68711614522",
+            "FFC ZIF 16p 0.5mm",
+            "FPC 16p 0.5mm bottom"
+          ],
+          "description": "16-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact, dark LCP housing with cream actuator and mechanical retention tabs.",
+          "params": {
+            "body_depth": 5400000,
+            "body_height": 2000000,
+            "body_length": 13500000,
+            "contact_side": "bottom",
+            "engagement": 2200000,
+            "entry": "horizontal",
+            "land_length": 1300000,
+            "land_width": 300000,
+            "pitch": 500000,
+            "positions": 16,
+            "slot_z": 900000,
+            "tab_land_length": 2200000,
+            "tab_land_width": 1800000
+          },
+          "citation": {
+            "document": "Würth Elektronik WR-FPC 0.50 mm SMT ZIF Horizontal Bottom Contact (68711614522)",
+            "page": 1
+          },
+          "basis": "cited",
+          "note": "0.50 mm pitch, 16 positions, 2.0 mm height, 0.30 mm nominal FFC thickness (0.27–0.33 mm); envelope and recommended land pattern follow WR-FPC 6871xx14522 series with internal slot and actuator details estimated."
+        },
+        {
+          "key": "ffc-zif-10p-0.5-bottom",
+          "name": "Würth WR-FPC 10p 0.5 mm horizontal bottom-contact (68711014522)",
+          "aliases": [
+            "68711014522",
+            "FFC ZIF 10p 0.5mm"
+          ],
+          "description": "10-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+          "params": {
+            "body_depth": 5400000,
+            "body_height": 2000000,
+            "body_length": 10500000,
+            "contact_side": "bottom",
+            "engagement": 2200000,
+            "entry": "horizontal",
+            "land_length": 1300000,
+            "land_width": 300000,
+            "pitch": 500000,
+            "positions": 10,
+            "slot_z": 900000,
+            "tab_land_length": 2200000,
+            "tab_land_width": 1800000
+          },
+          "citation": {
+            "document": "Würth Elektronik WR-FPC 0.50 mm SMT ZIF Horizontal Bottom Contact (6871xx14522 series)",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "Scaled along WR-FPC 6871xx14522 family formula B = (N-1)*0.5 + 6.0 mm."
+        },
+        {
+          "key": "ffc-zif-20p-0.5-bottom",
+          "name": "Würth WR-FPC 20p 0.5 mm horizontal bottom-contact (68712014522)",
+          "aliases": [
+            "68712014522",
+            "FFC ZIF 20p 0.5mm"
+          ],
+          "description": "20-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+          "params": {
+            "body_depth": 5400000,
+            "body_height": 2000000,
+            "body_length": 15500000,
+            "contact_side": "bottom",
+            "engagement": 2200000,
+            "entry": "horizontal",
+            "land_length": 1300000,
+            "land_width": 300000,
+            "pitch": 500000,
+            "positions": 20,
+            "slot_z": 900000,
+            "tab_land_length": 2200000,
+            "tab_land_width": 1800000
+          },
+          "citation": {
+            "document": "Würth Elektronik WR-FPC 0.50 mm SMT ZIF Horizontal Bottom Contact (6871xx14522 series)",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "Scaled along WR-FPC 6871xx14522 family formula B = (N-1)*0.5 + 6.0 mm."
+        },
+        {
+          "key": "ffc-zif-24p-0.5-bottom",
+          "name": "Hirose FH12 24p 0.5 mm horizontal bottom-contact (FH12-24S-0.5SH)",
+          "aliases": [
+            "FH12-24S-0.5SH",
+            "FFC ZIF 24p 0.5mm"
+          ],
+          "description": "24-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+          "params": {
+            "body_depth": 5400000,
+            "body_height": 2000000,
+            "body_length": 17500000,
+            "contact_side": "bottom",
+            "engagement": 2200000,
+            "entry": "horizontal",
+            "land_length": 1300000,
+            "land_width": 300000,
+            "pitch": 500000,
+            "positions": 24,
+            "slot_z": 900000,
+            "tab_land_length": 2200000,
+            "tab_land_width": 1800000
+          },
+          "citation": {
+            "document": "Hirose FH12 Series 0.5 mm Pitch Flip-Lock FPC/FFC Connector (FH12-24S-0.5SH)",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "Follows FH12-xxS-0.5SH 2.0 mm height horizontal bottom-contact envelope; internal details estimated."
+        },
+        {
+          "key": "ffc-zif-30p-0.5-bottom",
+          "name": "Hirose FH12 30p 0.5 mm horizontal bottom-contact (FH12-30S-0.5SH)",
+          "aliases": [
+            "FH12-30S-0.5SH",
+            "FFC ZIF 30p 0.5mm"
+          ],
+          "description": "30-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+          "params": {
+            "body_depth": 5400000,
+            "body_height": 2000000,
+            "body_length": 20500000,
+            "contact_side": "bottom",
+            "engagement": 2200000,
+            "entry": "horizontal",
+            "land_length": 1300000,
+            "land_width": 300000,
+            "pitch": 500000,
+            "positions": 30,
+            "slot_z": 900000,
+            "tab_land_length": 2200000,
+            "tab_land_width": 1800000
+          },
+          "citation": {
+            "document": "Hirose FH12 Series 0.5 mm Pitch Flip-Lock FPC/FFC Connector (FH12-30S-0.5SH)",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "Follows FH12-xxS-0.5SH 2.0 mm height horizontal bottom-contact envelope; internal details estimated."
+        },
+        {
+          "key": "ffc-zif-40p-0.5-bottom",
+          "name": "Hirose FH12 40p 0.5 mm horizontal bottom-contact (FH12-40S-0.5SH)",
+          "aliases": [
+            "FH12-40S-0.5SH",
+            "FFC ZIF 40p 0.5mm"
+          ],
+          "description": "40-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+          "params": {
+            "body_depth": 5400000,
+            "body_height": 2000000,
+            "body_length": 25500000,
+            "contact_side": "bottom",
+            "engagement": 2200000,
+            "entry": "horizontal",
+            "land_length": 1300000,
+            "land_width": 300000,
+            "pitch": 500000,
+            "positions": 40,
+            "slot_z": 900000,
+            "tab_land_length": 2200000,
+            "tab_land_width": 1800000
+          },
+          "citation": {
+            "document": "Hirose FH12 Series 0.5 mm Pitch Flip-Lock FPC/FFC Connector (FH12-40S-0.5SH)",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "Follows FH12-xxS-0.5SH 2.0 mm height horizontal bottom-contact envelope; internal details estimated."
+        },
+        {
+          "key": "ffc-zif-16p-0.5-top",
+          "name": "Molex Easy-On 16p 0.5 mm horizontal top-contact (54132-1633)",
+          "aliases": [
+            "54132-1633",
+            "Easy-On 16p 0.5mm top"
+          ],
+          "description": "16-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, top contact.",
+          "params": {
+            "body_depth": 5400000,
+            "body_height": 2000000,
+            "body_length": 13500000,
+            "contact_side": "top",
+            "engagement": 2200000,
+            "entry": "horizontal",
+            "land_length": 1300000,
+            "land_width": 300000,
+            "pitch": 500000,
+            "positions": 16,
+            "slot_z": 900000,
+            "tab_land_length": 2200000,
+            "tab_land_width": 1800000
+          },
+          "citation": {
+            "document": "Molex Easy-On 0.50 mm Pitch FFC/FPC Connector Series 54132",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "0.5 mm horizontal top-contact ZIF receptacle; internal slot and actuator details estimated."
+        },
+        {
+          "key": "ffc-zif-24p-0.5-top",
+          "name": "Molex Easy-On 24p 0.5 mm horizontal top-contact (54132-2433)",
+          "aliases": [
+            "54132-2433",
+            "Easy-On 24p 0.5mm top"
+          ],
+          "description": "24-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, top contact.",
+          "params": {
+            "body_depth": 5400000,
+            "body_height": 2000000,
+            "body_length": 17500000,
+            "contact_side": "top",
+            "engagement": 2200000,
+            "entry": "horizontal",
+            "land_length": 1300000,
+            "land_width": 300000,
+            "pitch": 500000,
+            "positions": 24,
+            "slot_z": 900000,
+            "tab_land_length": 2200000,
+            "tab_land_width": 1800000
+          },
+          "citation": {
+            "document": "Molex Easy-On 0.50 mm Pitch FFC/FPC Connector Series 54132",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "0.5 mm horizontal top-contact ZIF receptacle; internal slot and actuator details estimated."
+        },
+        {
+          "key": "ffc-zif-20p-0.5-dual",
+          "name": "Molex Easy-On 20p 0.5 mm horizontal dual-contact (505110-2091)",
+          "aliases": [
+            "505110-2091",
+            "Easy-On 20p 0.5mm dual"
+          ],
+          "description": "20-position 0.5 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, dual contact (top and bottom).",
+          "params": {
+            "body_depth": 5400000,
+            "body_height": 2000000,
+            "body_length": 15500000,
+            "contact_side": "dual",
+            "engagement": 2200000,
+            "entry": "horizontal",
+            "land_length": 1300000,
+            "land_width": 300000,
+            "pitch": 500000,
+            "positions": 20,
+            "slot_z": 900000,
+            "tab_land_length": 2200000,
+            "tab_land_width": 1800000
+          },
+          "citation": {
+            "document": "Molex Easy-On 0.50 mm Pitch Dual-Contact BackFlip Series 505110",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "0.5 mm horizontal dual-contact ZIF receptacle; internal slot and actuator details estimated."
+        },
+        {
+          "key": "ffc-zif-16p-0.5-vertical",
+          "name": "Molex Easy-On 16p 0.5 mm vertical top-entry (52808-1671)",
+          "aliases": [
+            "52808-1671",
+            "Easy-On 16p 0.5mm vertical",
+            "FFC ZIF 16p 0.5mm vertical"
+          ],
+          "description": "16-position 0.5 mm pitch vertical top-entry FFC/FPC ZIF receptacle.",
+          "params": {
+            "body_depth": 3800000,
+            "body_height": 4200000,
+            "body_length": 13500000,
+            "contact_side": "bottom",
+            "engagement": 2200000,
+            "entry": "vertical",
+            "land_length": 1300000,
+            "land_width": 300000,
+            "pitch": 500000,
+            "positions": 16,
+            "slot_z": 900000,
+            "tab_land_length": 2000000,
+            "tab_land_width": 1600000
+          },
+          "citation": {
+            "document": "Molex Easy-On 0.50 mm Pitch Vertical ZIF Series 52808",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "0.5 mm vertical top-entry ZIF receptacle; internal slot and slider details estimated."
+        },
+        {
+          "key": "ffc-zif-24p-0.5-vertical",
+          "name": "Hirose FH12 24p 0.5 mm vertical top-entry (FH12-24S-0.5SV)",
+          "aliases": [
+            "FH12-24S-0.5SV",
+            "FFC ZIF 24p 0.5mm vertical"
+          ],
+          "description": "24-position 0.5 mm pitch vertical top-entry FFC/FPC ZIF receptacle.",
+          "params": {
+            "body_depth": 3800000,
+            "body_height": 4200000,
+            "body_length": 17500000,
+            "contact_side": "bottom",
+            "engagement": 2200000,
+            "entry": "vertical",
+            "land_length": 1300000,
+            "land_width": 300000,
+            "pitch": 500000,
+            "positions": 24,
+            "slot_z": 900000,
+            "tab_land_length": 2000000,
+            "tab_land_width": 1600000
+          },
+          "citation": {
+            "document": "Hirose FH12 Series 0.5 mm Pitch Vertical FPC/FFC Connector (FH12-24S-0.5SV)",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "0.5 mm vertical top-entry ZIF receptacle; internal slot and slider details estimated."
+        },
+        {
+          "key": "ffc-zif-10p-1.0-bottom",
+          "name": "Molex Easy-On 10p 1.0 mm horizontal bottom-contact (52271-1079)",
+          "aliases": [
+            "52271-1079",
+            "FFC ZIF 10p 1.0mm"
+          ],
+          "description": "10-position 1.0 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+          "params": {
+            "body_depth": 6200000,
+            "body_height": 2600000,
+            "body_length": 16000000,
+            "contact_side": "bottom",
+            "engagement": 2500000,
+            "entry": "horizontal",
+            "land_length": 1800000,
+            "land_width": 600000,
+            "pitch": 1000000,
+            "positions": 10,
+            "slot_z": 1150000,
+            "tab_land_length": 2600000,
+            "tab_land_width": 2000000
+          },
+          "citation": {
+            "document": "Molex Easy-On 1.00 mm Pitch Slider/Flip FFC/FPC Series 52271",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "1.0 mm pitch horizontal bottom-contact ZIF receptacle; internal details estimated."
+        },
+        {
+          "key": "ffc-zif-16p-1.0-bottom",
+          "name": "Hirose FH12 16p 1.0 mm horizontal bottom-contact (FH12-16S-1SH)",
+          "aliases": [
+            "FH12-16S-1SH",
+            "FFC ZIF 16p 1.0mm"
+          ],
+          "description": "16-position 1.0 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+          "params": {
+            "body_depth": 6200000,
+            "body_height": 2600000,
+            "body_length": 22000000,
+            "contact_side": "bottom",
+            "engagement": 2500000,
+            "entry": "horizontal",
+            "land_length": 1800000,
+            "land_width": 600000,
+            "pitch": 1000000,
+            "positions": 16,
+            "slot_z": 1150000,
+            "tab_land_length": 2600000,
+            "tab_land_width": 2000000
+          },
+          "citation": {
+            "document": "Hirose FH12 Series 1.0 mm Pitch Flip-Lock FPC/FFC Connector (FH12-16S-1SH)",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "1.0 mm pitch horizontal bottom-contact ZIF receptacle; internal details estimated."
+        },
+        {
+          "key": "ffc-zif-20p-1.0-bottom",
+          "name": "Molex Easy-On 20p 1.0 mm horizontal bottom-contact (52271-2079)",
+          "aliases": [
+            "52271-2079",
+            "FFC ZIF 20p 1.0mm"
+          ],
+          "description": "20-position 1.0 mm pitch horizontal flip-lock FFC/FPC ZIF receptacle, bottom contact.",
+          "params": {
+            "body_depth": 6200000,
+            "body_height": 2600000,
+            "body_length": 26000000,
+            "contact_side": "bottom",
+            "engagement": 2500000,
+            "entry": "horizontal",
+            "land_length": 1800000,
+            "land_width": 600000,
+            "pitch": 1000000,
+            "positions": 20,
+            "slot_z": 1150000,
+            "tab_land_length": 2600000,
+            "tab_land_width": 2000000
+          },
+          "citation": {
+            "document": "Molex Easy-On 1.00 mm Pitch Slider/Flip FFC/FPC Series 52271",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "1.0 mm pitch horizontal bottom-contact ZIF receptacle; internal details estimated."
+        },
+        {
+          "key": "ffc-zif-10p-1.0-vertical",
+          "name": "Molex Easy-On 10p 1.0 mm vertical top-entry (52806-1010)",
+          "aliases": [
+            "52806-1010",
+            "FFC ZIF 10p 1.0mm vertical"
+          ],
+          "description": "10-position 1.0 mm pitch vertical top-entry FFC/FPC ZIF receptacle.",
+          "params": {
+            "body_depth": 4400000,
+            "body_height": 5200000,
+            "body_length": 16000000,
+            "contact_side": "bottom",
+            "engagement": 2500000,
+            "entry": "vertical",
+            "land_length": 1800000,
+            "land_width": 600000,
+            "pitch": 1000000,
+            "positions": 10,
+            "slot_z": 1150000,
+            "tab_land_length": 2400000,
+            "tab_land_width": 1800000
+          },
+          "citation": {
+            "document": "Molex Easy-On 1.00 mm Pitch Vertical ZIF Series 52806",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "1.0 mm pitch vertical top-entry ZIF receptacle; internal details estimated."
+        },
+        {
+          "key": "ffc-zif-20p-1.0-vertical",
+          "name": "Hirose FH12 20p 1.0 mm vertical top-entry (FH12-20S-1SV)",
+          "aliases": [
+            "FH12-20S-1SV",
+            "FFC ZIF 20p 1.0mm vertical"
+          ],
+          "description": "20-position 1.0 mm pitch vertical top-entry FFC/FPC ZIF receptacle.",
+          "params": {
+            "body_depth": 4400000,
+            "body_height": 5200000,
+            "body_length": 26000000,
+            "contact_side": "bottom",
+            "engagement": 2500000,
+            "entry": "vertical",
+            "land_length": 1800000,
+            "land_width": 600000,
+            "pitch": 1000000,
+            "positions": 20,
+            "slot_z": 1150000,
+            "tab_land_length": 2400000,
+            "tab_land_width": 1800000
+          },
+          "citation": {
+            "document": "Hirose FH12 Series 1.0 mm Pitch Vertical FPC/FFC Connector (FH12-20S-1SV)",
+            "page": 1
+          },
+          "basis": "cited_unverified",
+          "note": "1.0 mm pitch vertical top-entry ZIF receptacle; internal details estimated."
+        }
+      ]
+    },
+    "related": [
+      "generator/ffc-zif#board_mask_expansion_nm",
+      "generator/ffc-zif#positions",
+      "generator/ffc-zif#pitch",
+      "generator/ffc-zif#contact_side",
+      "generator/ffc-zif#entry",
+      "generator/ffc-zif#body_length",
+      "generator/ffc-zif#body_depth",
+      "generator/ffc-zif#body_height",
+      "generator/ffc-zif#slot_z",
+      "generator/ffc-zif#engagement",
+      "generator/ffc-zif#land_width",
+      "generator/ffc-zif#land_length",
+      "generator/ffc-zif#tab_land_width",
+      "generator/ffc-zif#tab_land_length",
+      "generator/ffc-zif#land_pattern",
+      "generator/ffc-zif#pin_table",
+      "generator/ffc-zif#part_numbers"
+    ],
+    "keywords": [
+      "ffc_zif",
+      "fpc_zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#board_mask_expansion_nm",
+    "title": "Inherited solder mask expansion",
+    "summary": "The board's mask expansion per side. Without a board profile the generator uses its stand-alone estimate.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "board_mask_expansion_nm",
+          "label": "Inherited solder mask expansion",
+          "help": "The board's mask expansion per side. Without a board profile the generator uses its stand-alone estimate.",
+          "type": {
+            "length": {
+              "min_nm": -1000000000,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 50000,
+          "group": "lands",
+          "context": "project.mask.expansion",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#body_depth",
+    "title": "Housing depth (across pins)",
+    "summary": "Housing depth (across pins)",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_depth",
+          "label": "Housing depth (across pins)",
+          "type": {
+            "length": {
+              "min_nm": 2500000,
+              "max_nm": 15000000
+            }
+          },
+          "default": 5400000,
+          "group": "housing",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch",
+            "entry"
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#body_height",
+    "title": "Housing height above board",
+    "summary": "Housing height above board",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_height",
+          "label": "Housing height above board",
+          "type": {
+            "length": {
+              "min_nm": 1200000,
+              "max_nm": 12000000
+            }
+          },
+          "default": 2000000,
+          "group": "housing",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch",
+            "entry"
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#body_length",
+    "title": "Housing length (along pins)",
+    "summary": "Housing length (along pins)",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_length",
+          "label": "Housing length (along pins)",
+          "type": {
+            "length": {
+              "min_nm": 4000000,
+              "max_nm": 100000000
+            }
+          },
+          "default": 13500000,
+          "group": "housing",
+          "tier": "advanced",
+          "derived_from": [
+            "positions",
+            "pitch"
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#contact_side",
+    "title": "Contact side",
+    "summary": "Contact side",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "contact_side",
+          "label": "Contact side",
+          "type": {
+            "enum": {
+              "choices": [
+                {
+                  "key": "bottom",
+                  "label": "Bottom contact"
+                },
+                {
+                  "key": "top",
+                  "label": "Top contact"
+                },
+                {
+                  "key": "dual",
+                  "label": "Dual contact (top & bottom)"
+                }
+              ]
+            }
+          },
+          "default": "bottom",
+          "group": "interface"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#engagement",
+    "title": "ZIF cable insertion depth",
+    "summary": "ZIF cable insertion depth",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "engagement",
+          "label": "ZIF cable insertion depth",
+          "type": {
+            "length": {
+              "min_nm": 1000000,
+              "max_nm": 6000000
+            }
+          },
+          "default": 2200000,
+          "group": "housing",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch"
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#entry",
+    "title": "Entry",
+    "summary": "Entry",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "entry",
+          "label": "Entry",
+          "type": {
+            "enum": {
+              "choices": [
+                {
+                  "key": "horizontal",
+                  "label": "Horizontal (right-angle flip-lock)"
+                },
+                {
+                  "key": "vertical",
+                  "label": "Vertical (top-entry)"
+                }
+              ]
+            }
+          },
+          "default": "horizontal",
+          "group": "interface"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#land_length",
+    "title": "Signal land length",
+    "summary": "Signal land length",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "land_length",
+          "label": "Signal land length",
+          "type": {
+            "length": {
+              "min_nm": 600000,
+              "max_nm": 4000000
+            }
+          },
+          "default": 1300000,
+          "group": "lands",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch"
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#land_pattern",
+    "title": "Land pattern",
+    "summary": "The lands as given (a manufacturer's land pattern, or a board's own lands), one pad per item, each the generator ABI's pad in JSON in the package frame: key, terminal (a package terminal, or empty for a non-plated hole or a mechanical or fiducial pad), shape, at, rot_mdeg, side, hole, mask, paste, number, kind. Empty: the generator's own lands.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "land_pattern",
+          "label": "Land pattern",
+          "help": "The lands as given (a manufacturer's land pattern, or a board's own lands), one pad per item, each the generator ABI's pad in JSON in the package frame: key, terminal (a package terminal, or empty for a non-plated hole or a mechanical or fiducial pad), shape, at, rot_mdeg, side, hole, mask, paste, number, kind. Empty: the generator's own lands.",
+          "type": {
+            "list": {
+              "of": {
+                "text": {
+                  "max_chars": 1024
+                }
+              },
+              "max_len": 1024
+            }
+          },
+          "default": [],
+          "group": "lands",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#land_width",
+    "title": "Signal land width",
+    "summary": "Signal land width",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "land_width",
+          "label": "Signal land width",
+          "type": {
+            "length": {
+              "min_nm": 120000,
+              "max_nm": 1000000
+            }
+          },
+          "default": 300000,
+          "group": "lands",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch"
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#part_numbers",
+    "title": "Orderable part numbers",
+    "summary": "The manufacturer part numbers this part is exactly, one MANUFACTURER=MPN per entry, as the maker's ordering information prints them (Texas Instruments=TLV75733PDBVR); each becomes a manufacturer Part of the component, for the BOM. Empty: a generic part.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "part_numbers",
+          "label": "Orderable part numbers",
+          "help": "The manufacturer part numbers this part is exactly, one MANUFACTURER=MPN per entry, as the maker's ordering information prints them (Texas Instruments=TLV75733PDBVR); each becomes a manufacturer Part of the component, for the BOM. Empty: a generic part.",
+          "type": {
+            "list": {
+              "of": {
+                "text": {
+                  "max_chars": 257
+                }
+              },
+              "max_len": 64
+            }
+          },
+          "default": [],
+          "group": "ordering",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#pin_table",
+    "title": "Pin table",
+    "summary": "The part's pins from its datasheet's pin table, one NUMBER=NAME:KIND per entry: the package terminal's number as the footprint numbers it, the pin's name as the datasheet writes it, and its kind: power_input (supply and ground pins), power_output (a regulator's output), input, output, open_drain or open_source (an output that only sinks or only sources, as a power-good flag), io (a GPIO: an input that can be an output), bidirectional, nc (a pin the datasheet says is not connected: never wired), reserved (a pin the datasheet reserves: never wired) or passive (analog and anything else). A terminal not listed keeps the generator's number as its name and is passive. Empty: no pin table.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "pin_table",
+          "label": "Pin table",
+          "help": "The part's pins from its datasheet's pin table, one NUMBER=NAME:KIND per entry: the package terminal's number as the footprint numbers it, the pin's name as the datasheet writes it, and its kind: power_input (supply and ground pins), power_output (a regulator's output), input, output, open_drain or open_source (an output that only sinks or only sources, as a power-good flag), io (a GPIO: an input that can be an output), bidirectional, nc (a pin the datasheet says is not connected: never wired), reserved (a pin the datasheet reserves: never wired) or passive (analog and anything else). A terminal not listed keeps the generator's number as its name and is passive. Empty: no pin table.",
+          "type": {
+            "list": {
+              "of": {
+                "text": {
+                  "max_chars": 128
+                }
+              },
+              "max_len": 1024
+            }
+          },
+          "default": [],
+          "group": "pin_table",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#pitch",
+    "title": "Pitch",
+    "summary": "Pitch",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "pitch",
+          "label": "Pitch",
+          "type": {
+            "length": {
+              "min_nm": 300000,
+              "max_nm": 1250000
+            }
+          },
+          "default": 500000,
+          "group": "interface",
+          "quick_values": [
+            500000,
+            1000000
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#positions",
+    "title": "Positions",
+    "summary": "Positions",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "positions",
+          "label": "Positions",
+          "type": {
+            "count": {
+              "min": 4,
+              "max": 60
+            }
+          },
+          "default": 16,
+          "group": "interface",
+          "quick_values": [
+            6,
+            10,
+            16,
+            20,
+            24,
+            30,
+            40
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#slot_z",
+    "title": "Slot mouth centre height",
+    "summary": "Slot mouth centre height",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "slot_z",
+          "label": "Slot mouth centre height",
+          "type": {
+            "length": {
+              "min_nm": 500000,
+              "max_nm": 8000000
+            }
+          },
+          "default": 900000,
+          "group": "housing",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "entry",
+            "values": [
+              "horizontal"
+            ]
+          },
+          "derived_from": [
+            "pitch",
+            "entry"
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#tab_land_length",
+    "title": "Retention tab land length",
+    "summary": "Retention tab land length",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "tab_land_length",
+          "label": "Retention tab land length",
+          "type": {
+            "length": {
+              "min_nm": 800000,
+              "max_nm": 5000000
+            }
+          },
+          "default": 2200000,
+          "group": "lands",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch",
+            "entry"
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
+    ]
+  },
+  {
+    "id": "generator/ffc-zif#tab_land_width",
+    "title": "Retention tab land width",
+    "summary": "Retention tab land width",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "tab_land_width",
+          "label": "Retention tab land width",
+          "type": {
+            "length": {
+              "min_nm": 600000,
+              "max_nm": 5000000
+            }
+          },
+          "default": 1800000,
+          "group": "lands",
+          "tier": "advanced",
+          "derived_from": [
+            "pitch",
+            "entry"
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/ffc-zif"
     ]
   },
   {
