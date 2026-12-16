@@ -27,6 +27,9 @@ use std::collections::BTreeSet;
 /// The `format` of a [`Bom`].
 pub const BOM_FORMAT: u32 = 1;
 
+/// Characters of a BOM line's structured purchasing identity key.
+pub const MAX_BOM_PURCHASING_KEY: usize = 256;
+
 /// A project of a publisher: `/{publisher}/{project}` in its routes and on
 /// its share page.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1063,6 +1066,11 @@ pub struct BomLine {
     /// The registry entry the line's Part was imported from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<EntryRef>,
+    /// Stable structured purchasing identity key emitted by the core/desktop
+    /// BOM builder so Hub rollup never collapses distinct footprints,
+    /// components, or requirements by display text alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purchasing_key: Option<String>,
     /// Not fitted (do not populate) lines are listed, not bought.
     pub fitted: bool,
 }
@@ -1088,16 +1096,43 @@ impl Bom {
                 "a BOM has at most {MAX_BOM_LINES} lines"
             )));
         }
-        let designators: usize = self.lines.iter().map(|l| l.designators.len()).sum();
+        let designators: usize = self
+            .lines
+            .iter()
+            .try_fold(0usize, |acc, l| acc.checked_add(l.designators.len()))
+            .ok_or_else(|| {
+                Error::TooLarge(format!(
+                    "a BOM has at most {MAX_BOM_DESIGNATORS} designators"
+                ))
+            })?;
         if designators > MAX_BOM_DESIGNATORS {
             return Err(Error::TooLarge(format!(
                 "a BOM has at most {MAX_BOM_DESIGNATORS} designators"
             )));
         }
-        if self.lines.iter().any(|l| l.values.len() > MAX_BOM_VALUES) {
-            return Err(Error::TooLarge(format!(
-                "a BOM line prints at most {MAX_BOM_VALUES} values"
-            )));
+        for line in &self.lines {
+            if line.values.len() > MAX_BOM_VALUES {
+                return Err(Error::TooLarge(format!(
+                    "a BOM line prints at most {MAX_BOM_VALUES} values"
+                )));
+            }
+            if let Some(key) = &line.purchasing_key {
+                if key.trim().is_empty() {
+                    return Err(Error::Invalid(
+                        "a BOM line purchasing_key must not be empty".into(),
+                    ));
+                }
+                if key.chars().count() > MAX_BOM_PURCHASING_KEY {
+                    return Err(Error::TooLarge(format!(
+                        "a BOM line purchasing_key exceeds {MAX_BOM_PURCHASING_KEY} characters"
+                    )));
+                }
+                if key.chars().any(char::is_control) {
+                    return Err(Error::Invalid(
+                        "a BOM line purchasing_key must not contain control characters".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -1240,5 +1275,174 @@ impl ShareFile {
             Self::Project => MAX_PROJECT_BYTES,
             Self::FabZip => MAX_FAB_ZIP_BYTES,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    fn sample_line(des: &str, key: Option<String>) -> std::result::Result<BomLine, String> {
+        Ok(BomLine {
+            designators: vec![Text::new(des).ok_or("designator")?],
+            quantity: 1,
+            manufacturer: None,
+            mpn: None,
+            values: Vec::new(),
+            part: None,
+            purchasing_key: key,
+            fitted: true,
+        })
+    }
+
+    #[test]
+    fn bom_line_purchasing_key_is_optional_and_bounded() -> TestResult {
+        // Backward compatibility: older JSON without `purchasing_key` decodes and omits it on re-encode.
+        let legacy = r#"{"designators":["R1"],"quantity":1,"fitted":true}"#;
+        let parsed: BomLine = serde_json::from_str(legacy)?;
+        assert_eq!(parsed.purchasing_key, None);
+        let reencoded = serde_json::to_string(&parsed)?;
+        assert!(
+            !reencoded.contains("purchasing_key"),
+            "None purchasing_key must be omitted on serialization: {reencoded}"
+        );
+
+        // Exact max length passes.
+        let exact = Bom {
+            format: BOM_FORMAT,
+            lines: vec![sample_line("R1", Some("k".repeat(MAX_BOM_PURCHASING_KEY)))?],
+        };
+        exact.check()?;
+
+        // One over max length fails with TooLarge.
+        let too_long = Bom {
+            format: BOM_FORMAT,
+            lines: vec![sample_line(
+                "R1",
+                Some("k".repeat(MAX_BOM_PURCHASING_KEY + 1)),
+            )?],
+        };
+        assert!(matches!(too_long.check(), Err(Error::TooLarge(_))));
+
+        // Empty or control-char keys fail with Invalid.
+        let empty = Bom {
+            format: BOM_FORMAT,
+            lines: vec![sample_line("R1", Some("   ".into()))?],
+        };
+        assert!(matches!(empty.check(), Err(Error::Invalid(_))));
+
+        let ctrl = Bom {
+            format: BOM_FORMAT,
+            lines: vec![sample_line("R1", Some("generic:\n0402".into()))?],
+        };
+        assert!(matches!(ctrl.check(), Err(Error::Invalid(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn bom_check_enforces_line_designator_and_value_bounds() -> TestResult {
+        let base_line = sample_line("R1", Some("generic:r1".into()))?;
+
+        // Over MAX_BOM_LINES fails.
+        let over_lines = Bom {
+            format: BOM_FORMAT,
+            lines: vec![base_line.clone(); MAX_BOM_LINES + 1],
+        };
+        assert!(matches!(over_lines.check(), Err(Error::TooLarge(_))));
+
+        // Over MAX_BOM_VALUES fails.
+        let val = BomValue {
+            label: Text::new("L").ok_or("label")?,
+            text: Text::new("V").ok_or("text")?,
+        };
+        let mut line_over_values = base_line.clone();
+        line_over_values.values = vec![val; MAX_BOM_VALUES + 1];
+        let over_values = Bom {
+            format: BOM_FORMAT,
+            lines: vec![line_over_values],
+        };
+        assert!(matches!(over_values.check(), Err(Error::TooLarge(_))));
+
+        // Over MAX_BOM_DESIGNATORS fails.
+        let des = Text::new("R1").ok_or("des")?;
+        let line_100k = BomLine {
+            designators: vec![des.clone(); MAX_BOM_DESIGNATORS],
+            quantity: MAX_BOM_DESIGNATORS as u32,
+            manufacturer: None,
+            mpn: None,
+            values: Vec::new(),
+            part: None,
+            purchasing_key: Some("generic:bulk".into()),
+            fitted: true,
+        };
+        let at_des_limit = Bom {
+            format: BOM_FORMAT,
+            lines: vec![line_100k.clone()],
+        };
+        at_des_limit.check()?;
+
+        let over_des = Bom {
+            format: BOM_FORMAT,
+            lines: vec![line_100k, base_line],
+        };
+        assert!(matches!(over_des.check(), Err(Error::TooLarge(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn bom_parity_vector_matches_contract_bounds_and_distinct_keys() -> TestResult {
+        #[derive(Deserialize)]
+        struct Limits {
+            max_bom_lines: usize,
+            max_bom_designators: usize,
+            max_bom_values: usize,
+            max_designator: usize,
+            max_label: usize,
+            max_bom_purchasing_key: usize,
+            max_bom_bytes: u64,
+        }
+        #[derive(Deserialize)]
+        struct ParityFixture {
+            format: u32,
+            limits: Limits,
+            bom: Bom,
+        }
+
+        let fixture: ParityFixture =
+            serde_json::from_str(include_str!("../vectors/bom-parity.json"))?;
+        assert_eq!(fixture.format, 1);
+        assert_eq!(fixture.limits.max_bom_lines, MAX_BOM_LINES);
+        assert_eq!(fixture.limits.max_bom_designators, MAX_BOM_DESIGNATORS);
+        assert_eq!(fixture.limits.max_bom_values, MAX_BOM_VALUES);
+        assert_eq!(fixture.limits.max_designator, MAX_DESIGNATOR);
+        assert_eq!(fixture.limits.max_label, MAX_LABEL);
+        assert_eq!(
+            fixture.limits.max_bom_purchasing_key,
+            MAX_BOM_PURCHASING_KEY
+        );
+        assert_eq!(fixture.limits.max_bom_bytes, MAX_BOM_BYTES);
+
+        fixture.bom.check()?;
+        assert_eq!(fixture.bom.lines.len(), 4);
+        assert!(fixture.bom.lines[0].part.is_some());
+        assert!(fixture.bom.lines[1].part.is_none());
+        assert!(fixture.bom.lines[2].part.is_none());
+        assert!(!fixture.bom.lines[3].fitted);
+
+        let keys: BTreeSet<&str> = fixture
+            .bom
+            .lines
+            .iter()
+            .filter_map(|l| l.purchasing_key.as_deref())
+            .collect();
+        assert_eq!(
+            keys.len(),
+            fixture.bom.lines.len(),
+            "every distinct parity line must carry a distinct purchasing_key"
+        );
+        Ok(())
     }
 }

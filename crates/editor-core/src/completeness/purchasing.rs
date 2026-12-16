@@ -3,12 +3,16 @@
 //! here is stored.
 use crate::diagnostics::{Finding, Result};
 use crate::fields::{self, FieldValue, Requirement, ValueType};
-use crate::ids::{ComponentRef, DefinitionId, FootprintRef, Id, PartRef};
+use crate::ids::{
+    ComponentRef, DefinitionId, DefinitionKind, DefinitionRef, FootprintRef, Id, PartRef,
+};
 use crate::instances;
-use crate::library::Library;
+use crate::library::bundle::Direction;
+use crate::library::{Library, Origin};
 use crate::model::{ComponentInstance, PhysicalChoice, Project};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sparksmith_hub_contract::hash::bytes_hash;
 use std::collections::BTreeMap;
 
 /// Whether an instance names an exact orderable part that agrees with it.
@@ -90,6 +94,213 @@ pub struct BomLine {
     /// Fitted under the active assembly variant; a line of parts not
     /// fitted (do not populate) is listed but not bought.
     pub fitted: bool,
+}
+
+impl BomLine {
+    /// Exact library/registry [`Origin`] of this line's [`PartRef`], when the
+    /// part revision was imported from or promoted to a library source.
+    pub fn part_origin(&self, project: &Project) -> Option<Origin> {
+        let part = self.part?;
+        definition_origin(
+            &project.library,
+            DefinitionRef {
+                kind: DefinitionKind::Part,
+                id: part.id,
+                revision: part.revision,
+            },
+        )
+    }
+
+    /// Exact library/registry [`Origin`] of this line's [`ComponentRef`], when
+    /// the component revision has a recorded origin.
+    pub fn component_origin(&self, project: &Project) -> Option<Origin> {
+        definition_origin(
+            &project.library,
+            DefinitionRef {
+                kind: DefinitionKind::Component,
+                id: self.component.id,
+                revision: self.component.revision,
+            },
+        )
+    }
+
+    /// Exact library/registry [`Origin`] of this line's [`FootprintRef`], when
+    /// the footprint revision has a recorded origin.
+    pub fn footprint_origin(&self, project: &Project) -> Option<Origin> {
+        let footprint = self.footprint?;
+        definition_origin(
+            &project.library,
+            DefinitionRef {
+                kind: DefinitionKind::Footprint,
+                id: footprint.id,
+                revision: footprint.revision,
+            },
+        )
+    }
+
+    /// Deterministic structured purchasing identity for this BOM line, derived
+    /// from `(state, part/component/footprint identity, normalized requirements,
+    /// fitted)` so Hub rollup never collapses distinct footprints, components,
+    /// or requirements by display text alone.
+    pub fn purchasing_key(&self, project: &Project) -> String {
+        let part_origin = self.part_origin(project);
+        let comp_origin = self.component_origin(project);
+        let fp_origin = self.footprint_origin(project);
+
+        let comp_name = project
+            .library
+            .component(self.component)
+            .map(|c| c.meta.name.as_str())
+            .unwrap_or("");
+        let fp_name = self
+            .footprint
+            .and_then(|f| project.library.footprint(f))
+            .map(|f| f.meta.name.as_str())
+            .unwrap_or("");
+
+        let comp_id = match comp_origin {
+            Some(o) => format!(
+                "origin:{}:{}:r{}:{}",
+                o.library, o.lineage, o.revision.0, o.content_hash
+            ),
+            None => format!(
+                "local:{}:{}:r{}",
+                comp_name, self.component.id.0, self.component.revision.0
+            ),
+        };
+        let fp_id = match (fp_origin, self.footprint) {
+            (Some(o), _) => format!(
+                "origin:{}:{}:r{}:{}",
+                o.library, o.lineage, o.revision.0, o.content_hash
+            ),
+            (None, Some(f)) => format!("local:{fp_name}:{}:r{}", f.id.0, f.revision.0),
+            (None, None) => "none".to_owned(),
+        };
+        let part_id = match (part_origin, self.part) {
+            (Some(o), _) => format!(
+                "origin:{}:{}:r{}:{}",
+                o.library, o.lineage, o.revision.0, o.content_hash
+            ),
+            (None, Some(p)) => format!(
+                "local:{}:r{}:{}:{}",
+                p.id.0,
+                p.revision.0,
+                self.manufacturer.as_deref().unwrap_or(""),
+                self.mpn.as_deref().unwrap_or("")
+            ),
+            (None, None) => "none".to_owned(),
+        };
+        let fit = if self.fitted { "1" } else { "0" };
+
+        if self.state == PurchasingState::Resolved {
+            let preimage = format!("v1\0resolved\0part={part_id}\0fp={fp_id}\0fitted={fit}");
+            let digest = bytes_hash(preimage.as_bytes()).to_string();
+            if let Some(o) = part_origin {
+                let hash16 = digest.get(..16).unwrap_or(&digest);
+                return format!(
+                    "part:origin:{}:{}:r{}:fit={fit}:{hash16}",
+                    o.library, o.lineage, o.revision.0
+                );
+            }
+            let hash32 = digest.get(..32).unwrap_or(&digest);
+            return format!(
+                "part:local:fp={}:fit={fit}:{hash32}",
+                slug_tag(fp_name, "none")
+            );
+        }
+
+        let req_key = self
+            .instances
+            .first()
+            .and_then(|id| project.instances.iter().find(|inst| inst.id == *id))
+            .filter(|inst| !super::assembly(project, inst).fitted.substituted)
+            .and_then(|inst| instances::requirements(&project.library, inst).ok())
+            .map(|reqs| normalized_requirements_key(&reqs))
+            .unwrap_or_else(|| {
+                self.values
+                    .iter()
+                    .map(|v| format!("{}={}={}", v.field.0, v.label, v.text))
+                    .collect::<Vec<_>>()
+                    .join("\x1f")
+            });
+        let state_tag = match self.state {
+            PurchasingState::NoPart => "no_part",
+            PurchasingState::Unresolved => "unresolved",
+            PurchasingState::Resolved => "resolved",
+        };
+        let preimage = format!(
+            "v1\0{state_tag}\0comp={comp_id}\0fp={fp_id}\0part={part_id}\0req={req_key}\0fitted={fit}"
+        );
+        let digest = bytes_hash(preimage.as_bytes()).to_string();
+        let hash32 = digest.get(..32).unwrap_or(&digest);
+        format!(
+            "generic:c={}:fp={}:fit={fit}:{hash32}",
+            slug_tag(comp_name, "component"),
+            slug_tag(fp_name, "none")
+        )
+    }
+}
+
+fn definition_origin(library: &Library, target: DefinitionRef) -> Option<Origin> {
+    if let Some(record) = library
+        .origins
+        .iter()
+        .find(|r| r.local == target && r.direction == Direction::Imported)
+        .or_else(|| library.origins.iter().find(|r| r.local == target))
+    {
+        return Some(record.origin);
+    }
+    if target.kind == DefinitionKind::Part {
+        let part_ref = PartRef::new(target.id, target.revision);
+        return library
+            .part(part_ref)
+            .and_then(|p| p.definition.provenance.origin);
+    }
+    None
+}
+
+fn normalized_requirements_key(requirements: &[Requirement]) -> String {
+    let normal: Vec<Requirement> = requirements
+        .iter()
+        .cloned()
+        .map(|mut r| {
+            if let FieldValue::Quantity { display_unit, .. } = &mut r.value {
+                *display_unit = None;
+            }
+            r.label.clear();
+            // Derived from the pinned Part's tolerance basis, not a
+            // requirement of the instance.
+            r.nominal = None;
+            r
+        })
+        .collect();
+    format!("{normal:?}")
+}
+
+fn slug_tag(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && out.len() < 23 {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        fallback.to_owned()
+    } else {
+        out
+    }
 }
 
 /// `project.bom`.
@@ -236,20 +447,7 @@ fn rows(project: &Project) -> Result<Vec<Row<'_>>> {
         }
         let resolved = instances::resolve(&project.library, instance)?;
         let requirements = instances::requirements(&project.library, instance)?;
-        let normal: Vec<Requirement> = requirements
-            .iter()
-            .cloned()
-            .map(|mut r| {
-                if let FieldValue::Quantity { display_unit, .. } = &mut r.value {
-                    *display_unit = None;
-                }
-                r.label.clear();
-                // Derived from the pinned Part's tolerance basis, not a
-                // requirement of the instance.
-                r.nominal = None;
-                r
-            })
-            .collect();
+        let key = normalized_requirements_key(&requirements);
         out.push(Row {
             instance,
             component: instance.component,
@@ -260,7 +458,7 @@ fn rows(project: &Project) -> Result<Vec<Row<'_>>> {
             footprint: resolved
                 .physical
                 .map(|p| FootprintRef::new(p.footprint.id, p.footprint.revision)),
-            key: format!("{normal:?}"),
+            key,
             requirements,
         });
     }
@@ -520,10 +718,253 @@ fn predicate(library: &Library, requirement: &Requirement) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::catalog::synthetic;
+    use crate::fields::FieldOverride;
+    use crate::ids::{ContentHash, LibraryId, Revision, SourceLineageId};
+    use crate::library::bundle::{Direction, Origin, OriginRecord};
+    use crate::model::{ComponentInstance, NewBoard, PhysicalChoice, Population};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    struct TestInstanceSpec<'a> {
+        id: Id,
+        designator: &'a str,
+        component: ComponentRef,
+        representation: DefinitionId,
+        physical: Option<PhysicalChoice>,
+        part: Option<PartRef>,
+        properties: crate::fields::InstanceFields,
+        population: Population,
+    }
+
+    fn test_instance(spec: TestInstanceSpec<'_>) -> ComponentInstance {
+        ComponentInstance {
+            ties: BTreeMap::new(),
+            id: spec.id,
+            component: spec.component,
+            designator: spec.designator.into(),
+            properties: spec.properties,
+            representation: spec.representation,
+            physical: spec.physical,
+            unused_units: BTreeSet::new(),
+            no_connect: BTreeSet::new(),
+            functions: BTreeMap::new(),
+            part: spec.part,
+            pin_config: BTreeMap::new(),
+            marking: crate::library::marking::InstanceMarking::default(),
+            text_placements: BTreeMap::new(),
+            board_only: false,
+            population: spec.population,
+            bom_excluded: false,
+            placement_excluded: false,
+            companion_of: None,
+            alternates: Vec::new(),
+        }
+    }
+
     #[test]
     fn reserved_keys_mirror_the_catalog() {
         assert_eq!(super::RESERVED_KEYS, crate::catalog::RESERVED);
         assert_eq!(super::QUERY_TERMS, crate::catalog::MAX_TERMS);
         assert_eq!(super::QUERY_BYTES, crate::catalog::MAX_QUERY);
+    }
+
+    #[test]
+    fn purchasing_key_distinguishes_equal_values_across_footprints_and_dnp() -> TestResult {
+        let mut project = synthetic::project_with_parts(6, &NewBoard::fixture())?;
+        // Find two resistor components with distinct footprints (0603 vs 0402) and identical 10 kΩ value.
+        let comp_0603 = project
+            .library
+            .components
+            .iter()
+            .find(|c| c.meta.name.starts_with("EX-R0603"))
+            .ok_or("missing EX-R0603 component")?
+            .clone();
+        let comp_0402 = project
+            .library
+            .components
+            .iter()
+            .find(|c| c.meta.name.starts_with("EX-R0402"))
+            .ok_or("missing EX-R0402 component")?
+            .clone();
+        let bind_ref_0603 = comp_0603.definition.implementations[0];
+        let bind_ref_0402 = comp_0402.definition.implementations[0];
+        let bind_0603 = project
+            .library
+            .binding(bind_ref_0603)
+            .ok_or("missing 0603 binding")?
+            .clone();
+        let bind_0402 = project
+            .library
+            .binding(bind_ref_0402)
+            .ok_or("missing 0402 binding")?
+            .clone();
+
+        let res_field = comp_0603
+            .definition
+            .fields
+            .first()
+            .ok_or("missing resistance field")?
+            .field
+            .id;
+        let ten_k = FieldValue::Quantity {
+            si: crate::quantity::Decimal::from_f64(10_000.0)?,
+            display_unit: None,
+        };
+        let mut props = BTreeMap::new();
+        props.insert(res_field, FieldOverride::Assigned(ten_k));
+        if let Some(tol_field) = comp_0603.definition.fields.get(1) {
+            let one_pct = crate::quantity::Decimal::from_f64(0.01)?;
+            props.insert(
+                tol_field.field.id,
+                FieldOverride::Assigned(FieldValue::Tolerance {
+                    minus: one_pct,
+                    plus: one_pct,
+                }),
+            );
+        }
+
+        let r1_id = project.allocate()?;
+        let r2_id = project.allocate()?;
+        let r3_id = project.allocate()?;
+        project.instances.push(test_instance(TestInstanceSpec {
+            id: r1_id,
+            designator: "R1",
+            component: ComponentRef::new(comp_0603.id, comp_0603.revision),
+            representation: comp_0603.definition.representations[0].id,
+            physical: Some(PhysicalChoice {
+                binding: bind_ref_0603.id,
+                footprint: bind_0603.definition.footprints[0].id,
+            }),
+            part: None,
+            properties: props.clone(),
+            population: Population::Populated,
+        }));
+        project.instances.push(test_instance(TestInstanceSpec {
+            id: r2_id,
+            designator: "R2",
+            component: ComponentRef::new(comp_0402.id, comp_0402.revision),
+            representation: comp_0402.definition.representations[0].id,
+            physical: Some(PhysicalChoice {
+                binding: bind_ref_0402.id,
+                footprint: bind_0402.definition.footprints[0].id,
+            }),
+            part: None,
+            properties: props.clone(),
+            population: Population::Populated,
+        }));
+        project.instances.push(test_instance(TestInstanceSpec {
+            id: r3_id,
+            designator: "R3",
+            component: ComponentRef::new(comp_0603.id, comp_0603.revision),
+            representation: comp_0603.definition.representations[0].id,
+            physical: Some(PhysicalChoice {
+                binding: bind_ref_0603.id,
+                footprint: bind_0603.definition.footprints[0].id,
+            }),
+            part: None,
+            properties: props,
+            population: Population::NotPopulated,
+        }));
+
+        let report = bom(&project)?;
+        assert_eq!(report.lines.len(), 3);
+        let line_r1 = report
+            .lines
+            .iter()
+            .find(|l| l.designators == ["R1"])
+            .ok_or("R1 line")?;
+        let line_r2 = report
+            .lines
+            .iter()
+            .find(|l| l.designators == ["R2"])
+            .ok_or("R2 line")?;
+        let line_r3 = report
+            .lines
+            .iter()
+            .find(|l| l.designators == ["R3"])
+            .ok_or("R3 line")?;
+
+        // Both R1 and R2 display identical values ("10 kΩ", "±1%") with no MPN, yet have distinct footprints & purchasing_keys.
+        assert_eq!(line_r1.values, line_r2.values);
+        assert_eq!(line_r1.values[0].text, "10 kΩ");
+        assert!(line_r1.mpn.is_none());
+        assert!(line_r2.mpn.is_none());
+
+        let k1 = line_r1.purchasing_key(&project);
+        let k2 = line_r2.purchasing_key(&project);
+        let k3 = line_r3.purchasing_key(&project);
+        assert_ne!(k1, k2, "0603 and 0402 10k resistors must not collide");
+        assert_ne!(k1, k3, "fitted and DNP 0603 10k resistors must not collide");
+        assert!(k1.contains("fit=1") && k3.contains("fit=0"));
+        assert!(k1.len() <= sparksmith_hub_contract::project::MAX_BOM_PURCHASING_KEY);
+        assert!(k2.len() <= sparksmith_hub_contract::project::MAX_BOM_PURCHASING_KEY);
+        assert!(k3.len() <= sparksmith_hub_contract::project::MAX_BOM_PURCHASING_KEY);
+        Ok(())
+    }
+
+    #[test]
+    fn part_origin_is_exposed_from_library_origins_and_encoded_in_purchasing_key() -> TestResult {
+        let mut project = synthetic::project_with_parts(2, &NewBoard::fixture())?;
+        let part = project.library.parts.first().ok_or("missing part")?.clone();
+        let comp = project
+            .library
+            .component(part.definition.component)
+            .ok_or("missing component")?
+            .clone();
+        let binding = project
+            .library
+            .binding(part.definition.binding)
+            .ok_or("missing binding")?
+            .clone();
+
+        let origin = Origin {
+            library: LibraryId(0x5eed),
+            lineage: SourceLineageId(0xa008),
+            revision: Revision(1),
+            content_hash: ContentHash([0xab; 32]),
+        };
+        project.library.origins.push(OriginRecord {
+            local: DefinitionRef {
+                kind: DefinitionKind::Part,
+                id: part.id,
+                revision: part.revision,
+            },
+            origin,
+            direction: Direction::Imported,
+        });
+
+        let r1_id = project.allocate()?;
+        project.instances.push(test_instance(TestInstanceSpec {
+            id: r1_id,
+            designator: "R1",
+            component: ComponentRef::new(comp.id, comp.revision),
+            representation: comp.definition.representations[0].id,
+            physical: Some(PhysicalChoice {
+                binding: part.definition.binding.id,
+                footprint: binding.definition.footprints[0].id,
+            }),
+            part: Some(PartRef::new(part.id, part.revision)),
+            properties: BTreeMap::new(),
+            population: Population::Populated,
+        }));
+
+        let report = bom(&project)?;
+        assert_eq!(report.lines.len(), 1);
+        let line = &report.lines[0];
+        assert_eq!(line.state, PurchasingState::Resolved);
+        assert_eq!(line.part_origin(&project), Some(origin));
+        let key = line.purchasing_key(&project);
+        assert!(
+            key.starts_with(&format!(
+                "part:origin:{}:{}:r1:fit=1:",
+                origin.library, origin.lineage
+            )),
+            "expected origin-backed purchasing key, got: {key}"
+        );
+        assert!(key.len() <= sparksmith_hub_contract::project::MAX_BOM_PURCHASING_KEY);
+        Ok(())
     }
 }

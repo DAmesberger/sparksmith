@@ -81,6 +81,16 @@ pub enum Platform {
     MacosArm64,
 }
 
+/// Whether a release asset is selected for first-time installation or for the
+/// in-place desktop updater.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetUse {
+    /// End-user download/installer (for example `.dmg` on macOS).
+    Install,
+    /// In-place self-updater archive (for example `.app.zip` on macOS).
+    Update,
+}
+
 /// Where a package's parts are, relative to its folder.
 struct Layout {
     desktop: &'static str,
@@ -89,14 +99,21 @@ struct Layout {
 }
 
 impl Platform {
-    /// This build's system, when it has such a package.
-    pub fn this() -> Option<Platform> {
-        match (std::env::consts::OS, std::env::consts::ARCH) {
+    /// Resolve an explicit `(os, arch)` pair to a supported release platform.
+    /// Uncertain or unsupported architectures (for example `"x86"` on Windows,
+    /// `"x86_64"` on macOS, or `"arm64"` on Linux) return `None`.
+    pub fn from_os_arch(os: &str, arch: &str) -> Option<Platform> {
+        match (os, arch) {
             ("linux", "x86_64") => Some(Platform::LinuxX86_64),
             ("windows", "x86_64") => Some(Platform::WindowsX86_64),
-            ("macos", "aarch64") => Some(Platform::MacosArm64),
+            ("macos", "aarch64" | "arm64") => Some(Platform::MacosArm64),
             _ => None,
         }
+    }
+
+    /// This build's system, when it has such a package.
+    pub fn this() -> Option<Platform> {
+        Self::from_os_arch(std::env::consts::OS, std::env::consts::ARCH)
     }
 
     /// The folder the package unpacks to.
@@ -114,7 +131,7 @@ impl Platform {
         }
     }
 
-    /// The package a release carries for this system, by its fixed name.
+    /// The package a release carries for this system's in-place updater, by its fixed name.
     pub fn asset_name(self, version: &str) -> String {
         let short = sparksmith_core::product::SHORT_NAME;
         match self {
@@ -122,6 +139,30 @@ impl Platform {
             Platform::WindowsX86_64 => format!("{short}-{version}-windows-x86_64.zip"),
             Platform::MacosArm64 => format!("{short}-{version}-macos-arm64.app.zip"),
         }
+    }
+
+    /// The package a release carries for first-time end-user installation on
+    /// this system (`.dmg` on macOS, `.tar.xz` on Linux, `.zip` on Windows).
+    pub fn installer_asset_name(self, version: &str) -> String {
+        let short = sparksmith_core::product::SHORT_NAME;
+        match self {
+            Platform::LinuxX86_64 => format!("{short}-{version}-linux-x86_64.tar.xz"),
+            Platform::WindowsX86_64 => format!("{short}-{version}-windows-x86_64.zip"),
+            Platform::MacosArm64 => format!("{short}-{version}-macos-arm64.dmg"),
+        }
+    }
+
+    /// The canonical release asset filename for `(self, version, use_kind)`.
+    pub fn asset_name_for(self, version: &str, use_kind: AssetUse) -> String {
+        match use_kind {
+            AssetUse::Install => self.installer_asset_name(version),
+            AssetUse::Update => self.asset_name(version),
+        }
+    }
+
+    /// Whether `filename` is the exact expected asset for `(self, version, use_kind)`.
+    pub fn matches_asset(self, version: &str, use_kind: AssetUse, filename: &str) -> bool {
+        self.asset_name_for(version, use_kind) == filename
     }
 
     fn layout(self) -> Layout {

@@ -1,0 +1,56 @@
+{
+  "format": 1,
+  "limits": {
+    "max_bom_lines": 10000,
+    "max_bom_designators": 100000,
+    "max_bom_values": 16,
+    "max_designator": 32,
+    "max_label": 128,
+    "max_bom_purchasing_key": 256,
+    "max_bom_bytes": 8388608
+  },
+  "bom": {
+    "format": 1,
+    "lines": [
+      {
+        "designators": ["R1", "R2"],
+        "quantity": 2,
+        "manufacturer": "ExampleCo",
+        "mpn": "EX-R0603",
+        "values": [
+          { "label": "Resistance", "text": "10 kΩ" }
+        ],
+        "part": { "id": "maker/ex-r0603", "version": "1.0.0" },
+        "purchasing_key": "part:origin:00000000000000000000000000005eed:0000000000000000000000000000a008:r1:fit=1:1111111111111111",
+        "fitted": true
+      },
+      {
+        "designators": ["R3"],
+        "quantity": 1,
+        "values": [
+          { "label": "Resistance", "text": "10 kΩ" }
+        ],
+        "purchasing_key": "generic:c=resistor:fp=0402:fit=1:22222222222222222222222222222222",
+        "fitted": true
+      },
+      {
+        "designators": ["R4"],
+        "quantity": 1,
+        "values": [
+          { "label": "Resistance", "text": "10 kΩ" }
+        ],
+        "purchasing_key": "generic:c=resistor:fp=0603:fit=1:33333333333333333333333333333333",
+        "fitted": true
+      },
+      {
+        "designators": ["R5"],
+        "quantity": 1,
+        "values": [
+          { "label": "Resistance", "text": "10 kΩ" }
+        ],
+        "purchasing_key": "generic:c=resistor:fp=0603:fit=0:44444444444444444444444444444444",
+        "fitted": false
+      }
+    ]
+  }
+}

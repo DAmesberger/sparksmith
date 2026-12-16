@@ -1,0 +1,229 @@
+{
+  "format": 1,
+  "product_short_name": "sparksmith",
+  "tag_prefix": "v",
+  "checksums_asset": "SHA256SUMS.txt",
+  "checksums_signature_asset": "SHA256SUMS.txt.minisig",
+  "prerelease_rule": "github_prerelease_flag || !semver_version.pre.is_empty()",
+  "platforms": [
+    {
+      "os": "linux",
+      "arch": "x86_64",
+      "install_template": "sparksmith-{version}-linux-x86_64.tar.xz",
+      "update_template": "sparksmith-{version}-linux-x86_64.tar.xz",
+      "top_folder_template": "sparksmith-{version}-linux-x86_64"
+    },
+    {
+      "os": "windows",
+      "arch": "x86_64",
+      "install_template": "sparksmith-{version}-windows-x86_64.zip",
+      "update_template": "sparksmith-{version}-windows-x86_64.zip",
+      "top_folder_template": "sparksmith-{version}-windows-x86_64"
+    },
+    {
+      "os": "macos",
+      "arch": "arm64",
+      "install_template": "sparksmith-{version}-macos-arm64.dmg",
+      "update_template": "sparksmith-{version}-macos-arm64.app.zip",
+      "top_folder_template": "Sparksmith.app"
+    }
+  ],
+  "asset_cases": [
+    {
+      "tag": "v0.2.0-beta.3",
+      "version": "0.2.0-beta.3",
+      "os": "linux",
+      "arch": "x86_64",
+      "use": "install",
+      "expected_filename": "sparksmith-0.2.0-beta.3-linux-x86_64.tar.xz",
+      "top_folder": "sparksmith-0.2.0-beta.3-linux-x86_64"
+    },
+    {
+      "tag": "v0.2.0-beta.3",
+      "version": "0.2.0-beta.3",
+      "os": "linux",
+      "arch": "x86_64",
+      "use": "update",
+      "expected_filename": "sparksmith-0.2.0-beta.3-linux-x86_64.tar.xz",
+      "top_folder": "sparksmith-0.2.0-beta.3-linux-x86_64"
+    },
+    {
+      "tag": "v0.2.0-beta.3",
+      "version": "0.2.0-beta.3",
+      "os": "windows",
+      "arch": "x86_64",
+      "use": "install",
+      "expected_filename": "sparksmith-0.2.0-beta.3-windows-x86_64.zip",
+      "top_folder": "sparksmith-0.2.0-beta.3-windows-x86_64"
+    },
+    {
+      "tag": "v0.2.0-beta.3",
+      "version": "0.2.0-beta.3",
+      "os": "windows",
+      "arch": "x86_64",
+      "use": "update",
+      "expected_filename": "sparksmith-0.2.0-beta.3-windows-x86_64.zip",
+      "top_folder": "sparksmith-0.2.0-beta.3-windows-x86_64"
+    },
+    {
+      "tag": "v0.2.0-beta.3",
+      "version": "0.2.0-beta.3",
+      "os": "macos",
+      "arch": "arm64",
+      "use": "install",
+      "expected_filename": "sparksmith-0.2.0-beta.3-macos-arm64.dmg",
+      "top_folder": "Sparksmith.app"
+    },
+    {
+      "tag": "v0.2.0-beta.3",
+      "version": "0.2.0-beta.3",
+      "os": "macos",
+      "arch": "arm64",
+      "use": "update",
+      "expected_filename": "sparksmith-0.2.0-beta.3-macos-arm64.app.zip",
+      "top_folder": "Sparksmith.app"
+    },
+    {
+      "tag": "v0.2.0",
+      "version": "0.2.0",
+      "os": "linux",
+      "arch": "x86_64",
+      "use": "install",
+      "expected_filename": "sparksmith-0.2.0-linux-x86_64.tar.xz",
+      "top_folder": "sparksmith-0.2.0-linux-x86_64"
+    },
+    {
+      "tag": "v0.2.0",
+      "version": "0.2.0",
+      "os": "windows",
+      "arch": "x86_64",
+      "use": "install",
+      "expected_filename": "sparksmith-0.2.0-windows-x86_64.zip",
+      "top_folder": "sparksmith-0.2.0-windows-x86_64"
+    },
+    {
+      "tag": "v0.2.0",
+      "version": "0.2.0",
+      "os": "macos",
+      "arch": "arm64",
+      "use": "install",
+      "expected_filename": "sparksmith-0.2.0-macos-arm64.dmg",
+      "top_folder": "Sparksmith.app"
+    },
+    {
+      "tag": "v0.2.0",
+      "version": "0.2.0",
+      "os": "macos",
+      "arch": "arm64",
+      "use": "update",
+      "expected_filename": "sparksmith-0.2.0-macos-arm64.app.zip",
+      "top_folder": "Sparksmith.app"
+    }
+  ],
+  "unsupported_platform_cases": [
+    {
+      "tag": "v0.2.0-beta.3",
+      "os": "windows",
+      "arch": "x86",
+      "use": "install",
+      "reason": "uncertain or 32-bit x86 architecture must not recommend a 64-bit Windows build"
+    },
+    {
+      "tag": "v0.2.0-beta.3",
+      "os": "macos",
+      "arch": "x86_64",
+      "use": "install",
+      "reason": "no Intel macOS build is published"
+    },
+    {
+      "tag": "v0.2.0-beta.3",
+      "os": "linux",
+      "arch": "arm64",
+      "use": "install",
+      "reason": "no Linux ARM64 build is published"
+    },
+    {
+      "tag": "v0.2.0-beta.3",
+      "os": "windows",
+      "arch": "arm64",
+      "use": "install",
+      "reason": "no Windows ARM64 build is published"
+    }
+  ],
+  "mismatched_asset_cases": [
+    {
+      "tag": "v0.2.0-beta.2",
+      "os": "linux",
+      "arch": "x86_64",
+      "use": "install",
+      "candidate_filename": "sparksmith-0.2.0-beta.1-linux-x86_64.tar.xz",
+      "reason": "asset version beta.1 does not match release tag v0.2.0-beta.2"
+    },
+    {
+      "tag": "v0.2.0-beta.3",
+      "os": "macos",
+      "arch": "arm64",
+      "use": "install",
+      "candidate_filename": "sparksmith-0.2.0-beta.3-macos-arm64.app.zip",
+      "reason": "macOS installer expects .dmg, not the updater .app.zip"
+    },
+    {
+      "tag": "v0.2.0-beta.3",
+      "os": "macos",
+      "arch": "arm64",
+      "use": "update",
+      "candidate_filename": "sparksmith-0.2.0-beta.3-macos-arm64.dmg",
+      "reason": "macOS in-place updater expects .app.zip, not .dmg"
+    }
+  ],
+  "prerelease_cases": [
+    {
+      "tag": "v0.2.0-beta.2",
+      "github_prerelease": false,
+      "valid_version": "0.2.0-beta.2",
+      "expected_prerelease": true
+    },
+    {
+      "tag": "v0.2.0-beta.2",
+      "github_prerelease": null,
+      "valid_version": "0.2.0-beta.2",
+      "expected_prerelease": true
+    },
+    {
+      "tag": "v0.2.0-beta.2",
+      "github_prerelease": true,
+      "valid_version": "0.2.0-beta.2",
+      "expected_prerelease": true
+    },
+    {
+      "tag": "v0.2.0-rc.1+build.7",
+      "github_prerelease": false,
+      "valid_version": "0.2.0-rc.1+build.7",
+      "expected_prerelease": true
+    },
+    {
+      "tag": "v0.2.0",
+      "github_prerelease": true,
+      "valid_version": "0.2.0",
+      "expected_prerelease": true
+    },
+    {
+      "tag": "v0.2.0",
+      "github_prerelease": false,
+      "valid_version": "0.2.0",
+      "expected_prerelease": false
+    },
+    {
+      "tag": "v0.2.0",
+      "github_prerelease": null,
+      "valid_version": "0.2.0",
+      "expected_prerelease": false
+    },
+    {
+      "tag": "nightly",
+      "github_prerelease": false,
+      "valid_version": null,
+      "expected_prerelease": null
+    }
+  ]
+}

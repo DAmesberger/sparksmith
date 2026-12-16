@@ -28,17 +28,18 @@ use sparksmith_hub_contract::fab_order::{FabProviderId, FabProvidersManifest};
 use sparksmith_hub_contract::hash::{base64_encode, bytes_hash};
 use sparksmith_hub_contract::ids::{BoardSlug, ContentHash};
 use sparksmith_hub_contract::limits::{
-    MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES, MAX_DESIGNATOR, MAX_LABEL, MAX_MACHINE,
-    MAX_PROJECT_BYTES,
+    MAX_BOM_BYTES, MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES, MAX_CATALOG_BYTES,
+    MAX_DESIGNATOR, MAX_INDEX_BYTES, MAX_LABEL, MAX_MACHINE, MAX_PROJECT_BYTES, MAX_SHARD_BYTES,
 };
 use sparksmith_hub_contract::project::{
-    BOM_FORMAT, Bom, BomLine, BomValue, CreateProjectRequest, MilestoneList, MilestoneTag,
-    OwnerRevision, Previews, ProjectDetail, ProjectList, ProjectRef, ProjectUpload,
-    PublicProjectRow, PublicProjectsQuery, PublicProjectsReply, RemixOf, RevisionEco, RevisionList,
-    ShareFile, SharePage, UpdateProjectRequest,
+    BOM_FORMAT, Bom, BomLine, BomValue, CreateProjectRequest, MAX_BOM_PURCHASING_KEY,
+    MilestoneList, MilestoneTag, OwnerRevision, Previews, ProjectDetail, ProjectList, ProjectRef,
+    ProjectUpload, PublicProjectRow, PublicProjectsQuery, PublicProjectsReply, RemixOf,
+    RevisionEco, RevisionList, ShareFile, SharePage, UpdateProjectRequest,
 };
 use sparksmith_hub_contract::publish::{
-    EntryName, Page, PublisherSlug, Spdx, Text, Visibility, VisibilityRequest,
+    EntryId, EntryName, EntryRef, EntryVersion, Page, PublisherSlug, Spdx, Text, Visibility,
+    VisibilityRequest,
 };
 use sparksmith_hub_contract::route::Route;
 use sparksmith_hub_contract::status::{ErrorBody, codes};
@@ -361,25 +362,23 @@ pub fn suggest_project_slug(name_or_stem: &str) -> String {
     }
 }
 
-/// Format a default machine name within `MAX_MACHINE` bytes, matching the
+/// Format a default machine name within `MAX_MACHINE` characters, matching the
 /// online library's client name (`"Sparksmith on <host>"`).
 pub fn machine_name() -> Result<Text<MAX_MACHINE>, SyncError> {
     let raw = crate::registry::account::client_name();
-    text_bounded::<MAX_MACHINE>(&raw)
+    machine_name_bounded(&raw)
         .or_else(|| Text::new("Sparksmith"))
         .ok_or_else(|| SyncError::Config("could not format machine name".into()))
 }
 
-fn text_bounded<const MAX: usize>(s: &str) -> Option<Text<MAX>> {
+/// Machine names are display-only host labels; BOM fields NEVER use truncation.
+fn machine_name_bounded(s: &str) -> Option<Text<MAX_MACHINE>> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let mut end = trimmed.len().min(MAX);
-    while end > 0 && !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
-    let cut = trimmed[..end].trim();
+    let cut: String = trimmed.chars().take(MAX_MACHINE).collect();
+    let cut = cut.trim();
     if cut.is_empty() { None } else { Text::new(cut) }
 }
 
@@ -392,59 +391,421 @@ pub fn empty_redacted_bom() -> Bom {
     }
 }
 
-/// Build the `parts-contract` typed [`Bom`] for `project` under its active
-/// assembly variant.
-pub fn build_contract_bom(project: &Project) -> Result<Bom, SyncError> {
-    let report = sparksmith_core::completeness::bom(project)
-        .map_err(|e| SyncError::Config(format!("could not build project BOM: {e}")))?;
-    let mut lines = Vec::with_capacity(report.lines.len().min(MAX_BOM_LINES));
-    let mut total_designators = 0usize;
-    for line in report.lines.into_iter().take(MAX_BOM_LINES) {
-        let mut designators = Vec::new();
-        for d in line.designators {
-            if total_designators >= MAX_BOM_DESIGNATORS {
-                break;
-            }
-            if let Some(t) = text_bounded::<MAX_DESIGNATOR>(&d) {
-                designators.push(t);
-                total_designators += 1;
-            }
-        }
-        if designators.is_empty() {
+/// Resolve an exact library [`sparksmith_core::library::Origin`] to its online
+/// registry [`EntryRef`] using verified registry [`sparksmith_io::registry_mirror::Shard`]
+/// metadata.
+///
+/// Requires an exact match on `(library, lineage, revision, content_hash)` in
+/// the shard's revision table and a parseable `publisher/name` entry id in
+/// `shard.entries`. Never guesses registry identity from display names.
+pub fn resolve_entry_from_shards(
+    origin: &sparksmith_core::library::Origin,
+    shards: &[sparksmith_io::registry_mirror::Shard],
+) -> Option<EntryRef> {
+    for shard in shards {
+        if shard.catalog.library != origin.library {
             continue;
         }
-        let values = line
-            .values
-            .into_iter()
-            .take(MAX_BOM_VALUES)
-            .filter_map(|v| {
-                Some(BomValue {
-                    label: text_bounded::<MAX_LABEL>(&v.label)?,
-                    text: text_bounded::<MAX_LABEL>(&v.text)?,
-                })
-            })
-            .collect();
-        let quantity = u32::try_from(designators.len()).unwrap_or(u32::MAX).max(1);
+        let rev_verified = shard.catalog.revisions.iter().any(|r| {
+            r.lineage == origin.lineage
+                && r.revision == origin.revision
+                && r.content_hash == origin.content_hash
+        });
+        if !rev_verified {
+            continue;
+        }
+        let Some(entry) = shard.entries.iter().find(|e| e.lineage == origin.lineage) else {
+            continue;
+        };
+        let Some(id) = EntryId::parse(&entry.id) else {
+            continue;
+        };
+        return Some(EntryRef {
+            id,
+            version: EntryVersion {
+                major: origin.revision.0,
+                minor: 0,
+                patch: 0,
+            },
+        });
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct MirroredIndexEnvelope {
+    snapshot: sparksmith_io::registry_mirror::MirroredIndex,
+}
+
+fn read_bounded_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+fn load_mirrored_registry_shards_for(
+    needed_libraries: &[sparksmith_core::ids::LibraryId],
+) -> Vec<sparksmith_io::registry_mirror::Shard> {
+    if needed_libraries.is_empty() {
+        return Vec::new();
+    }
+    let Ok(dirs) = sparksmith_io::settings::UserDirs::from_env() else {
+        return Vec::new();
+    };
+    let origins_dir = dirs.cache.join("registry").join("origins");
+    let Ok(entries) = std::fs::read_dir(&origins_dir) else {
+        return Vec::new();
+    };
+    let mut shards = Vec::new();
+    let mut remaining_budget = MAX_CATALOG_BYTES;
+    for entry in entries.flatten() {
+        let root = entry.path();
+        for mirror_dir in [root.clone(), root.join("private")] {
+            let Some(index_bytes) =
+                read_bounded_file(&mirror_dir.join("index.json"), MAX_INDEX_BYTES)
+            else {
+                continue;
+            };
+            let Ok(envelope) = serde_json::from_slice::<MirroredIndexEnvelope>(&index_bytes) else {
+                continue;
+            };
+            for info in &envelope.snapshot.index.shards {
+                if !needed_libraries.contains(&info.library) {
+                    continue;
+                }
+                let shard_path = mirror_dir
+                    .join("shards")
+                    .join(format!("{}.json", info.sha256));
+                let Some(shard_bytes) = read_bounded_file(&shard_path, MAX_SHARD_BYTES) else {
+                    continue;
+                };
+                let Some(next_budget) = remaining_budget.checked_sub(shard_bytes.len() as u64)
+                else {
+                    return shards;
+                };
+                if let Ok(shard) =
+                    sparksmith_io::registry_mirror::decode_shard(&shard_bytes, info.sha256)
+                {
+                    remaining_budget = next_budget;
+                    shards.push(shard);
+                }
+            }
+        }
+    }
+    shards
+}
+
+fn preview_text(s: &str) -> String {
+    let mut out: String = s.chars().take(24).collect();
+    if s.chars().count() > 24 {
+        out.push('…');
+    }
+    out
+}
+
+fn require_bounded_text<const MAX: usize>(
+    raw: &str,
+    field: &str,
+    limit_name: &str,
+    line_no: usize,
+    first_des: &str,
+) -> Result<Text<MAX>, SyncError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SyncError::Config(format!(
+            "BOM line {line_no} ({first_des}) field '{field}' must not be empty"
+        )));
+    }
+    let char_len = trimmed.chars().count();
+    if char_len > MAX {
+        return Err(SyncError::Config(format!(
+            "BOM line {line_no} ({first_des}) field '{field}' ('{}') has {char_len} characters, exceeding the maximum of {MAX} ({limit_name})",
+            preview_text(trimmed)
+        )));
+    }
+    Text::new(trimmed).ok_or_else(|| {
+        SyncError::Config(format!(
+            "BOM line {line_no} ({first_des}) field '{field}' exceeds the maximum of {MAX} characters ({limit_name})"
+        ))
+    })
+}
+
+fn optional_bounded_label(
+    raw: Option<&str>,
+    field: &str,
+    line_no: usize,
+    first_des: &str,
+) -> Result<Option<Text<MAX_LABEL>>, SyncError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    require_bounded_text::<MAX_LABEL>(trimmed, field, "MAX_LABEL", line_no, first_des).map(Some)
+}
+
+struct BomWithProvenance {
+    report: sparksmith_core::completeness::BomReport,
+    purchasing_keys: Vec<String>,
+    origins: Vec<Option<sparksmith_core::library::Origin>>,
+}
+
+fn collect_bom_with_provenance(project: &Project) -> Result<BomWithProvenance, SyncError> {
+    let report = sparksmith_core::completeness::bom(project)
+        .map_err(|e| SyncError::Config(format!("could not build project BOM: {e}")))?;
+    let mut purchasing_keys = Vec::with_capacity(report.lines.len());
+    let mut origins = Vec::with_capacity(report.lines.len());
+    for line in &report.lines {
+        purchasing_keys.push(line.purchasing_key(project));
+        let origin = if line.part.is_some() {
+            line.part_origin(project)
+        } else {
+            line.component_origin(project)
+        };
+        origins.push(origin);
+    }
+    Ok(BomWithProvenance {
+        report,
+        purchasing_keys,
+        origins,
+    })
+}
+
+fn convert_contract_bom_report<F>(
+    report: &sparksmith_core::completeness::BomReport,
+    purchasing_keys: &[String],
+    origins: &[Option<sparksmith_core::library::Origin>],
+    resolve_entry: F,
+) -> Result<Bom, SyncError>
+where
+    F: Fn(&sparksmith_core::library::Origin) -> Option<EntryRef>,
+{
+    if report.lines.len() > MAX_BOM_LINES {
+        return Err(SyncError::Config(format!(
+            "project BOM has {} lines, exceeding the maximum of {MAX_BOM_LINES} (MAX_BOM_LINES)",
+            report.lines.len()
+        )));
+    }
+    let total_designators: usize = report
+        .lines
+        .iter()
+        .try_fold(0usize, |acc, line| acc.checked_add(line.designators.len()))
+        .ok_or_else(|| {
+            SyncError::Config(format!(
+                "project BOM designator count exceeds the maximum of {MAX_BOM_DESIGNATORS} (MAX_BOM_DESIGNATORS)"
+            ))
+        })?;
+    if total_designators > MAX_BOM_DESIGNATORS {
+        return Err(SyncError::Config(format!(
+            "project BOM has {total_designators} designators across {} lines, exceeding the maximum of {MAX_BOM_DESIGNATORS} (MAX_BOM_DESIGNATORS)",
+            report.lines.len()
+        )));
+    }
+
+    let mut lines = Vec::with_capacity(report.lines.len());
+    for (line_idx, line) in report.lines.iter().enumerate() {
+        let line_no = line_idx + 1;
+        if line.designators.is_empty() {
+            return Err(SyncError::Config(format!(
+                "BOM line {line_no} has no designators"
+            )));
+        }
+        if usize::try_from(line.quantity).ok() != Some(line.designators.len()) {
+            return Err(SyncError::Config(format!(
+                "BOM line {line_no} quantity ({}) does not match full designator count ({})",
+                line.quantity,
+                line.designators.len()
+            )));
+        }
+        let first_des = line
+            .designators
+            .first()
+            .map(|d| preview_text(d.trim()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("line {line_no}"));
+
+        let mut designators = Vec::with_capacity(line.designators.len());
+        for (des_idx, d) in line.designators.iter().enumerate() {
+            let trimmed = d.trim();
+            if trimmed.is_empty() {
+                return Err(SyncError::Config(format!(
+                    "BOM line {line_no} ({first_des}) designators[{des_idx}] is empty"
+                )));
+            }
+            let char_len = trimmed.chars().count();
+            if char_len > MAX_DESIGNATOR {
+                return Err(SyncError::Config(format!(
+                    "BOM line {line_no} designator '{}' (index {des_idx}) has {char_len} characters, exceeding the maximum of {MAX_DESIGNATOR} (MAX_DESIGNATOR)",
+                    preview_text(trimmed)
+                )));
+            }
+            let text = Text::new(trimmed).ok_or_else(|| {
+                SyncError::Config(format!(
+                    "BOM line {line_no} designators[{des_idx}] exceeds {MAX_DESIGNATOR} characters (MAX_DESIGNATOR)"
+                ))
+            })?;
+            designators.push(text);
+        }
+
+        if line.values.len() > MAX_BOM_VALUES {
+            return Err(SyncError::Config(format!(
+                "BOM line {line_no} ({first_des}) has {} values, exceeding the maximum of {MAX_BOM_VALUES} (MAX_BOM_VALUES)",
+                line.values.len()
+            )));
+        }
+        let mut values = Vec::with_capacity(line.values.len());
+        for (val_idx, v) in line.values.iter().enumerate() {
+            let label_trimmed = v.label.trim();
+            let text_trimmed = v.text.trim();
+            let label_len = label_trimmed.chars().count();
+            if label_len > MAX_LABEL {
+                return Err(SyncError::Config(format!(
+                    "BOM line {line_no} ({first_des}) field 'values[{val_idx}].label' ('{}') has {label_len} characters, exceeding the maximum of {MAX_LABEL} (MAX_LABEL)",
+                    preview_text(label_trimmed)
+                )));
+            }
+            let text_len = text_trimmed.chars().count();
+            if text_len > MAX_LABEL {
+                return Err(SyncError::Config(format!(
+                    "BOM line {line_no} ({first_des}) field 'values[{val_idx}].text' ('{}') has {text_len} characters, exceeding the maximum of {MAX_LABEL} (MAX_LABEL)",
+                    preview_text(text_trimmed)
+                )));
+            }
+            if label_trimmed.is_empty() || text_trimmed.is_empty() {
+                continue;
+            }
+            let label = Text::new(label_trimmed).ok_or_else(|| {
+                SyncError::Config(format!(
+                    "BOM line {line_no} ({first_des}) values[{val_idx}].label exceeds {MAX_LABEL} characters (MAX_LABEL)"
+                ))
+            })?;
+            let text = Text::new(text_trimmed).ok_or_else(|| {
+                SyncError::Config(format!(
+                    "BOM line {line_no} ({first_des}) values[{val_idx}].text exceeds {MAX_LABEL} characters (MAX_LABEL)"
+                ))
+            })?;
+            values.push(BomValue { label, text });
+        }
+
+        let manufacturer = optional_bounded_label(
+            line.manufacturer.as_deref(),
+            "manufacturer",
+            line_no,
+            &first_des,
+        )?;
+        let mpn = optional_bounded_label(line.mpn.as_deref(), "mpn", line_no, &first_des)?;
+        let quantity = u32::try_from(designators.len()).map_err(|_| {
+            SyncError::Config(format!(
+                "BOM line {line_no} ({first_des}) quantity {} exceeds u32 range",
+                designators.len()
+            ))
+        })?;
+
+        let purchasing_key = match purchasing_keys.get(line_idx) {
+            Some(key) => {
+                let trimmed = key.trim();
+                if trimmed.is_empty() {
+                    return Err(SyncError::Config(format!(
+                        "BOM line {line_no} ({first_des}) field 'purchasing_key' must not be empty"
+                    )));
+                }
+                let char_len = trimmed.chars().count();
+                if char_len > MAX_BOM_PURCHASING_KEY {
+                    return Err(SyncError::Config(format!(
+                        "BOM line {line_no} ({first_des}) field 'purchasing_key' has {char_len} characters, exceeding the maximum of {MAX_BOM_PURCHASING_KEY} (MAX_BOM_PURCHASING_KEY)"
+                    )));
+                }
+                if trimmed.chars().any(char::is_control) {
+                    return Err(SyncError::Config(format!(
+                        "BOM line {line_no} ({first_des}) field 'purchasing_key' contains control characters"
+                    )));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        let part = origins
+            .get(line_idx)
+            .and_then(|o| o.as_ref())
+            .and_then(&resolve_entry);
+
         lines.push(BomLine {
             designators,
             quantity,
-            manufacturer: line
-                .manufacturer
-                .as_deref()
-                .and_then(text_bounded::<MAX_LABEL>),
-            mpn: line.mpn.as_deref().and_then(text_bounded::<MAX_LABEL>),
+            manufacturer,
+            mpn,
             values,
-            part: None,
+            part,
+            purchasing_key,
             fitted: line.fitted,
         });
     }
+
     let bom = Bom {
         format: BOM_FORMAT,
         lines,
     };
     bom.check()
         .map_err(|e| SyncError::Config(format!("project BOM failed contract check: {e}")))?;
+    let encoded_bytes = serde_json::to_vec(&bom)
+        .map_err(|e| SyncError::Config(format!("could not encode project BOM: {e}")))?
+        .len() as u64;
+    if encoded_bytes > MAX_BOM_BYTES {
+        return Err(SyncError::Config(format!(
+            "project BOM JSON is {encoded_bytes} bytes, exceeding the maximum of {MAX_BOM_BYTES} bytes (MAX_BOM_BYTES)"
+        )));
+    }
     Ok(bom)
+}
+
+/// Build the `parts-contract` typed [`Bom`] for `project` under its active
+/// assembly variant, failing closed on any contract bound and preserving exact
+/// registry provenance (`part`) plus deterministic `purchasing_key`.
+pub fn build_contract_bom(project: &Project) -> Result<Bom, SyncError> {
+    let collected = collect_bom_with_provenance(project)?;
+    let mut needed_libraries = Vec::new();
+    for origin in collected.origins.iter().flatten() {
+        if !needed_libraries.contains(&origin.library) {
+            needed_libraries.push(origin.library);
+        }
+    }
+    let mirrored_shards = load_mirrored_registry_shards_for(&needed_libraries);
+    convert_contract_bom_report(
+        &collected.report,
+        &collected.purchasing_keys,
+        &collected.origins,
+        |origin| resolve_entry_from_shards(origin, &mirrored_shards),
+    )
+}
+
+/// Build the `parts-contract` typed [`Bom`] for `project`, resolving any
+/// library/registry [`sparksmith_core::library::Origin`] via `resolve_entry` to
+/// populate `BomLine.part` with an exact [`EntryRef`].
+pub fn build_contract_bom_with_registry<F>(
+    project: &Project,
+    resolve_entry: F,
+) -> Result<Bom, SyncError>
+where
+    F: Fn(&sparksmith_core::library::Origin) -> Option<EntryRef>,
+{
+    let collected = collect_bom_with_provenance(project)?;
+    convert_contract_bom_report(
+        &collected.report,
+        &collected.purchasing_keys,
+        &collected.origins,
+        resolve_entry,
+    )
 }
 
 /// Inputs required to construct a [`ProjectUpload`] payload.
@@ -3420,6 +3781,562 @@ mod tests {
             .as_deref()
             .ok_or("expected public_fab_zip_error to be surfaced instead of swallowed")?;
         assert!(!fab_err.trim().is_empty(), "diagnostic should be non-empty");
+        Ok(())
+    }
+
+    fn synthetic_core_bom_line(
+        designators: Vec<String>,
+        values: Vec<sparksmith_core::completeness::BomValue>,
+        manufacturer: Option<String>,
+        mpn: Option<String>,
+    ) -> sparksmith_core::completeness::BomLine {
+        let qty = u32::try_from(designators.len()).unwrap_or(u32::MAX);
+        sparksmith_core::completeness::BomLine {
+            component: sparksmith_core::ids::ComponentRef::new(
+                sparksmith_core::ids::DefinitionId(1),
+                sparksmith_core::ids::Revision::FIRST,
+            ),
+            footprint: None,
+            part: None,
+            manufacturer,
+            mpn,
+            values,
+            designators,
+            instances: Vec::new(),
+            quantity: qty,
+            unresolved: true,
+            state: sparksmith_core::completeness::PurchasingState::NoPart,
+            fitted: true,
+        }
+    }
+
+    #[test]
+    fn bom_bounds_fail_closed_at_max_lines_designators_values_and_text_lengths() -> TestResult {
+        use sparksmith_core::completeness::{BomReport, BomValue as CoreBomValue};
+        use sparksmith_core::ids::DefinitionId;
+
+        let no_registry = |_: &sparksmith_core::library::Origin| None;
+
+        // 1. MAX_BOM_LINES: exact boundary passes, +1 fails closed naming MAX_BOM_LINES.
+        let one_line = synthetic_core_bom_line(vec!["R1".into()], Vec::new(), None, None);
+        let at_lines = BomReport {
+            lines: vec![one_line.clone(); MAX_BOM_LINES],
+            unresolved: MAX_BOM_LINES,
+            variant: None,
+        };
+        let keys_at_lines = vec!["generic:r".to_owned(); MAX_BOM_LINES];
+        let origins_at_lines = vec![None; MAX_BOM_LINES];
+        let bom_ok =
+            convert_contract_bom_report(&at_lines, &keys_at_lines, &origins_at_lines, no_registry)?;
+        assert_eq!(bom_ok.lines.len(), MAX_BOM_LINES);
+
+        let over_lines = BomReport {
+            lines: vec![one_line.clone(); MAX_BOM_LINES + 1],
+            unresolved: MAX_BOM_LINES + 1,
+            variant: None,
+        };
+        let err = convert_contract_bom_report(&over_lines, &[], &[], no_registry)
+            .err()
+            .ok_or("expected > MAX_BOM_LINES to fail closed")?;
+        let msg = err.to_string();
+        assert!(
+            msg.contains("MAX_BOM_LINES")
+                && msg.contains(&(MAX_BOM_LINES + 1).to_string())
+                && msg.contains("lines"),
+            "unexpected MAX_BOM_LINES error: {msg}"
+        );
+
+        // 2. MAX_BOM_DESIGNATORS: exact boundary passes, +1 fails closed (never truncating/recomputing qty).
+        let bulk_line = synthetic_core_bom_line(
+            vec!["R1".into(); MAX_BOM_DESIGNATORS],
+            Vec::new(),
+            None,
+            None,
+        );
+        let at_des = BomReport {
+            lines: vec![bulk_line.clone()],
+            unresolved: 1,
+            variant: None,
+        };
+        let bom_des_ok = convert_contract_bom_report(
+            &at_des,
+            &["generic:bulk".to_owned()],
+            &[None],
+            no_registry,
+        )?;
+        assert_eq!(bom_des_ok.lines[0].quantity as usize, MAX_BOM_DESIGNATORS);
+
+        let over_des = BomReport {
+            lines: vec![bulk_line, one_line],
+            unresolved: 2,
+            variant: None,
+        };
+        let err = convert_contract_bom_report(&over_des, &[], &[], no_registry)
+            .err()
+            .ok_or("expected > MAX_BOM_DESIGNATORS to fail closed")?;
+        let msg = err.to_string();
+        assert!(
+            msg.contains("MAX_BOM_DESIGNATORS")
+                && msg.contains(&(MAX_BOM_DESIGNATORS + 1).to_string())
+                && msg.contains("designators"),
+            "unexpected MAX_BOM_DESIGNATORS error: {msg}"
+        );
+
+        // 3. MAX_BOM_VALUES: exact boundary passes, +1 fails closed.
+        let val = CoreBomValue {
+            field: DefinitionId(1),
+            label: "Resistance".into(),
+            text: "10 kΩ".into(),
+        };
+        let at_vals = BomReport {
+            lines: vec![synthetic_core_bom_line(
+                vec!["R1".into()],
+                vec![val.clone(); MAX_BOM_VALUES],
+                None,
+                None,
+            )],
+            unresolved: 1,
+            variant: None,
+        };
+        let bom_vals_ok =
+            convert_contract_bom_report(&at_vals, &["generic:v".to_owned()], &[None], no_registry)?;
+        assert_eq!(bom_vals_ok.lines[0].values.len(), MAX_BOM_VALUES);
+
+        let over_vals = BomReport {
+            lines: vec![synthetic_core_bom_line(
+                vec!["R1".into()],
+                vec![val; MAX_BOM_VALUES + 1],
+                None,
+                None,
+            )],
+            unresolved: 1,
+            variant: None,
+        };
+        let err = convert_contract_bom_report(&over_vals, &[], &[], no_registry)
+            .err()
+            .ok_or("expected > MAX_BOM_VALUES to fail closed")?;
+        let msg = err.to_string();
+        assert!(
+            msg.contains("MAX_BOM_VALUES")
+                && msg.contains(&(MAX_BOM_VALUES + 1).to_string())
+                && msg.contains("R1"),
+            "unexpected MAX_BOM_VALUES error: {msg}"
+        );
+
+        // 4. MAX_DESIGNATOR: exact boundary passes, +1 fails closed (never silently truncating!).
+        let exact_des = "R".repeat(MAX_DESIGNATOR);
+        let at_des_len = BomReport {
+            lines: vec![synthetic_core_bom_line(
+                vec![exact_des],
+                Vec::new(),
+                None,
+                None,
+            )],
+            unresolved: 1,
+            variant: None,
+        };
+        convert_contract_bom_report(&at_des_len, &["generic:d".to_owned()], &[None], no_registry)?;
+
+        let over_des_len = BomReport {
+            lines: vec![synthetic_core_bom_line(
+                vec!["R".repeat(MAX_DESIGNATOR + 1)],
+                Vec::new(),
+                None,
+                None,
+            )],
+            unresolved: 1,
+            variant: None,
+        };
+        let err = convert_contract_bom_report(&over_des_len, &[], &[], no_registry)
+            .err()
+            .ok_or("expected > MAX_DESIGNATOR to fail closed")?;
+        let msg = err.to_string();
+        assert!(
+            msg.contains("MAX_DESIGNATOR")
+                && msg.contains(&(MAX_DESIGNATOR + 1).to_string())
+                && msg.contains("designator"),
+            "unexpected MAX_DESIGNATOR error: {msg}"
+        );
+
+        // 5. Oversized MPN, manufacturer, and value text/label all fail closed naming MAX_LABEL.
+        let over_mpn = BomReport {
+            lines: vec![synthetic_core_bom_line(
+                vec!["U1".into()],
+                Vec::new(),
+                Some("Acme".into()),
+                Some("M".repeat(MAX_LABEL + 1)),
+            )],
+            unresolved: 1,
+            variant: None,
+        };
+        let msg = convert_contract_bom_report(&over_mpn, &[], &[], no_registry)
+            .err()
+            .ok_or("expected oversized mpn to fail closed")?
+            .to_string();
+        assert!(
+            msg.contains("MAX_LABEL") && msg.contains("mpn") && msg.contains("U1"),
+            "unexpected mpn error: {msg}"
+        );
+
+        let over_mfr = BomReport {
+            lines: vec![synthetic_core_bom_line(
+                vec!["U2".into()],
+                Vec::new(),
+                Some("A".repeat(MAX_LABEL + 1)),
+                None,
+            )],
+            unresolved: 1,
+            variant: None,
+        };
+        let msg = convert_contract_bom_report(&over_mfr, &[], &[], no_registry)
+            .err()
+            .ok_or("expected oversized manufacturer to fail closed")?
+            .to_string();
+        assert!(
+            msg.contains("MAX_LABEL") && msg.contains("manufacturer") && msg.contains("U2"),
+            "unexpected manufacturer error: {msg}"
+        );
+
+        let over_val_text = BomReport {
+            lines: vec![synthetic_core_bom_line(
+                vec!["C1".into()],
+                vec![CoreBomValue {
+                    field: DefinitionId(2),
+                    label: "Capacitance".into(),
+                    text: "X".repeat(MAX_LABEL + 1),
+                }],
+                None,
+                None,
+            )],
+            unresolved: 1,
+            variant: None,
+        };
+        let msg = convert_contract_bom_report(&over_val_text, &[], &[], no_registry)
+            .err()
+            .ok_or("expected oversized value text to fail closed")?
+            .to_string();
+        assert!(
+            msg.contains("MAX_LABEL") && msg.contains("values[0].text") && msg.contains("C1"),
+            "unexpected value text error: {msg}"
+        );
+
+        // 6. Empty designator or mismatched quantity must fail closed instead of dropping/recomputing.
+        let empty_des = BomReport {
+            lines: vec![synthetic_core_bom_line(
+                vec!["R1".into(), "   ".into()],
+                Vec::new(),
+                None,
+                None,
+            )],
+            unresolved: 1,
+            variant: None,
+        };
+        assert!(convert_contract_bom_report(&empty_des, &[], &[], no_registry).is_err());
+
+        let mut mismatch_line =
+            synthetic_core_bom_line(vec!["R1".into(), "R2".into()], Vec::new(), None, None);
+        mismatch_line.quantity = 1;
+        let mismatch = BomReport {
+            lines: vec![mismatch_line],
+            unresolved: 1,
+            variant: None,
+        };
+        assert!(convert_contract_bom_report(&mismatch, &[], &[], no_registry).is_err());
+        Ok(())
+    }
+
+    struct TestInstanceSpec<'a> {
+        id: sparksmith_core::ids::Id,
+        designator: &'a str,
+        component: sparksmith_core::ids::ComponentRef,
+        representation: sparksmith_core::ids::DefinitionId,
+        physical: Option<sparksmith_core::model::PhysicalChoice>,
+        part: Option<sparksmith_core::ids::PartRef>,
+        properties: sparksmith_core::fields::InstanceFields,
+        population: sparksmith_core::model::Population,
+    }
+
+    fn make_test_instance(spec: TestInstanceSpec<'_>) -> sparksmith_core::model::ComponentInstance {
+        sparksmith_core::model::ComponentInstance {
+            ties: BTreeMap::new(),
+            id: spec.id,
+            component: spec.component,
+            designator: spec.designator.into(),
+            properties: spec.properties,
+            representation: spec.representation,
+            physical: spec.physical,
+            unused_units: std::collections::BTreeSet::new(),
+            no_connect: std::collections::BTreeSet::new(),
+            functions: BTreeMap::new(),
+            part: spec.part,
+            pin_config: BTreeMap::new(),
+            marking: sparksmith_core::library::marking::InstanceMarking::default(),
+            text_placements: BTreeMap::new(),
+            board_only: false,
+            population: spec.population,
+            bom_excluded: false,
+            placement_excluded: false,
+            companion_of: None,
+            alternates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_contract_bom_preserves_registry_part_provenance_and_rejects_hash_mismatch()
+    -> TestResult {
+        use sparksmith_core::catalog::synthetic;
+        use sparksmith_core::ids::{
+            ComponentRef, DefinitionKind, DefinitionRef, PartRef, Revision, SourceLineageId,
+        };
+        use sparksmith_core::library::bundle::{Direction, Origin, OriginRecord};
+        use sparksmith_core::model::{NewBoard, PhysicalChoice, Population};
+        use sparksmith_hub_contract::vectors;
+
+        // Decode the committed registry shard fixture so we test exact verified shard lookup too.
+        let shard: sparksmith_io::registry_mirror::Shard = serde_json::from_slice(vectors::SHARD)?;
+        let part_rev = shard
+            .catalog
+            .revisions
+            .iter()
+            .find(|r| r.kind == DefinitionKind::Part)
+            .ok_or("shard missing part revision")?;
+        let part_entry = shard
+            .entries
+            .iter()
+            .find(|e| e.lineage == part_rev.lineage)
+            .ok_or("shard missing part entry")?;
+
+        let mut project = synthetic::project_with_parts(2, &NewBoard::fixture())?;
+        let part = project
+            .library
+            .parts
+            .first()
+            .ok_or("missing synthetic part")?
+            .clone();
+        let comp = project
+            .library
+            .component(part.definition.component)
+            .ok_or("missing component")?
+            .clone();
+        let binding = project
+            .library
+            .binding(part.definition.binding)
+            .ok_or("missing binding")?
+            .clone();
+
+        let verified_origin = Origin {
+            library: shard.catalog.library,
+            lineage: part_rev.lineage,
+            revision: part_rev.revision,
+            content_hash: part_rev.content_hash,
+        };
+        project.library.origins.push(OriginRecord {
+            local: DefinitionRef {
+                kind: DefinitionKind::Part,
+                id: part.id,
+                revision: part.revision,
+            },
+            origin: verified_origin,
+            direction: Direction::Imported,
+        });
+
+        let r1_id = project.allocate()?;
+        project.instances.push(make_test_instance(TestInstanceSpec {
+            id: r1_id,
+            designator: "R1",
+            component: ComponentRef::new(comp.id, comp.revision),
+            representation: comp.definition.representations[0].id,
+            physical: Some(PhysicalChoice {
+                binding: part.definition.binding.id,
+                footprint: binding.definition.footprints[0].id,
+            }),
+            part: Some(PartRef::new(part.id, part.revision)),
+            properties: BTreeMap::new(),
+            population: Population::Populated,
+        }));
+
+        // 1. Exact registry resolver preserves EntryRef + structured purchasing_key.
+        let expected_ref = EntryRef {
+            id: EntryId::parse("maker/ex-r0603").ok_or("entry id")?,
+            version: EntryVersion::parse("1.2.3").ok_or("version")?,
+        };
+        let bom_exact = build_contract_bom_with_registry(&project, |o| {
+            (*o == verified_origin).then(|| expected_ref.clone())
+        })?;
+        assert_eq!(bom_exact.lines.len(), 1);
+        assert_eq!(bom_exact.lines[0].part, Some(expected_ref));
+        assert!(
+            bom_exact.lines[0]
+                .purchasing_key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("part:origin:")),
+            "expected origin purchasing_key, got: {:?}",
+            bom_exact.lines[0].purchasing_key
+        );
+
+        // 2. Verified Shard lookup resolves exact EntryId + revision and refuses tampered content_hash.
+        let shard_ref = resolve_entry_from_shards(&verified_origin, std::slice::from_ref(&shard))
+            .ok_or("expected verified shard lookup to succeed")?;
+        assert_eq!(shard_ref.id.to_string(), part_entry.id);
+        assert_eq!(shard_ref.version.major, part_rev.revision.0);
+
+        let tampered_origin = Origin {
+            library: shard.catalog.library,
+            lineage: SourceLineageId(part_rev.lineage.0),
+            revision: Revision(part_rev.revision.0),
+            content_hash: ContentHash([0xff; 32]),
+        };
+        assert_eq!(
+            resolve_entry_from_shards(&tampered_origin, &[shard]),
+            None,
+            "mismatched content hash must never resolve to a registry EntryRef"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn build_contract_bom_keeps_distinct_purchasing_keys_for_equal_display_text_different_footprints()
+    -> TestResult {
+        use sparksmith_core::catalog::synthetic;
+        use sparksmith_core::fields::{FieldOverride, FieldValue};
+        use sparksmith_core::ids::ComponentRef;
+        use sparksmith_core::model::{NewBoard, PhysicalChoice, Population};
+
+        let mut project = synthetic::project_with_parts(6, &NewBoard::fixture())?;
+        let comp_0603 = project
+            .library
+            .components
+            .iter()
+            .find(|c| c.meta.name.starts_with("EX-R0603"))
+            .ok_or("missing EX-R0603 component")?
+            .clone();
+        let comp_0402 = project
+            .library
+            .components
+            .iter()
+            .find(|c| c.meta.name.starts_with("EX-R0402"))
+            .ok_or("missing EX-R0402 component")?
+            .clone();
+        let bind_ref_0603 = comp_0603.definition.implementations[0];
+        let bind_ref_0402 = comp_0402.definition.implementations[0];
+        let bind_0603 = project
+            .library
+            .binding(bind_ref_0603)
+            .ok_or("bind 0603")?
+            .clone();
+        let bind_0402 = project
+            .library
+            .binding(bind_ref_0402)
+            .ok_or("bind 0402")?
+            .clone();
+
+        let res_field = comp_0603
+            .definition
+            .fields
+            .first()
+            .ok_or("resistance field")?
+            .field
+            .id;
+        let ten_k = FieldValue::Quantity {
+            si: sparksmith_core::quantity::Decimal::from_f64(10_000.0)?,
+            display_unit: None,
+        };
+        let mut props = BTreeMap::new();
+        props.insert(res_field, FieldOverride::Assigned(ten_k));
+        if let Some(tol_field) = comp_0603.definition.fields.get(1) {
+            let one_pct = sparksmith_core::quantity::Decimal::from_f64(0.01)?;
+            props.insert(
+                tol_field.field.id,
+                FieldOverride::Assigned(FieldValue::Tolerance {
+                    minus: one_pct,
+                    plus: one_pct,
+                }),
+            );
+        }
+
+        let r1 = project.allocate()?;
+        let r2 = project.allocate()?;
+        let r3 = project.allocate()?;
+        project.instances.push(make_test_instance(TestInstanceSpec {
+            id: r1,
+            designator: "R1",
+            component: ComponentRef::new(comp_0603.id, comp_0603.revision),
+            representation: comp_0603.definition.representations[0].id,
+            physical: Some(PhysicalChoice {
+                binding: bind_ref_0603.id,
+                footprint: bind_0603.definition.footprints[0].id,
+            }),
+            part: None,
+            properties: props.clone(),
+            population: Population::Populated,
+        }));
+        project.instances.push(make_test_instance(TestInstanceSpec {
+            id: r2,
+            designator: "R2",
+            component: ComponentRef::new(comp_0402.id, comp_0402.revision),
+            representation: comp_0402.definition.representations[0].id,
+            physical: Some(PhysicalChoice {
+                binding: bind_ref_0402.id,
+                footprint: bind_0402.definition.footprints[0].id,
+            }),
+            part: None,
+            properties: props.clone(),
+            population: Population::Populated,
+        }));
+        project.instances.push(make_test_instance(TestInstanceSpec {
+            id: r3,
+            designator: "R3",
+            component: ComponentRef::new(comp_0603.id, comp_0603.revision),
+            representation: comp_0603.definition.representations[0].id,
+            physical: Some(PhysicalChoice {
+                binding: bind_ref_0603.id,
+                footprint: bind_0603.definition.footprints[0].id,
+            }),
+            part: None,
+            properties: props,
+            population: Population::NotPopulated,
+        }));
+
+        let bom = build_contract_bom(&project)?;
+        assert_eq!(bom.lines.len(), 3);
+        let l1 = bom
+            .lines
+            .iter()
+            .find(|l| l.designators.len() == 1 && l.designators[0].as_str() == "R1")
+            .ok_or("R1 line")?;
+        let l2 = bom
+            .lines
+            .iter()
+            .find(|l| l.designators.len() == 1 && l.designators[0].as_str() == "R2")
+            .ok_or("R2 line")?;
+        let l3 = bom
+            .lines
+            .iter()
+            .find(|l| l.designators.len() == 1 && l.designators[0].as_str() == "R3")
+            .ok_or("R3 line")?;
+
+        // Local unlinked parts never fabricate a registry EntryRef.
+        assert_eq!(l1.part, None);
+        assert_eq!(l2.part, None);
+        assert_eq!(l3.part, None);
+        // R1 and R2 have 100% identical displayed values ("10 kΩ", "±1%") and no MPN.
+        assert_eq!(l1.values, l2.values);
+        assert_eq!(l1.values[0].text.as_str(), "10 kΩ");
+        assert_eq!(l1.mpn, None);
+        assert_eq!(l2.mpn, None);
+        // Structured purchasing_keys keep 0603, 0402, and DNP cleanly separate!
+        let k1 = l1.purchasing_key.as_deref().ok_or("R1 purchasing_key")?;
+        let k2 = l2.purchasing_key.as_deref().ok_or("R2 purchasing_key")?;
+        let k3 = l3.purchasing_key.as_deref().ok_or("R3 purchasing_key")?;
+        assert_ne!(
+            k1, k2,
+            "0603 and 0402 10 kΩ lines must have distinct purchasing_keys"
+        );
+        assert_ne!(
+            k1, k3,
+            "fitted and DNP lines must have distinct purchasing_keys"
+        );
+        assert!(l1.fitted && l2.fitted && !l3.fitted);
         Ok(())
     }
 }

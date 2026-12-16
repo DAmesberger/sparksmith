@@ -59,6 +59,28 @@ pub fn parse_version(text: &str) -> Option<semver::Version> {
     semver::Version::parse(text.strip_prefix('v').unwrap_or(text)).ok()
 }
 
+/// Canonical pre-release derivation shared by desktop and website clients:
+/// a release is a pre-release whenever GitHub's `prerelease` flag is `true` OR
+/// the parsed semver version carries a pre-release suffix (even when the flag
+/// is missing or `false`).
+pub fn is_prerelease(version: &semver::Version, github_flag: Option<bool>) -> bool {
+    github_flag.unwrap_or(false) || !version.pre.is_empty()
+}
+
+/// Expected canonical release asset filename for `(tag, os, arch, use_kind)`,
+/// returning `None` when `tag` is not a valid semver version or `(os, arch)`
+/// has no supported package.
+pub fn expected_asset_for_tag(
+    tag: &str,
+    os: &str,
+    arch: &str,
+    use_kind: crate::install::AssetUse,
+) -> Option<String> {
+    let version = parse_version(tag)?.to_string();
+    let platform = crate::install::Platform::from_os_arch(os, arch)?;
+    Some(platform.asset_name_for(&version, use_kind))
+}
+
 /// Parse an ISO-8601 publication timestamp (such as GitHub's `published_at`,
 /// e.g. `"2026-12-13T18:42:10Z"`) into a clean `YYYY-MM-DD` date string.
 pub fn parse_published_date(raw: &str) -> Option<String> {
@@ -152,7 +174,7 @@ fn release(v: &Value) -> Option<Release> {
         .and_then(Value::as_str)
         .and_then(parse_published_date);
     Some(Release {
-        prerelease: flag("prerelease") || !version.pre.is_empty(),
+        prerelease: is_prerelease(&version, v.get("prerelease").and_then(Value::as_bool)),
         tag,
         version,
         name,
@@ -346,6 +368,213 @@ mod tests {
         assert_eq!(releases[0].published_at.as_deref(), Some("2026-12-13"));
         assert_eq!(releases[1].published_at, None);
         assert_eq!(releases[2].published_at, None);
+        Ok(())
+    }
+
+    #[test]
+    fn release_assets_fixture_matches_packaging_and_prerelease_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::install::{AssetUse, Platform};
+        use crate::verify::{SUMS, SUMS_SIG};
+        use serde::Deserialize;
+
+        #[derive(Deserialize)]
+        struct PlatformTemplate {
+            os: String,
+            arch: String,
+            install_template: String,
+            update_template: String,
+            top_folder_template: String,
+        }
+
+        #[derive(Deserialize)]
+        struct AssetCase {
+            tag: String,
+            version: String,
+            os: String,
+            arch: String,
+            #[serde(rename = "use")]
+            use_kind: String,
+            expected_filename: String,
+            top_folder: String,
+        }
+
+        #[derive(Deserialize)]
+        struct UnsupportedPlatformCase {
+            tag: String,
+            os: String,
+            arch: String,
+            #[serde(rename = "use")]
+            use_kind: String,
+        }
+
+        #[derive(Deserialize)]
+        struct MismatchedAssetCase {
+            tag: String,
+            os: String,
+            arch: String,
+            #[serde(rename = "use")]
+            use_kind: String,
+            candidate_filename: String,
+        }
+
+        #[derive(Deserialize)]
+        struct PrereleaseCase {
+            tag: String,
+            github_prerelease: Option<bool>,
+            valid_version: Option<String>,
+            expected_prerelease: Option<bool>,
+        }
+
+        #[derive(Deserialize)]
+        struct ReleaseAssetsFixture {
+            format: u32,
+            product_short_name: String,
+            tag_prefix: String,
+            checksums_asset: String,
+            checksums_signature_asset: String,
+            platforms: Vec<PlatformTemplate>,
+            asset_cases: Vec<AssetCase>,
+            unsupported_platform_cases: Vec<UnsupportedPlatformCase>,
+            mismatched_asset_cases: Vec<MismatchedAssetCase>,
+            prerelease_cases: Vec<PrereleaseCase>,
+        }
+
+        let parse_use = |s: &str| -> Result<AssetUse, String> {
+            match s {
+                "install" => Ok(AssetUse::Install),
+                "update" => Ok(AssetUse::Update),
+                other => Err(format!("unknown asset use '{other}'")),
+            }
+        };
+
+        let fixture: ReleaseAssetsFixture =
+            serde_json::from_str(include_str!("../../../packaging/release-assets.json"))?;
+        assert_eq!(fixture.format, 1);
+        assert_eq!(
+            fixture.product_short_name,
+            sparksmith_core::product::SHORT_NAME
+        );
+        assert_eq!(fixture.tag_prefix, "v");
+        assert_eq!(fixture.checksums_asset, SUMS);
+        assert_eq!(fixture.checksums_signature_asset, SUMS_SIG);
+        assert_eq!(fixture.platforms.len(), 3);
+
+        // 1. Verify platform templates match Platform::installer_asset_name / asset_name / top_folder.
+        let sample_ver = "1.2.3-rc.4";
+        for tpl in &fixture.platforms {
+            let platform = Platform::from_os_arch(&tpl.os, &tpl.arch)
+                .ok_or_else(|| format!("unsupported platform {}/{}", tpl.os, tpl.arch))?;
+            assert_eq!(
+                tpl.install_template.replace("{version}", sample_ver),
+                platform.installer_asset_name(sample_ver)
+            );
+            assert_eq!(
+                tpl.update_template.replace("{version}", sample_ver),
+                platform.asset_name(sample_ver)
+            );
+            assert_eq!(
+                tpl.top_folder_template.replace("{version}", sample_ver),
+                platform.top_folder(sample_ver)
+            );
+        }
+
+        // 2. Verify concrete asset mapping cases (Linux .tar.xz, Windows .zip, macOS .dmg & .app.zip).
+        for case in &fixture.asset_cases {
+            let parsed = parse_version(&case.tag)
+                .ok_or_else(|| format!("tag {} did not parse", case.tag))?;
+            assert_eq!(parsed.to_string(), case.version);
+            let use_kind = parse_use(&case.use_kind)?;
+            let platform = Platform::from_os_arch(&case.os, &case.arch)
+                .ok_or_else(|| format!("platform {}/{} missing", case.os, case.arch))?;
+            assert_eq!(
+                expected_asset_for_tag(&case.tag, &case.os, &case.arch, use_kind).as_deref(),
+                Some(case.expected_filename.as_str())
+            );
+            assert!(platform.matches_asset(&case.version, use_kind, &case.expected_filename));
+            assert_eq!(platform.top_folder(&case.version), case.top_folder);
+        }
+
+        // 3. Verify uncertain bitness / unsupported platforms never match a package.
+        for case in &fixture.unsupported_platform_cases {
+            let use_kind = parse_use(&case.use_kind)?;
+            assert_eq!(
+                Platform::from_os_arch(&case.os, &case.arch),
+                None,
+                "unsupported platform {}/{} must not resolve",
+                case.os,
+                case.arch
+            );
+            assert_eq!(
+                expected_asset_for_tag(&case.tag, &case.os, &case.arch, use_kind),
+                None
+            );
+        }
+
+        // 4. Verify mismatched versions and install/update swaps never match.
+        for case in &fixture.mismatched_asset_cases {
+            let version = parse_version(&case.tag)
+                .ok_or_else(|| format!("tag {} did not parse", case.tag))?
+                .to_string();
+            let use_kind = parse_use(&case.use_kind)?;
+            let platform = Platform::from_os_arch(&case.os, &case.arch)
+                .ok_or_else(|| format!("platform {}/{} missing", case.os, case.arch))?;
+            assert!(
+                !platform.matches_asset(&version, use_kind, &case.candidate_filename),
+                "candidate {} must NOT match tag {} ({}/{}/{})",
+                case.candidate_filename,
+                case.tag,
+                case.os,
+                case.arch,
+                case.use_kind
+            );
+        }
+
+        // 5. Verify prerelease derivation both via `is_prerelease` and end-to-end `parse_list`
+        //    (including missing/null `prerelease` JSON field!).
+        for case in &fixture.prerelease_cases {
+            let parsed = parse_version(&case.tag);
+            assert_eq!(
+                parsed.as_ref().map(ToString::to_string),
+                case.valid_version,
+                "version parse mismatch for tag {}",
+                case.tag
+            );
+            let mut obj = json!({
+                "tag_name": case.tag,
+                "name": "",
+                "draft": false,
+                "body": "Notes",
+                "html_url": format!("{}/tag/{}", crate::RELEASES_PAGE, case.tag),
+                "assets": []
+            });
+            if let Some(flag) = case.github_prerelease {
+                obj["prerelease"] = json!(flag);
+            }
+            let body = serde_json::to_vec(&json!([obj]))?;
+            let list = parse_list(&body)?;
+            match (parsed, case.expected_prerelease) {
+                (Some(ver), Some(expected)) => {
+                    assert_eq!(
+                        is_prerelease(&ver, case.github_prerelease),
+                        expected,
+                        "is_prerelease mismatch for tag {} flag {:?}",
+                        case.tag,
+                        case.github_prerelease
+                    );
+                    assert_eq!(list.len(), 1);
+                    assert_eq!(list[0].prerelease, expected);
+                }
+                (None, None) => {
+                    assert!(
+                        list.is_empty(),
+                        "non-semver tag {} must be ignored",
+                        case.tag
+                    );
+                }
+                other => return Err(format!("inconsistent fixture case: {other:?}").into()),
+            }
+        }
         Ok(())
     }
 }

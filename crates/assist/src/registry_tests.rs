@@ -784,6 +784,7 @@ fn publishing_vectors(
                 id: id.clone(),
                 version,
             }),
+            purchasing_key: None,
             fitted: true,
         }],
     };
