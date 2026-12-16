@@ -1170,6 +1170,13 @@ impl Engine {
         &self.check_settings
     }
 
+    /// Update the preserved multi-board container metadata carried by the
+    /// open project (e.g. when modifying an embedded `assemblies/*.json` spec
+    /// outside single-board undo history).
+    pub fn set_container_state(&mut self, state: Option<model::ContainerState>) {
+        Arc::make_mut(&mut self.document.project).set_container_state(state);
+    }
+
     /// What a check report of this engine is computed from: the document
     /// state, the host's check settings and its context. A view that caches
     /// findings

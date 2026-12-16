@@ -1057,6 +1057,12 @@ impl Project {
         self.container.0.as_deref()
     }
 
+    /// Replace the preserved multi-board / non-default container metadata
+    /// carried on this project (e.g. after updating an embedded assembly spec).
+    pub fn set_container_state(&mut self, state: Option<ContainerState>) {
+        self.container = Unsaved(state.map(Arc::new));
+    }
+
     /// Clear any active transient cooperative ID lease, returning to
     /// sequential local allocation.
     pub fn clear_id_lease(&mut self) {

@@ -8110,6 +8110,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "solidcraft-control",
+ "sparksmith-assembly",
  "sparksmith-core",
  "sparksmith-fabcheck",
  "sparksmith-firmware",

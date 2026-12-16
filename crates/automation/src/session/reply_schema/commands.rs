@@ -374,6 +374,11 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
             );
             r
         }
+        AssemblyPorts => cx.typed::<super::super::assembly_multi::AssemblyPortsReply>(),
+        AssemblyCheck => cx.typed::<super::super::assembly_multi::AssemblyCheckReply>(),
+        AssemblyMate => cx.typed::<super::super::assembly_multi::AssemblyMateReply>(),
+        AssemblyConnect => cx.typed::<super::super::assembly_multi::AssemblyConnectReply>(),
+        AssemblyBridgeNet => cx.typed::<super::super::assembly_multi::AssemblyBridgeNetReply>(),
         KicadRead => cx.typed::<super::super::kicad::ReadReply>(),
         MatchGenerators => cx.typed::<super::super::kicad::MatchReply>(),
         KicadCompare => cx.typed::<super::super::kicad::CompareReply>(),

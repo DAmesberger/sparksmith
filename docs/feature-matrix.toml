@@ -4,14 +4,14 @@
 
 [meta]
 schema_version = 1
-walked_ui_commands = 213
+walked_ui_commands = 226
 walked_panels = 16
 walked_core_operations = 15
 walked_core_queries = 53
-walked_automation_verbs = 99
-walked_generators = 26
+walked_automation_verbs = 108
+walked_generators = 27
 walked_finding_domains = 40
-walked_guides = 46
+walked_guides = 51
 walked_media_shots = 17
 
 # Home start screen architecture & contract: `docs/start-screen.md`.
@@ -911,7 +911,7 @@ youtube_chapter = "ch7-manufacturing-variants"
 
 [[feature]]
 id = "solidcraft-3d-export-and-assembly"
-title = "Native Parametric SolidCraft 3D Export & Linked Assemblies"
+title = "Native SolidCraft 3D Export, Linked Enclosures & Multi-PCB Assemblies"
 workspace = "pcb-3d"
 unique_differentiator = true
 commands = [
@@ -996,7 +996,7 @@ youtube_chapter = "ch8-hub-coop-ai"
 
 [[feature]]
 id = "ai-assistant-and-mcp"
-title = "Optional Local/BYOK/EU-Sovereign AI Assistant & Live MCP"
+title = "Optional Local/BYOK/EU-Sovereign AI Assistant, 7-Verb Live MCP & QuickJS Script"
 workspace = "global"
 unique_differentiator = true
 commands = [
