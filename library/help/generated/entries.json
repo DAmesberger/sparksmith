@@ -1,5 +1,47 @@
 [
   {
+    "id": "entry/assembly.bridge_net",
+    "title": "Bridge cross-board nets",
+    "summary": "Create or update an explicit cross-board NetBridge joining differently named nets across an assembly.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "entry",
+      "module": "model3d",
+      "class": "ask",
+      "entry_kind": "action",
+      "schema_digest": "b61c38c28f9f9b35",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/assembly.check",
+    "title": "Check multi-board assembly",
+    "summary": "Solve assembly mates with SolidCraft, build the cross-board net graph, and run 3D collision and ERC checks.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "entry",
+      "module": "model3d",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "e19823faa98bc46a",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/assembly.connect",
+    "title": "Connect two assembly ports",
+    "summary": "Add or update a DirectMate, FlexInterconnect (FFC), or CableHarness connection between compatible mating ports.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "entry",
+      "module": "model3d",
+      "class": "ask",
+      "entry_kind": "action",
+      "schema_digest": "64b477824d77acc6",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/assembly.follow",
     "title": "Follow assembly geometry",
     "summary": "Make the board follow a linked design face or length parameter.",
@@ -10,6 +52,34 @@
       "class": "ask",
       "entry_kind": "action",
       "schema_digest": "c364678f53e017ae",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/assembly.mate",
+    "title": "Mate two assembly ports",
+    "summary": "Add or update a PortRef-anchored mechanical mate between two compatible assembly ports and verify DOF.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "entry",
+      "module": "model3d",
+      "class": "ask",
+      "entry_kind": "action",
+      "schema_digest": "e38020c917a79b1e",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/assembly.ports",
+    "title": "List assembly mating ports",
+    "summary": "List all placed mating ports and compatible port pairs across the multi-board assembly.",
+    "since": "0.2.0-beta.2",
+    "facts": {
+      "kind": "entry",
+      "module": "model3d",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "206beefc1f8d3239",
       "examples": []
     }
   },

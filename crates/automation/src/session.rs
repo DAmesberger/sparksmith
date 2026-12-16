@@ -588,6 +588,21 @@ pub enum Request {
     /// Assembly link: link, update or relink, as previewed.
     #[serde(rename = "assembly.update")]
     AssemblyUpdate(sparksmith_core::interface::assembly_link::UpdateParams),
+    /// Multi-board assembly: list all placed mating ports and compatible port pairs.
+    #[serde(rename = "assembly.ports")]
+    AssemblyPorts(assembly_multi::AssemblyPortsParams),
+    /// Multi-board assembly: solve mates, build cross-board net graph, and run 3D collision & ERC checks.
+    #[serde(rename = "assembly.check")]
+    AssemblyCheck(assembly_multi::AssemblyCheckParams),
+    /// Multi-board assembly: add or update a PortRef-anchored mechanical mate and verify DOF.
+    #[serde(rename = "assembly.mate")]
+    AssemblyMate(assembly_multi::AssemblyMateParams),
+    /// Multi-board assembly: add or update a DirectMate, FlexInterconnect, or CableHarness connection.
+    #[serde(rename = "assembly.connect")]
+    AssemblyConnect(assembly_multi::AssemblyConnectParams),
+    /// Multi-board assembly: create or update an explicit cross-board NetBridge.
+    #[serde(rename = "assembly.bridge_net")]
+    AssemblyBridgeNet(assembly_multi::AssemblyBridgeNetParams),
     /// Read a KiCad project the host attached, once, into tables and a handle.
     #[serde(rename = "kicad.read")]
     KicadRead(kicad::ReadParams),
@@ -815,6 +830,11 @@ declare_requests! {
     AssemblyFollow "assembly.follow" Ask "Follow assembly geometry" [in model3d, returns(none)],
     AssemblyPreview "assembly.preview" Read "Preview a linked design update" [in model3d],
     AssemblyUpdate "assembly.update" Ask "Update from the linked design" [in model3d, returns(none, assembly_link_added)],
+    AssemblyPorts "assembly.ports" Read "List assembly mating ports" [in model3d, since(1, 2), link, needs(Solidcraft)],
+    AssemblyCheck "assembly.check" Read "Check multi-board assembly" [in model3d, since(1, 2), link, needs(Solidcraft)],
+    AssemblyMate "assembly.mate" Ask "Mate two assembly ports" [in model3d, since(1, 2), needs(Solidcraft)],
+    AssemblyConnect "assembly.connect" Ask "Connect two assembly ports" [in model3d, since(1, 2), needs(Solidcraft)],
+    AssemblyBridgeNet "assembly.bridge_net" Ask "Bridge cross-board nets" [in model3d, since(1, 2), needs(Solidcraft)],
     KicadRead "kicad.read" Read "Read an attached KiCad project" [in kicad, long, link, effect(World)],
     MatchGenerators "library.match_generators" Read "Match a package to generator presets" [in generators, link],
     CompareLands "library.compare_lands" Read "Compare lands with land-pattern values" [in library],
@@ -1306,6 +1326,31 @@ impl Request {
                 AssemblyUpdate,
                 "Link the linked design, or update or relink the board from it as previewed.",
                 "Read the SolidCraft assembly at path whose component links design (interface.publish's path). None linked: link it. Else apply it at expect_hash, relinking if path moved; one undo step.",
+            ),
+            entry!(
+                AssemblyPorts,
+                "List all placed mating ports and compatible port pairs across the multi-board assembly.",
+                "Resolve every placed component MatingPort, board mounting hole, and linked mechanical port across the open multi-board project (or an optional named assembly), returning each port's board, refdes, port_id, kind, pin_count, pitch_nm, gender, 3D frame, and compatible port pairs across distinct bodies.",
+            ),
+            entry!(
+                AssemblyCheck,
+                "Solve assembly mates with SolidCraft, build the cross-board net graph, and run 3D collision and ERC checks.",
+                "Solve the multi-board AssemblySpec through SolidCraftAssemblySolver, build CrossBoardNetGraph (including intra-board Net Ties and cross-board NetBridges), run 3D interconnect and port-keepout collision ERC, and return per-board dof, conflicts, diagnostics, nets, net_bridges, errors and warnings.",
+            ),
+            entry!(
+                AssemblyMate,
+                "Add or update a PortRef-anchored mechanical mate between two compatible assembly ports and verify DOF.",
+                "Validate semantic port compatibility and add or update a PortRef-anchored AssemblyMate (rigid, coaxial, planar_flush, or slider) with optional offset_nm and rotation_mdeg on the open multi-board project or an explicit .sparksmith / .sparksmith-asm.json path, returning solve DOF and conflict diagnostics.",
+            ),
+            entry!(
+                AssemblyConnect,
+                "Add or update a DirectMate, FlexInterconnect (FFC), or CableHarness connection between compatible mating ports.",
+                "Validate port compatibility and add or update a direct_mate, flex_interconnect (FFC/FPC ribbon), or cable_harness connection between two ports on the open multi-board project or an explicit path, returning compatibility details and updated cross-board net counts.",
+            ),
+            entry!(
+                AssemblyBridgeNet,
+                "Create or update an explicit cross-board NetBridge joining differently named nets across an assembly.",
+                "Record an intentional cross-board NetBridge (signal_alias, star_ground, kelvin_sense, shield_bond, or supply_join) joining board_a:net_a and board_b:net_b across a connection on the open multi-board project or an explicit path, and report remaining net-name mismatches.",
             ),
             entry!(
                 ViewContext,
@@ -2623,6 +2668,11 @@ impl Session {
             Request::AssemblyFollow(params) => return self.assembly_follow(params),
             Request::AssemblyPreview(params) => return self.assembly_preview(params),
             Request::AssemblyUpdate(params) => return self.assembly_update(params),
+            Request::AssemblyPorts(params) => return self.assembly_ports(params),
+            Request::AssemblyCheck(params) => return self.assembly_check(params),
+            Request::AssemblyMate(params) => return self.assembly_mate(params),
+            Request::AssemblyConnect(params) => return self.assembly_connect(params),
+            Request::AssemblyBridgeNet(params) => return self.assembly_bridge_net(params),
             Request::KicadRead(params) => return self.kicad_read(params),
             Request::MatchGenerators(params) => return self.match_generators(params),
             Request::KicadCompare(params) => return self.compare_copper(params),
@@ -3254,6 +3304,7 @@ pub fn schemas() -> Value {
 }
 
 mod assembly_link;
+pub mod assembly_multi;
 pub use assembly_link::AutoReloadResult;
 pub mod assist;
 pub mod autoroute;
@@ -3351,6 +3402,8 @@ pub mod sources;
 
 #[cfg(test)]
 mod assembly_link_tests;
+#[cfg(test)]
+mod assembly_multi_tests;
 #[cfg(test)]
 mod batch_tests;
 #[cfg(test)]

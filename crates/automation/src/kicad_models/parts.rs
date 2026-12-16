@@ -358,6 +358,14 @@ pub(super) fn make(
         .map(|(package, component)| (package.as_str(), component.as_str()))
         .collect();
     for nets in request.nets {
+        for ((terminal, net), pad) in terminals.iter().zip(nets).zip(request.pads) {
+            if terminal.is_empty() && net.is_some() {
+                return refuse(format!(
+                    "{} leaves pad {:?} mechanical (no terminal) while the board puts it on a net",
+                    candidate.name, pad.number
+                ));
+            }
+        }
         let mut seen: BTreeMap<&str, u32> = BTreeMap::new();
         for (terminal, net) in terminals.iter().zip(nets) {
             let (Some(component), Some(net)) = (component_of.get(terminal.as_str()), net) else {
@@ -401,7 +409,14 @@ pub(super) fn make(
     let mut lands = Vec::with_capacity(request.pads.len());
     let mut expected = Vec::with_capacity(request.pads.len());
     for (i, (pad, terminal)) in request.pads.iter().zip(&terminals).enumerate() {
-        let local = to_package(pad, quarter, offset)?;
+        let mut local = to_package(pad, quarter, offset)?;
+        if terminal.is_empty() && local.kind == PadKind::Smd {
+            // An unconnected SMD mounting tab paired with a preset's
+            // mechanical pad keeps its exact copper shape as a mechanical
+            // pad without an electrical terminal.
+            local.kind = PadKind::Mechanical;
+            local.terminal = None;
+        }
         let abi = match abi_pad(&local, format!("{}", i + 1), terminal.clone()) {
             Ok(abi) => abi,
             Err(why) => return refuse(why),

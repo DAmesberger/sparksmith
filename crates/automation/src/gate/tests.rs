@@ -249,7 +249,7 @@ fn every_path_a_command_can_name_reaches_the_gate() -> Fallible {
         .map(|info| info.id)
         .collect();
     assert_eq!(named, typed);
-    assert_eq!(typed.len(), 24, "{typed:?}");
+    assert_eq!(typed.len(), 27, "{typed:?}");
     let at = "/samples/f";
     let policy = Grant::new(Mode::AllowAll, [PathBuf::from("/allowed")]);
     for (command, params, count) in [
