@@ -316,3 +316,187 @@ fn a_chosen_depanel_style_is_the_one_suggested() -> Fallible<()> {
     }
     Ok(())
 }
+
+/// D4 regression: colliding sanitized net tokens (`BUS[0]` and `BUS_0_`) MUST
+/// remain bijective distinct EDA NET records with disjoint FID groups and
+/// distinct `TOP` pad indices, while unconnected pads MUST reference `$NONE$`
+/// at index 0 without aliasing real net 1.
+#[test]
+fn odb_bijective_nets_and_unconnected_none_sentinel() -> Fallible<()> {
+    let engine = Engine::demo()?;
+    let mut project = engine.project().clone();
+    assert!(
+        project.nets.len() >= 2,
+        "demo project must have at least 2 nets"
+    );
+    // Rename two distinct nets so both sanitize to `BUS_0_`.
+    let bus_bracket_id = project.nets[0].id;
+    let bus_underscore_id = project.nets[1].id;
+    project.nets[0].name = "BUS[0]".into();
+    project.nets[1].name = "BUS_0_".into();
+
+    // Ensure at least one component pad is unconnected (`pad.net == None`)
+    // by disconnecting one terminal of a placed component.
+    let placed_before = crate::layout::placed_pads(&project);
+    let has_unconnected_already = placed_before.iter().any(|p| p.net.is_none());
+    if !has_unconnected_already {
+        // Remove the last net connection of the last net (or remove one connection from a net
+        // that has >= 1 connection and isn't one of our two renamed nets, or pop one pad connection).
+        let target_net = project
+            .nets
+            .iter_mut()
+            .rev()
+            .find(|n| !n.terminals.is_empty());
+        if let Some(net) = target_net {
+            net.terminals.pop();
+        }
+    }
+    let placed_after = crate::layout::placed_pads(&project);
+    assert!(
+        placed_after.iter().any(|p| p.net.is_none()),
+        "test fixture requires at least one unconnected component pad"
+    );
+
+    let snapshot = ProductionSnapshot::resolve(&project, None)?;
+    let opts = FabricationOptions {
+        outputs: Outputs {
+            gerber: false,
+            drill: false,
+            assembly: false,
+            drawings: false,
+            odb: true,
+            ipc2581: false,
+        },
+        ..FabricationOptions::default()
+    };
+    let set = fabrication::generate(&snapshot, &opts, engine.check_settings())?;
+    let odb_file = set
+        .files
+        .iter()
+        .find(|f| f.group == FileGroup::Odb)
+        .ok_or("missing odb archive")?;
+    let archive = odb::parse_tgz(&odb_file.bytes)?;
+    let pcb = archive.steps.get("pcb").ok_or("missing pcb step")?;
+    let eda = pcb.eda.as_ref().ok_or("missing eda/data")?;
+
+    // 1. Index 0 must be `$NONE$` with 0 copper FIDs; total nets = 1 + project.nets.len().
+    assert_eq!(eda.nets[0].name, fabrication::odb::UNCONNECTED_NET_NAME);
+    assert!(eda.nets[0].feature_refs.is_empty());
+    assert_eq!(eda.nets.len(), 1 + project.nets.len());
+
+    // 2. `BUS[0]` and `BUS_0_` must have two distinct NET tokens and indices >= 1.
+    let net1 = &eda.nets[1];
+    let net2 = &eda.nets[2];
+    assert_ne!(net1.name, net2.name, "colliding nets must not merge");
+    assert!(
+        net1.name.starts_with("BUS_0_"),
+        "expected BUS_0_* token, got {}",
+        net1.name
+    );
+    assert!(
+        net2.name.starts_with("BUS_0_"),
+        "expected BUS_0_* token, got {}",
+        net2.name
+    );
+    let unique_names: std::collections::BTreeSet<&str> =
+        eda.nets.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(
+        unique_names.len(),
+        eda.nets.len(),
+        "all EDA net tokens must be pairwise distinct"
+    );
+
+    // 3. Disjoint FID groups for BUS[0] vs BUS_0_.
+    let fids1: std::collections::BTreeSet<_> = net1.feature_refs.iter().copied().collect();
+    let fids2: std::collections::BTreeSet<_> = net2.feature_refs.iter().copied().collect();
+    assert!(
+        !fids1.is_empty() && !fids2.is_empty(),
+        "both renamed demo nets should carry copper feature refs"
+    );
+    assert!(
+        fids1.is_disjoint(&fids2),
+        "FID sets of BUS[0] and BUS_0_ must be disjoint"
+    );
+
+    // 4. Component TOP pad indices: BUS[0] -> 1, BUS_0_ -> 2, unconnected -> 0.
+    let all_pins: Vec<_> = pcb
+        .components_top
+        .iter()
+        .chain(&pcb.components_bot)
+        .flat_map(|c| c.pins.iter())
+        .collect();
+    let has_bus_bracket_pad = placed_after.iter().any(|p| p.net == Some(bus_bracket_id));
+    let has_bus_under_pad = placed_after
+        .iter()
+        .any(|p| p.net == Some(bus_underscore_id));
+    if has_bus_bracket_pad {
+        assert!(
+            all_pins.iter().any(|p| p.net_num == 1),
+            "expected TOP pad on net_num 1 (BUS[0])"
+        );
+    }
+    if has_bus_under_pad {
+        assert!(
+            all_pins.iter().any(|p| p.net_num == 2),
+            "expected TOP pad on net_num 2 (BUS_0_)"
+        );
+    }
+    assert!(
+        all_pins.iter().any(|p| p.net_num == 0),
+        "expected unconnected TOP pad on net_num 0 ($NONE$)"
+    );
+
+    // 5. Full readback passes cleanly on the valid archive.
+    let pairs: Vec<(String, Vec<u8>)> = set
+        .files
+        .iter()
+        .map(|f| (f.name.clone(), f.bytes.clone()))
+        .collect();
+    let found = readback::check(
+        &readback::Set {
+            snapshot: &snapshot,
+            options: &opts,
+            identity: &set.identity,
+            drawing: None,
+        },
+        &pairs,
+        &mut |_| true,
+    )?;
+    assert!(found.is_empty(), "expected clean ODB++ readback: {found:?}");
+
+    // 6. Negative readback check: corrupting the unconnected TOP pad net_num
+    //    from 0 to 1 MUST be refused by readback.
+    let mut tree = odb::unpack_tgz(&odb_file.bytes)?;
+    let mut mutated_pin = false;
+    for (path, data) in &mut tree {
+        if path.ends_with("/layers/comp_+_top/components")
+            || path.ends_with("/layers/comp_+_bot/components")
+        {
+            let text = String::from_utf8(data.clone())?;
+            if text.contains(" 0 0 ") {
+                let replaced = text.replacen(" 0 0 ", " 1 0 ", 1);
+                *data = replaced.into_bytes();
+                mutated_pin = true;
+                break;
+            }
+        }
+    }
+    assert!(mutated_pin, "expected to mutate an unconnected TOP pin");
+    let bad_bytes = odb::pack_tgz(&tree)?;
+    let bad_pairs = vec![(odb_file.name.clone(), bad_bytes)];
+    let bad_found = readback::check(
+        &readback::Set {
+            snapshot: &snapshot,
+            options: &opts,
+            identity: &set.identity,
+            drawing: None,
+        },
+        &bad_pairs,
+        &mut |_| true,
+    )?;
+    assert!(
+        !bad_found.is_empty(),
+        "readback MUST refuse unconnected TOP pad aliased to net_num 1"
+    );
+    Ok(())
+}

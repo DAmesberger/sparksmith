@@ -311,6 +311,9 @@ impl ResolvedMixedPanel {
                 },
             );
         }
+        // Verify all participating boards share one compatible physical stackup
+        // and mask/silkscreen configuration (order-independent).
+        let _ = resolve_mixed_panel_stackup(boards, board_meta.keys().map(String::as_str))?;
 
         let rail_t = spec.rails.top_nm.to_mm_f64();
         let rail_b = spec.rails.bottom_nm.to_mm_f64();
@@ -608,6 +611,10 @@ pub fn suggest_mixed(
             });
         }
     }
+
+    // Verify all participating boards share one compatible physical stackup
+    // and mask/silkscreen configuration before packing (order-independent).
+    let _ = resolve_mixed_panel_stackup(&project_map, project_map.keys().map(String::as_str))?;
 
     // Usable interior width (excluding left/right rails when present).
     let usable_w_nm = (max_x_nm - 2 * rail_nm).max(10_000_000);
@@ -995,11 +1002,7 @@ pub fn mixed_panel_placement_rows(
     for (bid, project) in boards {
         unit_rows_by_board.insert(bid.as_str(), assembly::rows(project, &unit_conv)?);
     }
-    let origin = match convention.origin {
-        PlacementOrigin::BoardOrigin => [0.0, 0.0],
-        PlacementOrigin::OutlineLowerLeft => resolved.panel_bounds.min,
-        PlacementOrigin::Point { at } => at,
-    };
+    let origin = panel::panel_placement_origin(resolved.panel_bounds.min, convention);
 
     let mut out = Vec::new();
     for slot in &resolved.slots {
@@ -1007,29 +1010,14 @@ pub fn mixed_panel_placement_rows(
             continue;
         };
         for row in unit_rows {
-            let p = slot.transform.apply([row.x, row.y]);
-            let mut x = p[0] - origin[0];
-            let y = p[1] - origin[1];
-            let mut rot = (row.rotation_deg + f64::from(slot.rotation_deg)).rem_euclid(360.0);
-            if row.side == Layer::Bottom {
-                if convention.bottom == BottomRotation::ViewedFromBottom {
-                    rot = (180.0 - rot).rem_euclid(360.0);
-                }
-                if convention.mirror_bottom_x {
-                    x = -x;
-                }
-            }
-            let rot = ((rot * 1000.0).round() / 1000.0).rem_euclid(360.0);
-            out.push(PlacementRow {
-                instance: row.instance,
-                designator: slot.disambiguate(&row.designator),
-                value: row.value.clone(),
-                package: row.package.clone(),
-                x: x + 0.0,
-                y: y + 0.0,
-                rotation_deg: rot + 0.0,
-                side: row.side,
-            });
+            out.push(panel::transform_panel_placement_row(
+                row,
+                &slot.transform,
+                slot.rotation_deg,
+                origin,
+                convention,
+                slot.disambiguate(&row.designator),
+            ));
         }
     }
     Ok(out)
@@ -1260,6 +1248,7 @@ pub fn generate_mixed_panel_set(
     options: &FabricationOptions,
     stem: &str,
 ) -> Result<(Identity, Vec<FabFile>)> {
+    super::ReleasePlan::resolve(super::ReleaseKind::MixedPanel, options.outputs)?;
     let spec_file = panel_spec_file(spec, stem)?;
     let unnamed = Identity {
         name: stem.to_owned(),
@@ -1304,22 +1293,25 @@ fn generate_mixed_panel_with_identity(
     options: &FabricationOptions,
     stem: &str,
 ) -> Result<Vec<FabFile>> {
-    let ref_project = validate_stackup_compatibility(boards, resolved)?;
+    super::ReleasePlan::resolve(super::ReleaseKind::MixedPanel, options.outputs)?;
+    let stackup = resolve_mixed_panel_stackup(boards, resolved.boards.keys().map(String::as_str))?;
+    let drill_ref_project = resolved
+        .boards
+        .keys()
+        .find_map(|bid| boards.get(bid).copied())
+        .ok_or_else(|| {
+            Error::Invalid("fabrication.mixed_panel: no boards in resolved panel".into())
+        })?;
 
     let mut files = Vec::new();
     if options.outputs.gerber {
         files.extend(super::artwork::layers_mixed_panel(
-            ref_project,
-            boards,
-            resolved,
-            identity,
-            options,
-            stem,
+            &stackup, boards, resolved, identity, options, stem,
         )?);
     }
     if options.outputs.drill {
         files.extend(super::excellon::files_mixed_panel(
-            ref_project,
+            drill_ref_project,
             boards,
             resolved,
             identity,
@@ -1332,45 +1324,211 @@ fn generate_mixed_panel_with_identity(
     }
     if options.outputs.odb {
         files.push(super::odb::mixed_panel_archive_file(
-            ref_project,
-            boards,
-            resolved,
-            identity,
-            options,
-            stem,
+            &stackup, boards, resolved, identity, options, stem,
         )?);
     }
     Ok(files)
 }
 
-/// Verify all boards participating in `resolved` share a compatible copper layer
-/// count so they can be fabricated together on one shared PCB panel.
-fn validate_stackup_compatibility<'a>(
-    boards: &'a BTreeMap<String, &'a Project>,
-    resolved: &ResolvedMixedPanel,
-) -> Result<&'a Project> {
-    let mut first: Option<(&str, &'a Project)> = None;
-    for bid in resolved.boards.keys() {
+/// Order-independent physical stackup resolved across every participating board
+/// in a mixed-board panel.
+///
+/// All boards on one shared fabrication panel must agree on copper layer count,
+/// copper foil weights/thicknesses, dielectric construction & total board
+/// thickness, and top/bottom solder-mask & silkscreen presence flags.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedMixedPanelStackup {
+    pub copper_layers: Vec<crate::model::CopperLayer>,
+    pub thickness_mm: f64,
+    pub mask_top: bool,
+    pub mask_bottom: bool,
+    pub silkscreen_top: bool,
+    pub silkscreen_bottom: bool,
+    pub pad_finish: crate::model::PadFinish,
+}
+
+/// Resolve and validate one shared physical stackup across all `board_ids` in
+/// `boards`.
+///
+/// The check is strictly order-independent: permuting board IDs or `BTreeMap`
+/// key order produces the exact same resolved stackup or identical refusal.
+pub fn resolve_mixed_panel_stackup<'a>(
+    boards: &BTreeMap<String, &'a Project>,
+    board_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<ResolvedMixedPanelStackup> {
+    let mut participating: Vec<&Project> = Vec::new();
+    for bid in board_ids {
         let project = boards.get(bid).copied().ok_or_else(|| {
             Error::Invalid(format!(
                 "fabrication.mixed_panel: missing project for board '{bid}'"
             ))
         })?;
-        match first {
-            None => first = Some((bid.as_str(), project)),
-            Some((first_id, first_proj)) => {
-                if project.stackup.layers() != first_proj.stackup.layers() {
-                    return Err(Error::Invalid(format!(
-                        "fabrication.mixed_panel: board '{bid}' ({} layers) does not match '{first_id}' ({} layers)",
-                        project.stackup.layers().len(),
-                        first_proj.stackup.layers().len(),
-                    )));
-                }
-            }
+        participating.push(project);
+    }
+    let Some(&first) = participating.first() else {
+        return Err(Error::Invalid(
+            "fabrication.mixed_panel: no boards in resolved panel".into(),
+        ));
+    };
+
+    // 1. Copper layer count (sorted distinct counts -> order-independent).
+    let layer_counts: BTreeSet<usize> = participating
+        .iter()
+        .map(|p| p.stackup.copper.len())
+        .collect();
+    if layer_counts.len() > 1 {
+        let counts: Vec<String> = layer_counts.iter().map(ToString::to_string).collect();
+        return Err(Error::Invalid(format!(
+            "fabrication.mixed_panel.stackup_mismatch: participating boards have incompatible copper layer counts ({})",
+            counts.join(" vs "),
+        )));
+    }
+
+    // 2. Copper foil thicknesses / weights.
+    let foil_profiles: BTreeSet<Vec<i64>> = participating
+        .iter()
+        .map(|p| {
+            p.stackup
+                .copper
+                .iter()
+                .map(|c| c.thickness_nm.get())
+                .collect()
+        })
+        .collect();
+    if foil_profiles.len() > 1 {
+        return Err(Error::Invalid(
+            "fabrication.mixed_panel.stackup_mismatch: participating boards have incompatible copper foil weights"
+                .into(),
+        ));
+    }
+
+    // 3. Total board thickness and full dielectric stackup construction.
+    let mut min_thick = f64::INFINITY;
+    let mut max_thick = f64::NEG_INFINITY;
+    for p in &participating {
+        let t = p.stackup.thickness_mm();
+        min_thick = min_thick.min(t);
+        max_thick = max_thick.max(t);
+    }
+    if (max_thick - min_thick).abs() > 1e-4 {
+        return Err(Error::Invalid(format!(
+            "fabrication.mixed_panel.stackup_mismatch: participating boards have incompatible total board thickness ({min_thick:.3} mm vs {max_thick:.3} mm)"
+        )));
+    }
+    if !participating
+        .windows(2)
+        .all(|w| w[0].stackup.same_layers(&w[1].stackup))
+    {
+        return Err(Error::Invalid(
+            "fabrication.mixed_panel.stackup_mismatch: participating boards have incompatible dielectric stackup construction"
+                .into(),
+        ));
+    }
+
+    // 4. Solder mask and silkscreen presence flags (order-independent).
+    let check_flag = |flag_name: &str, f: fn(&Project) -> bool| -> Result<bool> {
+        let any_on = participating.iter().any(|p| f(p));
+        let all_on = participating.iter().all(|p| f(p));
+        if any_on != all_on {
+            return Err(Error::Invalid(format!(
+                "fabrication.mixed_panel.stackup_mismatch: participating boards disagree on {flag_name}"
+            )));
+        }
+        Ok(all_on)
+    };
+    let mask_top = check_flag("top solder mask (mask_top)", |p| p.stackup.mask_top)?;
+    let mask_bottom = check_flag("bottom solder mask (mask_bottom)", |p| {
+        p.stackup.mask_bottom
+    })?;
+    let silkscreen_top = check_flag("top silkscreen (silkscreen_top)", |p| {
+        p.stackup.silkscreen_top
+    })?;
+    let silkscreen_bottom = check_flag("bottom silkscreen (silkscreen_bottom)", |p| {
+        p.stackup.silkscreen_bottom
+    })?;
+
+    // 5. Board fabrication finish & colours (order-independent).
+    let pad_finishes: BTreeSet<&str> = participating
+        .iter()
+        .map(|p| p.fabrication.pad_finish.label())
+        .collect();
+    if pad_finishes.len() > 1 {
+        let joined: Vec<&str> = pad_finishes.into_iter().collect();
+        return Err(Error::Invalid(format!(
+            "fabrication.mixed_panel.stackup_mismatch: participating boards disagree on surface pad finish ({})",
+            joined.join(" vs "),
+        )));
+    }
+    if mask_top || mask_bottom {
+        let mask_colours: BTreeSet<String> = participating
+            .iter()
+            .map(|p| format!("{:?}", p.fabrication.mask_colour))
+            .collect();
+        if mask_colours.len() > 1 {
+            let joined: Vec<String> = mask_colours.into_iter().collect();
+            return Err(Error::Invalid(format!(
+                "fabrication.mixed_panel.stackup_mismatch: participating boards disagree on solder mask colour ({})",
+                joined.join(" vs "),
+            )));
+        }
+        let mask_finishes: BTreeSet<String> = participating
+            .iter()
+            .map(|p| format!("{:?}", p.fabrication.mask_finish))
+            .collect();
+        if mask_finishes.len() > 1 {
+            let joined: Vec<String> = mask_finishes.into_iter().collect();
+            return Err(Error::Invalid(format!(
+                "fabrication.mixed_panel.stackup_mismatch: participating boards disagree on solder mask finish ({})",
+                joined.join(" vs "),
+            )));
         }
     }
-    first.map(|(_, p)| p).ok_or_else(|| {
-        Error::Invalid("fabrication.mixed_panel: no boards in resolved panel".into())
+    if silkscreen_top || silkscreen_bottom {
+        let silk_colours: BTreeSet<String> = participating
+            .iter()
+            .map(|p| format!("{:?}", p.fabrication.silkscreen_colour))
+            .collect();
+        if silk_colours.len() > 1 {
+            let joined: Vec<String> = silk_colours.into_iter().collect();
+            return Err(Error::Invalid(format!(
+                "fabrication.mixed_panel.stackup_mismatch: participating boards disagree on silkscreen colour ({})",
+                joined.join(" vs "),
+            )));
+        }
+    }
+
+    // 6. Fab profile agreement (order-independent; all `None` matches).
+    let profiles: BTreeSet<Option<(&str, &str)>> = participating
+        .iter()
+        .map(|p| {
+            p.rules
+                .profile
+                .as_ref()
+                .map(|prof| (prof.id.as_str(), prof.name.as_str()))
+        })
+        .collect();
+    if profiles.len() > 1 {
+        let joined: Vec<String> = profiles
+            .into_iter()
+            .map(|entry| match entry {
+                Some((id, name)) => format!("{name} ({id})"),
+                None => "none".to_owned(),
+            })
+            .collect();
+        return Err(Error::Invalid(format!(
+            "fabrication.mixed_panel.stackup_mismatch: participating boards disagree on fab profile ({})",
+            joined.join(" vs "),
+        )));
+    }
+
+    Ok(ResolvedMixedPanelStackup {
+        copper_layers: first.stackup.layers(),
+        thickness_mm: first.stackup.thickness_mm(),
+        mask_top,
+        mask_bottom,
+        silkscreen_top,
+        silkscreen_bottom,
+        pad_finish: first.fabrication.pad_finish,
     })
 }
 

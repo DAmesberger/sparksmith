@@ -240,7 +240,11 @@ pub fn check_mixed_panel(
     files: &[(String, Vec<u8>)],
     go: &mut dyn FnMut(&str) -> bool,
 ) -> Result<Vec<Mismatch>> {
-    let ref_project = resolved
+    let stackup = super::mixed_panel::resolve_mixed_panel_stackup(
+        boards,
+        resolved.boards.keys().map(String::as_str),
+    )?;
+    let drill_ref_project = resolved
         .boards
         .keys()
         .find_map(|bid| boards.get(bid).copied())
@@ -253,7 +257,7 @@ pub fn check_mixed_panel(
         going
     };
     let mut reading = Reading {
-        project: ref_project,
+        project: drill_ref_project,
         options,
         identity,
         stem: stem.to_owned(),
@@ -267,7 +271,14 @@ pub fn check_mixed_panel(
             reading.say(name, None, "this file twice", "it once");
         }
     }
-    if let Err(e) = read_mixed_panel(ref_project, boards, resolved, options, &mut reading) {
+    if let Err(e) = read_mixed_panel(
+        &stackup,
+        drill_ref_project,
+        boards,
+        resolved,
+        options,
+        &mut reading,
+    ) {
         reading.say(
             "The mixed-panel set",
             None,
@@ -290,7 +301,8 @@ pub fn check_mixed_panel(
 }
 
 fn read_mixed_panel(
-    ref_project: &Project,
+    stackup: &super::mixed_panel::ResolvedMixedPanelStackup,
+    drill_ref_project: &Project,
     boards: &BTreeMap<String, &Project>,
     resolved: &super::mixed_panel::ResolvedMixedPanel,
     options: &FabricationOptions,
@@ -298,157 +310,16 @@ fn read_mixed_panel(
 ) -> Fallible<()> {
     let outputs = options.outputs;
     if outputs.gerber {
-        for (k, layer) in ref_project.stackup.layers().into_iter().enumerate() {
-            let n = k + 1;
-            let (suffix, side) = match layer {
-                crate::model::CopperLayer::Top => (format!("copper-l{n}-top.gbr"), "Top"),
-                crate::model::CopperLayer::Bottom => (format!("copper-l{n}-bottom.gbr"), "Bot"),
-                crate::model::CopperLayer::Inner(i) => (format!("copper-l{n}-inner{i}.gbr"), "Inr"),
-            };
-            let function = format!("Copper,L{n},{side}");
-            let _ = r.gerber(&suffix, &function, "Positive", true);
-        }
-        let stack = &ref_project.stackup;
-        for (word, code, masked, printed) in [
-            ("top", "Top", stack.mask_top, stack.silkscreen_top),
-            ("bottom", "Bot", stack.mask_bottom, stack.silkscreen_bottom),
-        ] {
-            if masked {
-                let _ = r.gerber(
-                    &format!("mask-{word}.gbr"),
-                    &format!("Soldermask,{code}"),
-                    "Negative",
-                    true,
-                );
-            }
-            let _ = r.gerber(
-                &format!("paste-{word}.gbr"),
-                &format!("Paste,{code}"),
-                "Positive",
-                false,
-            );
-            if printed {
-                let _ = r.gerber(
-                    &format!("legend-{word}.gbr"),
-                    &format!("Legend,{code}"),
-                    "Positive",
-                    false,
-                );
-            }
-        }
-        let _ = r.gerber("profile.gbr", "Profile,NP", "Positive", true);
-        if !resolved.vscores.is_empty()
-            && let Some((name, file)) = r.gerber("vscore.gbr", "Other,VScore", "Positive", true)
-        {
-            let draws = file
-                .objects
-                .iter()
-                .filter(|o| matches!(o.kind, gerber::Kind::Draw { .. }))
-                .count();
-            if draws != resolved.vscores.len() {
-                r.say(
-                    &name,
-                    None,
-                    &format!("{draws} V-score lines"),
-                    &format!("{} V-score lines", resolved.vscores.len()),
-                );
-            }
-        }
-        if !resolved.routed_slots.is_empty()
-            && let Some((name, file)) = r.gerber("rout.gbr", "Other,Routing", "Positive", true)
-        {
-            let draws = file
-                .objects
-                .iter()
-                .filter(|o| matches!(o.kind, gerber::Kind::Draw { .. }))
-                .count();
-            if draws != resolved.routed_slots.len() {
-                r.say(
-                    &name,
-                    None,
-                    &format!("{draws} routed slot lines"),
-                    &format!("{} routed slot lines", resolved.routed_slots.len()),
-                );
-            }
-        }
+        layers::check_mixed_panel_gerbers(r, stackup, boards, resolved)?;
     }
     if outputs.drill {
-        drills::check_mixed_panel_drills(r, ref_project, boards, resolved)?;
+        drills::check_mixed_panel_drills(r, drill_ref_project, boards, resolved)?;
     }
     if outputs.assembly {
-        let rows =
-            super::mixed_panel::mixed_panel_placement_rows(boards, resolved, &options.placement)
-                .map_err(|e| format!("mixed panel rows: {e}"))?;
-        for (side, suffix) in [
-            (crate::model::Layer::Top, "pos-top.csv"),
-            (crate::model::Layer::Bottom, "pos-bottom.csv"),
-        ] {
-            let expected = rows.iter().filter(|row| row.side == side).count();
-            let name = r.name(suffix);
-            if expected == 0 && !r.files.contains_key(name.as_str()) {
-                continue;
-            }
-            if let Some(text) = r.text(&name, expected > 0) {
-                match sparksmith_fabcheck::csv::records(text) {
-                    Ok(table) => {
-                        let actual = table.len().saturating_sub(1);
-                        if actual != expected {
-                            r.say(
-                                &name,
-                                None,
-                                &format!("{actual} placement rows"),
-                                &format!("{expected} placement rows"),
-                            );
-                        }
-                    }
-                    Err(e) => r.unreadable(&name, &e.to_string()),
-                }
-            }
-        }
-        for suffix in ["bom.csv", "bom-parts.csv"] {
-            let name = r.name(suffix);
-            if let Some(text) = r.text(&name, true)
-                && let Err(e) = sparksmith_fabcheck::csv::records(text)
-            {
-                r.unreadable(&name, &e.to_string());
-            }
-        }
+        tables::mixed_panel_assembly(r, boards, resolved)?;
     }
     if outputs.odb {
-        let name = r.name("odb.tgz");
-        if let Some(bytes) = r.bytes(&name, true) {
-            match sparksmith_fabcheck::odb::parse_tgz(bytes) {
-                Ok(archive) => {
-                    for meta in resolved.boards.values() {
-                        if !archive.steps.contains_key(&meta.step_name) {
-                            r.say(
-                                &name,
-                                None,
-                                "missing board step",
-                                &format!("ODB++ step '{}'", meta.step_name),
-                            );
-                        }
-                    }
-                    match archive.steps.get("panel") {
-                        Some(panel_step) => {
-                            if panel_step.header.step_repeats.len() != resolved.slots.len() {
-                                r.say(
-                                    &name,
-                                    None,
-                                    &format!(
-                                        "{} STEP-REPEAT entries",
-                                        panel_step.header.step_repeats.len()
-                                    ),
-                                    &format!("{} STEP-REPEAT entries", resolved.slots.len()),
-                                );
-                            }
-                        }
-                        None => r.say(&name, None, "missing 'panel' step", "panel step"),
-                    }
-                }
-                Err(e) => r.unreadable(&name, &e.to_string()),
-            }
-        }
+        odb::check_mixed_panel_odb(r, boards, resolved)?;
     }
     // Optional panel spec JSON written alongside staged mixed-panel releases.
     let spec_name = r.name("panel-spec.json");

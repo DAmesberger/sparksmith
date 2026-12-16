@@ -121,6 +121,187 @@ impl Default for Outputs {
     }
 }
 
+/// The kind of manufacturing release being generated or exported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseKind {
+    /// Standard single-board release.
+    SingleBoard,
+    /// Uniform single-board panel (`Project::production.panel` is `Some`).
+    RegularPanel,
+    /// Multi-variant archive (`fab/` once + `variants/<slug>/` per variant).
+    VariantsArchive { panelized: bool },
+    /// Heterogeneous / mixed-board panel combining multiple distinct boards.
+    MixedPanel,
+}
+
+/// Which output groups a [`ReleaseKind`] supports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReleaseCapabilities {
+    pub gerber: bool,
+    pub drill: bool,
+    pub assembly: bool,
+    pub drawings: bool,
+    pub odb: bool,
+    pub ipc2581: bool,
+}
+
+impl ReleaseCapabilities {
+    /// Output groups supported for `kind`.
+    pub const fn for_kind(kind: ReleaseKind) -> Self {
+        match kind {
+            ReleaseKind::SingleBoard | ReleaseKind::VariantsArchive { panelized: false } => Self {
+                gerber: true,
+                drill: true,
+                assembly: true,
+                drawings: true,
+                odb: true,
+                ipc2581: true,
+            },
+            ReleaseKind::RegularPanel | ReleaseKind::VariantsArchive { panelized: true } => Self {
+                gerber: true,
+                drill: true,
+                assembly: true,
+                drawings: true,
+                odb: true,
+                ipc2581: false,
+            },
+            ReleaseKind::MixedPanel => Self {
+                gerber: true,
+                drill: true,
+                assembly: true,
+                drawings: false,
+                odb: true,
+                ipc2581: false,
+            },
+        }
+    }
+
+    /// Default enabled outputs for `kind` (Gerber, drill, assembly, plus
+    /// drawings when supported; ODB++ and IPC-2581 opt-in).
+    pub const fn default_outputs(self) -> Outputs {
+        Outputs {
+            gerber: self.gerber,
+            drill: self.drill,
+            assembly: self.assembly,
+            drawings: self.drawings,
+            odb: false,
+            ipc2581: false,
+        }
+    }
+
+    /// Mask `outputs` to the formats supported by this capability set (used by
+    /// UI forms that share one [`Outputs`] selection across release modes).
+    pub const fn mask(self, outputs: Outputs) -> Outputs {
+        Outputs {
+            gerber: outputs.gerber && self.gerber,
+            drill: outputs.drill && self.drill,
+            assembly: outputs.assembly && self.assembly,
+            drawings: outputs.drawings && self.drawings,
+            odb: outputs.odb && self.odb,
+            ipc2581: outputs.ipc2581 && self.ipc2581,
+        }
+    }
+
+    /// Human-readable note explaining which formats are disabled for `kind`,
+    /// or `None` when every output format is supported.
+    pub const fn unsupported_note(kind: ReleaseKind) -> Option<&'static str> {
+        match kind {
+            ReleaseKind::SingleBoard | ReleaseKind::VariantsArchive { panelized: false } => None,
+            ReleaseKind::RegularPanel | ReleaseKind::VariantsArchive { panelized: true } => {
+                Some("IPC-2581 is single-board only and is unavailable for panelized releases.")
+            }
+            ReleaseKind::MixedPanel => {
+                Some("PDF drawings and IPC-2581 are unavailable for mixed-board panels.")
+            }
+        }
+    }
+
+    /// Verify that no unsupported output flag in `outputs` is requested for `kind`.
+    pub fn check_supported(self, kind: ReleaseKind, outputs: Outputs) -> Result<()> {
+        let mut unsupported = Vec::new();
+        if outputs.gerber && !self.gerber {
+            unsupported.push("Gerber");
+        }
+        if outputs.drill && !self.drill {
+            unsupported.push("Drill");
+        }
+        if outputs.assembly && !self.assembly {
+            unsupported.push("Assembly");
+        }
+        if outputs.drawings && !self.drawings {
+            unsupported.push("PDF drawings");
+        }
+        if outputs.odb && !self.odb {
+            unsupported.push("ODB++");
+        }
+        if outputs.ipc2581 && !self.ipc2581 {
+            unsupported.push("IPC-2581");
+        }
+        if !unsupported.is_empty() {
+            let scope = match kind {
+                ReleaseKind::SingleBoard => "single-board",
+                ReleaseKind::RegularPanel => "panelized",
+                ReleaseKind::VariantsArchive { panelized: true } => "panelized multi-variant",
+                ReleaseKind::VariantsArchive { panelized: false } => "multi-variant",
+                ReleaseKind::MixedPanel => "mixed-board panel",
+            };
+            return Err(Error::Invalid(format!(
+                "fabrication.unsupported_output: {} {} not supported for {scope} releases",
+                unsupported.join(" and "),
+                if unsupported.len() == 1 { "is" } else { "are" },
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Resolved, validated manufacturing release plan shared across single-board,
+/// regular-panel, multi-variant, mixed-panel, CLI, and Desktop exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleasePlan {
+    pub kind: ReleaseKind,
+    pub capabilities: ReleaseCapabilities,
+    pub outputs: Outputs,
+}
+
+impl ReleasePlan {
+    /// Validate `outputs` against `kind`, refusing unsupported combinations and
+    /// empty deliverable sets before any file generation or staging.
+    pub fn resolve(kind: ReleaseKind, outputs: Outputs) -> Result<Self> {
+        let capabilities = ReleaseCapabilities::for_kind(kind);
+        capabilities.check_supported(kind, outputs)?;
+        let any_deliverable = outputs.gerber
+            || outputs.drill
+            || outputs.assembly
+            || outputs.drawings
+            || outputs.odb
+            || outputs.ipc2581;
+        if !any_deliverable {
+            return Err(Error::Invalid(
+                "fabrication.empty_outputs: select at least one supported manufacturing output before exporting"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            kind,
+            capabilities,
+            outputs,
+        })
+    }
+
+    /// Resolve a release plan for a single-project export (single-board or
+    /// regular panel depending on `project.production.panel`).
+    pub fn for_project(project: &Project, outputs: Outputs) -> Result<Self> {
+        let kind = if project.production.panel.is_some() {
+            ReleaseKind::RegularPanel
+        } else {
+            ReleaseKind::SingleBoard
+        };
+        Self::resolve(kind, outputs)
+    }
+}
+
 /// What a generated file is, for listings and the job file.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -296,6 +477,7 @@ pub fn generate_printed<E: From<Error>>(
     print: &mut PrintDrawings<'_, E>,
 ) -> std::result::Result<FabricationSet, E> {
     let project = snapshot.project();
+    ReleasePlan::for_project(project, options.outputs)?;
     representable(project)?;
     let stem = base_name(project, options)?;
     let undated = FabricationOptions {

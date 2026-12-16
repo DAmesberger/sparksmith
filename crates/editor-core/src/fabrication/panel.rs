@@ -906,6 +906,54 @@ pub fn panel_span_holes(project: &Project, resolved: &ResolvedPanel) -> Vec<dril
     out
 }
 
+/// Resolve the panel pick-and-place reference origin under `convention`.
+pub(crate) fn panel_placement_origin(
+    panel_bounds_min: Point,
+    convention: &PlacementConvention,
+) -> Point {
+    match convention.origin {
+        PlacementOrigin::BoardOrigin => [0.0, 0.0],
+        PlacementOrigin::OutlineLowerLeft => panel_bounds_min,
+        PlacementOrigin::Point { at } => at,
+    }
+}
+
+/// Transform one board-local [`PlacementRow`] into panel coordinates under a
+/// resolved slot transform, slot rotation, panel reference `origin`,
+/// `convention`, and caller-chosen disambiguated `designator`.
+pub(crate) fn transform_panel_placement_row(
+    row: &PlacementRow,
+    slot_transform: &Transform2,
+    slot_rotation_deg: u16,
+    origin: Point,
+    convention: &PlacementConvention,
+    designator: String,
+) -> PlacementRow {
+    let p = slot_transform.apply([row.x, row.y]);
+    let mut x = p[0] - origin[0];
+    let y = p[1] - origin[1];
+    let mut rot = (row.rotation_deg + f64::from(slot_rotation_deg)).rem_euclid(360.0);
+    if row.side == Layer::Bottom {
+        if convention.bottom == BottomRotation::ViewedFromBottom {
+            rot = (180.0 - rot).rem_euclid(360.0);
+        }
+        if convention.mirror_bottom_x {
+            x = -x;
+        }
+    }
+    let rot = ((rot * 1000.0).round() / 1000.0).rem_euclid(360.0);
+    PlacementRow {
+        instance: row.instance,
+        designator,
+        value: row.value.clone(),
+        package: row.package.clone(),
+        x: x + 0.0,
+        y: y + 0.0,
+        rotation_deg: rot + 0.0,
+        side: row.side,
+    }
+}
+
 /// Panelized pick-and-place rows with transformed coordinates, rotations and
 /// per-slot disambiguated designators (`R1_C1R1`).
 pub fn panel_placement_rows(
@@ -923,37 +971,18 @@ pub fn panel_placement_rows(
             rotation_offsets: convention.rotation_offsets.clone(),
         },
     )?;
-    let origin = match convention.origin {
-        PlacementOrigin::BoardOrigin => [0.0, 0.0],
-        PlacementOrigin::OutlineLowerLeft => resolved.panel_bounds.min,
-        PlacementOrigin::Point { at } => at,
-    };
+    let origin = panel_placement_origin(resolved.panel_bounds.min, convention);
     let mut out = Vec::with_capacity(unit_raw.len() * resolved.slots.len());
     for slot in &resolved.slots {
         for row in &unit_raw {
-            let p = slot.transform.apply([row.x, row.y]);
-            let mut x = p[0] - origin[0];
-            let y = p[1] - origin[1];
-            let mut rot = (row.rotation_deg + f64::from(slot.rotation_deg)).rem_euclid(360.0);
-            if row.side == Layer::Bottom {
-                if convention.bottom == BottomRotation::ViewedFromBottom {
-                    rot = (180.0 - rot).rem_euclid(360.0);
-                }
-                if convention.mirror_bottom_x {
-                    x = -x;
-                }
-            }
-            let rot = ((rot * 1000.0).round() / 1000.0).rem_euclid(360.0);
-            out.push(PlacementRow {
-                instance: row.instance,
-                designator: format!("{}_{}", row.designator, slot.label),
-                value: row.value.clone(),
-                package: row.package.clone(),
-                x: x + 0.0,
-                y: y + 0.0,
-                rotation_deg: rot + 0.0,
-                side: row.side,
-            });
+            out.push(transform_panel_placement_row(
+                row,
+                &slot.transform,
+                slot.rotation_deg,
+                origin,
+                convention,
+                format!("{}_{}", row.designator, slot.label),
+            ));
         }
     }
     Ok(out)

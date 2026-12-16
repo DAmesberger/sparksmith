@@ -347,7 +347,7 @@ pub fn layers_panel(
 /// multiple distinct boards, rail fiducials, outer panel perimeter, per-board
 /// outlines & cutouts, continuous V-score cut lines, and routed separation slots.
 pub(super) fn layers_mixed_panel(
-    ref_project: &Project,
+    stackup: &super::mixed_panel::ResolvedMixedPanelStackup,
     boards_map: &BTreeMap<String, &Project>,
     resolved: &super::mixed_panel::ResolvedMixedPanel,
     identity: &Identity,
@@ -361,13 +361,19 @@ pub(super) fn layers_mixed_panel(
     let common = common_attributes(identity, options);
     let mut files = Vec::new();
 
-    for layer in ref_project.stackup.layers() {
+    for (k, &layer) in stackup.copper_layers.iter().enumerate() {
+        let n = k + 1;
+        let (file_part, side) = match layer {
+            CopperLayer::Top => (format!("copper-l{n}-top"), "Top"),
+            CopperLayer::Bottom => (format!("copper-l{n}-bottom"), "Bot"),
+            CopperLayer::Inner(i) => (format!("copper-l{n}-inner{i}"), "Inr"),
+        };
         let mut attributes = common.clone();
-        attributes.push(("FileFunction", copper_function(ref_project, layer)));
+        attributes.push(("FileFunction", format!("Copper,L{n},{side}")));
         attributes.push(("FilePolarity", "Positive".into()));
         let bytes = copper_mixed_panel(&boards, resolved, layer, &attributes)?;
         files.push(FabFile {
-            name: format!("{stem}-{}.gbr", copper_name(ref_project, layer)),
+            name: format!("{stem}-{file_part}.gbr"),
             group: FileGroup::Gerber,
             description: format!("{} copper (mixed panel)", layer.name()),
             bytes,
@@ -376,8 +382,8 @@ pub(super) fn layers_mixed_panel(
 
     for side in [Layer::Top, Layer::Bottom] {
         let masked = match side {
-            Layer::Top => ref_project.stackup.mask_top,
-            Layer::Bottom => ref_project.stackup.mask_bottom,
+            Layer::Top => stackup.mask_top,
+            Layer::Bottom => stackup.mask_bottom,
         };
         if !masked {
             continue;
@@ -409,8 +415,8 @@ pub(super) fn layers_mixed_panel(
 
     for side in [Layer::Top, Layer::Bottom] {
         let printed = match side {
-            Layer::Top => ref_project.stackup.silkscreen_top,
-            Layer::Bottom => ref_project.stackup.silkscreen_bottom,
+            Layer::Top => stackup.silkscreen_top,
+            Layer::Bottom => stackup.silkscreen_bottom,
         };
         if !printed {
             continue;

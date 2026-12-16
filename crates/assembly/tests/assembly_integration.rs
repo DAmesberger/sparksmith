@@ -2049,7 +2049,10 @@ fn unified_bom_harness_cut_list_and_assembly_mixed_panel_bridge() -> Fallible {
         &FabricationOptions {
             outputs: Outputs {
                 odb: true,
-                ..Outputs::default()
+                ..sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
+                    sparksmith_core::fabrication::ReleaseKind::MixedPanel,
+                )
+                .default_outputs()
             },
             ..FabricationOptions::default()
         },

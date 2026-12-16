@@ -40,7 +40,7 @@ use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
 use sparksmith_core::fabrication::panel_suggest::{self, DepanelPreference, PanelSuggestRequest};
 use sparksmith_core::fabrication::{
     self, BottomRotation, FabricationCommand, FabricationOptions, PlacementOrigin, PreflightItem,
-    PreflightReport, ProfileChoice,
+    PreflightReport, ProfileChoice, ReleaseCapabilities, ReleaseKind, ReleasePlan,
 };
 use sparksmith_core::issues::Severity;
 use sparksmith_core::library::Drafts;
@@ -163,6 +163,17 @@ impl MixedDepanelChoice {
     }
 }
 
+/// Cheap UI-frame staleness key for mixed-board panel suggestions so idle
+/// redraws perform zero JSON serialization; exact content verification still
+/// runs inside the background export worker via [`mixed_panel_input_fingerprint`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MixedPanelStalenessKey {
+    active_opening: u64,
+    active_content_revision: u64,
+    extra_board_revisions: Vec<(String, String, u64)>,
+    form_hash: u64,
+}
+
 /// One external `.sparksmith` board added to the mixed-board panel draft.
 #[derive(Clone, Debug)]
 pub(super) struct MixedBoardEntry {
@@ -171,6 +182,7 @@ pub(super) struct MixedBoardEntry {
     pub(super) path: PathBuf,
     pub(super) title: String,
     pub(super) count: String,
+    pub(super) revision: u64,
     pub(super) project: sparksmith_core::Project,
     pub(super) drafts: Drafts,
 }
@@ -186,7 +198,16 @@ pub(super) struct MixedPanelDraft {
     pub(super) max_x_mm: String,
     pub(super) max_y_mm: String,
     pub(super) plan: Option<MixedPanelPlan>,
+    plan_staleness_key: Option<MixedPanelStalenessKey>,
+    cached_staleness: Option<(MixedPanelStalenessKey, String, bool)>,
+    suggesting: Option<(
+        MixedPanelStalenessKey,
+        Receiver<Result<MixedPanelPlan, String>>,
+    )>,
+    next_board_revision: u64,
     picking_board: Option<Receiver<Option<PathBuf>>>,
+    #[cfg(test)]
+    pub(super) fingerprint_eval_count: usize,
 }
 
 impl MixedPanelDraft {
@@ -200,14 +221,35 @@ impl MixedPanelDraft {
             max_x_mm: "250.0".into(),
             max_y_mm: "250.0".into(),
             plan: None,
+            plan_staleness_key: None,
+            cached_staleness: None,
+            suggesting: None,
+            next_board_revision: 1,
             picking_board: None,
+            #[cfg(test)]
+            fingerprint_eval_count: 0,
         }
     }
 
     /// Load and append an additional `.sparksmith` board project to the mixed panel.
     pub(super) fn add_board_from_path(&mut self, path: PathBuf) -> Result<(), String> {
-        let editor_file = sparksmith_io::persistence::read_project(&path)
+        let mut editor_file = sparksmith_io::persistence::read_project(&path)
             .map_err(|e| format!("Could not open '{}': {e}", path.display()))?;
+        let mut fill_cache = sparksmith_core::layout::fill::FillCache::default();
+        if let Ok(computed) =
+            sparksmith_core::layout::fill::compute_stale(&editor_file.project, &mut fill_cache)
+        {
+            for (fill_id, copper) in computed {
+                if let Some(fill) = editor_file
+                    .project
+                    .fills
+                    .iter_mut()
+                    .find(|f| f.id == fill_id)
+                {
+                    fill.computed = Some(copper);
+                }
+            }
+        }
         let next_n = self.extra_boards.len() + 2;
         let id = format!("B{next_n}");
         let title = if !editor_file.project.name.trim().is_empty()
@@ -219,17 +261,51 @@ impl MixedPanelDraft {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| id.clone())
         };
+        let rev = self.next_board_revision;
+        self.next_board_revision = self.next_board_revision.saturating_add(1);
         self.extra_boards.push(MixedBoardEntry {
             id: id.clone(),
             prefix: id,
             path,
             title,
             count: "1".into(),
+            revision: rev,
             project: editor_file.project,
             drafts: editor_file.drafts,
         });
         self.plan = None;
+        self.plan_staleness_key = None;
+        self.cached_staleness = None;
         Ok(())
+    }
+
+    /// Poll a running background mixed-panel suggest job.
+    fn poll_suggest(&mut self, error: &mut Option<String>) {
+        let Some((key, rx)) = self.suggesting.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(plan)) => {
+                let fp = plan.input_fingerprint.clone();
+                self.plan = Some(plan);
+                self.plan_staleness_key = Some(key.clone());
+                self.cached_staleness = Some((key, fp, false));
+                *error = None;
+            }
+            Ok(Err(err)) => {
+                *error = Some(err);
+            }
+            Err(TryRecvError::Empty) => {
+                self.suggesting = Some((key, rx));
+            }
+            Err(TryRecvError::Disconnected) => {
+                *error = Some("Mixed-panel planning stopped unexpectedly".into());
+            }
+        }
+    }
+
+    pub(super) fn busy_suggesting(&self) -> bool {
+        self.suggesting.is_some()
     }
 
     fn poll_board_picker(&mut self, error: &mut Option<String>) {
@@ -896,6 +972,16 @@ impl ProductionDialog {
             );
             return;
         }
+        let kind = if document.project.production.panel.is_some() {
+            ReleaseKind::RegularPanel
+        } else {
+            ReleaseKind::SingleBoard
+        };
+        let effective_outputs = ReleaseCapabilities::for_kind(kind).mask(self.options.outputs);
+        if let Err(err) = ReleasePlan::resolve(kind, effective_outputs) {
+            self.refusal = Some(refusal::shown_error(&err));
+            return;
+        }
         let request = ExportRequest {
             output,
             zip: self.format == Format::Zip,
@@ -906,6 +992,7 @@ impl ProductionDialog {
                 // and the Gerber job carry it (live QA: the ODB++ dates
                 // were the 1970 placeholder).
                 creation_date: self.options.creation_date.clone().or_else(export_date),
+                outputs: effective_outputs,
                 ..self.options.clone()
             },
         };
@@ -1006,6 +1093,14 @@ impl ProductionDialog {
             );
             return;
         }
+        let kind = ReleaseKind::VariantsArchive {
+            panelized: document.project.production.panel.is_some(),
+        };
+        let effective_outputs = ReleaseCapabilities::for_kind(kind).mask(self.options.outputs);
+        if let Err(err) = ReleasePlan::resolve(kind, effective_outputs) {
+            self.refusal = Some(refusal::shown_error(&err));
+            return;
+        }
         let request = ExportRequest {
             output,
             zip: self.format == Format::Zip,
@@ -1013,6 +1108,7 @@ impl ProductionDialog {
             options: FabricationOptions {
                 base_name: Some(stem),
                 creation_date: self.options.creation_date.clone().or_else(export_date),
+                outputs: effective_outputs,
                 ..self.options.clone()
             },
         };
@@ -1062,6 +1158,183 @@ impl ProductionDialog {
         }
     }
 
+    /// Run mixed-panel suggestion off the UI thread, caching its cheap
+    /// [`MixedPanelStalenessKey`] upon completion.
+    pub(super) fn start_mixed_panel_suggest(&mut self, ctx: &egui::Context, engine: &Engine) {
+        if self.panel.mixed.suggesting.is_some() || self.busy() {
+            return;
+        }
+        let parsed = match parse_mixed_panel_form(self) {
+            Ok(p) => p,
+            Err(err) => {
+                self.panel.error = Some(err);
+                return;
+            }
+        };
+        let key = mixed_panel_staleness_key(self, engine);
+        let current_doc = engine.document().clone();
+        let this_prefix = self.panel.mixed.this_board_prefix.clone();
+        let extra_boards = self.panel.mixed.extra_boards.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("sparksmith-mixed-panel-suggest".into())
+            .spawn(sparksmith_core::library::standards::carried(move || {
+                let mut boards: Vec<MixedPanelBoard<'_>> =
+                    Vec::with_capacity(1 + extra_boards.len());
+                boards.push(MixedPanelBoard {
+                    id: this_prefix.as_str(),
+                    prefix: this_prefix.as_str(),
+                    title: Some(current_doc.project.name.as_str()),
+                    project_path: None,
+                    project: &current_doc.project,
+                    drafts: &current_doc.drafts,
+                    count: parsed.this_board_count,
+                });
+                for (entry, count) in extra_boards.iter().zip(parsed.extra_counts.iter().copied()) {
+                    boards.push(MixedPanelBoard {
+                        id: entry.id.as_str(),
+                        prefix: entry.prefix.as_str(),
+                        title: Some(entry.title.as_str()),
+                        project_path: entry.path.to_str(),
+                        project: &entry.project,
+                        drafts: &entry.drafts,
+                        count,
+                    });
+                }
+                let result = plan_mixed_panel(&boards, &parsed.request).map_err(|e| format!("{e}"));
+                let _ = tx.send(result);
+                repaint.request_repaint();
+            }));
+        match spawned {
+            Ok(_) => {
+                self.panel.mixed.suggesting = Some((key, rx));
+                self.panel.error = None;
+            }
+            Err(error) => {
+                self.panel.error = Some(format!("Mixed-panel suggest could not start: {error}"));
+            }
+        }
+    }
+
+    /// Run atomic staged mixed-panel export through the shared background
+    /// export worker with live progress steps, full fingerprint check, and
+    /// `ControlFlow::Break(())` cancellation (`D9`).
+    pub(super) fn start_export_mixed_panel(
+        &mut self,
+        ctx: &egui::Context,
+        engine: &Engine,
+        output: PathBuf,
+        stem: String,
+    ) {
+        if self.exporting.is_some() || self.panel.mixed.suggesting.is_some() {
+            return;
+        }
+        let Some(plan) = self.panel.mixed.plan.clone() else {
+            self.panel.error = Some("Run Suggest mixed panel first".into());
+            return;
+        };
+        let parsed = match parse_mixed_panel_form(self) {
+            Ok(p) => p,
+            Err(err) => {
+                self.panel.error = Some(err);
+                return;
+            }
+        };
+        let effective_outputs =
+            ReleaseCapabilities::for_kind(ReleaseKind::MixedPanel).mask(self.options.outputs);
+        if let Err(err) = ReleasePlan::resolve(ReleaseKind::MixedPanel, effective_outputs) {
+            self.panel.error = Some(refusal::shown_error(&err));
+            return;
+        }
+        let profile = match self.profile() {
+            Ok(p) => p,
+            Err(err) => {
+                self.panel.error = Some(err);
+                return;
+            }
+        };
+        let current_doc = engine.document().clone();
+        let checks = *engine.check_settings();
+        let this_prefix = self.panel.mixed.this_board_prefix.clone();
+        let extra_boards = self.panel.mixed.extra_boards.clone();
+        let zip = self.format == Format::Zip;
+        let opts = FabricationOptions {
+            base_name: Some(stem.clone()),
+            creation_date: self.options.creation_date.clone().or_else(export_date),
+            outputs: effective_outputs,
+            ..self.options.clone()
+        };
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop = Arc::clone(&stop);
+        let spawned = std::thread::Builder::new()
+            .name("sparksmith-mixed-panel-export".into())
+            .spawn(sparksmith_core::library::standards::carried(move || {
+                let mut shown = 0;
+                let mut progress = |p: Progress| {
+                    if stop.load(Ordering::Relaxed) {
+                        return ControlFlow::Break(());
+                    }
+                    if p.step != shown {
+                        shown = p.step;
+                        let _ = sender.send(ExportMessage::Progress(p));
+                        repaint.request_repaint();
+                    }
+                    ControlFlow::Continue(())
+                };
+                let mut boards: Vec<MixedPanelBoard<'_>> =
+                    Vec::with_capacity(1 + extra_boards.len());
+                boards.push(MixedPanelBoard {
+                    id: this_prefix.as_str(),
+                    prefix: this_prefix.as_str(),
+                    title: Some(current_doc.project.name.as_str()),
+                    project_path: None,
+                    project: &current_doc.project,
+                    drafts: &current_doc.drafts,
+                    count: parsed.this_board_count,
+                });
+                for (entry, count) in extra_boards.iter().zip(parsed.extra_counts.iter().copied()) {
+                    boards.push(MixedPanelBoard {
+                        id: entry.id.as_str(),
+                        prefix: entry.prefix.as_str(),
+                        title: Some(entry.title.as_str()),
+                        project_path: entry.path.to_str(),
+                        project: &entry.project,
+                        drafts: &entry.drafts,
+                        count,
+                    });
+                }
+                let req = MixedPanelExportRequest {
+                    output,
+                    zip,
+                    stem,
+                    profile,
+                    options: opts,
+                    boards: &boards,
+                    plan: &plan,
+                };
+                let result = export_mixed_panel_staged(&req, &checks, &mut progress)
+                    .map(|r| r.report)
+                    .map_err(|e| export_error(&e));
+                let _ = sender.send(ExportMessage::Done(result));
+                repaint.request_repaint();
+            }));
+        match spawned {
+            Ok(_) => {
+                self.exporting = Some(receiver);
+                self.written = None;
+                self.refusal = None;
+                self.panel.error = None;
+            }
+            Err(error) => {
+                self.panel.error = Some(format!("Mixed-panel export could not start: {error}"));
+            }
+        }
+    }
+
     /// Stop the running export: it ends at its next step, or within the
     /// read-back, and writes nothing.
     pub(super) fn stop(&self) {
@@ -1071,6 +1344,15 @@ impl ProductionDialog {
     /// Whether an export is running.
     pub(super) fn busy(&self) -> bool {
         self.exporting.is_some()
+    }
+
+    /// Block until a running background mixed-panel suggest finishes (tests).
+    #[cfg(test)]
+    pub(super) fn wait_mixed_suggest(&mut self) {
+        while self.panel.mixed.suggesting.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.panel.mixed.poll_suggest(&mut self.panel.error);
+        }
     }
 
     /// Block until the running export finishes (tests).
@@ -1283,6 +1565,15 @@ pub(super) fn export_blocked(
     if output.is_none() {
         return Some("Choose where to save the files".into());
     }
+    let kind = if dialog.panel.synced.is_some() {
+        ReleaseKind::RegularPanel
+    } else {
+        ReleaseKind::SingleBoard
+    };
+    let effective = ReleaseCapabilities::for_kind(kind).mask(dialog.options.outputs);
+    if let Err(err) = ReleasePlan::resolve(kind, effective) {
+        return Some(refusal::shown_error(&err));
+    }
     None
 }
 
@@ -1358,6 +1649,7 @@ impl PcbEditor {
             self.chosen_production_folder = Some(folder);
         }
         dialog.poll_export(&ctx);
+        dialog.panel.mixed.poll_suggest(&mut dialog.panel.error);
         let stem = files_stem(
             engine.project(),
             &dialog.options,
@@ -1596,13 +1888,32 @@ fn body(
         }
     });
     kit::section(ui, "pcb-production-files", "Files", false, None, |ui| {
+        let kind = active_release_kind(dialog, engine.project());
+        let caps = ReleaseCapabilities::for_kind(kind);
         let o = &mut dialog.options.outputs;
-        kit::check_row(ui, "Gerber and job file", &mut o.gerber);
-        kit::check_row(ui, "Drill and drill map", &mut o.drill);
-        kit::check_row(ui, "Placement and BOM", &mut o.assembly);
-        kit::check_row(ui, "PDF drawings", &mut o.drawings);
-        kit::check_row(ui, "ODB++ v8.1 archive", &mut o.odb);
-        kit::check_row(ui, "IPC-2581 Rev B XML", &mut o.ipc2581);
+        let mut check_opt = |label: &str, supported: bool, flag: &mut bool| {
+            if supported {
+                kit::check_row(ui, label, flag);
+            } else {
+                ui.add_enabled_ui(false, |ui| {
+                    let mut off = false;
+                    kit::check_row(ui, label, &mut off);
+                });
+            }
+        };
+        check_opt("Gerber and job file", caps.gerber, &mut o.gerber);
+        check_opt("Drill and drill map", caps.drill, &mut o.drill);
+        check_opt("Placement and BOM", caps.assembly, &mut o.assembly);
+        check_opt("PDF drawings", caps.drawings, &mut o.drawings);
+        check_opt("ODB++ v8.1 archive", caps.odb, &mut o.odb);
+        check_opt("IPC-2581 Rev B XML", caps.ipc2581, &mut o.ipc2581);
+        if let Some(note) = ReleaseCapabilities::unsupported_note(kind) {
+            kit::hint(ui, note, "");
+        }
+        let effective = caps.mask(*o);
+        if let Err(err) = ReleasePlan::resolve(kind, effective) {
+            kit::hint(ui, &refusal::shown_error(&err), "");
+        }
     });
     let has_variants = !engine.project().variants.list.is_empty();
     kit::section(
@@ -1906,6 +2217,8 @@ fn mixed_panel_body(
     if let Some(idx) = remove_idx {
         dialog.panel.mixed.extra_boards.remove(idx);
         dialog.panel.mixed.plan = None;
+        dialog.panel.mixed.plan_staleness_key = None;
+        dialog.panel.mixed.cached_staleness = None;
     }
 
     kit::row(ui, "Add board", |ui| {
@@ -1956,12 +2269,18 @@ fn mixed_panel_body(
         kit::refusal_wrapped(ui, error);
     }
 
-    let plan_stale = mixed_panel_plan_is_stale(dialog, current_project, &engine.document().drafts);
+    let plan_stale = mixed_panel_plan_is_stale_cached(dialog, engine);
     if plan_stale {
         kit::warning_row(
             ui,
             "Mixed-panel inputs or board revision changed since the last suggestion. Run Suggest mixed panel again before exporting.",
         );
+    }
+    if dialog.panel.mixed.busy_suggesting() {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(Tokens::get().font_small));
+            kit::note(ui, "Packing mixed panel…");
+        });
     }
 
     if let Some(plan) = &dialog.panel.mixed.plan {
@@ -2020,24 +2339,24 @@ fn mixed_panel_body(
         });
     }
 
-    let can_export_mixed = dialog.panel.mixed.plan.is_some()
+    let mixed_outputs =
+        ReleaseCapabilities::for_kind(ReleaseKind::MixedPanel).mask(dialog.options.outputs);
+    let mixed_plan_ok = ReleasePlan::resolve(ReleaseKind::MixedPanel, mixed_outputs).is_ok();
+    let can_suggest_mixed = !dialog.busy() && !dialog.panel.mixed.busy_suggesting();
+    let can_export_mixed = can_suggest_mixed
+        && mixed_plan_ok
+        && dialog.panel.mixed.plan.is_some()
         && !plan_stale
         && stem.and_then(|s| dialog.mixed_panel_output(s)).is_some();
     kit::actions(ui, |ui| {
-        if ui_kit::button(ui, "Suggest mixed panel", Button::Primary)
-            .on_hover_text("Pack all listed boards onto one shared fabrication panel")
-            .clicked()
-        {
-            match run_mixed_panel_suggest(dialog, current_project, &engine.document().drafts) {
-                Ok(plan) => {
-                    dialog.panel.error = None;
-                    dialog.panel.mixed.plan = Some(plan);
-                }
-                Err(err) => {
-                    dialog.panel.error = Some(err);
-                }
+        ui.add_enabled_ui(can_suggest_mixed, |ui| {
+            if ui_kit::button(ui, "Suggest mixed panel", Button::Primary)
+                .on_hover_text("Pack all listed boards onto one shared fabrication panel")
+                .clicked()
+            {
+                dialog.start_mixed_panel_suggest(ui.ctx(), engine);
             }
-        }
+        });
         ui.add_enabled_ui(can_export_mixed, |ui| {
             if ui_kit::button(ui, "Export mixed panel", Button::Normal)
                 .on_hover_text(
@@ -2047,31 +2366,33 @@ fn mixed_panel_body(
                 && let Some(s) = stem
                 && let Some(out_dir) = dialog.mixed_panel_output(s)
             {
-                match export_mixed_panel_to_dir(dialog, engine, &out_dir, s) {
-                    Ok(report) => {
-                        dialog.panel.error = None;
-                        toast::post(
-                            ui.ctx(),
-                            Level::Ok,
-                            format!("Wrote {} mixed-panel files", report.files.len()),
-                            Vec::new(),
-                        );
-                        dialog.written = Some(report);
-                    }
-                    Err(err) => {
-                        dialog.panel.error = Some(err);
-                    }
-                }
+                dialog.start_export_mixed_panel(ui.ctx(), engine, out_dir, s.to_owned());
             }
         });
     });
 }
 
-fn build_mixed_panel_request_and_boards<'a>(
-    dialog: &'a ProductionDialog,
-    current_project: &'a sparksmith_core::Project,
-    current_drafts: &'a Drafts,
-) -> Result<(Vec<MixedPanelBoard<'a>>, MixedPanelSuggestRequest), String> {
+/// Active release kind reflected in the Production dialog's Files section.
+fn active_release_kind(
+    dialog: &ProductionDialog,
+    project: &sparksmith_core::Project,
+) -> ReleaseKind {
+    if dialog.panel.mode == PanelMode::Mixed {
+        ReleaseKind::MixedPanel
+    } else if project.production.panel.is_some() {
+        ReleaseKind::RegularPanel
+    } else {
+        ReleaseKind::SingleBoard
+    }
+}
+
+struct ParsedMixedPanelForm {
+    this_board_count: u32,
+    extra_counts: Vec<u32>,
+    request: MixedPanelSuggestRequest,
+}
+
+fn parse_mixed_panel_form(dialog: &ProductionDialog) -> Result<ParsedMixedPanelForm, String> {
     let parse_count = |raw: &str, label: &str| -> Result<u32, String> {
         let n: u32 = raw
             .trim()
@@ -2098,7 +2419,95 @@ fn build_mixed_panel_request_and_boards<'a>(
     let max_x_nm = parse_mm(&dialog.panel.mixed.max_x_mm, "Max panel X", false)?;
     let max_y_nm = parse_mm(&dialog.panel.mixed.max_y_mm, "Max panel Y", false)?;
 
-    let b1_count = parse_count(&dialog.panel.mixed.this_board_count, "Board 1")?;
+    let this_board_count = parse_count(&dialog.panel.mixed.this_board_count, "Board 1")?;
+    let mut extra_counts = Vec::with_capacity(dialog.panel.mixed.extra_boards.len());
+    for entry in &dialog.panel.mixed.extra_boards {
+        extra_counts.push(parse_count(&entry.count, &entry.prefix)?);
+    }
+
+    let request = MixedPanelSuggestRequest {
+        max_panel_x_nm: Some(max_x_nm),
+        max_panel_y_nm: Some(max_y_nm),
+        rail_width_nm: Some(rail_nm),
+        prefer_method: dialog.panel.mixed.prefer.preference(),
+        ..Default::default()
+    };
+    Ok(ParsedMixedPanelForm {
+        this_board_count,
+        extra_counts,
+        request,
+    })
+}
+
+/// Compute a cheap staleness key from engine opening/revision, extra board
+/// revisions, and mixed-panel form inputs (zero JSON serialization).
+pub(super) fn mixed_panel_staleness_key(
+    dialog: &ProductionDialog,
+    engine: &Engine,
+) -> MixedPanelStalenessKey {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    dialog.panel.mixed.this_board_prefix.hash(&mut hasher);
+    dialog.panel.mixed.this_board_count.hash(&mut hasher);
+    dialog.panel.rail_mm.hash(&mut hasher);
+    dialog.panel.mixed.max_x_mm.hash(&mut hasher);
+    dialog.panel.mixed.max_y_mm.hash(&mut hasher);
+    (dialog.panel.mixed.prefer as u8).hash(&mut hasher);
+    let mut extra_board_revisions = Vec::with_capacity(dialog.panel.mixed.extra_boards.len());
+    for entry in &dialog.panel.mixed.extra_boards {
+        entry.id.hash(&mut hasher);
+        entry.prefix.hash(&mut hasher);
+        entry.count.hash(&mut hasher);
+        extra_board_revisions.push((entry.id.clone(), entry.prefix.clone(), entry.revision));
+    }
+    MixedPanelStalenessKey {
+        active_opening: engine.opening(),
+        active_content_revision: engine.content_revision(),
+        extra_board_revisions,
+        form_hash: hasher.finish(),
+    }
+}
+
+/// Cached UI-frame staleness check (`D9`): idle redraws hit the cheap
+/// [`MixedPanelStalenessKey`] cache and perform zero JSON serialization.
+pub(super) fn mixed_panel_plan_is_stale_cached(
+    dialog: &mut ProductionDialog,
+    engine: &Engine,
+) -> bool {
+    let Some(plan_fp) = dialog
+        .panel
+        .mixed
+        .plan
+        .as_ref()
+        .map(|p| p.input_fingerprint.clone())
+    else {
+        return false;
+    };
+    let key = mixed_panel_staleness_key(dialog, engine);
+    if dialog.panel.mixed.plan_staleness_key.as_ref() == Some(&key) {
+        return false;
+    }
+    if let Some((cached_key, cached_fp, cached_stale)) = &dialog.panel.mixed.cached_staleness
+        && *cached_key == key
+        && *cached_fp == plan_fp
+    {
+        return *cached_stale;
+    }
+    #[cfg(test)]
+    {
+        dialog.panel.mixed.fingerprint_eval_count += 1;
+    }
+    let stale = mixed_panel_plan_is_stale(dialog, engine.project(), &engine.document().drafts);
+    dialog.panel.mixed.cached_staleness = Some((key, plan_fp, stale));
+    stale
+}
+
+fn build_mixed_panel_request_and_boards<'a>(
+    dialog: &'a ProductionDialog,
+    current_project: &'a sparksmith_core::Project,
+    current_drafts: &'a Drafts,
+) -> Result<(Vec<MixedPanelBoard<'a>>, MixedPanelSuggestRequest), String> {
+    let parsed = parse_mixed_panel_form(dialog)?;
     let mut boards: Vec<MixedPanelBoard<'a>> = vec![MixedPanelBoard {
         id: dialog.panel.mixed.this_board_prefix.as_str(),
         prefix: dialog.panel.mixed.this_board_prefix.as_str(),
@@ -2106,13 +2515,15 @@ fn build_mixed_panel_request_and_boards<'a>(
         project_path: None,
         project: current_project,
         drafts: current_drafts,
-        count: b1_count,
+        count: parsed.this_board_count,
     }];
-    let mut extra_counts = Vec::with_capacity(dialog.panel.mixed.extra_boards.len());
-    for entry in &dialog.panel.mixed.extra_boards {
-        extra_counts.push(parse_count(&entry.count, &entry.prefix)?);
-    }
-    for (entry, count) in dialog.panel.mixed.extra_boards.iter().zip(extra_counts) {
+    for (entry, count) in dialog
+        .panel
+        .mixed
+        .extra_boards
+        .iter()
+        .zip(parsed.extra_counts)
+    {
         boards.push(MixedPanelBoard {
             id: entry.id.as_str(),
             prefix: entry.prefix.as_str(),
@@ -2123,15 +2534,7 @@ fn build_mixed_panel_request_and_boards<'a>(
             count,
         });
     }
-
-    let request = MixedPanelSuggestRequest {
-        max_panel_x_nm: Some(max_x_nm),
-        max_panel_y_nm: Some(max_y_nm),
-        rail_width_nm: Some(rail_nm),
-        prefer_method: dialog.panel.mixed.prefer.preference(),
-        ..Default::default()
-    };
-    Ok((boards, request))
+    Ok((boards, parsed.request))
 }
 
 /// Whether the stored [`MixedPanelPlan`] no longer matches the current board
@@ -2157,6 +2560,7 @@ pub(super) fn mixed_panel_plan_is_stale(
 }
 
 /// Compute a revision-bound [`MixedPanelPlan`] via [`plan_mixed_panel`].
+#[cfg(test)]
 pub(super) fn run_mixed_panel_suggest(
     dialog: &ProductionDialog,
     current_project: &sparksmith_core::Project,
@@ -2169,6 +2573,7 @@ pub(super) fn run_mixed_panel_suggest(
 
 /// Atomically stage, preflight-check, readback-verify, and publish the previewed
 /// mixed-board panel into `out_dir` via [`export_mixed_panel_staged`].
+#[cfg(test)]
 pub(super) fn export_mixed_panel_to_dir(
     dialog: &ProductionDialog,
     engine: &Engine,
@@ -2190,9 +2595,14 @@ pub(super) fn export_mixed_panel_to_dir(
     let (boards, _request) =
         build_mixed_panel_request_and_boards(dialog, engine.project(), &engine.document().drafts)?;
     let profile = dialog.profile()?;
+    let effective_outputs =
+        ReleaseCapabilities::for_kind(ReleaseKind::MixedPanel).mask(dialog.options.outputs);
+    ReleasePlan::resolve(ReleaseKind::MixedPanel, effective_outputs)
+        .map_err(|e| refusal::shown_error(&e))?;
     let opts = FabricationOptions {
         base_name: Some(stem.to_owned()),
         creation_date: dialog.options.creation_date.clone().or_else(export_date),
+        outputs: effective_outputs,
         ..dialog.options.clone()
     };
     let req = MixedPanelExportRequest {
@@ -3436,3 +3846,307 @@ fn reason_form(
 #[cfg(test)]
 #[path = "production_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod track_b_tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn setup_mixed_dialog_engine()
+    -> Result<(Engine, tempfile::TempDir, PathBuf), Box<dyn std::error::Error>> {
+        let mut main_proj = Engine::showcase()?.project().clone();
+        main_proj.name = "Main".into();
+        let engine = Engine::from_file(sparksmith_core::format::EditorFile {
+            version: sparksmith_core::format::FILE_VERSION,
+            project: main_proj,
+            drafts: Default::default(),
+        })?;
+        let tmp = tempfile::tempdir()?;
+        let extra_path = tmp.path().join("daughter.sparksmith");
+        let mut daughter = Engine::showcase()?.project().clone();
+        daughter.name = "Daughter".into();
+        sparksmith_io::persistence::write_project(
+            &extra_path,
+            &sparksmith_core::format::EditorFile {
+                version: sparksmith_core::format::FILE_VERSION,
+                project: daughter,
+                drafts: Default::default(),
+            },
+        )?;
+        Ok((engine, tmp, extra_path))
+    }
+
+    /// D9 regression (a): repeated UI redraws with an unchanged mixed-panel
+    /// plan run `mixed_panel_input_fingerprint` at most once (and zero times
+    /// when the plan came from `start_mixed_panel_suggest` with its cached key).
+    #[test]
+    fn mixed_panel_repeated_redraws_cache_staleness_key() -> TestResult {
+        let (engine, tmp, extra_path) = setup_mixed_dialog_engine()?;
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+
+        let mut editor = PcbEditor::default();
+        editor.open_production_in(None);
+        {
+            let d = editor.production.as_mut().ok_or("dialog closed")?;
+            d.location = Some(tmp.path().to_path_buf());
+            d.panel.mode = PanelMode::Mixed;
+            d.panel.mixed.add_board_from_path(extra_path)?;
+            d.start_mixed_panel_suggest(&ctx, &engine);
+            d.wait_mixed_suggest();
+            assert!(
+                d.panel.mixed.plan.is_some(),
+                "background suggest must produce a plan: {:?}",
+                d.panel.error
+            );
+            assert_eq!(d.panel.mixed.fingerprint_eval_count, 0);
+        }
+
+        // Run 10 consecutive UI frames with no edits -> 0 fingerprint evaluations!
+        for _ in 0..10 {
+            let _ = crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(700.0, 1400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = editor.subject_slot(ui, &engine);
+                },
+            );
+        }
+        {
+            let d = editor.production.as_mut().ok_or("dialog closed")?;
+            assert_eq!(
+                d.panel.mixed.fingerprint_eval_count, 0,
+                "idle redraws after background suggest must run 0 fingerprint serializations"
+            );
+
+            // Mutating a form field changes the cheap staleness key -> runs
+            // fingerprint at most ONCE across another 10 idle redraws!
+            d.panel.mixed.extra_boards[0].count = "2".into();
+        }
+        for _ in 0..10 {
+            let _ = crate::test_frame::run(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(700.0, 1400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = editor.subject_slot(ui, &engine);
+                },
+            );
+        }
+        let d = editor.production.as_mut().ok_or("dialog closed")?;
+        assert_eq!(
+            d.panel.mixed.fingerprint_eval_count, 1,
+            "repeated redraws after a single edit must run fingerprint at most once"
+        );
+        Ok(())
+    }
+
+    /// D9 regression (b): cancelling a mixed-panel export during readback
+    /// returns cancelled/stopped and leaves ZERO published files at destination.
+    #[test]
+    fn mixed_panel_export_cancel_during_readback_writes_nothing() -> TestResult {
+        let (engine, tmp, extra_path) = setup_mixed_dialog_engine()?;
+        let ctx = egui::Context::default();
+        let mut d = ProductionDialog::new(None, Some(tmp.path().to_path_buf()));
+        d.panel.mode = PanelMode::Mixed;
+        d.panel.mixed.add_board_from_path(extra_path)?;
+        d.options.outputs.odb = true;
+        d.start_mixed_panel_suggest(&ctx, &engine);
+        d.wait_mixed_suggest();
+        let plan = d.panel.mixed.plan.clone().ok_or("missing mixed plan")?;
+
+        // 1. Direct staged cancellation during step 4 (readback) via ControlFlow::Break(()).
+        let out_direct = tmp.path().join("cancelled-during-readback");
+        let (boards, _) =
+            build_mixed_panel_request_and_boards(&d, engine.project(), &engine.document().drafts)?;
+        let effective =
+            ReleaseCapabilities::for_kind(ReleaseKind::MixedPanel).mask(d.options.outputs);
+        let req = MixedPanelExportRequest {
+            output: out_direct.clone(),
+            zip: false,
+            stem: "duo".into(),
+            profile: None,
+            options: FabricationOptions {
+                base_name: Some("duo".into()),
+                outputs: effective,
+                ..d.options.clone()
+            },
+            boards: &boards,
+            plan: &plan,
+        };
+        let mut saw_readback = false;
+        let res = export_mixed_panel_staged(&req, engine.check_settings(), &mut |p| {
+            if p.step == 4 {
+                saw_readback = true;
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(
+            saw_readback,
+            "expected progress callback to reach step 4 readback, got: {res:?}"
+        );
+        let err = res.err().ok_or("expected cancelled export to return Err")?;
+        assert_eq!(
+            err.diagnostic().rule.as_deref(),
+            Some(fabrication::readback::STOPPED),
+            "expected fabrication.stopped error, got: {err}"
+        );
+        assert!(
+            !out_direct.exists(),
+            "cancelled mixed-panel export must leave zero published files"
+        );
+
+        // 2. Background worker cancellation via `start_export_mixed_panel` + `stop()`
+        //    when readback step 4 starts.
+        let out_bg = tmp.path().join("cancelled-bg-readback");
+        d.start_export_mixed_panel(&ctx, &engine, out_bg.clone(), "duo".into());
+        assert!(d.busy(), "mixed-panel export must run on background worker");
+        let mut stopped = false;
+        while d.busy() {
+            d.poll_export(&ctx);
+            if let Some(p) = &d.progress
+                && p.step >= 4
+                && !stopped
+            {
+                d.stop();
+                stopped = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if stopped {
+            assert!(
+                d.written.is_none(),
+                "stopped background mixed-panel export must not report written files"
+            );
+            assert!(
+                d.refusal.as_deref().is_some_and(|r| r.contains("stopped")),
+                "expected stopped refusal, got: {:?}",
+                d.refusal
+            );
+            assert!(
+                !out_bg.exists(),
+                "stopped background mixed-panel export must publish zero files"
+            );
+        }
+        Ok(())
+    }
+
+    /// D5 Desktop UI regression: `Files` section reflects core `ReleaseCapabilities`
+    /// notes and disables unsupported formats across RegularPanel and MixedPanel.
+    #[test]
+    fn files_section_shows_core_release_capability_notes() -> TestResult {
+        let (engine, tmp, _) = setup_mixed_dialog_engine()?;
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+
+        let mut editor = PcbEditor::default();
+        editor.open_production_in(None);
+        {
+            let d = editor.production.as_mut().ok_or("dialog closed")?;
+            d.location = Some(tmp.path().to_path_buf());
+            d.panel.mode = PanelMode::Mixed;
+        }
+        let output = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(700.0, 1400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = editor.subject_slot(ui, &engine);
+            },
+        );
+        fn find_pos(shape: &egui::Shape, label: &str, out: &mut Vec<egui::Pos2>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| find_pos(s, label, out)),
+                egui::Shape::Text(t) if t.galley.job.text == label => {
+                    out.push(t.pos + t.galley.size() * 0.5);
+                }
+                _ => {}
+            }
+        }
+        // Expand the collapsed FILES section by clicking its header.
+        let mut files_pos = Vec::new();
+        for s in &output.shapes {
+            find_pos(&s.shape, "FILES", &mut files_pos);
+        }
+        let header_pt = *files_pos.first().ok_or("missing FILES section header")?;
+        let click_events = vec![
+            egui::Event::PointerMoved(header_pt),
+            egui::Event::PointerButton {
+                pos: header_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: header_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(700.0, 1400.0),
+                )),
+                events: click_events,
+                ..Default::default()
+            },
+            |ui| {
+                let _ = editor.subject_slot(ui, &engine);
+            },
+        );
+        let output = crate::test_frame::run(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(700.0, 1400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = editor.subject_slot(ui, &engine);
+            },
+        );
+        fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect_text(s, out)),
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                _ => {}
+            }
+        }
+        let mut shown = Vec::new();
+        for s in &output.shapes {
+            collect_text(&s.shape, &mut shown);
+        }
+        let expected_note = ReleaseCapabilities::unsupported_note(ReleaseKind::MixedPanel)
+            .ok_or("expected MixedPanel capability note")?;
+        assert!(
+            shown.iter().any(|t| t == expected_note),
+            "expected core capability note '{expected_note}' in UI: {shown:?}"
+        );
+        Ok(())
+    }
+}

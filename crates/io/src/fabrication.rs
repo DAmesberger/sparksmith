@@ -14,7 +14,7 @@ use sparksmith_core::fabrication::mixed_panel::{
 use sparksmith_core::fabrication::variants_archive::{self, VariantSummary, VariantsManifest};
 use sparksmith_core::fabrication::{
     self, DrawingData, FabFile, FabricationOptions, FileGroup, Identity, Outputs, PreflightReport,
-    ProductionSnapshot, readback,
+    ProductionSnapshot, ReleaseKind, ReleasePlan, readback,
 };
 use sparksmith_core::library::Drafts;
 use sparksmith_core::rules::RuleProfile;
@@ -219,6 +219,7 @@ pub fn export(
             _ => Err(Error::Document(readback::stopped())),
         }
     };
+    ReleasePlan::for_project(project, request.options.outputs)?;
     check_output(&request.output, request.zip)?;
     step(1, "Checking the design")?;
     let start = Instant::now();
@@ -340,6 +341,12 @@ pub fn export_all_variants_archive(
         }
     };
 
+    ReleasePlan::resolve(
+        ReleaseKind::VariantsArchive {
+            panelized: project.production.panel.is_some(),
+        },
+        request.options.outputs,
+    )?;
     check_output(&request.output, request.zip)?;
     step(1, "Checking the design")?;
     let start = Instant::now();
@@ -880,6 +887,7 @@ pub fn export_mixed_panel_staged(
         }
     };
 
+    ReleasePlan::resolve(ReleaseKind::MixedPanel, request.options.outputs)?;
     check_output(&request.output, request.zip)?;
     let valid_stem = !request.stem.is_empty()
         && request.stem.len() <= 64
@@ -1682,6 +1690,7 @@ pub mod seeded {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparksmith_core::fabrication::ReleaseCapabilities;
 
     fn request(output: &Path, zip: bool) -> ExportRequest {
         ExportRequest {
@@ -2200,6 +2209,11 @@ mod tests {
         let suggest_req = MixedPanelSuggestRequest::default();
         let plan = plan_mixed_panel(&boards, &suggest_req)?;
 
+        let mixed_opts = FabricationOptions {
+            outputs: ReleaseCapabilities::for_kind(ReleaseKind::MixedPanel).default_outputs(),
+            ..FabricationOptions::default()
+        };
+
         // 1. Changing a count after preview must refuse export as stale with nothing written.
         let stale_dir = tempfile::tempdir()?;
         let stale_boards = [
@@ -2214,7 +2228,7 @@ mod tests {
             zip: false,
             stem: "combo".into(),
             profile: None,
-            options: FabricationOptions::default(),
+            options: mixed_opts.clone(),
             boards: &stale_boards,
             plan: &plan,
         };
@@ -2244,7 +2258,7 @@ mod tests {
             zip: false,
             stem: "combo".into(),
             profile: None,
-            options: FabricationOptions::default(),
+            options: mixed_opts.clone(),
             boards: &edited_boards,
             plan: &plan,
         };
@@ -2286,7 +2300,7 @@ mod tests {
             zip: false,
             stem: "combo".into(),
             profile: None,
-            options: FabricationOptions::default(),
+            options: mixed_opts.clone(),
             boards: &bad_boards,
             plan: &bad_plan,
         };
@@ -2313,7 +2327,7 @@ mod tests {
                 options: FabricationOptions {
                     outputs: Outputs {
                         odb: true,
-                        ..Outputs::default()
+                        ..ReleaseCapabilities::for_kind(ReleaseKind::MixedPanel).default_outputs()
                     },
                     ..FabricationOptions::default()
                 },
@@ -2364,6 +2378,11 @@ mod tests {
         }];
         let plan = plan_mixed_panel(&boards, &MixedPanelSuggestRequest::default())?;
 
+        let mixed_opts = FabricationOptions {
+            outputs: ReleaseCapabilities::for_kind(ReleaseKind::MixedPanel).default_outputs(),
+            ..FabricationOptions::default()
+        };
+
         // 1. Existing non-empty destination directory stays 100% intact.
         let dir = tempfile::tempdir()?;
         let existing = dir.path().join("existing-panel");
@@ -2376,7 +2395,7 @@ mod tests {
             zip: false,
             stem: "combo".into(),
             profile: None,
-            options: FabricationOptions::default(),
+            options: mixed_opts.clone(),
             boards: &boards,
             plan: &plan,
         };
@@ -2408,7 +2427,7 @@ mod tests {
             zip: false,
             stem: "combo".into(),
             profile: None,
-            options: FabricationOptions::default(),
+            options: mixed_opts.clone(),
             boards: &boards,
             plan: &plan,
         };
@@ -2436,7 +2455,7 @@ mod tests {
                 zip: false,
                 stem: "combo".into(),
                 profile: None,
-                options: FabricationOptions::default(),
+                options: mixed_opts,
                 boards: &boards,
                 plan: &plan,
             };
@@ -2572,6 +2591,520 @@ mod tests {
             "unexpected readback error: {err}"
         );
         assert_nothing(fault_dir.path(), "faulted variant archive")?;
+        Ok(())
+    }
+
+    /// D5 regression: regular 2-up panel + IPC-2581 and mixed panel +
+    /// IPC-2581 / drawings-only / empty outputs MUST fail closed BEFORE staging
+    /// with explicit `fabrication.unsupported_output` / `fabrication.empty_outputs`
+    /// errors and ZERO destination files.
+    #[test]
+    fn release_plan_refuses_unsupported_panel_outputs_before_staging() -> Result<()> {
+        let mut engine = sparksmith_core::Engine::showcase()?;
+        let board_size = engine.project().board().bounds().size();
+        let pitch_x = sparksmith_core::units::Nm::from_mm_f64_rounded(board_size[0])?;
+        let pitch_y = sparksmith_core::units::Nm::from_mm_f64_rounded(board_size[1])?;
+        let spec = sparksmith_core::fabrication::panel_suggest::suggest(
+            engine.project(),
+            &sparksmith_core::fabrication::panel_suggest::PanelSuggestRequest {
+                cols: Some(2),
+                rows: Some(1),
+                ..Default::default()
+            },
+        )?
+        .spec;
+        let _ = (pitch_x, pitch_y);
+        let rev = engine.revision();
+        engine.apply(
+            rev,
+            sparksmith_core::Operation::Fabrication(
+                sparksmith_core::fabrication::FabricationCommand::PanelSet { panel: spec },
+            ),
+        )?;
+
+        // 1. Regular 2-up panel + IPC-2581 (alone AND alongside Gerbers) -> refused!
+        let dir = tempfile::tempdir()?;
+        for (label, outputs) in [
+            (
+                "regular-panel-ipc-only",
+                Outputs {
+                    gerber: false,
+                    drill: false,
+                    assembly: false,
+                    drawings: false,
+                    odb: false,
+                    ipc2581: true,
+                },
+            ),
+            (
+                "regular-panel-gerber-and-ipc",
+                Outputs {
+                    ipc2581: true,
+                    ..Outputs::default()
+                },
+            ),
+        ] {
+            let out = dir.path().join(label);
+            let req = ExportRequest {
+                output: out.clone(),
+                zip: false,
+                profile: None,
+                options: FabricationOptions {
+                    outputs,
+                    ..FabricationOptions::default()
+                },
+            };
+            let err = export(
+                engine.project(),
+                engine.drafts(),
+                &req,
+                engine.check_settings(),
+                &mut |_| ControlFlow::Continue(()),
+            )
+            .err()
+            .ok_or_else(|| Error::Invalid(format!("expected refusal for {label}")))?;
+            assert_eq!(
+                err.diagnostic().rule.as_deref(),
+                Some("fabrication.unsupported_output"),
+                "{label}: unexpected error: {err}"
+            );
+            assert!(
+                !out.exists(),
+                "{label}: must not stage or create destination"
+            );
+        }
+
+        // 2. Mixed panel + IPC-2581, drawings-only, drawings+gerber, and all-false -> refused!
+        let board_a = sparksmith_core::Engine::showcase()?.project().clone();
+        let mut board_b = sparksmith_core::Engine::showcase()?.project().clone();
+        board_b.name = "Companion".into();
+        let drafts = Drafts::default();
+        let boards = [
+            MixedPanelBoard {
+                id: "main",
+                prefix: "B1",
+                title: Some("Main"),
+                project_path: None,
+                project: &board_a,
+                drafts: &drafts,
+                count: 1,
+            },
+            MixedPanelBoard {
+                id: "comp",
+                prefix: "B2",
+                title: Some("Companion"),
+                project_path: None,
+                project: &board_b,
+                drafts: &drafts,
+                count: 1,
+            },
+        ];
+        let plan = plan_mixed_panel(&boards, &MixedPanelSuggestRequest::default())?;
+        for (label, outputs, expected_code) in [
+            (
+                "mixed-ipc-only",
+                Outputs {
+                    gerber: false,
+                    drill: false,
+                    assembly: false,
+                    drawings: false,
+                    odb: false,
+                    ipc2581: true,
+                },
+                "fabrication.unsupported_output",
+            ),
+            (
+                "mixed-drawings-only",
+                Outputs {
+                    gerber: false,
+                    drill: false,
+                    assembly: false,
+                    drawings: true,
+                    odb: false,
+                    ipc2581: false,
+                },
+                "fabrication.unsupported_output",
+            ),
+            (
+                "mixed-empty",
+                Outputs {
+                    gerber: false,
+                    drill: false,
+                    assembly: false,
+                    drawings: false,
+                    odb: false,
+                    ipc2581: false,
+                },
+                "fabrication.empty_outputs",
+            ),
+        ] {
+            let out = dir.path().join(label);
+            let req = MixedPanelExportRequest {
+                output: out.clone(),
+                zip: false,
+                stem: "combo".into(),
+                profile: None,
+                options: FabricationOptions {
+                    outputs,
+                    ..FabricationOptions::default()
+                },
+                boards: &boards,
+                plan: &plan,
+            };
+            let err = export_mixed_panel_staged(&req, &Default::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .err()
+            .ok_or_else(|| Error::Invalid(format!("expected refusal for {label}")))?;
+            assert_eq!(
+                err.diagnostic().rule.as_deref(),
+                Some(expected_code),
+                "{label}: expected {expected_code}, got: {err}"
+            );
+            assert!(
+                !out.exists(),
+                "{label}: must not stage or create destination"
+            );
+        }
+        assert_nothing(dir.path(), "unsupported panel outputs")?;
+        Ok(())
+    }
+
+    /// D7 + X5.2 regression: seeded count-preserving mutations across
+    /// (1) mixed-panel Gerber copper track, (2) regular & mixed-panel CPL X,
+    /// (3) mixed-panel BOM MPN, (4) mixed-panel ODB++ STEP-REPEAT offset, and
+    /// (5) regular IPC-2581 track endpoint MUST ALL refuse publication with
+    /// zero destination files.
+    #[test]
+    fn deep_readback_refuses_count_preserving_seeded_mutations() -> Result<()> {
+        let board_a = sparksmith_core::Engine::showcase()?.project().clone();
+        let mut board_b = sparksmith_core::Engine::showcase()?.project().clone();
+        board_b.name = "Companion".into();
+        let drafts = Drafts::default();
+        let boards = [
+            MixedPanelBoard {
+                id: "main",
+                prefix: "B1",
+                title: Some("Main"),
+                project_path: None,
+                project: &board_a,
+                drafts: &drafts,
+                count: 1,
+            },
+            MixedPanelBoard {
+                id: "comp",
+                prefix: "B2",
+                title: Some("Companion"),
+                project_path: None,
+                project: &board_b,
+                drafts: &drafts,
+                count: 1,
+            },
+        ];
+        let plan = plan_mixed_panel(&boards, &MixedPanelSuggestRequest::default())?;
+        let mixed_opts = FabricationOptions {
+            outputs: Outputs {
+                odb: true,
+                ..ReleaseCapabilities::for_kind(ReleaseKind::MixedPanel).default_outputs()
+            },
+            ..FabricationOptions::default()
+        };
+
+        let shift_first_csv_x = |text: &str| -> String {
+            seeded::first(
+                text,
+                |l| !l.starts_with("Designator,"),
+                |line| {
+                    let mut cols: Vec<String> = line.split(',').map(str::to_owned).collect();
+                    if let Some(x_col) = cols.get_mut(3)
+                        && let Ok(val) = x_col.parse::<f64>()
+                    {
+                        *x_col = format!("{:.4}", val + 1.25);
+                    }
+                    Some(cols.join(","))
+                },
+            )
+        };
+
+        // (1) Shifted mixed-panel Gerber copper track (D01 draw line shifted by 0.5 mm).
+        {
+            let dir = tempfile::tempdir()?;
+            let out = dir.path().join("mut-gerber-track");
+            seeded::seed(
+                &out,
+                seeded::edit("copper-l1-top.gbr", |t| {
+                    seeded::first(
+                        t,
+                        |l| l.starts_with('X') && l.ends_with("D01*"),
+                        |l| Some(seeded::moved(l, 'X', 500_000.0)),
+                    )
+                }),
+            );
+            let req = MixedPanelExportRequest {
+                output: out.clone(),
+                zip: false,
+                stem: "combo".into(),
+                profile: None,
+                options: mixed_opts.clone(),
+                boards: &boards,
+                plan: &plan,
+            };
+            let err = export_mixed_panel_staged(&req, &Default::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .err()
+            .ok_or_else(|| Error::Invalid("expected shifted mixed-panel Gerber refusal".into()))?;
+            assert_eq!(
+                err.diagnostic().rule.as_deref(),
+                Some(readback::MISMATCH),
+                "expected readback mismatch for shifted Gerber track, got: {err}"
+            );
+            assert_nothing(dir.path(), "shifted mixed-panel Gerber track")?;
+        }
+
+        // (2a) Shifted mixed-panel CPL X coordinate with unchanged row count.
+        {
+            let dir = tempfile::tempdir()?;
+            let out = dir.path().join("mut-mixed-cpl-x");
+            seeded::seed(&out, seeded::edit("pos-top.csv", shift_first_csv_x));
+            let req = MixedPanelExportRequest {
+                output: out.clone(),
+                zip: false,
+                stem: "combo".into(),
+                profile: None,
+                options: mixed_opts.clone(),
+                boards: &boards,
+                plan: &plan,
+            };
+            let err = export_mixed_panel_staged(&req, &Default::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .err()
+            .ok_or_else(|| Error::Invalid("expected shifted mixed-panel CPL X refusal".into()))?;
+            assert_eq!(
+                err.diagnostic().rule.as_deref(),
+                Some(readback::MISMATCH),
+                "expected readback mismatch for shifted mixed-panel CPL X, got: {err}"
+            );
+            assert_nothing(dir.path(), "shifted mixed-panel CPL X")?;
+        }
+
+        // (2b) Shifted regular-panel CPL X coordinate with unchanged row count (X5.2).
+        {
+            let mut panel_engine = sparksmith_core::Engine::showcase()?;
+            let spec = sparksmith_core::fabrication::panel_suggest::suggest(
+                panel_engine.project(),
+                &sparksmith_core::fabrication::panel_suggest::PanelSuggestRequest {
+                    cols: Some(2),
+                    rows: Some(1),
+                    ..Default::default()
+                },
+            )?
+            .spec;
+            let rev = panel_engine.revision();
+            panel_engine.apply(
+                rev,
+                sparksmith_core::Operation::Fabrication(
+                    sparksmith_core::fabrication::FabricationCommand::PanelSet { panel: spec },
+                ),
+            )?;
+            let dir = tempfile::tempdir()?;
+            let out = dir.path().join("mut-regular-panel-cpl-x");
+            seeded::seed(&out, seeded::edit("pos-top.csv", shift_first_csv_x));
+            let req = ExportRequest {
+                output: out.clone(),
+                zip: false,
+                profile: None,
+                options: FabricationOptions {
+                    outputs: Outputs {
+                        gerber: false,
+                        drill: false,
+                        assembly: true,
+                        drawings: false,
+                        odb: false,
+                        ipc2581: false,
+                    },
+                    ..FabricationOptions::default()
+                },
+            };
+            let err = export(
+                panel_engine.project(),
+                panel_engine.drafts(),
+                &req,
+                panel_engine.check_settings(),
+                &mut |_| ControlFlow::Continue(()),
+            )
+            .err()
+            .ok_or_else(|| Error::Invalid("expected shifted regular-panel CPL X refusal".into()))?;
+            assert_eq!(
+                err.diagnostic().rule.as_deref(),
+                Some(readback::MISMATCH),
+                "expected readback mismatch for shifted regular-panel CPL X, got: {err}"
+            );
+            assert_nothing(dir.path(), "shifted regular-panel CPL X")?;
+        }
+
+        // (3) Altered BOM MPN in mixed-panel `bom.csv` (unchanged row count & qty).
+        {
+            let dir = tempfile::tempdir()?;
+            let out = dir.path().join("mut-mixed-bom-mpn");
+            seeded::seed(
+                &out,
+                seeded::edit("bom.csv", |text| {
+                    seeded::first(
+                        text,
+                        |l| !l.starts_with("Line,"),
+                        |line| {
+                            let mut cols: Vec<String> =
+                                line.split(',').map(str::to_owned).collect();
+                            if let Some(mpn_col) = cols.get_mut(6) {
+                                *mpn_col = "WRONG-MPN-9999".to_owned();
+                            }
+                            Some(cols.join(","))
+                        },
+                    )
+                }),
+            );
+            let req = MixedPanelExportRequest {
+                output: out.clone(),
+                zip: false,
+                stem: "combo".into(),
+                profile: None,
+                options: mixed_opts.clone(),
+                boards: &boards,
+                plan: &plan,
+            };
+            let err = export_mixed_panel_staged(&req, &Default::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .err()
+            .ok_or_else(|| Error::Invalid("expected altered mixed-panel BOM MPN refusal".into()))?;
+            assert_eq!(
+                err.diagnostic().rule.as_deref(),
+                Some(readback::MISMATCH),
+                "expected readback mismatch for altered BOM MPN, got: {err}"
+            );
+            assert_nothing(dir.path(), "altered mixed-panel BOM MPN")?;
+        }
+
+        // (4) Shifted ODB++ `STEP-REPEAT` X offset in mixed-panel `odb.tgz`.
+        {
+            let dir = tempfile::tempdir()?;
+            let out = dir.path().join("mut-mixed-odb-sr");
+            seeded::seed(
+                &out,
+                Box::new(|files| {
+                    for file in files.iter_mut().filter(|f| f.name.ends_with("-odb.tgz")) {
+                        if let Ok(mut tree) =
+                            sparksmith_core::fabrication::odb::unpack_tgz(&file.bytes)
+                        {
+                            for (path, data) in &mut tree {
+                                if path.ends_with("/steps/panel/stephdr")
+                                    && let Ok(text) = String::from_utf8(data.clone())
+                                {
+                                    let mutated = seeded::first(
+                                        &text,
+                                        |l| l.trim_start().starts_with("X="),
+                                        |l| {
+                                            if let Some((prefix, val_s)) = l.split_once('=')
+                                                && let Ok(v) = val_s.trim().parse::<f64>()
+                                            {
+                                                Some(format!("{prefix}={:.6}", v + 2.5))
+                                            } else {
+                                                Some(l.to_owned())
+                                            }
+                                        },
+                                    );
+                                    *data = mutated.into_bytes();
+                                }
+                            }
+                            if let Ok(repacked) = sparksmith_core::fabrication::odb::pack_tgz(&tree)
+                            {
+                                file.bytes = repacked;
+                            }
+                        }
+                    }
+                }),
+            );
+            let req = MixedPanelExportRequest {
+                output: out.clone(),
+                zip: false,
+                stem: "combo".into(),
+                profile: None,
+                options: mixed_opts,
+                boards: &boards,
+                plan: &plan,
+            };
+            let err = export_mixed_panel_staged(&req, &Default::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .err()
+            .ok_or_else(|| Error::Invalid("expected shifted ODB++ STEP-REPEAT refusal".into()))?;
+            assert_eq!(
+                err.diagnostic().rule.as_deref(),
+                Some(readback::MISMATCH),
+                "expected readback mismatch for shifted STEP-REPEAT, got: {err}"
+            );
+            assert_nothing(dir.path(), "shifted mixed-panel ODB++ STEP-REPEAT")?;
+        }
+
+        // (5) Shifted regular IPC-2581 copper track endpoint with unchanged line count.
+        {
+            let dir = tempfile::tempdir()?;
+            let out = dir.path().join("mut-ipc2581-track");
+            seeded::seed(
+                &out,
+                seeded::edit("ipc2581.xml", |text| {
+                    seeded::first(
+                        text,
+                        |l| l.contains("<Line startX="),
+                        |line| {
+                            if let Some(pos) = line.find("startX=\"") {
+                                let after = &line[pos + 8..];
+                                if let Some(end) = after.find('"')
+                                    && let Ok(v) = after[..end].parse::<f64>()
+                                {
+                                    return Some(format!(
+                                        "{}startX=\"{:.6}\"{}",
+                                        &line[..pos],
+                                        v + 1.0,
+                                        &after[end + 1..]
+                                    ));
+                                }
+                            }
+                            Some(line.to_owned())
+                        },
+                    )
+                }),
+            );
+            let req = ExportRequest {
+                output: out.clone(),
+                zip: false,
+                profile: None,
+                options: FabricationOptions {
+                    outputs: Outputs {
+                        gerber: false,
+                        drill: false,
+                        assembly: false,
+                        drawings: false,
+                        odb: false,
+                        ipc2581: true,
+                    },
+                    ..FabricationOptions::default()
+                },
+            };
+            let err = export(&board_a, &drafts, &req, &Default::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .err()
+            .ok_or_else(|| Error::Invalid("expected shifted IPC-2581 track refusal".into()))?;
+            assert_eq!(
+                err.diagnostic().rule.as_deref(),
+                Some(readback::MISMATCH),
+                "expected readback mismatch for shifted IPC-2581 track, got: {err}"
+            );
+            assert_nothing(dir.path(), "shifted IPC-2581 track")?;
+        }
         Ok(())
     }
 }

@@ -1837,7 +1837,10 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
             base_name: Some("asmcore".into()),
             outputs: Outputs {
                 odb: true,
-                ..Outputs::default()
+                ..sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
+                    sparksmith_core::fabrication::ReleaseKind::MixedPanel,
+                )
+                .default_outputs()
             },
             ..Default::default()
         },
@@ -1894,7 +1897,10 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
             options: FabricationOptions {
                 outputs: Outputs {
                     odb: true,
-                    ..Outputs::default()
+                    ..sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
+                        sparksmith_core::fabrication::ReleaseKind::MixedPanel,
+                    )
+                    .default_outputs()
                 },
                 ..Default::default()
             },
@@ -1926,7 +1932,13 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
             zip: true,
             stem: "combo4l".into(),
             profile: Some(proto_profile.clone()),
-            options: FabricationOptions::default(),
+            options: FabricationOptions {
+                outputs: sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
+                    sparksmith_core::fabrication::ReleaseKind::MixedPanel,
+                )
+                .default_outputs(),
+                ..Default::default()
+            },
             boards: &panel_boards,
             plan: &plan,
         },
@@ -1960,7 +1972,13 @@ fn four_layer_cross_caller_fabrication_and_board_selection_regression() -> Falli
             zip: false,
             stem: "combo4l".into(),
             profile: None,
-            options: FabricationOptions::default(),
+            options: FabricationOptions {
+                outputs: sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
+                    sparksmith_core::fabrication::ReleaseKind::MixedPanel,
+                )
+                .default_outputs(),
+                ..Default::default()
+            },
             boards: &stale_boards,
             plan: &plan,
         },
@@ -2310,6 +2328,10 @@ fn four_layer_variant_only_change_preserves_copper_and_drills_across_all_callers
             profile: None,
             options: FabricationOptions {
                 creation_date: None,
+                outputs: sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
+                    sparksmith_core::fabrication::ReleaseKind::MixedPanel,
+                )
+                .default_outputs(),
                 ..Default::default()
             },
             boards: &def_panel_boards,
@@ -2428,6 +2450,10 @@ fn four_layer_variant_only_change_preserves_copper_and_drills_across_all_callers
             profile: None,
             options: FabricationOptions {
                 creation_date: None,
+                outputs: sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
+                    sparksmith_core::fabrication::ReleaseKind::MixedPanel,
+                )
+                .default_outputs(),
                 ..Default::default()
             },
             boards: &lite_panel_boards,
@@ -2676,7 +2702,13 @@ fn failed_replacement_and_readback_faults_fail_closed_across_callers() -> Fallib
             zip: false,
             stem: "combo4l".into(),
             profile: None,
-            options: FabricationOptions::default(),
+            options: FabricationOptions {
+                outputs: sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
+                    sparksmith_core::fabrication::ReleaseKind::MixedPanel,
+                )
+                .default_outputs(),
+                ..Default::default()
+            },
             boards: &panel_boards,
             plan: &plan,
         },
@@ -2699,7 +2731,13 @@ fn failed_replacement_and_readback_faults_fail_closed_across_callers() -> Fallib
             zip: true,
             stem: "combo4l".into(),
             profile: None,
-            options: FabricationOptions::default(),
+            options: FabricationOptions {
+                outputs: sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
+                    sparksmith_core::fabrication::ReleaseKind::MixedPanel,
+                )
+                .default_outputs(),
+                ..Default::default()
+            },
             boards: &panel_boards,
             plan: &plan,
         },
@@ -2773,7 +2811,13 @@ fn failed_replacement_and_readback_faults_fail_closed_across_callers() -> Fallib
                 zip,
                 stem: "combo4l".into(),
                 profile: None,
-                options: FabricationOptions::default(),
+                options: FabricationOptions {
+                    outputs: sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
+                        sparksmith_core::fabrication::ReleaseKind::MixedPanel,
+                    )
+                    .default_outputs(),
+                    ..Default::default()
+                },
                 boards: &panel_boards,
                 plan: &plan,
             },

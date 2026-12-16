@@ -322,7 +322,10 @@ fn mixed_board_gerber_multi_step_odb_and_unified_cpl_bom() -> Fallible<()> {
     let opts = FabricationOptions {
         outputs: Outputs {
             odb: true,
-            ..Outputs::default()
+            ..crate::fabrication::ReleaseCapabilities::for_kind(
+                crate::fabrication::ReleaseKind::MixedPanel,
+            )
+            .default_outputs()
         },
         ..FabricationOptions::default()
     };
@@ -756,5 +759,274 @@ fn panel_and_mixed_panel_excellon_preserve_via_spans_and_readback_rejects_collap
                 .any(|m| m.file == "mixed_hdi-L1-L2-blind.drl"),
         "mixed-panel readback MUST reject blind via moved into L1-L4 PTH.drl, got: {mixed_bad:?}"
     );
+    Ok(())
+}
+
+/// D6 regression (a): swapping board IDs `("a", "b")` vs `("z", "b")` when
+/// participating boards disagree on `mask_top` MUST yield an identical,
+/// order-independent refusal rather than silently dropping solder mask based on
+/// sorted `BTreeMap` key order.
+#[test]
+fn mixed_panel_stackup_refuses_conflicting_mask_order_independently() -> Fallible<()> {
+    let masked = Engine::showcase()?.project().clone();
+    let mut unmasked = Engine::showcase()?.project().clone();
+    unmasked.stackup.mask_top = false;
+
+    let run_pair = |id_masked: &str, id_unmasked: &str| -> Fallible<(Option<String>, String)> {
+        let inputs = [
+            MixedBoardInput {
+                id: id_masked,
+                prefix: id_masked,
+                title: None,
+                project_path: None,
+                project: &masked,
+                count: 1,
+            },
+            MixedBoardInput {
+                id: id_unmasked,
+                prefix: id_unmasked,
+                title: None,
+                project_path: None,
+                project: &unmasked,
+                count: 1,
+            },
+        ];
+        let err = mixed_panel::suggest_mixed(&inputs, &MixedPanelSuggestRequest::default())
+            .err()
+            .ok_or("expected stackup_mismatch refusal")?;
+        Ok((err.rule().map(str::to_owned), err.to_string()))
+    };
+
+    let (rule_ab, msg_ab) = run_pair("a", "b")?;
+    let (rule_zb, msg_zb) = run_pair("z", "b")?;
+    assert_eq!(
+        rule_ab.as_deref(),
+        Some("fabrication.mixed_panel.stackup_mismatch")
+    );
+    assert!(
+        msg_ab.contains("mask_top"),
+        "expected mask_top mismatch message for (a, b), got: {msg_ab}"
+    );
+    assert_eq!(
+        (rule_ab, msg_ab),
+        (rule_zb, msg_zb),
+        "refusal must be identical regardless of sorted board ID order"
+    );
+
+    // Direct `resolve_mixed_panel_stackup` must also refuse identically under ID swap.
+    let mut map_ab = BTreeMap::new();
+    map_ab.insert("a".to_owned(), &masked);
+    map_ab.insert("b".to_owned(), &unmasked);
+    let mut map_zb = BTreeMap::new();
+    map_zb.insert("z".to_owned(), &masked);
+    map_zb.insert("b".to_owned(), &unmasked);
+    let r_ab = mixed_panel::resolve_mixed_panel_stackup(&map_ab, ["a", "b"])
+        .err()
+        .ok_or("expected (a, b) stackup refusal")?;
+    let r_zb = mixed_panel::resolve_mixed_panel_stackup(&map_zb, ["b", "z"])
+        .err()
+        .ok_or("expected (z, b) stackup refusal")?;
+    assert_eq!(r_ab.rule(), r_zb.rule());
+    assert_eq!(r_ab.to_string(), r_zb.to_string());
+    Ok(())
+}
+
+/// D6 regression (b): two 2-layer boards with incompatible total board
+/// thickness (`1.6 mm` vs `0.8 mm`) MUST be refused explicitly even though they
+/// have the same copper layer count.
+#[test]
+fn mixed_panel_stackup_refuses_incompatible_board_thickness() -> Fallible<()> {
+    let thick_16 = Engine::default().project().clone();
+    let mut thin_08 = Engine::default().project().clone();
+    assert_eq!(thick_16.stackup.copper.len(), 2);
+    assert_eq!(thin_08.stackup.dielectrics.len(), 1);
+    // Reduce core thickness so total board thickness drops from ~1.6 mm to ~0.8 mm.
+    let target_core_mm = (0.8
+        - thin_08
+            .stackup
+            .copper
+            .iter()
+            .map(|c| c.thickness_mm())
+            .sum::<f64>())
+    .max(0.1);
+    thin_08.stackup.dielectrics[0].thickness_nm = Nm::from_mm_f64_rounded(target_core_mm)?;
+    assert!((thick_16.stackup.thickness_mm() - thin_08.stackup.thickness_mm()).abs() > 0.5);
+
+    let inputs = [
+        MixedBoardInput {
+            id: "thick",
+            prefix: "B1",
+            title: None,
+            project_path: None,
+            project: &thick_16,
+            count: 1,
+        },
+        MixedBoardInput {
+            id: "thin",
+            prefix: "B2",
+            title: None,
+            project_path: None,
+            project: &thin_08,
+            count: 1,
+        },
+    ];
+    let err = mixed_panel::suggest_mixed(&inputs, &MixedPanelSuggestRequest::default())
+        .err()
+        .ok_or("expected 1.6 mm vs 0.8 mm mixed panel to be refused")?;
+    assert_eq!(err.rule(), Some("fabrication.mixed_panel.stackup_mismatch"));
+    assert!(
+        err.to_string().contains("thickness"),
+        "expected thickness incompatibility refusal, got: {err}"
+    );
+    Ok(())
+}
+
+/// D6 extended regression: participating boards MUST agree on `pad_finish`
+/// (ENIG vs HASL), `mask_colour` (Black vs Green), and `rules.profile`
+/// (e.g. JLCPCB vs AISLER) in an order-independent way, while matching
+/// fabrication/profile settings (including all `None` profiles) pass.
+#[test]
+fn mixed_panel_stackup_refuses_conflicting_finish_colour_and_profile() -> Fallible<()> {
+    let base = Engine::showcase()?.project().clone();
+
+    let assert_order_independent_refusal =
+        |other: &crate::model::Project, needle: &str| -> Fallible<()> {
+            let run_pair = |id1: &str, id2: &str| -> Fallible<(Option<String>, String)> {
+                let inputs = [
+                    MixedBoardInput {
+                        id: id1,
+                        prefix: id1,
+                        title: None,
+                        project_path: None,
+                        project: &base,
+                        count: 1,
+                    },
+                    MixedBoardInput {
+                        id: id2,
+                        prefix: id2,
+                        title: None,
+                        project_path: None,
+                        project: other,
+                        count: 1,
+                    },
+                ];
+                let err = mixed_panel::suggest_mixed(&inputs, &MixedPanelSuggestRequest::default())
+                    .err()
+                    .ok_or_else(|| format!("expected refusal containing '{needle}'"))?;
+                Ok((err.rule().map(str::to_owned), err.to_string()))
+            };
+            let (rule_ab, msg_ab) = run_pair("a", "b")?;
+            let (rule_zb, msg_zb) = run_pair("z", "b")?;
+            assert_eq!(
+                rule_ab.as_deref(),
+                Some("fabrication.mixed_panel.stackup_mismatch")
+            );
+            assert!(
+                msg_ab.contains(needle),
+                "expected stackup_mismatch mentioning '{needle}', got: {msg_ab}"
+            );
+            assert_eq!(
+                (rule_ab, msg_ab),
+                (rule_zb, msg_zb),
+                "refusal for '{needle}' must be identical under board ID permutation"
+            );
+            Ok(())
+        };
+
+    // (a) Differing pad_finish (ENIG vs HASL)
+    let mut hasl = base.clone();
+    hasl.fabrication.pad_finish = if base.fabrication.pad_finish == crate::model::PadFinish::Enig {
+        crate::model::PadFinish::Hasl
+    } else {
+        crate::model::PadFinish::Enig
+    };
+    assert_order_independent_refusal(&hasl, "pad finish")?;
+
+    // (b) Differing mask_colour (Black vs Green)
+    let mut black_mask = base.clone();
+    black_mask.fabrication.mask_colour =
+        if base.fabrication.mask_colour == crate::model::MaskColour::Black {
+            crate::model::MaskColour::Green
+        } else {
+            crate::model::MaskColour::Black
+        };
+    assert_order_independent_refusal(&black_mask, "solder mask colour")?;
+
+    // (c) Differing fab profile (JLCPCB vs AISLER)
+    let mut jlcpcb_prof = crate::rules::fixtures::prototype()?;
+    jlcpcb_prof.id = "jlcpcb-4l".into();
+    jlcpcb_prof.name = "JLCPCB 4-Layer".into();
+    let mut aisler_prof = crate::rules::fixtures::prototype()?;
+    aisler_prof.id = "aisler-4l".into();
+    aisler_prof.name = "AISLER 4-Layer".into();
+
+    let mut b_jlc = base.clone();
+    b_jlc.rules.profile = Some(jlcpcb_prof);
+    let mut b_aisler = base.clone();
+    b_aisler.rules.profile = Some(aisler_prof);
+    let run_profiles = |id1: &str, id2: &str| -> Fallible<(Option<String>, String)> {
+        let inputs = [
+            MixedBoardInput {
+                id: id1,
+                prefix: id1,
+                title: None,
+                project_path: None,
+                project: &b_jlc,
+                count: 1,
+            },
+            MixedBoardInput {
+                id: id2,
+                prefix: id2,
+                title: None,
+                project_path: None,
+                project: &b_aisler,
+                count: 1,
+            },
+        ];
+        let err = mixed_panel::suggest_mixed(&inputs, &MixedPanelSuggestRequest::default())
+            .err()
+            .ok_or("expected differing fab profile refusal")?;
+        Ok((err.rule().map(str::to_owned), err.to_string()))
+    };
+    let (pr_ab, pm_ab) = run_profiles("a", "b")?;
+    let (pr_zb, pm_zb) = run_profiles("z", "b")?;
+    assert_eq!(
+        pr_ab.as_deref(),
+        Some("fabrication.mixed_panel.stackup_mismatch")
+    );
+    assert!(
+        pm_ab.contains("fab profile"),
+        "expected fab profile mismatch, got: {pm_ab}"
+    );
+    assert_eq!(
+        (pr_ab, pm_ab),
+        (pr_zb, pm_zb),
+        "profile refusal must be order-independent"
+    );
+
+    // (d) Identical fabrication + all-None profiles passes cleanly.
+    let mut none_a = base.clone();
+    none_a.rules.profile = None;
+    let none_b = none_a.clone();
+    let ok_inputs = [
+        MixedBoardInput {
+            id: "a",
+            prefix: "B1",
+            title: None,
+            project_path: None,
+            project: &none_a,
+            count: 1,
+        },
+        MixedBoardInput {
+            id: "b",
+            prefix: "B2",
+            title: None,
+            project_path: None,
+            project: &none_b,
+            count: 1,
+        },
+    ];
+    let suggestion = mixed_panel::suggest_mixed(&ok_inputs, &MixedPanelSuggestRequest::default())?;
+    assert_eq!(suggestion.distinct_boards, 2);
     Ok(())
 }
