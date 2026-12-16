@@ -1,5 +1,6 @@
-//! Cross-board electrical connectivity, ERC, and 3D mechanical collision /
-//! clearance verification for multi-board assemblies.
+//! Cross-board electrical continuity ([`CrossBoardNetGraph`]), intra-board Net
+//! Ties, cross-board Net Bridges, ERC, 3D interconnect & port keepout collision
+//! verification, and kinematic solver diagnostics for v2 multi-board assemblies.
 use crate::ffc::ResolvedFfc;
 use crate::flex::validate_flex_board_with_stackup;
 use crate::harness::ResolvedHarness;
@@ -7,14 +8,19 @@ use crate::interconnect::{
     ConnectorPins, ResolvedInterconnect, connector_pins_silent, resolve_all_interconnects,
 };
 use crate::mates::{Aabb3, ResolvedAssembly};
-use crate::model::{AssemblySpec, MateConstraint};
+use crate::mesh::{AssemblyConductorRef, add3, scale3};
+use crate::model::{AssemblySpec, PortRef};
+use crate::solver::{AcyclicTreeSolver, AssemblySolver};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sparksmith_core::completeness;
 use sparksmith_core::geometry::Point3;
 use sparksmith_core::instances;
+use sparksmith_core::instances::ties;
+use sparksmith_core::interface::package::all_board_ports;
 use sparksmith_core::layout;
 use sparksmith_core::library::PackageModel;
+use sparksmith_core::library::tie::JumperState;
 use sparksmith_core::model::Project;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,12 +73,57 @@ pub struct BoardNetMember {
     pub domain: NetDomain,
 }
 
-/// One resolved electrical net spanning one or more boards in the assembly.
+/// One intra-board closed Net Tie joining two nets on the same board.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub struct IntraBoardTieEdge {
+    pub board_id: String,
+    pub designator: String,
+    pub net_a: String,
+    pub net_b: String,
+}
+
+/// One resolved electrical net spanning one or more boards, intra-board closed
+/// Net Ties, inter-board conductors, and explicit cross-board Net Bridges.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CrossBoardNet {
     pub canonical_name: String,
     pub members: Vec<BoardNetMember>,
     pub via_interconnects: Vec<String>,
+    /// Individual physical conductors (FFC pins, harness wires, DirectMate pins)
+    /// belonging to this electrical net for live 3D net highlighting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conductors: Vec<AssemblyConductorRef>,
+    /// Intra-board closed Net Ties traversed by this electrical net.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intra_board_ties: Vec<IntraBoardTieEdge>,
+    /// Explicit cross-board `NetBridge` IDs participating in this net.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net_bridges: Vec<String>,
+}
+
+/// Unified cross-board electrical connectivity graph shared by ERC and live 3D
+/// net highlighting.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrossBoardNetGraph {
+    pub nets: Vec<CrossBoardNet>,
+}
+
+impl CrossBoardNetGraph {
+    /// Look up the merged cross-board net containing `(board_id, net_name)`.
+    pub fn find_by_board_net(&self, board_id: &str, net_name: &str) -> Option<&CrossBoardNet> {
+        self.nets.iter().find(|n| {
+            n.members
+                .iter()
+                .any(|m| m.board_id == board_id && m.net_name.eq_ignore_ascii_case(net_name))
+        })
+    }
+
+    /// Look up the merged cross-board net containing a specific 3D conductor.
+    pub fn find_by_conductor(&self, conductor: &AssemblyConductorRef) -> Option<&CrossBoardNet> {
+        self.nets
+            .iter()
+            .find(|n| n.conductors.iter().any(|c| c == conductor))
+    }
 }
 
 /// Complete cross-board electrical & 3D mechanical verification report.
@@ -82,6 +133,8 @@ pub struct AssemblyCheckReport {
     pub board_count: usize,
     pub interconnect_count: usize,
     pub cross_board_nets: Vec<CrossBoardNet>,
+    #[serde(default)]
+    pub net_graph: CrossBoardNetGraph,
     #[serde(default)]
     pub resolved_interconnects: Vec<ResolvedInterconnect>,
     pub resolved_ffcs: Vec<ResolvedFfc>,
@@ -114,15 +167,104 @@ impl AssemblyCheckReport {
     }
 }
 
-/// Run full parametric mate solving, flex/rigid-flex validation, unified
-/// interconnect resolution, cross-board electrical connectivity & ERC, and 3D
-/// bounding-volume collision/clearance checks on an assembly.
+/// Run full assembly verification using the pure-Rust [`AcyclicTreeSolver`].
+/// Production callers (Desktop, CLI, Automation) should pass
+/// `SolidCraftAssemblySolver` via [`check_assembly_with_solver`].
 pub fn check_assembly(
     spec: &AssemblySpec,
     projects: &BTreeMap<String, &Project>,
 ) -> Result<AssemblyCheckReport, String> {
-    let resolved = ResolvedAssembly::solve(spec, projects)?;
+    check_assembly_with_solver(spec, projects, &AcyclicTreeSolver)
+}
+
+/// Run full parametric mate solving via `solver`, flex/rigid-flex validation,
+/// unified interconnect resolution, cross-board electrical continuity (including
+/// intra-board Net Ties & cross-board Net Bridges), ERC, and mandatory 3D
+/// interconnect/board/component/keepout collision & clearance checks.
+pub fn check_assembly_with_solver(
+    spec: &AssemblySpec,
+    projects: &BTreeMap<String, &Project>,
+    solver: &dyn AssemblySolver,
+) -> Result<AssemblyCheckReport, String> {
+    let resolved = ResolvedAssembly::solve_with_solver(spec, projects, solver)?;
+    check_resolved_assembly(spec, &resolved, projects)
+}
+
+/// Run all ERC, continuity, and 3D collision checks against an already-solved
+/// [`ResolvedAssembly`].
+pub fn check_resolved_assembly(
+    spec: &AssemblySpec,
+    resolved: &ResolvedAssembly,
+    projects: &BTreeMap<String, &Project>,
+) -> Result<AssemblyCheckReport, String> {
     let mut findings: Vec<AssemblyFinding> = Vec::new();
+
+    // 0. Surface kinematic mate solver conflicts, errors, compatibility issues, and under-constrained DOF.
+    for conflict in &resolved.conflicts {
+        findings.push(AssemblyFinding {
+            code: "assembly.mate_conflict".into(),
+            severity: FindingSeverity::Error,
+            message: format!(
+                "Kinematic mate conflict on '{}' ({:?}): {}",
+                conflict.mate_id, conflict.kind, conflict.message
+            ),
+            hint: Some(
+                "Check hole/standoff alignment tolerances, grounded flags, or redundant rigid mates."
+                    .into(),
+            ),
+            boards: conflict.boards.clone(),
+            interconnect: None,
+            at_mm: None,
+        });
+    }
+    for err in &resolved.solver_errors {
+        findings.push(AssemblyFinding {
+            code: "assembly.mate_error".into(),
+            severity: FindingSeverity::Error,
+            message: format!(
+                "Mate '{}' could not be solved: {}",
+                err.mate_id, err.message
+            ),
+            hint: Some("Verify that both referenced MatingPorts exist on their boards.".into()),
+            boards: Vec::new(),
+            interconnect: None,
+            at_mm: None,
+        });
+    }
+    for (mate_id, compat) in &resolved.mate_compatibility {
+        for issue in &compat.issues {
+            findings.push(AssemblyFinding {
+                code: issue.code.clone(),
+                severity: issue.severity,
+                message: format!("Mate '{mate_id}': {}", issue.message),
+                hint: Some("Verify port interface compatibility and keying clocking angle.".into()),
+                boards: Vec::new(),
+                interconnect: None,
+                at_mm: None,
+            });
+        }
+    }
+    if !spec.mates.is_empty() {
+        for (bid, rb) in &resolved.boards {
+            if !rb.grounded && rb.dof > 0 {
+                findings.push(AssemblyFinding {
+                    code: "assembly.board_underconstrained".into(),
+                    severity: FindingSeverity::Warning,
+                    message: format!(
+                        "Board '{}' is under-constrained with {} remaining degree(s) of freedom",
+                        bid, rb.dof
+                    ),
+                    hint: Some(
+                        "Add a second standoff/coaxial mate or rigid connector mate to fully constrain the board."
+                            .into(),
+                    ),
+                    boards: vec![bid.clone()],
+                    interconnect: None,
+                    at_mm: Some(rb.transform.translation),
+                });
+            }
+        }
+    }
 
     // 1. Validate flex & rigid-flex board substrates (bend radii, overlap, stiffeners).
     for board in &spec.boards {
@@ -136,14 +278,61 @@ pub fn check_assembly(
         }
     }
 
-    // 2. Resolve every interconnect uniformly through `InterconnectModel`.
-    let resolved_interconnects = resolve_all_interconnects(spec, &resolved, projects)?;
+    // 2. Resolve every connection uniformly through `InterconnectModel`.
+    let resolved_interconnects = resolve_all_interconnects(spec, resolved, projects)?;
 
-    // Union-Find over `(board_id, net_name)` nodes.
+    // 3. Build unified CrossBoardNetGraph:
+    //    (a) board nets,
+    //    (b) intra-board closed Net Ties via `sparksmith_core::instances::ties::rows(project)`,
+    //    (c) inter-board electrical edges (recording per-pin AssemblyConductorRef),
+    //    (d) explicit cross-board NetBridges.
     let mut uf = NetUnionFind::default();
-    let mut edge_links: Vec<(usize, usize, String)> = Vec::new();
+    let mut edge_links: Vec<(usize, usize, String, AssemblyConductorRef)> = Vec::new();
+    let mut tie_links: Vec<(usize, IntraBoardTieEdge)> = Vec::new();
+    let mut bridge_links: Vec<(usize, String)> = Vec::new();
     let mut pin_cache: BTreeMap<(String, String), Option<ConnectorPins>> = BTreeMap::new();
 
+    // (a) + (b) Intra-board nets and closed Net Ties (`Copper`, `ZeroOhm`, closed `SolderJumper`).
+    for board in &spec.boards {
+        let Some(project) = projects.get(&board.id).copied() else {
+            continue;
+        };
+        for tie in ties::rows(project) {
+            if tie.state != JumperState::Closed {
+                continue;
+            }
+            let net_names: Vec<String> = tie
+                .ends
+                .values()
+                .flatten()
+                .filter_map(|net_id| project.net(*net_id))
+                .map(|n| n.name.clone())
+                .filter(|name| !name.is_empty())
+                .collect();
+            if net_names.len() < 2 {
+                continue;
+            }
+            let first = &net_names[0];
+            let i0 = uf.intern(&board.id, first);
+            for other in net_names.iter().skip(1) {
+                if !other.eq_ignore_ascii_case(first) {
+                    let i1 = uf.intern(&board.id, other);
+                    uf.union(i0, i1);
+                    tie_links.push((
+                        i0,
+                        IntraBoardTieEdge {
+                            board_id: board.id.clone(),
+                            designator: tie.designator.clone(),
+                            net_a: first.clone(),
+                            net_b: other.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    // (c) Inter-board electrical edges from all resolved connections.
     for ric in &resolved_interconnects {
         findings.extend(ric.mechanical_findings.iter().cloned());
 
@@ -180,10 +369,44 @@ pub fn check_assembly(
                     } else if da == NetDomain::Signal || db == NetDomain::Signal {
                         signal_count += 1;
                     }
+
+                    // Decision D2: when mated pins join differing net names without a covering
+                    // NetBridge, still propagate continuity AND emit `assembly.net_name_mismatch` Warning.
+                    if !na.eq_ignore_ascii_case(&nb) {
+                        let covered = spec.net_bridges.iter().any(|br| {
+                            br.matches_edge(&ric.id, &edge.from_board, &na, &edge.to_board, &nb)
+                        });
+                        if !covered {
+                            findings.push(AssemblyFinding {
+                                code: "assembly.net_name_mismatch".into(),
+                                severity: FindingSeverity::Warning,
+                                message: format!(
+                                    "{} '{}' ({}, pin {}↔{}) joins differing net names '{}:{}' ↔ '{}:{}' without an explicit NetBridge",
+                                    ric.kind_label,
+                                    ric.id,
+                                    edge.label,
+                                    edge.conductor.pin_a,
+                                    edge.conductor.pin_b,
+                                    edge.from_board,
+                                    na,
+                                    edge.to_board,
+                                    nb
+                                ),
+                                hint: Some(format!(
+                                    "Approve as a NetBridge between '{}:{}' and '{}:{}' (SignalAlias / StarGround / ShieldBond) or fix the pin mapping.",
+                                    edge.from_board, na, edge.to_board, nb
+                                )),
+                                boards: vec![edge.from_board.clone(), edge.to_board.clone()],
+                                interconnect: Some(ric.id.clone()),
+                                at_mm: None,
+                            });
+                        }
+                    }
+
                     let ia = uf.intern(&edge.from_board, &na);
                     let ib = uf.intern(&edge.to_board, &nb);
                     uf.union(ia, ib);
-                    edge_links.push((ia, ib, ric.id.clone()));
+                    edge_links.push((ia, ib, ric.id.clone(), edge.conductor.clone()));
                 }
                 (Some(na), None) => {
                     findings.push(AssemblyFinding {
@@ -250,7 +473,7 @@ pub fn check_assembly(
                     ric.kind_label, ric.id
                 ),
                 hint: Some(
-                    "Assign at least one conductor/pin pair on this interconnect to GND/VSS for signal return current."
+                    "Assign at least one conductor/pin pair on this connection to GND/VSS for signal return current."
                         .into(),
                 ),
                 boards: touched_boards.into_iter().collect(),
@@ -260,17 +483,29 @@ pub fn check_assembly(
         }
     }
 
-    // 3. Build merged cross-board nets and check voltage-domain mismatches & PWR-GND shorts.
-    let cross_board_nets = build_cross_board_nets(&mut uf, &edge_links);
-    check_merged_net_domains(&cross_board_nets, &mut findings);
+    // (d) Explicit cross-board NetBridges.
+    for br in &spec.net_bridges {
+        let ia = uf.intern(&br.board_a, &br.net_a);
+        let ib = uf.intern(&br.board_b, &br.net_b);
+        uf.union(ia, ib);
+        bridge_links.push((ia, br.id.clone()));
+    }
 
-    // 4. Run 3D bounding-volume collision & clearance checks between boards and bodies.
+    // 4. Build unified CrossBoardNetGraph and check voltage-domain mismatches & PWR-GND shorts.
+    let cross_board_nets = build_cross_board_nets(&mut uf, &edge_links, &tie_links, &bridge_links);
+    check_merged_net_domains(&cross_board_nets, &mut findings);
+    let net_graph = CrossBoardNetGraph {
+        nets: cross_board_nets.clone(),
+    };
+
+    // 5. Run 3D bounding-volume collision, mandatory 3D interconnect collision,
+    //    and port keepout clearance checks.
     let min_clearance_mm = spec
         .min_clearance_nm
         .map_or(DEFAULT_MIN_CLEARANCE_MM, |c| c.to_mm_f64());
     check_3d_collisions_and_clearance(
         spec,
-        &resolved,
+        resolved,
         &resolved_interconnects,
         projects,
         min_clearance_mm,
@@ -289,8 +524,9 @@ pub fn check_assembly(
     Ok(AssemblyCheckReport {
         assembly_name: spec.name.clone(),
         board_count: spec.boards.len(),
-        interconnect_count: spec.interconnects.len(),
+        interconnect_count: spec.connections.len(),
         cross_board_nets,
+        net_graph,
         resolved_interconnects,
         resolved_ffcs,
         resolved_harnesses,
@@ -346,7 +582,9 @@ impl NetUnionFind {
 
 fn build_cross_board_nets(
     uf: &mut NetUnionFind,
-    edges: &[(usize, usize, String)],
+    edges: &[(usize, usize, String, AssemblyConductorRef)],
+    ties: &[(usize, IntraBoardTieEdge)],
+    bridges: &[(usize, String)],
 ) -> Vec<CrossBoardNet> {
     let mut members_by_root: BTreeMap<usize, BTreeSet<BoardNetMember>> = BTreeMap::new();
     for idx in 0..uf.nodes.len() {
@@ -363,9 +601,27 @@ fn build_cross_board_nets(
             });
     }
     let mut ics_by_root: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
-    for (a, _, ic) in edges {
+    let mut conductors_by_root: BTreeMap<usize, BTreeSet<AssemblyConductorRef>> = BTreeMap::new();
+    for (a, _, ic, cond) in edges {
         let root = uf.find(*a);
         ics_by_root.entry(root).or_default().insert(ic.clone());
+        conductors_by_root
+            .entry(root)
+            .or_default()
+            .insert(cond.clone());
+    }
+    let mut ties_by_root: BTreeMap<usize, BTreeSet<IntraBoardTieEdge>> = BTreeMap::new();
+    for (a, tie) in ties {
+        let root = uf.find(*a);
+        ties_by_root.entry(root).or_default().insert(tie.clone());
+    }
+    let mut bridges_by_root: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for (a, br_id) in bridges {
+        let root = uf.find(*a);
+        bridges_by_root
+            .entry(root)
+            .or_default()
+            .insert(br_id.clone());
     }
 
     let mut out = Vec::new();
@@ -379,10 +635,25 @@ fn build_cross_board_nets(
             .remove(&root)
             .map(|s| s.into_iter().collect())
             .unwrap_or_default();
+        let conductors: Vec<AssemblyConductorRef> = conductors_by_root
+            .remove(&root)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default();
+        let intra_board_ties: Vec<IntraBoardTieEdge> = ties_by_root
+            .remove(&root)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default();
+        let net_bridges: Vec<String> = bridges_by_root
+            .remove(&root)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default();
         out.push(CrossBoardNet {
             canonical_name,
             members: members_vec,
             via_interconnects,
+            conductors,
+            intra_board_ties,
+            net_bridges,
         });
     }
     out
@@ -394,13 +665,11 @@ pub fn classify_net_name(name: &str) -> NetDomain {
     if upper.is_empty() {
         return NetDomain::Signal;
     }
-    // Split on separators `_`, `-`, `/`, `+`, ` ` to inspect tokens.
     let tokens: Vec<&str> = upper
         .split(['_', '-', '/', ' ', '+'])
         .filter(|t| !t.is_empty())
         .collect();
 
-    // 1. Ground detection
     let is_gnd_token = |t: &str| {
         matches!(
             t,
@@ -424,7 +693,6 @@ pub fn classify_net_name(name: &str) -> NetDomain {
         return NetDomain::Ground;
     }
 
-    // 2. Well-known voltage-encoded rails (e.g. VBUS = 5V, 3V3 = 3300 mV, 5V0 = 5000 mV, 3.3V = 3300 mV).
     if tokens.contains(&"VBUS") || upper == "VBUS" || upper.starts_with("VBUS_") {
         return NetDomain::PowerMv(5000);
     }
@@ -434,7 +702,6 @@ pub fn classify_net_name(name: &str) -> NetDomain {
         }
     }
 
-    // 3. Generic named power rails (VCC, VDD, VBAT, VIN, AVDD, DVDD).
     let is_pwr_token = |t: &str| {
         matches!(
             t,
@@ -459,7 +726,6 @@ pub fn classify_net_name(name: &str) -> NetDomain {
 }
 
 fn parse_voltage_token_mv(tok: &str) -> Option<u32> {
-    // Pattern A: `3V3`, `1V8`, `5V0`, `12V0`
     if let Some(v_pos) = tok.find('V') {
         let left = &tok[..v_pos];
         let right = &tok[v_pos + 1..];
@@ -482,7 +748,6 @@ fn parse_voltage_token_mv(tok: &str) -> Option<u32> {
                 }
             }
         }
-        // Pattern B: `3.3V`, `1.8V`, `5.0V`
         if right.is_empty()
             && let Some(dot_pos) = left.find('.')
         {
@@ -540,7 +805,6 @@ fn check_merged_net_domains(nets: &[CrossBoardNet], findings: &mut Vec<AssemblyF
         let via = net.via_interconnects.first().cloned();
         let board_list: Vec<String> = boards.into_iter().collect();
 
-        // 1. Power shorted to Ground across boards!
         if has_gnd && (!power_mvs.is_empty() || !power_named.is_empty()) {
             let mut pwr_labels: Vec<String> = power_mvs.values().flatten().cloned().collect();
             pwr_labels.extend(power_named.iter().cloned());
@@ -548,7 +812,7 @@ fn check_merged_net_domains(nets: &[CrossBoardNet], findings: &mut Vec<AssemblyF
                 code: "assembly.power_ground_short".into(),
                 severity: FindingSeverity::Error,
                 message: format!(
-                    "Power rail(s) [{}] shorted to ground [{}] across interconnect(s) [{}]",
+                    "Power rail(s) [{}] shorted to ground [{}] across connection(s) [{}]",
                     pwr_labels.join(", "),
                     gnd_labels.join(", "),
                     net.via_interconnects.join(", ")
@@ -563,7 +827,6 @@ fn check_merged_net_domains(nets: &[CrossBoardNet], findings: &mut Vec<AssemblyF
             });
         }
 
-        // 2. Distinct voltage domains merged across boards (e.g. 3V3 <-> 5V)!
         if power_mvs.len() >= 2 {
             let voltages: Vec<(u32, &Vec<String>)> =
                 power_mvs.iter().map(|(k, v)| (*k, v)).collect();
@@ -580,7 +843,7 @@ fn check_merged_net_domains(nets: &[CrossBoardNet], findings: &mut Vec<AssemblyF
                     code: "assembly.voltage_domain_mismatch".into(),
                     severity: FindingSeverity::Error,
                     message: format!(
-                        "Voltage-domain mismatch across interconnect(s) [{}]: {} are tied together",
+                        "Voltage-domain mismatch across connection(s) [{}]: {} are tied together",
                         net.via_interconnects.join(", "),
                         desc.join(" <-> ")
                     ),
@@ -598,7 +861,7 @@ fn check_merged_net_domains(nets: &[CrossBoardNet], findings: &mut Vec<AssemblyF
 }
 
 // ---------------------------------------------------------------------------
-// 3D board & component bounding-volume collision & clearance checks
+// 3D board, component, interconnect & port-keepout collision/clearance checks
 // ---------------------------------------------------------------------------
 
 struct BodyVolume {
@@ -616,8 +879,7 @@ fn check_3d_collisions_and_clearance(
     min_clearance_mm: f64,
     findings: &mut Vec<AssemblyFinding>,
 ) {
-    // Collect mated connector pairs so intentionally mated headers don't report
-    // false-positive collisions with each other.
+    // Collect mated component pairs from both `AssemblySpec::mates` and `DirectMate` connections.
     let mut mated_pairs: BTreeSet<((String, String), (String, String))> = BTreeSet::new();
     let mut register_mate = |b1: &str, c1: &str, b2: &str, c2: &str| {
         let k1 = (b1.to_owned(), c1.to_ascii_uppercase());
@@ -628,23 +890,45 @@ fn check_3d_collisions_and_clearance(
             mated_pairs.insert((k2, k1));
         }
     };
-    for b in &spec.boards {
-        if let crate::model::BoardPlacement::Mate(mate) = &b.placement {
-            match mate {
-                MateConstraint::StackedBoardToBoard {
-                    parent_board,
-                    parent_connector,
-                    child_connector,
+    let mut mated_component_to_board: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for m in &spec.mates {
+        if m.suppressed {
+            continue;
+        }
+        match (&m.port_a, &m.port_b) {
+            (
+                PortRef::Component {
+                    board: ba,
+                    designator: da,
                     ..
-                }
-                | MateConstraint::RightAngle {
-                    parent_board,
-                    parent_connector,
-                    child_connector,
+                },
+                PortRef::Component {
+                    board: bb,
+                    designator: db,
                     ..
-                } => register_mate(parent_board, parent_connector, &b.id, child_connector),
-                MateConstraint::MountingBossOffset { .. } => {}
+                },
+            ) => register_mate(ba, da, bb, db),
+            (
+                PortRef::Component {
+                    board: ba,
+                    designator: da,
+                    ..
+                },
+                PortRef::BoardHole { board: bb, .. },
+            ) => {
+                mated_component_to_board.insert((ba.clone(), da.to_ascii_uppercase(), bb.clone()));
             }
+            (
+                PortRef::BoardHole { board: ba, .. },
+                PortRef::Component {
+                    board: bb,
+                    designator: db,
+                    ..
+                },
+            ) => {
+                mated_component_to_board.insert((bb.clone(), db.to_ascii_uppercase(), ba.clone()));
+            }
+            _ => {}
         }
     }
     for ric in resolved_interconnects {
@@ -654,15 +938,27 @@ fn check_3d_collisions_and_clearance(
     }
 
     let is_mated = |a: &BodyVolume, b: &BodyVolume| -> bool {
-        let (Some(da), Some(db)) = (&a.designator, &b.designator) else {
-            return false;
-        };
-        let k1 = (a.board_id.clone(), da.to_ascii_uppercase());
-        let k2 = (b.board_id.clone(), db.to_ascii_uppercase());
-        if k1 <= k2 {
-            mated_pairs.contains(&(k1, k2))
-        } else {
-            mated_pairs.contains(&(k2, k1))
+        match (&a.designator, &b.designator) {
+            (Some(da), Some(db)) => {
+                let k1 = (a.board_id.clone(), da.to_ascii_uppercase());
+                let k2 = (b.board_id.clone(), db.to_ascii_uppercase());
+                if k1 <= k2 {
+                    mated_pairs.contains(&(k1, k2))
+                } else {
+                    mated_pairs.contains(&(k2, k1))
+                }
+            }
+            (Some(da), None) => mated_component_to_board.contains(&(
+                a.board_id.clone(),
+                da.to_ascii_uppercase(),
+                b.board_id.clone(),
+            )),
+            (None, Some(db)) => mated_component_to_board.contains(&(
+                b.board_id.clone(),
+                db.to_ascii_uppercase(),
+                a.board_id.clone(),
+            )),
+            (None, None) => false,
         }
     };
 
@@ -713,7 +1009,7 @@ fn check_3d_collisions_and_clearance(
         }
     }
 
-    // Check every cross-board pair of 3D volumes.
+    // A. Cross-board substrate & component AABB collisions / clearances.
     for (i, a) in volumes.iter().enumerate() {
         for b in volumes.iter().skip(i + 1) {
             if a.board_id == b.board_id || is_mated(a, b) {
@@ -733,7 +1029,10 @@ fn check_3d_collisions_and_clearance(
                         "3D collision between {} and {} (overlap {:.2} mm)",
                         a.label, b.label, pen
                     ),
-                    hint: Some("Increase board stack height / standoff clearance or relocate colliding parts.".into()),
+                    hint: Some(
+                        "Increase board stack height / standoff clearance or relocate colliding parts."
+                            .into(),
+                    ),
                     boards: vec![a.board_id.clone(), b.board_id.clone()],
                     interconnect: None,
                     at_mm: Some(mid),
@@ -760,7 +1059,154 @@ fn check_3d_collisions_and_clearance(
         }
     }
 
-    // Check all linked mechanical design keep-in envelopes.
+    // B. Mandatory 3D Interconnect Collision ERC (`assembly.interconnect_collision_3d`):
+    //    Check every swept FFC / harness free-span segment against all board substrates
+    //    and populated component AABBs (excluding the legal connector seating zones!).
+    for ric in resolved_interconnects {
+        let mut reported_targets: BTreeSet<String> = BTreeSet::new();
+        for seg in &ric.collision_sweeps {
+            for vol in &volumes {
+                // Skip the mated connector housings that this interconnect legally seats into.
+                if let Some(des) = &vol.designator
+                    && seg
+                        .mated_connectors
+                        .iter()
+                        .any(|(b, c)| b == &vol.board_id && c.eq_ignore_ascii_case(des))
+                {
+                    continue;
+                }
+                let expand = (seg.radius_mm - 0.03).max(-0.02);
+                let test_box = vol.aabb.expanded(expand);
+                if let Some(t_hit) = test_box.intersect_segment(seg.start_mm, seg.end_mm) {
+                    if !reported_targets.insert(vol.label.clone()) {
+                        continue;
+                    }
+                    let hit_pt = [
+                        seg.start_mm[0] + (seg.end_mm[0] - seg.start_mm[0]) * t_hit,
+                        seg.start_mm[1] + (seg.end_mm[1] - seg.start_mm[1]) * t_hit,
+                        seg.start_mm[2] + (seg.end_mm[2] - seg.start_mm[2]) * t_hit,
+                    ];
+                    findings.push(AssemblyFinding {
+                        code: "assembly.interconnect_collision_3d".into(),
+                        severity: FindingSeverity::Error,
+                        message: format!(
+                            "{} intersects {} at ({:.2}, {:.2}, {:.2}) mm",
+                            seg.label, vol.label, hit_pt[0], hit_pt[1], hit_pt[2]
+                        ),
+                        hint: Some(
+                            "Re-orient the connector port, add clearance waypoints, or use obstacle-aware edge routing so the cable clears all FR-4 boards and components."
+                                .into(),
+                        ),
+                        boards: vec![vol.board_id.clone()],
+                        interconnect: Some(ric.id.clone()),
+                        at_mm: Some(hit_pt),
+                    });
+                }
+            }
+        }
+    }
+
+    // C. Port Keepout ERC (`assembly.port_keepout_violation`):
+    //    Check declared PortKeepout envelopes (plug/actuator clearance) against
+    //    neighboring boards & non-mated components.
+    for (bid, rb) in &resolved.boards {
+        let Some(project) = projects.get(bid).copied() else {
+            continue;
+        };
+        for placed in all_board_ports(project) {
+            let Some(keepout) = placed.keepout else {
+                continue;
+            };
+            let self_des = match &placed.owner {
+                sparksmith_core::interface::package::PlacedPortOwner::Component {
+                    designator,
+                    ..
+                } => Some(designator.as_str()),
+                sparksmith_core::interface::package::PlacedPortOwner::BoardHole { .. } => None,
+            };
+
+            let origin = rb.transform.apply(placed.origin_mm);
+            let z_ax = rb.transform.apply_vector(placed.mating_axis);
+            let x_ax = rb.transform.apply_vector(placed.index_axis);
+            let y_ax = rb.transform.apply_vector(placed.normal_axis);
+            let hx = keepout.aperture_mm[0] * 0.5;
+            let hy = keepout.aperture_mm[1] * 0.5;
+            let z0 = 0.25;
+            let z1 = keepout.reach_mm;
+            if z1 <= z0 {
+                continue;
+            }
+            let mut corners = Vec::with_capacity(8);
+            for &sx in &[-hx, hx] {
+                for &sy in &[-hy, hy] {
+                    for &sz in &[z0, z1] {
+                        let p = add3(
+                            add3(origin, scale3(x_ax, sx)),
+                            add3(scale3(y_ax, sy), scale3(z_ax, sz)),
+                        );
+                        corners.push(p);
+                    }
+                }
+            }
+            let Some(keepout_aabb) = Aabb3::from_points(corners) else {
+                continue;
+            };
+
+            for vol in &volumes {
+                // Never self-collide with the port's own component or its own board substrate.
+                if vol.board_id == *bid {
+                    if vol.designator.is_none() {
+                        continue;
+                    }
+                    if let (Some(sd), Some(vd)) = (self_des, vol.designator.as_deref())
+                        && sd.eq_ignore_ascii_case(vd)
+                    {
+                        continue;
+                    }
+                }
+                if let (Some(sd), Some(vd)) = (self_des, vol.designator.as_deref()) {
+                    let k1 = (bid.clone(), sd.to_ascii_uppercase());
+                    let k2 = (vol.board_id.clone(), vd.to_ascii_uppercase());
+                    let mated = if k1 <= k2 {
+                        mated_pairs.contains(&(k1, k2))
+                    } else {
+                        mated_pairs.contains(&(k2, k1))
+                    };
+                    if mated {
+                        continue;
+                    }
+                }
+                let pen = keepout_aabb.penetration(&vol.aabb, 0.05);
+                if pen > 0.0 {
+                    let port_label = match self_des {
+                        Some(d) => format!("{bid}:{d}:{}", placed.name),
+                        None => format!("{bid}:{}", placed.name),
+                    };
+                    findings.push(AssemblyFinding {
+                        code: "assembly.port_keepout_violation".into(),
+                        severity: FindingSeverity::Warning,
+                        message: format!(
+                            "Port keepout for '{port_label}' is encroached by {} ({pen:.2} mm)",
+                            vol.label
+                        ),
+                        hint: Some(
+                            "Increase clearance in front of the connector for cable insertion or actuator flip space."
+                                .into(),
+                        ),
+                        boards: if vol.board_id == *bid {
+                            vec![bid.clone()]
+                        } else {
+                            vec![bid.clone(), vol.board_id.clone()]
+                        },
+                        interconnect: None,
+                        at_mm: Some(keepout_aabb.center()),
+                    });
+                }
+            }
+        }
+    }
+
+    // D. Linked mechanical design keep-in envelopes.
     for lm in &spec.linked_mechanicals {
         let Some(keep_in) = resolved
             .mechanicals
@@ -785,7 +1231,10 @@ fn check_3d_collisions_and_clearance(
                         "{} extends outside linked mechanical design '{mech_label}' keep-in bounds",
                         vol.label
                     ),
-                    hint: Some("Adjust board placement or component height to fit within the linked mechanical design.".into()),
+                    hint: Some(
+                        "Adjust board placement or component height to fit within the linked mechanical design."
+                            .into(),
+                    ),
                     boards: vec![vol.board_id.clone()],
                     interconnect: None,
                     at_mm: Some(vol.aabb.center()),

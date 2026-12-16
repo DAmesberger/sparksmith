@@ -5,15 +5,17 @@
 use super::{Result, print};
 use serde_json::json;
 use sparksmith_assembly::{
-    AssemblyMaterialKind, AssemblyMeshPart, AssemblySpec, BoardSourceRef, Interconnect,
-    ResolvedAssembly, ResolvedHarness, WireHarnessLink, bom, build_unified_bom, check_assembly,
-    collect_assembly_mesh_parts, resolve_all_interconnects,
+    AssemblyConnection, AssemblyMaterialKind, AssemblyMeshPart, AssemblySpec, BoardSourceRef,
+    CableHarnessInput, HarnessWire, ResolvedAssembly, ResolvedHarness, bom,
+    build_unified_bom_with_solver, check_assembly_with_solver, collect_assembly_mesh_parts,
+    resolve_all_interconnects,
 };
 use sparksmith_core::format::EditorFile;
 use sparksmith_core::geometry::Transform3;
 use sparksmith_core::model::Project;
 use sparksmith_core::product::SHORT_NAME as CLI;
 use sparksmith_core::units::Nm;
+use sparksmith_solidcraft::SolidCraftAssemblySolver;
 use sparksmith_solidcraft::export::{
     AssemblyFlexBend, AssemblyGlbBoard, AssemblyGlbMeshPart, AssemblyGlbScene, WireHarnessScSpec,
     export_assembly_glb, export_wire_harness_sc,
@@ -130,7 +132,7 @@ fn run_check(args: &[String]) -> Result<()> {
         spec.min_clearance_nm = Some(Nm::from_mm_f64_rounded(mm)?);
     }
     let refs: BTreeMap<String, &Project> = projects.iter().map(|(k, v)| (k.clone(), v)).collect();
-    let report = check_assembly(&spec, &refs)?;
+    let report = check_assembly_with_solver(&spec, &refs, &SolidCraftAssemblySolver)?;
     let passed = report.passed();
     print(&json!({
         "passed": passed,
@@ -168,7 +170,7 @@ fn run_bom(args: &[String]) -> Result<()> {
 
     let (spec, projects) = load_assembly_and_projects(Path::new(asm_arg))?;
     let refs: BTreeMap<String, &Project> = projects.iter().map(|(k, v)| (k.clone(), v)).collect();
-    let unified = build_unified_bom(&spec, &refs)?;
+    let unified = build_unified_bom_with_solver(&spec, &refs, &SolidCraftAssemblySolver)?;
 
     let mut written = Vec::new();
     if let Some(dir) = out_dir {
@@ -308,10 +310,9 @@ fn map_mesh_part_to_glb(part: &AssemblyMeshPart, index: usize) -> AssemblyGlbMes
     }
 }
 
-fn estimate_bundle_diameter_mm(link: &WireHarnessLink) -> f64 {
-    let wire_count = link.wires.len().max(1);
-    let max_wire_r = link
-        .wires
+fn estimate_bundle_diameter_mm(wires: &[HarnessWire]) -> f64 {
+    let wire_count = wires.len().max(1);
+    let max_wire_r = wires
         .iter()
         .map(|w| {
             let bare_dia = 0.127 * 92.0_f64.powf((36.0 - f64::from(w.awg)) / 39.0);
@@ -337,13 +338,32 @@ fn collect_wire_harness_sc_specs(
     projects: &BTreeMap<String, &Project>,
 ) -> Result<Vec<WireHarnessScSpec>> {
     let mut specs = Vec::new();
-    for ic in &spec.interconnects {
-        let Interconnect::WireHarness(link) = ic else {
+    for conn in &spec.connections {
+        let AssemblyConnection::CableHarness {
+            id,
+            name,
+            wires,
+            waypoints_nm,
+            extra_termination_length_nm,
+            sleeve,
+            ..
+        } = conn
+        else {
             continue;
         };
-        let resolved_harness = ResolvedHarness::resolve(link, resolved, projects)?;
-        let trunk_wps: Vec<[f64; 3]> = link
-            .route_waypoints_nm
+        let resolved_harness = ResolvedHarness::resolve(
+            CableHarnessInput {
+                id,
+                name,
+                wires,
+                waypoints_nm,
+                extra_termination_length_nm: *extra_termination_length_nm,
+                sleeve: sleeve.as_deref(),
+            },
+            resolved,
+            projects,
+        )?;
+        let trunk_wps: Vec<[f64; 3]> = waypoints_nm
             .iter()
             .map(|p| [p[0].to_mm_f64(), p[1].to_mm_f64(), p[2].to_mm_f64()])
             .collect();
@@ -368,10 +388,10 @@ fn collect_wire_harness_sc_specs(
             continue;
         }
         specs.push(WireHarnessScSpec {
-            id: link.id.clone(),
-            label: link.name.clone(),
+            id: id.clone(),
+            label: name.clone(),
             waypoints_mm,
-            bundle_diameter_mm: estimate_bundle_diameter_mm(link),
+            bundle_diameter_mm: estimate_bundle_diameter_mm(wires),
         });
     }
     Ok(specs)
@@ -425,7 +445,7 @@ fn run_export_3d(args: &[String]) -> Result<()> {
 
     let (spec, projects) = load_assembly_and_projects(Path::new(asm_arg))?;
     let refs: BTreeMap<String, &Project> = projects.iter().map(|(k, v)| (k.clone(), v)).collect();
-    let resolved = ResolvedAssembly::solve(&spec, &refs)?;
+    let resolved = ResolvedAssembly::solve_with_solver(&spec, &refs, &SolidCraftAssemblySolver)?;
     let resolved_interconnects = resolve_all_interconnects(&spec, &resolved, &refs)?;
     let mesh_parts = collect_assembly_mesh_parts(&spec, &resolved, &resolved_interconnects);
     let harness_specs = collect_wire_harness_sc_specs(&spec, &resolved, &refs)?;
@@ -510,11 +530,64 @@ fn run_export_3d(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use sparksmith_assembly::{
-        BoardEntry, BoardPlacement, BoardSubstrate, ConductorKind, HarnessWire, WireHarnessLink,
+        BoardEntry, BoardSubstrate, ConductorKind, HarnessWire, PortRef, TransformSpec,
     };
     use sparksmith_core::Engine;
     use sparksmith_core::format::{EditorFile, FILE_VERSION};
+    use sparksmith_core::library::port::{
+        EntryOrientation, Keying, MatingPort, PortContact, PortFrame, PortGender, PortInterface,
+        PortOrigin,
+    };
     use sparksmith_core::units::{Angle, PointNm};
+
+    fn attach_wtb_port(proj: &mut Project) -> Result<(String, String)> {
+        let inst = proj.instances.first().ok_or("demo instance")?.clone();
+        let resolved = sparksmith_core::instances::resolve(&proj.library, &inst)?;
+        let phys = resolved.physical.ok_or("physical package")?;
+        let pkg_id = phys.package.id;
+        let pad_name = phys
+            .footprint
+            .definition
+            .pads
+            .first()
+            .map(|p| p.number.clone())
+            .unwrap_or_else(|| "1".into());
+        if let Some(pkg) = proj.library.packages.iter_mut().find(|p| p.id == pkg_id) {
+            let t1 = pkg
+                .definition
+                .terminals
+                .first()
+                .ok_or("package terminal")?
+                .id;
+            pkg.definition.ports.push(MatingPort {
+                name: "mating".into(),
+                frame: PortFrame {
+                    origin_nm: [Nm::ZERO, Nm::ZERO, Nm::new(3_000_000)?],
+                    mating_axis: [0.0, 0.0, 1.0],
+                    index_axis: [1.0, 0.0, 0.0],
+                },
+                interface: PortInterface::WireToBoard {
+                    family: "jst-sh".into(),
+                    pitch_nm: Nm::new(1_000_000)?,
+                    positions: 1,
+                    gender: PortGender::Male,
+                    entry: EntryOrientation::Vertical,
+                },
+                keying: Keying::Polarized,
+                engagement_nm: Nm::ZERO,
+                keepout: None,
+                contacts: vec![PortContact {
+                    index: 1,
+                    terminal: t1,
+                    position_nm: [Nm::ZERO, Nm::ZERO, Nm::new(3_000_000)?],
+                    contact_side: None,
+                }],
+                external: false,
+                origin: PortOrigin::Authored,
+            });
+        }
+        Ok((inst.designator, pad_name))
+    }
 
     fn write_two_board_assembly(dir: &Path) -> Result<PathBuf> {
         let p1 = dir.join("main.sparksmith");
@@ -526,18 +599,8 @@ mod tests {
         let mut e2 = Engine::demo()?.project().clone();
         e2.board_size = PointNm::from_mm_f64_rounded([35.0, 25.0])?;
 
-        let first_connector = |proj: &Project| -> Result<(String, String)> {
-            let inst = proj.instances.first().ok_or("demo instance")?;
-            let resolved = sparksmith_core::instances::resolve(&proj.library, inst)?;
-            let pad_name = resolved
-                .physical
-                .and_then(|p| p.footprint.definition.pads.first())
-                .map(|p| p.number.clone())
-                .unwrap_or_else(|| "1".into());
-            Ok((inst.designator.clone(), pad_name))
-        };
-        let (c1, pin1) = first_connector(&e1)?;
-        let (c2, pin2) = first_connector(&e2)?;
+        let (c1, pin1) = attach_wtb_port(&mut e1)?;
+        let (c2, pin2) = attach_wtb_port(&mut e2)?;
 
         sparksmith_io::persistence::write_project(
             &p1,
@@ -565,10 +628,8 @@ mod tests {
                     prefix: Some("B1".into()),
                     board_id: None,
                     project_path: Some("main.sparksmith".into()),
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::ZERO; 3],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::IDENTITY,
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -579,26 +640,25 @@ mod tests {
                     prefix: Some("B2".into()),
                     board_id: None,
                     project_path: Some("ui.sparksmith".into()),
-                    placement: BoardPlacement::Explicit {
-                        origin_nm: [Nm::new(70_000_000)?, Nm::ZERO, Nm::ZERO],
-                        rotation_mdeg: [Angle::ZERO; 3],
-                    },
+                    grounded: true,
+                    initial_pose: TransformSpec::new(
+                        [Nm::new(70_000_000)?, Nm::ZERO, Nm::ZERO],
+                        [Angle::ZERO; 3],
+                    ),
                     thickness_override_nm: None,
                     substrate: BoardSubstrate::Rigid,
                     bend_angle_overrides_mdeg: BTreeMap::new(),
                 },
             ],
         );
-        spec.interconnects = vec![Interconnect::WireHarness(WireHarnessLink {
+        spec.connections = vec![AssemblyConnection::CableHarness {
             id: "h1".into(),
             name: "Power Trunk".into(),
             wires: vec![HarnessWire {
                 wire_id: "W1".into(),
-                from_board: "main".into(),
-                from_connector: c1,
+                from_port: PortRef::component("main", c1, "mating"),
                 from_pin: pin1,
-                to_board: "ui".into(),
-                to_connector: c2,
+                to_port: PortRef::component("ui", c2, "mating"),
                 to_pin: pin2,
                 awg: 24,
                 color: "RED".into(),
@@ -606,7 +666,7 @@ mod tests {
                 waypoints_override_nm: None,
                 conductor_kind: ConductorKind::DiscreteWire,
             }],
-            route_waypoints_nm: vec![[
+            waypoints_nm: vec![[
                 Nm::new(35_000_000)?,
                 Nm::new(10_000_000)?,
                 Nm::new(15_000_000)?,
@@ -614,7 +674,7 @@ mod tests {
             extra_termination_length_nm: Nm::new(10_000_000)?,
             sleeve: Some("PET 4mm".into()),
             isolated: true,
-        })];
+        }];
         std::fs::write(&asm_path, serde_json::to_string_pretty(&spec)?)?;
         Ok(asm_path)
     }

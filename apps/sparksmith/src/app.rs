@@ -4394,7 +4394,7 @@ mod r3_assembly_wiring_tests {
     use super::ax_harness::{Ax, Fallible};
     use super::*;
     use crate::collab_ui::LiveSessionStatus;
-    use sparksmith_assembly::{AssemblySpec, BoardEntry, BoardPlacement, BoardSubstrate};
+    use sparksmith_assembly::{AssemblySpec, BoardEntry, BoardSubstrate, TransformSpec};
     use sparksmith_core::format::{AssemblyManifestEntry, PreservedEntry};
     use sparksmith_core::units::{Angle, Nm};
     use std::collections::BTreeMap;
@@ -4419,10 +4419,8 @@ mod r3_assembly_wiring_tests {
                 prefix: Some("B1".into()),
                 board_id: Some("main".into()),
                 project_path: None,
-                placement: BoardPlacement::Explicit {
-                    origin_nm: [Nm::ZERO; 3],
-                    rotation_mdeg: [Angle::ZERO; 3],
-                },
+                grounded: true,
+                initial_pose: TransformSpec::IDENTITY,
                 thickness_override_nm: None,
                 substrate: BoardSubstrate::Rigid,
                 bend_angle_overrides_mdeg: BTreeMap::new(),
@@ -4436,10 +4434,11 @@ mod r3_assembly_wiring_tests {
                 prefix: Some("S1".into()),
                 board_id: Some("sensor".into()),
                 project_path: None,
-                placement: BoardPlacement::Explicit {
-                    origin_nm: [Nm::new(50_000_000)?, Nm::ZERO, Nm::ZERO],
-                    rotation_mdeg: [Angle::ZERO; 3],
-                },
+                grounded: true,
+                initial_pose: TransformSpec::new(
+                    [Nm::new(50_000_000)?, Nm::ZERO, Nm::ZERO],
+                    [Angle::ZERO; 3],
+                ),
                 thickness_override_nm: None,
                 substrate: BoardSubstrate::Rigid,
                 bend_angle_overrides_mdeg: BTreeMap::new(),

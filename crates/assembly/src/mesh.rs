@@ -1,19 +1,20 @@
 //! Pure, zero-SolidCraft-dependency 3D geometry primitives and parametric mesh
-//! generators for multi-board assemblies (FFC/FPC ribbons, wire/cable harnesses,
-//! board-to-board headers, and flex board stiffeners).
+//! generators for v2 multi-board assemblies (port-anchored per-conductor
+//! FFC/FPC ribbons, per-pin cable harnesses, DirectMate per-pin contact proxies,
+//! and flex board stiffeners).
 //!
 //! All coordinates are in assembly millimetres (`[f64; 3]`), all normals are unit
 //! outward-facing vectors, all UVs are normalized in `[0.0, 1.0]`, and every
 //! generated primitive is a closed, watertight triangle mesh.
-use crate::ffc::{FfcFoldTopology, FfcPinOrder, ResolvedFfc};
+use crate::ffc::{FfcPinOrder, ResolvedFfc};
 use crate::harness::ResolvedHarness;
-use crate::mates::{ConnectorAnchor, ResolvedAssembly};
-use crate::model::{BoardToBoardLink, ConductorKind, ContactSide, FfcRibbonLink, WireHarnessLink};
+use crate::mates::ResolvedPort;
+use crate::model::ConductorKind;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sparksmith_core::geometry::Point3;
-use sparksmith_core::model::Project;
-use std::collections::{BTreeMap, BTreeSet};
+use sparksmith_core::library::port::ContactSide;
+use sparksmith_core::units::Nm;
 
 /// Semantic material classification for assembly 3D mesh primitives.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -28,11 +29,27 @@ pub enum AssemblyMaterialKind {
     PinMetal,
 }
 
+/// Electrical conductor identity attached to per-pin FFC copper/gold traces,
+/// discrete harness wires, and DirectMate contact proxies for live 3D
+/// cross-board net highlighting and Follow-the-Net X-ray.
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct AssemblyConductorRef {
+    pub connection_id: String,
+    pub pin_a: u32,
+    pub pin_b: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_id: Option<String>,
+}
+
 /// Pure, renderer-agnostic 3D triangle mesh part in assembly millimetres.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AssemblyMeshPart {
     pub name: String,
     pub material: AssemblyMaterialKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductor: Option<AssemblyConductorRef>,
     pub positions_mm: Vec<[f64; 3]>,
     pub normals: Vec<[f64; 3]>,
     pub uvs: Vec<[f32; 2]>,
@@ -161,7 +178,6 @@ impl MeshBuilder {
         };
 
         let faces: [([Point3; 4], Point3); 6] = [
-            // +Z
             (
                 [
                     pt(-1.0, -1.0, 1.0),
@@ -171,7 +187,6 @@ impl MeshBuilder {
                 ],
                 az,
             ),
-            // -Z
             (
                 [
                     pt(-1.0, 1.0, -1.0),
@@ -181,7 +196,6 @@ impl MeshBuilder {
                 ],
                 neg3(az),
             ),
-            // +X
             (
                 [
                     pt(1.0, -1.0, -1.0),
@@ -191,7 +205,6 @@ impl MeshBuilder {
                 ],
                 ax,
             ),
-            // -X
             (
                 [
                     pt(-1.0, 1.0, -1.0),
@@ -201,7 +214,6 @@ impl MeshBuilder {
                 ],
                 neg3(ax),
             ),
-            // +Y
             (
                 [
                     pt(1.0, 1.0, -1.0),
@@ -211,7 +223,6 @@ impl MeshBuilder {
                 ],
                 ay,
             ),
-            // -Y
             (
                 [
                     pt(-1.0, -1.0, -1.0),
@@ -234,9 +245,19 @@ impl MeshBuilder {
     }
 
     pub(crate) fn finish(self, name: String, material: AssemblyMaterialKind) -> AssemblyMeshPart {
+        self.finish_with_conductor(name, material, None)
+    }
+
+    pub(crate) fn finish_with_conductor(
+        self,
+        name: String,
+        material: AssemblyMaterialKind,
+        conductor: Option<AssemblyConductorRef>,
+    ) -> AssemblyMeshPart {
         AssemblyMeshPart {
             name,
             material,
+            conductor,
             positions_mm: self.positions,
             normals: self.normals,
             uvs: self.uvs,
@@ -249,7 +270,7 @@ impl MeshBuilder {
 #[derive(Clone, Copy, Debug)]
 struct SweepFrame {
     pos: Point3,
-    /// Width / local X cross-section axis.
+    /// Width / local X cross-section axis (pin-1 → pin-N).
     e1: Point3,
     /// Thickness / local Y cross-section axis (ribbon normal).
     e2: Point3,
@@ -281,12 +302,6 @@ fn append_swept_rect_strip(
         ]
     };
 
-    // Four longitudinal sides with crisp outward normals and CCW winding
-    // (looking along +tangent, perimeter goes: bottom-left -> bottom-right -> top-right -> top-left):
-    // 1. Bottom face (-e2): (w_lo, h_lo) -> (w_hi, h_lo)
-    // 2. Right edge (+e1):  (w_hi, h_lo) -> (w_hi, h_hi)
-    // 3. Top face (+e2):    (w_hi, h_hi) -> (w_lo, h_hi)
-    // 4. Left edge (-e1):   (w_lo, h_hi) -> (w_lo, h_lo)
     struct StripSide {
         a: (f64, f64),
         b: (f64, f64),
@@ -334,15 +349,12 @@ fn append_swept_rect_strip(
             let idx_a = builder.push_vertex(pt(f, wa, ha), n, [f.u, side.va]);
             let idx_b = builder.push_vertex(pt(f, wb, hb), n, [f.u, side.vb]);
             if let Some((pa, pb)) = prev_pair {
-                // (pb - pa) is +perimeter, (idx_a - pa) is +tangent -> (pb - pa) × (+t) = outward!
                 builder.push_quad(pa, pb, idx_b, idx_a);
             }
             prev_pair = Some((idx_a, idx_b));
         }
     }
 
-    // Start cap at frames[0] (outward normal = -tangent):
-    // CCW when looking from -tangent: (w_lo, h_lo) -> (w_lo, h_hi) -> (w_hi, h_hi) -> (w_hi, h_lo).
     let f0 = &frames[0];
     let n0 = neg3(f0.tangent);
     let c0 = builder.push_vertex(pt(f0, w_lo, h_lo), n0, [0.0, 0.0]);
@@ -351,8 +363,6 @@ fn append_swept_rect_strip(
     let c3 = builder.push_vertex(pt(f0, w_hi, h_lo), n0, [1.0, 0.0]);
     builder.push_quad(c0, c1, c2, c3);
 
-    // End cap at frames[last] (outward normal = +tangent):
-    // CCW when looking from +tangent: (w_lo, h_lo) -> (w_hi, h_lo) -> (w_hi, h_hi) -> (w_lo, h_hi).
     let fl = &frames[frames.len() - 1];
     let nl = fl.tangent;
     let e0 = builder.push_vertex(pt(fl, w_lo, h_lo), nl, [0.0, 0.0]);
@@ -409,7 +419,6 @@ fn append_swept_tube(
         }
     }
 
-    // Start disk cap (outward normal = -tangent).
     let f0 = &frames[0];
     let n0 = neg3(f0.tangent);
     let center0 = builder.push_vertex(f0.pos, n0, [0.5, 0.5]);
@@ -433,7 +442,6 @@ fn append_swept_tube(
         builder.push_tri(center0, ring0[next], ring0[j]);
     }
 
-    // End disk cap (outward normal = +tangent).
     let fl = &frames[frames.len() - 1];
     let nl = fl.tangent;
     let center_l = builder.push_vertex(fl.pos, nl, [0.5, 0.5]);
@@ -458,171 +466,76 @@ fn append_swept_tube(
     }
 }
 
-/// Generate watertight 3D mesh parts for an FFC/FPC flat-flex jumper:
-/// - `KaptonPolyimide` ribbon body along a smooth cubic Hermite curve
-/// - `Stiffener` end backing tabs opposite the contact side
-/// - `GoldContact` finger pads on the resolved `ContactSide` at both ends
-/// - `CopperTrace` pitch stripes running along the ribbon span
+/// Generate watertight 3D mesh parts for a port-anchored FFC/FPC flat-flex jumper:
+/// - Translucent `KaptonPolyimide` coverlay enveloping the ribbon (`conductor: None`)
+/// - `Stiffener` end backing tabs opposite the contact side (`conductor: None`)
+/// - **Per-pin** `CopperTrace` embedded conductors (`1..=N`), each tagged with [`AssemblyConductorRef`]
+/// - **Per-pin** `GoldContact` finger pads at both ends (`1..=N`), each tagged with [`AssemblyConductorRef`]
 pub fn build_ffc_ribbon_meshes(
-    link: &FfcRibbonLink,
+    connection_id: &str,
+    thickness_nm: Nm,
     resolved: &ResolvedFfc,
-    anchor_a: &ConnectorAnchor,
-    anchor_b: &ConnectorAnchor,
+    port_a: &ResolvedPort,
+    port_b: &ResolvedPort,
 ) -> Vec<AssemblyMeshPart> {
-    let fa = &anchor_a.frame_in_board;
-    let fb = &anchor_b.frame_in_board;
-
-    let p0 = fa.translation;
-    let p1 = fb.translation;
-    let d_ab = sub3(p1, p0);
-    let chord = len3(d_ab);
-    if chord < 1e-4 {
+    let pts = &resolved.centerline_mm;
+    if pts.len() < 2 {
         return Vec::new();
     }
 
-    let exit_a = normalize_or(
-        fa.apply_vector([1.0, 0.0, 0.0]),
-        normalize_or(d_ab, [1.0, 0.0, 0.0]),
-    );
-    let exit_b = normalize_or(fb.apply_vector([1.0, 0.0, 0.0]), neg3(exit_a));
-    let pin_axis_a = normalize_or(fa.apply_vector([0.0, 1.0, 0.0]), any_perp(exit_a));
-    let pin_axis_b = normalize_or(fb.apply_vector([0.0, 1.0, 0.0]), pin_axis_a);
-
-    // Cubic Hermite tangents: leave Connector A along +exit_a, enter Connector B along -exit_b.
-    let min_r = link.min_bend_radius_nm.to_mm_f64().max(0.5);
-    let handle = match resolved.fold_topology {
-        FfcFoldTopology::StraightOrSBend => (chord * 0.45).max(min_r * 1.2).max(2.0),
-        FfcFoldTopology::UFold180 => {
-            let r = resolved
-                .effective_bend_radius_mm
-                .unwrap_or(min_r)
-                .max(min_r);
-            (chord * 0.85).max(std::f64::consts::PI * r).max(4.0)
-        }
-        FfcFoldTopology::LBend90 => (chord * 0.65).max(min_r * 1.5).max(3.0),
-    };
-    let m0 = scale3(exit_a, handle);
-    let m1 = scale3(neg3(exit_b), handle);
-
-    let segments = 32usize;
-    let mut positions = Vec::with_capacity(segments + 1);
-    let mut tangents = Vec::with_capacity(segments + 1);
-    for i in 0..=segments {
-        let t = (i as f64) / (segments as f64);
-        let pos = hermite_pos(p0, p1, m0, m1, t);
-        let tan = normalize_or(hermite_tangent(p0, p1, m0, m1, t), exit_a);
-        positions.push(pos);
-        tangents.push(tan);
+    let mut frames = build_ffc_sweep_frames(pts, port_a, port_b, resolved);
+    if frames.len() < 2 {
+        return Vec::new();
     }
 
-    // Arc-length normalized `u in [0..1]`.
-    let us = normalized_arc_lengths(&positions);
-
-    // Parallel-transport initial frame `(e1 = pin_axis_a, e2 = cross(t, e1) -> wait: e1 × e2 = t)`.
-    // Check: with e1 = pin_axis_a (+Y) and t = exit_a (+X), e2 = t × e1 = X × Y = +Z,
-    // and e1 × e2 = Y × Z = +X = t! Right-handed!
-    let mut frames = Vec::with_capacity(segments + 1);
-    let mut cur_e1 = orthonormalize(pin_axis_a, tangents[0]);
-    let mut cur_t = tangents[0];
-    let mut cur_e2 = normalize_or(cross3(cur_t, cur_e1), any_perp(cur_t));
-    // Re-orthonormalize e1 = e2 × t? Wait: e1 × e2 = t => e1 = e2 × t? Check: Z × X = Y. YES!
-    cur_e1 = normalize_or(cross3(cur_e2, cur_t), cur_e1);
-    frames.push(SweepFrame {
-        pos: positions[0],
-        e1: cur_e1,
-        e2: cur_e2,
-        tangent: cur_t,
-        u: us[0],
-    });
-
-    for i in 1..=segments {
-        let next_t = tangents[i];
-        cur_e1 = parallel_transport(cur_e1, cur_t, next_t);
-        cur_e1 = orthonormalize(cur_e1, next_t);
-        cur_e2 = normalize_or(cross3(next_t, cur_e1), any_perp(next_t));
-        cur_e1 = normalize_or(cross3(cur_e2, next_t), cur_e1);
-        cur_t = next_t;
-        frames.push(SweepFrame {
-            pos: positions[i],
-            e1: cur_e1,
-            e2: cur_e2,
-            tangent: cur_t,
-            u: us[i],
-        });
-    }
-
-    // Smoothly blend terminal twist so ribbon arrives aligned with Connector B's pin axis.
-    let target_e1_b = match resolved.pin_order {
-        FfcPinOrder::Straight => pin_axis_b,
-        FfcPinOrder::Flipped => neg3(pin_axis_b),
-    };
-    let last_frame = frames[frames.len() - 1];
-    let target_proj = orthonormalize(target_e1_b, last_frame.tangent);
-    let cos_a = dot3(last_frame.e1, target_proj).clamp(-1.0, 1.0);
-    let sin_a = dot3(cross3(last_frame.e1, target_proj), last_frame.tangent);
-    let mut delta_roll = sin_a.atan2(cos_a);
-    if resolved.contact_roll_required && delta_roll.abs() < std::f64::consts::FRAC_PI_2 {
-        delta_roll += if delta_roll >= 0.0 {
-            std::f64::consts::PI
-        } else {
-            -std::f64::consts::PI
-        };
-    }
-    if delta_roll.abs() > 1e-4 {
-        for f in &mut frames {
-            let s = smoothstep(f64::from(f.u));
-            let ang = delta_roll * s;
-            let (sa, ca) = ang.sin_cos();
-            let new_e1 = add3(scale3(f.e1, ca), scale3(f.e2, sa));
-            let new_e2 = add3(scale3(f.e1, -sa), scale3(f.e2, ca));
-            f.e1 = normalize_or(new_e1, f.e1);
-            f.e2 = normalize_or(new_e2, f.e2);
-        }
-    }
-
-    let pitch_mm = link.pitch_nm.to_mm_f64().max(0.2);
-    let pin_count = link.pin_count.max(1);
+    let n_frames = frames.len();
+    let pitch_mm = resolved.pitch_mm.max(0.2);
+    let pin_count = resolved.pin_count.max(1);
     let width_mm = ((pin_count as f64) + 1.0) * pitch_mm;
     let half_w = width_mm * 0.5;
-    let thick_mm = link.thickness_nm.to_mm_f64().max(0.08);
+    let thick_mm = thickness_nm.to_mm_f64().max(0.08);
     let half_t = thick_mm * 0.5;
 
-    let mut parts = Vec::with_capacity(4);
+    let mut parts = Vec::with_capacity(2 + (pin_count as usize) * 2);
 
-    // 1. Kapton polyimide main body.
+    // 1. Translucent Kapton polyimide outer coverlay enveloping internal copper.
     let mut body = MeshBuilder::default();
     append_swept_rect_strip(&mut body, &frames, -half_w, half_w, -half_t, half_t);
     parts.push(body.finish(
-        format!("{}_kapton_body", link.id),
+        format!("{connection_id}_kapton_body"),
         AssemblyMaterialKind::KaptonPolyimide,
     ));
 
-    // Determine end tab slice indices (approx 12% of curve length at each end, at least 2 frames).
-    let tab_end_idx = ((segments as f64 * 0.14).round() as usize).clamp(2, segments / 3);
-    let tab_start_b = segments.saturating_sub(tab_end_idx).max(tab_end_idx + 1);
-    let frames_a = &frames[..=tab_end_idx];
-    let frames_b = &frames[tab_start_b..];
+    // Determine end tab ranges (covering the seated ZIF engagement zone plus short contact lead-in).
+    let tab_a_end = resolved
+        .seat_end_idx_a
+        .max(1)
+        .min(n_frames.saturating_sub(2));
+    let tab_b_start = resolved
+        .seat_start_idx_b
+        .min(n_frames.saturating_sub(2))
+        .max(tab_a_end);
+    let frames_a = &frames[..=tab_a_end];
+    let frames_b = &frames[tab_b_start..];
 
-    // Local contact side sign in `e2`: at End A, e2 aligns with +Z of board A.
-    let contact_sign_a = match link.contact_side_a {
-        ContactSide::TopContact => 1.0,
-        ContactSide::BottomContact => -1.0,
+    // Contact side sign along ribbon `e2` at End A and End B.
+    let contact_sign_a = match resolved.contact_side_a {
+        ContactSide::Top | ContactSide::Dual => 1.0,
+        ContactSide::Bottom => -1.0,
     };
-    // At End B, determine whether e2 aligns with +Z_b or -Z_b so contact fingers
-    // and backing stiffeners land on the physically exact side!
-    let z_b = normalize_or(fb.apply_vector([0.0, 0.0, 1.0]), frames[segments].e2);
-    let b_z_sign = if dot3(frames[segments].e2, z_b) >= 0.0 {
+    let last_e2 = frames[n_frames - 1].e2;
+    let b_normal_sign = if dot3(last_e2, port_b.normal_axis) >= 0.0 {
         1.0
     } else {
         -1.0
     };
-    let contact_sign_b = b_z_sign
-        * match link.contact_side_b {
-            ContactSide::TopContact => 1.0,
-            ContactSide::BottomContact => -1.0,
+    let contact_sign_b = b_normal_sign
+        * match resolved.contact_side_b {
+            ContactSide::Top | ContactSide::Dual => 1.0,
+            ContactSide::Bottom => -1.0,
         };
 
-    // 2. Stiffener backing tabs (opposite face from gold contacts at each end).
+    // 2. End backing stiffeners opposite the exposed contact fingers.
     let stiff_thick = 0.20_f64.max(thick_mm * 0.6);
     let mut stiffeners = MeshBuilder::default();
     let (sa_lo, sa_hi) = if contact_sign_a > 0.0 {
@@ -639,13 +552,31 @@ pub fn build_ffc_ribbon_meshes(
     };
     append_swept_rect_strip(&mut stiffeners, frames_b, -half_w, half_w, sb_lo, sb_hi);
     parts.push(stiffeners.finish(
-        format!("{}_stiffeners", link.id),
+        format!("{connection_id}_stiffeners"),
         AssemblyMaterialKind::Stiffener,
     ));
 
-    // 3. Gold contact fingers on the resolved contact side at both ends.
+    // Compute exact per-pin lateral `e1` offset from `port_a.contacts` when available,
+    // falling back to uniform centered pitch offsets.
+    let pin_lateral_w = |pin_1based: u32| -> f64 {
+        if let Some((_, pos)) = port_a.contacts.iter().find(|(c, _)| c.index == pin_1based) {
+            let rel = sub3(*pos, port_a.origin_mm);
+            let w = dot3(rel, port_a.index_axis);
+            if w.is_finite() && w.abs() <= half_w {
+                return w;
+            }
+        }
+        let i0 = pin_1based.saturating_sub(1) as f64;
+        (i0 - 0.5 * ((pin_count - 1) as f64)) * pitch_mm
+    };
+
+    // 3. Per-pin embedded copper traces + gold contact fingers (individually tagged
+    //    with `AssemblyConductorRef` for live 3D cross-board net highlighting!).
     let contact_h = 0.025;
-    let finger_w = pitch_mm * 0.62;
+    let finger_w = pitch_mm * 0.60;
+    let trace_w = pitch_mm * 0.44;
+    let trace_half_h = (thick_mm * 0.16).clamp(0.015, 0.04);
+
     let (ca_lo, ca_hi) = if contact_sign_a > 0.0 {
         (half_t, half_t + contact_h)
     } else {
@@ -656,64 +587,186 @@ pub fn build_ffc_ribbon_meshes(
     } else {
         (-half_t - contact_h, -half_t)
     };
-    let mut gold = MeshBuilder::default();
-    for pin_idx in 0..pin_count {
-        let center_w = ((pin_idx as f64) - 0.5 * ((pin_count - 1) as f64)) * pitch_mm;
-        let w0 = center_w - finger_w * 0.5;
-        let w1 = center_w + finger_w * 0.5;
-        append_swept_rect_strip(&mut gold, frames_a, w0, w1, ca_lo, ca_hi);
-        append_swept_rect_strip(&mut gold, frames_b, w0, w1, cb_lo, cb_hi);
-    }
-    parts.push(gold.finish(
-        format!("{}_gold_contacts", link.id),
-        AssemblyMaterialKind::GoldContact,
-    ));
 
-    // 4. Copper trace pitch stripes running along the ribbon body between contact pads.
-    let trace_frames = &frames[tab_end_idx..=tab_start_b];
-    if trace_frames.len() >= 2 {
-        let trace_h = 0.018;
-        let trace_w = pitch_mm * 0.44;
-        let (tr_lo, tr_hi) = if contact_sign_a > 0.0 {
-            (half_t, half_t + trace_h)
-        } else {
-            (-half_t - trace_h, -half_t)
-        };
-        let mut traces = MeshBuilder::default();
-        for pin_idx in 0..pin_count {
-            let center_w = ((pin_idx as f64) - 0.5 * ((pin_count - 1) as f64)) * pitch_mm;
-            let w0 = center_w - trace_w * 0.5;
-            let w1 = center_w + trace_w * 0.5;
-            append_swept_rect_strip(&mut traces, trace_frames, w0, w1, tr_lo, tr_hi);
+    // Slight flush-inside or surface-visible copper conductor slice along the whole ribbon.
+    let trace_frames = if tab_a_end < tab_b_start {
+        &frames[tab_a_end..=tab_b_start]
+    } else {
+        &frames[..]
+    };
+
+    for &(pin_a, pin_b) in &resolved.pin_pairs {
+        let center_w = pin_lateral_w(pin_a);
+        let conductor = Some(AssemblyConductorRef {
+            connection_id: connection_id.to_owned(),
+            pin_a,
+            pin_b,
+            wire_id: None,
+        });
+
+        // Per-pin embedded copper trace running through the translucent Kapton body.
+        if trace_frames.len() >= 2 {
+            let mut trace_mb = MeshBuilder::default();
+            append_swept_rect_strip(
+                &mut trace_mb,
+                trace_frames,
+                center_w - trace_w * 0.5,
+                center_w + trace_w * 0.5,
+                -trace_half_h,
+                trace_half_h,
+            );
+            parts.push(trace_mb.finish_with_conductor(
+                format!("{connection_id}_copper_pin_{pin_a}"),
+                AssemblyMaterialKind::CopperTrace,
+                conductor.clone(),
+            ));
         }
-        parts.push(traces.finish(
-            format!("{}_copper_traces", link.id),
-            AssemblyMaterialKind::CopperTrace,
+
+        // Per-pin gold contact pads at End A and End B.
+        let mut gold_mb = MeshBuilder::default();
+        append_swept_rect_strip(
+            &mut gold_mb,
+            frames_a,
+            center_w - finger_w * 0.5,
+            center_w + finger_w * 0.5,
+            ca_lo,
+            ca_hi,
+        );
+        append_swept_rect_strip(
+            &mut gold_mb,
+            frames_b,
+            center_w - finger_w * 0.5,
+            center_w + finger_w * 0.5,
+            cb_lo,
+            cb_hi,
+        );
+        parts.push(gold_mb.finish_with_conductor(
+            format!("{connection_id}_gold_pin_{pin_a}"),
+            AssemblyMaterialKind::GoldContact,
+            conductor,
         ));
     }
 
+    // Keep frames borrow satisfied cleanly.
+    let _ = &mut frames;
     parts
 }
 
-/// Generate watertight 3D mesh parts for a wire / cable harness:
+/// Build parallel-transported sweep frames along an FFC centerline, anchored
+/// strictly to `port_a`'s `(index_axis, normal_axis, mating_axis)` and smoothly
+/// rolling into `port_b`'s frame across the free middle span.
+fn build_ffc_sweep_frames(
+    pts: &[Point3],
+    port_a: &ResolvedPort,
+    port_b: &ResolvedPort,
+    resolved: &ResolvedFfc,
+) -> Vec<SweepFrame> {
+    let n = pts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let us = normalized_arc_lengths(pts);
+
+    let mut tangents = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = if i == 0 {
+            port_a.mating_axis
+        } else if i == n - 1 {
+            neg3(port_b.mating_axis)
+        } else {
+            add3(
+                normalize_or(sub3(pts[i], pts[i - 1]), port_a.mating_axis),
+                normalize_or(sub3(pts[i + 1], pts[i]), port_a.mating_axis),
+            )
+        };
+        tangents.push(normalize_or(t, port_a.mating_axis));
+    }
+
+    let mut frames = Vec::with_capacity(n);
+    let mut cur_t = tangents[0];
+    let mut cur_e1 = orthonormalize(port_a.index_axis, cur_t);
+    let mut cur_e2 = normalize_or(cross3(cur_t, cur_e1), port_a.normal_axis);
+    cur_e1 = normalize_or(cross3(cur_e2, cur_t), cur_e1);
+    frames.push(SweepFrame {
+        pos: pts[0],
+        e1: cur_e1,
+        e2: cur_e2,
+        tangent: cur_t,
+        u: us[0],
+    });
+
+    for i in 1..n {
+        let next_t = tangents[i];
+        cur_e1 = parallel_transport(cur_e1, cur_t, next_t);
+        cur_e1 = orthonormalize(cur_e1, next_t);
+        cur_e2 = normalize_or(cross3(next_t, cur_e1), any_perp(next_t));
+        cur_e1 = normalize_or(cross3(cur_e2, next_t), cur_e1);
+        cur_t = next_t;
+        frames.push(SweepFrame {
+            pos: pts[i],
+            e1: cur_e1,
+            e2: cur_e2,
+            tangent: cur_t,
+            u: us[i],
+        });
+    }
+
+    // Smoothly blend any terminal twist across the free span so the ribbon arrives
+    // cleanly aligned with Port B's `index_axis`.
+    let target_e1_b = match resolved.pin_order {
+        FfcPinOrder::Straight => port_b.index_axis,
+        FfcPinOrder::Flipped => neg3(port_b.index_axis),
+    };
+    let last_frame = frames[n - 1];
+    let target_proj = orthonormalize(target_e1_b, last_frame.tangent);
+    let cos_a = dot3(last_frame.e1, target_proj).clamp(-1.0, 1.0);
+    let sin_a = dot3(cross3(last_frame.e1, target_proj), last_frame.tangent);
+    let mut delta_roll = sin_a.atan2(cos_a);
+    if resolved.contact_roll_required && delta_roll.abs() < std::f64::consts::FRAC_PI_2 {
+        delta_roll += if delta_roll >= 0.0 {
+            std::f64::consts::PI
+        } else {
+            -std::f64::consts::PI
+        };
+    }
+
+    if delta_roll.abs() > 1e-4 {
+        let u_start = f64::from(frames[resolved.seat_end_idx_a.min(n - 1)].u);
+        let u_end = f64::from(frames[resolved.seat_start_idx_b.min(n - 1)].u);
+        let u_span = (u_end - u_start).max(1e-4);
+        for f in &mut frames {
+            let s = smoothstep((f64::from(f.u) - u_start) / u_span);
+            let ang = delta_roll * s;
+            let (sa, ca) = ang.sin_cos();
+            let new_e1 = add3(scale3(f.e1, ca), scale3(f.e2, sa));
+            let new_e2 = add3(scale3(f.e1, -sa), scale3(f.e2, ca));
+            f.e1 = normalize_or(new_e1, f.e1);
+            f.e2 = normalize_or(new_e2, f.e2);
+        }
+    }
+
+    frames
+}
+
+/// Generate watertight 3D mesh parts for a port-contact-anchored cable / wire
+/// harness:
 /// - Smooth corner-filleted swept circular wire/coax/twisted-pair tubes in
-///   `WireInsulation { color }`
+///   `WireInsulation { color }`, each tagged with [`AssemblyConductorRef`]
 /// - Metallic shield collars (`PinMetal`) for coaxial conductors
-/// - Optional protective sleeve jacket along trunk waypoints
-/// - `ConnectorBody` end blocks at every referenced connector anchor
+/// - Optional protective sleeve jacket along trunk waypoints (`conductor: None`)
+/// - **Zero synthetic `ConnectorBody` boxes** (real PCB 3D connector models provide the housings!)
 pub fn build_wire_harness_meshes(
-    link: &WireHarnessLink,
+    connection_id: &str,
+    waypoints_nm: &[[Nm; 3]],
+    sleeve: Option<&str>,
     resolved: &ResolvedHarness,
-    assembly: &ResolvedAssembly,
-    projects: &BTreeMap<String, &Project>,
 ) -> Vec<AssemblyMeshPart> {
     let mut parts = Vec::new();
     let wire_count = resolved.wires.len();
 
-    // 1. Per-wire swept conductor tubes.
     for (idx, w) in resolved.wires.iter().enumerate() {
         let base_r = wire_outer_radius_mm(w.awg, w.conductor_kind);
-        let smooth_pts = fillet_polyline(&w.path_mm, (base_r * 3.0).max(2.5), 5);
+        let smooth_pts = fillet_polyline(&w.path_mm, (base_r * 3.0).max(2.0), 5);
         if smooth_pts.len() < 2 {
             continue;
         }
@@ -722,16 +775,16 @@ pub fn build_wire_harness_meshes(
             continue;
         }
 
-        // Apply a small deterministic lateral bundle offset so parallel wires don't
-        // sit identically on top of each other along shared trunk waypoints.
-        if wire_count > 1 {
+        // Apply gentle lateral bundle spread only in the interior trunk (tapered to 0.0 at
+        // exact per-pin contact endpoints so every wire terminates cleanly on its real pin!).
+        if wire_count > 1 && frames.len() > 4 {
             let angle = (idx as f64 / wire_count as f64) * std::f64::consts::TAU;
-            let bundle_spread = base_r * 1.15;
+            let bundle_spread = base_r * 1.1;
             let (sa, ca) = angle.sin_cos();
-            let last = frames.len() - 1;
-            for (k, f) in frames.iter_mut().enumerate() {
-                // Taper spread slightly toward endpoints so wires converge cleanly into connector.
-                let weight = if k == 0 || k == last { 0.35 } else { 1.0 };
+            for f in &mut frames {
+                let u = f64::from(f.u);
+                let ramp = (u / 0.18).min((1.0 - u) / 0.18).clamp(0.0, 1.0);
+                let weight = smoothstep(ramp);
                 let off_e1 = ca * bundle_spread * weight;
                 let off_e2 = sa * bundle_spread * weight;
                 f.pos = [
@@ -742,15 +795,25 @@ pub fn build_wire_harness_meshes(
             }
         }
 
+        let pin_a = w.from_pin.trim().parse::<u32>().unwrap_or((idx + 1) as u32);
+        let pin_b = w.to_pin.trim().parse::<u32>().unwrap_or((idx + 1) as u32);
+        let conductor = Some(AssemblyConductorRef {
+            connection_id: connection_id.to_owned(),
+            pin_a,
+            pin_b,
+            wire_id: Some(w.wire_id.clone()),
+        });
+
         match w.conductor_kind {
             ConductorKind::DiscreteWire => {
                 let mut mb = MeshBuilder::default();
                 append_swept_tube(&mut mb, &frames, base_r, 10);
-                parts.push(mb.finish(
-                    format!("{}_{}", link.id, w.wire_id),
+                parts.push(mb.finish_with_conductor(
+                    format!("{connection_id}_{}", w.wire_id),
                     AssemblyMaterialKind::WireInsulation {
                         color: w.color.clone(),
                     },
+                    conductor,
                 ));
             }
             ConductorKind::TwistedPair => {
@@ -763,11 +826,12 @@ pub fn build_wire_harness_meshes(
 
                 let mut mb_a = MeshBuilder::default();
                 append_swept_tube(&mut mb_a, &strand_a_frames, strand_r, 8);
-                parts.push(mb_a.finish(
-                    format!("{}_{}_a", link.id, w.wire_id),
+                parts.push(mb_a.finish_with_conductor(
+                    format!("{connection_id}_{}_a", w.wire_id),
                     AssemblyMaterialKind::WireInsulation {
                         color: w.color.clone(),
                     },
+                    conductor.clone(),
                 ));
 
                 let pair_color = if w.color.eq_ignore_ascii_case("WHT")
@@ -779,22 +843,23 @@ pub fn build_wire_harness_meshes(
                 };
                 let mut mb_b = MeshBuilder::default();
                 append_swept_tube(&mut mb_b, &strand_b_frames, strand_r, 8);
-                parts.push(mb_b.finish(
-                    format!("{}_{}_b", link.id, w.wire_id),
+                parts.push(mb_b.finish_with_conductor(
+                    format!("{connection_id}_{}_b", w.wire_id),
                     AssemblyMaterialKind::WireInsulation { color: pair_color },
+                    conductor,
                 ));
             }
             ConductorKind::CoaxialShielded => {
                 let mut mb = MeshBuilder::default();
                 append_swept_tube(&mut mb, &frames, base_r, 12);
-                parts.push(mb.finish(
-                    format!("{}_{}_jacket", link.id, w.wire_id),
+                parts.push(mb.finish_with_conductor(
+                    format!("{connection_id}_{}_jacket", w.wire_id),
                     AssemblyMaterialKind::WireInsulation {
                         color: w.color.clone(),
                     },
+                    conductor.clone(),
                 ));
 
-                // Metallic shield ferrule collars near both ends.
                 let mut ferrules = MeshBuilder::default();
                 let collar_r = base_r * 1.12;
                 let collar_end = (frames.len() / 8).clamp(1, frames.len() - 1);
@@ -806,22 +871,22 @@ pub fn build_wire_harness_meshes(
                     append_swept_tube(&mut ferrules, &frames[collar_start_b..], collar_r, 10);
                 }
                 if !ferrules.triangles.is_empty() {
-                    parts.push(ferrules.finish(
-                        format!("{}_{}_shield", link.id, w.wire_id),
+                    parts.push(ferrules.finish_with_conductor(
+                        format!("{connection_id}_{}_shield", w.wire_id),
                         AssemblyMaterialKind::PinMetal,
+                        conductor,
                     ));
                 }
             }
         }
     }
 
-    // 2. Optional braided sleeve / outer jacket along shared trunk waypoints.
-    if let Some(sleeve_label) = &link.sleeve
+    // Optional protective braided sleeve along shared trunk waypoints.
+    if let Some(sleeve_label) = sleeve
         && !sleeve_label.trim().is_empty()
-        && link.route_waypoints_nm.len() >= 2
+        && waypoints_nm.len() >= 2
     {
-        let trunk: Vec<Point3> = link
-            .route_waypoints_nm
+        let trunk: Vec<Point3> = waypoints_nm
             .iter()
             .map(|p| [p[0].to_mm_f64(), p[1].to_mm_f64(), p[2].to_mm_f64()])
             .collect();
@@ -837,125 +902,68 @@ pub fn build_wire_harness_meshes(
             let mut mb = MeshBuilder::default();
             append_swept_tube(&mut mb, &trunk_frames, sleeve_r, 12);
             parts.push(mb.finish(
-                format!("{}_sleeve", link.id),
+                format!("{connection_id}_sleeve"),
                 AssemblyMaterialKind::WireInsulation {
-                    color: sleeve_label.clone(),
+                    color: sleeve_label.to_owned(),
                 },
             ));
         }
     }
 
-    // 3. Connector end blocks (`ConnectorBody`) at every unique referenced connector.
-    let mut seen_connectors: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut pins_per_connector: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for w in &resolved.wires {
-        let ka = (w.from_board.clone(), w.from_connector.clone());
-        let kb = (w.to_board.clone(), w.to_connector.clone());
-        *pins_per_connector.entry(ka.clone()).or_insert(0) += 1;
-        *pins_per_connector.entry(kb.clone()).or_insert(0) += 1;
-        seen_connectors.insert(ka);
-        seen_connectors.insert(kb);
-    }
-
-    for (board_id, conn_id) in seen_connectors {
-        let Ok(anchor) = assembly.connector_frame(&board_id, &conn_id, projects) else {
-            continue;
-        };
-        let pin_n = pins_per_connector
-            .get(&(board_id.clone(), conn_id.clone()))
-            .copied()
-            .unwrap_or(2)
-            .max(1);
-        let f = &anchor.frame_in_board;
-        let ax = normalize_or(f.apply_vector([1.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
-        let ay = normalize_or(f.apply_vector([0.0, 1.0, 0.0]), [0.0, 1.0, 0.0]);
-        let az = normalize_or(cross3(ax, ay), [0.0, 0.0, 1.0]);
-        let hy = ((pin_n as f64) * 1.27).clamp(2.0, 18.0);
-        let hx = 2.2;
-        let hz = 2.4;
-        let center = add3(f.translation, scale3(az, hz));
-        let mut mb = MeshBuilder::default();
-        mb.append_oriented_box(center, ax, ay, az, [hx, hy, hz]);
-        parts.push(mb.finish(
-            format!("{}_conn_{}_{}", link.id, board_id, conn_id),
-            AssemblyMaterialKind::ConnectorBody,
-        ));
-    }
-
     parts
 }
 
-/// Generate watertight 3D mesh parts for a direct board-to-board mated header:
-/// - `ConnectorBody` shroud blocks on both boards
-/// - `PinMetal` header post bridges spanning between Connector A and Connector B
-pub fn build_b2b_meshes(
-    link: &BoardToBoardLink,
-    pin_count: usize,
-    anchor_a: &ConnectorAnchor,
-    anchor_b: &ConnectorAnchor,
+/// Generate lightweight per-pin contact highlight proxy segments strictly inside
+/// the mating envelope of a `DirectMate` connection (**zero synthetic
+/// `ConnectorBody` shrouds** — real 3D connector models on both boards mate
+/// physically via their `MatingPort` frames!).
+///
+/// Each mated pin pair produces one slim `PinMetal` contact proxy tagged with
+/// [`AssemblyConductorRef`] so cross-board net highlighting glows continuously
+/// across third-party STEP connectors that lack per-pin sub-meshes.
+pub fn build_direct_mate_contact_proxies(
+    connection_id: &str,
+    port_a: &ResolvedPort,
+    port_b: &ResolvedPort,
+    pin_pairs: &[(u32, u32, Point3, Point3)],
 ) -> Vec<AssemblyMeshPart> {
-    let fa = &anchor_a.frame_in_board;
-    let fb = &anchor_b.frame_in_board;
-    let n = pin_count.max(1);
-    let pitch = if n > 12 { 1.27 } else { 2.54 };
-    let half_span = ((n as f64) * pitch * 0.5).max(1.5);
+    let mut parts = Vec::with_capacity(pin_pairs.len());
+    let pin_half = 0.14;
+    let min_half_len = 0.35;
 
-    let ax_a = normalize_or(fa.apply_vector([1.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
-    let ay_a = normalize_or(fa.apply_vector([0.0, 1.0, 0.0]), [0.0, 1.0, 0.0]);
-    let az_a = normalize_or(cross3(ax_a, ay_a), [0.0, 0.0, 1.0]);
-
-    let ax_b = normalize_or(fb.apply_vector([1.0, 0.0, 0.0]), ax_a);
-    let ay_b = normalize_or(fb.apply_vector([0.0, 1.0, 0.0]), ay_a);
-    let az_b = normalize_or(cross3(ax_b, ay_b), az_a);
-
-    let mut parts = Vec::with_capacity(2);
-
-    // 1. Connector body shrouds on A and B.
-    let mut body = MeshBuilder::default();
-    let shroud_h = 1.25;
-    let shroud_w = 1.3;
-    let center_a = add3(fa.translation, scale3(az_a, shroud_h));
-    body.append_oriented_box(center_a, ax_a, ay_a, az_a, [shroud_w, half_span, shroud_h]);
-    let center_b = add3(fb.translation, scale3(az_b, shroud_h));
-    body.append_oriented_box(center_b, ax_b, ay_b, az_b, [shroud_w, half_span, shroud_h]);
-    parts.push(body.finish(
-        format!("{}_header_bodies", link.id),
-        AssemblyMaterialKind::ConnectorBody,
-    ));
-
-    // 2. Metallic header pin posts bridging from A to B.
-    let mut pins = MeshBuilder::default();
-    let pin_half = if pitch < 2.0 { 0.20 } else { 0.32 };
-    for i in 0..n {
-        let offset = ((i as f64) - 0.5 * ((n - 1) as f64)) * pitch;
-        let p_a = add3(fa.translation, scale3(ay_a, offset));
-        let p_b = add3(fb.translation, scale3(ay_b, offset));
-        let diff = sub3(p_b, p_a);
+    for &(pin_a, pin_b, pos_a, pos_b) in pin_pairs {
+        let diff = sub3(pos_b, pos_a);
         let dist = len3(diff);
-        if dist < 1e-3 {
-            // Coincident anchors: emit a short vertical post along az_a.
-            let mid = add3(p_a, scale3(az_a, 1.0));
-            pins.append_oriented_box(mid, ax_a, ay_a, az_a, [pin_half, pin_half, 1.0]);
+        let (center, ax, ay, az, hz) = if dist < 0.05 {
+            let az = port_a.mating_axis;
+            let ax = port_a.index_axis;
+            let ay = port_a.normal_axis;
+            let mid = scale3(add3(pos_a, pos_b), 0.5);
+            (mid, ax, ay, az, min_half_len)
         } else {
-            let post_z = scale3(diff, 1.0 / dist);
-            let post_x = orthonormalize(ax_a, post_z);
-            let post_y = normalize_or(cross3(post_z, post_x), any_perp(post_z));
-            let post_x = normalize_or(cross3(post_y, post_z), post_x);
-            let mid = scale3(add3(p_a, p_b), 0.5);
-            pins.append_oriented_box(
-                mid,
-                post_x,
-                post_y,
-                post_z,
-                [pin_half, pin_half, dist * 0.5],
-            );
-        }
-    }
-    parts.push(pins.finish(
-        format!("{}_header_pins", link.id),
-        AssemblyMaterialKind::PinMetal,
-    ));
+            let az = scale3(diff, 1.0 / dist);
+            let ax = orthonormalize(port_a.index_axis, az);
+            let ay = normalize_or(cross3(az, ax), any_perp(az));
+            let ax = normalize_or(cross3(ay, az), ax);
+            let mid = scale3(add3(pos_a, pos_b), 0.5);
+            (mid, ax, ay, az, (dist * 0.5).max(min_half_len))
+        };
 
+        let mut mb = MeshBuilder::default();
+        mb.append_oriented_box(center, ax, ay, az, [pin_half, pin_half, hz]);
+        parts.push(mb.finish_with_conductor(
+            format!("{connection_id}_contact_{pin_a}_{pin_b}"),
+            AssemblyMaterialKind::PinMetal,
+            Some(AssemblyConductorRef {
+                connection_id: connection_id.to_owned(),
+                pin_a,
+                pin_b,
+                wire_id: None,
+            }),
+        ));
+    }
+
+    let _ = port_b;
     parts
 }
 
@@ -963,7 +971,7 @@ pub fn build_b2b_meshes(
 // Curve & frame math helpers
 // ---------------------------------------------------------------------------
 
-fn wire_outer_radius_mm(awg: u8, kind: ConductorKind) -> f64 {
+pub(crate) fn wire_outer_radius_mm(awg: u8, kind: ConductorKind) -> f64 {
     let bare_dia = 0.127 * 92.0_f64.powf((36.0 - f64::from(awg)) / 39.0);
     let bare_r = bare_dia * 0.5;
     match kind {
@@ -973,35 +981,7 @@ fn wire_outer_radius_mm(awg: u8, kind: ConductorKind) -> f64 {
     }
 }
 
-fn hermite_pos(p0: Point3, p1: Point3, m0: Point3, m1: Point3, t: f64) -> Point3 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
-    let h10 = t3 - 2.0 * t2 + t;
-    let h01 = -2.0 * t3 + 3.0 * t2;
-    let h11 = t3 - t2;
-    [
-        h00 * p0[0] + h10 * m0[0] + h01 * p1[0] + h11 * m1[0],
-        h00 * p0[1] + h10 * m0[1] + h01 * p1[1] + h11 * m1[1],
-        h00 * p0[2] + h10 * m0[2] + h01 * p1[2] + h11 * m1[2],
-    ]
-}
-
-fn hermite_tangent(p0: Point3, p1: Point3, m0: Point3, m1: Point3, t: f64) -> Point3 {
-    let t2 = t * t;
-    let dh00 = 6.0 * t2 - 6.0 * t;
-    let dh10 = 3.0 * t2 - 4.0 * t + 1.0;
-    let dh01 = -6.0 * t2 + 6.0 * t;
-    let dh11 = 3.0 * t2 - 2.0 * t;
-    [
-        dh00 * p0[0] + dh10 * m0[0] + dh01 * p1[0] + dh11 * m1[0],
-        dh00 * p0[1] + dh10 * m0[1] + dh01 * p1[1] + dh11 * m1[1],
-        dh00 * p0[2] + dh10 * m0[2] + dh01 * p1[2] + dh11 * m1[2],
-    ]
-}
-
 fn fillet_polyline(pts: &[Point3], radius_mm: f64, arc_steps: usize) -> Vec<Point3> {
-    // Strip consecutive near-duplicate points first.
     let mut clean: Vec<Point3> = Vec::with_capacity(pts.len());
     for &p in pts {
         if clean.last().is_none_or(|prev| len3(sub3(p, *prev)) > 1e-4) {
@@ -1035,7 +1015,6 @@ fn fillet_polyline(pts: &[Point3], radius_mm: f64, arc_steps: usize) -> Vec<Poin
         for step in 0..=arc_steps {
             let t = (step as f64) / (arc_steps as f64);
             let omt = 1.0 - t;
-            // Quadratic Bezier fillet from `a` through control `p_curr` to `b`.
             let q = [
                 omt * omt * a[0] + 2.0 * omt * t * p_curr[0] + t * t * b[0],
                 omt * omt * a[1] + 2.0 * omt * t * p_curr[1] + t * t * b[1],
@@ -1142,7 +1121,7 @@ fn normalized_arc_lengths(pts: &[Point3]) -> Vec<f32> {
         .collect()
 }
 
-fn parallel_transport(vec: Point3, t_from: Point3, t_to: Point3) -> Point3 {
+pub(crate) fn parallel_transport(vec: Point3, t_from: Point3, t_to: Point3) -> Point3 {
     let axis = cross3(t_from, t_to);
     let sin_a = len3(axis);
     if sin_a < 1e-7 {
@@ -1150,7 +1129,6 @@ fn parallel_transport(vec: Point3, t_from: Point3, t_to: Point3) -> Point3 {
     }
     let k = scale3(axis, 1.0 / sin_a);
     let cos_a = dot3(t_from, t_to).clamp(-1.0, 1.0);
-    // Rodrigues' rotation formula: v*cos + (k × v)*sin + k*(k·v)*(1 - cos)
     let kxv = cross3(k, vec);
     let kdv = dot3(k, vec);
     [

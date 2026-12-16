@@ -1,9 +1,10 @@
 //! Unified multi-board BOM, FFC/FPC ribbon schedule, and wire harness cut-list.
 use crate::ffc::ResolvedFfc;
 use crate::harness::ResolvedWire;
-use crate::interconnect::resolve_all_interconnects;
+use crate::interconnect::{ResolvedInterconnectDetail, resolve_all_interconnects};
 use crate::mates::ResolvedAssembly;
 use crate::model::AssemblySpec;
+use crate::solver::{AcyclicTreeSolver, AssemblySolver};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sparksmith_core::completeness;
@@ -49,12 +50,22 @@ pub struct UnifiedAssemblyBom {
 }
 
 /// Build the unified multi-board BOM, FFC ribbon schedule, and wire harness
-/// cut-list from `spec` and loaded child `projects`.
+/// cut-list from `spec` and loaded child `projects` using [`AcyclicTreeSolver`].
 pub fn build_unified_bom(
     spec: &AssemblySpec,
     projects: &BTreeMap<String, &Project>,
 ) -> Result<UnifiedAssemblyBom, String> {
-    let resolved = ResolvedAssembly::solve(spec, projects)?;
+    build_unified_bom_with_solver(spec, projects, &AcyclicTreeSolver)
+}
+
+/// Build the unified multi-board BOM, FFC ribbon schedule, and wire harness
+/// cut-list from `spec` and loaded child `projects` using `solver`.
+pub fn build_unified_bom_with_solver(
+    spec: &AssemblySpec,
+    projects: &BTreeMap<String, &Project>,
+    solver: &dyn AssemblySolver,
+) -> Result<UnifiedAssemblyBom, String> {
+    let resolved = ResolvedAssembly::solve_with_solver(spec, projects, solver)?;
 
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     struct Key {
@@ -122,13 +133,13 @@ pub fn build_unified_bom(
     for ric in resolved_interconnects {
         lines.extend(ric.bom_items);
         match ric.detail {
-            crate::interconnect::ResolvedInterconnectDetail::FfcRibbon(ffc) => {
+            ResolvedInterconnectDetail::FlexInterconnect(ffc) => {
                 ffc_ribbons.push(*ffc);
             }
-            crate::interconnect::ResolvedInterconnectDetail::WireHarness(harness) => {
+            ResolvedInterconnectDetail::CableHarness(harness) => {
                 harness_wires.extend(harness.wires);
             }
-            crate::interconnect::ResolvedInterconnectDetail::BoardToBoard => {}
+            ResolvedInterconnectDetail::DirectMate => {}
         }
     }
 

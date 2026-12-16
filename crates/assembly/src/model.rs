@@ -1,4 +1,4 @@
-//! Multi-board parametric assembly document schema (`.sparksmith-asm.json`).
+//! Multi-board parametric assembly document schema v2 (`.sparksmith-asm.json`).
 //!
 //! Every stored length is an integer nanometre ([`Nm`]) and every stored angle
 //! is an integer millidegree ([`Angle`] or [`SignedAngle`]).
@@ -6,36 +6,43 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sparksmith_core::format::validate_board_slug;
+use sparksmith_core::geometry::Transform3;
+use sparksmith_core::model::Layer;
+use sparksmith_core::model::board::BoardFeatureId;
 use sparksmith_core::units::{Angle, Nm, SignedAngle};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Layout B format identifier for Sparksmith multi-board assembly documents.
 pub const ASSEMBLY_FORMAT: &str = "sparksmith/assembly";
-/// Current `.sparksmith-asm.json` / `assemblies/*.json` format version.
-pub const ASSEMBLY_FORMAT_VERSION: u32 = 1;
+/// Current `.sparksmith-asm.json` / `assemblies/*.json` format version (v2 — port-centric).
+pub const ASSEMBLY_FORMAT_VERSION: u32 = 2;
 /// Maximum child boards in one assembly.
 pub const MAX_ASSEMBLY_BOARDS: usize = 64;
 /// Maximum linked mechanical designs in one assembly.
 pub const MAX_LINKED_MECHANICALS: usize = 64;
-/// Maximum interconnects in one assembly.
-pub const MAX_INTERCONNECTS: usize = 256;
-/// Maximum wires in a single wire harness.
+/// Maximum mechanical mates in one assembly.
+pub const MAX_ASSEMBLY_MATES: usize = 512;
+/// Maximum electrical/physical connections in one assembly.
+pub const MAX_ASSEMBLY_CONNECTIONS: usize = 256;
+/// Maximum cross-board net bridges in one assembly.
+pub const MAX_NET_BRIDGES: usize = 512;
+/// Maximum wires in a single cable harness.
 pub const MAX_HARNESS_WIRES: usize = 512;
-/// Maximum waypoints per routed harness or wire.
+/// Maximum waypoints per routed FFC or cable harness.
 pub const MAX_ROUTE_WAYPOINTS: usize = 128;
 /// Maximum flex bend regions or stiffener zones per board.
 pub const MAX_FLEX_ZONES: usize = 64;
 /// Maximum string field length.
 pub const MAX_TEXT_BYTES: usize = 1024;
 
-/// Top-level multi-board parametric assembly manifest (Layout B JSON document).
+/// Top-level multi-board parametric assembly manifest (v2 port-centric JSON document).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AssemblySpec {
-    /// Layout B format tag (always [`ASSEMBLY_FORMAT`] = `"sparksmith/assembly"`).
+    /// Format tag (always [`ASSEMBLY_FORMAT`] = `"sparksmith/assembly"`).
     #[serde(default = "default_assembly_format")]
     pub format: String,
-    /// Layout B format version (always [`ASSEMBLY_FORMAT_VERSION`] = `1`).
+    /// Format version (always [`ASSEMBLY_FORMAT_VERSION`] = `2`).
     #[serde(default = "default_assembly_version")]
     pub version: u32,
     pub name: String,
@@ -47,9 +54,17 @@ pub struct AssemblySpec {
     /// in this assembly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_mechanicals: Vec<LinkedMechanicalRef>,
-    /// Electrical & mechanical interconnects joining child boards.
+    /// First-class mechanical mates between compatible ports (B2B, standoff↔hole,
+    /// board↔enclosure boss, right-angle headers, etc.).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub interconnects: Vec<Interconnect>,
+    pub mates: Vec<AssemblyMate>,
+    /// Physical & electrical connections joining ports across boards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<AssemblyConnection>,
+    /// Explicit cross-board Net Ties / Net Bridges for intentional differing net
+    /// names or galvanic domain joins across boards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net_bridges: Vec<NetBridge>,
     /// Minimum 3D mechanical clearance between non-mated boards/bodies in nm
     /// (defaults to 0.50 mm when omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,7 +84,7 @@ fn default_assembly_version() -> u32 {
 }
 
 impl AssemblySpec {
-    /// Create a new assembly manifest with canonical Layout B envelope headers.
+    /// Create a new v2 assembly manifest with canonical envelope headers.
     pub fn new(name: impl Into<String>, boards: Vec<BoardEntry>) -> Self {
         Self {
             format: ASSEMBLY_FORMAT.to_owned(),
@@ -78,7 +93,9 @@ impl AssemblySpec {
             description: None,
             boards,
             linked_mechanicals: Vec::new(),
-            interconnects: Vec::new(),
+            mates: Vec::new(),
+            connections: Vec::new(),
+            net_bridges: Vec::new(),
             min_clearance_nm: None,
             panel_defaults: None,
         }
@@ -157,22 +174,6 @@ impl AssemblySpec {
             }
             b.substrate.validate(&b.id)?;
         }
-        // Check mate parent references exist.
-        for b in &self.boards {
-            if let BoardPlacement::Mate(mate) = &b.placement {
-                let parent = mate.parent_board();
-                if parent == b.id {
-                    return Err(format!("assembly: board '{}' cannot mate to itself", b.id));
-                }
-                if !board_ids.contains(parent) {
-                    return Err(format!(
-                        "assembly: board '{}' references unknown parent board '{parent}'",
-                        b.id
-                    ));
-                }
-                mate.validate(&b.id)?;
-            }
-        }
 
         if self.linked_mechanicals.len() > MAX_LINKED_MECHANICALS {
             return Err(format!(
@@ -237,20 +238,83 @@ impl AssemblySpec {
             }
         }
 
-        if self.interconnects.len() > MAX_INTERCONNECTS {
+        if self.mates.len() > MAX_ASSEMBLY_MATES {
             return Err(format!(
-                "assembly: at most {MAX_INTERCONNECTS} interconnects allowed"
+                "assembly: at most {MAX_ASSEMBLY_MATES} mates allowed"
             ));
         }
-        let mut ic_ids = BTreeSet::new();
-        for ic in &self.interconnects {
-            let id = ic.id();
-            check_text("interconnect.id", id, true)?;
-            if !ic_ids.insert(id) {
-                return Err(format!("assembly: duplicate interconnect id '{id}'"));
+        let mut mate_ids = BTreeSet::new();
+        for m in &self.mates {
+            check_text("mate.id", &m.id, true)?;
+            if !mate_ids.insert(m.id.as_str()) {
+                return Err(format!("assembly: duplicate mate id '{}'", m.id));
             }
-            ic.validate(&board_ids)?;
+            m.port_a.validate("mate.port_a", &board_ids, &mech_ids)?;
+            m.port_b.validate("mate.port_b", &board_ids, &mech_ids)?;
+            if m.port_a.body_key() == m.port_b.body_key() {
+                return Err(format!(
+                    "assembly: mate '{}' cannot mate body '{}' to itself",
+                    m.id,
+                    m.port_a.body_key().0
+                ));
+            }
+            if let MateKind::Slider {
+                min_nm: Some(lo),
+                max_nm: Some(hi),
+            } = m.kind
+                && lo.get() > hi.get()
+            {
+                return Err(format!(
+                    "assembly: mate '{}' slider min_nm exceeds max_nm",
+                    m.id
+                ));
+            }
         }
+
+        if self.connections.len() > MAX_ASSEMBLY_CONNECTIONS {
+            return Err(format!(
+                "assembly: at most {MAX_ASSEMBLY_CONNECTIONS} connections allowed"
+            ));
+        }
+        let mut conn_ids = BTreeSet::new();
+        for conn in &self.connections {
+            let id = conn.id();
+            check_text("connection.id", id, true)?;
+            if !conn_ids.insert(id) {
+                return Err(format!("assembly: duplicate connection id '{id}'"));
+            }
+            conn.validate(&board_ids, &mech_ids)?;
+        }
+
+        if self.net_bridges.len() > MAX_NET_BRIDGES {
+            return Err(format!(
+                "assembly: at most {MAX_NET_BRIDGES} net_bridges allowed"
+            ));
+        }
+        let mut bridge_ids = BTreeSet::new();
+        for br in &self.net_bridges {
+            check_text("net_bridge.id", &br.id, true)?;
+            if !bridge_ids.insert(br.id.as_str()) {
+                return Err(format!("assembly: duplicate net_bridge id '{}'", br.id));
+            }
+            if let Some(cid) = &br.connection_id {
+                check_text("net_bridge.connection_id", cid, true)?;
+                if !conn_ids.contains(cid.as_str()) {
+                    return Err(format!(
+                        "assembly: net_bridge '{}' references unknown connection '{}'",
+                        br.id, cid
+                    ));
+                }
+            }
+            check_board_ref("net_bridge.board_a", &br.board_a, &board_ids)?;
+            check_board_ref("net_bridge.board_b", &br.board_b, &board_ids)?;
+            check_text("net_bridge.net_a", &br.net_a, true)?;
+            check_text("net_bridge.net_b", &br.net_b, true)?;
+            if let Some(note) = &br.note {
+                check_text("net_bridge.note", note, false)?;
+            }
+        }
+
         if let Some(c) = self.min_clearance_nm
             && c.get() < 0
         {
@@ -268,6 +332,255 @@ impl AssemblySpec {
     pub fn linked_mechanical(&self, id: &str) -> Option<&LinkedMechanicalRef> {
         self.linked_mechanicals.iter().find(|m| m.id == id)
     }
+
+    /// Look up a mate by id.
+    pub fn mate(&self, id: &str) -> Option<&AssemblyMate> {
+        self.mates.iter().find(|m| m.id == id)
+    }
+
+    /// Look up a connection by id.
+    pub fn connection(&self, id: &str) -> Option<&AssemblyConnection> {
+        self.connections.iter().find(|c| c.id() == id)
+    }
+}
+
+/// Rigid 3D pose in assembly coordinates: translation in integer nm and
+/// intrinsic X → Y → Z Euler angles in integer millidegrees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TransformSpec {
+    #[serde(default, skip_serializing_if = "is_zero_nm3")]
+    pub origin_nm: [Nm; 3],
+    #[serde(default, skip_serializing_if = "is_zero_angle3")]
+    pub rotation_mdeg: [Angle; 3],
+}
+
+impl TransformSpec {
+    pub const IDENTITY: Self = Self {
+        origin_nm: [Nm::ZERO; 3],
+        rotation_mdeg: [Angle::ZERO; 3],
+    };
+
+    pub const fn identity() -> Self {
+        Self::IDENTITY
+    }
+
+    pub fn new(origin_nm: [Nm; 3], rotation_mdeg: [Angle; 3]) -> Self {
+        Self {
+            origin_nm,
+            rotation_mdeg,
+        }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        is_zero_nm3(&self.origin_nm) && is_zero_angle3(&self.rotation_mdeg)
+    }
+
+    pub fn to_transform3(&self) -> Transform3 {
+        let t = [
+            self.origin_nm[0].to_mm_f64(),
+            self.origin_nm[1].to_mm_f64(),
+            self.origin_nm[2].to_mm_f64(),
+        ];
+        let r = [
+            self.rotation_mdeg[0].to_degrees_f64(),
+            self.rotation_mdeg[1].to_degrees_f64(),
+            self.rotation_mdeg[2].to_degrees_f64(),
+        ];
+        Transform3::translation(t).then(&Transform3::intrinsic_xyz(r))
+    }
+
+    pub fn to_mm_deg(&self) -> [f64; 6] {
+        [
+            self.origin_nm[0].to_mm_f64(),
+            self.origin_nm[1].to_mm_f64(),
+            self.origin_nm[2].to_mm_f64(),
+            self.rotation_mdeg[0].to_degrees_f64(),
+            self.rotation_mdeg[1].to_degrees_f64(),
+            self.rotation_mdeg[2].to_degrees_f64(),
+        ]
+    }
+}
+
+/// Uniform reference to any [`sparksmith_core::library::port::MatingPort`] in the assembly.
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PortRef {
+    /// A component's MatingPort on a board (e.g. `main:J4:ffc_slot`, `main:H1:top_mount`).
+    Component {
+        board: String,
+        designator: String,
+        port: String,
+    },
+    /// A PCB board feature (e.g. `SolvedMountingHole` on Top or Bottom face).
+    BoardHole {
+        board: String,
+        feature_id: BoardFeatureId,
+        face: Layer,
+    },
+    /// A SolidCraft `LinkedMechanicalRef` `NamedOrigin` / interface port.
+    Mechanical { mechanical: String, port: String },
+}
+
+impl PortRef {
+    pub fn component(
+        board: impl Into<String>,
+        designator: impl Into<String>,
+        port: impl Into<String>,
+    ) -> Self {
+        Self::Component {
+            board: board.into(),
+            designator: designator.into(),
+            port: port.into(),
+        }
+    }
+
+    pub fn board_hole(board: impl Into<String>, feature_id: BoardFeatureId, face: Layer) -> Self {
+        Self::BoardHole {
+            board: board.into(),
+            feature_id,
+            face,
+        }
+    }
+
+    pub fn mechanical(mechanical: impl Into<String>, port: impl Into<String>) -> Self {
+        Self::Mechanical {
+            mechanical: mechanical.into(),
+            port: port.into(),
+        }
+    }
+
+    /// Board id if this port lives on a PCB (`Component` or `BoardHole`).
+    pub fn board_id(&self) -> Option<&str> {
+        match self {
+            Self::Component { board, .. } | Self::BoardHole { board, .. } => Some(board.as_str()),
+            Self::Mechanical { .. } => None,
+        }
+    }
+
+    /// Component designator if this is a [`PortRef::Component`].
+    pub fn designator(&self) -> Option<&str> {
+        match self {
+            Self::Component { designator, .. } => Some(designator.as_str()),
+            Self::BoardHole { .. } | Self::Mechanical { .. } => None,
+        }
+    }
+
+    /// Mechanical id if this is a [`PortRef::Mechanical`].
+    pub fn mechanical_id(&self) -> Option<&str> {
+        match self {
+            Self::Mechanical { mechanical, .. } => Some(mechanical.as_str()),
+            Self::Component { .. } | Self::BoardHole { .. } => None,
+        }
+    }
+
+    /// Canonical `(body_id, is_mechanical)` key identifying the rigid body owning this port.
+    pub fn body_key(&self) -> (&str, bool) {
+        match self {
+            Self::Component { board, .. } | Self::BoardHole { board, .. } => {
+                (board.as_str(), false)
+            }
+            Self::Mechanical { mechanical, .. } => (mechanical.as_str(), true),
+        }
+    }
+
+    /// Human-readable label (e.g. `main:J4:ffc_slot`, `ui:hole_1:bottom`, `case:boss_1`).
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Component {
+                board,
+                designator,
+                port,
+            } => format!("{board}:{designator}:{port}"),
+            Self::BoardHole {
+                board,
+                feature_id,
+                face,
+            } => {
+                let face_s = match face {
+                    Layer::Top => "top",
+                    Layer::Bottom => "bottom",
+                };
+                format!("{board}:hole_{}:{face_s}", feature_id.0)
+            }
+            Self::Mechanical { mechanical, port } => format!("{mechanical}:{port}"),
+        }
+    }
+
+    fn validate(
+        &self,
+        field: &str,
+        board_ids: &BTreeSet<&str>,
+        mech_ids: &BTreeSet<&str>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Component {
+                board,
+                designator,
+                port,
+            } => {
+                check_board_ref(field, board, board_ids)?;
+                check_text("port_ref.designator", designator, true)?;
+                check_text("port_ref.port", port, true)?;
+            }
+            Self::BoardHole { board, .. } => {
+                check_board_ref(field, board, board_ids)?;
+            }
+            Self::Mechanical { mechanical, port } => {
+                if !mech_ids.contains(mechanical.as_str()) {
+                    return Err(format!(
+                        "assembly: '{field}' references unknown linked_mechanical '{mechanical}'"
+                    ));
+                }
+                check_text("port_ref.port", port, true)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Kinematic degree-of-freedom kind of an [`AssemblyMate`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MateKind {
+    /// Zero relative degrees of freedom: frames seat face-to-face at `clocking_mdeg` + `offset_nm`.
+    #[default]
+    Rigid,
+    /// Coaxial alignment along `mating_axis`: revolute (1 DOF spin) when seated on a standoff
+    /// shoulder, or cylindrical (2 DOF spin + slide) for unseated holes/pins.
+    Coaxial,
+    /// Coplanar flush contact (`mating_axis` opposite, 3 DOF planar slide + spin).
+    PlanarFlush,
+    /// Prismatic slider along `mating_axis` with optional travel limits in nm.
+    Slider {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_nm: Option<Nm>,
+    },
+}
+
+/// First-class mechanical mate between ANY two compatible ports (B2B, standoff↔hole,
+/// board↔enclosure boss, right-angle header, etc.). Multiple mates between the same
+/// pair of bodies are natively supported and solved as a closed kinematic loop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AssemblyMate {
+    pub id: String,
+    pub port_a: PortRef,
+    pub port_b: PortRef,
+    #[serde(default)]
+    pub kind: MateKind,
+    /// Discrete clocking rotation about `mating_axis` (validated against `Keying` of both ports).
+    #[serde(default, skip_serializing_if = "is_zero_angle")]
+    pub clocking_mdeg: Angle,
+    /// Optional additional axial offset along port A's `+mating_axis` (0 = exact seated engagement).
+    #[serde(default, skip_serializing_if = "is_zero_nm")]
+    pub offset_nm: Nm,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppressed: bool,
 }
 
 /// One child board in a multi-board assembly.
@@ -293,8 +606,14 @@ pub struct BoardEntry {
     /// specified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_path: Option<String>,
-    /// 3D placement in assembly coordinates (explicit transform or parametric mate).
-    pub placement: BoardPlacement,
+    /// Grounded boards are held fixed at [`Self::initial_pose`]; ungrounded boards
+    /// are positioned by [`AssemblySpec::mates`] (starting from `initial_pose` as seed).
+    #[serde(default)]
+    pub grounded: bool,
+    /// Exact pose when `grounded == true`, or initial seed pose for the kinematic
+    /// solver when positioned by mates (or unmated free pose).
+    #[serde(default, skip_serializing_if = "TransformSpec::is_identity")]
+    pub initial_pose: TransformSpec,
     /// Optional PCB laminate thickness override in nm (defaults to the child
     /// project's stackup thickness).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,8 +624,7 @@ pub struct BoardEntry {
     pub substrate: BoardSubstrate,
     /// Optional per-configuration fold-angle overrides keyed by canonical
     /// `BendLine::id` defined in the child board's `board.json`
-    /// (`Stackup::bend_lines`). Allows e.g. `"Flat for Fab"` (`0` mdeg) vs
-    /// `"Folded in Product"` (`-90_000` mdeg) without duplicating bend geometry.
+    /// (`Stackup::bend_lines`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bend_angle_overrides_mdeg: BTreeMap<u32, SignedAngle>,
 }
@@ -566,153 +884,6 @@ impl BoardEntry {
     }
 }
 
-/// How a child board is positioned in 3D assembly coordinates.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum BoardPlacement {
-    /// Explicit rigid 3D transform in assembly coordinates: translation in nm
-    /// and intrinsic X → Y → Z Euler angles in millidegrees.
-    Explicit {
-        origin_nm: [Nm; 3],
-        #[serde(default)]
-        rotation_mdeg: [Angle; 3],
-    },
-    /// Parametric SolidCraft-style 3D mate relative to another board in the assembly.
-    Mate(MateConstraint),
-}
-
-/// Parametric 3D mate constraint positioning a child board relative to a parent board.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "mate_kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum MateConstraint {
-    /// Parallel stacked mezzanine / board-to-board header mate aligning
-    /// `child_connector` over `parent_connector` with a specified board-to-board
-    /// mated stack height (`mated_height_nm`, measured from parent seating plane
-    /// to child seating plane).
-    StackedBoardToBoard {
-        parent_board: String,
-        parent_connector: String,
-        child_connector: String,
-        mated_height_nm: Nm,
-        /// In-plane rotation around Z in millidegrees (typically `0`, `90_000`, `180_000`, `270_000`).
-        #[serde(default, skip_serializing_if = "is_zero_angle")]
-        rotation_mdeg: Angle,
-        /// When `true`, child board is flipped 180° around X so its Top face
-        /// faces the parent board's Top face (face-to-face mezzanine).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        face_to_face: bool,
-    },
-    /// Right-angle (90° default) board-to-board connector mate placing the child board
-    /// orthogonal to the parent board along the parent connector's axis.
-    RightAngle {
-        parent_board: String,
-        parent_connector: String,
-        child_connector: String,
-        /// Fine offset from the mated connector anchor in parent frame (nm).
-        #[serde(default, skip_serializing_if = "is_zero_nm3")]
-        offset_nm: [Nm; 3],
-        /// Which axis the child board folds up around (`x` or `y`, default `x`).
-        #[serde(default)]
-        fold_axis: FoldAxis,
-        /// Signed tilt angle in millidegrees (defaults to `+90_000` = +90°).
-        #[serde(default = "default_right_angle_mdeg")]
-        angle_mdeg: SignedAngle,
-    },
-    /// Mounting-boss / standoff offset aligning a child datum point above a
-    /// parent mounting datum point by `standoff_height_nm`.
-    MountingBossOffset {
-        parent_board: String,
-        parent_datum_nm: [Nm; 3],
-        child_datum_nm: [Nm; 3],
-        standoff_height_nm: Nm,
-        /// In-plane rotation around Z in millidegrees (defaults to `0`).
-        #[serde(default, skip_serializing_if = "is_zero_angle")]
-        rotation_mdeg: Angle,
-    },
-}
-
-fn default_right_angle_mdeg() -> SignedAngle {
-    SignedAngle::try_new(90_000).unwrap_or(SignedAngle::ZERO)
-}
-
-fn is_zero_angle(a: &Angle) -> bool {
-    *a == Angle::ZERO
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum FoldAxis {
-    #[default]
-    X,
-    Y,
-}
-
-impl MateConstraint {
-    pub fn parent_board(&self) -> &str {
-        match self {
-            Self::StackedBoardToBoard { parent_board, .. }
-            | Self::RightAngle { parent_board, .. }
-            | Self::MountingBossOffset { parent_board, .. } => parent_board,
-        }
-    }
-
-    /// In-plane Z rotation in degrees for stacked or mounting-boss mates (`None` for right-angle).
-    pub fn rotation_deg(&self) -> Option<f64> {
-        match self {
-            Self::StackedBoardToBoard { rotation_mdeg, .. }
-            | Self::MountingBossOffset { rotation_mdeg, .. } => {
-                Some(rotation_mdeg.to_degrees_f64())
-            }
-            Self::RightAngle { .. } => None,
-        }
-    }
-
-    /// Signed tilt angle in degrees for right-angle mates (`None` for stacked/boss mates).
-    pub fn angle_deg(&self) -> Option<f64> {
-        match self {
-            Self::RightAngle { angle_mdeg, .. } => Some(angle_mdeg.to_degrees_f64()),
-            Self::StackedBoardToBoard { .. } | Self::MountingBossOffset { .. } => None,
-        }
-    }
-
-    fn validate(&self, board_id: &str) -> Result<(), String> {
-        match self {
-            Self::StackedBoardToBoard {
-                parent_connector,
-                child_connector,
-                mated_height_nm,
-                ..
-            } => {
-                check_text("parent_connector", parent_connector, true)?;
-                check_text("child_connector", child_connector, true)?;
-                if mated_height_nm.get() == 0 {
-                    return Err(format!(
-                        "assembly: board '{board_id}' stacked mate requires non-zero mated_height_nm"
-                    ));
-                }
-            }
-            Self::RightAngle {
-                parent_connector,
-                child_connector,
-                ..
-            } => {
-                check_text("parent_connector", parent_connector, true)?;
-                check_text("child_connector", child_connector, true)?;
-            }
-            Self::MountingBossOffset {
-                standoff_height_nm, ..
-            } => {
-                if standoff_height_nm.get() == 0 {
-                    return Err(format!(
-                        "assembly: board '{board_id}' mounting_boss_offset requires non-zero standoff_height_nm"
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Reference to a linked mechanical 3D design (`.sc`, `.solidcraft`, `.step`, or `.glb`)
 /// participating in the assembly, with optional rigid placement, default opacity,
 /// and inner keep-in envelope bounds for mechanical clearance checking.
@@ -734,12 +905,12 @@ pub struct LinkedMechanicalRef {
     /// Optional human-readable name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Optional 3D translation `[tx, ty, tz]` in assembly coordinates (nm).
-    #[serde(default, skip_serializing_if = "is_zero_nm3")]
-    pub origin_nm: [Nm; 3],
-    /// Optional intrinsic X → Y → Z Euler rotation `[rx, ry, rz]` in millidegrees.
-    #[serde(default, skip_serializing_if = "is_zero_angle3")]
-    pub rotation_mdeg: [Angle; 3],
+    /// Whether this mechanical part is grounded at [`Self::initial_pose`].
+    #[serde(default)]
+    pub grounded: bool,
+    /// Rigid 3D pose (exact when grounded, or initial solver seed when mated).
+    #[serde(default, skip_serializing_if = "TransformSpec::is_identity")]
+    pub initial_pose: TransformSpec,
     /// Optional default PBR opacity percentage in `0..=100` (defaults to 100% opaque).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_opacity: Option<u8>,
@@ -762,6 +933,14 @@ pub enum MechanicalSourceRef<'a> {
     },
 }
 
+fn is_zero_nm(n: &Nm) -> bool {
+    *n == Nm::ZERO
+}
+
+fn is_zero_angle(a: &Angle) -> bool {
+    *a == Angle::ZERO
+}
+
 fn is_zero_nm3(v: &[Nm; 3]) -> bool {
     v.iter().all(|n| *n == Nm::ZERO)
 }
@@ -778,8 +957,8 @@ impl LinkedMechanicalRef {
             mechanical_id: None,
             design_path: Some(design_path.into()),
             name: None,
-            origin_nm: [Nm::ZERO; 3],
-            rotation_mdeg: [Angle::ZERO; 3],
+            grounded: true,
+            initial_pose: TransformSpec::IDENTITY,
             default_opacity: None,
             inner_bounds_nm: None,
         }
@@ -793,8 +972,8 @@ impl LinkedMechanicalRef {
             mechanical_id: Some(mechanical_id.into()),
             design_path: None,
             name: None,
-            origin_nm: [Nm::ZERO; 3],
-            rotation_mdeg: [Angle::ZERO; 3],
+            grounded: true,
+            initial_pose: TransformSpec::IDENTITY,
             default_opacity: None,
             inner_bounds_nm: None,
         }
@@ -832,8 +1011,7 @@ impl LinkedMechanicalRef {
             .map(|mid| format!("mechanical/{mid}.sc"))
     }
 
-    /// Canonical source path/key used for BOM grouping and display:
-    /// `design_path` if external, otherwise `mechanical/<mechanical_id>.sc`, otherwise `id`.
+    /// Canonical source path/key used for BOM grouping and display.
     pub fn source_key(&self) -> String {
         if let Some(path) = self.design_path.as_deref() {
             path.to_owned()
@@ -865,14 +1043,7 @@ impl LinkedMechanicalRef {
 
     /// Rigid transform `[tx, ty, tz, rx, ry, rz]` in millimetres and degrees.
     pub fn transform_mm_deg(&self) -> [f64; 6] {
-        [
-            self.origin_nm[0].to_mm_f64(),
-            self.origin_nm[1].to_mm_f64(),
-            self.origin_nm[2].to_mm_f64(),
-            self.rotation_mdeg[0].to_degrees_f64(),
-            self.rotation_mdeg[1].to_degrees_f64(),
-            self.rotation_mdeg[2].to_degrees_f64(),
-        ]
+        self.initial_pose.to_mm_deg()
     }
 }
 
@@ -883,7 +1054,7 @@ impl LinkedMechanicalRef {
 pub struct AssemblyPanelDefaults {
     /// Copies of each board per panel (`board_id -> count`, defaults to 1).
     #[serde(default)]
-    pub counts: std::collections::BTreeMap<String, u32>,
+    pub counts: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_panel_x_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -892,158 +1063,20 @@ pub struct AssemblyPanelDefaults {
     pub rail_width_nm: Option<Nm>,
 }
 
-/// An electrical (and optionally mechanical) interconnect joining boards in an assembly.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Interconnect {
-    BoardToBoard(BoardToBoardLink),
-    FfcRibbon(FfcRibbonLink),
-    WireHarness(WireHarnessLink),
-}
-
-impl Interconnect {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::BoardToBoard(l) => &l.id,
-            Self::FfcRibbon(l) => &l.id,
-            Self::WireHarness(l) => &l.id,
-        }
-    }
-
-    fn validate(&self, board_ids: &BTreeSet<&str>) -> Result<(), String> {
-        match self {
-            Self::BoardToBoard(l) => {
-                check_board_ref("board_a", &l.board_a, board_ids)?;
-                check_board_ref("board_b", &l.board_b, board_ids)?;
-                check_text("connector_a", &l.connector_a, true)?;
-                check_text("connector_b", &l.connector_b, true)?;
-                if let PinMapMode::Explicit(pairs) = &l.pin_map
-                    && pairs.is_empty()
-                {
-                    return Err(format!(
-                        "assembly: board_to_board '{}' explicit pin_map cannot be empty",
-                        l.id
-                    ));
-                }
-            }
-            Self::FfcRibbon(l) => {
-                check_board_ref("board_a", &l.board_a, board_ids)?;
-                check_board_ref("board_b", &l.board_b, board_ids)?;
-                check_text("connector_a", &l.connector_a, true)?;
-                check_text("connector_b", &l.connector_b, true)?;
-                if l.pin_count == 0 || l.pin_count > 256 {
-                    return Err(format!("assembly: ffc '{}' pin_count must be 1–256", l.id));
-                }
-                if l.pitch_nm.get() <= 0 {
-                    return Err(format!(
-                        "assembly: ffc '{}' pitch_nm must be positive",
-                        l.id
-                    ));
-                }
-                if l.thickness_nm.get() <= 0 {
-                    return Err(format!(
-                        "assembly: ffc '{}' thickness_nm must be positive",
-                        l.id
-                    ));
-                }
-                if l.min_bend_radius_nm.get() <= 0 {
-                    return Err(format!(
-                        "assembly: ffc '{}' min_bend_radius_nm must be positive",
-                        l.id
-                    ));
-                }
-                if let Some(len) = l.nominal_length_nm
-                    && len.get() <= 0
-                {
-                    return Err(format!(
-                        "assembly: ffc '{}' nominal_length_nm must be positive",
-                        l.id
-                    ));
-                }
-            }
-            Self::WireHarness(l) => {
-                check_text("harness.name", &l.name, true)?;
-                if let Some(sleeve) = &l.sleeve {
-                    check_text("harness.sleeve", sleeve, false)?;
-                }
-                if l.wires.is_empty() || l.wires.len() > MAX_HARNESS_WIRES {
-                    return Err(format!(
-                        "assembly: wire_harness '{}' must contain 1–{MAX_HARNESS_WIRES} wires",
-                        l.id
-                    ));
-                }
-                if l.route_waypoints_nm.len() > MAX_ROUTE_WAYPOINTS {
-                    return Err(format!(
-                        "assembly: wire_harness '{}' exceeds {MAX_ROUTE_WAYPOINTS} waypoints",
-                        l.id
-                    ));
-                }
-                let mut wire_ids = BTreeSet::new();
-                for w in &l.wires {
-                    check_text("wire.wire_id", &w.wire_id, true)?;
-                    if !wire_ids.insert(w.wire_id.as_str()) {
-                        return Err(format!(
-                            "assembly: wire_harness '{}' has duplicate wire_id '{}'",
-                            l.id, w.wire_id
-                        ));
-                    }
-                    check_board_ref("wire.from_board", &w.from_board, board_ids)?;
-                    check_board_ref("wire.to_board", &w.to_board, board_ids)?;
-                    check_text("wire.from_connector", &w.from_connector, true)?;
-                    check_text("wire.to_connector", &w.to_connector, true)?;
-                    check_text("wire.from_pin", &w.from_pin, true)?;
-                    check_text("wire.to_pin", &w.to_pin, true)?;
-                    if w.awg == 0 || w.awg > 40 {
-                        return Err(format!(
-                            "assembly: wire '{}' AWG {} out of range (1–40)",
-                            w.wire_id, w.awg
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Pin-mapping mode for a direct board-to-board mated connector pair.
+/// Pin-mapping mode for a [`AssemblyConnection::DirectMate`] connector pair.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", content = "pairs", rename_all = "snake_case")]
 pub enum PinMapMode {
-    /// Pin 1 ↔ Pin 1, Pin 2 ↔ Pin 2, …
+    /// Automatically pair geometrically coincident 3D port contacts (within 0.15 mm)
+    /// after applying solved assembly transforms.
     #[default]
+    AutoFromGeometry,
+    /// Pin 1 ↔ Pin 1, Pin 2 ↔ Pin 2, …
     OneToOne,
     /// Pin 1 ↔ Pin N, Pin 2 ↔ Pin N-1, …
     Reversed,
-    /// Explicit `(pin_a, pin_b)` pin-number/name pairs.
+    /// Explicit `(pin_a, pin_b)` pin-number/designation pairs.
     Explicit(Vec<(String, String)>),
-}
-
-/// Direct board-to-board mated connector link (mezzanine header, right-angle header).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct BoardToBoardLink {
-    pub id: String,
-    pub board_a: String,
-    pub connector_a: String,
-    pub board_b: String,
-    pub connector_b: String,
-    #[serde(default)]
-    pub pin_map: PinMapMode,
-    /// Set `true` when this link intentionally carries no signals requiring a
-    /// shared return path (e.g., isolated optical/relay coil).
-    #[serde(default)]
-    pub isolated: bool,
-}
-
-/// Contact-side orientation of a ZIF FFC/FPC connector.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ContactSide {
-    /// Contacts on the top side of the FFC slot (away from the PCB surface).
-    TopContact,
-    /// Contacts on the bottom side of the FFC slot (facing the PCB surface).
-    BottomContact,
 }
 
 /// Standard FFC/FPC cable contact arrangement.
@@ -1056,55 +1089,7 @@ pub enum FfcCableType {
     OppositeSideTypeD,
 }
 
-/// FFC/FPC flat-flex ribbon interconnect between two board connectors.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct FfcRibbonLink {
-    pub id: String,
-    pub board_a: String,
-    pub connector_a: String,
-    pub contact_side_a: ContactSide,
-    pub board_b: String,
-    pub connector_b: String,
-    pub contact_side_b: ContactSide,
-    pub cable_type: FfcCableType,
-    pub pin_count: u32,
-    pub pitch_nm: Nm,
-    /// Ribbon thickness in nm (typical 0.30 mm = 300_000 nm).
-    #[serde(default = "default_ffc_thickness")]
-    pub thickness_nm: Nm,
-    /// Manufacturer minimum bend radius in nm (typical 3–10× thickness, e.g. 2.0 mm).
-    pub min_bend_radius_nm: Nm,
-    /// Ordered / nominal ribbon length in nm (checked against geometric minimum).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nominal_length_nm: Option<Nm>,
-    /// Extra insertion + service slack added to minimum required length (default 8 mm).
-    #[serde(default = "default_ffc_slack")]
-    pub slack_nm: Nm,
-    /// Optional manufacturer part number for BOM roll-up.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub part_number: Option<String>,
-    /// Optional explicit expectation that pin 1 of A maps to pin 1 of B
-    /// (defaults to `true`, so an unintended `pin 1 <-> pin N` flip is flagged).
-    #[serde(default = "default_true")]
-    pub expect_pin1_to_pin1: bool,
-    #[serde(default)]
-    pub isolated: bool,
-}
-
-fn default_ffc_thickness() -> Nm {
-    Nm::try_new(300_000).unwrap_or(Nm::ZERO)
-}
-
-fn default_ffc_slack() -> Nm {
-    Nm::try_new(8_000_000).unwrap_or(Nm::ZERO)
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// Physical conductor construction for a wire/cable inside a [`WireHarnessLink`].
+/// Physical conductor construction for a wire/cable inside a [`AssemblyConnection::CableHarness`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConductorKind {
@@ -1114,16 +1099,14 @@ pub enum ConductorKind {
     CoaxialShielded,
 }
 
-/// One individual conductor inside a [`WireHarnessLink`].
+/// One individual conductor inside an [`AssemblyConnection::CableHarness`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessWire {
     pub wire_id: String,
-    pub from_board: String,
-    pub from_connector: String,
+    pub from_port: PortRef,
     pub from_pin: String,
-    pub to_board: String,
-    pub to_connector: String,
+    pub to_port: PortRef,
     pub to_pin: String,
     /// American Wire Gauge (e.g., 22, 24, 26).
     pub awg: u8,
@@ -1139,28 +1122,311 @@ pub struct HarnessWire {
     pub conductor_kind: ConductorKind,
 }
 
-/// Multi-conductor point-to-point wire/cable harness with 3D routed path waypoints.
+/// Generalized physical + electrical connection between ports in an assembly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AssemblyConnection {
+    /// Directly mated electrical ports (B2B header↔socket, mezzanine, card-edge, pogo).
+    /// Real 3D connector models mate directly via their `MatingPort` frames.
+    DirectMate {
+        id: String,
+        port_a: PortRef,
+        port_b: PortRef,
+        #[serde(default)]
+        pin_map: PinMapMode,
+        #[serde(default)]
+        isolated: bool,
+    },
+    /// Flat flex cable (FFC/FPC) routed between two `PortInterface::FfcFpc` ports.
+    /// Contact sides, pitch, and position count are derived directly from the referenced ports.
+    FlexInterconnect {
+        id: String,
+        port_a: PortRef,
+        port_b: PortRef,
+        cable_type: FfcCableType,
+        /// Ribbon thickness in nm (typical 0.30 mm = 300_000 nm).
+        #[serde(default = "default_ffc_thickness")]
+        thickness_nm: Nm,
+        /// Manufacturer minimum bend radius in nm (typical 2.0 mm).
+        min_bend_radius_nm: Nm,
+        /// Ordered / nominal ribbon length in nm (checked against geometric minimum).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nominal_length_nm: Option<Nm>,
+        /// Extra insertion + service slack added to minimum required length (default 8 mm).
+        #[serde(default = "default_ffc_slack")]
+        slack_nm: Nm,
+        /// Optional user 3D waypoints in assembly coordinates; obstacle-aware auto-routing
+        /// is used when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        waypoints_nm: Vec<[Nm; 3]>,
+        /// Optional manufacturer part number for BOM roll-up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part_number: Option<String>,
+        /// Flag an unintended `pin 1 <-> pin N` reversal as an ERC error (defaults to `true`).
+        #[serde(default = "default_true")]
+        expect_pin1_to_pin1: bool,
+        #[serde(default)]
+        isolated: bool,
+    },
+    /// Multi-conductor point-to-point cable / wire harness connecting arbitrary port contacts.
+    CableHarness {
+        id: String,
+        name: String,
+        wires: Vec<HarnessWire>,
+        /// Shared trunk 3D waypoints in assembly coordinates (nm).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        waypoints_nm: Vec<[Nm; 3]>,
+        /// Extra strip/crimp/service allowance per wire in nm (defaults to 10 mm).
+        #[serde(default = "default_termination_allowance")]
+        extra_termination_length_nm: Nm,
+        /// Optional outer protective sleeve / jacket specification (e.g. `"PET Braided 4mm"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sleeve: Option<String>,
+        #[serde(default)]
+        isolated: bool,
+    },
+}
+
+impl AssemblyConnection {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::DirectMate { id, .. }
+            | Self::FlexInterconnect { id, .. }
+            | Self::CableHarness { id, .. } => id.as_str(),
+        }
+    }
+
+    pub fn is_isolated(&self) -> bool {
+        match self {
+            Self::DirectMate { isolated, .. }
+            | Self::FlexInterconnect { isolated, .. }
+            | Self::CableHarness { isolated, .. } => *isolated,
+        }
+    }
+
+    /// Whether this connection references `board_id` on any endpoint.
+    pub fn references_board(&self, board_id: &str) -> bool {
+        match self {
+            Self::DirectMate { port_a, port_b, .. }
+            | Self::FlexInterconnect { port_a, port_b, .. } => {
+                port_a.board_id() == Some(board_id) || port_b.board_id() == Some(board_id)
+            }
+            Self::CableHarness { wires, .. } => wires.iter().any(|w| {
+                w.from_port.board_id() == Some(board_id) || w.to_port.board_id() == Some(board_id)
+            }),
+        }
+    }
+
+    fn validate(
+        &self,
+        board_ids: &BTreeSet<&str>,
+        mech_ids: &BTreeSet<&str>,
+    ) -> Result<(), String> {
+        match self {
+            Self::DirectMate {
+                id,
+                port_a,
+                port_b,
+                pin_map,
+                ..
+            } => {
+                port_a.validate("direct_mate.port_a", board_ids, mech_ids)?;
+                port_b.validate("direct_mate.port_b", board_ids, mech_ids)?;
+                if let PinMapMode::Explicit(pairs) = pin_map
+                    && pairs.is_empty()
+                {
+                    return Err(format!(
+                        "assembly: direct_mate '{id}' explicit pin_map cannot be empty"
+                    ));
+                }
+            }
+            Self::FlexInterconnect {
+                id,
+                port_a,
+                port_b,
+                thickness_nm,
+                min_bend_radius_nm,
+                nominal_length_nm,
+                waypoints_nm,
+                part_number,
+                ..
+            } => {
+                port_a.validate("flex_interconnect.port_a", board_ids, mech_ids)?;
+                port_b.validate("flex_interconnect.port_b", board_ids, mech_ids)?;
+                if thickness_nm.get() <= 0 {
+                    return Err(format!(
+                        "assembly: flex_interconnect '{id}' thickness_nm must be positive"
+                    ));
+                }
+                if min_bend_radius_nm.get() <= 0 {
+                    return Err(format!(
+                        "assembly: flex_interconnect '{id}' min_bend_radius_nm must be positive"
+                    ));
+                }
+                if let Some(len) = nominal_length_nm
+                    && len.get() <= 0
+                {
+                    return Err(format!(
+                        "assembly: flex_interconnect '{id}' nominal_length_nm must be positive"
+                    ));
+                }
+                if waypoints_nm.len() > MAX_ROUTE_WAYPOINTS {
+                    return Err(format!(
+                        "assembly: flex_interconnect '{id}' exceeds {MAX_ROUTE_WAYPOINTS} waypoints"
+                    ));
+                }
+                if let Some(mpn) = part_number {
+                    check_text("flex_interconnect.part_number", mpn, false)?;
+                }
+            }
+            Self::CableHarness {
+                id,
+                name,
+                wires,
+                waypoints_nm,
+                sleeve,
+                ..
+            } => {
+                check_text("cable_harness.name", name, true)?;
+                if let Some(s) = sleeve {
+                    check_text("cable_harness.sleeve", s, false)?;
+                }
+                if wires.is_empty() || wires.len() > MAX_HARNESS_WIRES {
+                    return Err(format!(
+                        "assembly: cable_harness '{id}' must contain 1–{MAX_HARNESS_WIRES} wires"
+                    ));
+                }
+                if waypoints_nm.len() > MAX_ROUTE_WAYPOINTS {
+                    return Err(format!(
+                        "assembly: cable_harness '{id}' exceeds {MAX_ROUTE_WAYPOINTS} waypoints"
+                    ));
+                }
+                let mut wire_ids = BTreeSet::new();
+                for w in wires {
+                    check_text("wire.wire_id", &w.wire_id, true)?;
+                    if !wire_ids.insert(w.wire_id.as_str()) {
+                        return Err(format!(
+                            "assembly: cable_harness '{id}' has duplicate wire_id '{}'",
+                            w.wire_id
+                        ));
+                    }
+                    w.from_port
+                        .validate("wire.from_port", board_ids, mech_ids)?;
+                    w.to_port.validate("wire.to_port", board_ids, mech_ids)?;
+                    check_text("wire.from_pin", &w.from_pin, true)?;
+                    check_text("wire.to_pin", &w.to_pin, true)?;
+                    if w.awg == 0 || w.awg > 40 {
+                        return Err(format!(
+                            "assembly: wire '{}' AWG {} out of range (1–40)",
+                            w.wire_id, w.awg
+                        ));
+                    }
+                    if let Some(wps) = &w.waypoints_override_nm
+                        && wps.len() > MAX_ROUTE_WAYPOINTS
+                    {
+                        return Err(format!(
+                            "assembly: wire '{}' exceeds {MAX_ROUTE_WAYPOINTS} waypoints",
+                            w.wire_id
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Engineering purpose of an explicit cross-board [`NetBridge`].
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NetBridgePurpose {
+    /// Intentional signal rename across boards (e.g. `SPI1_MOSI` ↔ `LCD_DIN`).
+    #[default]
+    SignalAlias,
+    /// Single-point star-ground join across boards (e.g. `AGND` ↔ `DGND`).
+    StarGround,
+    /// Kelvin sense join across boards.
+    KelvinSense,
+    /// Chassis / cable shield bond across boards.
+    ShieldBond,
+    /// Intentional power-supply domain join across boards (e.g. `VBUS` ↔ `VIN_5V`).
+    SupplyJoin,
+}
+
+/// First-class cross-board Net Tie / Net Bridge approving differing net names
+/// or galvanic domain joins across boards.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct WireHarnessLink {
+pub struct NetBridge {
     pub id: String,
-    pub name: String,
-    pub wires: Vec<HarnessWire>,
-    /// Shared trunk 3D waypoints in assembly coordinates (nm).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub route_waypoints_nm: Vec<[Nm; 3]>,
-    /// Extra strip/crimp/service allowance per wire in nm (defaults to 10 mm).
-    #[serde(default = "default_termination_allowance")]
-    pub extra_termination_length_nm: Nm,
-    /// Optional outer protective sleeve / jacket specification (e.g. `"PET Braided 4mm"`).
+    /// Optional connection id scoping this bridge (`None` = assembly-wide).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sleeve: Option<String>,
+    pub connection_id: Option<String>,
+    pub board_a: String,
+    pub net_a: String,
+    pub board_b: String,
+    pub net_b: String,
     #[serde(default)]
-    pub isolated: bool,
+    pub purpose: NetBridgePurpose,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl NetBridge {
+    /// Whether this bridge covers a connection edge between `(board_x, net_x)` and
+    /// `(board_y, net_y)` (in either direction) on `connection_id`.
+    pub fn matches_edge(
+        &self,
+        connection_id: &str,
+        board_x: &str,
+        net_x: &str,
+        board_y: &str,
+        net_y: &str,
+    ) -> bool {
+        if let Some(scoped) = self.connection_id.as_deref()
+            && scoped != connection_id
+        {
+            return false;
+        }
+        let fwd = self.board_a == board_x
+            && self.board_b == board_y
+            && self.net_a.eq_ignore_ascii_case(net_x)
+            && self.net_b.eq_ignore_ascii_case(net_y);
+        let rev = self.board_a == board_y
+            && self.board_b == board_x
+            && self.net_a.eq_ignore_ascii_case(net_y)
+            && self.net_b.eq_ignore_ascii_case(net_x);
+        fwd || rev
+    }
+}
+
+fn default_ffc_thickness() -> Nm {
+    Nm::try_new(300_000).unwrap_or(Nm::ZERO)
+}
+
+fn default_ffc_slack() -> Nm {
+    Nm::try_new(8_000_000).unwrap_or(Nm::ZERO)
 }
 
 fn default_termination_allowance() -> Nm {
     Nm::try_new(10_000_000).unwrap_or(Nm::ZERO)
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn check_text(field: &str, value: &str, non_empty: bool) -> Result<(), String> {

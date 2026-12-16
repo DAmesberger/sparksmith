@@ -1,19 +1,27 @@
-//! Parametric 3D mate solver for multi-board assemblies.
+//! Port-centric 3D mate & assembly resolution for v2 multi-board assemblies.
 //!
-//! Resolves every [`BoardEntry`] (explicit transforms, stacked board-to-board
-//! connector mates, right-angle connector mates, and mounting-boss offsets)
-//! into a concrete [`Transform3`] mapping board coordinates (mm) to assembly
-//! coordinates (mm), detects mate cycles, and extracts exact 3D connector
-//! frames and board/component bounding volumes.
+//! Resolves every [`PortRef`] (component [`MatingPort`], synthesized board
+//! mounting-hole [`ClearanceHole`] port, or linked mechanical port), applies
+//! rigid-flex cylindrical folding to local port frames and contacts, checks
+//! semantic port compatibility, builds an [`AssemblySolveRequest`], and runs
+//! the plugged-in [`AssemblySolver`] (`SolidCraftAssemblySolver` in production,
+//! or [`AcyclicTreeSolver`] in pure-Rust unit tests).
+use crate::compat::{
+    CompatibilityMode, CompatibilityReport, check_placed_port_compatibility, is_coaxial_seated,
+};
 use crate::flex::{effective_bend_regions, fold_point_on_flex_board, folded_board_aabb};
-use crate::model::{
-    AssemblySpec, BoardEntry, BoardPlacement, BoardSubstrate, FlexBendRegion, FoldAxis,
-    MateConstraint,
+use crate::mesh::{cross3, dot3, normalize_or};
+use crate::model::{AssemblySpec, BoardSubstrate, FlexBendRegion, PortRef};
+use crate::solver::{
+    AcyclicTreeSolver, AssemblySolveRequest, AssemblySolver, MateConflict, MateSolveError,
+    SolverBody, SolverMateInput, SolverPortFrame,
 };
 use sparksmith_core::geometry::{Point3, Transform3};
-use sparksmith_core::layout;
-use sparksmith_core::model::{Layer, Project};
-use std::collections::{BTreeMap, BTreeSet};
+use sparksmith_core::interface::package::{
+    PlacedPort, PlacedPortContact, PlacedPortOwner, board_feature_ports, instance_ports,
+};
+use sparksmith_core::model::Project;
+use std::collections::BTreeMap;
 
 /// 3D axis-aligned bounding box in assembly millimetres.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,7 +31,7 @@ pub struct Aabb3 {
 }
 
 impl Aabb3 {
-    /// Construct an AABB from 8 corner points.
+    /// Construct an AABB from corner/sample points.
     pub fn from_points<I: IntoIterator<Item = Point3>>(pts: I) -> Option<Self> {
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
@@ -52,6 +60,55 @@ impl Aabb3 {
         ]
         .map(|c| t.apply(c));
         Self::from_points(corners).unwrap_or(Self { min: lo, max: hi })
+    }
+
+    /// Expand (or shrink when negative) every face of this AABB by `margin`.
+    pub fn expanded(&self, margin: f64) -> Self {
+        Self {
+            min: [
+                self.min[0] - margin,
+                self.min[1] - margin,
+                self.min[2] - margin,
+            ],
+            max: [
+                self.max[0] + margin,
+                self.max[1] + margin,
+                self.max[2] + margin,
+            ],
+        }
+    }
+
+    /// Whether a point lies inside (or on the boundary of) this AABB.
+    pub fn contains_point(&self, p: Point3) -> bool {
+        (0..3).all(|k| p[k] >= self.min[k] && p[k] <= self.max[k])
+    }
+
+    /// Slab test: whether the closed line segment `a → b` intersects this AABB.
+    /// Returns the earliest intersection parameter `t ∈ [0, 1]` when hit.
+    pub fn intersect_segment(&self, a: Point3, b: Point3) -> Option<f64> {
+        let mut t_min = 0.0_f64;
+        let mut t_max = 1.0_f64;
+        for k in 0..3 {
+            let d = b[k] - a[k];
+            if d.abs() < 1e-12 {
+                if a[k] < self.min[k] || a[k] > self.max[k] {
+                    return None;
+                }
+            } else {
+                let inv = 1.0 / d;
+                let mut t1 = (self.min[k] - a[k]) * inv;
+                let mut t2 = (self.max[k] - a[k]) * inv;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                t_min = t_min.max(t1);
+                t_max = t_max.min(t2);
+                if t_min > t_max {
+                    return None;
+                }
+            }
+        }
+        Some(t_min)
     }
 
     /// Euclidean separation distance between two AABBs (`0.0` when intersecting
@@ -99,8 +156,11 @@ impl Aabb3 {
 pub struct ResolvedBoard {
     pub id: String,
     pub prefix: String,
+    pub grounded: bool,
     /// Board local frame (mm) → assembly 3D frame (mm).
     pub transform: Transform3,
+    /// Remaining degrees of freedom reported by the kinematic solver (`0` = fixed).
+    pub dof: usize,
     /// Board thickness in mm (from override, flex substrate, or stackup).
     pub thickness_mm: f64,
     /// Substrate construction (rigid, flex, or rigid-flex with bend regions).
@@ -112,15 +172,6 @@ pub struct ResolvedBoard {
     pub substrate_aabb: Aabb3,
 }
 
-/// Local 3D connector frame on a board (origin at connector placement on its
-/// seating plane; `+Z` pointing away from PCB; `+X` aligned with placement
-/// rotation; `+Y` along pin-1-to-pin-N axis).
-#[derive(Clone, Copy, Debug)]
-pub struct ConnectorAnchor {
-    pub frame_in_board: Transform3,
-    pub layer: Layer,
-}
-
 /// Resolved 3D placement and metadata of one linked mechanical design in
 /// assembly coordinates.
 #[derive(Clone, Debug)]
@@ -129,31 +180,100 @@ pub struct ResolvedMechanical {
     pub mechanical_id: Option<String>,
     pub design_path: Option<String>,
     pub name: Option<String>,
+    pub grounded: bool,
     /// Canonical glTF 2.0 node key (`mech__<id>`).
     pub gltf_node_key: String,
     /// Mechanical local frame (mm) → assembly 3D frame (mm).
     pub transform: Transform3,
+    /// Remaining degrees of freedom reported by the kinematic solver (`0` = fixed).
+    pub dof: usize,
     /// Default PBR opacity in `0.0..=1.0`.
     pub default_opacity: f32,
     /// Optional inner keep-in volume in assembly coordinates (mm).
     pub inner_bounds: Option<Aabb3>,
 }
 
-/// Solved 3D transforms of all boards and linked mechanical designs in an assembly.
+/// A [`PlacedPort`] resolved into assembly 3D coordinates (mm), including
+/// flex-folding and board/mechanical world transform.
 #[derive(Clone, Debug)]
+pub struct ResolvedPort {
+    pub port_ref: PortRef,
+    pub local: PlacedPort,
+    /// Mating reference origin in assembly millimetres.
+    pub origin_mm: Point3,
+    /// Outward mating / cable-exit / stud-extension unit vector (+Z).
+    pub mating_axis: Point3,
+    /// Pin-1 → pin-N or keying reference unit vector (+X).
+    pub index_axis: Point3,
+    /// Contact-side / ribbon-normal unit vector (+Y = `mating_axis × index_axis`).
+    pub normal_axis: Point3,
+    /// Assembly-frame 3D coordinates of each electrical contact on this port.
+    pub contacts: Vec<(PlacedPortContact, Point3)>,
+}
+
+impl ResolvedPort {
+    /// Look up one contact's assembly-frame 3D position by 1-based index string
+    /// or terminal designation (case-insensitive).
+    pub fn contact_position(&self, pin_key: &str) -> Option<Point3> {
+        let trimmed = pin_key.trim();
+        if let Some((_, pos)) = self
+            .contacts
+            .iter()
+            .find(|(c, _)| c.designation.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(*pos);
+        }
+        if let Ok(idx) = trimmed.parse::<u32>()
+            && let Some((_, pos)) = self.contacts.iter().find(|(c, _)| c.index == idx)
+        {
+            return Some(*pos);
+        }
+        None
+    }
+}
+
+/// Solved 3D transforms, DOF counts, and mate diagnostics of all boards and
+/// linked mechanical designs in an assembly.
+#[derive(Clone, Debug, Default)]
 pub struct ResolvedAssembly {
     pub boards: BTreeMap<String, ResolvedBoard>,
-    /// Solved linked mechanical designs keyed by `LinkedMechanicalRef::id`.
     pub mechanicals: BTreeMap<String, ResolvedMechanical>,
-    /// Topological solve order (roots first, mated children after parents).
     pub solve_order: Vec<String>,
+    pub conflicts: Vec<MateConflict>,
+    pub solver_errors: Vec<MateSolveError>,
+    pub mate_compatibility: Vec<(String, CompatibilityReport)>,
+    mechanical_ports: BTreeMap<String, Vec<PlacedPort>>,
 }
 
 impl ResolvedAssembly {
-    /// Solve all board 3D transforms from `spec` and loaded child `projects`.
+    /// Solve all board & mechanical 3D transforms using the pure-Rust
+    /// [`AcyclicTreeSolver`] fallback (convenient for pure `crates/assembly`
+    /// unit tests). Production callers should pass `SolidCraftAssemblySolver`
+    /// via [`Self::solve_with_solver`].
     pub fn solve(
         spec: &AssemblySpec,
         projects: &BTreeMap<String, &Project>,
+    ) -> Result<Self, String> {
+        Self::solve_with_solver(spec, projects, &AcyclicTreeSolver)
+    }
+
+    /// Solve all board & mechanical 3D transforms using the supplied
+    /// [`AssemblySolver`] (e.g. `SolidCraftAssemblySolver`).
+    pub fn solve_with_solver(
+        spec: &AssemblySpec,
+        projects: &BTreeMap<String, &Project>,
+        solver: &dyn AssemblySolver,
+    ) -> Result<Self, String> {
+        Self::solve_with(spec, projects, &BTreeMap::new(), solver)
+    }
+
+    /// Full entry point accepting pre-extracted linked-mechanical [`PlacedPort`]s
+    /// alongside loaded child board [`Project`]s and a custom [`AssemblySolver`].
+    pub fn solve_with(
+        spec: &AssemblySpec,
+        projects: &BTreeMap<String, &Project>,
+        mechanical_ports: &BTreeMap<String, Vec<PlacedPort>>,
+        solver: &dyn AssemblySolver,
     ) -> Result<Self, String> {
         spec.validate()?;
         for b in &spec.boards {
@@ -165,79 +285,140 @@ impl ResolvedAssembly {
             }
         }
 
-        // Topological sort with explicit cycle detection.
-        let entry_by_id: BTreeMap<&str, &BoardEntry> =
-            spec.boards.iter().map(|b| (b.id.as_str(), b)).collect();
-        let mut visited: BTreeSet<&str> = BTreeSet::new();
-        let mut active: BTreeSet<&str> = BTreeSet::new();
-        let mut order: Vec<String> = Vec::with_capacity(spec.boards.len());
-
-        fn visit<'a>(
-            id: &'a str,
-            entry_by_id: &BTreeMap<&'a str, &'a BoardEntry>,
-            visited: &mut BTreeSet<&'a str>,
-            active: &mut BTreeSet<&'a str>,
-            order: &mut Vec<String>,
-        ) -> Result<(), String> {
-            if visited.contains(id) {
-                return Ok(());
-            }
-            if !active.insert(id) {
-                return Err(format!(
-                    "assembly.mates: cyclic mate dependency involving board '{id}'"
-                ));
-            }
-            if let Some(entry) = entry_by_id.get(id)
-                && let BoardPlacement::Mate(mate) = &entry.placement
-            {
-                visit(mate.parent_board(), entry_by_id, visited, active, order)?;
-            }
-            active.remove(id);
-            visited.insert(id);
-            order.push(id.to_owned());
-            Ok(())
-        }
-
+        // Precompute effective bend regions per board so local port frames are
+        // folded before handing them to the kinematic solver.
+        let mut bends_by_board: BTreeMap<String, Vec<FlexBendRegion>> = BTreeMap::new();
         for b in &spec.boards {
-            visit(&b.id, &entry_by_id, &mut visited, &mut active, &mut order)?;
+            let project = projects
+                .get(&b.id)
+                .copied()
+                .ok_or_else(|| format!("assembly.mates: missing project for board '{}'", b.id))?;
+            bends_by_board.insert(
+                b.id.clone(),
+                effective_bend_regions(b, Some(&project.stackup)),
+            );
         }
 
-        let mut resolved: BTreeMap<String, ResolvedBoard> = BTreeMap::new();
-        for bid in &order {
-            let entry = entry_by_id.get(bid.as_str()).ok_or_else(|| {
-                format!("assembly.mates: internal lookup failed for board '{bid}'")
+        let mut bodies: Vec<SolverBody> =
+            Vec::with_capacity(spec.boards.len() + spec.linked_mechanicals.len());
+        let any_grounded = spec.boards.iter().any(|b| b.grounded)
+            || spec.linked_mechanicals.iter().any(|m| m.grounded);
+        for (idx, b) in spec.boards.iter().enumerate() {
+            bodies.push(SolverBody {
+                id: b.id.clone(),
+                is_mechanical: false,
+                grounded: b.grounded || (!any_grounded && idx == 0),
+                initial_pose: b.initial_pose.to_transform3(),
+            });
+        }
+        for lm in &spec.linked_mechanicals {
+            bodies.push(SolverBody {
+                id: lm.id.clone(),
+                is_mechanical: true,
+                grounded: lm.grounded,
+                initial_pose: lm.initial_pose.to_transform3(),
+            });
+        }
+
+        let mut solver_mates: Vec<SolverMateInput> = Vec::new();
+        let mut pre_errors: Vec<MateSolveError> = Vec::new();
+        let mut mate_compatibility: Vec<(String, CompatibilityReport)> = Vec::new();
+
+        for mate in &spec.mates {
+            if mate.suppressed {
+                continue;
+            }
+            let port_a =
+                match resolve_local_port(&mate.port_a, projects, &bends_by_board, mechanical_ports)
+                {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        pre_errors.push(MateSolveError {
+                            mate_id: mate.id.clone(),
+                            message: msg,
+                        });
+                        continue;
+                    }
+                };
+            let port_b =
+                match resolve_local_port(&mate.port_b, projects, &bends_by_board, mechanical_ports)
+                {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        pre_errors.push(MateSolveError {
+                            mate_id: mate.id.clone(),
+                            message: msg,
+                        });
+                        continue;
+                    }
+                };
+
+            let compat = check_placed_port_compatibility(
+                &port_a,
+                &port_b,
+                CompatibilityMode::MechanicalMate {
+                    clocking_mdeg: mate.clocking_mdeg,
+                },
+            );
+            let axial_offset_mm = compat.seated_axial_offset_mm + mate.offset_nm.to_mm_f64();
+            let coaxial_seated = is_coaxial_seated(&port_a.interface, &port_b.interface);
+            mate_compatibility.push((mate.id.clone(), compat));
+
+            let (body_a, body_a_is_mechanical) = mate.port_a.body_key();
+            let (body_b, body_b_is_mechanical) = mate.port_b.body_key();
+
+            solver_mates.push(SolverMateInput {
+                id: mate.id.clone(),
+                body_a: body_a.to_owned(),
+                body_a_is_mechanical,
+                frame_a: SolverPortFrame {
+                    origin_mm: port_a.origin_mm,
+                    mating_axis: port_a.mating_axis,
+                    index_axis: port_a.index_axis,
+                },
+                body_b: body_b.to_owned(),
+                body_b_is_mechanical,
+                frame_b: SolverPortFrame {
+                    origin_mm: port_b.origin_mm,
+                    mating_axis: port_b.mating_axis,
+                    index_axis: port_b.index_axis,
+                },
+                kind: mate.kind,
+                clocking_rad: mate.clocking_mdeg.to_degrees_f64().to_radians(),
+                axial_offset_mm,
+                coaxial_seated,
+            });
+        }
+
+        let request = AssemblySolveRequest {
+            bodies,
+            mates: solver_mates,
+        };
+        let solved = solver.solve(&request)?;
+
+        let mut boards: BTreeMap<String, ResolvedBoard> = BTreeMap::new();
+        let mut solve_order: Vec<String> = Vec::with_capacity(spec.boards.len());
+        for (idx, entry) in spec.boards.iter().enumerate() {
+            let project = projects.get(&entry.id).copied().ok_or_else(|| {
+                format!("assembly.mates: missing project for board '{}'", entry.id)
             })?;
-            let project = projects
-                .get(bid)
-                .copied()
-                .ok_or_else(|| format!("assembly.mates: missing project for board '{bid}'"))?;
             let thickness_mm = entry
                 .thickness_override_nm
                 .or_else(|| entry.substrate.flex_thickness_nm())
                 .map_or_else(|| project.stackup.thickness_mm(), |t| t.to_mm_f64());
-
-            let transform = match &entry.placement {
-                BoardPlacement::Explicit {
-                    origin_nm,
-                    rotation_mdeg,
-                } => {
-                    let t = [
-                        origin_nm[0].to_mm_f64(),
-                        origin_nm[1].to_mm_f64(),
-                        origin_nm[2].to_mm_f64(),
-                    ];
-                    let r = [
-                        rotation_mdeg[0].to_degrees_f64(),
-                        rotation_mdeg[1].to_degrees_f64(),
-                        rotation_mdeg[2].to_degrees_f64(),
-                    ];
-                    Transform3::translation(t).then(&Transform3::intrinsic_xyz(r))
-                }
-                BoardPlacement::Mate(mate) => solve_mate(bid, project, mate, &resolved, projects)?,
-            };
-
+            let transform = solved
+                .board_transforms
+                .get(&entry.id)
+                .copied()
+                .unwrap_or_else(|| entry.initial_pose.to_transform3());
+            let grounded = entry.grounded || (!any_grounded && idx == 0);
+            let dof = solved
+                .board_dof
+                .get(&entry.id)
+                .copied()
+                .unwrap_or(if grounded { 0 } else { 6 });
+            let effective_bends = bends_by_board.remove(&entry.id).unwrap_or_default();
             let bounds = project.board().bounds();
-            let effective_bends = effective_bend_regions(entry, Some(&project.stackup));
             let substrate_aabb = folded_board_aabb(
                 bounds.min,
                 bounds.max,
@@ -245,12 +426,15 @@ impl ResolvedAssembly {
                 &effective_bends,
                 &transform,
             );
-            resolved.insert(
-                bid.clone(),
+            solve_order.push(entry.id.clone());
+            boards.insert(
+                entry.id.clone(),
                 ResolvedBoard {
-                    id: bid.clone(),
+                    id: entry.id.clone(),
                     prefix: entry.effective_prefix().to_owned(),
+                    grounded,
                     transform,
+                    dof,
                     thickness_mm,
                     substrate: entry.substrate.clone(),
                     effective_bends,
@@ -261,9 +445,16 @@ impl ResolvedAssembly {
 
         let mut mechanicals: BTreeMap<String, ResolvedMechanical> = BTreeMap::new();
         for lm in &spec.linked_mechanicals {
-            let tf = lm.transform_mm_deg();
-            let transform = Transform3::translation([tf[0], tf[1], tf[2]])
-                .then(&Transform3::intrinsic_xyz([tf[3], tf[4], tf[5]]));
+            let transform = solved
+                .mechanical_transforms
+                .get(&lm.id)
+                .copied()
+                .unwrap_or_else(|| lm.initial_pose.to_transform3());
+            let dof = solved
+                .mechanical_dof
+                .get(&lm.id)
+                .copied()
+                .unwrap_or(if lm.grounded { 0 } else { 6 });
             let inner_bounds = lm.inner_bounds_nm.map(|[lo_nm, hi_nm]| Aabb3 {
                 min: [
                     lo_nm[0].to_mm_f64(),
@@ -283,229 +474,201 @@ impl ResolvedAssembly {
                     mechanical_id: lm.mechanical_id.clone(),
                     design_path: lm.design_path.clone(),
                     name: lm.name.clone(),
+                    grounded: lm.grounded,
                     gltf_node_key: lm.gltf_node_key(),
                     transform,
+                    dof,
                     default_opacity: lm.default_opacity_f32(),
                     inner_bounds,
                 },
             );
         }
 
+        let mut solver_errors = pre_errors;
+        solver_errors.extend(solved.errors);
+
         Ok(Self {
-            boards: resolved,
+            boards,
             mechanicals,
-            solve_order: order,
+            solve_order,
+            conflicts: solved.conflicts,
+            solver_errors,
+            mate_compatibility,
+            mechanical_ports: mechanical_ports.clone(),
         })
     }
 
-    /// Compute a connector's 3D frame in assembly coordinates (mm).
-    pub fn connector_frame(
+    /// Resolve a [`PortRef`] into assembly 3D coordinates (mm), applying flex
+    /// folding and the owning body's solved world transform.
+    pub fn resolve_port(
         &self,
-        board_id: &str,
-        connector_designator: &str,
+        port_ref: &PortRef,
         projects: &BTreeMap<String, &Project>,
-    ) -> Result<ConnectorAnchor, String> {
-        let board = self
-            .boards
-            .get(board_id)
-            .ok_or_else(|| format!("assembly.mates: unknown board '{board_id}'"))?;
-        let project = projects
-            .get(board_id)
-            .copied()
-            .ok_or_else(|| format!("assembly.mates: missing project for '{board_id}'"))?;
-        let local = board_connector_anchor(project, connector_designator)?;
-        let bends = &board.effective_bends;
-        let local_frame = if bends.is_empty() {
-            local.frame_in_board
-        } else {
-            let p = local.frame_in_board.translation;
-            let (p_f, ax_f) = fold_point_on_flex_board(
-                p,
-                local.frame_in_board.apply_vector([1.0, 0.0, 0.0]),
-                bends,
-            );
-            let (_, ay_f) = fold_point_on_flex_board(
-                p,
-                local.frame_in_board.apply_vector([0.0, 1.0, 0.0]),
-                bends,
-            );
-            let (_, az_f) = fold_point_on_flex_board(
-                p,
-                local.frame_in_board.apply_vector([0.0, 0.0, 1.0]),
-                bends,
-            );
-            Transform3 {
-                rotation: [
-                    [ax_f[0], ay_f[0], az_f[0]],
-                    [ax_f[1], ay_f[1], az_f[1]],
-                    [ax_f[2], ay_f[2], az_f[2]],
-                ],
-                translation: p_f,
+    ) -> Result<ResolvedPort, String> {
+        let (local, world_tf) = match port_ref {
+            PortRef::Component { board, .. } | PortRef::BoardHole { board, .. } => {
+                let rb = self
+                    .boards
+                    .get(board)
+                    .ok_or_else(|| format!("assembly.mates: unknown board '{board}'"))?;
+                let project = projects
+                    .get(board)
+                    .copied()
+                    .ok_or_else(|| format!("assembly.mates: missing project for '{board}'"))?;
+                let local = board_local_port(project, &rb.effective_bends, port_ref)?;
+                (local, rb.transform)
+            }
+            PortRef::Mechanical { mechanical, port } => {
+                let rm = self.mechanicals.get(mechanical).ok_or_else(|| {
+                    format!("assembly.mates: unknown linked_mechanical '{mechanical}'")
+                })?;
+                let local = self
+                    .mechanical_ports
+                    .get(mechanical)
+                    .and_then(|list| list.iter().find(|p| p.name == *port))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "assembly.mates: port '{port}' not found on linked_mechanical '{mechanical}'"
+                        )
+                    })?;
+                (local, rm.transform)
             }
         };
-        Ok(ConnectorAnchor {
-            frame_in_board: board.transform.then(&local_frame),
-            layer: local.layer,
+
+        let origin_mm = world_tf.apply(local.origin_mm);
+        let mating_axis = normalize_or(world_tf.apply_vector(local.mating_axis), [0.0, 0.0, 1.0]);
+        let index_raw = world_tf.apply_vector(local.index_axis);
+        let index_axis = normalize_or(
+            [
+                index_raw[0] - mating_axis[0] * dot3(index_raw, mating_axis),
+                index_raw[1] - mating_axis[1] * dot3(index_raw, mating_axis),
+                index_raw[2] - mating_axis[2] * dot3(index_raw, mating_axis),
+            ],
+            [1.0, 0.0, 0.0],
+        );
+        let normal_axis = normalize_or(cross3(mating_axis, index_axis), [0.0, 1.0, 0.0]);
+        let contacts = local
+            .contacts
+            .iter()
+            .map(|c| (c.clone(), world_tf.apply(c.position_mm)))
+            .collect();
+
+        Ok(ResolvedPort {
+            port_ref: port_ref.clone(),
+            local,
+            origin_mm,
+            mating_axis,
+            index_axis,
+            normal_axis,
+            contacts,
         })
     }
 }
 
-/// Extract a connector's local 3D anchor frame on `project`.
-pub fn board_connector_anchor(
-    project: &Project,
-    designator: &str,
-) -> Result<ConnectorAnchor, String> {
-    let inst = project
-        .instances
-        .iter()
-        .find(|i| i.designator.eq_ignore_ascii_case(designator))
-        .ok_or_else(|| format!("assembly.mates: connector '{designator}' not found in project"))?;
-    let placement = project
-        .placements
-        .iter()
-        .find(|p| p.instance == inst.id)
-        .ok_or_else(|| format!("assembly.mates: connector '{designator}' has no PCB placement"))?;
-    let z = layout::seat_height(placement, &project.stackup).unwrap_or_else(|_| {
-        match placement.layer {
-            Layer::Top => project.stackup.thickness_mm(),
-            Layer::Bottom => 0.0,
+/// Resolve a [`PortRef`] in its owning body's local coordinates (already
+/// flex-folded for flex/rigid-flex boards).
+fn resolve_local_port(
+    port_ref: &PortRef,
+    projects: &BTreeMap<String, &Project>,
+    bends_by_board: &BTreeMap<String, Vec<FlexBendRegion>>,
+    mechanical_ports: &BTreeMap<String, Vec<PlacedPort>>,
+) -> Result<PlacedPort, String> {
+    match port_ref {
+        PortRef::Component { board, .. } | PortRef::BoardHole { board, .. } => {
+            let project = projects
+                .get(board)
+                .copied()
+                .ok_or_else(|| format!("assembly.mates: missing project for board '{board}'"))?;
+            let bends = bends_by_board.get(board).map(Vec::as_slice).unwrap_or(&[]);
+            board_local_port(project, bends, port_ref)
         }
-    });
-    let side = match placement.layer {
-        Layer::Top => Transform3::IDENTITY,
-        Layer::Bottom => Transform3::rot_x(180.0),
-    };
-    let [px, py] = placement.position.to_mm_f64();
-    let frame_in_board = Transform3::translation([px, py, z])
-        .then(&Transform3::rot_z(placement.rotation_deg()))
-        .then(&side);
-    Ok(ConnectorAnchor {
-        frame_in_board,
-        layer: placement.layer,
-    })
+        PortRef::Mechanical { mechanical, port } => mechanical_ports
+            .get(mechanical)
+            .and_then(|list| list.iter().find(|p| p.name == *port))
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "assembly.mates: port '{port}' not found on linked_mechanical '{mechanical}'"
+                )
+            }),
+    }
 }
 
-fn solve_mate(
-    child_id: &str,
-    child_project: &Project,
-    mate: &MateConstraint,
-    resolved: &BTreeMap<String, ResolvedBoard>,
-    projects: &BTreeMap<String, &Project>,
-) -> Result<Transform3, String> {
-    match mate {
-        MateConstraint::StackedBoardToBoard {
-            parent_board,
-            parent_connector,
-            child_connector,
-            mated_height_nm,
-            rotation_mdeg,
-            face_to_face,
+/// Look up a component or board-hole [`PlacedPort`] in board-local coordinates
+/// and fold it smoothly through `bends` if the board is flex / rigid-flex.
+pub fn board_local_port(
+    project: &Project,
+    bends: &[FlexBendRegion],
+    port_ref: &PortRef,
+) -> Result<PlacedPort, String> {
+    let mut placed = match port_ref {
+        PortRef::Component {
+            board,
+            designator,
+            port,
         } => {
-            let parent_res = resolved.get(parent_board).ok_or_else(|| {
+            let inst = project
+                .instances
+                .iter()
+                .find(|i| i.designator.eq_ignore_ascii_case(designator))
+                .ok_or_else(|| {
+                    format!("assembly.mates: component '{designator}' not found on board '{board}'")
+                })?;
+            let ports = instance_ports(project, inst.id).map_err(|e| {
+                format!("assembly.mates: cannot resolve ports on '{board}:{designator}': {e}")
+            })?;
+            ports.into_iter().find(|p| p.name == *port).ok_or_else(|| {
                 format!(
-                    "assembly.mates: parent board '{parent_board}' not resolved before '{child_id}'"
+                    "assembly.mates: port '{port}' not found on component '{board}:{designator}'"
                 )
-            })?;
-            let parent_proj = projects.get(parent_board).copied().ok_or_else(|| {
-                format!("assembly.mates: missing parent project '{parent_board}'")
-            })?;
-            let p_anchor = board_connector_anchor(parent_proj, parent_connector)?;
-            let c_anchor = board_connector_anchor(child_project, child_connector)?;
-            let h = mated_height_nm.to_mm_f64();
-
-            // Parent connector target position in assembly coordinates, offset along parent +Z.
-            let p_pos_in_parent = p_anchor.frame_in_board.translation;
-            let target_in_parent = [
-                p_pos_in_parent[0],
-                p_pos_in_parent[1],
-                p_pos_in_parent[2] + h,
-            ];
-
-            // Child orientation relative to parent: optional 180° face-to-face flip + Z rotation.
-            let mut rel_rot = Transform3::rot_z(rotation_mdeg.to_degrees_f64());
-            if *face_to_face {
-                rel_rot = rel_rot.then(&Transform3::rot_x(180.0));
-            }
-            // Solve `child_origin_in_parent` so `rel_rot.apply(c_anchor_pos) + child_origin = target`.
-            let c_pos_rot = rel_rot.apply_vector(c_anchor.frame_in_board.translation);
-            let child_origin_in_parent = [
-                target_in_parent[0] - c_pos_rot[0],
-                target_in_parent[1] - c_pos_rot[1],
-                target_in_parent[2] - c_pos_rot[2],
-            ];
-            let child_in_parent = Transform3::translation(child_origin_in_parent).then(&rel_rot);
-            Ok(parent_res.transform.then(&child_in_parent))
+            })?
         }
-        MateConstraint::RightAngle {
-            parent_board,
-            parent_connector,
-            child_connector,
-            offset_nm,
-            fold_axis,
-            angle_mdeg,
+        PortRef::BoardHole {
+            board,
+            feature_id,
+            face,
         } => {
-            let parent_res = resolved.get(parent_board).ok_or_else(|| {
-                format!(
-                    "assembly.mates: parent board '{parent_board}' not resolved before '{child_id}'"
-                )
-            })?;
-            let parent_proj = projects.get(parent_board).copied().ok_or_else(|| {
-                format!("assembly.mates: missing parent project '{parent_board}'")
-            })?;
-            let p_anchor = board_connector_anchor(parent_proj, parent_connector)?;
-            let c_anchor = board_connector_anchor(child_project, child_connector)?;
-            let off = [
-                offset_nm[0].to_mm_f64(),
-                offset_nm[1].to_mm_f64(),
-                offset_nm[2].to_mm_f64(),
-            ];
-            let p_pos = p_anchor.frame_in_board.translation;
-            let target = [p_pos[0] + off[0], p_pos[1] + off[1], p_pos[2] + off[2]];
-            let angle_deg = angle_mdeg.to_degrees_f64();
-            let fold = match fold_axis {
-                FoldAxis::X => Transform3::rot_x(angle_deg),
-                FoldAxis::Y => Transform3::rot_y(angle_deg),
-            };
-            let c_rot = fold.apply_vector(c_anchor.frame_in_board.translation);
-            let origin = [
-                target[0] - c_rot[0],
-                target[1] - c_rot[1],
-                target[2] - c_rot[2],
-            ];
-            let child_in_parent = Transform3::translation(origin).then(&fold);
-            Ok(parent_res.transform.then(&child_in_parent))
+            let ports = board_feature_ports(project);
+            ports
+                .into_iter()
+                .find(|p| {
+                    matches!(
+                        &p.owner,
+                        PlacedPortOwner::BoardHole {
+                            feature_id: fid,
+                            face: f,
+                        } if *fid == *feature_id && *f == *face
+                    )
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "assembly.mates: mounting hole {} ({face:?}) not found on board '{board}'",
+                        feature_id.0
+                    )
+                })?
         }
-        MateConstraint::MountingBossOffset {
-            parent_board,
-            parent_datum_nm,
-            child_datum_nm,
-            standoff_height_nm,
-            rotation_mdeg,
-        } => {
-            let parent_res = resolved.get(parent_board).ok_or_else(|| {
-                format!(
-                    "assembly.mates: parent board '{parent_board}' not resolved before '{child_id}'"
-                )
-            })?;
-            let p_datum = [
-                parent_datum_nm[0].to_mm_f64(),
-                parent_datum_nm[1].to_mm_f64(),
-                parent_datum_nm[2].to_mm_f64() + standoff_height_nm.to_mm_f64(),
-            ];
-            let c_datum = [
-                child_datum_nm[0].to_mm_f64(),
-                child_datum_nm[1].to_mm_f64(),
-                child_datum_nm[2].to_mm_f64(),
-            ];
-            let rot = Transform3::rot_z(rotation_mdeg.to_degrees_f64());
-            let c_rot = rot.apply_vector(c_datum);
-            let origin = [
-                p_datum[0] - c_rot[0],
-                p_datum[1] - c_rot[1],
-                p_datum[2] - c_rot[2],
-            ];
-            let child_in_parent = Transform3::translation(origin).then(&rot);
-            Ok(parent_res.transform.then(&child_in_parent))
+        PortRef::Mechanical { mechanical, port } => {
+            return Err(format!(
+                "assembly.mates: expected board port, got mechanical port '{mechanical}:{port}'"
+            ));
+        }
+    };
+
+    if !bends.is_empty() {
+        let p0 = placed.origin_mm;
+        let (p_f, mating_f) = fold_point_on_flex_board(p0, placed.mating_axis, bends);
+        let (_, index_f) = fold_point_on_flex_board(p0, placed.index_axis, bends);
+        let (_, normal_f) = fold_point_on_flex_board(p0, placed.normal_axis, bends);
+        placed.origin_mm = p_f;
+        placed.mating_axis = mating_f;
+        placed.index_axis = index_f;
+        placed.normal_axis = normal_f;
+        for c in &mut placed.contacts {
+            let (cp, _) = fold_point_on_flex_board(c.position_mm, [0.0, 0.0, 1.0], bends);
+            c.position_mm = cp;
         }
     }
+
+    Ok(placed)
 }
