@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "tabbed.wasm",
-    "sha256": "c2111a5c5f4d7e44f2b31abdfb6df4bd38e0544c13e4269aa3af8c46cd2b5b42"
+    "sha256": "25fadf12c42a8a8dfcc91d753a000bdd860cde5e5b4ccf57c4fbb12fa7375663"
   },
   "name": "tabbed",
   "parts": [

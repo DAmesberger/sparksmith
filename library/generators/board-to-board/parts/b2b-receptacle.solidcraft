@@ -1,0 +1,3374 @@
+{
+  "format": "solidcraft/91",
+  "name": "Dual-row SMD mezzanine receptacle",
+  "units": "mm",
+  "params": [
+    {
+      "name": "positions",
+      "expr": "5",
+      "unit": "",
+      "comment": "positions per row (x)",
+      "model": false
+    },
+    {
+      "name": "pitch",
+      "expr": "1.27 mm",
+      "unit": "mm",
+      "comment": "pitch along a row",
+      "model": false
+    },
+    {
+      "name": "row_pitch",
+      "expr": "1.27 mm",
+      "unit": "mm",
+      "comment": "pitch between the rows",
+      "model": false
+    },
+    {
+      "name": "body_length",
+      "expr": "6.35 mm",
+      "unit": "mm",
+      "comment": "insulator along x, centred",
+      "model": false
+    },
+    {
+      "name": "body_width",
+      "expr": "3.43 mm",
+      "unit": "mm",
+      "comment": "insulator along y, centred",
+      "model": false
+    },
+    {
+      "name": "standoff",
+      "expr": "0.1 mm",
+      "unit": "mm",
+      "comment": "insulator's bottom",
+      "model": false
+    },
+    {
+      "name": "body_top",
+      "expr": "4.06 mm",
+      "unit": "mm",
+      "comment": "insulator's top (mating face)",
+      "model": false
+    },
+    {
+      "name": "post_side",
+      "expr": "0.41 mm",
+      "unit": "mm",
+      "comment": "tail section and contact width",
+      "model": false
+    },
+    {
+      "name": "z_split",
+      "expr": "0.92 mm",
+      "unit": "mm",
+      "comment": "cavity floor where gold contacts meet tin tails",
+      "model": false
+    },
+    {
+      "name": "tail_tip",
+      "expr": "2.9 mm",
+      "unit": "mm",
+      "comment": "tails' tips from the centre line",
+      "model": false
+    },
+    {
+      "name": "bend_r",
+      "expr": "0.286 mm",
+      "unit": "mm",
+      "comment": "tails' bends' centreline radius",
+      "model": false
+    },
+    {
+      "name": "pocket",
+      "expr": "0.738 mm",
+      "unit": "mm",
+      "comment": "lead-in entry pocket at the top of each cavity",
+      "model": false
+    },
+    {
+      "name": "pocket_depth",
+      "expr": "0.495 mm",
+      "unit": "mm",
+      "comment": "entry pocket depth",
+      "model": false
+    },
+    {
+      "name": "cavity",
+      "expr": "0.615 mm",
+      "unit": "mm",
+      "comment": "square contact cavity side",
+      "model": false
+    },
+    {
+      "name": "leaf_t",
+      "expr": "0.102 mm",
+      "unit": "mm",
+      "comment": "gold spring contact leaf thickness",
+      "model": false
+    },
+    {
+      "name": "groove_width",
+      "expr": "0.1905 mm",
+      "unit": "mm",
+      "comment": "grooves between positions, along x",
+      "model": false
+    },
+    {
+      "name": "groove_depth",
+      "expr": "0.4375 mm",
+      "unit": "mm",
+      "comment": "grooves' depth into the long faces",
+      "model": false
+    },
+    {
+      "name": "corner_round",
+      "expr": "0.1 mm",
+      "unit": "mm",
+      "comment": "round of the insulator's upright corners",
+      "model": false
+    },
+    {
+      "name": "marking_top_u",
+      "expr": "body_length * 0.6",
+      "unit": "mm",
+      "comment": "marking area along its u axis",
+      "model": false
+    },
+    {
+      "name": "marking_top_v",
+      "expr": "groove_depth",
+      "unit": "mm",
+      "comment": "marking area across it",
+      "model": false
+    },
+    {
+      "name": "d36",
+      "expr": "(bend_r) + (post_side / 2)",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d37",
+      "expr": "(bend_r) - (post_side / 2)",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d45",
+      "expr": "(bend_r) - (post_side / 2)",
+      "unit": "mm",
+      "model": true
+    },
+    {
+      "name": "d46",
+      "expr": "(bend_r) + (post_side / 2)",
+      "unit": "mm",
+      "model": true
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "insulator",
+      "suppressed": false,
+      "body_names": [
+        "insulator"
+      ],
+      "requested_body_names": [
+        "insulator"
+      ],
+      "param_names": [
+        "d1",
+        "d2",
+        "d3"
+      ],
+      "type": "box",
+      "corner": [
+        "- body_length / 2",
+        "- body_width / 2",
+        "standoff"
+      ],
+      "length": "(body_length / 2) - (- body_length / 2)",
+      "width": "(body_width / 2) - (- body_width / 2)",
+      "height": "(body_top) - (standoff)",
+      "operation": "new_body"
+    },
+    {
+      "id": 2,
+      "name": "corner round",
+      "suppressed": false,
+      "param_names": [
+        "d4"
+      ],
+      "edge_refs": [
+        {
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-3.175, -1.715, 0.1],
+          "max": [3.175, 1.715, 4.06]
+        },
+        {
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-3.175, -1.715, 0.1],
+          "max": [3.175, 1.715, 4.06]
+        },
+        {
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-3.175, -1.715, 0.1],
+          "max": [3.175, 1.715, 4.06]
+        },
+        {
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-3.175, -1.715, 0.1],
+          "max": [3.175, 1.715, 4.06]
+        }
+      ],
+      "edge_names": [
+        "F1:-x|F1:-y",
+        "F1:+x|F1:-y",
+        "F1:+x|F1:+y",
+        "F1:+y|F1:-x"
+      ],
+      "type": "fillet",
+      "edges": [
+        [-3.175, -1.715, 2.0799999999999996],
+        [3.175, -1.715, 2.0799999999999996],
+        [3.175, 1.715, 2.0799999999999996],
+        [-3.175, 1.715, 2.0799999999999996]
+      ],
+      "radius": "corner_round",
+      "body": "insulator",
+      "turn": "auto",
+      "overflow": "keep_edges"
+    },
+    {
+      "id": 3,
+      "name": "groove",
+      "suppressed": false,
+      "param_names": [
+        "d5",
+        "d6",
+        "d7"
+      ],
+      "participants": [
+        "insulator"
+      ],
+      "type": "box",
+      "corner": [
+        "- (positions - 2) / 2 * pitch - groove_width / 2",
+        "- body_width / 2 - 1 mm",
+        "standoff - 1 mm"
+      ],
+      "length": "(- (positions - 2) / 2 * pitch + groove_width / 2) - (- (positions - 2) / 2 * pitch - groove_width / 2)",
+      "width": "(- body_width / 2 + groove_depth) - (- body_width / 2 - 1 mm)",
+      "height": "(body_top + 1 mm) - (standoff - 1 mm)",
+      "operation": "cut"
+    },
+    {
+      "id": 4,
+      "name": "grooves",
+      "suppressed": false,
+      "param_names": [
+        "d8",
+        "d9",
+        "d10",
+        "d11"
+      ],
+      "type": "pattern",
+      "features": [3],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [1.0, 0.0, 0.0],
+        "count1": "positions - 1",
+        "spacing1": "pitch",
+        "dir2": [0.0, 1.0, 0.0],
+        "count2": "2",
+        "spacing2": "body_width - groove_depth + 1 mm"
+      },
+      "blend_copies_together": true
+    },
+    {
+      "id": 5,
+      "name": "pocket",
+      "suppressed": false,
+      "param_names": [
+        "d12",
+        "d13",
+        "d14"
+      ],
+      "participants": [
+        "insulator"
+      ],
+      "type": "box",
+      "corner": [
+        "- (positions - 1) / 2 * pitch - pocket / 2",
+        "- row_pitch / 2 - pocket / 2",
+        "body_top - pocket_depth"
+      ],
+      "length": "(- (positions - 1) / 2 * pitch + pocket / 2) - (- (positions - 1) / 2 * pitch - pocket / 2)",
+      "width": "(- row_pitch / 2 + pocket / 2) - (- row_pitch / 2 - pocket / 2)",
+      "height": "(body_top + 1 mm) - (body_top - pocket_depth)",
+      "operation": "cut"
+    },
+    {
+      "id": 6,
+      "name": "cavity",
+      "suppressed": false,
+      "param_names": [
+        "d15",
+        "d16",
+        "d17"
+      ],
+      "participants": [
+        "insulator"
+      ],
+      "type": "box",
+      "corner": [
+        "- (positions - 1) / 2 * pitch - cavity / 2",
+        "- row_pitch / 2 - cavity / 2",
+        "z_split"
+      ],
+      "length": "(- (positions - 1) / 2 * pitch + cavity / 2) - (- (positions - 1) / 2 * pitch - cavity / 2)",
+      "width": "(- row_pitch / 2 + cavity / 2) - (- row_pitch / 2 - cavity / 2)",
+      "height": "(body_top + 1 mm) - (z_split)",
+      "operation": "cut"
+    },
+    {
+      "id": 7,
+      "name": "contact base",
+      "suppressed": false,
+      "body_names": [
+        "contact"
+      ],
+      "requested_body_names": [
+        "contact"
+      ],
+      "param_names": [
+        "d18",
+        "d19",
+        "d20"
+      ],
+      "type": "box",
+      "corner": [
+        "- (positions - 1) / 2 * pitch - post_side / 2",
+        "- row_pitch / 2 - cavity / 2 + leaf_t / 4",
+        "z_split"
+      ],
+      "length": "(- (positions - 1) / 2 * pitch + post_side / 2) - (- (positions - 1) / 2 * pitch - post_side / 2)",
+      "width": "(- row_pitch / 2 + cavity / 2 - leaf_t / 4) - (- row_pitch / 2 - cavity / 2 + leaf_t / 4)",
+      "height": "(z_split + leaf_t) - (z_split)",
+      "operation": "new_body"
+    },
+    {
+      "id": 8,
+      "name": "leaf a",
+      "suppressed": false,
+      "body_names": [
+        "leaf a"
+      ],
+      "requested_body_names": [
+        "leaf a"
+      ],
+      "param_names": [
+        "d21",
+        "d22",
+        "d23"
+      ],
+      "type": "box",
+      "corner": [
+        "- (positions - 1) / 2 * pitch - post_side / 2",
+        "- row_pitch / 2 - cavity / 2 + leaf_t / 4",
+        "z_split"
+      ],
+      "length": "(- (positions - 1) / 2 * pitch + post_side / 2) - (- (positions - 1) / 2 * pitch - post_side / 2)",
+      "width": "(- row_pitch / 2 - cavity / 2 + leaf_t * 5 / 4) - (- row_pitch / 2 - cavity / 2 + leaf_t / 4)",
+      "height": "(body_top - pocket_depth - leaf_t) - (z_split)",
+      "operation": "new_body"
+    },
+    {
+      "id": 9,
+      "name": "leaf b",
+      "suppressed": false,
+      "body_names": [
+        "leaf b"
+      ],
+      "requested_body_names": [
+        "leaf b"
+      ],
+      "param_names": [
+        "d24",
+        "d25",
+        "d26"
+      ],
+      "type": "box",
+      "corner": [
+        "- (positions - 1) / 2 * pitch - post_side / 2",
+        "- row_pitch / 2 + cavity / 2 - leaf_t * 5 / 4",
+        "z_split"
+      ],
+      "length": "(- (positions - 1) / 2 * pitch + post_side / 2) - (- (positions - 1) / 2 * pitch - post_side / 2)",
+      "width": "(- row_pitch / 2 + cavity / 2 - leaf_t / 4) - (- row_pitch / 2 + cavity / 2 - leaf_t * 5 / 4)",
+      "height": "(body_top - pocket_depth - leaf_t) - (z_split)",
+      "operation": "new_body"
+    },
+    {
+      "id": 10,
+      "name": "contact leaves",
+      "suppressed": false,
+      "type": "combine",
+      "target": "contact",
+      "tools": [
+        "leaf a",
+        "leaf b"
+      ],
+      "operation": "join",
+      "keep_tools": false
+    },
+    {
+      "id": 11,
+      "name": "pockets and cavities",
+      "suppressed": false,
+      "param_names": [
+        "d27",
+        "d28",
+        "d29",
+        "d30"
+      ],
+      "type": "pattern",
+      "features": [5, 6],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [1.0, 0.0, 0.0],
+        "count1": "positions",
+        "spacing1": "pitch",
+        "dir2": [0.0, 1.0, 0.0],
+        "count2": "2",
+        "spacing2": "row_pitch"
+      },
+      "blend_copies_together": true
+    },
+    {
+      "id": 12,
+      "name": "contacts",
+      "suppressed": false,
+      "body_names": [
+        "contact (2)",
+        "contact (3)",
+        "contact (4)",
+        "contact (5)",
+        "contact (6)",
+        "contact (7)",
+        "contact (8)",
+        "contact (9)",
+        "contact (10)",
+        "contact (11)",
+        "contact (12)",
+        "contact (13)",
+        "contact (14)",
+        "contact (15)",
+        "contact (16)",
+        "contact (17)",
+        "contact (18)",
+        "contact (19)",
+        "contact (20)",
+        "contact (21)",
+        "contact (22)",
+        "contact (23)",
+        "contact (24)",
+        "contact (25)",
+        "contact (26)",
+        "contact (27)",
+        "contact (28)",
+        "contact (29)",
+        "contact (30)",
+        "contact (31)",
+        "contact (32)",
+        "contact (33)",
+        "contact (34)",
+        "contact (35)",
+        "contact (36)",
+        "contact (37)",
+        "contact (38)",
+        "contact (39)",
+        "contact (40)",
+        "contact (41)",
+        "contact (42)",
+        "contact (43)",
+        "contact (44)",
+        "contact (45)",
+        "contact (46)",
+        "contact (47)",
+        "contact (48)",
+        "contact (49)",
+        "contact (50)",
+        "contact (51)",
+        "contact (52)",
+        "contact (53)",
+        "contact (54)",
+        "contact (55)",
+        "contact (56)",
+        "contact (57)",
+        "contact (58)",
+        "contact (59)",
+        "contact (60)",
+        "contact (61)",
+        "contact (62)",
+        "contact (63)",
+        "contact (64)",
+        "contact (65)",
+        "contact (66)",
+        "contact (67)",
+        "contact (68)",
+        "contact (69)",
+        "contact (70)",
+        "contact (71)",
+        "contact (72)",
+        "contact (73)",
+        "contact (74)",
+        "contact (75)",
+        "contact (76)",
+        "contact (77)",
+        "contact (78)",
+        "contact (79)",
+        "contact (80)",
+        "contact (81)",
+        "contact (82)",
+        "contact (83)",
+        "contact (84)",
+        "contact (85)",
+        "contact (86)",
+        "contact (87)",
+        "contact (88)",
+        "contact (89)",
+        "contact (90)",
+        "contact (91)",
+        "contact (92)",
+        "contact (93)",
+        "contact (94)",
+        "contact (95)",
+        "contact (96)",
+        "contact (97)",
+        "contact (98)",
+        "contact (99)",
+        "contact (100)"
+      ],
+      "param_names": [
+        "d31",
+        "d32",
+        "d33",
+        "d34"
+      ],
+      "type": "pattern",
+      "features": [],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [1.0, 0.0, 0.0],
+        "count1": "positions",
+        "spacing1": "pitch",
+        "dir2": [0.0, 1.0, 0.0],
+        "count2": "2",
+        "spacing2": "row_pitch"
+      },
+      "bodies": [
+        "contact"
+      ],
+      "blend_copies_together": true
+    },
+    {
+      "id": 13,
+      "name": "tail 1 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d35"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "YZ"
+        },
+        "distance": "- (positions - 1) / 2 * pitch - post_side / 2"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [-0.43000000000000005, 0.92],
+            "fixed": true,
+            "exprs": {
+              "x": "(-(row_pitch / 2)) + (post_side / 2)",
+              "y": "z_split"
+            }
+          },
+          {
+            "id": "corner1",
+            "pos": [-0.43000000000000005, 0.0],
+            "fixed": true,
+            "exprs": {
+              "x": "(-(row_pitch / 2)) + (post_side / 2)",
+              "y": "(post_side / 2) - (post_side / 2)"
+            }
+          },
+          {
+            "id": "p3",
+            "pos": [-2.9, 0.0],
+            "fixed": true,
+            "exprs": {
+              "x": "-(tail_tip)",
+              "y": "(post_side / 2) - (post_side / 2)"
+            }
+          },
+          {
+            "id": "p4",
+            "pos": [-2.9, 0.41],
+            "fixed": true,
+            "exprs": {
+              "x": "-(tail_tip)",
+              "y": "(post_side / 2) + (post_side / 2)"
+            }
+          },
+          {
+            "id": "corner2",
+            "pos": [-0.84, 0.41],
+            "fixed": true,
+            "exprs": {
+              "x": "(-(row_pitch / 2)) - (post_side / 2)",
+              "y": "(post_side / 2) + (post_side / 2)"
+            }
+          },
+          {
+            "id": "p6",
+            "pos": [-0.84, 0.92],
+            "fixed": true,
+            "exprs": {
+              "x": "(-(row_pitch / 2)) - (post_side / 2)",
+              "y": "z_split"
+            }
+          },
+          {
+            "id": "p7",
+            "pos": [-0.43000000000000005, 0.49100000000000005],
+            "fixed": false
+          },
+          {
+            "id": "p8",
+            "pos": [-0.921, 0.0],
+            "fixed": false
+          },
+          {
+            "id": "a1.center",
+            "pos": [-0.921, 0.491],
+            "fixed": false
+          },
+          {
+            "id": "p9",
+            "pos": [-0.9209999999999999, 0.41],
+            "fixed": false
+          },
+          {
+            "id": "p10",
+            "pos": [-0.84, 0.491],
+            "fixed": false
+          },
+          {
+            "id": "a2.center",
+            "pos": [-0.9209999999999999, 0.491],
+            "fixed": false
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 7,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 8,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 4,
+            "b": 10,
+            "construction": false
+          },
+          {
+            "id": "l5",
+            "type": "line",
+            "a": 11,
+            "b": 6,
+            "construction": false
+          },
+          {
+            "id": "l6",
+            "type": "line",
+            "a": 6,
+            "b": 1,
+            "construction": false
+          },
+          {
+            "id": "a1",
+            "type": "arc",
+            "c": 9,
+            "a": 8,
+            "b": 7,
+            "construction": false
+          },
+          {
+            "id": "a2",
+            "type": "arc",
+            "c": 12,
+            "a": 10,
+            "b": 11,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "point_on_curve",
+            "p": 2,
+            "c": 0
+          },
+          {
+            "id": "k2",
+            "type": "point_on_curve",
+            "p": 2,
+            "c": 1
+          },
+          {
+            "id": "k3",
+            "type": "tangent",
+            "a": 0,
+            "b": 6
+          },
+          {
+            "id": "k4",
+            "type": "tangent",
+            "a": 1,
+            "b": 6
+          },
+          {
+            "id": "k5",
+            "type": "radius",
+            "c": 6,
+            "value": 0.491,
+            "param": "d36"
+          },
+          {
+            "id": "k6",
+            "type": "point_on_curve",
+            "p": 5,
+            "c": 3
+          },
+          {
+            "id": "k7",
+            "type": "point_on_curve",
+            "p": 5,
+            "c": 4
+          },
+          {
+            "id": "k8",
+            "type": "tangent",
+            "a": 3,
+            "b": 7
+          },
+          {
+            "id": "k9",
+            "type": "tangent",
+            "a": 4,
+            "b": 7
+          },
+          {
+            "id": "k10",
+            "type": "radius",
+            "c": 7,
+            "value": 0.08099999999999999,
+            "param": "d37"
+          }
+        ],
+        "counters": {
+          "a": 2,
+          "corner": 2,
+          "k": 10,
+          "l": 6,
+          "p": 10
+        }
+      }
+    },
+    {
+      "id": 14,
+      "name": "tail 1",
+      "suppressed": false,
+      "body_names": [
+        "tail 1"
+      ],
+      "requested_body_names": [
+        "tail 1"
+      ],
+      "param_names": [
+        "d38"
+      ],
+      "type": "extrude",
+      "sketch": 13,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "post_side",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 15,
+      "name": "tail 1 cut",
+      "suppressed": false,
+      "param_names": [
+        "d39"
+      ],
+      "type": "extrude",
+      "sketch": 13,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "post_side",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "cut",
+      "targets": [
+        "insulator"
+      ]
+    },
+    {
+      "id": 16,
+      "name": "tail 1 cuts",
+      "suppressed": false,
+      "param_names": [
+        "d40",
+        "d41"
+      ],
+      "type": "pattern",
+      "features": [15],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [1.0, 0.0, 0.0],
+        "count1": "positions",
+        "spacing1": "pitch"
+      },
+      "blend_copies_together": true
+    },
+    {
+      "id": 17,
+      "name": "tail 1 pattern",
+      "suppressed": false,
+      "body_names": [
+        "tail 1 (2)",
+        "tail 1 (3)",
+        "tail 1 (4)",
+        "tail 1 (5)",
+        "tail 1 (6)",
+        "tail 1 (7)",
+        "tail 1 (8)",
+        "tail 1 (9)",
+        "tail 1 (10)",
+        "tail 1 (11)",
+        "tail 1 (12)",
+        "tail 1 (13)",
+        "tail 1 (14)",
+        "tail 1 (15)",
+        "tail 1 (16)",
+        "tail 1 (17)",
+        "tail 1 (18)",
+        "tail 1 (19)",
+        "tail 1 (20)",
+        "tail 1 (21)",
+        "tail 1 (22)",
+        "tail 1 (23)",
+        "tail 1 (24)",
+        "tail 1 (25)",
+        "tail 1 (26)",
+        "tail 1 (27)",
+        "tail 1 (28)",
+        "tail 1 (29)",
+        "tail 1 (30)",
+        "tail 1 (31)",
+        "tail 1 (32)",
+        "tail 1 (33)",
+        "tail 1 (34)",
+        "tail 1 (35)",
+        "tail 1 (36)",
+        "tail 1 (37)",
+        "tail 1 (38)",
+        "tail 1 (39)",
+        "tail 1 (40)",
+        "tail 1 (41)",
+        "tail 1 (42)",
+        "tail 1 (43)",
+        "tail 1 (44)",
+        "tail 1 (45)",
+        "tail 1 (46)",
+        "tail 1 (47)",
+        "tail 1 (48)",
+        "tail 1 (49)",
+        "tail 1 (50)"
+      ],
+      "param_names": [
+        "d42",
+        "d43"
+      ],
+      "type": "pattern",
+      "features": [],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [1.0, 0.0, 0.0],
+        "count1": "positions",
+        "spacing1": "pitch"
+      },
+      "bodies": [
+        "tail 1"
+      ],
+      "blend_copies_together": true
+    },
+    {
+      "id": 18,
+      "name": "tail 2 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d44"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "YZ"
+        },
+        "distance": "- (positions - 1) / 2 * pitch - post_side / 2"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [0.84, 0.92],
+            "fixed": true,
+            "exprs": {
+              "x": "(row_pitch / 2) + (post_side / 2)",
+              "y": "z_split"
+            }
+          },
+          {
+            "id": "corner1",
+            "pos": [0.84, 0.41],
+            "fixed": true,
+            "exprs": {
+              "x": "(row_pitch / 2) + (post_side / 2)",
+              "y": "(post_side / 2) + (post_side / 2)"
+            }
+          },
+          {
+            "id": "p3",
+            "pos": [2.9, 0.41],
+            "fixed": true,
+            "exprs": {
+              "x": "tail_tip",
+              "y": "(post_side / 2) + (post_side / 2)"
+            }
+          },
+          {
+            "id": "p4",
+            "pos": [2.9, 0.0],
+            "fixed": true,
+            "exprs": {
+              "x": "tail_tip",
+              "y": "(post_side / 2) - (post_side / 2)"
+            }
+          },
+          {
+            "id": "corner2",
+            "pos": [0.43000000000000005, 0.0],
+            "fixed": true,
+            "exprs": {
+              "x": "(row_pitch / 2) - (post_side / 2)",
+              "y": "(post_side / 2) - (post_side / 2)"
+            }
+          },
+          {
+            "id": "p6",
+            "pos": [0.43000000000000005, 0.92],
+            "fixed": true,
+            "exprs": {
+              "x": "(row_pitch / 2) - (post_side / 2)",
+              "y": "z_split"
+            }
+          },
+          {
+            "id": "p7",
+            "pos": [0.84, 0.491],
+            "fixed": false
+          },
+          {
+            "id": "p8",
+            "pos": [0.9209999999999999, 0.41],
+            "fixed": false
+          },
+          {
+            "id": "a1.center",
+            "pos": [0.9209999999999999, 0.491],
+            "fixed": false
+          },
+          {
+            "id": "p9",
+            "pos": [0.921, 0.0],
+            "fixed": false
+          },
+          {
+            "id": "p10",
+            "pos": [0.43000000000000005, 0.49100000000000005],
+            "fixed": false
+          },
+          {
+            "id": "a2.center",
+            "pos": [0.921, 0.491],
+            "fixed": false
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 7,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 8,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 4,
+            "b": 10,
+            "construction": false
+          },
+          {
+            "id": "l5",
+            "type": "line",
+            "a": 11,
+            "b": 6,
+            "construction": false
+          },
+          {
+            "id": "l6",
+            "type": "line",
+            "a": 6,
+            "b": 1,
+            "construction": false
+          },
+          {
+            "id": "a1",
+            "type": "arc",
+            "c": 9,
+            "a": 7,
+            "b": 8,
+            "construction": false
+          },
+          {
+            "id": "a2",
+            "type": "arc",
+            "c": 12,
+            "a": 11,
+            "b": 10,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "point_on_curve",
+            "p": 2,
+            "c": 0
+          },
+          {
+            "id": "k2",
+            "type": "point_on_curve",
+            "p": 2,
+            "c": 1
+          },
+          {
+            "id": "k3",
+            "type": "tangent",
+            "a": 0,
+            "b": 6
+          },
+          {
+            "id": "k4",
+            "type": "tangent",
+            "a": 1,
+            "b": 6
+          },
+          {
+            "id": "k5",
+            "type": "radius",
+            "c": 6,
+            "value": 0.08099999999999999,
+            "param": "d45"
+          },
+          {
+            "id": "k6",
+            "type": "point_on_curve",
+            "p": 5,
+            "c": 3
+          },
+          {
+            "id": "k7",
+            "type": "point_on_curve",
+            "p": 5,
+            "c": 4
+          },
+          {
+            "id": "k8",
+            "type": "tangent",
+            "a": 3,
+            "b": 7
+          },
+          {
+            "id": "k9",
+            "type": "tangent",
+            "a": 4,
+            "b": 7
+          },
+          {
+            "id": "k10",
+            "type": "radius",
+            "c": 7,
+            "value": 0.491,
+            "param": "d46"
+          }
+        ],
+        "counters": {
+          "a": 2,
+          "corner": 2,
+          "k": 10,
+          "l": 6,
+          "p": 10
+        }
+      }
+    },
+    {
+      "id": 19,
+      "name": "tail 2",
+      "suppressed": false,
+      "body_names": [
+        "tail 2"
+      ],
+      "requested_body_names": [
+        "tail 2"
+      ],
+      "param_names": [
+        "d47"
+      ],
+      "type": "extrude",
+      "sketch": 18,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "post_side",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 20,
+      "name": "tail 2 cut",
+      "suppressed": false,
+      "param_names": [
+        "d48"
+      ],
+      "type": "extrude",
+      "sketch": 18,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "post_side",
+        "convention": "total_distance",
+        "direction": "positive"
+      },
+      "operation": "cut",
+      "targets": [
+        "insulator"
+      ]
+    },
+    {
+      "id": 21,
+      "name": "tail 2 cuts",
+      "suppressed": false,
+      "param_names": [
+        "d49",
+        "d50"
+      ],
+      "type": "pattern",
+      "features": [20],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [1.0, 0.0, 0.0],
+        "count1": "positions",
+        "spacing1": "pitch"
+      },
+      "blend_copies_together": true
+    },
+    {
+      "id": 22,
+      "name": "tail 2 pattern",
+      "suppressed": false,
+      "body_names": [
+        "tail 2 (2)",
+        "tail 2 (3)",
+        "tail 2 (4)",
+        "tail 2 (5)",
+        "tail 2 (6)",
+        "tail 2 (7)",
+        "tail 2 (8)",
+        "tail 2 (9)",
+        "tail 2 (10)",
+        "tail 2 (11)",
+        "tail 2 (12)",
+        "tail 2 (13)",
+        "tail 2 (14)",
+        "tail 2 (15)",
+        "tail 2 (16)",
+        "tail 2 (17)",
+        "tail 2 (18)",
+        "tail 2 (19)",
+        "tail 2 (20)",
+        "tail 2 (21)",
+        "tail 2 (22)",
+        "tail 2 (23)",
+        "tail 2 (24)",
+        "tail 2 (25)",
+        "tail 2 (26)",
+        "tail 2 (27)",
+        "tail 2 (28)",
+        "tail 2 (29)",
+        "tail 2 (30)",
+        "tail 2 (31)",
+        "tail 2 (32)",
+        "tail 2 (33)",
+        "tail 2 (34)",
+        "tail 2 (35)",
+        "tail 2 (36)",
+        "tail 2 (37)",
+        "tail 2 (38)",
+        "tail 2 (39)",
+        "tail 2 (40)",
+        "tail 2 (41)",
+        "tail 2 (42)",
+        "tail 2 (43)",
+        "tail 2 (44)",
+        "tail 2 (45)",
+        "tail 2 (46)",
+        "tail 2 (47)",
+        "tail 2 (48)",
+        "tail 2 (49)",
+        "tail 2 (50)"
+      ],
+      "param_names": [
+        "d51",
+        "d52"
+      ],
+      "type": "pattern",
+      "features": [],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [1.0, 0.0, 0.0],
+        "count1": "positions",
+        "spacing1": "pitch"
+      },
+      "bodies": [
+        "tail 2"
+      ],
+      "blend_copies_together": true
+    },
+    {
+      "id": 23,
+      "name": "marking-top",
+      "suppressed": false,
+      "param_names": [
+        "d53"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "0 mm",
+            "body_top"
+          ],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [0.0, 1.0, 0.0]
+        },
+        "distance": "0 mm"
+      }
+    }
+  ],
+  "next_id": 24,
+  "next_component_color_index": 0,
+  "appearances": {
+    "bodies": {
+      "contact": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (10)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (100)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (11)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (12)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (13)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (14)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (15)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (16)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (17)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (18)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (19)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (2)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (20)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (21)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (22)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (23)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (24)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (25)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (26)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (27)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (28)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (29)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (3)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (30)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (31)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (32)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (33)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (34)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (35)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (36)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (37)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (38)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (39)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (4)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (40)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (41)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (42)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (43)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (44)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (45)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (46)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (47)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (48)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (49)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (5)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (50)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (51)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (52)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (53)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (54)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (55)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (56)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (57)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (58)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (59)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (6)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (60)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (61)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (62)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (63)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (64)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (65)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (66)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (67)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (68)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (69)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (7)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (70)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (71)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (72)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (73)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (74)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (75)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (76)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (77)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (78)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (79)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (8)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (80)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (81)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (82)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (83)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (84)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (85)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (86)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (87)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (88)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (89)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (9)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (90)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (91)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (92)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (93)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (94)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (95)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (96)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (97)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (98)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "contact (99)": {
+        "name": "gold",
+        "color": [255, 229, 158],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.3,
+          "dielectric_ior": 1.5
+        }
+      },
+      "insulator": {
+        "name": "lcp",
+        "color": [44, 44, 47],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.35,
+          "dielectric_ior": 1.6
+        }
+      },
+      "tail 1": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (10)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (11)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (12)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (13)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (14)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (15)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (16)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (17)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (18)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (19)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (2)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (20)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (21)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (22)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (23)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (24)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (25)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (26)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (27)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (28)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (29)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (3)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (30)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (31)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (32)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (33)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (34)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (35)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (36)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (37)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (38)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (39)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (4)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (40)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (41)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (42)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (43)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (44)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (45)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (46)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (47)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (48)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (49)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (5)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (50)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (6)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (7)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (8)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 1 (9)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (10)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (11)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (12)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (13)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (14)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (15)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (16)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (17)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (18)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (19)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (2)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (20)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (21)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (22)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (23)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (24)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (25)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (26)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (27)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (28)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (29)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (3)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (30)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (31)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (32)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (33)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (34)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (35)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (36)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (37)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (38)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (39)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (4)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (40)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (41)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (42)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (43)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (44)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (45)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (46)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (47)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (48)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (49)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (5)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (50)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (6)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (7)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (8)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "tail 2 (9)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      }
+    }
+  }
+}

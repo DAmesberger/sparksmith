@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "board-to-board.wasm",
-    "sha256": "bff1bf0d1afbdc40afebfa664f89cf08574c406bab1ddf5b06e8c5c84e658046"
+    "sha256": "31cbe7a386e5db7c2430aa5637ad0f15e2305f4d6bb30953344e8fcc52a161db"
   },
   "name": "board-to-board",
   "parts": [
@@ -19,6 +19,20 @@
       "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at a 2 × 4 strip of 2.54 mm); the board-to-board generator gives every value. Proportions follow Samtec's public TSM-1XX-XX-XXX-XX-X-XXX-X-MKT print (Table 1, Fig 3) and catalogue page (retrieved 18 November 2026), compared with Samtec's public product photos; grooves and pockets are estimated. No vendor CAD, image or EDA library data copied.",
       "sha256": "ea65e691e8f15f4b071429f739c66b3ccc7ac18407ee9196a7309e0627cfb46f",
       "title": "Dual-row SMD terminal strip with alignment pins"
+    },
+    {
+      "file": "parts/b2b-receptacle.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at a 2 × 5 receptacle of 1.27 mm); the board-to-board generator gives every value. Mating proportions follow Samtec's public CLP/SSM dual-row SMD socket strip series. No vendor CAD, image or EDA library data copied.",
+      "sha256": "4acb15b398b37e14c406b64fab35d1e471a1fd71213104338f0e46bffeb920a6",
+      "title": "Dual-row SMD mezzanine receptacle"
+    },
+    {
+      "file": "parts/b2b-receptacle-pegs.solidcraft",
+      "licence": "MIT OR Apache-2.0",
+      "provenance": "Original work authored through SolidCraft's commands over plain parameters by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` (saved at a 2 × 4 receptacle of 2.54 mm); the board-to-board generator gives every value. Mating proportions follow Samtec's public SSM dual-row SMD socket strip series with alignment pins. No vendor CAD, image or EDA library data copied.",
+      "sha256": "1fe2a882f26166ed94ce6c7c8a8e1eb6eef9ead3815343d566f54ebe323a032f",
+      "title": "Dual-row SMD mezzanine receptacle with alignment pins"
     }
   ]
 }
