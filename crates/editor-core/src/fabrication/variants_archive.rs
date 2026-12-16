@@ -321,6 +321,10 @@ pub fn generate_bare_files_with_identity(
     stem: &str,
 ) -> Result<Vec<FabFile>> {
     let project = snapshot.project();
+    let kind = super::ReleaseKind::VariantsArchive {
+        panelized: project.production.panel.is_some(),
+    };
+    super::ReleaseCapabilities::for_kind(kind).check_supported(kind, options.outputs)?;
     super::representable(project)?;
     let resolved_panel = project
         .production

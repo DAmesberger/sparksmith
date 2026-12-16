@@ -262,7 +262,11 @@ fn check_components(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) -> Falli
 
 fn check_copper_layers(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) {
     let pads = layout::placed_pads(r.project);
-    let lands = layout::physical::lands_of(r.project, &pads);
+    let pad_nets: BTreeMap<_, _> = pads
+        .iter()
+        .map(|p| ((p.instance, p.pad.id), p.net))
+        .collect();
+    let design_pads = oracle::pads(r.project);
     let stack = r.project.stackup.layers();
     for &layer in &stack {
         let lyr_name = writer::copper_layer_name(r.project, layer);
@@ -271,19 +275,70 @@ fn check_copper_layers(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) {
             r.say(&label, None, "missing copper <LayerFeature>", &lyr_name);
             continue;
         };
-        let expected_tracks = r.project.tracks.iter().filter(|t| t.layer == layer).count();
-        if feats.lines.len() != expected_tracks {
-            r.say(
-                &label,
-                None,
-                &format!("{} copper lines", feats.lines.len()),
-                &format!("{expected_tracks} copper tracks"),
-            );
+
+        // 1. Exact per-track endpoint, width, and net verification.
+        let expected_tracks: Vec<(Point, Point, f64, &str)> = r
+            .project
+            .tracks
+            .iter()
+            .filter(|t| t.layer == layer)
+            .map(|t| {
+                (
+                    t.start_mm(),
+                    t.end_mm(),
+                    t.width_mm(),
+                    r.project.net_name(t.net),
+                )
+            })
+            .collect();
+        let mut used_lines = vec![false; feats.lines.len()];
+        for &(ea, eb, ew, enet) in &expected_tracks {
+            let found = feats.lines.iter().enumerate().find(|(idx, line)| {
+                if used_lines[*idx] {
+                    return false;
+                }
+                if (line.width - ew).abs() > HIT_MM {
+                    return false;
+                }
+                if line.net.as_deref() != Some(enet) {
+                    return false;
+                }
+                let fwd = (line.start[0] - ea[0]).hypot(line.start[1] - ea[1]) <= HIT_MM
+                    && (line.end[0] - eb[0]).hypot(line.end[1] - eb[1]) <= HIT_MM;
+                let rev = (line.start[0] - eb[0]).hypot(line.start[1] - eb[1]) <= HIT_MM
+                    && (line.end[0] - ea[0]).hypot(line.end[1] - ea[1]) <= HIT_MM;
+                fwd || rev
+            });
+            match found {
+                Some((idx, _)) => used_lines[idx] = true,
+                None => r.say(
+                    &label,
+                    Some(ea),
+                    "missing or shifted copper track",
+                    &format!(
+                        "track ({:.3}, {:.3})->({:.3}, {:.3}) w={:.3} net '{enet}'",
+                        ea[0], ea[1], eb[0], eb[1], ew
+                    ),
+                ),
+            }
+        }
+        for (idx, line) in feats.lines.iter().enumerate() {
+            if !used_lines[idx] {
+                r.say(
+                    &label,
+                    Some(line.start),
+                    &format!(
+                        "unexpected copper line ({:.3}, {:.3})->({:.3}, {:.3}) w={:.3}",
+                        line.start[0], line.start[1], line.end[0], line.end[1], line.width
+                    ),
+                    "no such copper track",
+                );
+            }
         }
 
-        // 1. Exact per-layer via pad verification against via.span.
+        // 2. Exact per-layer via pad verification against via.span.
         let mut written_vias = Vec::new();
-        let mut non_via_pads = 0usize;
+        let mut written_non_via_pads: Vec<(Point, Option<&str>)> = Vec::new();
         for pad in &feats.pads {
             if pad.pad_usage == "VIA" {
                 match pad.shape {
@@ -299,7 +354,7 @@ fn check_copper_layers(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) {
                     ),
                 }
             } else {
-                non_via_pads += 1;
+                written_non_via_pads.push((pad.at, pad.net.as_deref()));
             }
         }
         let expected_vias: Vec<DrillHit> = r
@@ -332,16 +387,64 @@ fn check_copper_layers(r: &mut Reading<'_, '_>, name: &str, pcb: &IpcStep) {
             );
         }
 
-        // 2. Non-via copper pads (component pads + mounting-hole washers) must
-        // match expected lands on this layer (rejecting stray untagged pads too).
-        let expected_lands = lands.iter().filter(|l| l.on(layer)).count();
-        if non_via_pads != expected_lands {
-            r.say(
-                &label,
-                None,
-                &format!("{non_via_pads} non-via copper pads"),
-                &format!("{expected_lands} non-via copper lands"),
-            );
+        // 3. Exact non-via copper pad coordinates & nets (component pads +
+        //    mounting-hole washers), rejecting shifted or stray pads.
+        let mut expected_non_via: Vec<(Point, Option<&str>)> = Vec::new();
+        for hole in &r.project.board().holes {
+            if hole.plated && hole.pad_diameter_mm().is_some() {
+                expected_non_via.push((hole.at_mm(), None));
+            }
+        }
+        for pad in &design_pads {
+            if !oracle::has_copper(pad, layer) {
+                continue;
+            }
+            let net = pad_nets
+                .get(&(pad.instance, pad.pad.id))
+                .copied()
+                .flatten()
+                .map(|id| r.project.net_name(id));
+            expected_non_via.push((pad.frame.to_board([0.0, 0.0]), net));
+        }
+        let mut used_pads = vec![false; written_non_via_pads.len()];
+        for &(eat, enet) in &expected_non_via {
+            let found = written_non_via_pads
+                .iter()
+                .enumerate()
+                .find(|(idx, (wat, wnet))| {
+                    !used_pads[*idx]
+                        && *wnet == enet
+                        && (wat[0] - eat[0]).hypot(wat[1] - eat[1]) <= HIT_MM
+                });
+            match found {
+                Some((idx, _)) => used_pads[idx] = true,
+                None => r.say(
+                    &label,
+                    Some(eat),
+                    "missing or shifted copper pad",
+                    &format!(
+                        "pad at ({:.3}, {:.3}) net '{}'",
+                        eat[0],
+                        eat[1],
+                        enet.unwrap_or("")
+                    ),
+                ),
+            }
+        }
+        for (idx, (wat, wnet)) in written_non_via_pads.iter().enumerate() {
+            if !used_pads[idx] {
+                r.say(
+                    &label,
+                    Some(*wat),
+                    &format!(
+                        "unexpected copper pad at ({:.3}, {:.3}) net '{}'",
+                        wat[0],
+                        wat[1],
+                        wnet.unwrap_or("")
+                    ),
+                    "no such copper pad",
+                );
+            }
         }
     }
 }

@@ -418,10 +418,13 @@ fn places(r: &Reading<'_, '_>, side: Layer) -> Fallible<Vec<Place>> {
     Ok(out)
 }
 
-fn positions(r: &mut Reading<'_, '_>, side: Layer, word: &str, suffix: &str) -> Fallible<()> {
-    let name = r.name(suffix);
-    let mut left = places(r, side)?;
-    if left.is_empty() && !r.files.contains_key(name.as_str()) {
+fn check_position_records(
+    r: &mut Reading<'_, '_>,
+    name: &str,
+    word: &str,
+    mut left: Vec<Place>,
+) -> Fallible<()> {
+    if left.is_empty() && !r.files.contains_key(name) {
         return Ok(());
     }
     let header = [
@@ -433,11 +436,17 @@ fn positions(r: &mut Reading<'_, '_>, side: Layer, word: &str, suffix: &str) -> 
         "Rotation (deg)",
         "Side",
     ];
-    let Some(records) = records(r, &name, &header) else {
+    let Some(records) = records(r, name, &header) else {
         return Ok(());
     };
     for record in &records {
         let [designator, value, package, x, y, angle, on] = record.as_slice() else {
+            r.say(
+                name,
+                None,
+                &format!("a placement row with {} columns", record.len()),
+                "7 placement columns",
+            );
             continue;
         };
         let number = |s: &str| s.parse::<f64>().unwrap_or(f64::NAN);
@@ -452,14 +461,14 @@ fn positions(r: &mut Reading<'_, '_>, side: Layer, word: &str, suffix: &str) -> 
             .position(|p| named(p) && placed(p))
             .or_else(|| left.iter().position(named));
         let Some(k) = k else {
-            r.say(&name, None, designator, "no such part there");
+            r.say(name, None, designator, "no such part there");
             continue;
         };
         let part = left.swap_remove(k);
         if !placed(&part) {
             let ours = part.angle.rem_euclid(360.0);
             r.say(
-                &name,
+                name,
                 Some(part.on_board),
                 &format!("{designator} at ({x}, {y}) turned {angle}°"),
                 &format!("({:.4}, {:.4}) turned {ours:.3}°", part.at[0], part.at[1]),
@@ -467,7 +476,7 @@ fn positions(r: &mut Reading<'_, '_>, side: Layer, word: &str, suffix: &str) -> 
         }
         if (value, package, on.as_str()) != (&part.value, &part.package, word) {
             r.say(
-                &name,
+                name,
                 Some(part.on_board),
                 &format!("{designator} as “{value}”, “{package}”, {on}"),
                 &format!("“{}”, “{}”, {word}", part.value, part.package),
@@ -475,9 +484,15 @@ fn positions(r: &mut Reading<'_, '_>, side: Layer, word: &str, suffix: &str) -> 
         }
     }
     for part in left.into_iter().take(MOST) {
-        r.say(&name, Some(part.on_board), "no such part", &part.designator);
+        r.say(name, Some(part.on_board), "no such part", &part.designator);
     }
     Ok(())
+}
+
+fn positions(r: &mut Reading<'_, '_>, side: Layer, word: &str, suffix: &str) -> Fallible<()> {
+    let name = r.name(suffix);
+    let left = places(r, side)?;
+    check_position_records(r, &name, word, left)
 }
 
 /// What a part is: its value and package.
@@ -611,44 +626,100 @@ fn lines(r: &mut Reading<'_, '_>, parts: &BTreeMap<String, Bought>) -> Fallible<
     Ok(())
 }
 
-/// Read back panelized pick-and-place and quantity-scaled BOM CSVs.
+/// Independently compute expected panel-frame [`Place`] entries for one board
+/// placed in one slot (never calling the writer's panel-placement transform).
+#[allow(clippy::too_many_arguments)]
+fn independent_slot_places(
+    project: &Project,
+    side: Layer,
+    slot_translate: Point,
+    slot_rotation_deg: u16,
+    panel_origin: Point,
+    convention: &crate::fabrication::PlacementConvention,
+    disambiguate: impl Fn(&str) -> String,
+    out: &mut Vec<Place>,
+) -> Fallible<()> {
+    let rad = f64::from(slot_rotation_deg).to_radians();
+    let (sin_r, cos_r) = rad.sin_cos();
+    for placement in project.placements.iter().filter(|p| p.layer == side) {
+        let Some(instance) = project.instance(placement.instance) else {
+            continue;
+        };
+        let decision = completeness::assembly(project, instance);
+        if !decision.placement {
+            continue;
+        }
+        let Some(package) = assembly::package_name(project, instance) else {
+            continue;
+        };
+        let pos = placement.position_mm();
+        let px = pos[0] * cos_r - pos[1] * sin_r + slot_translate[0];
+        let py = pos[0] * sin_r + pos[1] * cos_r + slot_translate[1];
+        let mut x = px - panel_origin[0];
+        let y = py - panel_origin[1];
+        let offset = convention
+            .rotation_offsets
+            .iter()
+            .find(|o| crate::rules::glob_matches(&o.package, &package))
+            .map_or(0.0, |o| o.degrees);
+        // Unit convention applies offset with sign flipped for Bottom ViewedFromTop,
+        // then adds slot rotation, then converts to ViewedFromBottom when requested.
+        let mut angle = placement.rotation_deg();
+        if side == Layer::Bottom {
+            angle -= offset;
+        } else {
+            angle += offset;
+        }
+        angle += f64::from(slot_rotation_deg);
+        if side == Layer::Bottom {
+            if convention.bottom == BottomRotation::ViewedFromBottom {
+                angle = 180.0 - angle;
+            }
+            if convention.mirror_bottom_x {
+                x = -x;
+            }
+        }
+        out.push(Place {
+            designator: disambiguate(&instance.designator),
+            value: assembly::instance_value(project, instance, &decision)?,
+            package,
+            at: [x, y],
+            angle: angle.rem_euclid(360.0),
+            on_board: [px, py],
+        });
+    }
+    Ok(())
+}
+
+/// Read back panelized pick-and-place (verifying every row's Designator, Value,
+/// Package, X, Y, Rotation, and Side independently) and quantity-scaled BOM CSVs.
 fn panel_assembly(r: &mut Reading<'_, '_>, spec: &crate::model::panel::PanelSpec) -> Fallible<()> {
     let resolved = crate::fabrication::panel::ResolvedPanel::resolve(r.project, spec)
         .map_err(|e| format!("panel resolve: {e}"))?;
-    let expected_rows =
-        crate::fabrication::panel::panel_placement_rows(r.project, &resolved, &r.options.placement)
-            .map_err(|e| format!("panel placement: {e}"))?;
-    let pos_header = [
-        "Designator",
-        "Value",
-        "Package",
-        "X (mm)",
-        "Y (mm)",
-        "Rotation (deg)",
-        "Side",
-    ];
-    for (side, suffix) in [
-        (Layer::Top, "pos-top.csv"),
-        (Layer::Bottom, "pos-bottom.csv"),
+    let panel_origin = match r.options.placement.origin {
+        PlacementOrigin::BoardOrigin => [0.0, 0.0],
+        PlacementOrigin::OutlineLowerLeft => resolved.panel_bounds.min,
+        PlacementOrigin::Point { at } => at,
+    };
+    for (side, word, suffix) in [
+        (Layer::Top, "Top", "pos-top.csv"),
+        (Layer::Bottom, "Bottom", "pos-bottom.csv"),
     ] {
+        let mut expected = Vec::new();
+        for slot in &resolved.slots {
+            independent_slot_places(
+                r.project,
+                side,
+                slot.transform.translate,
+                slot.rotation_deg,
+                panel_origin,
+                &r.options.placement,
+                |des| format!("{des}_{}", slot.label),
+                &mut expected,
+            )?;
+        }
         let name = r.name(suffix);
-        let side_expected: Vec<_> = expected_rows
-            .iter()
-            .filter(|row| row.side == side)
-            .collect();
-        if side_expected.is_empty() && !r.files.contains_key(name.as_str()) {
-            continue;
-        }
-        if let Some(recs) = records(r, &name, &pos_header)
-            && recs.len() != side_expected.len()
-        {
-            r.say(
-                &name,
-                None,
-                &format!("{} placement rows", recs.len()),
-                &format!("{} panel placement rows", side_expected.len()),
-            );
-        }
+        check_position_records(r, &name, word, expected)?;
     }
     let bom_expected = crate::fabrication::panel::panel_bom_csv(r.project, &resolved)
         .map_err(|e| format!("panel bom: {e}"))?;
@@ -675,6 +746,280 @@ fn panel_assembly(r: &mut Reading<'_, '_>, spec: &crate::model::panel::PanelSpec
             "mismatched panel BOM parts",
             "expanded panel BOM parts",
         );
+    }
+    Ok(())
+}
+
+/// Read back mixed-board panel pick-and-place (`pos-top.csv`, `pos-bottom.csv`)
+/// and unified BOM (`bom.csv`, `bom-parts.csv`), verifying every row's
+/// coordinates, rotations, designators, quantities, values, packages,
+/// manufacturers, MPNs, and fitted states independently.
+pub(super) fn mixed_panel_assembly(
+    r: &mut Reading<'_, '_>,
+    boards: &BTreeMap<String, &Project>,
+    resolved: &crate::fabrication::mixed_panel::ResolvedMixedPanel,
+) -> Fallible<()> {
+    let panel_origin = match r.options.placement.origin {
+        PlacementOrigin::BoardOrigin => [0.0, 0.0],
+        PlacementOrigin::OutlineLowerLeft => resolved.panel_bounds.min,
+        PlacementOrigin::Point { at } => at,
+    };
+    for (side, word, suffix) in [
+        (Layer::Top, "Top", "pos-top.csv"),
+        (Layer::Bottom, "Bottom", "pos-bottom.csv"),
+    ] {
+        let mut expected = Vec::new();
+        for slot in &resolved.slots {
+            let Some(&project) = boards.get(&slot.board_id) else {
+                continue;
+            };
+            independent_slot_places(
+                project,
+                side,
+                slot.transform.translate,
+                slot.rotation_deg,
+                panel_origin,
+                &r.options.placement,
+                |des| slot.disambiguate(des),
+                &mut expected,
+            )?;
+        }
+        let name = r.name(suffix);
+        check_position_records(r, &name, word, expected)?;
+    }
+
+    // 1. Per-instance `bom-parts.csv`: exact Board, Designator, Value, Package,
+    //    Manufacturer, MPN, Fitted parity.
+    let mut expected_parts: BTreeMap<(String, String), Vec<Vec<String>>> = BTreeMap::new();
+    for slot in &resolved.slots {
+        let Some(&project) = boards.get(&slot.board_id) else {
+            continue;
+        };
+        for instance in project
+            .instances
+            .iter()
+            .filter(|i| crate::instances::on_bom(&project.library, i))
+        {
+            let decision = completeness::assembly(project, instance);
+            let value = assembly::instance_value(project, instance, &decision)?;
+            let package = assembly::package_name(project, instance).unwrap_or_default();
+            let maker = decision.purchase.manufacturer.clone().unwrap_or_default();
+            let mpn = decision.purchase.mpn.clone().unwrap_or_default();
+            let fitted = if decision.populated() { "yes" } else { "no" };
+            let des = slot.disambiguate(&instance.designator);
+            expected_parts
+                .entry((slot.board_id.clone(), des))
+                .or_default()
+                .push(vec![value, package, maker, mpn, fitted.to_owned()]);
+        }
+    }
+    let parts_name = r.name("bom-parts.csv");
+    let parts_header = [
+        "Board",
+        "Designator",
+        "Value",
+        "Package",
+        "Manufacturer",
+        "MPN",
+        "Fitted",
+    ];
+    if let Some(recs) = records(r, &parts_name, &parts_header) {
+        for rec in &recs {
+            let [board_id, designator, rest @ ..] = rec.as_slice() else {
+                r.say(
+                    &parts_name,
+                    None,
+                    &format!("row with {} columns", rec.len()),
+                    "7 BOM parts columns",
+                );
+                continue;
+            };
+            if rest.len() != 5 {
+                r.say(
+                    &parts_name,
+                    None,
+                    &format!("row with {} columns", rec.len()),
+                    "7 BOM parts columns",
+                );
+                continue;
+            }
+            let key = (board_id.clone(), designator.clone());
+            let matched = expected_parts.get_mut(&key).and_then(|list| {
+                let k = list
+                    .iter()
+                    .position(|p| p.as_slice() == rest)
+                    .or((!list.is_empty()).then_some(0))?;
+                Some(list.swap_remove(k))
+            });
+            if matched.as_deref() != Some(rest) {
+                let design = matched.map_or_else(|| "no such part".into(), |p| p.join(", "));
+                r.say(
+                    &parts_name,
+                    None,
+                    &format!("{board_id}/{designator}: {}", rest.join(", ")),
+                    &design,
+                );
+            }
+        }
+        for ((board_id, des), rem) in expected_parts
+            .iter()
+            .filter(|(_, l)| !l.is_empty())
+            .take(MOST)
+        {
+            r.say(
+                &parts_name,
+                None,
+                "no such part",
+                &format!("{board_id}/{des} ({} expected)", rem.len()),
+            );
+        }
+    }
+
+    // 2. Unified grouped `bom.csv`: exact Quantity, Designators, Value, Package,
+    //    Manufacturer, MPN, Status parity.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct ExpectedBomGroup {
+        mpn: String,
+        manufacturer: String,
+        value: String,
+        package: String,
+        status: String,
+    }
+    let mut grouped: BTreeMap<ExpectedBomGroup, Vec<String>> = BTreeMap::new();
+    for slot in &resolved.slots {
+        let Some(&project) = boards.get(&slot.board_id) else {
+            continue;
+        };
+        let report = completeness::bom(project)?;
+        for line in report.lines.iter().filter(|l| l.fitted) {
+            let value = match line.instances.first().and_then(|id| project.instance(*id)) {
+                Some(first) => assembly::instance_value(
+                    project,
+                    first,
+                    &completeness::assembly(project, first),
+                )?,
+                None => String::new(),
+            };
+            let package = line
+                .instances
+                .first()
+                .and_then(|id| project.instance(*id))
+                .and_then(|i| assembly::package_name(project, i))
+                .unwrap_or_default();
+            let status = match line.state {
+                completeness::PurchasingState::Resolved => "resolved",
+                completeness::PurchasingState::Unresolved => "unresolved",
+                completeness::PurchasingState::NoPart => "no part",
+            };
+            let key = ExpectedBomGroup {
+                mpn: line.mpn.clone().unwrap_or_default(),
+                manufacturer: line.manufacturer.clone().unwrap_or_default(),
+                value,
+                package,
+                status: status.to_owned(),
+            };
+            let entry = grouped.entry(key).or_default();
+            for d in &line.designators {
+                entry.push(slot.disambiguate(d));
+            }
+        }
+    }
+    let mut expected_lines: Vec<(ExpectedBomGroup, Vec<String>)> = grouped.into_iter().collect();
+    let bom_name = r.name("bom.csv");
+    let bom_header = [
+        "Line",
+        "Quantity",
+        "Designators",
+        "Value",
+        "Package",
+        "Manufacturer",
+        "MPN",
+        "Status",
+    ];
+    if let Some(recs) = records(r, &bom_name, &bom_header) {
+        for rec in &recs {
+            let [_, qty_str, des_str, value, package, maker, mpn, status] = rec.as_slice() else {
+                r.say(
+                    &bom_name,
+                    None,
+                    &format!("BOM row with {} columns", rec.len()),
+                    "8 BOM columns",
+                );
+                continue;
+            };
+            let written_des: Vec<&str> = des_str.split_whitespace().collect();
+            if qty_str.parse::<usize>().ok() != Some(written_des.len()) {
+                r.say(
+                    &bom_name,
+                    None,
+                    &format!("quantity '{qty_str}' for '{des_str}'"),
+                    &format!("quantity {}", written_des.len()),
+                );
+            }
+            let written_set: std::collections::BTreeSet<&str> =
+                written_des.iter().copied().collect();
+            let pos = expected_lines.iter().position(|(_, exp_des)| {
+                let exp_set: std::collections::BTreeSet<&str> =
+                    exp_des.iter().map(String::as_str).collect();
+                exp_set == written_set && exp_des.len() == written_des.len()
+            });
+            match pos {
+                None => r.say(
+                    &bom_name,
+                    None,
+                    &format!("BOM line '{des_str}' (MPN '{mpn}')"),
+                    "no such grouped BOM line",
+                ),
+                Some(idx) => {
+                    let (exp_key, exp_des) = expected_lines.swap_remove(idx);
+                    if qty_str.parse::<usize>().ok() != Some(exp_des.len()) {
+                        r.say(
+                            &bom_name,
+                            None,
+                            &format!("quantity '{qty_str}' for '{des_str}'"),
+                            &format!("quantity {}", exp_des.len()),
+                        );
+                    }
+                    if (
+                        value.as_str(),
+                        package.as_str(),
+                        maker.as_str(),
+                        mpn.as_str(),
+                        status.as_str(),
+                    ) != (
+                        exp_key.value.as_str(),
+                        exp_key.package.as_str(),
+                        exp_key.manufacturer.as_str(),
+                        exp_key.mpn.as_str(),
+                        exp_key.status.as_str(),
+                    ) {
+                        r.say(
+                            &bom_name,
+                            None,
+                            &format!(
+                                "{des_str}: value='{value}', pkg='{package}', mfr='{maker}', mpn='{mpn}', status='{status}'"
+                            ),
+                            &format!(
+                                "value='{}', pkg='{}', mfr='{}', mpn='{}', status='{}'",
+                                exp_key.value,
+                                exp_key.package,
+                                exp_key.manufacturer,
+                                exp_key.mpn,
+                                exp_key.status
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        for (exp_key, exp_des) in expected_lines.into_iter().take(MOST) {
+            r.say(
+                &bom_name,
+                None,
+                "missing BOM line",
+                &format!("{} (MPN '{}')", exp_des.join(" "), exp_key.mpn),
+            );
+        }
     }
     Ok(())
 }

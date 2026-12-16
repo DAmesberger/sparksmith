@@ -2091,7 +2091,10 @@ impl AssemblyInspectorState {
             base_name: Some(stem.clone()),
             outputs: Outputs {
                 odb: self.panel_include_odb,
-                ..Outputs::default()
+                ..sparksmith_core::fabrication::ReleaseCapabilities::for_kind(
+                    sparksmith_core::fabrication::ReleaseKind::MixedPanel,
+                )
+                .default_outputs()
             },
             ..FabricationOptions::default()
         };

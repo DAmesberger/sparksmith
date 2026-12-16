@@ -5,7 +5,9 @@ use super::{Result, assembly, print};
 use serde_json::json;
 use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
 use sparksmith_core::fabrication::panel_suggest::DepanelPreference;
-use sparksmith_core::fabrication::{FabricationOptions, Outputs};
+use sparksmith_core::fabrication::{
+    FabricationOptions, Outputs, ReleaseCapabilities, ReleaseKind, ReleasePlan,
+};
 use sparksmith_core::format::EditorFile;
 use sparksmith_core::layout::CheckSettings;
 use sparksmith_core::product::SHORT_NAME as CLI;
@@ -263,11 +265,13 @@ fn run_mixed(args: &[String]) -> Result<()> {
         .collect();
 
     let plan = plan_mixed_panel(&boards, &request)?;
+    let outputs = Outputs {
+        odb,
+        ..ReleaseCapabilities::for_kind(ReleaseKind::MixedPanel).default_outputs()
+    };
+    ReleasePlan::resolve(ReleaseKind::MixedPanel, outputs)?;
     let opts = FabricationOptions {
-        outputs: Outputs {
-            odb,
-            ..Outputs::default()
-        },
+        outputs,
         ..FabricationOptions::default()
     };
     let export_req = MixedPanelExportRequest {

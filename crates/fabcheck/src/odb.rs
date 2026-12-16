@@ -849,6 +849,18 @@ pub enum OdbFeature {
     },
 }
 
+impl OdbFeature {
+    /// Feature attribute map (`@` attribute names -> `&` values).
+    pub fn attrs(&self) -> &BTreeMap<String, String> {
+        match self {
+            Self::Line { attrs, .. }
+            | Self::Pad { attrs, .. }
+            | Self::Arc { attrs, .. }
+            | Self::Surface { attrs, .. } => attrs,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OdbSurface {
     pub contours: Vec<OdbContour>,
@@ -908,6 +920,8 @@ pub struct OdbNet {
     pub name: String,
     pub subnet_count: usize,
     pub feature_links: usize,
+    /// `(eda_layer_idx, feature_idx)` pairs from `FID C <lyr> <fid>` records.
+    pub feature_refs: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1516,6 +1530,7 @@ fn parse_eda(text: &str) -> Fallible<OdbEda> {
                     name: parts[1].to_owned(),
                     subnet_count: 0,
                     feature_links: 0,
+                    feature_refs: Vec::new(),
                 });
             }
             Some("SNT") => {
@@ -1526,6 +1541,13 @@ fn parse_eda(text: &str) -> Fallible<OdbEda> {
             Some("FID") => {
                 if let Some(net) = eda.nets.last_mut() {
                     net.feature_links += 1;
+                    if parts.len() >= 4
+                        && parts[1] == "C"
+                        && let (Ok(lyr), Ok(fid)) =
+                            (parts[2].parse::<usize>(), parts[3].parse::<usize>())
+                    {
+                        net.feature_refs.push((lyr, fid));
+                    }
                 }
             }
             Some("PKG") if parts.len() >= 2 => {

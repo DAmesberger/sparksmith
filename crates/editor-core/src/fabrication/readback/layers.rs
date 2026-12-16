@@ -1,8 +1,10 @@
 //! The Gerber layers: copper, mask, paste, legend and profile.
 use super::oracle::{self, Image};
 use super::{Fallible, MOST, Reading, distance, image, nm};
-use crate::geometry::Point;
-use crate::model::{CopperLayer, Layer};
+use crate::geometry::{Point, Transform2};
+use crate::model::{CopperLayer, Layer, Project};
+use i_overlay::core::fill_rule::FillRule;
+use i_overlay::core::overlay_rule::OverlayRule;
 use sparksmith_fabcheck::gerber::{GerberFile, Kind, Object, Template};
 use sparksmith_fabcheck::{outline, polygons};
 use std::collections::BTreeMap;
@@ -448,19 +450,401 @@ fn check_panel_gerbers(
     if !resolved.vscores.is_empty()
         && let Some((name, file)) = r.gerber("vscore.gbr", "Other,VScore", "Positive", true)
     {
-        let draws = file
-            .objects
-            .iter()
-            .filter(|o| matches!(o.kind, Kind::Draw { .. }))
-            .count();
-        if draws != resolved.vscores.len() {
-            r.say(
-                &name,
-                None,
-                &format!("{draws} V-score lines"),
-                &format!("{} V-score lines", resolved.vscores.len()),
-            );
+        let expected: Vec<(Point, Point)> =
+            resolved.vscores.iter().map(|v| (v.from, v.to)).collect();
+        check_gerber_lines(r, &name, &file, &expected, "V-score line");
+    }
+    Ok(())
+}
+
+/// Transform integer-nanometre polygons by a rigid slot [`Transform2`].
+fn transform_shapes(shapes: &polygons::Shapes, t: &Transform2) -> Fallible<polygons::Shapes> {
+    let mut out = polygons::Shapes::with_capacity(shapes.len());
+    for shape in shapes {
+        let mut rings = Vec::with_capacity(shape.len());
+        for ring in shape {
+            let mut pts = Vec::with_capacity(ring.len());
+            for p in ring {
+                let mm = [f64::from(p.x) / 1e6, f64::from(p.y) / 1e6];
+                pts.push(polygons::nm(t.apply(mm))?);
+            }
+            rings.push(pts);
         }
+        out.extend(polygons::normalise(&rings, FillRule::EvenOdd));
+    }
+    Ok(out)
+}
+
+/// Convert oracle primitives (possibly offset by `prim.by`) to polygons.
+fn prims_to_shapes(prims: &[oracle::Prim]) -> Fallible<polygons::Shapes> {
+    let mut out = polygons::Shapes::new();
+    for prim in prims {
+        let base = image::solid(prim)?;
+        let by = (prim.by * 1e6).round() as i32;
+        let grown = if by == 0 {
+            base
+        } else {
+            polygons::offset(&base, by)?
+        };
+        if out.is_empty() {
+            out = grown;
+        } else if !grown.is_empty() {
+            out = polygons::boolean(&out, &grown, OverlayRule::Union);
+        }
+    }
+    Ok(out)
+}
+
+/// Transform a closed outline contour by a rigid rotation+translation [`Transform2`].
+fn transform_contour(contour: &outline::Contour, t: &Transform2) -> outline::Contour {
+    outline::Contour {
+        edges: contour
+            .edges
+            .iter()
+            .map(|e| match *e {
+                outline::Edge::Line { from, to } => outline::Edge::Line {
+                    from: t.apply(from),
+                    to: t.apply(to),
+                },
+                outline::Edge::Arc {
+                    from,
+                    to,
+                    center,
+                    sweep,
+                } => outline::Edge::Arc {
+                    from: t.apply(from),
+                    to: t.apply(to),
+                    center: t.apply(center),
+                    sweep,
+                },
+            })
+            .collect(),
+    }
+}
+
+/// Verify drawn Gerber line segments against expected `(from, to)` endpoints
+/// (undirected, within 0.01 mm).
+fn check_gerber_lines(
+    r: &mut Reading<'_, '_>,
+    name: &str,
+    file: &GerberFile,
+    expected: &[(Point, Point)],
+    what: &str,
+) {
+    let written: Vec<(Point, Point)> = file
+        .objects
+        .iter()
+        .filter_map(|o| match o.kind {
+            Kind::Draw { from, to } => Some((from, to)),
+            _ => None,
+        })
+        .collect();
+    if written.len() != expected.len() {
+        r.say(
+            name,
+            None,
+            &format!("{} {what}s", written.len()),
+            &format!("{} {what}s", expected.len()),
+        );
+        return;
+    }
+    let mut used = vec![false; written.len()];
+    for &(ea, eb) in expected {
+        let found = written.iter().enumerate().find(|(i, (wa, wb))| {
+            !used[*i]
+                && ((distance(*wa, ea) < 0.01 && distance(*wb, eb) < 0.01)
+                    || (distance(*wa, eb) < 0.01 && distance(*wb, ea) < 0.01))
+        });
+        match found {
+            Some((i, _)) => used[i] = true,
+            None => r.say(
+                name,
+                Some(ea),
+                &format!("missing {what}"),
+                &format!(
+                    "{what} ({:.3}, {:.3})->({:.3}, {:.3})",
+                    ea[0], ea[1], eb[0], eb[1]
+                ),
+            ),
+        }
+    }
+}
+
+/// Full geometric readback of all mixed-board panel Gerber X2 layers:
+/// transformed copper (tracks, pads, vias, fills, fiducials), solder mask,
+/// solder paste, legend/silkscreen, profile (perimeter + unit outlines/cutouts),
+/// V-score lines, and routed separation slots.
+pub(super) fn check_mixed_panel_gerbers(
+    r: &mut Reading<'_, '_>,
+    stackup: &crate::fabrication::mixed_panel::ResolvedMixedPanelStackup,
+    boards: &BTreeMap<String, &Project>,
+    resolved: &crate::fabrication::mixed_panel::ResolvedMixedPanel,
+) -> Fallible<()> {
+    // 1. Copper layers
+    for (k, &layer) in stackup.copper_layers.iter().enumerate() {
+        let n = k + 1;
+        let (suffix, side) = match layer {
+            CopperLayer::Top => (format!("copper-l{n}-top.gbr"), "Top"),
+            CopperLayer::Bottom => (format!("copper-l{n}-bottom.gbr"), "Bot"),
+            CopperLayer::Inner(i) => (format!("copper-l{n}-inner{i}.gbr"), "Inr"),
+        };
+        let function = format!("Copper,L{n},{side}");
+        let Some((name, file)) = r.gerber(&suffix, &function, "Positive", true) else {
+            continue;
+        };
+        if !r.going(&name) {
+            return Ok(());
+        }
+        let mut unit_copper: BTreeMap<&str, polygons::Shapes> = BTreeMap::new();
+        for (bid, &proj) in boards {
+            let prims = oracle::copper_but_fills(proj, layer);
+            let mut shapes = polygons::Shapes::new();
+            for fill in proj.fills.iter().filter(|f| f.layer == layer) {
+                for region in fill.computed.iter().flat_map(|c| &c.regions) {
+                    shapes.extend(image::region(region)?);
+                }
+            }
+            for prim in &prims {
+                shapes.extend(image::solid(prim)?);
+            }
+            unit_copper.insert(bid.as_str(), shapes);
+        }
+        let mut design = polygons::Shapes::new();
+        for slot in &resolved.slots {
+            if let Some(unit) = unit_copper.get(slot.board_id.as_str()) {
+                design.extend(transform_shapes(unit, &slot.transform)?);
+            }
+        }
+        let fid_side = match layer {
+            CopperLayer::Top => Some(Layer::Top),
+            CopperLayer::Bottom => Some(Layer::Bottom),
+            CopperLayer::Inner(_) => None,
+        };
+        if let Some(side) = fid_side {
+            for fid in resolved.fiducials.iter().filter(|f| f.side == side) {
+                let area = oracle::Area::disc([0.0; 2], fid.pad_dia_mm / 2.0);
+                let prim = oracle::Prim::new(area, oracle::Frame::still(fid.at), 0.0, "fiducial");
+                design.extend(image::solid(&prim)?);
+            }
+        }
+        if !r.going(&name) {
+            return Ok(());
+        }
+        let written = match polygons::render(&file, |_| true) {
+            Ok(shapes) => shapes,
+            Err(e) => {
+                r.unreadable(&name, &e.to_string());
+                continue;
+            }
+        };
+        let wrong = image::compare(&written, &design, |_| "mixed-panel copper".into(), MOST)?;
+        r.wrong(&name, wrong, "copper");
+    }
+
+    // 2. Mask, paste, and legend layers (driven by order-independent stackup)
+    for (side, word, code, masked, printed) in [
+        (
+            Layer::Top,
+            "top",
+            "Top",
+            stackup.mask_top,
+            stackup.silkscreen_top,
+        ),
+        (
+            Layer::Bottom,
+            "bottom",
+            "Bot",
+            stackup.mask_bottom,
+            stackup.silkscreen_bottom,
+        ),
+    ] {
+        // Solder mask
+        if masked
+            && let Some((name, file)) = r.gerber(
+                &format!("mask-{word}.gbr"),
+                &format!("Soldermask,{code}"),
+                "Negative",
+                true,
+            )
+        {
+            if !r.going(&name) {
+                return Ok(());
+            }
+            let mut unit_mask: BTreeMap<&str, polygons::Shapes> = BTreeMap::new();
+            for (bid, &proj) in boards {
+                let prims = oracle::mask(proj, side);
+                unit_mask.insert(bid.as_str(), prims_to_shapes(&prims)?);
+            }
+            let mut design = polygons::Shapes::new();
+            for slot in &resolved.slots {
+                if let Some(unit) = unit_mask.get(slot.board_id.as_str()) {
+                    design.extend(transform_shapes(unit, &slot.transform)?);
+                }
+            }
+            for fid in resolved.fiducials.iter().filter(|f| f.side == side) {
+                let area = oracle::Area::disc([0.0; 2], fid.mask_dia_mm / 2.0);
+                let prim =
+                    oracle::Prim::new(area, oracle::Frame::still(fid.at), 0.0, "fiducial mask");
+                design.extend(image::solid(&prim)?);
+            }
+            let written = match polygons::render(&file, |_| true) {
+                Ok(shapes) => shapes,
+                Err(e) => {
+                    r.unreadable(&name, &e.to_string());
+                    continue;
+                }
+            };
+            let wrong = image::compare(&written, &design, |_| "mask opening".into(), MOST)?;
+            r.wrong(&name, wrong, "mask opening");
+        }
+
+        // Solder paste
+        {
+            let mut unit_paste: BTreeMap<&str, polygons::Shapes> = BTreeMap::new();
+            for (bid, &proj) in boards {
+                let prims = oracle::paste(proj, side)?;
+                unit_paste.insert(bid.as_str(), prims_to_shapes(&prims)?);
+            }
+            let mut design = polygons::Shapes::new();
+            for slot in &resolved.slots {
+                if let Some(unit) = unit_paste.get(slot.board_id.as_str()) {
+                    design.extend(transform_shapes(unit, &slot.transform)?);
+                }
+            }
+            let suffix = format!("paste-{word}.gbr");
+            let file = r.gerber(
+                &suffix,
+                &format!("Paste,{code}"),
+                "Positive",
+                !design.is_empty(),
+            );
+            if let Some((name, file)) = file {
+                if !r.going(&name) {
+                    return Ok(());
+                }
+                let written = match polygons::render(&file, |_| true) {
+                    Ok(shapes) => shapes,
+                    Err(e) => {
+                        r.unreadable(&name, &e.to_string());
+                        continue;
+                    }
+                };
+                let wrong = image::compare(&written, &design, |_| "paste".into(), MOST)?;
+                r.wrong(&name, wrong, "paste");
+            }
+        }
+
+        // Legend / silkscreen
+        if printed {
+            let mut unit_silk: BTreeMap<&str, polygons::Shapes> = BTreeMap::new();
+            for (bid, &proj) in boards {
+                let mut inks = oracle::silkscreen(proj, side)?;
+                inks.extend(oracle::lettering(proj, side));
+                let mut shapes = polygons::Shapes::new();
+                for ink in &inks {
+                    shapes.extend(image::ink(ink)?);
+                }
+                unit_silk.insert(bid.as_str(), shapes);
+            }
+            let mut design = polygons::Shapes::new();
+            for slot in &resolved.slots {
+                if let Some(unit) = unit_silk.get(slot.board_id.as_str()) {
+                    design.extend(transform_shapes(unit, &slot.transform)?);
+                }
+            }
+            let suffix = format!("legend-{word}.gbr");
+            let file = r.gerber(
+                &suffix,
+                &format!("Legend,{code}"),
+                "Positive",
+                !design.is_empty(),
+            );
+            if let Some((name, file)) = file {
+                if !r.going(&name) {
+                    return Ok(());
+                }
+                let written = match polygons::render(&file, |_| true) {
+                    Ok(shapes) => shapes,
+                    Err(e) => {
+                        r.unreadable(&name, &e.to_string());
+                        continue;
+                    }
+                };
+                let wrong = image::compare(&written, &design, |_| "ink".into(), MOST)?;
+                r.wrong(&name, wrong, "ink");
+            }
+        }
+    }
+
+    // 3. Profile (panel perimeter + every slot's transformed board outline & cutouts)
+    if let Some((name, file)) = r.gerber("profile.gbr", "Profile,NP", "Positive", true) {
+        let drawn = match outline::contours(&file) {
+            Ok(c) => c,
+            Err(e) => {
+                r.unreadable(&name, &e.to_string());
+                Vec::new()
+            }
+        };
+        let pb = resolved.panel_bounds;
+        let mut expected = vec![outline::Contour {
+            edges: vec![
+                outline::Edge::Line {
+                    from: [pb.min[0], pb.min[1]],
+                    to: [pb.max[0], pb.min[1]],
+                },
+                outline::Edge::Line {
+                    from: [pb.max[0], pb.min[1]],
+                    to: [pb.max[0], pb.max[1]],
+                },
+                outline::Edge::Line {
+                    from: [pb.max[0], pb.max[1]],
+                    to: [pb.min[0], pb.max[1]],
+                },
+                outline::Edge::Line {
+                    from: [pb.min[0], pb.max[1]],
+                    to: [pb.min[0], pb.min[1]],
+                },
+            ],
+        }];
+        let mut unit_profiles: BTreeMap<&str, Vec<outline::Contour>> = BTreeMap::new();
+        for (bid, &proj) in boards {
+            unit_profiles.insert(bid.as_str(), oracle::profile(proj));
+        }
+        for slot in &resolved.slots {
+            if let Some(contours) = unit_profiles.get(slot.board_id.as_str()) {
+                for c in contours {
+                    expected.push(transform_contour(c, &slot.transform));
+                }
+            }
+        }
+        let diff = outline::compare(&drawn, &expected, PROFILE_MM);
+        let start = |c: &outline::Contour| c.edges.first().map(outline::Edge::from);
+        let length = |c: &outline::Contour| format!("a contour {:.3} mm long", c.length());
+        for c in diff.only_a.iter().take(MOST) {
+            r.say(&name, start(c), &length(c), "no such contour");
+        }
+        for c in diff.only_b.iter().take(MOST) {
+            r.say(&name, start(c), "no such contour", &length(c));
+        }
+    }
+
+    // 4. V-score & routed separation channels (exact endpoint geometry)
+    if !resolved.vscores.is_empty()
+        && let Some((name, file)) = r.gerber("vscore.gbr", "Other,VScore", "Positive", true)
+    {
+        let expected: Vec<(Point, Point)> =
+            resolved.vscores.iter().map(|v| (v.from, v.to)).collect();
+        check_gerber_lines(r, &name, &file, &expected, "V-score line");
+    }
+    if !resolved.routed_slots.is_empty()
+        && let Some((name, file)) = r.gerber("rout.gbr", "Other,Routing", "Positive", true)
+    {
+        let expected: Vec<(Point, Point)> = resolved
+            .routed_slots
+            .iter()
+            .map(|s| (s.from, s.to))
+            .collect();
+        check_gerber_lines(r, &name, &file, &expected, "routed slot line");
     }
     Ok(())
 }

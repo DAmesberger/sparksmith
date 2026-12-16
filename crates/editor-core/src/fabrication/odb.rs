@@ -34,6 +34,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+/// ODB++ v8.1 reserved unconnected-net sentinel emitted at EDA net index `0`
+/// so unconnected component pads (`TOP ... 0 0 ...`) never alias real nets.
+pub const UNCONNECTED_NET_NAME: &str = "$NONE$";
+
 /// A complete, deterministic ODB++ v8.1 directory tree (`archive path -> bytes`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OdbTree {
@@ -63,10 +67,14 @@ pub fn unpack_tgz(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
 /// Canonical ODB++ copper layer name matching stackup order.
 pub fn copper_layer_name(project: &Project, layer: CopperLayer) -> String {
     let n = project.stackup.index(layer).map_or(1, |i| i + 1);
+    copper_layer_name_at(n, layer)
+}
+
+fn copper_layer_name_at(one_based_index: usize, layer: CopperLayer) -> String {
     match layer {
-        CopperLayer::Top => format!("l{n}_top"),
-        CopperLayer::Bottom => format!("l{n}_bottom"),
-        CopperLayer::Inner(k) => format!("l{n}_inner{k}"),
+        CopperLayer::Top => format!("l{one_based_index}_top"),
+        CopperLayer::Bottom => format!("l{one_based_index}_bottom"),
+        CopperLayer::Inner(k) => format!("l{one_based_index}_inner{k}"),
     }
 }
 
@@ -164,7 +172,7 @@ pub fn build_tree(
 
     // Copper layers (top to bottom) + feature indices for EDA data
     let mut eda_layer_names = Vec::new();
-    let mut net_feature_refs: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut net_feature_refs: BTreeMap<Id, Vec<(usize, usize)>> = BTreeMap::new();
     for (layer_idx, layer) in copper_layers.iter().enumerate() {
         let name = copper_layer_name(project, *layer);
         eda_layer_names.push(name.clone());
@@ -174,9 +182,9 @@ pub fn build_tree(
         };
         matrix_layers.push(MatrixLayerSpec::board(ltype, &name, "POSITIVE"));
         let (feat_text, net_fids) = render_copper_layer(&board, *layer)?;
-        for (net_name, fid) in net_fids {
+        for (net_id, fid) in net_fids {
             net_feature_refs
-                .entry(net_name)
+                .entry(net_id)
                 .or_default()
                 .push((layer_idx, fid));
         }
@@ -459,14 +467,14 @@ pub fn build_tree(
 /// panel with one ODB++ step per distinct board (`steps/pcb_<id>/`) and a
 /// `steps/panel/` step referencing each board via native `STEP-REPEAT`.
 pub fn mixed_panel_archive_file(
-    ref_project: &Project,
+    stackup: &super::mixed_panel::ResolvedMixedPanelStackup,
     boards: &BTreeMap<String, &Project>,
     resolved: &super::mixed_panel::ResolvedMixedPanel,
     identity: &Identity,
     options: &FabricationOptions,
     stem: &str,
 ) -> Result<FabFile> {
-    let tree = build_mixed_panel_tree(ref_project, boards, resolved, identity, options, stem)?;
+    let tree = build_mixed_panel_tree(stackup, boards, resolved, identity, options, stem)?;
     let bytes = tree.to_tgz()?;
     Ok(FabFile {
         name: format!("{stem}-odb.tgz"),
@@ -479,7 +487,7 @@ pub fn mixed_panel_archive_file(
 /// Build the complete deterministic multi-step ODB++ v8.1 directory tree for
 /// a heterogeneous / mixed-board panel.
 pub fn build_mixed_panel_tree(
-    ref_project: &Project,
+    stackup: &super::mixed_panel::ResolvedMixedPanelStackup,
     boards: &BTreeMap<String, &Project>,
     resolved: &super::mixed_panel::ResolvedMixedPanel,
     identity: &Identity,
@@ -493,16 +501,19 @@ pub fn build_mixed_panel_tree(
     };
 
     put("misc/info", render_info(identity, options));
-    put("misc/attrlist", render_misc_attrlist(ref_project, identity));
+    put(
+        "misc/attrlist",
+        render_misc_attrlist_values(stackup.thickness_mm, stackup.pad_finish, identity),
+    );
 
-    let copper_layers = ref_project.stackup.layers();
+    let copper_layers = &stackup.copper_layers;
     let first_copper = copper_layers
         .first()
-        .map(|l| copper_layer_name(ref_project, *l))
+        .map(|l| copper_layer_name_at(1, *l))
         .unwrap_or_else(|| "l1_top".into());
     let last_copper = copper_layers
         .last()
-        .map(|l| copper_layer_name(ref_project, *l))
+        .map(|l| copper_layer_name_at(copper_layers.len(), *l))
         .unwrap_or_else(|| "l2_bottom".into());
 
     let mut matrix_layers: Vec<MatrixLayerSpec> = Vec::new();
@@ -514,22 +525,22 @@ pub fn build_mixed_panel_tree(
     };
 
     // Register shared stackup layers in deterministic board order.
-    if ref_project.stackup.silkscreen_top {
+    if stackup.silkscreen_top {
         ensure_layer(MatrixLayerSpec::board("SILK_SCREEN", "sst", "POSITIVE"));
     }
     ensure_layer(MatrixLayerSpec::board("SOLDER_PASTE", "spt", "POSITIVE"));
-    if ref_project.stackup.mask_top {
+    if stackup.mask_top {
         ensure_layer(MatrixLayerSpec::board("SOLDER_MASK", "smt", "POSITIVE"));
     }
-    for layer in &copper_layers {
-        let name = copper_layer_name(ref_project, *layer);
+    for (idx, layer) in copper_layers.iter().enumerate() {
+        let name = copper_layer_name_at(idx + 1, *layer);
         ensure_layer(MatrixLayerSpec::board("SIGNAL", &name, "POSITIVE"));
     }
-    if ref_project.stackup.mask_bottom {
+    if stackup.mask_bottom {
         ensure_layer(MatrixLayerSpec::board("SOLDER_MASK", "smb", "POSITIVE"));
     }
     ensure_layer(MatrixLayerSpec::board("SOLDER_PASTE", "spb", "POSITIVE"));
-    if ref_project.stackup.silkscreen_bottom {
+    if stackup.silkscreen_bottom {
         ensure_layer(MatrixLayerSpec::board("SILK_SCREEN", "ssb", "POSITIVE"));
     }
 
@@ -553,7 +564,7 @@ pub fn build_mixed_panel_tree(
         step_names.push(step.clone());
         let board = OdbBoard::of(project);
 
-        if ref_project.stackup.silkscreen_top
+        if stackup.silkscreen_top
             && let Some(layer_text) = render_legend_layer(&board, Layer::Top)?
         {
             put(&format!("steps/{step}/layers/sst/features"), layer_text);
@@ -569,7 +580,7 @@ pub fn build_mixed_panel_tree(
                 layer_attrlist("Paste,Top"),
             );
         }
-        if ref_project.stackup.mask_top {
+        if stackup.mask_top {
             put(
                 &format!("steps/{step}/layers/smt/features"),
                 render_mask_layer(&board, Layer::Top)?,
@@ -581,14 +592,14 @@ pub fn build_mixed_panel_tree(
         }
 
         let mut eda_layer_names = Vec::new();
-        let mut net_feature_refs: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+        let mut net_feature_refs: BTreeMap<Id, Vec<(usize, usize)>> = BTreeMap::new();
         for (layer_idx, layer) in copper_layers.iter().enumerate() {
-            let name = copper_layer_name(ref_project, *layer);
+            let name = copper_layer_name_at(layer_idx + 1, *layer);
             eda_layer_names.push(name.clone());
             let (feat_text, net_fids) = render_copper_layer(&board, *layer)?;
-            for (net_name, fid) in net_fids {
+            for (net_id, fid) in net_fids {
                 net_feature_refs
-                    .entry(net_name)
+                    .entry(net_id)
                     .or_default()
                     .push((layer_idx, fid));
             }
@@ -599,7 +610,7 @@ pub fn build_mixed_panel_tree(
             );
         }
 
-        if ref_project.stackup.mask_bottom {
+        if stackup.mask_bottom {
             put(
                 &format!("steps/{step}/layers/smb/features"),
                 render_mask_layer(&board, Layer::Bottom)?,
@@ -616,7 +627,7 @@ pub fn build_mixed_panel_tree(
                 layer_attrlist("Paste,Bot"),
             );
         }
-        if ref_project.stackup.silkscreen_bottom
+        if stackup.silkscreen_bottom
             && let Some(layer_text) = render_legend_layer(&board, Layer::Bottom)?
         {
             put(&format!("steps/{step}/layers/ssb/features"), layer_text);
@@ -635,7 +646,7 @@ pub fn build_mixed_panel_tree(
                 npth_holes.push(item.hole);
                 continue;
             }
-            let pair = drill::DrillSpanPair::of(item.span, &copper_layers).ok_or_else(|| {
+            let pair = drill::DrillSpanPair::of(item.span, copper_layers).ok_or_else(|| {
                 Error::Unsupported(
                     "fabrication.via_span: a via span references layers not present in the board stackup"
                         .into(),
@@ -739,11 +750,11 @@ pub fn build_mixed_panel_tree(
     for pair in span_pairs {
         let start_name = copper_layers
             .get(pair.lo)
-            .map(|l| copper_layer_name(ref_project, *l))
+            .map(|l| copper_layer_name_at(pair.lo + 1, *l))
             .unwrap_or_else(|| first_copper.clone());
         let end_name = copper_layers
             .get(pair.hi)
-            .map(|l| copper_layer_name(ref_project, *l))
+            .map(|l| copper_layer_name_at(pair.hi + 1, *l))
             .unwrap_or_else(|| last_copper.clone());
         ensure_layer(MatrixLayerSpec::drill(
             &pair.odb_layer_name(layer_count),
@@ -805,17 +816,24 @@ pub fn build_mixed_panel_tree(
     put("steps/panel/profile", prof);
 
     if !resolved.tooling_holes.is_empty() || !resolved.mouse_bite_holes.is_empty() {
+        let panel_drill_project = resolved
+            .boards
+            .keys()
+            .find_map(|bid| boards.get(bid).copied())
+            .ok_or_else(|| {
+                Error::Invalid("fabrication.odb: no boards in resolved mixed panel".into())
+            })?;
         let mut panel_npth = Vec::new();
         panel_npth.extend(resolved.tooling_holes.iter().cloned());
         panel_npth.extend(resolved.mouse_bite_holes.iter().cloned());
         let tbl = drill::table(&panel_npth);
         put(
             "steps/panel/layers/drill_npth/features",
-            render_drill_layer(ref_project, &panel_npth, false)?,
+            render_drill_layer(panel_drill_project, &panel_npth, false)?,
         );
         put(
             "steps/panel/layers/drill_npth/tools",
-            render_drill_tools(ref_project, &tbl, false),
+            render_drill_tools(panel_drill_project, &tbl, false),
         );
         put(
             "steps/panel/layers/drill_npth/attrlist",
@@ -866,7 +884,7 @@ pub fn build_mixed_panel_tree(
             &format!("steps/panel/layers/{first_copper}/features"),
             render_fiducial_copper(&top_fids),
         );
-        if ref_project.stackup.mask_top {
+        if stackup.mask_top {
             put(
                 "steps/panel/layers/smt/features",
                 render_fiducial_mask(&top_fids),
@@ -878,7 +896,7 @@ pub fn build_mixed_panel_tree(
             &format!("steps/panel/layers/{last_copper}/features"),
             render_fiducial_copper(&bot_fids),
         );
-        if ref_project.stackup.mask_bottom {
+        if stackup.mask_bottom {
             put(
                 "steps/panel/layers/smb/features",
                 render_fiducial_mask(&bot_fids),
@@ -971,21 +989,25 @@ fn render_info(identity: &Identity, options: &FabricationOptions) -> String {
 }
 
 fn render_misc_attrlist(project: &Project, identity: &Identity) -> String {
+    render_misc_attrlist_values(
+        project.stackup.thickness_mm(),
+        project.fabrication.pad_finish,
+        identity,
+    )
+}
+
+fn render_misc_attrlist_values(
+    thickness_mm: f64,
+    pad_finish: crate::model::PadFinish,
+    identity: &Identity,
+) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "UNITS=MM");
     let _ = writeln!(s, ".project_name = {}", identity.name);
     let _ = writeln!(s, ".project_guid = {}", identity.guid);
     let _ = writeln!(s, ".project_revision = {}", identity.revision);
-    let _ = writeln!(
-        s,
-        ".board_thickness = {}",
-        fmt_mm(project.stackup.thickness_mm())
-    );
-    let _ = writeln!(
-        s,
-        ".pad_finish = {}",
-        job::finish(project.fabrication.pad_finish)
-    );
+    let _ = writeln!(s, ".board_thickness = {}", fmt_mm(thickness_mm));
+    let _ = writeln!(s, ".pad_finish = {}", job::finish(pad_finish));
     s
 }
 
@@ -1355,12 +1377,126 @@ impl FeatureWriter {
 // Shared board inventory (matching `artwork.rs`)
 // ---------------------------------------------------------------------------
 
+/// Deterministic bijective net table mapping each source `Net::id` to its
+/// 1-based ODB++ EDA net index and unambiguous ODB++ token.
+///
+/// Index `0` is reserved for [`UNCONNECTED_NET_NAME`] (`$NONE$`), so
+/// unconnected component pads (`net_idx == 0`) never alias real nets and
+/// colliding sanitized tokens (such as `BUS[0]` and `BUS_0_`) never collapse.
+struct OdbNetTable {
+    by_id: BTreeMap<Id, (u32, String)>,
+    ordered: Vec<(Id, String)>,
+}
+
+impl OdbNetTable {
+    fn build(project: &Project, pads: &[PlacedPad]) -> Self {
+        let mut source_ids: Vec<(Id, String)> = Vec::with_capacity(project.nets.len());
+        let mut seen: BTreeSet<Id> = BTreeSet::new();
+        for net in &project.nets {
+            if seen.insert(net.id) {
+                source_ids.push((net.id, net.name.clone()));
+            }
+        }
+        // Include any net ID referenced by copper features even if absent from
+        // `project.nets`, in deterministic `Id` order.
+        let mut extra: BTreeSet<Id> = BTreeSet::new();
+        for track in &project.tracks {
+            if !seen.contains(&track.net) {
+                extra.insert(track.net);
+            }
+        }
+        for via in &project.vias {
+            if !seen.contains(&via.net) {
+                extra.insert(via.net);
+            }
+        }
+        for fill in &project.fills {
+            if let Some(net) = fill.net
+                && !seen.contains(&net)
+            {
+                extra.insert(net);
+            }
+        }
+        for pad in pads {
+            if let Some(net) = pad.net
+                && !seen.contains(&net)
+            {
+                extra.insert(net);
+            }
+        }
+        for id in extra {
+            source_ids.push((id, project.net_name(id).to_owned()));
+        }
+
+        // Count base sanitized tokens to detect collisions deterministically.
+        let mut base_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut exact_match_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, raw_name) in &source_ids {
+            let base = sanitize_token(raw_name);
+            *base_counts.entry(base.clone()).or_insert(0) += 1;
+            if *raw_name == base {
+                *exact_match_counts.entry(base).or_insert(0) += 1;
+            }
+        }
+
+        let mut used_tokens: BTreeSet<String> = BTreeSet::new();
+        used_tokens.insert(UNCONNECTED_NET_NAME.to_owned());
+
+        // Pre-reserve clean tokens that are globally unique (or uniquely exact
+        // matches in a collision group) so collision disambiguation suffixes
+        // never steal another net's clean name.
+        let mut pre_assigned: BTreeMap<Id, String> = BTreeMap::new();
+        for (id, raw_name) in &source_ids {
+            let base = sanitize_token(raw_name);
+            let is_unique = base_counts.get(&base).copied().unwrap_or(0) == 1;
+            let is_unique_exact =
+                *raw_name == base && exact_match_counts.get(&base).copied().unwrap_or(0) == 1;
+            if (is_unique || is_unique_exact) && used_tokens.insert(base.clone()) {
+                pre_assigned.insert(*id, base);
+            }
+        }
+
+        let mut by_id: BTreeMap<Id, (u32, String)> = BTreeMap::new();
+        let mut ordered: Vec<(Id, String)> = Vec::with_capacity(source_ids.len());
+        for (id, raw_name) in source_ids {
+            let token = if let Some(clean) = pre_assigned.remove(&id) {
+                clean
+            } else {
+                let base = sanitize_token(&raw_name);
+                let mut candidate = format!("{base}__n{id}");
+                let mut extra_suffix = 1u32;
+                while !used_tokens.insert(candidate.clone()) {
+                    candidate = format!("{base}__n{id}_{extra_suffix}");
+                    extra_suffix = extra_suffix.saturating_add(1);
+                }
+                candidate
+            };
+            // Real nets are 1-based; index 0 is reserved for `$NONE$`.
+            let net_num = (ordered.len() as u32).saturating_add(1);
+            by_id.insert(id, (net_num, token.clone()));
+            ordered.push((id, token));
+        }
+        Self { by_id, ordered }
+    }
+
+    fn token(&self, net: Option<Id>) -> Option<&str> {
+        let id = net?;
+        self.by_id.get(&id).map(|(_, tok)| tok.as_str())
+    }
+
+    fn index(&self, net: Option<Id>) -> u32 {
+        net.and_then(|id| self.by_id.get(&id).map(|(idx, _)| *idx))
+            .unwrap_or(0)
+    }
+}
+
 struct OdbBoard<'a> {
     project: &'a Project,
     pads: Vec<PlacedPad>,
     bridges: Vec<layout::PlacedBridge>,
     labels: BTreeMap<(Id, crate::ids::PadId), String>,
     designators: BTreeMap<Id, String>,
+    nets: OdbNetTable,
     mask_expansion: f64,
     paste_reduction: f64,
 }
@@ -1368,9 +1504,11 @@ struct OdbBoard<'a> {
 impl<'a> OdbBoard<'a> {
     fn of(project: &'a Project) -> Self {
         let rules = project.rules.effective();
+        let pads = layout::placed_pads(project);
+        let nets = OdbNetTable::build(project, &pads);
         Self {
             project,
-            pads: layout::placed_pads(project),
+            pads,
             bridges: layout::placed_bridges(project),
             labels: layout::pad_labels(project),
             designators: project
@@ -1378,14 +1516,18 @@ impl<'a> OdbBoard<'a> {
                 .iter()
                 .map(|i| (i.id, i.designator.clone()))
                 .collect(),
+            nets,
             mask_expansion: rules.mask.expansion_nm.to_mm_f64(),
             paste_reduction: rules.paste.reduction_nm.to_mm_f64(),
         }
     }
 
-    fn net(&self, net: Option<Id>) -> String {
-        net.map(|n| sanitize_token(self.project.net_name(n)))
-            .unwrap_or_default()
+    fn net_token(&self, net: Option<Id>) -> Option<&str> {
+        self.nets.token(net)
+    }
+
+    fn net_num(&self, net: Option<Id>) -> u32 {
+        self.nets.index(net)
     }
 
     fn designator(&self, instance: Id) -> &str {
@@ -1396,10 +1538,10 @@ impl<'a> OdbBoard<'a> {
 fn render_copper_layer(
     board: &OdbBoard<'_>,
     layer: CopperLayer,
-) -> Result<(String, Vec<(String, usize)>)> {
+) -> Result<(String, Vec<(Id, usize)>)> {
     let project = board.project;
     let mut w = FeatureWriter::new();
-    let mut net_fids: Vec<(String, usize)> = Vec::new();
+    let mut net_fids: Vec<(Id, usize)> = Vec::new();
 
     // 1. Filled regions unioned per net (native ODB++ surfaces with islands + holes).
     let mut by_net: BTreeMap<Option<Id>, Vec<&[FilledRegion]>> = BTreeMap::new();
@@ -1421,12 +1563,11 @@ fn render_copper_layer(
                 &[],
             )),
         };
-        let net_name = board.net(net);
+        let net_name = board.net_token(net);
         for region in regions.iter() {
-            let attrs: Vec<(&str, &str)> = if net_name.is_empty() {
-                Vec::new()
-            } else {
-                vec![(".net_name", net_name.as_str())]
+            let attrs: Vec<(&str, &str)> = match net_name {
+                Some(tok) => vec![(".net_name", tok)],
+                None => Vec::new(),
             };
             let fid = w.surface_begin(&attrs);
             write_polygon_contour(&mut w.body, true, &region.outer_mm());
@@ -1434,8 +1575,8 @@ fn render_copper_layer(
                 write_polygon_contour(&mut w.body, false, &hole);
             }
             w.surface_end();
-            if !net_name.is_empty() {
-                net_fids.push((net_name.clone(), fid));
+            if let Some(net_id) = net {
+                net_fids.push((net_id, fid));
             }
         }
     }
@@ -1452,32 +1593,25 @@ fn render_copper_layer(
     // 3. Tracks
     for track in project.tracks.iter().filter(|t| t.layer == layer) {
         let sym = w.round_sym(track.width_mm());
-        let net_name = board.net(Some(track.net));
-        let fid = w.line(
-            track.start_mm(),
-            track.end_mm(),
-            sym,
-            &[(".net_name", net_name.as_str())],
-        );
-        if !net_name.is_empty() {
-            net_fids.push((net_name, fid));
-        }
+        let attrs: Vec<(&str, &str)> = match board.net_token(Some(track.net)) {
+            Some(tok) => vec![(".net_name", tok)],
+            None => Vec::new(),
+        };
+        let fid = w.line(track.start_mm(), track.end_mm(), sym, &attrs);
+        net_fids.push((track.net, fid));
     }
 
     // 4. Vias
     let stack = project.stackup.layers();
     for via in project.vias.iter().filter(|v| v.on(layer, &stack)) {
         let sym = w.round_sym(via.diameter_mm());
-        let net_name = board.net(Some(via.net));
-        let fid = w.pad(
-            via.position_mm(),
-            sym,
-            0,
-            &[(".net_name", net_name.as_str()), (".via", "")],
-        );
-        if !net_name.is_empty() {
-            net_fids.push((net_name, fid));
+        let mut attrs: Vec<(&str, &str)> = Vec::with_capacity(2);
+        if let Some(tok) = board.net_token(Some(via.net)) {
+            attrs.push((".net_name", tok));
         }
+        attrs.push((".via", ""));
+        let fid = w.pad(via.position_mm(), sym, 0, &attrs);
+        net_fids.push((via.net, fid));
     }
 
     // 5. Mounting hole washers & pads
@@ -1509,7 +1643,7 @@ fn render_copper_layer(
             PadShape::Custom { outline } => Some(outline),
             _ => None,
         };
-        let net_name = board.net(pad.net);
+        let net_name = board.net_token(pad.net);
         let des = board.designator(pad.instance);
         let label = board
             .labels
@@ -1517,8 +1651,8 @@ fn render_copper_layer(
             .map(String::as_str)
             .unwrap_or("");
         let mut attrs: Vec<(&str, &str)> = Vec::new();
-        if !net_name.is_empty() {
-            attrs.push((".net_name", net_name.as_str()));
+        if let Some(tok) = net_name {
+            attrs.push((".net_name", tok));
         }
         if !des.is_empty() {
             attrs.push((".comp_name", des));
@@ -1529,9 +1663,11 @@ fn render_copper_layer(
         if matches!(pad.pad.kind, PadKind::Smd | PadKind::ExposedThermal) {
             attrs.push((".smd", ""));
         }
-        let fid = emit_odb_land(&mut w, &shape, exact, &pad.pad_transform(), &attrs);
-        if !net_name.is_empty() {
-            net_fids.push((net_name, fid));
+        let fids = emit_odb_land(&mut w, &shape, exact, &pad.pad_transform(), &attrs);
+        if let Some(net_id) = pad.net {
+            for fid in fids {
+                net_fids.push((net_id, fid));
+            }
         }
     }
 
@@ -1737,17 +1873,17 @@ fn emit_odb_land(
     exact: Option<&Outline>,
     t: &Transform2,
     attrs: &[(&str, &str)],
-) -> usize {
+) -> Vec<usize> {
     if let Some(outline) = exact {
         let (start, segs) = artwork::outline_path(outline, t);
         let fid = w.surface_begin(attrs);
         write_odb_contour(&mut w.body, true, start, &segs);
         w.surface_end();
-        return fid;
+        return vec![fid];
     }
     if let Shape::Circle { center, radius } = shape {
         let sym = w.round_sym(2.0 * radius);
-        return w.pad(t.apply(*center), sym, 0, attrs);
+        return vec![w.pad(t.apply(*center), sym, 0, attrs)];
     }
     if let Shape::Polygon { points, radii } = shape
         && let Some([bw, bh]) = centered_box_size(points)
@@ -1767,7 +1903,7 @@ fn emit_odb_land(
             let (a, b) = if q % 2 == 1 { (bh, bw) } else { (bw, bh) };
             if max_r <= tol {
                 let sym = w.sym(format!("rect{}x{}", fmt_um(a), fmt_um(b)));
-                return w.pad(t.translate, sym, 0, attrs);
+                return vec![w.pad(t.translate, sym, 0, attrs)];
             }
             let half_short = a.min(b) * 0.5;
             if corners.iter().all(|v| (*v - half_short).abs() <= tol) {
@@ -1776,7 +1912,7 @@ fn emit_odb_land(
                 } else {
                     w.sym(format!("oval{}x{}", fmt_um(a), fmt_um(b)))
                 };
-                return w.pad(t.translate, sym, 0, attrs);
+                return vec![w.pad(t.translate, sym, 0, attrs)];
             }
             if corners.iter().all(|v| (*v - max_r).abs() <= tol) && max_r < half_short {
                 let sym = w.sym(format!(
@@ -1785,18 +1921,19 @@ fn emit_odb_land(
                     fmt_um(b),
                     fmt_um(max_r)
                 ));
-                return w.pad(t.translate, sym, 0, attrs);
+                return vec![w.pad(t.translate, sym, 0, attrs)];
             }
         }
     }
     // General rotated / custom / asymmetric rounded pad: exact ODB++ surface!
-    let mut last_fid = 0;
+    let mut fids = Vec::new();
     for (start, segs, _) in artwork::shape_paths(&shape.transformed(t)) {
-        last_fid = w.surface_begin(attrs);
+        let fid = w.surface_begin(attrs);
         write_odb_contour(&mut w.body, true, start, &segs);
         w.surface_end();
+        fids.push(fid);
     }
-    last_fid
+    fids
 }
 
 fn centered_box_size(points: &[Point]) -> Option<Point> {
@@ -1921,7 +2058,7 @@ fn render_components_and_eda(
     project: &Project,
     board: &OdbBoard<'_>,
     eda_layer_names: &[String],
-    net_feature_refs: &BTreeMap<String, Vec<(usize, usize)>>,
+    net_feature_refs: &BTreeMap<Id, Vec<(usize, usize)>>,
 ) -> Result<CompEdaOutput> {
     let rows = assembly::rows(project, &PlacementConvention::default())?;
 
@@ -1942,25 +2079,6 @@ fn render_components_and_eda(
             if let Some(lbl) = board.labels.get(&(pad.instance, pad.pad.id)) {
                 pkg_pins[idx].1.insert(sanitize_token(lbl));
             }
-        }
-    }
-
-    // Net index table (1-based for ODB++ EDA NET records; 0 = unconnected).
-    let mut net_num_by_name: BTreeMap<String, u32> = BTreeMap::new();
-    let mut ordered_nets: Vec<String> = Vec::new();
-    for net in &project.nets {
-        let name = sanitize_token(&net.name);
-        if !net_num_by_name.contains_key(&name) {
-            let num = ordered_nets.len() as u32;
-            net_num_by_name.insert(name.clone(), num);
-            ordered_nets.push(name);
-        }
-    }
-    for name in net_feature_refs.keys() {
-        if !net_num_by_name.contains_key(name) {
-            let num = ordered_nets.len() as u32;
-            net_num_by_name.insert(name.clone(), num);
-            ordered_nets.push(name.clone());
         }
     }
 
@@ -2011,11 +2129,7 @@ fn render_components_and_eda(
                 .get(&(pad.instance, pad.pad.id))
                 .map(|s| sanitize_token(s))
                 .unwrap_or_else(|| format!("{}", pin_idx + 1));
-            let net_idx = pad
-                .net
-                .map(|id| sanitize_token(project.net_name(id)))
-                .and_then(|n| net_num_by_name.get(&n).copied())
-                .unwrap_or(0);
+            let net_idx = board.net_num(pad.net);
             let _ = writeln!(
                 target,
                 "TOP {pin_idx} {} {} 0.000 {mirror} {net_idx} 0 {lbl}",
@@ -2025,7 +2139,7 @@ fn render_components_and_eda(
         }
     }
 
-    // Build `eda/data`
+    // Build `eda/data` with `$NONE$` at index 0 and bijective real nets at 1..=N.
     let mut eda = String::new();
     let _ = writeln!(
         eda,
@@ -2037,9 +2151,10 @@ fn render_components_and_eda(
     if !eda_layer_names.is_empty() {
         let _ = writeln!(eda, "LYR {}", eda_layer_names.join(" "));
     }
-    for net_name in &ordered_nets {
+    let _ = writeln!(eda, "NET {UNCONNECTED_NET_NAME}");
+    for (net_id, net_name) in &board.nets.ordered {
         let _ = writeln!(eda, "NET {net_name}");
-        if let Some(fids) = net_feature_refs.get(net_name) {
+        if let Some(fids) = net_feature_refs.get(net_id) {
             let _ = writeln!(eda, "SNT TOP");
             for &(lyr_idx, fid) in fids {
                 let _ = writeln!(eda, "FID C {lyr_idx} {fid}");
