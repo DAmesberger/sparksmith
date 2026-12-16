@@ -1,13 +1,14 @@
-//! Pure-CPU deterministic copper-under-solder-mask tangent-space normal maps
-//! encoded as compact embedded 8-bit RGB PNG buffers for glTF 2.0 `.glb` export.
+//! Pure-CPU deterministic copper-under-solder-mask heightfield builder and
+//! tangent-space normal maps encoded as compact embedded 8-bit RGB PNG buffers
+//! for glTF 2.0 `.glb` export.
 //!
-//! Mirrors the desktop 3D studio's `CopperReliefMap`: outer-layer copper
-//! geometry (`CopperTrack`, `FillCopper`, `PadCopper`, `ViaCopper`) is
-//! rasterized onto Top and Bottom board heightfields, smoothly blurred with a
-//! 3-pass separable box blur (Gaussian σ ≈ 1.8 px) to model the cured LPI
-//! solder-mask meniscus over copper foil, differentiated with a 3×3 Sobel
-//! filter, and encoded as standard OpenGL/glTF tangent-space RGB normal maps
-//! (`[nx * 0.5 + 0.5, ny * 0.5 + 0.5, nz * 0.5 + 0.5]`).
+//! [`CopperHeightfield`] is the single shared rasterizer used by both the
+//! offline glTF normal-map exporter ([`CopperNormalMaps`]) and the live desktop
+//! 3D studio (`CopperReliefMap`): outer-layer copper geometry (`CopperTrack`,
+//! `FillCopper`, `PadCopper`, `ViaCopper`) is rasterized onto Top and Bottom
+//! board heightfields and smoothly blurred with a 3-pass separable box blur
+//! (Gaussian σ ≈ 1.8 px) to model the cured LPI solder-mask meniscus over
+//! copper foil.
 
 use crate::geom::prelude::*;
 use crate::material::BodyKind;
@@ -31,21 +32,59 @@ pub(crate) const NORMAL_TEXTURE_SCALE: f64 = 0.35;
 /// Separable box-blur half-width in texels (3 passes ≈ Gaussian σ ≈ 1.8 px).
 const BLUR_RADIUS: usize = 2;
 
-/// Embedded PNG tangent-space normal maps for Top and Bottom outer copper.
-#[derive(Clone, Debug)]
-pub(crate) struct CopperNormalMaps {
-    /// Padded board XY bounds in millimetres: `[min_x, min_y, max_x, max_y]`.
-    pub bounds_mm: [f64; 4],
-    /// Encoded 8-bit RGB PNG tangent-space normal map for Top copper (`None` if no top copper).
-    pub top_png: Option<Vec<u8>>,
-    /// Encoded 8-bit RGB PNG tangent-space normal map for Bottom copper (`None` if no bottom copper).
-    pub bottom_png: Option<Vec<u8>>,
+/// Sampling and blur budget for [`CopperHeightfield::build`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CopperHeightfieldConfig {
+    pub max_dim: u32,
+    pub min_dim: u32,
+    pub target_mm_per_texel: f64,
+    pub board_pad_mm: f64,
+    pub blur_radius: usize,
 }
 
-impl CopperNormalMaps {
-    /// Rasterize outer copper from `geometry`, blur, compute Sobel normal maps,
-    /// and encode compact PNG buffers. Returns `Ok(None)` if no outer copper exists.
-    pub(crate) fn build(geometry: &[Geometry]) -> Result<Option<Self>> {
+impl CopperHeightfieldConfig {
+    /// Default offline glTF normal-map heightfield settings (`128..=1024 px`, 60 µm/texel).
+    pub const NORMAL_MAP: Self = Self {
+        max_dim: MAX_NORMAL_DIM,
+        min_dim: MIN_NORMAL_DIM,
+        target_mm_per_texel: TARGET_MM_PER_TEXEL,
+        board_pad_mm: BOARD_PAD_MM,
+        blur_radius: BLUR_RADIUS,
+    };
+}
+
+/// Pure-CPU rasterized & blurred Top/Bottom outer copper heightfield shared by
+/// both live desktop relief textures and offline glTF normal-map export.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopperHeightfield {
+    pub width: u32,
+    pub height: u32,
+    /// Padded board XY bounds in millimetres: `[min_x, min_y, max_x, max_y]`.
+    pub bounds_mm: [f64; 4],
+    /// Blurred `[0..=255]` Top outer copper heightfield (`width * height`).
+    pub top: Vec<u8>,
+    /// Blurred `[0..=255]` Bottom outer copper heightfield (`width * height`).
+    pub bottom: Vec<u8>,
+    /// True when at least one Top texel had outer copper before blur.
+    pub has_top: bool,
+    /// True when at least one Bottom texel had outer copper before blur.
+    pub has_bottom: bool,
+}
+
+impl CopperHeightfield {
+    /// Rasterize outer copper from `geometry` into blurred Top and Bottom
+    /// heightfields using `config`. Returns `None` if no outer copper exists or
+    /// finite board bounds cannot be established.
+    pub fn build(geometry: &[Geometry], config: CopperHeightfieldConfig) -> Option<Self> {
+        if config.max_dim < 2
+            || !config.target_mm_per_texel.is_finite()
+            || config.target_mm_per_texel <= 0.0
+            || !config.board_pad_mm.is_finite()
+            || config.board_pad_mm < 0.0
+        {
+            return None;
+        }
+
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
@@ -80,26 +119,27 @@ impl CopperNormalMaps {
         }
 
         if !has_copper || !min_x.is_finite() || max_x <= min_x + 1e-4 || max_y <= min_y + 1e-4 {
-            return Ok(None);
+            return None;
         }
 
-        min_x -= BOARD_PAD_MM;
-        min_y -= BOARD_PAD_MM;
-        max_x += BOARD_PAD_MM;
-        max_y += BOARD_PAD_MM;
+        min_x -= config.board_pad_mm;
+        min_y -= config.board_pad_mm;
+        max_x += config.board_pad_mm;
+        max_y += config.board_pad_mm;
         let span_x = max_x - min_x;
         let span_y = max_y - min_y;
 
-        let raw_w = (span_x / TARGET_MM_PER_TEXEL).ceil();
-        let raw_h = (span_y / TARGET_MM_PER_TEXEL).ceil();
+        let min_dim = config.min_dim.max(2).min(config.max_dim);
+        let raw_w = (span_x / config.target_mm_per_texel).ceil();
+        let raw_h = (span_y / config.target_mm_per_texel).ceil();
         let longest = raw_w.max(raw_h);
-        let scale = if longest > f64::from(MAX_NORMAL_DIM) {
-            f64::from(MAX_NORMAL_DIM) / longest
+        let scale = if longest > f64::from(config.max_dim) {
+            f64::from(config.max_dim) / longest
         } else {
             1.0
         };
-        let width = ((raw_w * scale).round() as u32).clamp(MIN_NORMAL_DIM, MAX_NORMAL_DIM);
-        let height = ((raw_h * scale).round() as u32).clamp(MIN_NORMAL_DIM, MAX_NORMAL_DIM);
+        let width = ((raw_w * scale).round() as u32).clamp(min_dim, config.max_dim);
+        let height = ((raw_h * scale).round() as u32).clamp(min_dim, config.max_dim);
         let w = width as usize;
         let h = height as usize;
 
@@ -113,6 +153,13 @@ impl CopperNormalMaps {
                 continue;
             }
             if g.kind == BodyKind::ViaCopper {
+                if !(g.min[0].is_finite()
+                    && g.max[0].is_finite()
+                    && g.min[1].is_finite()
+                    && g.max[1].is_finite())
+                {
+                    continue;
+                }
                 let cx = 0.5 * (g.min[0] + g.max[0]);
                 let cy = 0.5 * (g.min[1] + g.max[1]);
                 let r = 0.5 * (g.max[0] - g.min[0]).max(g.max[1] - g.min[1]);
@@ -137,7 +184,8 @@ impl CopperNormalMaps {
                 Some(CopperLayer::Bottom) => (&mut bottom, -1.0_f64),
                 _ => continue,
             };
-            let is_flat_sheet = (g.max[2] - g.min[2]).abs() <= 1e-6;
+            let is_flat_sheet =
+                g.min[2].is_finite() && g.max[2].is_finite() && (g.max[2] - g.min[2]).abs() <= 1e-6;
             let place = g.place;
             for tri in &g.mesh.triangles {
                 let Some(mut p) = g.mesh.tri(tri) else {
@@ -147,6 +195,12 @@ impl CopperNormalMaps {
                     for v in &mut p {
                         *v = pl.point(*v);
                     }
+                }
+                if !p
+                    .iter()
+                    .all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+                {
+                    continue;
                 }
                 let n = (p[1] - p[0]).cross(p[2] - p[0]);
                 let n_len2 = n.x * n.x + n.y * n.y + n.z * n.z;
@@ -178,9 +232,54 @@ impl CopperNormalMaps {
         let has_top = top.iter().any(|&v| v != 0);
         let has_bottom = bottom.iter().any(|&v| v != 0);
         if !has_top && !has_bottom {
-            return Ok(None);
+            return None;
         }
 
+        let mut scratch = vec![0u8; w * h];
+        if has_top {
+            blur_channel_3x(&mut top, &mut scratch, w, h, config.blur_radius);
+        }
+        if has_bottom {
+            blur_channel_3x(&mut bottom, &mut scratch, w, h, config.blur_radius);
+        }
+
+        Some(Self {
+            width,
+            height,
+            bounds_mm: [min_x, min_y, max_x, max_y],
+            top,
+            bottom,
+            has_top,
+            has_bottom,
+        })
+    }
+}
+
+/// Embedded PNG tangent-space normal maps for Top and Bottom outer copper.
+#[derive(Clone, Debug)]
+pub(crate) struct CopperNormalMaps {
+    /// Padded board XY bounds in millimetres: `[min_x, min_y, max_x, max_y]`.
+    pub bounds_mm: [f64; 4],
+    /// Encoded 8-bit RGB PNG tangent-space normal map for Top copper (`None` if no top copper).
+    pub top_png: Option<Vec<u8>>,
+    /// Encoded 8-bit RGB PNG tangent-space normal map for Bottom copper (`None` if no bottom copper).
+    pub bottom_png: Option<Vec<u8>>,
+}
+
+impl CopperNormalMaps {
+    /// Rasterize outer copper from `geometry`, blur via [`CopperHeightfield`],
+    /// compute Sobel normal maps, and encode compact PNG buffers. Returns
+    /// `Ok(None)` if no outer copper exists.
+    pub(crate) fn build(geometry: &[Geometry]) -> Result<Option<Self>> {
+        let Some(hf) = CopperHeightfield::build(geometry, CopperHeightfieldConfig::NORMAL_MAP)
+        else {
+            return Ok(None);
+        };
+
+        let w = hf.width as usize;
+        let h = hf.height as usize;
+        let span_x = hf.bounds_mm[2] - hf.bounds_mm[0];
+        let span_y = hf.bounds_mm[3] - hf.bounds_mm[1];
         let dx_mm = (span_x / w as f64) as f32;
         let dy_mm = (span_y / h as f64) as f32;
         let scale_f32 = NORMAL_TEXTURE_SCALE as f32;
@@ -190,24 +289,21 @@ impl CopperNormalMaps {
         let strength_x = (RELIEF_HEIGHT_MM / (scale_f32 * dx_mm.max(1e-4))).clamp(1.8, 4.2);
         let strength_y = (RELIEF_HEIGHT_MM / (scale_f32 * dy_mm.max(1e-4))).clamp(1.8, 4.2);
 
-        let mut scratch = vec![0u8; w * h];
-        let top_png = if has_top {
-            blur_channel_3x(&mut top, &mut scratch, w, h, BLUR_RADIUS);
-            let rgb = sobel_normal_rgb(&top, w, h, strength_x, strength_y);
-            Some(encode_rgb_png(&rgb, width, height)?)
+        let top_png = if hf.has_top {
+            let rgb = sobel_normal_rgb(&hf.top, w, h, strength_x, strength_y);
+            Some(encode_rgb_png(&rgb, hf.width, hf.height)?)
         } else {
             None
         };
-        let bottom_png = if has_bottom {
-            blur_channel_3x(&mut bottom, &mut scratch, w, h, BLUR_RADIUS);
-            let rgb = sobel_normal_rgb(&bottom, w, h, strength_x, strength_y);
-            Some(encode_rgb_png(&rgb, width, height)?)
+        let bottom_png = if hf.has_bottom {
+            let rgb = sobel_normal_rgb(&hf.bottom, w, h, strength_x, strength_y);
+            Some(encode_rgb_png(&rgb, hf.width, hf.height)?)
         } else {
             None
         };
 
         Ok(Some(Self {
-            bounds_mm: [min_x, min_y, max_x, max_y],
+            bounds_mm: hf.bounds_mm,
             top_png,
             bottom_png,
         }))

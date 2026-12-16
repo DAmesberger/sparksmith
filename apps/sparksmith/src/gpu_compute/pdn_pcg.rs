@@ -249,8 +249,39 @@ fn summarize_field(
     }
 }
 
-/// Exact pure-Rust CPU reference evaluator for Red-Black damped-SOR PDN IR drop.
-pub fn solve_pdn_cpu(input: &PdnGridInput) -> Result<PdnFieldOutput, String> {
+/// Reference voltage offset for f32 SOR solves: subtracting a constant anchor
+/// from all Dirichlet nodes removes catastrophic cancellation in `∇V` when the
+/// rail sits at a large DC offset (e.g. `3.3 V` or `12.0 V`) while solving the
+/// exact same linear system `∇·(G ∇u) = -I` (`u = V - v_anchor`).
+fn dirichlet_voltage_anchor(input: &PdnGridInput) -> f32 {
+    for (idx, (&cu, &dir)) in input
+        .copper_mask
+        .iter()
+        .zip(input.dirichlet_mask.iter())
+        .enumerate()
+    {
+        if cu != 0 && dir != 0 {
+            let v = input.dirichlet_voltage_v[idx];
+            if v.is_finite() {
+                return v;
+            }
+        }
+    }
+    0.0
+}
+
+/// Run Red-Black damped-SOR on CPU in bounded batches of `batch_iters` up to
+/// `max_iters`, calling `check_converged(&voltage)` after each batch and
+/// returning `(output, total_iters, converged)`.
+pub fn solve_pdn_cpu_batched<F>(
+    input: &PdnGridInput,
+    batch_iters: u32,
+    max_iters: u32,
+    mut check_converged: F,
+) -> Result<(PdnFieldOutput, usize, bool), String>
+where
+    F: FnMut(&[f32]) -> bool,
+{
     validate_pdn_input(input)?;
     let nx = input.nx as usize;
     let ny = input.ny as usize;
@@ -261,55 +292,85 @@ pub fn solve_pdn_cpu(input: &PdnGridInput) -> Result<PdnFieldOutput, String> {
     let inv_dx = 1.0 / input.dx_mm;
     let inv_dy = 1.0 / input.dy_mm;
     let inv_r_t = 1.0 / (input.sheet_resistance_ohm_per_sq * input.copper_thickness_mm);
+    let v_anchor = dirichlet_voltage_anchor(input);
 
     let mut voltage = vec![0.0_f32; count];
     for (idx, dst) in voltage.iter_mut().enumerate().take(count) {
         if input.copper_mask[idx] != 0 {
-            *dst = input.dirichlet_voltage_v[idx];
+            *dst = input.dirichlet_voltage_v[idx] - v_anchor;
         }
     }
 
-    for _ in 0..input.iterations {
-        for parity in 0..2usize {
-            for y in 0..ny {
-                for x in 0..nx {
-                    if ((x + y) & 1) != parity {
-                        continue;
-                    }
-                    let idx = y * nx + x;
-                    if input.copper_mask[idx] == 0 {
-                        voltage[idx] = 0.0;
-                        continue;
-                    }
-                    if input.dirichlet_mask[idx] != 0 {
-                        voltage[idx] = input.dirichlet_voltage_v[idx];
-                        continue;
-                    }
-                    let mut g_sum = 0.0_f32;
-                    let mut gv_sum = 0.0_f32;
-                    if x > 0 && input.copper_mask[idx - 1] != 0 {
-                        g_sum += gx;
-                        gv_sum += gx * voltage[idx - 1];
-                    }
-                    if x + 1 < nx && input.copper_mask[idx + 1] != 0 {
-                        g_sum += gx;
-                        gv_sum += gx * voltage[idx + 1];
-                    }
-                    if y > 0 && input.copper_mask[idx - nx] != 0 {
-                        g_sum += gy;
-                        gv_sum += gy * voltage[idx - nx];
-                    }
-                    if y + 1 < ny && input.copper_mask[idx + nx] != 0 {
-                        g_sum += gy;
-                        gv_sum += gy * voltage[idx + nx];
-                    }
-                    if g_sum > 1e-12 {
-                        let v_gs = (gv_sum - input.sink_current_a[idx]) / g_sum;
-                        let v_old = voltage[idx];
-                        voltage[idx] = v_old + omega * (v_gs - v_old);
+    let step = batch_iters.max(1);
+    let budget = max_iters.max(step);
+    let mut total_iters = 0u32;
+    let mut converged = false;
+
+    while total_iters < budget {
+        let run_now = step.min(budget - total_iters);
+        for _ in 0..run_now {
+            for parity in 0..2usize {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        if ((x + y) & 1) != parity {
+                            continue;
+                        }
+                        let idx = y * nx + x;
+                        if input.copper_mask[idx] == 0 {
+                            voltage[idx] = 0.0;
+                            continue;
+                        }
+                        if input.dirichlet_mask[idx] != 0 {
+                            voltage[idx] = input.dirichlet_voltage_v[idx] - v_anchor;
+                            continue;
+                        }
+                        let mut g_sum = 0.0_f32;
+                        let mut gv_sum = 0.0_f32;
+                        if x > 0 && input.copper_mask[idx - 1] != 0 {
+                            g_sum += gx;
+                            gv_sum += gx * voltage[idx - 1];
+                        }
+                        if x + 1 < nx && input.copper_mask[idx + 1] != 0 {
+                            g_sum += gx;
+                            gv_sum += gx * voltage[idx + 1];
+                        }
+                        if y > 0 && input.copper_mask[idx - nx] != 0 {
+                            g_sum += gy;
+                            gv_sum += gy * voltage[idx - nx];
+                        }
+                        if y + 1 < ny && input.copper_mask[idx + nx] != 0 {
+                            g_sum += gy;
+                            gv_sum += gy * voltage[idx + nx];
+                        }
+                        if g_sum > 1e-12 {
+                            let v_gs = (gv_sum - input.sink_current_a[idx]) / g_sum;
+                            let v_old = voltage[idx];
+                            voltage[idx] = v_old + omega * (v_gs - v_old);
+                        }
                     }
                 }
             }
+        }
+        total_iters += run_now;
+        let is_conv = if v_anchor == 0.0 {
+            check_converged(&voltage)
+        } else {
+            let shifted: Vec<f32> = voltage
+                .iter()
+                .enumerate()
+                .map(|(i, &u)| {
+                    if input.copper_mask[i] != 0 {
+                        u + v_anchor
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            check_converged(&shifted)
+        };
+        if is_conv {
+            converged = true;
+            break;
         }
     }
 
@@ -350,7 +411,26 @@ pub fn solve_pdn_cpu(input: &PdnGridInput) -> Result<PdnFieldOutput, String> {
         }
     }
 
-    Ok(summarize_field(input, voltage, current_density, false))
+    if v_anchor != 0.0 {
+        for (idx, v) in voltage.iter_mut().enumerate().take(count) {
+            if input.copper_mask[idx] != 0 {
+                *v += v_anchor;
+            }
+        }
+    }
+
+    Ok((
+        summarize_field(input, voltage, current_density, false),
+        total_iters as usize,
+        converged,
+    ))
+}
+
+/// Exact pure-Rust CPU reference evaluator for Red-Black damped-SOR PDN IR drop.
+pub fn solve_pdn_cpu(input: &PdnGridInput) -> Result<PdnFieldOutput, String> {
+    let iters = input.iterations.max(1);
+    let (out, _, _) = solve_pdn_cpu_batched(input, iters, iters, |_| false)?;
+    Ok(out)
 }
 
 /// `wgpu` fine-grid PDN solver.
@@ -457,8 +537,28 @@ impl WgpuPdnSolver {
         }
     }
 
-    /// Solve the PDN voltage and current-density fields on the GPU.
+    /// Solve the PDN voltage and current-density fields on the GPU for a fixed
+    /// iteration count (`input.iterations`).
     pub fn solve(&self, input: &PdnGridInput) -> Result<PdnFieldOutput, String> {
+        let iters = input.iterations.max(1);
+        let (out, _, _) = self.solve_batched(input, iters, iters, |_| false)?;
+        Ok(out)
+    }
+
+    /// Solve the PDN voltage and current-density fields on the GPU in bounded
+    /// SOR batches of `batch_iters` up to `max_iters`, reading back nodal
+    /// voltages after each batch and stopping as soon as `check_converged`
+    /// verifies the discrete conductance residual.
+    pub fn solve_batched<F>(
+        &self,
+        input: &PdnGridInput,
+        batch_iters: u32,
+        max_iters: u32,
+        mut check_converged: F,
+    ) -> Result<(PdnFieldOutput, usize, bool), String>
+    where
+        F: FnMut(&[f32]) -> bool,
+    {
         validate_pdn_input(input)?;
         let count = (input.nx as usize) * (input.ny as usize);
         let gx = (input.dy_mm / input.dx_mm) / input.sheet_resistance_ohm_per_sq;
@@ -467,6 +567,7 @@ impl WgpuPdnSolver {
         let inv_dx = 1.0 / input.dx_mm;
         let inv_dy = 1.0 / input.dy_mm;
         let inv_r_t = 1.0 / (input.sheet_resistance_ohm_per_sq * input.copper_thickness_mm);
+        let v_anchor = dirichlet_voltage_anchor(input);
 
         let mut cell_info = Vec::with_capacity(count * 4);
         let mut init_v = Vec::with_capacity(count);
@@ -481,17 +582,13 @@ impl WgpuPdnSolver {
             } else {
                 0.0
             };
+            let v_shifted = input.dirichlet_voltage_v[idx] - v_anchor;
             let v0 = if input.copper_mask[idx] != 0 {
-                input.dirichlet_voltage_v[idx]
+                v_shifted
             } else {
                 0.0
             };
-            cell_info.extend_from_slice(&[
-                cu,
-                dir,
-                input.dirichlet_voltage_v[idx],
-                input.sink_current_a[idx],
-            ]);
+            cell_info.extend_from_slice(&[cu, dir, v_shifted, input.sink_current_a[idx]]);
             init_v.push(v0);
         }
 
@@ -574,34 +671,68 @@ impl WgpuPdnSolver {
 
         let wg_x = input.nx.div_ceil(16);
         let wg_y = input.ny.div_ceil(16);
+        let byte_len = (count * 4) as u64;
+
+        let step = batch_iters.max(1);
+        let budget = max_iters.max(step);
+        let mut total_iters = 0u32;
+        let mut converged = false;
+        let mut voltage_v = Vec::new();
+
+        while total_iters < budget {
+            let run_now = step.min(budget - total_iters);
+            let mut encoder =
+                self.ctx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("sparksmith_pdn_sor_batch"),
+                    });
+            for _ in 0..run_now {
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("pdn_sor_red"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.sor_pipeline);
+                    pass.set_bind_group(0, &bg_red, &[]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("pdn_sor_black"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.sor_pipeline);
+                    pass.set_bind_group(0, &bg_black, &[]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
+            }
+            self.ctx.queue.submit([encoder.finish()]);
+            total_iters += run_now;
+
+            let v_bytes = self
+                .ctx
+                .readback_bytes("pdn_readback_v", &voltage_buf, byte_len)?;
+            voltage_v = bytes_to_f32_vec(&v_bytes);
+            if v_anchor != 0.0 {
+                for (idx, v) in voltage_v.iter_mut().enumerate().take(count) {
+                    if input.copper_mask[idx] != 0 {
+                        *v += v_anchor;
+                    }
+                }
+            }
+            if check_converged(&voltage_v) {
+                converged = true;
+                break;
+            }
+        }
 
         let mut encoder = self
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("sparksmith_pdn_enc"),
+                label: Some("sparksmith_pdn_current_enc"),
             });
-
-        for _ in 0..input.iterations {
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("pdn_sor_red"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.sor_pipeline);
-                pass.set_bind_group(0, &bg_red, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("pdn_sor_black"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.sor_pipeline);
-                pass.set_bind_group(0, &bg_black, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("pdn_current_density"),
@@ -611,20 +742,18 @@ impl WgpuPdnSolver {
             pass.set_bind_group(0, &bg_red, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
-
         self.ctx.queue.submit([encoder.finish()]);
 
-        let byte_len = (count * 4) as u64;
-        let v_bytes = self
-            .ctx
-            .readback_bytes("pdn_readback_v", &voltage_buf, byte_len)?;
         let j_bytes = self
             .ctx
             .readback_bytes("pdn_readback_j", &current_buf, byte_len)?;
-        let voltage_v = bytes_to_f32_vec(&v_bytes);
         let current_density = bytes_to_f32_vec(&j_bytes);
 
-        Ok(summarize_field(input, voltage_v, current_density, true))
+        Ok((
+            summarize_field(input, voltage_v, current_density, true),
+            total_iters as usize,
+            converged,
+        ))
     }
 }
 
