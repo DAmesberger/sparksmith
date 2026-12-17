@@ -219,6 +219,23 @@ pub fn clear_overlay() {
     });
 }
 
+/// Close any unsubmitted Spot Tool popover and cancel any active drag when
+/// switching boards or documents so a `Spot · 3D` / 2D card never floats over
+/// a different board's workspace. Preserves in-flight (`Pending`) or retryable
+/// (`Failed`) Team Note submissions so retries still target their original
+/// `(project, board, revision_sha)`.
+pub fn on_board_switch(active_board: Option<&BoardSlug>) {
+    with_state_mut(|guard| {
+        guard.drag = None;
+        if let Some(cap) = &guard.captured
+            && matches!(cap.submission, TeamNoteSubmissionState::Idle)
+            && (cap.board_slug.as_ref() != active_board || active_board.is_none())
+        {
+            guard.captured = None;
+        }
+    });
+}
+
 /// Synchronize temporary canvas markers with the Assistant composer's current
 /// ephemeral snapshot queue (so removing `#1` in the composer immediately clears
 /// its temporary canvas highlight too).

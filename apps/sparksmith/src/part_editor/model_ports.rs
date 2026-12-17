@@ -5,7 +5,8 @@
 use super::PartEditor;
 use super::model_place;
 use crate::kit;
-use egui::Ui;
+use egui::{Align, Layout, RichText, Stroke, Ui, vec2};
+use sparksmith_core::ids::DefinitionId;
 use sparksmith_core::library::PackageDefinition;
 use sparksmith_core::library::package_model::PackageEdit;
 use sparksmith_core::library::port::{
@@ -14,6 +15,7 @@ use sparksmith_core::library::port::{
 };
 use sparksmith_core::units::Nm;
 use sparksmith_core::{Engine, Operation};
+use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
 
 impl PartEditor {
@@ -30,14 +32,60 @@ impl PartEditor {
             false,
             &summary(&package),
             |ui| {
-                if package.ports.is_empty() {
-                    kit::note(ui, "No mating ports declared on this package.");
-                }
-                for port in &package.ports {
-                    kit::value_row(ui, &port.name, &interface_summary(port));
-                    kit::row(ui, "", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(port_detail(port));
+                operation = port_section_body(ui, &package, draft);
+            },
+        );
+        operation
+    }
+}
+
+/// Responsive body of the Mating Ports section: two-line port cards with
+/// right-aligned `Remove` buttons allocated first inside `ui.available_width()`,
+/// plus wrapped action buttons so zero widgets overflow default Inspector width.
+fn port_section_body(
+    ui: &mut Ui,
+    package: &PackageDefinition,
+    draft: DefinitionId,
+) -> Option<Operation> {
+    let t = Tokens::get();
+    let mut operation = None;
+    if package.ports.is_empty() {
+        kit::note(ui, "No mating ports declared on this package.");
+    }
+    for port in &package.ports {
+        let card_width = ui.available_width().max(0.0);
+        egui::Frame::NONE
+            .fill(t.panel_header)
+            .stroke(Stroke::new(1.0, t.border))
+            .corner_radius(t.radius_sm)
+            .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_6 as i8))
+            .show(ui, |ui| {
+                let inner_w = (card_width - 2.0 * t.space_8).max(0.0);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                // Line 1: Port title & semantic interface summary wrapped inside available width.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_6;
+                    ui.label(
+                        RichText::new(&port.name)
+                            .size(t.font_label)
+                            .strong()
+                            .color(t.form_ink),
+                    );
+                    ui.label(
+                        RichText::new(interface_summary(port))
+                            .size(t.font_small)
+                            .color(t.form_dim),
+                    );
+                });
+                ui.add_space(t.space_2);
+                // Line 2: Allocate right-aligned `Remove` FIRST so it never clips off-screen,
+                // and let compact metadata truncate cleanly in the remaining left width.
+                ui.allocate_ui_with_layout(
+                    vec2(inner_w, t.control_height),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.push_id(&port.name, |ui| {
                             if ui_kit::button(ui, "Remove", Button::Small).clicked() {
                                 operation = Some(model_place::edit(
                                     draft,
@@ -45,37 +93,41 @@ impl PartEditor {
                                 ));
                             }
                         });
-                    });
-                }
-                kit::actions(ui, |ui| {
-                    if let Some(port) = new_default_port(&package, NewPortKind::PinHeader)
-                        && ui_kit::button(ui, "Add header port", Button::Small).clicked()
-                    {
-                        operation =
-                            Some(model_place::edit(draft, vec![PackageEdit::AddPort(port)]));
-                    }
-                    if let Some(port) = new_default_port(&package, NewPortKind::FfcSlot)
-                        && ui_kit::button(ui, "Add FFC slot", Button::Small).clicked()
-                    {
-                        operation =
-                            Some(model_place::edit(draft, vec![PackageEdit::AddPort(port)]));
-                    }
-                    if let Some(port) = new_default_port(&package, NewPortKind::StandoffMount)
-                        && ui_kit::button(ui, "Add mount port", Button::Small).clicked()
-                    {
-                        operation =
-                            Some(model_place::edit(draft, vec![PackageEdit::AddPort(port)]));
-                    }
-                });
-                kit::hint(
-                    ui,
-                    "Blue arrow = mating axis (+Z), red arrow = pin-1 index axis (+X)",
-                    "Mating ports define exact 3D connector/fastener frames, compatibility rules (pitch, gender, keying), and electrical pin contacts used by Multi-Board Assemblies.",
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let detail = port_detail(port);
+                            let resp = kit::note_line(ui, &detail);
+                            resp.on_hover_text(detail);
+                        });
+                    },
                 );
-            },
-        );
-        operation
+            });
+        ui.add_space(t.space_4);
     }
+    ui.add_space(t.space_2);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(t.space_6, t.space_4);
+        if let Some(port) = new_default_port(package, NewPortKind::PinHeader)
+            && ui_kit::button(ui, "Add header port", Button::Small).clicked()
+        {
+            operation = Some(model_place::edit(draft, vec![PackageEdit::AddPort(port)]));
+        }
+        if let Some(port) = new_default_port(package, NewPortKind::FfcSlot)
+            && ui_kit::button(ui, "Add FFC slot", Button::Small).clicked()
+        {
+            operation = Some(model_place::edit(draft, vec![PackageEdit::AddPort(port)]));
+        }
+        if let Some(port) = new_default_port(package, NewPortKind::StandoffMount)
+            && ui_kit::button(ui, "Add mount port", Button::Small).clicked()
+        {
+            operation = Some(model_place::edit(draft, vec![PackageEdit::AddPort(port)]));
+        }
+    });
+    kit::hint(
+        ui,
+        "Blue arrow = mating axis (+Z), red arrow = pin-1 index axis (+X)",
+        "Mating ports define exact 3D connector/fastener frames, compatibility rules (pitch, gender, keying), and electrical pin contacts used by Multi-Board Assemblies.",
+    );
+    operation
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,6 +446,100 @@ mod tests {
         let removed = edit_package(&edited, &[PackageEdit::RemovePort("ffc_slot".into())])
             .map_err(|e| e.to_string())?;
         assert_eq!(summary(&removed), "None");
+        Ok(())
+    }
+
+    #[test]
+    fn mating_ports_inspector_cards_and_actions_fit_without_horizontal_overflow()
+    -> Result<(), String> {
+        use crate::kit::text::tests::{Screen, painted};
+
+        let mut package = PackageDefinition {
+            envelope_nm: [13.5, 7.2, 2.0].map(|v| Nm::from_mm_f64_rounded(v).unwrap_or(Nm::ZERO)),
+            terminals: (1..=10)
+                .map(|i| PackageTerminal {
+                    id: PackageTerminalId(i),
+                    designation: i.to_string(),
+                })
+                .collect(),
+            ..PackageDefinition::default()
+        };
+        let ffc = new_default_port(&package, NewPortKind::FfcSlot).ok_or("ffc port")?;
+        let mount = new_default_port(&package, NewPortKind::StandoffMount).ok_or("mount port")?;
+        package = edit_package(
+            &package,
+            &[PackageEdit::AddPort(ffc), PackageEdit::AddPort(mount)],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Default Inspector column width (~250 logical px).
+        let inspector_w = 250.0_f32;
+        let screen = Screen::new(vec2(inspector_w, 600.0));
+        let last_op = std::cell::RefCell::new(None);
+        let mut draw = |ui: &mut Ui| {
+            kit::form(ui, |ui| {
+                ui.set_max_width(inspector_w - 16.0);
+                if let Some(op) = port_section_body(ui, &package, DefinitionId(42)) {
+                    *last_op.borrow_mut() = Some(op);
+                }
+            });
+        };
+        screen.run(vec![], &mut draw);
+        let out = screen.run(vec![], &mut draw);
+        let texts = painted(&out);
+
+        let remove_rects: Vec<egui::Rect> = texts
+            .iter()
+            .filter(|(t, ..)| t == "Remove")
+            .map(|(_, r, ..)| *r)
+            .collect();
+        assert_eq!(
+            remove_rects.len(),
+            2,
+            "expected 2 Remove buttons (one per port): {texts:?}"
+        );
+        for rect in &remove_rects {
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= inspector_w,
+                "Remove button {rect:?} overflowed {inspector_w}px Inspector width"
+            );
+        }
+        for label in ["Add header port", "Add FFC slot", "Add mount port"] {
+            let rect = texts
+                .iter()
+                .find(|(t, ..)| t == label)
+                .map(|(_, r, ..)| *r)
+                .ok_or_else(|| format!("missing action button '{label}': {texts:?}"))?;
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= inspector_w,
+                "action button '{label}' ({rect:?}) overflowed {inspector_w}px Inspector width"
+            );
+        }
+
+        // Clicking the first Remove button emits a RemovePort operation.
+        let click_pos = remove_rects[0].center();
+        screen.run(
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut draw,
+        );
+        assert!(
+            last_op.borrow().is_some(),
+            "clicking Remove inside default Inspector width must emit PackageEdit::RemovePort"
+        );
         Ok(())
     }
 }

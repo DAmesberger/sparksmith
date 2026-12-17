@@ -429,6 +429,28 @@ pub fn rows(now: &Now, entries: &[Entry]) -> Vec<Option<Row>> {
 /// The in-window menu's width (Solidcraft's list menus are 250).
 pub const MENU_WIDTH: f32 = 250.0;
 
+/// Maximum vertical height of an in-window dropdown menu so tall menus (such
+/// as the 26-item `File` menu) fit cleanly inside `1000×720` and `760×560`
+/// windows with a vertical scrollbar instead of clipping bottom items off-screen.
+pub fn dropdown_max_height(ctx: &egui::Context) -> f32 {
+    (ctx.content_rect().height() - 64.0).max(200.0)
+}
+
+/// Draw an in-window dropdown menu body inside a height-bounded vertical
+/// [`egui::ScrollArea`] so every entry stays reachable on compact screens.
+pub fn show_dropdown<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .max_height(dropdown_max_height(ui.ctx()))
+        .auto_shrink([true, true])
+        .show(ui, add_contents)
+        .inner
+}
+
 /// Draw `rows` as Solidcraft's menu rows: icon, label, the key in grey on
 /// the right, thin separators between groups, a disabled row dimmed.
 /// Returns the command of the row clicked.

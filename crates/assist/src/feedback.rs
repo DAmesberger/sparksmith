@@ -12,13 +12,20 @@
 
 use crate::reproducer::check_reproducer_upload_allowed;
 use serde_json::{Map, Value, json};
+use sparksmith_core::fields::{FieldOverride, FieldValue};
+use sparksmith_core::model::Project;
 use sparksmith_hub_contract::ai::AiPrivacyMode;
 use sparksmith_hub_contract::feedback::FeedbackEntryPoint;
 use sparksmith_hub_contract::limits::MAX_FEEDBACK_CHAT_LOG_BYTES;
+use std::collections::BTreeMap;
+use std::path::Path;
 
 const TRUNCATED_MARKER: &str = "[truncated]";
 const REDACTED_MARKER: &str = "[REDACTED]";
 const REDACTED_KEY_MARKER: &str = "[REDACTED_API_KEY]";
+const PATH_PLACEHOLDER: &str = "<PATH>";
+const REDACTED_PLACEHOLDER: &str = "<REDACTED>";
+const PROJECT_PLACEHOLDER: &str = "<PROJECT>";
 
 /// Lightweight signals extracted from an AI chat turn to guide opt-in
 /// attachment recommendations without leaking design data.
@@ -327,8 +334,9 @@ pub fn recommend_attachments(
     }
 }
 
-/// Deterministically scrub API keys, bearer tokens, GitHub tokens, and
-/// sensitive header/env values from free-form text.
+/// Deterministically scrub API keys, bearer tokens, GitHub tokens, URL
+/// credentials, email addresses, and sensitive header/env values from
+/// free-form text.
 pub fn scrub_secrets(input: &str) -> String {
     let mut text = input.to_owned();
     text = scrub_prefixed_tokens(&text, "sk-ant-", 8, REDACTED_KEY_MARKER);
@@ -342,7 +350,799 @@ pub fn scrub_secrets(input: &str) -> String {
     for key in ["x-api-key", "authorization", "sparksmith_token"] {
         text = scrub_named_secret(&text, key);
     }
+    text = scrub_url_credentials(&text);
+    text = scrub_emails(&text);
     text
+}
+
+/// Scrub embedded credentials in URLs like `https://user:pass@host/path`.
+fn scrub_url_credentials(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(rel) = input[i..].find("://") {
+            let scheme_end = i + rel;
+            let mut scheme_start = scheme_end;
+            while scheme_start > i
+                && (bytes[scheme_start - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[scheme_start - 1], b'+' | b'-' | b'.'))
+            {
+                scheme_start -= 1;
+            }
+            let auth_start = scheme_end + 3;
+            if scheme_start < scheme_end && auth_start < bytes.len() {
+                let mut end = auth_start;
+                while end < bytes.len()
+                    && !bytes[end].is_ascii_whitespace()
+                    && !matches!(
+                        bytes[end],
+                        b'"' | b'\'' | b'`' | b',' | b';' | b')' | b']' | b'}' | b'<' | b'>'
+                    )
+                {
+                    end += 1;
+                }
+                let authority_end = bytes[auth_start..end]
+                    .iter()
+                    .position(|&b| b == b'/' || b == b'?' || b == b'#')
+                    .map_or(end, |off| auth_start + off);
+                if let Some(at_rel) = bytes[auth_start..authority_end]
+                    .iter()
+                    .rposition(|&b| b == b'@')
+                {
+                    let at_idx = auth_start + at_rel;
+                    if at_idx > auth_start {
+                        out.push_str(&input[i..auth_start]);
+                        out.push_str(REDACTED_PLACEHOLDER);
+                        out.push_str(&input[at_idx..authority_end]);
+                        i = authority_end;
+                        continue;
+                    }
+                }
+            }
+            let next = auth_start.min(bytes.len());
+            out.push_str(&input[i..next]);
+            i = next;
+        } else {
+            out.push_str(&input[i..]);
+            break;
+        }
+    }
+    out
+}
+
+fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+/// Scrub email addresses (`local@domain.tld`) with `<REDACTED>`.
+fn scrub_emails(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied_until = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' && i > copied_until {
+            let mut start = i;
+            while start > copied_until && is_email_local_byte(bytes[start - 1]) {
+                start -= 1;
+            }
+            while start < i && matches!(bytes[start], b'.' | b'-' | b'+') {
+                start += 1;
+            }
+            let mut end = i + 1;
+            while end < bytes.len() && is_email_domain_byte(bytes[end]) {
+                end += 1;
+            }
+            while end > i + 1 && matches!(bytes[end - 1], b'.' | b'-') {
+                end -= 1;
+            }
+            let domain = &input[i + 1..end];
+            let has_valid_tld = domain.rsplit_once('.').is_some_and(|(host, tld)| {
+                !host.is_empty() && tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+            });
+            let left_ok = start == copied_until
+                || !matches!(bytes[start - 1], b'/' | b'\\' | b':')
+                    && !bytes[start - 1].is_ascii_alphanumeric();
+            if start < i && has_valid_tld && left_ok {
+                out.push_str(&input[copied_until..start]);
+                out.push_str(REDACTED_PLACEHOLDER);
+                copied_until = end;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&input[copied_until..]);
+    out
+}
+
+fn is_path_delim(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'"' | b'\'' | b'`' | b',' | b';' | b')' | b']' | b'}' | b'<' | b'>' | b'|'
+        )
+}
+
+fn trim_trailing_path_punct(slice: &str) -> usize {
+    let bytes = slice.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'.' | b':' | b'?' | b'!' | b'\\') {
+        end -= 1;
+    }
+    end
+}
+
+const UNIX_PATH_ROOTS: &[&str] = &[
+    "/home/",
+    "/users/",
+    "/results/",
+    "/tmp/",
+    "/var/",
+    "/root/",
+    "/opt/",
+    "/mnt/",
+    "/volumes/",
+    "/private/",
+    "/workspace/",
+    "/workspaces/",
+    "/srv/",
+    "/data/",
+    "/etc/",
+    "/run/",
+    "/media/",
+    "~/",
+];
+
+const CAD_FILE_EXTENSIONS: &[&str] = &[
+    ".sparksmith-asm.json",
+    ".sparksmith",
+    ".solidcraft",
+    ".kicad_pcb",
+    ".kicad_sch",
+    ".kicad_pro",
+    ".kicad_mod",
+    ".kicad_sym",
+    ".step",
+    ".stp",
+    ".glb",
+    ".gltf",
+    ".gbr",
+    ".drl",
+    ".sc",
+];
+
+/// Scrub absolute Unix/Windows paths, `file://` URIs, and relative CAD file
+/// paths with `<PATH>`.
+fn scrub_generic_paths(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let lbytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // 1. `file://...` URI
+        if lbytes[i..].starts_with(b"file://") {
+            let mut end = i + 7;
+            while end < bytes.len() && !is_path_delim(bytes[end]) {
+                end += 1;
+            }
+            let rel = trim_trailing_path_punct(&input[i..end]);
+            let end = i + rel.max(7);
+            out.push_str(PATH_PLACEHOLDER);
+            i = end;
+            continue;
+        }
+
+        let boundary_before = i == 0
+            || !bytes[i - 1].is_ascii_alphanumeric()
+                && !matches!(bytes[i - 1], b'_' | b'-' | b'/' | b'\\' | b'.');
+
+        // 2. Unix rooted paths (`/home/...`, `/Users/...`, `/results/...`, `/tmp/...`, `~/...`)
+        if boundary_before
+            && let Some(root) = UNIX_PATH_ROOTS
+                .iter()
+                .find(|r| lbytes[i..].starts_with(r.as_bytes()))
+        {
+            let mut end = i + root.len();
+            while end < bytes.len() && !is_path_delim(bytes[end]) {
+                end += 1;
+            }
+            let rel = trim_trailing_path_punct(&input[i..end]);
+            let end = i + rel.max(root.len());
+            out.push_str(PATH_PLACEHOLDER);
+            i = end;
+            continue;
+        }
+
+        // 3. Windows drive paths (`C:\Users\...`, `C:\\Users\\...`, `D:/work/...`)
+        if boundary_before
+            && i + 2 < bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+        {
+            let mut end = i + 3;
+            while end < bytes.len() && !is_path_delim(bytes[end]) {
+                end += 1;
+            }
+            let rel = trim_trailing_path_punct(&input[i..end]);
+            let end = i + rel.max(3);
+            out.push_str(PATH_PLACEHOLDER);
+            i = end;
+            continue;
+        }
+
+        // 4. Relative paths containing `/` or `\` ending in a CAD file extension.
+        if boundary_before && !is_path_delim(bytes[i]) {
+            let mut end = i;
+            let mut has_sep = false;
+            while end < bytes.len() && !is_path_delim(bytes[end]) {
+                if matches!(bytes[end], b'/' | b'\\') {
+                    has_sep = true;
+                }
+                end += 1;
+            }
+            if has_sep {
+                let rel = trim_trailing_path_punct(&input[i..end]);
+                let token_lower = &lower[i..i + rel];
+                if CAD_FILE_EXTENSIONS
+                    .iter()
+                    .any(|ext| token_lower.ends_with(ext))
+                {
+                    out.push_str(PATH_PLACEHOLDER);
+                    i += rel;
+                    continue;
+                }
+            }
+        }
+
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct DomainRedactionRule {
+    needle_lower: String,
+    placeholder: String,
+    allow_substring: bool,
+}
+
+const GENERIC_DIR_NAMES: &[&str] = &[
+    "home",
+    "users",
+    "user",
+    "root",
+    "tmp",
+    "var",
+    "opt",
+    "mnt",
+    "srv",
+    "etc",
+    "bin",
+    "usr",
+    "lib",
+    "run",
+    "dev",
+    "work",
+    "works",
+    "workspace",
+    "workspaces",
+    "results",
+    "result",
+    "output",
+    "outputs",
+    "desktop",
+    "documents",
+    "downloads",
+    "projects",
+    "project",
+    "boards",
+    "board",
+    "src",
+    "docs",
+    "test",
+    "tests",
+    "data",
+    "files",
+    "temp",
+    "cache",
+    "build",
+    "target",
+    "private",
+    "volumes",
+];
+
+const GENERIC_DOMAIN_WORDS: &[&str] = &[
+    "true",
+    "false",
+    "null",
+    "none",
+    "main",
+    "default",
+    "board",
+    "project",
+    "untitled",
+    "part",
+    "parts",
+    "component",
+    "components",
+    "package",
+    "footprint",
+    "symbol",
+    "model",
+    "resistor",
+    "capacitor",
+    "inductor",
+    "diode",
+    "connector",
+    "header",
+    "switch",
+    "button",
+    "wire",
+    "net",
+    "nets",
+    "pin",
+    "pins",
+    "pad",
+    "pads",
+    "via",
+    "vias",
+    "track",
+    "tracks",
+    "top",
+    "bottom",
+    "layer",
+    "layers",
+    "sheet",
+    "sheets",
+    "text",
+    "name",
+    "value",
+    "kind",
+    "type",
+    "line",
+    "state",
+    "input",
+    "reply",
+    "items",
+    "error",
+    "errors",
+    "warning",
+    "warnings",
+    "done",
+    "call",
+    "calls",
+    "summary",
+    "status",
+    "generic",
+    "standard",
+    "custom",
+];
+
+fn is_generic_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    GENERIC_DIR_NAMES.contains(&lower.as_str())
+}
+
+fn is_generic_domain_word(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    GENERIC_DOMAIN_WORDS.contains(&lower.as_str())
+}
+
+/// Deterministic, project-seeded privacy redactor for Bug Report `chat_log.json`.
+///
+/// Scrubs:
+/// - API keys, bearer tokens, GitHub tokens, URL credentials, and emails.
+/// - Filesystem paths (explicit open paths, linked design hints, Unix/Windows
+///   rooted paths, `file://` URIs, and relative CAD paths) -> `<PATH>`.
+/// - Project titles, board names/slugs, net names, component/part titles,
+///   manufacturers, MPNs, file stems, and Hub handles -> deterministic
+///   placeholders (`<PROJECT>`, `<BOARD_N>`, `<NET_N>`, `<MFR_N>`, `<MPN_N>`,
+///   `<PART_N>`, `<FILE_N>`, `<REDACTED>`).
+#[derive(Clone, Debug, Default)]
+pub struct ChatLogRedactor {
+    path_literals: Vec<String>,
+    rules: Vec<DomainRedactionRule>,
+    seen: BTreeMap<String, String>,
+    board_count: usize,
+    net_count: usize,
+    mfr_count: usize,
+    mpn_count: usize,
+    part_count: usize,
+    file_count: usize,
+}
+
+impl ChatLogRedactor {
+    /// Create an empty redactor (still scrubs secrets, credentials, emails,
+    /// and generic filesystem paths).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn register_token(
+        &mut self,
+        raw: &str,
+        min_len: usize,
+        allow_generic_word: bool,
+        allow_substring: bool,
+        make_placeholder: impl FnOnce(&mut Self) -> String,
+    ) {
+        let trimmed = raw.trim();
+        if trimmed.len() < min_len {
+            return;
+        }
+        if !allow_generic_word && is_generic_domain_word(trimmed) {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if self.seen.contains_key(&lower) {
+            return;
+        }
+        let placeholder = make_placeholder(self);
+        self.seen.insert(lower.clone(), placeholder.clone());
+        self.rules.push(DomainRedactionRule {
+            needle_lower: lower,
+            placeholder,
+            allow_substring,
+        });
+    }
+
+    /// Register an explicit filesystem path, its parent directories, its file
+    /// stem, and its distinctive immediate folder name.
+    pub fn add_path(&mut self, path: &Path) {
+        let raw = path.to_string_lossy();
+        self.add_path_str(&raw);
+    }
+
+    /// Register a filesystem path string (Unix or Windows separators).
+    pub fn add_path_str(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let normalized = trimmed.replace('\\', "/");
+        if normalized.contains('/') {
+            self.push_path_literal(trimmed);
+            if normalized != trimmed {
+                self.push_path_literal(&normalized);
+            }
+            // Add parent directories with at least 2 path segments (e.g. `/home/tester/work/SparkBench`).
+            let mut cur = normalized.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                let seg_count = parent.split('/').filter(|s| !s.is_empty()).count();
+                if seg_count < 2 {
+                    break;
+                }
+                self.push_path_literal(parent);
+                cur = parent;
+            }
+        }
+        let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        if let Some(&file_name) = segments.last() {
+            let stem = file_name.split_once('.').map_or(file_name, |(s, _)| s);
+            if file_name.contains('.') && file_name.len() >= 4 {
+                self.add_file_stem(file_name);
+            }
+            if stem.len() >= 3 {
+                self.add_file_stem(stem);
+            }
+        }
+        if segments.len() >= 2 {
+            let parent_name = segments[segments.len() - 2];
+            if parent_name.len() >= 4 && !is_generic_dir_name(parent_name) {
+                self.add_file_stem(parent_name);
+            }
+        }
+    }
+
+    fn push_path_literal(&mut self, literal: &str) {
+        let lower = literal.to_ascii_lowercase();
+        if lower.len() < 4 {
+            return;
+        }
+        if !self.path_literals.contains(&lower) {
+            self.path_literals.push(lower);
+        }
+    }
+
+    /// Register the active project title or name (`<PROJECT>`).
+    pub fn add_project_name(&mut self, name: &str) {
+        let trimmed = name.trim();
+        let allow_sub = trimmed.len() >= 6 && !is_generic_domain_word(trimmed);
+        self.register_token(trimmed, 3, false, allow_sub, |_| {
+            PROJECT_PLACEHOLDER.to_owned()
+        });
+    }
+
+    /// Register a board display name or slug (`<BOARD_N>`).
+    pub fn add_board_name(&mut self, name: &str) {
+        let trimmed = name.trim();
+        let allow_sub = trimmed.len() >= 6 && !is_generic_domain_word(trimmed);
+        self.register_token(trimmed, 3, false, allow_sub, |s| {
+            s.board_count += 1;
+            format!("<BOARD_{}>", s.board_count)
+        });
+    }
+
+    /// Register a net, label, bus, or harness name (`<NET_N>`).
+    pub fn add_net_name(&mut self, name: &str) {
+        let trimmed = name.trim();
+        let has_signal_punct = trimmed
+            .bytes()
+            .any(|b| matches!(b, b'_' | b'+' | b'-' | b'/') || b.is_ascii_digit());
+        let min_len = if has_signal_punct { 2 } else { 3 };
+        let allow_sub = trimmed.len() >= 6 && has_signal_punct;
+        self.register_token(trimmed, min_len, true, allow_sub, |s| {
+            s.net_count += 1;
+            format!("<NET_{}>", s.net_count)
+        });
+    }
+
+    /// Register a component manufacturer name (`<MFR_N>`).
+    pub fn add_manufacturer(&mut self, mfr: &str) {
+        let trimmed = mfr.trim();
+        let allow_sub = trimmed.len() >= 6 && !is_generic_domain_word(trimmed);
+        self.register_token(trimmed, 3, false, allow_sub, |s| {
+            s.mfr_count += 1;
+            format!("<MFR_{}>", s.mfr_count)
+        });
+    }
+
+    /// Register a manufacturer part number or distributor SKU (`<MPN_N>`).
+    pub fn add_mpn(&mut self, mpn: &str) {
+        let trimmed = mpn.trim();
+        let allow_sub = trimmed.len() >= 6;
+        self.register_token(trimmed, 3, false, allow_sub, |s| {
+            s.mpn_count += 1;
+            format!("<MPN_{}>", s.mpn_count)
+        });
+    }
+
+    /// Register a component, part, package, or footprint title (`<PART_N>`).
+    pub fn add_part_name(&mut self, name: &str) {
+        let trimmed = name.trim();
+        let allow_sub = trimmed.len() >= 8 && !is_generic_domain_word(trimmed);
+        self.register_token(trimmed, 3, false, allow_sub, |s| {
+            s.part_count += 1;
+            format!("<PART_{}>", s.part_count)
+        });
+    }
+
+    /// Register a file stem or filename (`<FILE_N>`).
+    pub fn add_file_stem(&mut self, stem: &str) {
+        let trimmed = stem.trim();
+        let allow_sub = trimmed.len() >= 6 && !is_generic_domain_word(trimmed);
+        self.register_token(trimmed, 3, false, allow_sub, |s| {
+            s.file_count += 1;
+            format!("<FILE_{}>", s.file_count)
+        });
+    }
+
+    /// Register an arbitrary sensitive token (author, company, Hub handle) -> `<REDACTED>`.
+    pub fn add_redacted(&mut self, token: &str) {
+        let trimmed = token.trim();
+        let allow_sub = trimmed.len() >= 6 && !is_generic_domain_word(trimmed);
+        self.register_token(trimmed, 3, false, allow_sub, |_| {
+            REDACTED_PLACEHOLDER.to_owned()
+        });
+    }
+
+    /// Harvest all sensitive domain identifiers from a [`Project`]: project
+    /// title/metadata, every net/label/bus/harness name, every component & part
+    /// name, every manufacturer & MPN/SKU, text field overrides, and linked
+    /// mechanical design paths/labels.
+    pub fn add_project(&mut self, project: &Project) {
+        self.add_project_name(&project.name);
+        self.add_project_name(&project.properties.title);
+        self.add_redacted(&project.properties.author);
+        self.add_redacted(&project.properties.company);
+        for val in project.properties.custom.values() {
+            if val.trim().len() >= 4 {
+                self.add_redacted(val);
+            }
+        }
+        for net in project.nets.iter() {
+            self.add_net_name(&net.name);
+        }
+        for label in project.labels.iter() {
+            self.add_net_name(&label.name);
+        }
+        for bus in project.buses.iter() {
+            if let Some(label) = bus.label.as_deref() {
+                self.add_net_name(label);
+            }
+        }
+        for harness in project.harnesses.iter() {
+            self.add_net_name(&harness.name);
+        }
+        for part in project.library.parts.iter() {
+            self.add_manufacturer(&part.definition.manufacturer);
+            self.add_mpn(&part.definition.mpn);
+            self.add_part_name(&part.meta.name);
+            for offer in &part.definition.offers {
+                self.add_mpn(&offer.sku);
+            }
+        }
+        for comp in project.library.components.iter() {
+            self.add_part_name(&comp.meta.name);
+        }
+        for pkg in project.library.packages.iter() {
+            if pkg.meta.name.trim().len() >= 4 {
+                self.add_part_name(&pkg.meta.name);
+            }
+        }
+        for fp in project.library.footprints.iter() {
+            if fp.meta.name.trim().len() >= 4 {
+                self.add_part_name(&fp.meta.name);
+            }
+        }
+        for inst in project.instances.iter() {
+            for ov in inst.properties.values() {
+                if let FieldOverride::Assigned(FieldValue::Text(text)) = ov {
+                    let t = text.trim();
+                    if t.contains('/') || t.contains('\\') {
+                        self.add_path_str(t);
+                    } else if t.len() >= 4 {
+                        self.add_part_name(t);
+                    }
+                }
+            }
+        }
+        for link in project.assembly_links.iter() {
+            self.add_path_str(&link.assembly_hint);
+            self.add_path_str(&link.design_hint);
+            self.add_part_name(&link.label);
+            self.add_part_name(&link.component);
+        }
+    }
+
+    /// Scrub a free-form string with secret, path, and deterministic project
+    /// domain-token redaction.
+    pub fn scrub_text(&self, input: &str) -> String {
+        let mut text = scrub_secrets(input);
+        text = self.scrub_path_literals(&text);
+        text = scrub_generic_paths(&text);
+        text = self.scrub_domain_rules(&text);
+        text
+    }
+
+    fn scrub_path_literals(&self, input: &str) -> String {
+        if self.path_literals.is_empty() {
+            return input.to_owned();
+        }
+        let mut sorted: Vec<&str> = self.path_literals.iter().map(String::as_str).collect();
+        sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        let mut text = input.to_owned();
+        for lit in sorted {
+            text = replace_case_insensitive_skip_placeholders(&text, lit, PATH_PLACEHOLDER, true);
+            // Also match Windows backslash variant of a Unix path literal if present.
+            if lit.contains('/') {
+                let win = lit.replace('/', "\\");
+                text =
+                    replace_case_insensitive_skip_placeholders(&text, &win, PATH_PLACEHOLDER, true);
+            }
+        }
+        text
+    }
+
+    fn scrub_domain_rules(&self, input: &str) -> String {
+        if self.rules.is_empty() {
+            return input.to_owned();
+        }
+        let mut sorted: Vec<&DomainRedactionRule> = self.rules.iter().collect();
+        sorted.sort_by(|a, b| {
+            b.needle_lower
+                .len()
+                .cmp(&a.needle_lower.len())
+                .then_with(|| a.needle_lower.cmp(&b.needle_lower))
+        });
+
+        let mut text = input.to_owned();
+        for rule in sorted {
+            text = replace_case_insensitive_skip_placeholders(
+                &text,
+                &rule.needle_lower,
+                &rule.placeholder,
+                rule.allow_substring,
+            );
+        }
+        text
+    }
+
+    /// Scrub every string and non-structural key in `log`, and bound the
+    /// serialized JSON to `<= MAX_FEEDBACK_CHAT_LOG_BYTES`.
+    pub fn redact_json(&self, log: &Value) -> String {
+        self.redact_json_with_limit(log, MAX_FEEDBACK_CHAT_LOG_BYTES)
+    }
+
+    /// Scrub `log` and bound serialized JSON to `<= max_bytes`.
+    pub fn redact_json_with_limit(&self, log: &Value, max_bytes: usize) -> String {
+        let mut scrubbed = scrub_json_value_with(log, self);
+        bound_scrubbed_json(&mut scrubbed, max_bytes)
+    }
+}
+
+/// Find the end byte index if `bytes[i..]` starts an already-emitted
+/// placeholder (`<PATH>`, `<NET_1>`, `[REDACTED]`, `[REDACTED_API_KEY]`,
+/// `[truncated]`) so later rules never corrupt earlier placeholders.
+fn placeholder_span_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes[i] == b'<' {
+        let mut j = i + 1;
+        if j < bytes.len() && bytes[j].is_ascii_uppercase() {
+            while j < bytes.len()
+                && (bytes[j].is_ascii_uppercase() || bytes[j].is_ascii_digit() || bytes[j] == b'_')
+            {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'>' {
+                return Some(j + 1);
+            }
+        }
+    } else if bytes[i] == b'[' {
+        for marker in [REDACTED_KEY_MARKER, REDACTED_MARKER, TRUNCATED_MARKER] {
+            if bytes[i..].starts_with(marker.as_bytes()) {
+                return Some(i + marker.len());
+            }
+        }
+    }
+    None
+}
+
+fn replace_case_insensitive_skip_placeholders(
+    input: &str,
+    needle_lower: &str,
+    replacement: &str,
+    allow_substring: bool,
+) -> String {
+    if needle_lower.is_empty() || input.len() < needle_lower.len() {
+        return input.to_owned();
+    }
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let lbytes = lower.as_bytes();
+    let nbytes = needle_lower.as_bytes();
+    let nlen = nbytes.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if let Some(end) = placeholder_span_end(bytes, i) {
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+        if i + nlen <= bytes.len() && &lbytes[i..i + nlen] == nbytes {
+            let left_ok = allow_substring || i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let right_ok = allow_substring
+                || i + nlen == bytes.len()
+                || !bytes[i + nlen].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                out.push_str(replacement);
+                i += nlen;
+                continue;
+            }
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn is_token_char(b: u8) -> bool {
@@ -493,17 +1293,80 @@ fn is_sensitive_json_key(key: &str) -> bool {
     )
 }
 
-fn scrub_json_value(value: &Value) -> Value {
+fn is_structural_chat_log_key(key: &str) -> bool {
+    matches!(
+        key,
+        "turn_id"
+            | "ai_run_id"
+            | "items"
+            | "turns"
+            | "messages"
+            | "events"
+            | "kind"
+            | "text"
+            | "context"
+            | "attachments"
+            | "snapshots"
+            | "line"
+            | "state"
+            | "input"
+            | "reply"
+            | "id"
+            | "label"
+            | "changes"
+            | "issues_new"
+            | "issues_resolved"
+            | "new_issues"
+            | "end"
+            | "title"
+            | "summary"
+            | "options"
+            | "open_nets"
+            | "drc_errors"
+            | "erc_errors"
+            | "portal_overflows"
+            | "return_path_breaks"
+            | "blocking_count"
+            | "fab_summary"
+            | "command"
+            | "why"
+            | "truncated"
+            | "note"
+            | "reasoning"
+            | "error"
+            | "name"
+            | "arguments"
+            | "output"
+            | "result"
+            | "headers"
+            | "role"
+            | "content"
+            | "tool_calls"
+            | "tool_name"
+    )
+}
+
+fn scrub_json_value_with(value: &Value, redactor: &ChatLogRedactor) -> Value {
     match value {
-        Value::String(s) => Value::String(scrub_secrets(s)),
-        Value::Array(items) => Value::Array(items.iter().map(scrub_json_value).collect()),
+        Value::String(s) => Value::String(redactor.scrub_text(s)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| scrub_json_value_with(item, redactor))
+                .collect(),
+        ),
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
                 if is_sensitive_json_key(k) {
                     out.insert(k.clone(), Value::String(REDACTED_MARKER.to_owned()));
                 } else {
-                    out.insert(k.clone(), scrub_json_value(v));
+                    let clean_key = if is_structural_chat_log_key(k) {
+                        k.clone()
+                    } else {
+                        redactor.scrub_text(k)
+                    };
+                    out.insert(clean_key, scrub_json_value_with(v, redactor));
                 }
             }
             Value::Object(out)
@@ -591,18 +1454,8 @@ fn drop_oldest_entries(value: &mut Value) -> bool {
     false
 }
 
-/// Scrub secrets and bound a serialized AI chat / tool log JSON value to
-/// `<= MAX_FEEDBACK_CHAT_LOG_BYTES` (512 KiB), cleanly truncating oversized
-/// tool outputs with `"[truncated]"` before falling back to dropping the
-/// oldest log items.
-pub fn redact_chat_log_json(log: &Value) -> String {
-    redact_chat_log_json_with_limit(log, MAX_FEEDBACK_CHAT_LOG_BYTES)
-}
-
-/// Internal testable entry point allowing a custom byte budget.
-pub fn redact_chat_log_json_with_limit(log: &Value, max_bytes: usize) -> String {
-    let mut scrubbed = scrub_json_value(log);
-    if let Ok(encoded) = serde_json::to_string(&scrubbed)
+fn bound_scrubbed_json(scrubbed: &mut Value, max_bytes: usize) -> String {
+    if let Ok(encoded) = serde_json::to_string(scrubbed)
         && encoded.len() <= max_bytes
     {
         return encoded;
@@ -610,8 +1463,8 @@ pub fn redact_chat_log_json_with_limit(log: &Value, max_bytes: usize) -> String 
 
     // Pass 1: progressively bound oversized tool outputs & text blobs.
     for cap in [8_192usize, 2_048, 512, 160] {
-        truncate_json_strings(&mut scrubbed, cap);
-        if let Ok(encoded) = serde_json::to_string(&scrubbed)
+        truncate_json_strings(scrubbed, cap);
+        if let Ok(encoded) = serde_json::to_string(scrubbed)
             && encoded.len() <= max_bytes
         {
             return encoded;
@@ -620,10 +1473,10 @@ pub fn redact_chat_log_json_with_limit(log: &Value, max_bytes: usize) -> String 
 
     // Pass 2: drop oldest entries from top-level or known log arrays.
     for _ in 0..32 {
-        if !drop_oldest_entries(&mut scrubbed) {
+        if !drop_oldest_entries(scrubbed) {
             break;
         }
-        if let Ok(encoded) = serde_json::to_string(&scrubbed)
+        if let Ok(encoded) = serde_json::to_string(scrubbed)
             && encoded.len() <= max_bytes
         {
             return encoded;
@@ -641,6 +1494,19 @@ pub fn redact_chat_log_json_with_limit(log: &Value, max_bytes: usize) -> String 
     } else {
         "{}".to_owned()
     }
+}
+
+/// Scrub secrets, credentials, emails, and filesystem paths and bound a
+/// serialized AI chat / tool log JSON value to `<= MAX_FEEDBACK_CHAT_LOG_BYTES`
+/// (512 KiB), cleanly truncating oversized tool outputs with `"[truncated]"`
+/// before falling back to dropping the oldest log items.
+pub fn redact_chat_log_json(log: &Value) -> String {
+    ChatLogRedactor::new().redact_json(log)
+}
+
+/// Internal testable entry point allowing a custom byte budget.
+pub fn redact_chat_log_json_with_limit(log: &Value, max_bytes: usize) -> String {
+    ChatLogRedactor::new().redact_json_with_limit(log, max_bytes)
 }
 
 #[cfg(test)]
@@ -826,5 +1692,152 @@ mod tests {
         assert!(chat_text_only.recommend_chat_log.is_some());
         assert!(chat_text_only.recommend_screenshot.is_none());
         assert!(chat_text_only.recommend_repro.is_none());
+    }
+
+    #[test]
+    fn chat_log_redactor_scrubs_paths_credentials_emails_and_project_tokens() {
+        use sparksmith_core::ContentHash;
+        use sparksmith_core::ids::{DefinitionId, Revision};
+        use sparksmith_core::library::{DefinitionMeta, PartDefinition, Published};
+        use sparksmith_core::model::assembly_link::{AssemblyLink, AssemblyLinkId};
+        use sparksmith_core::model::{Net, Project};
+
+        let mut project = Project {
+            name: "SparkBench".into(),
+            ..Default::default()
+        };
+        project.properties.title = "SparkBench 100W".into();
+        project.properties.author = "Alice Engineer".into();
+        project.properties.company = "Acme Hardware Labs".into();
+        project.nets.extend([
+            Net {
+                id: 1,
+                name: "VBUS_PD".into(),
+                terminals: Vec::new(),
+            },
+            Net {
+                id: 2,
+                name: "USB_DM".into(),
+                terminals: Vec::new(),
+            },
+            Net {
+                id: 3,
+                name: "QSPI".into(),
+                terminals: Vec::new(),
+            },
+            Net {
+                id: 4,
+                name: "OUT_LED_DRV".into(),
+                terminals: Vec::new(),
+            },
+            Net {
+                id: 5,
+                name: "CAN_BUS".into(),
+                terminals: Vec::new(),
+            },
+        ]);
+        project.library.parts.push(Published {
+            id: DefinitionId(10),
+            revision: Revision(1),
+            meta: DefinitionMeta {
+                name: "Yageo 10k 0603".into(),
+                ..Default::default()
+            },
+            definition: PartDefinition {
+                manufacturer: "Yageo".into(),
+                mpn: "RC0603FR-0710KL".into(),
+                ..Default::default()
+            },
+        });
+        project.assembly_links.push(AssemblyLink {
+            id: AssemblyLinkId(1),
+            label: "CNC Enclosure".into(),
+            assembly_hint: "/results/beta3/work/sparkbench-100w-enclosure-board-a.sc".into(),
+            design_hint: "/home/tester/work/SparkBench/board-a.sc".into(),
+            component: "BoardA_Chassis".into(),
+            file_sha256: ContentHash::default(),
+            board_revision: None,
+            references: Vec::new(),
+            bindings: Vec::new(),
+            consumers: Vec::new(),
+            board_sha256: None,
+            unexported: Vec::new(),
+            cycles: Vec::new(),
+            agreed: Vec::new(),
+            clearance: None,
+            next_ref: 1,
+        });
+
+        let mut redactor = ChatLogRedactor::new();
+        redactor.add_project(&project);
+        redactor.add_path(Path::new(
+            "/home/tester/work/SparkBench/sparkbench-main.sparksmith",
+        ));
+        redactor.add_board_name("mainboard");
+
+        let raw = json!({
+            "turn_id": 42,
+            "items": [
+                {
+                    "kind": "you",
+                    "text": "Route VBUS_PD, USB_DM, QSPI, OUT_LED_DRV and CAN_BUS on SparkBench (/home/tester/work/SparkBench/sparkbench-main.sparksmith) or C:\\Users\\alice\\SparkBench\\main.sparksmith",
+                    "context": "file=/results/beta3/work/sparkbench-100w-enclosure-board-a.sc contact=alice@acme-corp.io",
+                    "attachments": ["/home/tester/work/SparkBench/notes.pdf"]
+                },
+                {
+                    "kind": "reasoning",
+                    "text": "Checking Yageo RC0603FR-0710KL on VBUS_PD and QSPI in /results/beta3/work with https://alice:topsecret@hub.example.com/api"
+                },
+                {
+                    "kind": "call",
+                    "line": "query project.bom",
+                    "state": "done",
+                    "input": "{\"board\":\"mainboard\",\"net\":\"OUT_LED_DRV\"}",
+                    "reply": "{\"project\":\"SparkBench\",\"path\":\"/home/tester/work/SparkBench/sparkbench-main.sparksmith\",\"nets\":[\"VBUS_PD\",\"USB_DM\",\"QSPI\",\"OUT_LED_DRV\",\"CAN_BUS\"],\"bom\":[{\"manufacturer\":\"Yageo\",\"mpn\":\"RC0603FR-0710KL\"}]}"
+                },
+                {
+                    "kind": "reply",
+                    "text": "Updated SparkBench (sparkbench-main) for Alice Engineer at Acme Hardware Labs using Bearer secret_tok_999 and sk-ant-api03-ABCDEF1234567890."
+                }
+            ]
+        });
+
+        let redacted = redactor.redact_json(&raw);
+        let lower = redacted.to_ascii_lowercase();
+        for forbidden in [
+            "/home/",
+            "/results/",
+            "c:\\users\\",
+            "tester",
+            "sparkbench",
+            "vbus_pd",
+            "usb_dm",
+            "qspi",
+            "out_led_drv",
+            "can_bus",
+            "yageo",
+            "rc0603fr-0710kl",
+            "alice@acme-corp.io",
+            "topsecret",
+            "secret_tok_999",
+            "abcdef1234567890",
+            "alice engineer",
+            "acme hardware labs",
+            "mainboard",
+            "enclosure-board-a.sc",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "leaked forbidden token '{forbidden}' in redacted chat_log.json:\n{redacted}"
+            );
+        }
+        // Valid JSON with deterministic placeholders preserved.
+        let parsed: Value = serde_json::from_str(&redacted).unwrap_or_default();
+        assert_eq!(parsed["turn_id"], 42);
+        assert!(redacted.contains("<PATH>"), "{redacted}");
+        assert!(redacted.contains("<PROJECT>"), "{redacted}");
+        assert!(redacted.contains("<NET_1>"), "{redacted}");
+        assert!(redacted.contains("<MFR_1>"), "{redacted}");
+        assert!(redacted.contains("<MPN_1>"), "{redacted}");
     }
 }

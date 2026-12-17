@@ -31,7 +31,7 @@ use sparksmith_assist::hub_org::{
 use sparksmith_assist::hub_review::{
     AiPrivacyMode, CreateReviewRequest, DocSlug, HubReviewClient, NoteStatusFilter,
     ProjectAiPreferences, ProjectNote, ProjectReviewsReply, ResearchDoc, ResearchDocSummary,
-    WorkspaceSummary,
+    WorkspaceRole, WorkspaceSummary,
 };
 use sparksmith_assist::project_sync::{
     DownloadedRemix, InitialProjectSettings, LocalSyncRecord, OrgEscrowConfig, ProjectSyncClient,
@@ -1095,6 +1095,10 @@ pub(super) struct ProjectSyncWindow {
     review_state: ReviewWorkspaceState,
     /// Active background Phase B review worker receiver.
     review_job: Option<Receiver<ReviewJobDone>>,
+    /// Deduplication key for cold-start background `RefreshWorkspace` hydration
+    /// `(project_epoch, project_ref, board_slug, revision_sha)` so we fetch at
+    /// most once per synced board/revision without looping on network errors.
+    review_auto_hydrated_key: Option<(u64, String, String, SyncHash)>,
     /// Phase C org/program switcher, rolled-up BOM, and AI privacy mode state.
     program_state: ProgramHubState,
     /// Active background Phase C org/program/AI worker receiver.
@@ -1220,6 +1224,7 @@ impl ProjectSyncWindow {
             self.review_state.approved_count = 0;
             self.review_state.changes_requested_count = 0;
             self.review_job = None;
+            self.review_auto_hydrated_key = None;
         }
 
         if let Some(p) = &path
@@ -3324,7 +3329,44 @@ impl App {
         });
     }
 
-    fn sync_active_board_and_review_target(&mut self) {
+    fn is_canvas_review_signed_in(&self) -> bool {
+        #[cfg(test)]
+        if let Some(v) = self.project_sync.signed_in_override {
+            return v;
+        }
+        if self.signed_in_handle().is_some() {
+            return true;
+        }
+        self.sources
+            .online()
+            .is_some_and(|o| matches!(o.account(), AccountView::SignedIn(_)))
+    }
+
+    fn inferred_review_role(&self, signed_in: bool) -> WorkspaceRole {
+        if !signed_in {
+            return WorkspaceRole::Viewer;
+        }
+        if let Some(summary) = &self.project_sync.review_state.summary {
+            return summary.role;
+        }
+        if let (Some(rec), Some(handle)) = (&self.project_sync.record, self.signed_in_handle()) {
+            let trimmed = handle.trim().trim_start_matches('@');
+            if !trimmed.is_empty() && trimmed.eq_ignore_ascii_case(rec.project.publisher.as_str()) {
+                return WorkspaceRole::Owner;
+            }
+        }
+        WorkspaceRole::Reviewer
+    }
+
+    fn sync_active_board_and_review_target(&mut self, ctx: &egui::Context) {
+        let current_path = self.files.path().map(PathBuf::from);
+        if self.project_sync.for_path != current_path
+            && self.project_sync.job.is_none()
+            && (self.project_sync.for_path.is_some() || self.project_sync.record.is_none())
+        {
+            self.project_sync.reset_for(current_path);
+        }
+
         let active_board_raw = self.project_workspace.active_board_id().to_owned();
         let current_opening = self.engine.opening();
         let board_changed = !self.project_sync.last_observed_board_id.is_empty()
@@ -3346,6 +3388,7 @@ impl App {
             && self.project_sync.last_observed_opening != current_opening
             && coop_expected_opening != Some(current_opening);
 
+        let active_board = self.active_sync_board_slug().ok();
         if board_changed || opening_changed {
             self.project_sync.project_epoch = self.project_sync.project_epoch.saturating_add(1);
             self.project_sync.revisions.clear();
@@ -3355,6 +3398,8 @@ impl App {
             self.project_sync.review_state.reviews.clear();
             self.project_sync.review_state.approved_count = 0;
             self.project_sync.review_state.changes_requested_count = 0;
+            self.project_sync.review_auto_hydrated_key = None;
+            crate::spot_tool::on_board_switch(active_board.as_ref());
             self.leave_or_cancel_coop_for_board_switch(Some(if board_changed {
                 "Left Co-op Room after switching boards."
             } else {
@@ -3364,7 +3409,7 @@ impl App {
         self.project_sync.last_observed_board_id = active_board_raw;
         self.project_sync.last_observed_opening = current_opening;
 
-        let active_board = self.active_sync_board_slug().ok();
+        let signed_in = self.is_canvas_review_signed_in();
         let active_project = self.project_sync.record.as_ref().map(|r| r.project.clone());
         let active_rev = self
             .project_sync
@@ -3372,11 +3417,44 @@ impl App {
             .as_ref()
             .zip(active_board.as_ref())
             .and_then(|(rec, board)| rec.parent_for_board(board));
+        let role = self.inferred_review_role(signed_in);
+        self.project_sync.review_state.signed_in = signed_in;
         self.project_sync.review_state.active_project = active_project.clone();
         self.project_sync.review_state.active_board = active_board.clone();
         self.project_sync.review_state.active_revision_sha = active_rev;
-        if self.project_sync.review_state.signed_in {
-            review_pins_ui::set_active_review_target(active_project, active_board, active_rev);
+        review_pins_ui::sync_canvas_context(
+            signed_in,
+            role,
+            active_project.clone(),
+            active_board.clone(),
+            active_rev,
+        );
+
+        if signed_in
+            && let (Some(proj), Some(board), Some(rev)) = (active_project, active_board, active_rev)
+            && self.project_sync.review_state.summary.is_none()
+            && self.project_sync.review_job.is_none()
+        {
+            let key = (
+                self.project_sync.project_epoch,
+                format!("{}/{}", proj.publisher.as_str(), proj.project.as_str()),
+                board.as_str().to_owned(),
+                rev,
+            );
+            let test_offline = {
+                #[cfg(test)]
+                {
+                    self.project_sync.is_test_offline_override()
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            };
+            if !test_offline && self.project_sync.review_auto_hydrated_key.as_ref() != Some(&key) {
+                self.project_sync.review_auto_hydrated_key = Some(key);
+                self.dispatch_review_action(ctx, ReviewAction::RefreshWorkspace);
+            }
         }
     }
 
@@ -3396,7 +3474,7 @@ impl App {
     }
 
     fn poll_project_sync(&mut self, ctx: &egui::Context) {
-        self.sync_active_board_and_review_target();
+        self.sync_active_board_and_review_target(ctx);
         if let Some((_, rx)) = &self.project_sync.job
             && let Ok(done) = rx.try_recv()
         {
@@ -3440,6 +3518,8 @@ impl App {
                     self.project_sync.revisions = revisions;
                     self.project_sync.share_url = share_url;
                     self.project_sync.error = error;
+                    self.project_sync.review_auto_hydrated_key = None;
+                    self.sync_active_board_and_review_target(ctx);
                     self.enforce_e2ee_coop_disconnect();
                     if self.project_sync.coop.pending_resync_pull {
                         self.project_sync.coop.pending_resync_pull = false;
@@ -3508,6 +3588,8 @@ impl App {
                     if let Some(modal) = generated_recovery {
                         self.project_sync.show_recovery_modal(modal);
                     }
+                    self.project_sync.review_auto_hydrated_key = None;
+                    self.sync_active_board_and_review_target(ctx);
                     self.enforce_e2ee_coop_disconnect();
                 }
                 JobDone::MilestoneCreated {
@@ -7681,6 +7763,108 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("sensor_aux"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn review_pins_cold_start_hydrates_signed_in_without_opening_review_tab() -> Fallible {
+        review_pins_ui::clear_canvas_pins();
+        crate::spot_tool::reset_for_tests();
+        assert!(!review_pins_ui::is_canvas_signed_in());
+        assert!(!review_pins_ui::can_submit_team_notes());
+
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@leadee".into()));
+        let sha_main = SyncHash::parse(SAMPLE_SHA).ok_or("valid sample sha")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("leadee").ok_or("pub")?,
+            project: SyncEntryName::parse("envnode-2board").ok_or("proj")?,
+        };
+        let main_slug = SyncBoardSlug::main();
+        ax.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+            pref.clone(),
+            main_slug.clone(),
+            sha_main,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        ));
+        // Notice: `project_sync` modal and `Review` tab are NEVER opened!
+        assert!(!ax.app.project_sync.is_open());
+        ax.frame(vec![]);
+
+        assert!(
+            review_pins_ui::is_canvas_signed_in(),
+            "CANVAS_PINS.signed_in must hydrate automatically without opening Review tab"
+        );
+        assert!(
+            review_pins_ui::can_submit_team_notes(),
+            "signed-in synced user must be able to submit Shift+C Team Notes immediately"
+        );
+        assert_eq!(
+            review_pins_ui::active_review_target(),
+            (Some(pref.clone()), Some(main_slug.clone()), Some(sha_main))
+        );
+
+        let req = review_pins_ui::build_team_note_request(
+            Some(main_slug),
+            Some(sha_main),
+            sparksmith_assist::hub_review::NoteView::ThreeD,
+            None,
+            None,
+            None,
+            Some("U1".into()),
+            Some("pcb__main".into()),
+            Some([16.14, 31.12, 1.6]),
+            Some([0.0, 0.0, 1.0]),
+            "Cold-start 3D Team Note works immediately".into(),
+        )?;
+        let sub_id = review_pins_ui::enqueue_team_note(Some(pref), &req)?;
+        assert!(sub_id > 0);
+        let queued = review_pins_ui::drain_canvas_actions();
+        assert_eq!(queued.len(), 1);
+
+        // Unsubmitted Spot · 3D popover closes cleanly when switching to a sibling board.
+        let pick = sparksmith_assist::chat_snapshot::ThreeDSpatialPick {
+            node_key: "pcb__main".into(),
+            local_pos_mm: [16.14, 31.12, 1.6],
+            normal_dir: [0.0, 0.0, 1.0],
+        };
+        let hits = sparksmith_core::spatial::SpatialHits::empty(
+            sparksmith_core::spatial::SpatialView::ThreeD,
+            sparksmith_core::spatial::SpatialQuery::Point(
+                sparksmith_core::units::PointNm::from_mm_f64_rounded([16.14, 31.12])?,
+            ),
+        );
+        crate::spot_tool::open_with_3d_pick(pick, hits, egui::pos2(240.0, 200.0), None, None);
+        assert!(crate::spot_tool::has_popover());
+
+        let outgoing = ax.app.capture_board_view();
+        let (_, view) = ax.app.project_workspace.add_board(
+            "Display UI",
+            Some("display-ui"),
+            &mut ax.app.engine,
+            outgoing,
+        )?;
+        ax.app.restore_board_view(view);
+        ax.frame(vec![]);
+        assert!(
+            !crate::spot_tool::has_popover(),
+            "switching boards must close unsubmitted Spot · 3D popover cleanly"
+        );
+
+        // Signing out clears canvas review session immediately.
+        ax.app.project_sync.set_test_signed_in_handle(None);
+        ax.frame(vec![]);
+        assert!(!review_pins_ui::is_canvas_signed_in());
+        assert!(!review_pins_ui::can_submit_team_notes());
+
+        review_pins_ui::clear_canvas_pins();
+        crate::spot_tool::reset_for_tests();
         Ok(())
     }
 }
