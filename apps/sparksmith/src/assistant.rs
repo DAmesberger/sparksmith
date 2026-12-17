@@ -896,7 +896,11 @@ impl Assistant {
                 self.render_balance_drawer(ui, &mut actions);
                 ui.add_space(t.space_4);
             }
-            self.render_checkpoint_banner(ui, &mut actions);
+            self.render_checkpoint_banner(
+                ui,
+                !engine.project().placements.is_empty(),
+                &mut actions,
+            );
             self.slash_menu(ui, cards, &mut actions);
             self.mention_menu(ui);
             self.composer(ui, now, edit_rows, &mut actions);
@@ -1855,12 +1859,18 @@ impl Assistant {
         });
     }
 
-    fn render_checkpoint_banner(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    fn render_checkpoint_banner(
+        &self,
+        ui: &mut Ui,
+        has_placed_parts: bool,
+        actions: &mut Vec<Action>,
+    ) {
         let Some((step, summary)) = &self.conversation.active_checkpoint else {
             return;
         };
         let t = Tokens::get();
         let stage = checkpoint_stage_label(step);
+        let guidance = checkpoint_guidance_copy(step, has_placed_parts);
         chat_cards::card_with_variant(
             ui,
             CardVariant::Decision,
@@ -1868,12 +1878,16 @@ impl Assistant {
             "Guided",
             |ui| {
                 if !summary.is_empty() {
-                    chat_cards::line(ui, summary);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("checkpoint-brief", step))
+                        .max_height(180.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            markdown_with_style(ui, summary, t.font_small, t.text);
+                        });
+                    ui.add_space(t.space_4);
                 }
-                chat_cards::note(
-                    ui,
-                    "Inspect or drag parts on canvas, send a steering note below, or continue.",
-                );
+                chat_cards::note(ui, guidance);
                 let buttons = [
                     chat_cards::FooterButton::new("Switch to Full auto"),
                     chat_cards::FooterButton::primary("Continue →"),
@@ -2028,82 +2042,91 @@ impl Assistant {
         let mut index = 0usize;
         while index < items_len {
             ui.add_space(t.space_6);
-            // Render 1–3 consecutive tool calls directly as calm human-readable rows
-            // (`✓ Placed J1, U1 · 0.4 s`); collapse 4+ consecutive calls into one
-            // Activity Group disclosure so long runs stay scannable.
-            if matches!(self.conversation.items[index], Item::Call(_)) {
+            // Collapse every contiguous run of internal agent work (tool calls,
+            // reasoning, and intermediate narration followed by further calls or
+            // reasoning before a user-facing milestone) into one calm Work-Trace
+            // disclosure row.
+            if let Some(end) = work_trace_span_end(&self.conversation.items, index) {
                 let start = index;
-                while index < items_len && matches!(self.conversation.items[index], Item::Call(_)) {
-                    index += 1;
-                }
-                let run_len = index - start;
-                let rows: Vec<&CallRow> = self.conversation.items[start..index]
-                    .iter()
-                    .filter_map(|item| match item {
-                        Item::Call(row) => Some(row),
-                        _ => None,
-                    })
-                    .collect();
-                let summary = summarize_call_group(&rows);
+                index = end;
+                let tail_running = end == items_len && self.conversation.state == State::Running;
+                let turn_elapsed = tail_running
+                    .then(|| self.conversation.elapsed_seconds() as f32)
+                    .filter(|s| *s >= 0.05);
+                let summary = summarize_work_trace(
+                    &self.conversation.items[start..end],
+                    tail_running,
+                    turn_elapsed,
+                );
                 if summary.running {
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(120));
                 }
-                if run_len <= 3 {
-                    for offset in start..index {
-                        let row_open = self.expanded.contains(&offset);
-                        if let Item::Call(row) = &self.conversation.items[offset] {
-                            ui.push_id(("assistant-call-row", offset), |ui| {
-                                if render_call_row(ui, row, row_open) {
-                                    toggled = Some(offset);
-                                }
-                            });
-                        }
-                    }
+                let group_open = self.expanded_groups.contains(&start);
+                let step_state = if summary.running {
+                    Some(StepState::Running)
+                } else if summary.unresolved_error {
+                    Some(StepState::Check)
+                } else if summary.call_count > 0 {
+                    Some(StepState::Done)
                 } else {
-                    let group_open = self.expanded_groups.contains(&start);
-                    ui.push_id(("assistant-call-group", start), |ui| {
-                        let step_state = if summary.running {
-                            StepState::Running
-                        } else if summary.refused > 0 {
-                            StepState::Check
-                        } else {
-                            StepState::Done
-                        };
-                        if disclosure_step(
-                            ui,
-                            group_open,
-                            &summary.headline,
-                            &summary.status,
-                            Some(step_state),
-                        )
-                        .clicked()
-                        {
-                            toggled_group = Some(start);
-                        }
-                        if group_open {
-                            egui::Frame::NONE
-                                .inner_margin(egui::Margin {
-                                    left: t.space_12 as i8,
-                                    right: 0,
-                                    top: t.space_2 as i8,
-                                    bottom: t.space_2 as i8,
-                                })
-                                .show(ui, |ui| {
-                                    for offset in start..index {
-                                        let row_open = self.expanded.contains(&offset);
-                                        if let Item::Call(row) = &self.conversation.items[offset] {
+                    None
+                };
+                ui.push_id(("assistant-work-trace", start), |ui| {
+                    if disclosure_step(
+                        ui,
+                        group_open,
+                        &summary.headline,
+                        &summary.status,
+                        step_state,
+                    )
+                    .clicked()
+                    {
+                        toggled_group = Some(start);
+                    }
+                    if group_open {
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin {
+                                left: t.space_12 as i8,
+                                right: 0,
+                                top: t.space_2 as i8,
+                                bottom: t.space_2 as i8,
+                            })
+                            .show(ui, |ui| {
+                                for offset in start..end {
+                                    match &self.conversation.items[offset] {
+                                        Item::Reasoning(text) => {
+                                            ui.push_id(
+                                                ("assistant-trace-reasoning", offset),
+                                                |ui| {
+                                                    reasoning_prose(ui, text);
+                                                },
+                                            );
+                                            ui.add_space(t.space_4);
+                                        }
+                                        Item::Reply(text) => {
+                                            ui.push_id(
+                                                ("assistant-trace-narration", offset),
+                                                |ui| {
+                                                    reasoning_prose(ui, text);
+                                                },
+                                            );
+                                            ui.add_space(t.space_4);
+                                        }
+                                        Item::Call(row) => {
+                                            let row_open = self.expanded.contains(&offset);
                                             ui.push_id(("assistant-call-row", offset), |ui| {
                                                 if render_call_row(ui, row, row_open) {
                                                     toggled = Some(offset);
                                                 }
                                             });
                                         }
+                                        _ => {}
                                     }
-                                });
-                        }
-                    });
-                }
+                                }
+                            });
+                    }
+                });
                 continue;
             }
             let open = self.expanded.contains(&index);
@@ -2131,12 +2154,17 @@ impl Assistant {
                 } => you(ui, text, context, attachments, snapshots, actions),
                 Item::Reply(text) => markdown(ui, text),
                 Item::Reasoning(text) => {
-                    let first = text.lines().next().unwrap_or_default();
-                    if disclosure(ui, open, "Reasoning", first, None).clicked() {
+                    let preview = markdown::preview_line(text);
+                    let header = if preview.is_empty() {
+                        "Reasoning"
+                    } else {
+                        preview.as_str()
+                    };
+                    if disclosure(ui, open, header, "", None).clicked() {
                         toggled = Some(index);
                     }
                     if open {
-                        detail(ui, text);
+                        reasoning_prose(ui, text);
                     }
                 }
                 Item::Call(_) => {}
@@ -2476,7 +2504,7 @@ impl Assistant {
                         toggled = Some(index);
                     }
                     if open {
-                        detail(ui, record);
+                        reasoning_prose(ui, record);
                     }
                 }
             });
@@ -3215,6 +3243,7 @@ pub(crate) fn mode_pill(
 fn checkpoint_stage_label(step: &str) -> &'static str {
     match step {
         "requirements_and_parts" => "Requirements & Blocks",
+        "schematic_and_erc" => "Schematic & ERC",
         "floorplan_anchor_lock" | "anchor_lock" => "Mechanical Anchors & Floorplan",
         "placement_picker" => "Placement Picker",
         "autoroute_repair" | "route_report" => "Routing Review",
@@ -3222,123 +3251,250 @@ fn checkpoint_stage_label(step: &str) -> &'static str {
     }
 }
 
-/// Compact grouped summary for a consecutive run of [`Item::Call`] transcript rows.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CallGroupSummary {
-    pub headline: String,
-    pub status: String,
-    pub count: usize,
-    pub running: bool,
-    pub refused: usize,
-}
-
-/// Collapse a slice of consecutive tool-call rows into one clean Activity Group
-/// headline and status string (never walls of raw `describe ... done` spam).
-pub fn summarize_call_group(rows: &[&CallRow]) -> CallGroupSummary {
-    let count = rows.len();
-    let mut running = false;
-    let mut refused = 0usize;
-    let mut active_line = None;
-    for row in rows {
-        match row.state {
-            RowState::Writing | RowState::Running => {
-                running = true;
-                active_line = Some(row.line.as_str());
+/// Stage-accurate guidance note for Guided checkpoint banners. Never tells the
+/// engineer to drag parts on canvas during Stage 1 (`requirements_and_parts`)
+/// or whenever no parts are placed on the board yet.
+pub(crate) fn checkpoint_guidance_copy(step: &str, has_placed_parts: bool) -> &'static str {
+    match step {
+        "requirements_and_parts" => {
+            "Review requirements and selected parts, answer any open questions below, or continue to Schematic."
+        }
+        "schematic_and_erc" => {
+            "Review the schematic and ERC results, send a steering note below, or continue to Floorplan."
+        }
+        "floorplan_anchor_lock" | "anchor_lock" => {
+            if has_placed_parts {
+                "Inspect or drag parts on canvas, lock connectors or edges, send a steering note below, or continue."
+            } else {
+                "Review the proposed floorplan areas and anchors, send a steering note below, or continue to Placement."
             }
-            RowState::Refused => refused += 1,
-            RowState::Done | RowState::NotRun(_) => {}
+        }
+        "placement_picker" => {
+            if has_placed_parts {
+                "Inspect or drag placed parts on canvas, send a steering note below, or continue to Routing."
+            } else {
+                "Review placement options, send a steering note below, or continue."
+            }
+        }
+        "autoroute_repair" | "route_report" => {
+            if has_placed_parts {
+                "Inspect routed tracks on canvas, send a steering note below, or continue to Review & Fab."
+            } else {
+                "Review routing summary, send a steering note below, or continue."
+            }
+        }
+        _ => {
+            if has_placed_parts {
+                "Inspect the board on canvas, send a steering note below, or continue."
+            } else {
+                "Review this stage summary, send a steering note below, or continue."
+            }
         }
     }
-    let activity = infer_group_activity(rows, running);
-    let actions_word = if count == 1 { "action" } else { "actions" };
-    let headline = format!("{activity} · {count} {actions_word}");
+}
+
+/// True when a transcript item is a user-facing milestone boundary that ends an
+/// internal Work-Trace span.
+fn is_work_trace_milestone(item: &Item) -> bool {
+    !matches!(item, Item::Call(_) | Item::Reasoning(_) | Item::Reply(_))
+}
+
+/// True when `items[idx]` is an intermediate narration `Item::Reply` followed
+/// inside the same turn by another `Item::Call` or `Item::Reasoning` before any
+/// user-facing milestone (or end of transcript).
+fn is_intermediate_narration(items: &[Item], idx: usize) -> bool {
+    if !matches!(items.get(idx), Some(Item::Reply(_))) {
+        return false;
+    }
+    for next in &items[idx + 1..] {
+        if is_work_trace_milestone(next) {
+            return false;
+        }
+        if matches!(next, Item::Call(_) | Item::Reasoning(_)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// If `items[start]` starts an internal Work-Trace span (`Item::Call`,
+/// `Item::Reasoning`, or intermediate narration `Item::Reply`), returns the
+/// exclusive end index of the contiguous span.
+pub(crate) fn work_trace_span_end(items: &[Item], start: usize) -> Option<usize> {
+    let starts_trace = match items.get(start)? {
+        Item::Call(_) | Item::Reasoning(_) => true,
+        Item::Reply(_) => is_intermediate_narration(items, start),
+        _ => false,
+    };
+    if !starts_trace {
+        return None;
+    }
+    let mut end = start;
+    while end < items.len() {
+        match &items[end] {
+            Item::Call(_) | Item::Reasoning(_) => end += 1,
+            Item::Reply(_) if is_intermediate_narration(items, end) => end += 1,
+            _ => break,
+        }
+    }
+    Some(end)
+}
+
+/// Collapsed headline, right-hand status, and state for a unified Work-Trace
+/// span absorbing calls, reasoning, and intermediate narration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkTraceSummary {
+    pub headline: String,
+    pub status: String,
+    pub running: bool,
+    pub unresolved_error: bool,
+    pub call_count: usize,
+}
+
+fn clip_headline(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn ensure_ellipsis(text: &str) -> String {
+    let trimmed = text.trim_end();
+    if trimmed.ends_with('…') || trimmed.ends_with("...") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}…")
+    }
+}
+
+/// Summarize one contiguous Work-Trace span into a single calm, signal-rich
+/// disclosure row. Recovered internal refusals never trigger a warning state.
+pub fn summarize_work_trace(
+    span: &[Item],
+    tail_running: bool,
+    turn_elapsed_secs: Option<f32>,
+) -> WorkTraceSummary {
+    let mut calls: Vec<&CallRow> = Vec::new();
+    let mut reasonings: Vec<&str> = Vec::new();
+    for item in span {
+        match item {
+            Item::Call(row) => calls.push(row),
+            Item::Reasoning(text) => reasonings.push(text.as_str()),
+            _ => {}
+        }
+    }
+    let any_call_running = calls
+        .iter()
+        .any(|c| matches!(c.state, RowState::Writing | RowState::Running));
+    let running = any_call_running || (tail_running && !span.is_empty());
+    let has_refused = calls.iter().any(|c| matches!(c.state, RowState::Refused));
+    let has_succeeded = calls.iter().any(|c| matches!(c.state, RowState::Done));
+    let last_call_failed = calls
+        .last()
+        .is_some_and(|c| matches!(c.state, RowState::Refused));
+    let unresolved_error = !running && has_refused && (last_call_failed || !has_succeeded);
+
+    let mut total_secs = 0.0_f32;
+    let mut has_duration = false;
+    for c in &calls {
+        if let Some(secs) = c.elapsed_secs {
+            total_secs += secs.max(0.0);
+            has_duration = true;
+        } else if let Some(started) = c.started {
+            total_secs += started.elapsed().as_secs_f32().max(0.0);
+            has_duration = true;
+        }
+    }
+    if total_secs < 0.05
+        && running
+        && let Some(turn_secs) = turn_elapsed_secs
+    {
+        total_secs = turn_secs.max(0.0);
+        has_duration = total_secs >= 0.05;
+    }
+
+    let latest_reasoning_preview = || {
+        reasonings
+            .iter()
+            .rev()
+            .map(|text| markdown::preview_line(text))
+            .find(|line| !line.is_empty())
+    };
+
+    let headline = if running {
+        let active_substantive = calls.iter().rev().find(|c| {
+            matches!(c.state, RowState::Writing | RowState::Running)
+                && !labels::is_plumbing_only_call(&c.line)
+        });
+        if let Some(active) = active_substantive {
+            let label = labels::call_row_label(&active.line, &active.input, true).plain();
+            ensure_ellipsis(&clip_headline(&label, 60))
+        } else if let Some(preview) = latest_reasoning_preview() {
+            ensure_ellipsis(&clip_headline(&preview, 60))
+        } else if let Some(active) = calls
+            .iter()
+            .rev()
+            .find(|c| matches!(c.state, RowState::Writing | RowState::Running))
+        {
+            let label = labels::call_row_label(&active.line, &active.input, true).plain();
+            ensure_ellipsis(&clip_headline(&label, 60))
+        } else {
+            "Working…".to_owned()
+        }
+    } else {
+        let succeeded_lines: Vec<&str> = calls
+            .iter()
+            .filter(|c| c.state == RowState::Done)
+            .map(|c| c.line.as_str())
+            .collect();
+        if let Some(outcome) = labels::summarize_succeeded_outcomes(&succeeded_lines) {
+            outcome
+        } else if unresolved_error {
+            calls
+                .iter()
+                .rev()
+                .find(|c| matches!(c.state, RowState::Refused))
+                .map(|c| labels::call_row_label(&c.line, &c.input, false).plain())
+                .unwrap_or_else(|| "Action refused".to_owned())
+        } else if calls.is_empty() {
+            latest_reasoning_preview()
+                .map(|p| clip_headline(&p, 60))
+                .unwrap_or_else(|| "Reasoning".to_owned())
+        } else {
+            "Stopped".to_owned()
+        }
+    };
+
     let status = if running {
-        active_line
-            .map(|line| short_tool_label(&labels::call_row_label(line, "", true).plain()))
-            .unwrap_or_else(|| "working…".to_owned())
-    } else if refused > 0 {
-        format!("{refused} refused")
+        if total_secs >= 0.05 {
+            labels::format_duration(total_secs)
+        } else {
+            "working…".to_owned()
+        }
+    } else if unresolved_error {
+        if has_duration && total_secs >= 0.05 {
+            format!("refused · {}", labels::format_duration(total_secs))
+        } else {
+            "refused".to_owned()
+        }
+    } else if calls.is_empty() {
+        String::new()
+    } else if has_duration {
+        labels::format_duration(total_secs)
     } else {
         "done".to_owned()
     };
-    CallGroupSummary {
+
+    WorkTraceSummary {
         headline,
         status,
-        count,
         running,
-        refused,
-    }
-}
-
-fn short_tool_label(line: &str) -> String {
-    let trimmed = line.trim();
-    if trimmed.chars().count() <= 28 {
-        trimmed.to_owned()
-    } else {
-        let mut s: String = trimmed.chars().take(27).collect();
-        s.push('…');
-        s
-    }
-}
-
-fn infer_group_activity(rows: &[&CallRow], running: bool) -> &'static str {
-    let has = |needle: &str| rows.iter().any(|r| r.line.contains(needle));
-    if has("autoroute") || has("route_connect") || has("tune_pairs") || has("fanout") {
-        if running {
-            "Routing board"
-        } else {
-            "Board routed"
-        }
-    } else if has("sample_placements")
-        || has("plan.place")
-        || has("layout.place")
-        || has("layout.move")
-    {
-        if running {
-            "Placing components"
-        } else {
-            "Placement updated"
-        }
-    } else if has("plan.") || has("floorplan") {
-        if running {
-            "Planning floorplan"
-        } else {
-            "Floorplan planned"
-        }
-    } else if has("schematic.") {
-        if running {
-            "Updating schematic"
-        } else {
-            "Schematic updated"
-        }
-    } else if has("fabrication.") || has("fab.") || has("export.") {
-        if running {
-            "Preparing fabrication"
-        } else {
-            "Fabrication checked"
-        }
-    } else if has("project.issues") || has("route_report") {
-        if running {
-            "Running checks"
-        } else {
-            "Checks complete"
-        }
-    } else if has("render_snapshot") {
-        if running {
-            "Rendering board view"
-        } else {
-            "Board view captured"
-        }
-    } else if has("library.") || has("part.") {
-        if running {
-            "Searching parts"
-        } else {
-            "Parts checked"
-        }
-    } else if running {
-        "Inspecting design"
-    } else {
-        "Design inspected"
+        unresolved_error,
+        call_count: calls.len(),
     }
 }
 
@@ -3800,23 +3956,92 @@ fn render_call_row(ui: &mut Ui, row: &CallRow, open: bool) -> bool {
                 bottom: t.space_4 as i8,
             })
             .show(ui, |ui| {
-                let mut details_open = true;
+                kit::note(ui, &format!("Command: {}", row.line));
                 let details_id = ui.make_persistent_id(("call-details", row.request, row.call));
-                let _ = ui_kit::disclosure_header(ui, details_id, "Details", &mut details_open);
-                if details_open {
-                    kit::note(ui, &format!("Command: {}", row.line));
-                    if !row.input.is_empty() {
-                        kit::note(ui, "Input");
-                        detail(ui, &row.input);
-                    }
-                    if !row.reply.is_empty() {
-                        kit::note(ui, "Reply");
-                        detail(ui, &row.reply);
-                    }
+                let mut details_open = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(details_id))
+                    .unwrap_or(false);
+                if ui_kit::disclosure_header(ui, details_id, "Details", &mut details_open).changed()
+                {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(details_id, details_open));
+                }
+                if details_open && (!row.input.is_empty() || !row.reply.is_empty()) {
+                    ui.add_space(t.space_2);
+                    egui::Frame::NONE
+                        .fill(t.input_fill())
+                        .stroke(egui::Stroke::new(1.0, t.border))
+                        .corner_radius(t.radius_sm)
+                        .inner_margin(egui::Margin::same(t.space_8 as i8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .id_salt(("call-details-scroll", row.request, row.call))
+                                .max_height(240.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    if !row.input.is_empty() {
+                                        kit::note(ui, "Input");
+                                        let pretty = format_call_detail_payload(&row.input);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(pretty)
+                                                    .monospace()
+                                                    .size(t.font_small)
+                                                    .color(t.form_ink),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    }
+                                    if !row.reply.is_empty() {
+                                        if !row.input.is_empty() {
+                                            ui.add_space(t.space_6);
+                                        }
+                                        kit::note(ui, "Reply");
+                                        let pretty = format_call_detail_payload(&row.reply);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(pretty)
+                                                    .monospace()
+                                                    .size(t.font_small)
+                                                    .color(t.form_ink),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    }
+                                });
+                        });
                 }
             });
     }
     clicked
+}
+
+/// Bounded pretty-printer for tool-call `Input` / `Reply` JSON inside an
+/// expanded `Details` box so single-line replies read cleanly without stalling
+/// layout on oversized payloads.
+fn format_call_detail_payload(raw: &str) -> String {
+    const MAX_PRETTY_BYTES: usize = 16_384;
+    let trimmed = raw.trim();
+    if trimmed.len() <= MAX_PRETTY_BYTES
+        && (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Ok(mut pretty) = serde_json::to_string_pretty(&val)
+    {
+        if pretty.len() > MAX_PRETTY_BYTES {
+            let mut end = MAX_PRETTY_BYTES;
+            while !pretty.is_char_boundary(end) {
+                end -= 1;
+            }
+            pretty.truncate(end);
+            pretty.push('…');
+        }
+        return pretty;
+    }
+    raw.to_owned()
 }
 
 /// A one-line disclosure row backed by [`kit::disclosure`] and [`chat_cards::paint_step_mark`].
@@ -3969,20 +4194,51 @@ fn you(
 
 /// A reply in bounded Markdown.
 pub(crate) fn markdown(ui: &mut Ui, text: &str) {
+    let t = Tokens::get();
+    markdown_with_style(ui, text, t.font_body, t.text);
+}
+
+/// Subtle proportional Markdown for expanded `Item::Reasoning`, intermediate
+/// narration, and `Item::Condensed` records: quiet 2 px `t.border` left
+/// hairline, `t.font_small` body, zero dark monospace box.
+pub(crate) fn reasoning_prose(ui: &mut Ui, text: &str) {
+    let t = Tokens::get();
+    let inner = egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: t.space_10 as i8,
+            right: 0,
+            top: t.space_2 as i8,
+            bottom: t.space_2 as i8,
+        })
+        .show(ui, |ui| {
+            markdown_with_style(ui, text, t.font_small, t.form_dim);
+        });
+    let rect = inner.response.rect;
+    if rect.height() > 2.0 {
+        ui.painter().vline(
+            rect.left() + 1.0,
+            egui::Rangef::new(rect.top() + 2.0, rect.bottom() - 2.0),
+            egui::Stroke::new(2.0, t.border),
+        );
+    }
+}
+
+/// Bounded Markdown laid out with caller-selected body size and text ink.
+pub(crate) fn markdown_with_style(ui: &mut Ui, text: &str, body_size: f32, ink: egui::Color32) {
     use markdown::Block;
     let t = Tokens::get();
     let (blocks, cut) = markdown::parse(text);
     for block in blocks {
         match block {
             Block::Heading(level, spans) => {
-                let size = if level <= 2 {
+                let size = if level <= 2 && body_size >= t.font_body {
                     t.font_heading
                 } else {
-                    t.font_body
+                    body_size
                 };
-                rich(ui, &spans, size, true, 0.0, None);
+                rich(ui, &spans, size, true, 0.0, None, ink);
             }
-            Block::Paragraph(spans) => rich(ui, &spans, t.font_body, false, 0.0, None),
+            Block::Paragraph(spans) => rich(ui, &spans, body_size, false, 0.0, None, ink),
             Block::Item {
                 depth,
                 marker,
@@ -3990,13 +4246,34 @@ pub(crate) fn markdown(ui: &mut Ui, text: &str) {
             } => rich(
                 ui,
                 &spans,
-                t.font_body,
+                body_size,
                 false,
                 t.space_12 * f32::from(depth),
                 Some(&marker),
+                ink,
             ),
+            Block::Quote(spans) => {
+                let inner = egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: t.space_10 as i8,
+                        right: 0,
+                        top: t.space_2 as i8,
+                        bottom: t.space_2 as i8,
+                    })
+                    .show(ui, |ui| {
+                        rich(ui, &spans, body_size, false, 0.0, None, t.form_dim);
+                    });
+                let rect = inner.response.rect;
+                if rect.height() > 2.0 {
+                    ui.painter().vline(
+                        rect.left() + 1.0,
+                        egui::Rangef::new(rect.top() + 2.0, rect.bottom() - 2.0),
+                        egui::Stroke::new(2.0, t.border),
+                    );
+                }
+            }
             Block::Code(code) => detail(ui, &code),
-            Block::Table { headers, rows } => table(ui, &headers, &rows),
+            Block::Table { headers, rows } => table(ui, &headers, &rows, ink),
             Block::Rule => kit::rule(ui),
         }
     }
@@ -4006,7 +4283,12 @@ pub(crate) fn markdown(ui: &mut Ui, text: &str) {
 }
 
 /// A Markdown pipe table laid out in a compact grid inside the transcript.
-fn table(ui: &mut Ui, headers: &[Vec<markdown::Span>], rows: &[Vec<Vec<markdown::Span>>]) {
+fn table(
+    ui: &mut Ui,
+    headers: &[Vec<markdown::Span>],
+    rows: &[Vec<Vec<markdown::Span>>],
+    ink: egui::Color32,
+) {
     let t = Tokens::get();
     let cols = headers.len().max(1);
     let max_col = ((ui.available_width() - t.space_12 * (cols.saturating_sub(1) as f32))
@@ -4026,7 +4308,7 @@ fn table(ui: &mut Ui, headers: &[Vec<markdown::Span>], rows: &[Vec<Vec<markdown:
                     for cell in headers {
                         ui.scope(|ui| {
                             ui.set_max_width(max_col);
-                            rich(ui, cell, t.font_small, true, 0.0, None);
+                            rich(ui, cell, t.font_small, true, 0.0, None, ink);
                         });
                     }
                     ui.end_row();
@@ -4034,7 +4316,7 @@ fn table(ui: &mut Ui, headers: &[Vec<markdown::Span>], rows: &[Vec<Vec<markdown:
                         for cell in row {
                             ui.scope(|ui| {
                                 ui.set_max_width(max_col);
-                                rich(ui, cell, t.font_small, false, 0.0, None);
+                                rich(ui, cell, t.font_small, false, 0.0, None, ink);
                             });
                         }
                         ui.end_row();
@@ -4051,6 +4333,7 @@ fn rich(
     heading: bool,
     indent: f32,
     marker: Option<&str>,
+    ink: egui::Color32,
 ) {
     let t = Tokens::get();
     let mut job = egui::text::LayoutJob::default();
@@ -4069,7 +4352,7 @@ fn rich(
         } else {
             egui::FontId::proportional(size)
         };
-        let mut format = egui::TextFormat::simple(font, t.text);
+        let mut format = egui::TextFormat::simple(font, ink);
         format.italics = span.italic;
         if span.code {
             format.background = t.input_fill();
@@ -4560,42 +4843,6 @@ mod tests {
     }
 
     #[test]
-    fn call_group_summary_collapses_consecutive_calls_and_tracks_live_and_settled_states() {
-        let r1 = CallRow {
-            request: 1,
-            call: 0,
-            line: "describe plan.area_add".into(),
-            state: RowState::Done,
-            input: String::new(),
-            reply: String::new(),
-            started: None,
-            elapsed_secs: Some(0.2),
-        };
-        let r2 = CallRow {
-            request: 1,
-            call: 1,
-            line: "apply plan.area_add, plan.corridor_add".into(),
-            state: RowState::Running,
-            input: String::new(),
-            reply: String::new(),
-            started: None,
-            elapsed_secs: None,
-        };
-        let active = summarize_call_group(&[&r1, &r2]);
-        assert!(active.running);
-        assert_eq!(active.count, 2);
-        assert!(active.headline.contains("Planning floorplan"));
-        assert!(active.headline.contains("2 actions"));
-
-        let mut r2_done = r2;
-        r2_done.state = RowState::Done;
-        let settled = summarize_call_group(&[&r1, &r2_done]);
-        assert!(!settled.running);
-        assert_eq!(settled.status, "done");
-        assert!(settled.headline.contains("Floorplan planned"));
-    }
-
-    #[test]
     fn usage_breakdown_aggregates_by_category_and_computes_cache_hits() {
         use sparksmith_assist::model::account::AccountAi;
 
@@ -4742,5 +4989,301 @@ mod tests {
         assert!(!a.quick_ask.summarizing);
         assert!(a.quick_ask.entries.is_empty());
         assert_eq!(a.chat_view, ChatView::Design);
+    }
+
+    fn extract_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(list) => {
+                    for s in list {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn make_call(request: u32, call: u32, line: &str, state: RowState, secs: Option<f32>) -> Item {
+        Item::Call(CallRow {
+            request,
+            call,
+            line: line.to_owned(),
+            state,
+            input: String::new(),
+            reply: String::new(),
+            started: None,
+            elapsed_secs: secs,
+        })
+    }
+
+    #[test]
+    fn work_trace_collapses_interleaved_calls_reasoning_and_narration_without_recovered_retry_warning()
+     {
+        let items = vec![
+            Item::You {
+                text: "Build sensor board".into(),
+                context: String::new(),
+                attachments: Vec::new(),
+                snapshots: Vec::new(),
+            },
+            Item::Reasoning("**Gathering Initial Requirements**\nInspecting specs.".into()),
+            make_call(
+                1,
+                0,
+                "describe component.place",
+                RowState::Refused,
+                Some(0.2),
+            ),
+            make_call(
+                1,
+                1,
+                "apply component.place, component.place",
+                RowState::Done,
+                Some(1.8),
+            ),
+            Item::Reply("Now wiring the schematic nets:".into()),
+            make_call(
+                2,
+                0,
+                "apply schematic.connect_net_label, schematic.connect_net_label, schematic.connect_net_label",
+                RowState::Done,
+                Some(2.0),
+            ),
+            Item::Reply("Placed 2 parts and wired 3 nets.".into()),
+        ];
+
+        assert_eq!(work_trace_span_end(&items, 0), None);
+        // Absorbs Reasoning + Refused Call + Done Call + intermediate Reply + Done Call,
+        // stopping right before the final user-facing Item::Reply at index 6.
+        assert_eq!(work_trace_span_end(&items, 1), Some(6));
+        assert_eq!(work_trace_span_end(&items, 6), None);
+
+        let settled = summarize_work_trace(&items[1..6], false, None);
+        assert!(!settled.running);
+        assert!(
+            !settled.unresolved_error,
+            "recovered internal refusal must not raise a warning state"
+        );
+        assert_eq!(settled.headline, "Placed 2 parts · Wired 3 nets");
+        assert_eq!(settled.status, "4.0 s");
+
+        // Unresolved refusal (final call failed) DOES flag unresolved_error.
+        let failed_span = vec![
+            make_call(1, 0, "query project.inspect", RowState::Done, Some(0.2)),
+            make_call(1, 1, "act project.save", RowState::Refused, Some(0.3)),
+        ];
+        let failed = summarize_work_trace(&failed_span, false, None);
+        assert!(failed.unresolved_error);
+        assert!(failed.status.starts_with("refused"));
+
+        // Live running span prefers reasoning preview when only plumbing is running.
+        let live_plumbing = vec![
+            Item::Reasoning("**Gathering Initial Requirements**\nChecking fab rules.".into()),
+            make_call(1, 0, "describe component.place", RowState::Running, None),
+        ];
+        let live = summarize_work_trace(&live_plumbing, true, Some(1.5));
+        assert!(live.running);
+        assert_eq!(live.headline, "Gathering Initial Requirements…");
+        assert_eq!(live.status, "1.5 s");
+    }
+
+    #[test]
+    fn reasoning_renders_clean_markdown_without_literal_stars_in_collapsed_and_expanded_states() {
+        let ctx = egui::Context::default();
+        let text = "**Gathering Initial Requirements**\n- Check `USB_DP` impedance\n> Keep **GND** unbroken.";
+
+        let run_frame = |expanded: bool| -> Vec<String> {
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::Frame::NONE.show(ui, |ui| {
+                    let preview = markdown::preview_line(text);
+                    let _ = disclosure(ui, expanded, &preview, "", None);
+                    if expanded {
+                        reasoning_prose(ui, text);
+                    }
+                });
+            });
+            extract_texts(&out.shapes)
+        };
+
+        let collapsed_texts = run_frame(false);
+        assert!(
+            collapsed_texts
+                .iter()
+                .any(|t| t.contains("Gathering Initial Requirements")),
+            "collapsed header must show clean preview line: {collapsed_texts:?}"
+        );
+        assert!(
+            !collapsed_texts.iter().any(|t| t.contains("**")),
+            "collapsed header must never contain literal **: {collapsed_texts:?}"
+        );
+
+        let expanded_texts = run_frame(true);
+        assert!(
+            expanded_texts
+                .iter()
+                .any(|t| t.contains("USB_DP") || t.contains("impedance")),
+            "expanded reasoning prose must render Markdown items: {expanded_texts:?}"
+        );
+        assert!(
+            expanded_texts.iter().any(|t| t.contains("GND")),
+            "expanded reasoning prose must render blockquotes: {expanded_texts:?}"
+        );
+        assert!(
+            !expanded_texts.iter().any(|t| t.contains("**")),
+            "expanded reasoning prose must never contain literal **: {expanded_texts:?}"
+        );
+    }
+
+    #[test]
+    fn render_call_row_details_starts_collapsed_and_persists_toggle_across_frames() {
+        let ctx = egui::Context::default();
+        let row = CallRow {
+            request: 7,
+            call: 2,
+            line: "apply component.place".into(),
+            state: RowState::Done,
+            input: r#"{"designator":"U1"}"#.into(),
+            reply: r#"{"ok":true,"result":{"id":42}}"#.into(),
+            started: None,
+            elapsed_secs: Some(0.4),
+        };
+
+        let mut details_rect = egui::Rect::NOTHING;
+        let run_frame = |click: Option<egui::Pos2>, rect_out: &mut egui::Rect| -> Vec<String> {
+            let mut input = egui::RawInput::default();
+            if let Some(pos) = click {
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let out = ctx.run_ui(input, |ui| {
+                egui::Frame::NONE.show(ui, |ui| {
+                    ui.set_width(360.0);
+                    let _ = render_call_row(ui, &row, true);
+                });
+            });
+            for clipped in &out.shapes {
+                if let egui::Shape::Text(t) = &clipped.shape
+                    && t.galley.text() == "Details"
+                {
+                    *rect_out = egui::Rect::from_min_size(t.pos, t.galley.size());
+                }
+            }
+            extract_texts(&out.shapes)
+        };
+
+        // Frame 1: Details starts collapsed by default.
+        let frame1 = run_frame(None, &mut details_rect);
+        assert!(
+            frame1
+                .iter()
+                .any(|t| t.contains("Command: apply component.place"))
+        );
+        assert!(frame1.iter().any(|t| t == "Details"));
+        assert!(
+            !frame1.iter().any(|t| t == "Input" || t == "Reply"),
+            "Details must start collapsed by default: {frame1:?}"
+        );
+        assert!(
+            details_rect.width() > 0.0,
+            "Details header must have geometry"
+        );
+
+        // Frame 2: Click Details -> opens and shows pretty JSON Input & Reply.
+        let frame2 = run_frame(Some(details_rect.center()), &mut details_rect);
+        assert!(
+            frame2.iter().any(|t| t == "Input") && frame2.iter().any(|t| t == "Reply"),
+            "clicking Details must open Input/Reply: {frame2:?}"
+        );
+        assert!(
+            frame2.iter().any(|t| t.contains("\"designator\": \"U1\"")),
+            "expanded Details must pretty-print valid JSON: {frame2:?}"
+        );
+
+        // Frame 3 (no click): stays open across frames.
+        let frame3 = run_frame(None, &mut details_rect);
+        assert!(
+            frame3.iter().any(|t| t == "Input") && frame3.iter().any(|t| t == "Reply"),
+            "expanded Details must persist across frames: {frame3:?}"
+        );
+
+        // Frame 4: Click Details again -> collapses cleanly.
+        let frame4 = run_frame(Some(details_rect.center()), &mut details_rect);
+        assert!(
+            !frame4.iter().any(|t| t == "Input" || t == "Reply"),
+            "clicking Details again must collapse Input/Reply: {frame4:?}"
+        );
+
+        // Frame 5 (no click): stays collapsed across frames.
+        let frame5 = run_frame(None, &mut details_rect);
+        assert!(
+            !frame5.iter().any(|t| t == "Input" || t == "Reply"),
+            "collapsed Details must persist across frames: {frame5:?}"
+        );
+    }
+
+    #[test]
+    fn stage1_checkpoint_on_blank_canvas_shows_summary_and_open_questions_without_drag_parts_copy()
+    {
+        assert!(!checkpoint_guidance_copy("requirements_and_parts", false).contains("drag parts"));
+        assert!(!checkpoint_guidance_copy("requirements_and_parts", true).contains("drag parts"));
+        assert!(!checkpoint_guidance_copy("floorplan_anchor_lock", false).contains("drag parts"));
+        assert!(checkpoint_guidance_copy("floorplan_anchor_lock", true).contains("drag parts"));
+
+        let brief =
+            sparksmith_automation::workflow::control::checkpoint_brief(&serde_json::json!({
+                "summary": "4-layer 50x35mm ESP32-S3 board with 3.3V LDO and SHT40 sensor.",
+                "open_questions": [
+                    "Should USB-C sit on the left edge?",
+                    "Confirm 4x M3 hole inset."
+                ]
+            }));
+
+        let mut assistant = Assistant::default();
+        assistant.conversation.active_checkpoint = Some(("requirements_and_parts".into(), brief));
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::Frame::NONE.show(ui, |ui| {
+                ui.set_width(360.0);
+                let mut actions = Vec::new();
+                assistant.render_checkpoint_banner(ui, false, &mut actions);
+            });
+        });
+        let texts = extract_texts(&out.shapes);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("4-layer 50x35mm ESP32-S3 board")),
+            "checkpoint must display real stage summary: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Should USB-C sit on the left edge?")),
+            "checkpoint must display bulleted open questions: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains("drag parts on canvas")),
+            "Stage 1 checkpoint on blank canvas must NEVER say 'drag parts on canvas': {texts:?}"
+        );
     }
 }

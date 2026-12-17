@@ -999,3 +999,265 @@ fn gate_3d_esp32_wave1_floorplan_and_layout_visual_verification() -> Fallible {
 
     Ok(())
 }
+
+/// v0.3.1 Assistant Chat, Guided-Mode & Live-Balance UX Gates:
+/// - Stage 1 Guided checkpoint on blank canvas displays real summary and bulleted
+///   open questions and NEVER says `"drag parts on canvas"`.
+/// - Unified Work-Trace collapses interleaved Reasoning, recovered refused Call,
+///   succeeded Calls, and intermediate narration into 1 calm row without literal
+///   `**` or scary recovered-retry warnings, keeping the final reply top-level.
+/// - `refresh_ai_balance_throttled` fires on `WorkflowEvent::StepDone`,
+///   `FromRun::CheckpointWaiting`, `QuickAsk` completion, and throttled mid-run
+///   `Event::Usage`.
+#[test]
+fn v031_chat_guided_checkpoint_work_trace_and_live_balance_refresh() -> Fallible {
+    use crate::assistant::worker::{FromQuickAsk, QuickAskJob};
+    use crate::assistant::{CallRow, RowState};
+    use sparksmith_assist::Event;
+    use sparksmith_assist::chat::Meter;
+    use sparksmith_assist::workflow::event::WorkflowEvent;
+    use sparksmith_automation::workflow::control::{Gauge, checkpoint_brief};
+
+    let sample_meter = || Meter {
+        requests: Gauge {
+            used: 1,
+            limit: None,
+        },
+        output_tokens: Gauge {
+            used: 200,
+            limit: None,
+        },
+        tokens: Gauge {
+            used: 1_200,
+            limit: None,
+        },
+        minutes: Gauge {
+            used: 0,
+            limit: None,
+        },
+        usage_estimated: false,
+        reported: Usage::default(),
+    };
+
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    ax.window = VIEWPORT_1280X800;
+    ax.key_with(egui::Key::A, shift_command());
+    ax.settle();
+
+    // Clear placements to simulate a blank Stage 1 canvas.
+    let mut blank = ax.app.engine.to_file();
+    blank.project.placements.clear();
+    ax.app.engine.replace_document(blank)?;
+
+    // ---- 1. Stage 1 Checkpoint on blank canvas ----
+    let stage1_brief = checkpoint_brief(&json!({
+        "summary": "4-layer 50x35mm ESP32-S3 sensor board with 3.3V LDO and Qwiic.",
+        "selected_parts": ["U1 ESP32-S3", "U2 AP2112K-3.3"],
+        "open_questions": [
+            "Place USB-C on left or bottom edge?",
+            "Include onboard BOOT/EN tactile buttons?"
+        ]
+    }));
+    ax.app.assistant.conversation.state = State::Waiting;
+    ax.app.assistant.conversation.active_checkpoint =
+        Some(("requirements_and_parts".into(), stage1_brief));
+    ax.settle();
+
+    assert!(
+        ax.texts
+            .iter()
+            .any(|t| t.contains("4-layer 50x35mm ESP32-S3 sensor board")),
+        "Stage 1 checkpoint must display real summary: {:?}",
+        ax.texts
+    );
+    assert!(
+        ax.texts
+            .iter()
+            .any(|t| t.contains("Place USB-C on left or bottom edge?")),
+        "Stage 1 checkpoint must display actual open questions: {:?}",
+        ax.texts
+    );
+    assert!(
+        !ax.texts
+            .iter()
+            .any(|t| t.to_ascii_lowercase().contains("drag parts on canvas")),
+        "Stage 1 checkpoint on blank canvas must NEVER say 'drag parts on canvas': {:?}",
+        ax.texts
+    );
+    ax.app.assistant.conversation.active_checkpoint = None;
+    ax.app.assistant.conversation.state = State::Idle;
+
+    // ---- 2. Unified Work-Trace collapses interleaved work without warning ----
+    ax.app.assistant.conversation.items = vec![
+        Item::You {
+            text: "Place parts and wire nets".into(),
+            context: String::new(),
+            attachments: Vec::new(),
+            snapshots: Vec::new(),
+        },
+        Item::Reasoning("**Planning Schematic Capture**\nValidating symbols first.".into()),
+        Item::Call(CallRow {
+            request: 1,
+            call: 0,
+            line: "describe component.place".into(),
+            state: RowState::Refused,
+            input: String::new(),
+            reply: r#"{"ok":false}"#.into(),
+            started: None,
+            elapsed_secs: Some(0.1),
+        }),
+        Item::Call(CallRow {
+            request: 1,
+            call: 1,
+            line: "apply component.place, component.place".into(),
+            state: RowState::Done,
+            input: String::new(),
+            reply: r#"{"ok":true}"#.into(),
+            started: None,
+            elapsed_secs: Some(1.4),
+        }),
+        Item::Reply("Now connecting power and I2C nets:".into()),
+        Item::Call(CallRow {
+            request: 2,
+            call: 0,
+            line: "apply schematic.connect_net_label, schematic.connect_net_label".into(),
+            state: RowState::Done,
+            input: String::new(),
+            reply: r#"{"ok":true}"#.into(),
+            started: None,
+            elapsed_secs: Some(1.5),
+        }),
+        Item::Reply("All schematic symbols are placed and wired cleanly.".into()),
+    ];
+    ax.settle();
+
+    assert!(
+        ax.texts
+            .iter()
+            .any(|t| t.contains("Placed 2 parts · Wired 2 nets")),
+        "Work-Trace must synthesize engineering outcomes into 1 row: {:?}",
+        ax.texts
+    );
+    assert!(
+        ax.texts
+            .iter()
+            .any(|t| t.contains("All schematic symbols are placed and wired cleanly.")),
+        "Final reply must remain visible top-level: {:?}",
+        ax.texts
+    );
+    assert!(
+        !ax.texts.iter().any(|t| t.contains("**")),
+        "Transcript must never paint literal ** markdown tokens: {:?}",
+        ax.texts
+    );
+    assert!(
+        !ax.texts
+            .iter()
+            .any(|t| t.to_ascii_lowercase().contains("refused")),
+        "Recovered internal refusal must not show refused badge in collapsed row: {:?}",
+        ax.texts
+    );
+
+    // ---- 3. Live Top-Bar AI Balance Refresh triggers ----
+    ax.app
+        .project_sync
+        .set_test_signed_in_handle(Some("@alice".into()));
+    ax.settle();
+    // Wait for initial sign-in auto-fetch thread to settle.
+    ax.until("initial balance fetch settles", |ax| {
+        ax.app.ai_balance_rx.is_none()
+    })?;
+
+    let (run_tx, run_rx) = mpsc::channel::<FromRun>();
+    let (ans_tx, _ans_rx) = mpsc::channel::<(String, ControlAnswer)>();
+    let (control, _worker_ctl) = sparksmith_assist::chat::loop_control();
+    ax.app.assistant.run = Some(RunJob {
+        rx: run_rx,
+        answers: ans_tx,
+        cancel: Arc::new(AtomicBool::new(false)),
+        control,
+        guided: Arc::new(AtomicBool::new(true)),
+        run: Some("balance-refresh-run".into()),
+        result_step: "summary".into(),
+        waited: None,
+        started_opening: ax.app.engine.opening(),
+        started_undo_len: 0,
+    });
+    ax.app.assistant.conversation.state = State::Running;
+
+    // 3a. StepDone triggers immediate refresh.
+    let before_step = ax.app.last_ai_balance_refresh;
+    run_tx.send(FromRun::Workflow(WorkflowEvent::StepDone {
+        run: "balance-refresh-run".into(),
+        step: "requirements_and_parts".into(),
+        summary: "Stage 1 done".into(),
+    }))?;
+    ax.frame(Vec::new());
+    assert!(
+        ax.app.last_ai_balance_refresh != before_step,
+        "WorkflowEvent::StepDone must trigger AI balance refresh"
+    );
+    ax.until("StepDone balance refresh settles", |ax| {
+        ax.app.ai_balance_rx.is_none()
+    })?;
+
+    // 3b. CheckpointWaiting triggers immediate refresh.
+    let before_cp = ax.app.last_ai_balance_refresh;
+    run_tx.send(FromRun::CheckpointWaiting {
+        step: "requirements_and_parts".into(),
+        summary: "Review Stage 1.".into(),
+    })?;
+    ax.frame(Vec::new());
+    assert!(
+        ax.app.last_ai_balance_refresh != before_cp,
+        "FromRun::CheckpointWaiting must trigger AI balance refresh"
+    );
+    ax.until("CheckpointWaiting balance refresh settles", |ax| {
+        ax.app.ai_balance_rx.is_none()
+    })?;
+
+    // 3c. Mid-run Event::Usage is throttled within 8 s, then fires once >= 8 s elapsed.
+    let before_usage_throttled = ax.app.last_ai_balance_refresh;
+    run_tx.send(FromRun::ModelEvent(Event::Usage(sample_meter())))?;
+    ax.frame(Vec::new());
+    assert_eq!(
+        ax.app.last_ai_balance_refresh, before_usage_throttled,
+        "mid-run Event::Usage within 8 s must be throttled"
+    );
+    ax.app.last_ai_balance_refresh = Instant::now().checked_sub(Duration::from_secs(10));
+    let before_usage_due = ax.app.last_ai_balance_refresh;
+    run_tx.send(FromRun::ModelEvent(Event::Usage(sample_meter())))?;
+    ax.frame(Vec::new());
+    assert!(
+        ax.app.last_ai_balance_refresh != before_usage_due,
+        "mid-run Event::Usage after >= 8 s must trigger AI balance refresh"
+    );
+    ax.until("Event::Usage balance refresh settles", |ax| {
+        ax.app.ai_balance_rx.is_none()
+    })?;
+
+    // 3d. Quick Ask completion triggers immediate refresh.
+    let (qa_tx, qa_rx) = mpsc::channel::<FromQuickAsk>();
+    ax.app.assistant.quick_ask_job = Some(QuickAskJob {
+        rx: qa_rx,
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+    let before_qa = ax.app.last_ai_balance_refresh;
+    qa_tx.send(FromQuickAsk::Done {
+        answer: "Use a 10uF X5R capacitor.".into(),
+        error: None,
+    })?;
+    ax.frame(Vec::new());
+    assert!(
+        ax.app.last_ai_balance_refresh != before_qa,
+        "Quick Ask completion must trigger AI balance refresh"
+    );
+    ax.until("QuickAsk balance refresh settles", |ax| {
+        ax.app.ai_balance_rx.is_none()
+    })?;
+
+    ax.app.assistant.run = None;
+    ax.app.assistant.conversation.active_checkpoint = None;
+    ax.app.assistant.conversation.state = State::Idle;
+    Ok(())
+}

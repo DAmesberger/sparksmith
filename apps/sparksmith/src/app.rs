@@ -185,6 +185,8 @@ pub struct App {
     >,
     /// Signed-in account handle for which `ai_balance` has already been auto-fetched.
     ai_balance_loaded_for: Option<String>,
+    /// Timestamp of the last spawned `GET /v1/account/ai` balance refresh (for throttling).
+    last_ai_balance_refresh: Option<std::time::Instant>,
     /// The system's fallback fonts (CJK and others) are installed.
     system_fonts: bool,
     /// The Issues card, canvas badge and pill, and their cached answers.
@@ -566,6 +568,7 @@ impl App {
             assistant: Default::default(),
             ai_balance_rx: None,
             ai_balance_loaded_for: None,
+            last_ai_balance_refresh: None,
             system_fonts: false,
             issues: crate::issues::Surface::with_reports(reports),
             dialog_was_open: false,
@@ -2495,6 +2498,7 @@ impl App {
             assistant: _,
             ai_balance_rx: _,
             ai_balance_loaded_for: _,
+            last_ai_balance_refresh: _,
             workflow_cards: _,
             workflow_pick: _,
             project_pick: _,
