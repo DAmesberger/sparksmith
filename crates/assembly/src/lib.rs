@@ -15,6 +15,7 @@ pub mod ffc;
 pub mod flex;
 pub mod harness;
 pub mod interconnect;
+pub mod interference;
 pub mod mates;
 pub mod mesh;
 pub mod model;
@@ -31,9 +32,14 @@ pub use compat::{
     keying_allows, match_contacts_by_geometry, seated_axial_offset_mm,
 };
 pub use erc::{
-    AssemblyCheckReport, AssemblyFinding, BoardNetMember, CrossBoardNet, CrossBoardNetGraph,
-    FindingSeverity, IntraBoardTieEdge, NetDomain, check_assembly, check_assembly_with_solver,
-    check_resolved_assembly, classify_net_name,
+    AssemblyCheckReport, AssemblyErcReport, AssemblyFinding, BoardNetMember, CrossBoardNet,
+    CrossBoardNetGraph, FindingSeverity, IntraBoardTieEdge, NetDomain, check_assembly,
+    check_assembly_with_mechanical_meshes, check_assembly_with_solver, check_resolved_assembly,
+    check_resolved_assembly_with_mechanical_meshes, classify_net_name,
+};
+pub use interference::{
+    FLUSH_TOL_MM, InterferenceHit, MechanicalSolidMesh, PreparedSolidMesh, shrink_aabb,
+    triangle_intersects_aabb,
 };
 pub use ffc::{FfcFoldTopology, FfcPinOrder, FlexInterconnectInput, ResolvedFfc};
 pub use flex::{

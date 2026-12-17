@@ -7,6 +7,7 @@ use crate::harness::ResolvedHarness;
 use crate::interconnect::{
     ConnectorPins, ResolvedInterconnect, connector_pins_silent, resolve_all_interconnects,
 };
+use crate::interference::{FLUSH_TOL_MM, MechanicalSolidMesh, PreparedSolidMesh};
 use crate::mates::{Aabb3, ResolvedAssembly};
 use crate::mesh::{AssemblyConductorRef, add3, scale3};
 use crate::model::{AssemblySpec, PortRef};
@@ -167,14 +168,18 @@ impl AssemblyCheckReport {
     }
 }
 
+/// Alias for [`AssemblyCheckReport`].
+pub type AssemblyErcReport = AssemblyCheckReport;
+
 /// Run full assembly verification using the pure-Rust [`AcyclicTreeSolver`].
 /// Production callers (Desktop, CLI, Automation) should pass
-/// `SolidCraftAssemblySolver` via [`check_assembly_with_solver`].
+/// `SolidCraftAssemblySolver` via [`check_assembly_with_solver`] or
+/// [`check_assembly_with_mechanical_meshes`].
 pub fn check_assembly(
     spec: &AssemblySpec,
     projects: &BTreeMap<String, &Project>,
 ) -> Result<AssemblyCheckReport, String> {
-    check_assembly_with_solver(spec, projects, &AcyclicTreeSolver)
+    check_assembly_with_mechanical_meshes(spec, projects, &AcyclicTreeSolver, &[])
 }
 
 /// Run full parametric mate solving via `solver`, flex/rigid-flex validation,
@@ -186,8 +191,21 @@ pub fn check_assembly_with_solver(
     projects: &BTreeMap<String, &Project>,
     solver: &dyn AssemblySolver,
 ) -> Result<AssemblyCheckReport, String> {
+    check_assembly_with_mechanical_meshes(spec, projects, solver, &[])
+}
+
+/// Run full parametric mate solving via `solver` and full ERC including real
+/// 3D solid-mesh enclosure interference (`assembly.enclosure_collision_3d`) and
+/// connector opening/keepout clearance (`assembly.enclosure_opening_blocked`)
+/// against `mechanical_meshes`.
+pub fn check_assembly_with_mechanical_meshes(
+    spec: &AssemblySpec,
+    projects: &BTreeMap<String, &Project>,
+    solver: &dyn AssemblySolver,
+    mechanical_meshes: &[MechanicalSolidMesh],
+) -> Result<AssemblyCheckReport, String> {
     let resolved = ResolvedAssembly::solve_with_solver(spec, projects, solver)?;
-    check_resolved_assembly(spec, &resolved, projects)
+    check_resolved_assembly_with_mechanical_meshes(spec, &resolved, projects, mechanical_meshes)
 }
 
 /// Run all ERC, continuity, and 3D collision checks against an already-solved
@@ -196,6 +214,17 @@ pub fn check_resolved_assembly(
     spec: &AssemblySpec,
     resolved: &ResolvedAssembly,
     projects: &BTreeMap<String, &Project>,
+) -> Result<AssemblyCheckReport, String> {
+    check_resolved_assembly_with_mechanical_meshes(spec, resolved, projects, &[])
+}
+
+/// Run all ERC, continuity, 3D collision, and solid-mesh enclosure interference
+/// / opening-clearance checks against an already-solved [`ResolvedAssembly`].
+pub fn check_resolved_assembly_with_mechanical_meshes(
+    spec: &AssemblySpec,
+    resolved: &ResolvedAssembly,
+    projects: &BTreeMap<String, &Project>,
+    mechanical_meshes: &[MechanicalSolidMesh],
 ) -> Result<AssemblyCheckReport, String> {
     let mut findings: Vec<AssemblyFinding> = Vec::new();
 
@@ -509,6 +538,7 @@ pub fn check_resolved_assembly(
         &resolved_interconnects,
         projects,
         min_clearance_mm,
+        mechanical_meshes,
         &mut findings,
     );
 
@@ -877,6 +907,7 @@ fn check_3d_collisions_and_clearance(
     resolved_interconnects: &[ResolvedInterconnect],
     projects: &BTreeMap<String, &Project>,
     min_clearance_mm: f64,
+    mechanical_meshes: &[MechanicalSolidMesh],
     findings: &mut Vec<AssemblyFinding>,
 ) {
     // Collect mated component pairs from both `AssemblySpec::mates` and `DirectMate` connections.
@@ -1241,6 +1272,252 @@ fn check_3d_collisions_and_clearance(
                     interconnect: None,
                     at_mm: Some(vol.aabb.center()),
                 });
+            }
+        }
+    }
+
+    // E & F. Real 3D Solid-Mesh Enclosure Interference & Opening-Clearance ERC:
+    //        Test actual triangulated SolidCraft mechanical bodies against every
+    //        board substrate, populated 3D component body, and connector opening/port
+    //        keepout envelope.
+    if !mechanical_meshes.is_empty() {
+        check_solid_mechanical_interference(spec, resolved, projects, &volumes, mechanical_meshes, findings);
+    }
+}
+
+fn check_solid_mechanical_interference(
+    spec: &AssemblySpec,
+    resolved: &ResolvedAssembly,
+    projects: &BTreeMap<String, &Project>,
+    volumes: &[BodyVolume],
+    mechanical_meshes: &[MechanicalSolidMesh],
+    findings: &mut Vec<AssemblyFinding>,
+) {
+    let prepared: Vec<PreparedSolidMesh> = mechanical_meshes
+        .iter()
+        .filter(|m| !m.triangles.is_empty())
+        .map(PreparedSolidMesh::build)
+        .filter(|p| p.triangle_count() > 0)
+        .collect();
+    if prepared.is_empty() {
+        return;
+    }
+
+    let mech_names: BTreeMap<&str, String> = spec
+        .linked_mechanicals
+        .iter()
+        .map(|lm| {
+            let label = match lm.name.as_deref().filter(|s| !s.is_empty()) {
+                Some(name) if name != lm.id => format!("{name} ({})", lm.id),
+                _ => lm.id.clone(),
+            };
+            (lm.id.as_str(), label)
+        })
+        .collect();
+
+    let format_body_label = |mesh: &PreparedSolidMesh| -> String {
+        let mech_label = mech_names
+            .get(mesh.mechanical_id.as_str())
+            .map(String::as_str)
+            .unwrap_or(mesh.mechanical_id.as_str());
+        if mesh.body_name.is_empty() || mesh.body_name == mech_label {
+            format!("'{mech_label}'")
+        } else {
+            format!("'{mech_label}' (body '{}')", mesh.body_name)
+        }
+    };
+
+    // E. Solid Enclosure vs. Board Substrate & 3D Component Bodies (`assembly.enclosure_collision_3d`).
+    for vol in volumes {
+        for mesh in &prepared {
+            if let Some(hit) = mesh.intersect_aabb(&vol.aabb, FLUSH_TOL_MM) {
+                let body_label = format_body_label(mesh);
+                let message = if hit.fully_contained {
+                    format!(
+                        "3D enclosure collision: {} is buried inside solid mechanical body {}",
+                        vol.label, body_label
+                    )
+                } else {
+                    format!(
+                        "3D enclosure collision: {} intersects solid mechanical body {} at ({:.2}, {:.2}, {:.2}) mm",
+                        vol.label, body_label, hit.at_mm[0], hit.at_mm[1], hit.at_mm[2]
+                    )
+                };
+                findings.push(AssemblyFinding {
+                    code: "assembly.enclosure_collision_3d".into(),
+                    severity: FindingSeverity::Error,
+                    message,
+                    hint: Some(
+                        "Adjust enclosure wall or cutout geometry, increase standoff clearance, or relocate the colliding component."
+                            .into(),
+                    ),
+                    boards: vec![vol.board_id.clone()],
+                    interconnect: None,
+                    at_mm: Some(hit.at_mm),
+                });
+            }
+        }
+    }
+
+    // Collect board ports explicitly mated directly to a linked mechanical body so
+    // intentional mechanical-to-port mates do not trigger `enclosure_opening_blocked`.
+    let mut mated_component_ports_to_mech: BTreeSet<(String, String, String, String)> =
+        BTreeSet::new();
+    let mut mated_board_holes_to_mech: BTreeSet<(String, u32, String)> = BTreeSet::new();
+    fn mech_id_of(port: &PortRef) -> Option<&str> {
+        match port {
+            PortRef::Mechanical { mechanical, .. } => Some(mechanical.as_str()),
+            PortRef::FaceFrame {
+                body,
+                mechanical: true,
+                ..
+            } => Some(body.as_str()),
+            _ => None,
+        }
+    }
+    let mut record_mech_mate = |board_port: &PortRef, mech_id: &str| match board_port {
+        PortRef::Component {
+            board,
+            designator,
+            port,
+        } => {
+            mated_component_ports_to_mech.insert((
+                board.clone(),
+                designator.to_ascii_uppercase(),
+                port.clone(),
+                mech_id.to_owned(),
+            ));
+        }
+        PortRef::BoardHole {
+            board, feature_id, ..
+        } => {
+            mated_board_holes_to_mech.insert((board.clone(), feature_id.0, mech_id.to_owned()));
+        }
+        _ => {}
+    };
+    for m in &spec.mates {
+        if m.suppressed {
+            continue;
+        }
+        if let Some(mid) = mech_id_of(&m.port_a) {
+            record_mech_mate(&m.port_b, mid);
+        }
+        if let Some(mid) = mech_id_of(&m.port_b) {
+            record_mech_mate(&m.port_a, mid);
+        }
+    }
+
+    // F. Solid Enclosure Blocking Connector Opening / Port Keepout (`assembly.enclosure_opening_blocked`).
+    for (bid, rb) in &resolved.boards {
+        let Some(project) = projects.get(bid).copied() else {
+            continue;
+        };
+        for placed in all_board_ports(project) {
+            let Some(keepout) = placed.keepout else {
+                continue;
+            };
+            let (port_ref, self_des, hole_feature_id) = match &placed.owner {
+                sparksmith_core::interface::package::PlacedPortOwner::Component {
+                    instance,
+                    designator,
+                } => {
+                    let populated = project
+                        .instance(*instance)
+                        .is_some_and(|inst| completeness::assembly(project, inst).populated());
+                    if !populated {
+                        continue;
+                    }
+                    (
+                        PortRef::component(bid.clone(), designator.clone(), placed.name.clone()),
+                        Some(designator.as_str()),
+                        None,
+                    )
+                }
+                sparksmith_core::interface::package::PlacedPortOwner::BoardHole {
+                    feature_id,
+                    face,
+                } => (
+                    PortRef::board_hole(bid.clone(), *feature_id, *face),
+                    None,
+                    Some(feature_id.0),
+                ),
+                sparksmith_core::interface::package::PlacedPortOwner::Mechanical { .. }
+                | sparksmith_core::interface::package::PlacedPortOwner::FaceFrame { .. } => {
+                    continue;
+                }
+            };
+
+            let hx = keepout.aperture_mm[0] * 0.5;
+            let hy = keepout.aperture_mm[1] * 0.5;
+            let z0 = 0.25;
+            let z1 = keepout.reach_mm;
+            if hx <= FLUSH_TOL_MM || hy <= FLUSH_TOL_MM || z1 <= z0 + 2.0 * FLUSH_TOL_MM {
+                continue;
+            }
+            let local_box = Aabb3 {
+                min: [-hx, -hy, z0],
+                max: [hx, hy, z1],
+            };
+
+            let (origin, x_ax, y_ax, z_ax) = match resolved.resolve_port(&port_ref, projects) {
+                Ok(rp) => (rp.origin_mm, rp.index_axis, rp.normal_axis, rp.mating_axis),
+                Err(_) => (
+                    rb.transform.apply(placed.origin_mm),
+                    rb.transform.apply_vector(placed.index_axis),
+                    rb.transform.apply_vector(placed.normal_axis),
+                    rb.transform.apply_vector(placed.mating_axis),
+                ),
+            };
+
+            let port_label = match self_des {
+                Some(d) => format!("{bid}:{d}:{}", placed.name),
+                None => format!("{bid}:{}", placed.name),
+            };
+
+            for mesh in &prepared {
+                let mated_to_this_mech = match (self_des, hole_feature_id) {
+                    (Some(d), _) => mated_component_ports_to_mech.contains(&(
+                        bid.clone(),
+                        d.to_ascii_uppercase(),
+                        placed.name.clone(),
+                        mesh.mechanical_id.clone(),
+                    )),
+                    (None, Some(fid)) => mated_board_holes_to_mech.contains(&(
+                        bid.clone(),
+                        fid,
+                        mesh.mechanical_id.clone(),
+                    )),
+                    (None, None) => false,
+                };
+                if mated_to_this_mech {
+                    continue;
+                }
+
+                if let Some(hit) = mesh.intersect_oriented_box(
+                    origin,
+                    x_ax,
+                    y_ax,
+                    z_ax,
+                    &local_box,
+                    FLUSH_TOL_MM,
+                ) {
+                    let body_label = format_body_label(mesh);
+                    findings.push(AssemblyFinding {
+                        code: "assembly.enclosure_opening_blocked".into(),
+                        severity: FindingSeverity::Error,
+                        message: format!(
+                            "Connector opening/keepout for '{port_label}' is blocked by solid mechanical body {} at ({:.2}, {:.2}, {:.2}) mm",
+                            body_label, hit.at_mm[0], hit.at_mm[1], hit.at_mm[2]
+                        ),
+                        hint: Some(
+                            "Add or align a cutout in the enclosure wall for this connector opening, or move the connector clear of the wall."
+                                .into(),
+                        ),
+                        boards: vec![bid.clone()],
+                        interconnect: None,
+                        at_mm: Some(hit.at_mm),
+                    });
+                }
             }
         }
     }

@@ -280,6 +280,16 @@ impl Native {
         Ok((native, reply))
     }
 
+    /// Open a `.sc` or `.solidcraft` design directly from raw bytes in memory
+    /// (WASM-compatible, zero filesystem I/O).
+    pub fn open_bytes(bytes: &[u8]) -> Result<Self> {
+        let doc = solidcraft_engine::io::read_design(bytes)
+            .map_err(|e| Error::Invalid(format!("solidcraft.read_design: {e}")))?;
+        crate::ensure_engine_commands();
+        let session = Session::opened_validating(doc, None, build_validation());
+        Ok(Self::with(session))
+    }
+
     /// Stop at the next command once `cancel` is set ([`Error::Cancelled`]).
     pub fn cancel_with(&mut self, cancel: Arc<AtomicBool>) {
         self.cancel = Some(cancel);

@@ -12,15 +12,17 @@
 
 use crate::Result;
 use crate::geom::Mesh;
-use crate::linked_design::BoardLink;
+use crate::linked_design::{BoardLink, LinkedDesign};
 use crate::native::Native;
 use solidcraft_engine::doc::joints::{occurrence_world, resolve_origin};
 use solidcraft_engine::doc::{Mat, mat_mul, naming};
 use solidcraft_engine::kernel::{FaceSurface, face_surface};
+use sparksmith_assembly::{AssemblySpec, LinkedMechanicalRef, MechanicalSolidMesh, ResolvedAssembly};
 use sparksmith_core::geometry::Transform3;
 use sparksmith_core::interface::package::{PlacedPort, PlacedPortOwner};
 use sparksmith_core::library::port::{Keying, PortGender, PortInterface};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Canonical [`PortInterface::Custom`] family tag for SolidCraft `NamedOrigin`
@@ -145,6 +147,29 @@ impl MechanicalBodyMesh {
     pub fn face_surface(&self, face_idx: usize) -> Option<MechanicalFaceSurface> {
         self.face_surfaces.get(face_idx).copied().flatten()
     }
+
+    /// Transform this evaluated mechanical body into a pure
+    /// [`MechanicalSolidMesh`] in assembly world coordinates (millimetres) by
+    /// applying `to_assembly * self.to_world` to every vertex.
+    pub fn to_assembly_solid_mesh(
+        &self,
+        mechanical_id: impl Into<String>,
+        to_assembly: &Transform3,
+    ) -> MechanicalSolidMesh {
+        let combined = to_assembly.then(&self.to_world);
+        let vertices_mm = self
+            .mesh
+            .positions
+            .iter()
+            .map(|p| combined.apply([p.x, p.y, p.z]))
+            .collect();
+        MechanicalSolidMesh {
+            mechanical_id: mechanical_id.into(),
+            body_name: self.body_name.clone(),
+            vertices_mm,
+            triangles: self.mesh.triangles.clone(),
+        }
+    }
 }
 
 /// All mechanical bodies and `NamedOrigin` ports extracted from one SolidCraft
@@ -153,6 +178,191 @@ impl MechanicalBodyMesh {
 pub struct LoadedMechanicalDesign {
     pub bodies: Vec<MechanicalBodyMesh>,
     pub named_origins: Vec<PlacedPort>,
+}
+
+impl LoadedMechanicalDesign {
+    /// Convert every non-empty body mesh in this design into a pure
+    /// [`MechanicalSolidMesh`] in assembly world coordinates (millimetres).
+    pub fn to_assembly_solid_meshes(
+        &self,
+        mechanical_id: &str,
+        to_assembly: &Transform3,
+    ) -> Vec<MechanicalSolidMesh> {
+        self.bodies
+            .iter()
+            .filter(|b| !b.mesh.triangles.is_empty())
+            .map(|b| b.to_assembly_solid_mesh(mechanical_id, to_assembly))
+            .collect()
+    }
+}
+
+/// Pre-loaded SolidCraft mechanical designs for all resolvable
+/// [`LinkedMechanicalRef`] entries in an [`AssemblySpec`].
+///
+/// Opens each `.sc` / `.solidcraft` design once so callers can feed both
+/// `NamedOrigin` ports into [`ResolvedAssembly::solve_with`] and transformed
+/// [`MechanicalSolidMesh`]es into
+/// [`sparksmith_assembly::check_resolved_assembly_with_mechanical_meshes`].
+#[derive(Clone, Debug, Default)]
+pub struct AssemblyMechanicals {
+    pub designs: BTreeMap<String, LoadedMechanicalDesign>,
+}
+
+fn is_solidcraft_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sc") || ext.eq_ignore_ascii_case("solidcraft"))
+}
+
+/// Resolve an in-container `.sc` / `.solidcraft` byte payload for `lm`, checking:
+/// 1. `mechanical_manifest` entry matching `lm.mechanical_id`,
+/// 2. canonical `mechanical/<mechanical_id>.sc` and `.solidcraft` paths,
+/// 3. `lm.design_path` directly or under `mechanical/`.
+pub fn find_container_mechanical_bytes<'a>(
+    lm: &LinkedMechanicalRef,
+    container_bytes: &'a BTreeMap<String, &'a [u8]>,
+    mechanical_manifest: &[(String, String)],
+) -> Option<&'a [u8]> {
+    if let Some(mid) = lm.mechanical_id.as_deref() {
+        if let Some((_, archive_path)) = mechanical_manifest.iter().find(|(id, _)| id == mid)
+            && is_solidcraft_path(Path::new(archive_path))
+            && let Some(&bytes) = container_bytes.get(archive_path.as_str())
+        {
+            return Some(bytes);
+        }
+        for ext in ["sc", "solidcraft"] {
+            let candidate = format!("mechanical/{mid}.{ext}");
+            if let Some(&bytes) = container_bytes.get(candidate.as_str()) {
+                return Some(bytes);
+            }
+        }
+    }
+    if let Some(raw) = lm
+        .design_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && is_solidcraft_path(Path::new(raw))
+    {
+        if let Some(&bytes) = container_bytes.get(raw) {
+            return Some(bytes);
+        }
+        let under_mech = format!("mechanical/{raw}");
+        if let Some(&bytes) = container_bytes.get(under_mech.as_str()) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn load_one_linked_mechanical(
+    lm: &LinkedMechanicalRef,
+    base_dir: Option<&Path>,
+    container_bytes: &BTreeMap<String, &[u8]>,
+    mechanical_manifest: &[(String, String)],
+) -> Option<LoadedMechanicalDesign> {
+    // 1. Prefer an external `.sc` / `.solidcraft` file on disk when `design_path` resolves.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(raw) = lm.design_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let p = Path::new(raw);
+        if is_solidcraft_path(p) {
+            let resolved_path: PathBuf = if p.is_absolute() {
+                p.to_path_buf()
+            } else if let Some(dir) = base_dir {
+                dir.join(p)
+            } else {
+                p.to_path_buf()
+            };
+            if resolved_path.is_file() {
+                if let Some(path_str) = resolved_path.to_str()
+                    && let Ok((design, _newer)) = LinkedDesign::open(path_str)
+                    && let Ok(loaded) = design.extract_mechanical_bodies(None)
+                {
+                    return Some(loaded);
+                }
+                if let Ok(bytes) = std::fs::read(&resolved_path)
+                    && let Ok(design) = LinkedDesign::open_bytes(&bytes)
+                    && let Ok(loaded) = design.extract_mechanical_bodies(None)
+                {
+                    return Some(loaded);
+                }
+            }
+        }
+    }
+
+    // 2. Fall back to in-container `mechanical/*.sc` bytes when available.
+    if let Some(bytes) = find_container_mechanical_bytes(lm, container_bytes, mechanical_manifest)
+        && let Ok(design) = LinkedDesign::open_bytes(bytes)
+        && let Ok(loaded) = design.extract_mechanical_bodies(None)
+    {
+        return Some(loaded);
+    }
+
+    None
+}
+
+impl AssemblyMechanicals {
+    /// Load every resolvable `.sc` / `.solidcraft` design referenced by
+    /// `spec.linked_mechanicals`, supporting both external disk paths (relative
+    /// to `base_dir`) and in-container `mechanical/` archive payloads.
+    ///
+    /// Missing, unreadable, or non-SolidCraft entries (such as `.step` / `.glb`)
+    /// are skipped cleanly without panicking.
+    pub fn load(
+        spec: &AssemblySpec,
+        base_dir: Option<&Path>,
+        container_bytes: &BTreeMap<String, &[u8]>,
+        mechanical_manifest: &[(String, String)],
+    ) -> Self {
+        let mut designs = BTreeMap::new();
+        for lm in &spec.linked_mechanicals {
+            if let Some(loaded) =
+                load_one_linked_mechanical(lm, base_dir, container_bytes, mechanical_manifest)
+            {
+                designs.insert(lm.id.clone(), loaded);
+            }
+        }
+        Self { designs }
+    }
+
+    /// Extract SolidCraft `NamedOrigin` ports keyed by `LinkedMechanicalRef::id`
+    /// for [`ResolvedAssembly::solve_with`].
+    pub fn named_origin_ports(&self) -> BTreeMap<String, Vec<PlacedPort>> {
+        self.designs
+            .iter()
+            .filter(|(_, d)| !d.named_origins.is_empty())
+            .map(|(id, d)| (id.clone(), d.named_origins.clone()))
+            .collect()
+    }
+
+    /// Transform every loaded mechanical body into a pure
+    /// [`MechanicalSolidMesh`] in assembly world millimetres using the solved
+    /// transforms from `resolved`.
+    pub fn solid_meshes(&self, resolved: &ResolvedAssembly) -> Vec<MechanicalSolidMesh> {
+        let mut out = Vec::new();
+        for (id, design) in &self.designs {
+            let to_assembly = resolved
+                .mechanicals
+                .get(id)
+                .map_or(Transform3::IDENTITY, |rm| rm.transform);
+            out.extend(design.to_assembly_solid_meshes(id, &to_assembly));
+        }
+        out
+    }
+}
+
+/// Convenience helper: load all linked SolidCraft mechanical `.sc`/`.solidcraft`
+/// bodies for `spec` and transform them into assembly world [`MechanicalSolidMesh`]es
+/// using `resolved`.
+pub fn load_assembly_mechanical_meshes(
+    spec: &AssemblySpec,
+    resolved: &ResolvedAssembly,
+    base_dir: Option<&Path>,
+    container_bytes: &BTreeMap<String, &[u8]>,
+    mechanical_manifest: &[(String, String)],
+) -> Vec<MechanicalSolidMesh> {
+    AssemblyMechanicals::load(spec, base_dir, container_bytes, mechanical_manifest)
+        .solid_meshes(resolved)
 }
 
 fn mat_to_transform3(m: &Mat) -> Transform3 {
@@ -429,6 +639,140 @@ mod tests {
                 .any(|o| o.name == "chassis.mount")
         );
         assert!(!loaded.named_origins.iter().any(|o| o.name == "board.frame"));
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_mechanicals_end_to_end_catches_real_sc_lid_collision_from_disk_and_bytes()
+    -> TestResult {
+        use sparksmith_assembly::{
+            BoardEntry, BoardSubstrate, TransformSpec, check_assembly_with_mechanical_meshes,
+        };
+        use sparksmith_core::Engine;
+        use sparksmith_core::units::{Angle, Nm, PointNm};
+
+        let dir = tempfile::tempdir()?;
+        let sc_path = dir.path().join("lid.sc");
+
+        // Build a real SolidCraft `.sc` lid slab at z = 0.5..3.0 mm (slicing directly through a 1.6 mm PCB!).
+        let mut sc = LinkedDesign::new("EnclosureLid")?;
+        sc.solid_box("TopLid", [0.0, 0.0, 0.5], [50.0, 40.0, 2.5])?;
+        let sc_str = sc_path.to_str().ok_or("non-utf8 tempdir path")?;
+        sc.save(crate::native::files::test_file(sc_str))?;
+        let sc_bytes = std::fs::read(&sc_path)?;
+
+        let mut proj = Engine::demo()?.project().clone();
+        proj.board_size = PointNm::from_mm_f64_rounded([40.0, 30.0])?;
+        let mut projects = BTreeMap::new();
+        projects.insert("main".to_owned(), &proj);
+
+        let make_spec = |mech: LinkedMechanicalRef| {
+            let mut spec = AssemblySpec::new(
+                "sc-collision-e2e",
+                vec![BoardEntry {
+                    id: "main".into(),
+                    title: None,
+                    prefix: None,
+                    board_id: None,
+                    project_path: Some("main.sparksmith".into()),
+                    grounded: true,
+                    initial_pose: TransformSpec::IDENTITY,
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                }],
+            );
+            spec.linked_mechanicals.push(mech);
+            spec
+        };
+
+        // 1. External `.sc` file path -> catches real collision with `TopLid`!
+        let disk_spec = make_spec(LinkedMechanicalRef::new("enclosure", "lid.sc"));
+        let resolved_disk = ResolvedAssembly::solve_with_solver(
+            &disk_spec,
+            &projects,
+            &crate::SolidCraftAssemblySolver,
+        )?;
+        let disk_meshes = load_assembly_mechanical_meshes(
+            &disk_spec,
+            &resolved_disk,
+            Some(dir.path()),
+            &BTreeMap::new(),
+            &[],
+        );
+        assert_eq!(disk_meshes.len(), 1);
+        assert_eq!(disk_meshes[0].body_name, "TopLid");
+        let report_disk = check_assembly_with_mechanical_meshes(
+            &disk_spec,
+            &projects,
+            &crate::SolidCraftAssemblySolver,
+            &disk_meshes,
+        )?;
+        assert!(
+            report_disk.has_code("assembly.enclosure_collision_3d"),
+            "expected real .sc collision from disk, got {:?}",
+            report_disk.findings
+        );
+
+        // 2. In-container `mechanical/enclosure.sc` bytes -> catches identical collision!
+        let container_spec = make_spec(LinkedMechanicalRef::in_container("enclosure", "lid"));
+        let mut container_bytes: BTreeMap<String, &[u8]> = BTreeMap::new();
+        container_bytes.insert("mechanical/lid.sc".into(), sc_bytes.as_slice());
+        let resolved_in = ResolvedAssembly::solve_with_solver(
+            &container_spec,
+            &projects,
+            &crate::SolidCraftAssemblySolver,
+        )?;
+        let container_meshes = load_assembly_mechanical_meshes(
+            &container_spec,
+            &resolved_in,
+            None,
+            &container_bytes,
+            &[],
+        );
+        assert_eq!(container_meshes.len(), 1);
+        let report_in = check_assembly_with_mechanical_meshes(
+            &container_spec,
+            &projects,
+            &crate::SolidCraftAssemblySolver,
+            &container_meshes,
+        )?;
+        assert!(
+            report_in.has_code("assembly.enclosure_collision_3d"),
+            "expected real .sc collision from container bytes, got {:?}",
+            report_in.findings
+        );
+
+        // 3. Raise the enclosure +20 mm along Z -> clears cleanly with 0 errors!
+        let mut clear_mech = LinkedMechanicalRef::new("enclosure", "lid.sc");
+        clear_mech.initial_pose = TransformSpec::new(
+            [Nm::ZERO, Nm::ZERO, Nm::from_mm_f64_rounded(20.0)?],
+            [Angle::ZERO; 3],
+        );
+        let clear_spec = make_spec(clear_mech);
+        let resolved_clear = ResolvedAssembly::solve_with_solver(
+            &clear_spec,
+            &projects,
+            &crate::SolidCraftAssemblySolver,
+        )?;
+        let clear_meshes = load_assembly_mechanical_meshes(
+            &clear_spec,
+            &resolved_clear,
+            Some(dir.path()),
+            &BTreeMap::new(),
+            &[],
+        );
+        let report_clear = check_assembly_with_mechanical_meshes(
+            &clear_spec,
+            &projects,
+            &crate::SolidCraftAssemblySolver,
+            &clear_meshes,
+        )?;
+        assert!(
+            report_clear.passed() && !report_clear.has_code("assembly.enclosure_collision_3d"),
+            "raised lid should clear with 0 errors, got {:?}",
+            report_clear.findings
+        );
         Ok(())
     }
 }

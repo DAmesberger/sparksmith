@@ -15,7 +15,8 @@ use sparksmith_assembly::{
     AssemblyConnection, AssemblyFinding, AssemblyMate, AssemblySpec, BoardEntry, BoardSourceRef,
     CompatibilityMode, CompatibilityReport, ConductorKind, CrossBoardNet, FfcCableType,
     HarnessWire, MateConflict, MateKind, MateSolveError, NetBridge, NetBridgePurpose, PinMapMode,
-    PortRef, ResolvedAssembly, check_assembly_with_solver, check_placed_port_compatibility,
+    PortRef, ResolvedAssembly, check_placed_port_compatibility,
+    check_resolved_assembly_with_mechanical_meshes,
 };
 use sparksmith_core::diagnostics::Error as CoreError;
 use sparksmith_core::format::{
@@ -30,6 +31,7 @@ use sparksmith_core::model::{
 use sparksmith_core::permission::FilePath;
 use sparksmith_core::units::{Angle, Nm};
 use sparksmith_solidcraft::SolidCraftAssemblySolver;
+use sparksmith_solidcraft::mechanical_mesh::AssemblyMechanicals;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -769,17 +771,62 @@ impl Session {
         }
     }
 
+    fn load_assembly_mechanicals(&self, loaded: &LoadedAssembly) -> AssemblyMechanicals {
+        match &loaded.target {
+            LoadedTarget::ManifestFile { path } => {
+                AssemblyMechanicals::load(&loaded.spec, path.parent(), &BTreeMap::new(), &[])
+            }
+            LoadedTarget::ContainerFile { path, multi, .. } => {
+                let container_bytes: BTreeMap<String, &[u8]> = multi
+                    .extra_entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_slice()))
+                    .collect();
+                let manifest: Vec<(String, String)> = multi
+                    .mechanical
+                    .iter()
+                    .map(|m| (m.id.clone(), m.path.clone()))
+                    .collect();
+                AssemblyMechanicals::load(&loaded.spec, path.parent(), &container_bytes, &manifest)
+            }
+            LoadedTarget::InSession { .. } => {
+                let base_dir = self.path.as_deref().and_then(Path::parent);
+                if let Some(container) = self.engine.project().container_state() {
+                    let container_bytes: BTreeMap<String, &[u8]> = container
+                        .preserved_entries
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.as_slice()))
+                        .collect();
+                    let manifest: Vec<(String, String)> = container
+                        .mechanical
+                        .iter()
+                        .map(|m| (m.id.clone(), m.path.clone()))
+                        .collect();
+                    AssemblyMechanicals::load(&loaded.spec, base_dir, &container_bytes, &manifest)
+                } else {
+                    AssemblyMechanicals::load(&loaded.spec, base_dir, &BTreeMap::new(), &[])
+                }
+            }
+        }
+    }
+
     /// `assembly.ports`: list all placed mating ports and compatible port pairs.
     pub(super) fn assembly_ports(&self, params: AssemblyPortsParams) -> Result<Value> {
         let loaded = self.load_assembly_target(None, params.assembly.as_deref())?;
+        let mechanicals = self.load_assembly_mechanicals(&loaded);
+        let mech_ports = mechanicals.named_origin_ports();
         let refs: BTreeMap<String, &Project> = loaded
             .projects
             .iter()
             .map(|(k, v)| (k.clone(), v))
             .collect();
-        let resolved =
-            ResolvedAssembly::solve_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver)
-                .map_err(invalid)?;
+        let resolved = ResolvedAssembly::solve_with(
+            &loaded.spec,
+            &refs,
+            &mech_ports,
+            &SolidCraftAssemblySolver,
+        )
+        .map_err(invalid)?;
         let ports = resolved.all_resolved_ports(&loaded.spec, &refs);
 
         let rows: Vec<AssemblyPortRow> = ports
@@ -853,16 +900,28 @@ impl Session {
             loaded.spec.min_clearance_nm =
                 Some(Nm::from_mm_f64_rounded(mm).map_err(|e| invalid(e.to_string()))?);
         }
+        let mechanicals = self.load_assembly_mechanicals(&loaded);
+        let mech_ports = mechanicals.named_origin_ports();
         let refs: BTreeMap<String, &Project> = loaded
             .projects
             .iter()
             .map(|(k, v)| (k.clone(), v))
             .collect();
-        let resolved =
-            ResolvedAssembly::solve_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver)
-                .map_err(invalid)?;
-        let report = check_assembly_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver)
-            .map_err(invalid)?;
+        let resolved = ResolvedAssembly::solve_with(
+            &loaded.spec,
+            &refs,
+            &mech_ports,
+            &SolidCraftAssemblySolver,
+        )
+        .map_err(invalid)?;
+        let mech_meshes = mechanicals.solid_meshes(&resolved);
+        let report = check_resolved_assembly_with_mechanical_meshes(
+            &loaded.spec,
+            &resolved,
+            &refs,
+            &mech_meshes,
+        )
+        .map_err(invalid)?;
         let dof: BTreeMap<String, usize> = resolved
             .boards
             .iter()
@@ -1120,8 +1179,23 @@ impl Session {
         loaded.spec.connections.push(connection.clone());
         loaded.spec.validate().map_err(invalid)?;
 
-        let report = check_assembly_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver)
-            .map_err(invalid)?;
+        let mechanicals = self.load_assembly_mechanicals(&loaded);
+        let mech_ports = mechanicals.named_origin_ports();
+        let resolved_after = ResolvedAssembly::solve_with(
+            &loaded.spec,
+            &refs,
+            &mech_ports,
+            &SolidCraftAssemblySolver,
+        )
+        .map_err(invalid)?;
+        let mech_meshes = mechanicals.solid_meshes(&resolved_after);
+        let report = check_resolved_assembly_with_mechanical_meshes(
+            &loaded.spec,
+            &resolved_after,
+            &refs,
+            &mech_meshes,
+        )
+        .map_err(invalid)?;
         let assembly = loaded.spec.name.clone();
         let connection_count = loaded.spec.connections.len();
         let cross_board_net_count = report.net_graph.nets.len();
@@ -1162,13 +1236,28 @@ impl Session {
         loaded.spec.net_bridges.push(bridge.clone());
         loaded.spec.validate().map_err(invalid)?;
 
+        let mechanicals = self.load_assembly_mechanicals(&loaded);
+        let mech_ports = mechanicals.named_origin_ports();
         let refs: BTreeMap<String, &Project> = loaded
             .projects
             .iter()
             .map(|(k, v)| (k.clone(), v))
             .collect();
-        let report = check_assembly_with_solver(&loaded.spec, &refs, &SolidCraftAssemblySolver)
-            .map_err(invalid)?;
+        let resolved = ResolvedAssembly::solve_with(
+            &loaded.spec,
+            &refs,
+            &mech_ports,
+            &SolidCraftAssemblySolver,
+        )
+        .map_err(invalid)?;
+        let mech_meshes = mechanicals.solid_meshes(&resolved);
+        let report = check_resolved_assembly_with_mechanical_meshes(
+            &loaded.spec,
+            &resolved,
+            &refs,
+            &mech_meshes,
+        )
+        .map_err(invalid)?;
         let remaining_net_name_mismatches = report
             .findings
             .iter()
