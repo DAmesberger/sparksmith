@@ -14,6 +14,9 @@
 //! placements by look, keeping their shared triangles; no geometry is
 //! rebuilt. Selection and its net tint stay the highlight layer's.
 use super::{Viewport, model_scene};
+pub use crate::pcb_renderer::FollowNetGlowPreset;
+#[cfg(test)]
+pub use crate::pcb_renderer::HDR_BLOOM_THRESHOLD;
 use std::sync::Arc;
 
 #[cfg(doc)]
@@ -30,6 +33,24 @@ impl Viewport {
     pub fn set_follow_net(&mut self, on: bool) {
         self.follow = on;
         self.refresh_fade();
+    }
+
+    /// Active metallic HDR glow preset for Follow-the-Net X-Ray highlighting.
+    pub fn follow_net_glow_preset(&self) -> FollowNetGlowPreset {
+        self.follow_net_glow
+    }
+
+    /// Switch the Follow-the-Net HDR glow preset (`MoltenCopper` /
+    /// `ChampagneGold` / `LuminousSilver`). Display-only GPU uniform + palette
+    /// update — never rebuilds or repacks board geometry.
+    pub fn set_follow_net_glow_preset(&mut self, preset: FollowNetGlowPreset) {
+        if self.follow_net_glow == preset {
+            return;
+        }
+        self.follow_net_glow = preset;
+        if self.following() {
+            self.publish_highlight();
+        }
     }
 
     /// The pick identities the look keeps solid: the selected net's bodies,
@@ -427,13 +448,16 @@ mod tests {
     }
 
     /// While Follow-the-Net X-Ray is active, ALL focused net bodies (tracks,
-    /// pads, vias, fills, and FFC conductors) receive the high-contrast luminous
-    /// electric-cyan highlight tint so thin copper traces pop cleanly over faded
-    /// boards; turning Follow off restores the standard selection palette.
+    /// pads, vias, fills, and FFC conductors) receive the physically grounded
+    /// metallic HDR copper/gold/silver highlight palette (never flat cyan),
+    /// with linear HDR radiance cleanly above `fs_post`'s `1.35` bloom
+    /// threshold and ZERO mesh rebuild when switching presets.
     #[test]
-    fn the_followed_net_shows_high_contrast_electric_cyan_tint() -> TestResult {
+    fn the_followed_net_shows_metallic_hdr_glow_presets_without_rebuild() -> TestResult {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let mut viewport = vias(8)?;
+        let before_meshes = meshes(&viewport);
+        let generation = viewport.generation;
         let (net, _, _) = super::super::tests::above_via(&mut viewport, 1)?;
         let (picked, _, _) = super::super::tests::above_via(&mut viewport, 5)?;
         viewport.highlight_selected(vec![net, picked], vec![picked]);
@@ -467,20 +491,58 @@ mod tests {
         };
         let (normal_ids, normal_rgba) = tinted(&viewport)?;
         assert_eq!(normal_ids, vec![0, 1], "the net and the selected");
+        assert_eq!(
+            viewport.follow_net_glow_preset(),
+            FollowNetGlowPreset::MoltenCopper,
+            "default preset is MoltenCopper"
+        );
+
         viewport.set_follow_net(true);
         viewport.set_focus(vec![net, picked]);
         assert!(viewport.following());
-        let (follow_ids, follow_rgba) = tinted(&viewport)?;
-        assert_eq!(
-            follow_ids,
-            vec![0, 1],
-            "all highlighted net bodies receive electric-cyan tint in Follow-the-Net X-Ray"
-        );
-        assert_eq!(follow_rgba, [0, 232, 255, 215]);
+        settle(&mut viewport)?;
+
+        // Verify all 3 HDR presets exceed the 1.35 bloom threshold, avoid flat
+        // electric cyan, publish cleanly into PcbFrame, and trigger zero mesh
+        // rebuild or repack.
+        for preset in FollowNetGlowPreset::ALL {
+            let [r, g, b] = preset.hdr_radiance();
+            assert!(
+                preset.peak_radiance() > HDR_BLOOM_THRESHOLD,
+                "{preset:?} peak HDR radiance ({:.2}) must exceed {HDR_BLOOM_THRESHOLD}",
+                preset.peak_radiance()
+            );
+            assert!(
+                r >= 1.5,
+                "{preset:?} must remain metallic/non-cyan (red={r:.2}, green={g:.2}, blue={b:.2})"
+            );
+
+            viewport.set_follow_net_glow_preset(preset);
+            assert!(
+                viewport.repack.is_none(),
+                "switching glow preset must be pure uniform/palette update (no repack)"
+            );
+            let (follow_ids, follow_rgba) = tinted(&viewport)?;
+            assert_eq!(follow_ids, vec![0, 1]);
+            assert_eq!(follow_rgba, preset.palette_rgba().0);
+            assert_ne!(
+                follow_rgba,
+                [0, 232, 255, 215],
+                "must never revert to flat electric cyan"
+            );
+            let frame = viewport.pcb_frame([[1.0, 0.0, 0.0, 0.0]; 4], [800.0, 600.0], 1.0);
+            assert_eq!(frame.follow_net_glow, Some(preset));
+        }
+
+        assert_eq!(viewport.generation, generation, "no geometry rebuild");
+        assert_eq!(meshes(&viewport), before_meshes, "cached meshes kept");
+
         viewport.set_follow_net(false);
         let (restored_ids, restored_rgba) = tinted(&viewport)?;
         assert_eq!(restored_ids, vec![0, 1]);
         assert_eq!(restored_rgba, normal_rgba);
+        let frame_off = viewport.pcb_frame([[1.0, 0.0, 0.0, 0.0]; 4], [800.0, 600.0], 1.0);
+        assert_eq!(frame_off.follow_net_glow, None);
         Ok(())
     }
 

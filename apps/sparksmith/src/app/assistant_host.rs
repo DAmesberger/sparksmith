@@ -2335,6 +2335,7 @@ impl App {
     /// tool calls and its end. Bounded by a 4 ms wall-clock frame budget so
     /// panning, panel dragging, and Stop clicks stay responsive at 60 FPS.
     pub(super) fn serve_assistant(&mut self, ctx: &egui::Context) {
+        crate::spot_tool::enrich_captured_from_project(self.engine.project());
         crate::spot_tool::show_popover(ctx);
         self.drain_spot_tool_actions(ctx);
         let started = std::time::Instant::now();

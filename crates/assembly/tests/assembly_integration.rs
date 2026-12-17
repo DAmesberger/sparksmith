@@ -7,14 +7,15 @@
 //! - Unified `CrossBoardNetGraph` with intra-board closed Net Ties, cross-board `NetBridge`s & `assembly.net_name_mismatch`
 //! - 3D bounding-volume collision/clearance checking, unified BOM/cut-list, flex folding & mixed-panel bridge.
 use sparksmith_assembly::{
-    ASSEMBLY_FORMAT, ASSEMBLY_FORMAT_VERSION, AcyclicTreeSolver, AssemblyConductorRef,
-    AssemblyConnection, AssemblyMate, AssemblyMaterialKind, AssemblyPanelDefaults, AssemblySpec,
-    BoardEntry, BoardSourceRef, BoardSubstrate, BomItemKind, CompatibilityMode, ConductorKind,
-    ContactSide, FfcCableType, FfcPinOrder, FindingSeverity, FlexBendRegion, FlexStiffenerZone,
-    HarnessWire, InterconnectContext, InterconnectModel, LinkedMechanicalRef, MateKind,
-    MechanicalSolidMesh, MechanicalSourceRef, NetBridge, NetBridgePurpose, NetDomain, PinMapMode,
-    PortRef, ResolvedAssembly, TransformSpec, bom, build_flex_stiffener_meshes, build_unified_bom,
-    check_assembly, check_assembly_with_mechanical_meshes, check_port_compatibility,
+    ASSEMBLY_FORMAT, ASSEMBLY_FORMAT_VERSION, AcyclicTreeSolver, AssemblyCheckOptions,
+    AssemblyConductorRef, AssemblyConnection, AssemblyMate, AssemblyMaterialKind,
+    AssemblyPanelDefaults, AssemblySpec, BoardEntry, BoardSourceRef, BoardSubstrate, BomItemKind,
+    CompatibilityMode, ConductorKind, ContactSide, FfcCableType, FfcPinOrder, FindingSeverity,
+    FlexBendRegion, FlexStiffenerZone, HarnessWire, InterconnectContext, InterconnectModel,
+    LinkedMechanicalRef, MateKind, MechanicalSolidMesh, MechanicalSourceRef, NetBridge,
+    NetBridgePurpose, NetDomain, PinMapMode, PortRef, ResolvedAssembly, TransformSpec, bom,
+    build_flex_stiffener_meshes, build_unified_bom, check_assembly,
+    check_assembly_with_mechanical_meshes, check_assembly_with_options, check_port_compatibility,
     classify_net_name, collect_assembly_mesh_parts, effective_bend_regions,
     fold_point_on_flex_board, generate_assembly_panel, match_contacts_by_geometry,
     suggest_assembly_panel,
@@ -2911,6 +2912,141 @@ fn solid_enclosure_aligned_cutouts_pass_with_zero_errors() -> Fallible {
         report.passed() && report.errors().count() == 0,
         "properly cleared enclosure with aligned cutouts must have 0 errors, got: {:?}",
         report.findings
+    );
+    Ok(())
+}
+
+/// Optional mating-plug collision proof:
+/// - A tight 10.0×5.0 mm bezel cutout passes default bare connector-body & opening check
+///   (`check_mating_plugs = false`),
+/// - FAILS when `check_mating_plugs = true` because the physical USB-C cable overmold
+///   (12.5×6.8×22.0 mm) hits the front bezel wall (`assembly.mating_plug_enclosure_collision`),
+/// - Widening the bezel cutout to 14.0×8.0 mm passes `check_mating_plugs = true` cleanly!
+#[test]
+fn optional_mating_plug_check_catches_tight_usbc_bezel_and_passes_when_widened()
+-> Result<(), Box<dyn std::error::Error>> {
+    let usbc_port = MatingPort {
+        name: "usb_c".into(),
+        frame: PortFrame {
+            origin_nm: [
+                Nm::from_mm_f64_rounded(0.0)?,
+                Nm::from_mm_f64_rounded(-3.5)?,
+                Nm::from_mm_f64_rounded(1.6)?,
+            ],
+            mating_axis: [0.0, -1.0, 0.0],
+            index_axis: [1.0, 0.0, 0.0],
+        },
+        interface: PortInterface::PanelIo {
+            standard: "usb_c".into(),
+            gender: PortGender::Female,
+        },
+        keying: Keying::Symmetric180,
+        engagement_nm: Nm::from_mm_f64_rounded(5.0)?,
+        keepout: Some(PortKeepout {
+            aperture_nm: [Nm::from_mm_f64_rounded(9.2)?, Nm::from_mm_f64_rounded(3.8)?],
+            corner_radius_nm: Nm::from_mm_f64_rounded(1.2)?,
+            reach_nm: Nm::from_mm_f64_rounded(6.0)?,
+        }),
+        contacts: Vec::new(),
+        external: true,
+        origin: PortOrigin::Authored,
+    };
+
+    let proj = make_clean_board_with_component(
+        60.0,
+        40.0,
+        "J1",
+        [30.0, 4.0],
+        [9.0, 7.0, 3.2],
+        Some(usbc_port),
+    )?;
+    let board_top_z = proj.stackup.thickness_mm();
+    let port_z = board_top_z + 1.6;
+
+    let mut spec = AssemblySpec::new(
+        "mating-plug-bezel-proof",
+        vec![rigid_board("main", None, true, TransformSpec::IDENTITY)],
+    );
+    spec.linked_mechanicals
+        .push(LinkedMechanicalRef::new("enclosure", "enclosure.sc"));
+
+    let mut projects = BTreeMap::new();
+    projects.insert("main".to_owned(), &proj);
+
+    let make_front_wall = |half_w: f64, half_h: f64| -> MechanicalSolidMesh {
+        merge_solid_boxes(
+            "enclosure",
+            "FrontBezel",
+            &[
+                ([-2.0, -4.0, -4.0], [30.0 - half_w, -2.0, 12.0]),
+                ([30.0 + half_w, -4.0, -4.0], [62.0, -2.0, 12.0]),
+                (
+                    [30.0 - half_w, -4.0, -4.0],
+                    [30.0 + half_w, -2.0, port_z - half_h],
+                ),
+                (
+                    [30.0 - half_w, -4.0, port_z + half_h],
+                    [30.0 + half_w, -2.0, 12.0],
+                ),
+            ],
+        )
+    };
+
+    // 1. Tight 10.0×5.0 mm cutout clears bare 9.2×3.8 mm receptacle keepout when check_mating_plugs=false.
+    let tight_wall = make_front_wall(5.0, 2.5);
+    let default_report = check_assembly_with_mechanical_meshes(
+        &spec,
+        &projects,
+        &AcyclicTreeSolver,
+        std::slice::from_ref(&tight_wall),
+    )?;
+    assert!(
+        default_report.passed(),
+        "default assembly check must remain unchanged (pass bare cutout), got: {:?}",
+        default_report.findings
+    );
+
+    // 2. Enabling check_mating_plugs=true catches the 12.5×6.8×22.0 mm USB-C cable overmold hitting the bezel!
+    let strict_report = check_assembly_with_options(
+        &spec,
+        &projects,
+        &AcyclicTreeSolver,
+        &[tight_wall],
+        AssemblyCheckOptions {
+            check_mating_plugs: true,
+        },
+    )?;
+    assert!(
+        !strict_report.passed(),
+        "check_mating_plugs=true must fail when USB-C overmold hits tight bezel"
+    );
+    let hit = strict_report
+        .findings
+        .iter()
+        .find(|f| f.code == "assembly.mating_plug_enclosure_collision")
+        .ok_or("expected assembly.mating_plug_enclosure_collision finding")?;
+    assert_eq!(hit.severity, FindingSeverity::Error);
+    assert!(hit.message.contains("main:J1"), "{}", hit.message);
+    assert!(hit.message.contains("usb_c"), "{}", hit.message);
+    assert!(hit.message.contains("USB-C"), "{}", hit.message);
+    assert!(hit.message.contains("FrontBezel"), "{}", hit.message);
+    assert!(hit.at_mm.is_some(), "must report 3D collision locus");
+
+    // 3. Widening the bezel cutout to 14.0×8.0 mm clears the full USB-C cable overmold cleanly!
+    let wide_wall = make_front_wall(7.0, 4.0);
+    let wide_report = check_assembly_with_options(
+        &spec,
+        &projects,
+        &AcyclicTreeSolver,
+        &[wide_wall],
+        AssemblyCheckOptions {
+            check_mating_plugs: true,
+        },
+    )?;
+    assert!(
+        wide_report.passed() && !wide_report.has_code("assembly.mating_plug_enclosure_collision"),
+        "widened bezel cutout must pass check_mating_plugs=true, got: {:?}",
+        wide_report.findings
     );
     Ok(())
 }

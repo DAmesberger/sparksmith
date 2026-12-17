@@ -445,6 +445,17 @@ impl MechanicalDesignCache {
         Ok((canonical, key))
     }
 
+    /// Read-only cache lookup for an already-loaded mechanical `.sc` design
+    /// (zero disk parsing or SolidCraft evaluation on cache hit).
+    pub fn peek(
+        &self,
+        sc_path: &std::path::Path,
+        design_hint: Option<&std::path::Path>,
+    ) -> Option<Arc<sparksmith_solidcraft::mechanical_mesh::LoadedMechanicalDesign>> {
+        let (_, key) = Self::key_for(sc_path, design_hint).ok()?;
+        self.entries.get(&key).map(Arc::clone)
+    }
+
     /// Load (or fetch from cache) all non-excluded mechanical body meshes and
     /// `NamedOrigin` ports from the SolidCraft `.sc` file at `sc_path`.
     pub fn load(
@@ -594,6 +605,10 @@ pub struct AssemblyDisplayOptions {
     pub explode_fraction: f32,
     pub mechanical_mode: model_scene::MechanicalDisplayMode,
     pub isolated_board: Option<String>,
+    /// Hide `Boards & Components` layer without rebuilding cached board meshes.
+    pub hide_boards: bool,
+    /// Hide `Harnesses & Interconnects` layer without rebuilding cached board meshes.
+    pub hide_harnesses: bool,
 }
 
 /// Complete scene request for [`Job::Assembly`].
@@ -1437,22 +1452,34 @@ fn build_assembly(
         )
         .collect();
 
+    let active_boards: &[model_scene::AssemblyBoardSlice<'_>] = if input.display.hide_boards {
+        &[]
+    } else {
+        &board_slices
+    };
+    let active_ics: &[model_scene::AssemblyInterconnectSlice<'_>] = if input.display.hide_harnesses
+    {
+        &[]
+    } else {
+        &ic_slices
+    };
+
     // Reuse per-board packed cache when single-board or shared `assembly_packed` across frames.
     if let Some(first_key) = active_keys.first()
         && active_keys.len() == 1
         && let Some(kb) = kept.assembly_boards.get_mut(first_key)
     {
         let scene = model_scene::compose_assembly_scene(
-            &board_slices,
-            &ic_slices,
+            active_boards,
+            active_ics,
             &mech_slices,
             &mut kb.packed,
         )?;
         return Ok((scene, pick_table, mechanical_pick_table, stats));
     }
     let scene = model_scene::compose_assembly_scene(
-        &board_slices,
-        &ic_slices,
+        active_boards,
+        active_ics,
         &mech_slices,
         &mut kept.assembly_packed,
     )?;
@@ -3179,6 +3206,8 @@ mod open_tests {
                         model_scene::MechanicalDisplayMode::Solid
                     },
                     isolated_board: None,
+                    hide_boards: false,
+                    hide_harnesses: false,
                 },
             };
 

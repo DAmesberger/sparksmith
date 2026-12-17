@@ -13,6 +13,8 @@
 //! when zero surface triangles intersect their bounding box.
 use crate::mates::Aabb3;
 use crate::mesh::{add3, cross3, dot3, scale3, sub3};
+use sparksmith_core::interface::package::PlacedPortKeepout;
+use sparksmith_core::library::port::PortInterface;
 
 /// Flush-contact inward shrinkage tolerance (mm) applied to each face of a
 /// tested PCB substrate, component body, or connector opening keepout box so
@@ -686,6 +688,232 @@ fn build_bvh_node(
     node_idx
 }
 
+/// Realistic physical mating plug + cable overmold + insertion-clearance prism
+/// derived for an external connector `MatingPort` in port-local coordinates:
+/// - `X` = `index_axis` (width)
+/// - `Y` = `normal_axis` (height)
+/// - `Z` = `+mating_axis` (outward insertion / cable-overmold sweep)
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatingPlugEnvelope {
+    /// Human-readable plug family label (e.g. `"USB-C plug overmold"`).
+    pub family_label: String,
+    /// Oriented prism bounds in port-local millimetres.
+    pub local_box: Aabb3,
+    /// Width along `index_axis` (mm).
+    pub width_mm: f64,
+    /// Height along `normal_axis` (mm).
+    pub height_mm: f64,
+    /// Outward reach along `+mating_axis` (mm).
+    pub reach_mm: f64,
+}
+
+impl MatingPlugEnvelope {
+    /// Transform the 8 corners of `self.local_box` into assembly/board world
+    /// coordinates using the port's orthonormal frame `(origin, x_ax, y_ax, z_ax)`.
+    pub fn world_corners(
+        &self,
+        origin: [f64; 3],
+        x_ax: [f64; 3],
+        y_ax: [f64; 3],
+        z_ax: [f64; 3],
+    ) -> [[f64; 3]; 8] {
+        let lo = self.local_box.min;
+        let hi = self.local_box.max;
+        let to_world = |q: [f64; 3]| -> [f64; 3] {
+            add3(
+                origin,
+                add3(
+                    scale3(x_ax, q[0]),
+                    add3(scale3(y_ax, q[1]), scale3(z_ax, q[2])),
+                ),
+            )
+        };
+        [
+            [lo[0], lo[1], lo[2]],
+            [hi[0], lo[1], lo[2]],
+            [hi[0], hi[1], lo[2]],
+            [lo[0], hi[1], lo[2]],
+            [lo[0], lo[1], hi[2]],
+            [hi[0], lo[1], hi[2]],
+            [hi[0], hi[1], hi[2]],
+            [lo[0], hi[1], hi[2]],
+        ]
+        .map(to_world)
+    }
+}
+
+/// Outward offset from the port face where the physical mating plug overmold
+/// begins (mm), avoiding false hits against flush receptacle bezels while
+/// catching tight cutouts or recessed walls that block the plug boot.
+pub const MATING_PLUG_FACE_OFFSET_MM: f64 = 0.35;
+
+/// Whether a connector port qualifies as an external mating-plug port
+/// (either explicitly marked `external == true`, or any `PanelIo` interface).
+pub fn is_external_mating_port(external: bool, interface: &PortInterface) -> bool {
+    match interface {
+        PortInterface::ThreadedFastener { .. }
+        | PortInterface::ClearanceHole { .. }
+        | PortInterface::AlignmentFeature { .. } => false,
+        PortInterface::PanelIo { .. } => true,
+        PortInterface::WireToBoard { .. }
+        | PortInterface::PinHeader { .. }
+        | PortInterface::FfcFpc { .. }
+        | PortInterface::Mezzanine { .. }
+        | PortInterface::Custom { .. } => external,
+    }
+}
+
+/// Derive a realistic physical mating plug + cable overmold / insertion-clearance
+/// prism along `+mating_axis` for `interface`, expanding to cover any larger
+/// declared `keepout`. Returns `None` for non-plug mechanical ports (standoffs,
+/// clearance holes, alignment pins).
+pub fn derive_mating_plug_envelope(
+    interface: &PortInterface,
+    keepout: Option<PlacedPortKeepout>,
+    port_name: &str,
+) -> Option<MatingPlugEnvelope> {
+    let (label, def_w, def_h, def_reach): (String, f64, f64, f64) = match interface {
+        PortInterface::PanelIo { standard, .. } => {
+            let key = format!(
+                "{} {}",
+                standard.to_ascii_lowercase(),
+                port_name.to_ascii_lowercase()
+            );
+            if key.contains("usb_c")
+                || key.contains("usbc")
+                || key.contains("usb-c")
+                || key.contains("type_c")
+                || key.contains("type-c")
+            {
+                ("USB-C plug overmold".into(), 12.5, 6.8, 22.0)
+            } else if key.contains("micro_usb")
+                || key.contains("micro-usb")
+                || key.contains("microusb")
+                || key.contains("mini_usb")
+                || key.contains("mini-usb")
+            {
+                ("USB Micro/Mini plug overmold".into(), 11.0, 6.4, 20.0)
+            } else if key.contains("usb_a") || key.contains("usb-a") || key.contains("usba") {
+                ("USB-A plug overmold".into(), 16.0, 8.5, 24.0)
+            } else if key.contains("barrel")
+                || key.contains("dc_jack")
+                || key.contains("dc-jack")
+                || key.contains("power_jack")
+            {
+                ("DC barrel plug overmold".into(), 10.0, 10.0, 20.0)
+            } else if key.contains("sma")
+                || key.contains("bnc")
+                || key.contains("coax")
+                || key.contains("rf")
+            {
+                ("SMA coax plug + boot".into(), 10.0, 10.0, 22.0)
+            } else if key.contains("rj45") || key.contains("ethernet") || key.contains("8p8c") {
+                ("RJ45 plug + boot".into(), 14.0, 13.5, 26.0)
+            } else if key.contains("microsd")
+                || key.contains("micro_sd")
+                || key.contains("micro-sd")
+                || key.contains("tf")
+            {
+                ("microSD card insertion clearance".into(), 12.0, 2.6, 16.0)
+            } else if key.contains("sd") {
+                ("SD card insertion clearance".into(), 25.0, 3.2, 28.0)
+            } else if key.contains("hdmi") {
+                ("HDMI plug overmold".into(), 19.5, 10.5, 24.0)
+            } else if key.contains("audio") || key.contains("3.5") || key.contains("trs") {
+                ("3.5mm TRS plug overmold".into(), 9.0, 9.0, 22.0)
+            } else {
+                (format!("{standard} plug overmold"), 12.0, 8.0, 20.0)
+            }
+        }
+        PortInterface::WireToBoard {
+            family,
+            pitch_nm,
+            positions,
+            ..
+        } => {
+            let pitch = pitch_nm.to_mm_f64().max(0.8);
+            let w = (f64::from((*positions).max(1)) * pitch + 3.2).max(5.0);
+            let h = (pitch * 2.2 + 2.4).clamp(4.2, 10.0);
+            (format!("{family} plug + wire exit"), w, h, 16.0)
+        }
+        PortInterface::PinHeader {
+            pitch_nm,
+            row_pitch_nm,
+            rows,
+            columns,
+            ..
+        } => {
+            let pitch = pitch_nm.to_mm_f64().max(1.0);
+            let r_pitch = row_pitch_nm.unwrap_or(*pitch_nm).to_mm_f64().max(1.0);
+            let w = (f64::from((*columns).max(1)) * pitch + 1.2).max(3.5);
+            let h = (f64::from((*rows).max(1)) * r_pitch + 1.2).max(3.5);
+            (format!("{rows}×{columns} header plug"), w, h, 15.0)
+        }
+        PortInterface::FfcFpc {
+            pitch_nm,
+            positions,
+            ..
+        } => {
+            let pitch = pitch_nm.to_mm_f64().max(0.3);
+            let w = (f64::from((*positions).max(2)) * pitch + 2.0).max(4.0);
+            (
+                format!("{positions}-pin FFC/FPC insertion envelope"),
+                w,
+                2.6,
+                12.0,
+            )
+        }
+        PortInterface::Mezzanine {
+            family,
+            pitch_nm,
+            positions,
+            rows,
+            ..
+        } => {
+            let r = (*rows).max(1);
+            let cols = (*positions / r).max(1);
+            let pitch = pitch_nm.to_mm_f64().max(0.4);
+            let w = (f64::from(cols) * pitch + 2.0).max(5.0);
+            let h = (f64::from(r) * 1.5 + 2.5).max(4.0);
+            (format!("{family} mating plug"), w, h, 10.0)
+        }
+        PortInterface::Custom { family, .. } => {
+            (format!("{family} plug envelope"), 10.0, 6.0, 18.0)
+        }
+        PortInterface::ThreadedFastener { .. }
+        | PortInterface::ClearanceHole { .. }
+        | PortInterface::AlignmentFeature { .. } => return None,
+    };
+
+    let (width_mm, height_mm, reach_mm) = match keepout {
+        Some(k) => (
+            def_w.max(k.aperture_mm[0]),
+            def_h.max(k.aperture_mm[1]),
+            def_reach.max(k.reach_mm),
+        ),
+        None => (def_w, def_h, def_reach),
+    };
+    let z0 = MATING_PLUG_FACE_OFFSET_MM;
+    if width_mm <= 2.0 * FLUSH_TOL_MM
+        || height_mm <= 2.0 * FLUSH_TOL_MM
+        || reach_mm <= z0 + 2.0 * FLUSH_TOL_MM
+    {
+        return None;
+    }
+    let hx = width_mm * 0.5;
+    let hy = height_mm * 0.5;
+    Some(MatingPlugEnvelope {
+        family_label: label,
+        local_box: Aabb3 {
+            min: [-hx, -hy, z0],
+            max: [hx, hy, reach_mm],
+        },
+        width_mm,
+        height_mm,
+        reach_mm,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -903,5 +1131,107 @@ mod tests {
             max: [35.0, 35.0, 9.9],
         };
         assert!(prepared.intersect_aabb(&miss_box, FLUSH_TOL_MM).is_none());
+    }
+
+    #[test]
+    fn mating_plug_envelope_catches_tight_usbc_bezel_and_passes_widened_cutout()
+    -> Result<(), String> {
+        use sparksmith_core::library::port::{EntryOrientation, PortGender};
+        use sparksmith_core::units::Nm;
+
+        let usbc = PortInterface::PanelIo {
+            standard: "usb_c".into(),
+            gender: PortGender::Female,
+        };
+        // Bare receptacle shell keepout (9.4 x 3.8 mm) is smaller than real USB-C plug overmold (12.5 x 6.8 x 22 mm).
+        let bare_keepout = PlacedPortKeepout {
+            aperture_mm: [9.4, 3.8],
+            corner_radius_mm: 1.2,
+            reach_mm: 6.0,
+        };
+        let env = derive_mating_plug_envelope(&usbc, Some(bare_keepout), "usb_c")
+            .ok_or("usb_c must yield a mating plug envelope")?;
+        assert!(env.family_label.contains("USB-C"));
+        assert!((env.width_mm - 12.5).abs() < 1e-6);
+        assert!((env.height_mm - 6.8).abs() < 1e-6);
+        assert!((env.reach_mm - 22.0).abs() < 1e-6);
+
+        let build_bezel = |cut_w: f64, cut_h: f64| -> PreparedSolidMesh {
+            // Front bezel wall at y = -3.0..-1.0, centered at (10.0, 5.0).
+            let x_lo = 10.0 - cut_w * 0.5;
+            let x_hi = 10.0 + cut_w * 0.5;
+            let z_lo = 5.0 - cut_h * 0.5;
+            let z_hi = 5.0 + cut_h * 0.5;
+            let segments = [
+                box_mesh("enc", "FrontBezel", [0.0, -3.0, 0.0], [x_lo, -1.0, 12.0]),
+                box_mesh("enc", "FrontBezel", [x_hi, -3.0, 0.0], [20.0, -1.0, 12.0]),
+                box_mesh("enc", "FrontBezel", [x_lo, -3.0, 0.0], [x_hi, -1.0, z_lo]),
+                box_mesh("enc", "FrontBezel", [x_lo, -3.0, z_hi], [x_hi, -1.0, 12.0]),
+            ];
+            let mut vertices_mm = Vec::new();
+            let mut triangles = Vec::new();
+            for seg in segments {
+                let base = vertices_mm.len() as u32;
+                vertices_mm.extend(seg.vertices_mm);
+                triangles.extend(
+                    seg.triangles
+                        .into_iter()
+                        .map(|[a, b, c]| [a + base, b + base, c + base]),
+                );
+            }
+            PreparedSolidMesh::build(&MechanicalSolidMesh {
+                mechanical_id: "enc".into(),
+                body_name: "FrontBezel".into(),
+                vertices_mm,
+                triangles,
+            })
+        };
+
+        let origin = [10.0, 0.0, 5.0];
+        let x_ax = [1.0, 0.0, 0.0];
+        let y_ax = [0.0, 0.0, 1.0];
+        let z_ax = [0.0, -1.0, 0.0];
+
+        // Tight 10.0 x 4.4 mm cutout clears bare 9.4 x 3.8 mm receptacle keepout,
+        // but BLOCKS the 12.5 x 6.8 mm USB-C cable overmold!
+        let tight = build_bezel(10.0, 4.4);
+        let bare_local = Aabb3 {
+            min: [-4.7, -1.9, 0.25],
+            max: [4.7, 1.9, 6.0],
+        };
+        assert!(
+            tight
+                .intersect_oriented_box(origin, x_ax, y_ax, z_ax, &bare_local, FLUSH_TOL_MM)
+                .is_none(),
+            "tight cutout clears bare receptacle opening"
+        );
+        assert!(
+            tight
+                .intersect_oriented_box(origin, x_ax, y_ax, z_ax, &env.local_box, FLUSH_TOL_MM)
+                .is_some(),
+            "tight cutout MUST fail when testing full USB-C mating plug overmold"
+        );
+
+        // Widening the bezel cutout to 13.5 x 7.6 mm lets the USB-C plug overmold seat cleanly!
+        let wide = build_bezel(13.5, 7.6);
+        assert!(
+            wide.intersect_oriented_box(origin, x_ax, y_ax, z_ax, &env.local_box, FLUSH_TOL_MM)
+                .is_none(),
+            "widened bezel cutout must pass USB-C mating plug check"
+        );
+
+        // Wire-to-board JST-PH 4-pin also derives a realistic envelope.
+        let jst = PortInterface::WireToBoard {
+            family: "JST-PH".into(),
+            pitch_nm: Nm::from_mm_f64_rounded(2.0).unwrap_or(Nm::ZERO),
+            positions: 4,
+            gender: PortGender::Male,
+            entry: EntryOrientation::Horizontal,
+        };
+        let jst_env = derive_mating_plug_envelope(&jst, None, "pwr_in")
+            .ok_or("JST-PH must yield a mating plug envelope")?;
+        assert!(jst_env.family_label.contains("JST-PH"));
+        assert!(jst_env.width_mm >= 10.0 && jst_env.reach_mm >= 15.0);
+        Ok(())
     }
 }

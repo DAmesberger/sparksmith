@@ -1528,20 +1528,34 @@ impl App {
             let follow_label =
                 self.with_shortcut("Follow net (see-through)", AppCommand::ToggleFollowNet);
             let mut follow = self.scene.viewport.follow_net();
+            let prev_follow_glow = self.scene.viewport.follow_net_glow_preset();
+            let mut follow_glow = prev_follow_glow;
             let mut interface = self.pcb.shows_interface();
             let stack_layers = project.stackup.layers();
             let mut plan_overlays = self.pcb.floorplan_overlays_for(&stack_layers);
-            let pdn_rails = crate::pdn_heatmap::discover_power_rails(project);
+            let mut pdn_show_all = self.pdn_heatmap.show_all_nets();
+            let (pdn_rails, pdn_hidden_signals) =
+                crate::pdn_heatmap::filtered_power_rails(project, pdn_show_all);
             let mut pdn_mode = self.pdn_heatmap.mode();
+            let mut pdn_copper_model = self.pdn_heatmap.copper_model();
             let mut pdn_rail = self.pdn_heatmap.selected_rail();
             let mut explode = self.scene.viewport.explode();
             let has_enclosure = !project.assembly_links.is_empty();
+            let first_enclosure_link_id = project.assembly_links.first().map(|l| l.id);
+            let missing_enclosure_files: Vec<String> = self
+                .pcb
+                .missing_enclosure_links(project)
+                .into_iter()
+                .map(|(_, hint)| hint)
+                .collect();
             let mut enclosure_mode = self.pcb.enclosure_mode();
+            let mut unlink_enclosure = false;
             let prev_backdrop = self.scene.viewport.backdrop();
             let prev_studio = self.scene.viewport.studio_preset();
             let mut backdrop = prev_backdrop;
             let mut studio_preset = prev_studio;
             let mut export_studio_render = false;
+            let prev_vis = view.scene_visibility();
             if crate::layer_view::button(
                 &mut child,
                 &mut view,
@@ -1550,12 +1564,20 @@ impl App {
                 Some(&mut plan_overlays),
                 &mut follow,
                 &follow_label,
+                Some(crate::layer_view::FollowGlowPopoverControls {
+                    preset: &mut follow_glow,
+                }),
                 &mut explode,
                 has_enclosure.then_some(crate::layer_view::EnclosurePopoverControls {
                     mode: &mut enclosure_mode,
+                    missing_files: &missing_enclosure_files,
+                    unlink_clicked: &mut unlink_enclosure,
                 }),
                 Some(crate::layer_view::PdnPopoverControls {
                     mode: &mut pdn_mode,
+                    copper_model: &mut pdn_copper_model,
+                    show_all_nets: &mut pdn_show_all,
+                    hidden_signal_count: pdn_hidden_signals,
                     selected_rail: &mut pdn_rail,
                     rails: &pdn_rails,
                 }),
@@ -1566,9 +1588,25 @@ impl App {
                     export_studio_render: &mut export_studio_render,
                 }),
                 canvas,
-            ) {
+            ) || view.scene_visibility() != prev_vis
+            {
                 self.scene.viewport.set_layers(view.clone());
                 self.pcb.set_layer_view(view);
+            }
+            if follow_glow != prev_follow_glow {
+                self.scene.viewport.set_follow_net_glow_preset(follow_glow);
+            }
+            if unlink_enclosure && let Some(link_id) = first_enclosure_link_id {
+                let ctx = ui.ctx().clone();
+                self.apply(
+                    &ctx,
+                    crate::refusal::Origin::Command,
+                    Some(sparksmith_core::Operation::Assembly(
+                        sparksmith_core::interface::assembly_link::AssemblyCommand::Unlink {
+                            link: link_id,
+                        },
+                    )),
+                );
             }
             if has_enclosure && enclosure_mode != self.pcb.enclosure_mode() {
                 self.pcb.set_enclosure_mode(enclosure_mode);
@@ -1589,6 +1627,8 @@ impl App {
             }
             self.scene.viewport.set_explode(explode);
             self.pdn_heatmap.set_mode(pdn_mode);
+            self.pdn_heatmap.set_copper_model(pdn_copper_model);
+            self.pdn_heatmap.set_show_all_nets(pdn_show_all);
             self.pdn_heatmap.set_rail(pdn_rail);
             self.pcb.set_pdn_mode_mirror(self.pdn_heatmap.mode());
             self.pcb.set_shows_interface(interface);
@@ -1629,6 +1669,73 @@ impl App {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         if kit::pill(&mut child, None, &text).closed {
             self.toggle_follow_net();
+        }
+    }
+
+    /// Warning banner top-centre of the PCB 3D view when one or more linked
+    /// SolidCraft `.sc` enclosure files cannot be found at their resolved path,
+    /// offering an immediate `Unlink` action instead of failing silently.
+    pub(super) fn missing_enclosure_banner(&mut self, ui: &mut egui::Ui, rect: Rect, row: usize) {
+        let missing = self.pcb.missing_enclosure_links(self.engine.project());
+        let Some((first_id, first_hint)) = missing.first().cloned() else {
+            return;
+        };
+        let t = Tokens::get();
+        let label = if missing.len() == 1 {
+            format!("Linked enclosure not found: {first_hint}")
+        } else {
+            format!(
+                "{} linked enclosures not found (including {first_hint})",
+                missing.len()
+            )
+        };
+        let text_width = ui
+            .painter()
+            .layout_no_wrap(
+                label.clone(),
+                egui::FontId::proportional(t.font_small),
+                t.text,
+            )
+            .size()
+            .x;
+        let width = (text_width + 120.0).min((rect.width() - 24.0).max(160.0));
+        let top = rect.top() + t.space_8 + (row as f32) * (t.control_height + t.space_8);
+        let area = Rect::from_min_size(
+            pos2(rect.center().x - width * 0.5, top),
+            vec2(width, t.control_height + t.space_8),
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        let mut unlink_now = false;
+        egui::Frame::NONE
+            .fill(t.panel_header)
+            .stroke(egui::Stroke::new(1.0, t.accent))
+            .corner_radius(t.radius_sm)
+            .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8))
+            .show(&mut child, |ui| {
+                ui.horizontal(|ui| {
+                    crate::kit::warning_row(ui, &label);
+                    if sparksmith_ui::ui_kit::button(
+                        ui,
+                        "Unlink",
+                        sparksmith_ui::ui_kit::Button::Small,
+                    )
+                    .clicked()
+                    {
+                        unlink_now = true;
+                    }
+                });
+            });
+        if unlink_now {
+            let ctx = ui.ctx().clone();
+            self.apply(
+                &ctx,
+                crate::refusal::Origin::Command,
+                Some(sparksmith_core::Operation::Assembly(
+                    sparksmith_core::interface::assembly_link::AssemblyCommand::Unlink {
+                        link: first_id,
+                    },
+                )),
+            );
         }
     }
 

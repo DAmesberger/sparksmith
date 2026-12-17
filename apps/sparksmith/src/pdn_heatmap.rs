@@ -126,8 +126,9 @@ impl PdnLegend {
     /// Compact disclosure badges for any modeled assumptions or unresolved loads.
     pub fn badges_text(&self) -> String {
         let mut tags: Vec<String> = Vec::new();
-        if self.copper_model == CopperModel::HypotheticalPlane {
-            tags.push("Hypothetical plane".to_owned());
+        match self.copper_model {
+            CopperModel::ActualCopper => tags.push("Actual copper".to_owned()),
+            CopperModel::HypotheticalPlane => tags.push("Hypothetical plane".to_owned()),
         }
         if self.synthetic_contacts {
             tags.push("synthetic contacts".to_owned());
@@ -174,6 +175,7 @@ struct SolveOutcome {
 pub struct PdnHeatmapState {
     mode: PdnOverlayMode,
     copper_model: CopperModel,
+    show_all_nets: bool,
     selected_rail: Option<Id>,
     generation: u64,
     in_flight: Option<ActiveSolve>,
@@ -192,6 +194,7 @@ impl Default for PdnHeatmapState {
         Self {
             mode: PdnOverlayMode::Off,
             copper_model: CopperModel::ActualCopper,
+            show_all_nets: false,
             selected_rail: None,
             generation: 0,
             in_flight: None,
@@ -211,9 +214,16 @@ impl PdnHeatmapState {
         self.mode
     }
 
-    #[allow(dead_code)]
     pub fn copper_model(&self) -> CopperModel {
         self.copper_model
+    }
+
+    pub fn show_all_nets(&self) -> bool {
+        self.show_all_nets
+    }
+
+    pub fn set_show_all_nets(&mut self, show_all: bool) {
+        self.show_all_nets = show_all;
     }
 
     pub fn is_active(&self) -> bool {
@@ -247,7 +257,6 @@ impl PdnHeatmapState {
 
     /// Switch between [`CopperModel::ActualCopper`] and opt-in
     /// [`CopperModel::HypotheticalPlane`] planning mode.
-    #[allow(dead_code)]
     pub fn set_copper_model(&mut self, copper_model: CopperModel) {
         if self.copper_model == copper_model {
             return;
@@ -337,7 +346,7 @@ impl PdnHeatmapState {
         self.poll_worker(opening, revision, viewport);
 
         // Pick a valid rail (preferring the user's choice if it still exists).
-        let rails = discover_power_rails(project);
+        let (rails, _) = filtered_power_rails(project, self.show_all_nets);
         let rail_net = match self.selected_rail {
             Some(id) if rails.iter().any(|(r, _)| *r == id) => id,
             _ => {
@@ -496,6 +505,41 @@ impl PdnHeatmapState {
                 self.last_error = Some(format!("could not start PDN solver thread: {err}"));
             }
         }
+    }
+}
+
+/// Whether `(net_id, net_name)` is a power or ground rail suitable for the
+/// default 3D PDN `Power rail` selector (declared in floorplan power rails or
+/// classified as Ground/Power by net-name taxonomy).
+pub fn is_power_or_ground_net(project: &Project, net_id: Id, net_name: &str) -> bool {
+    if project.floorplan.power.iter().any(|r| r.net == net_id) {
+        return true;
+    }
+    !matches!(
+        sparksmith_assembly::classify_net_name(net_name),
+        sparksmith_assembly::NetDomain::Signal
+    )
+}
+
+/// Filter `discover_power_rails(project)` to power/ground rails by default so
+/// boards with 60+ signal nets do not flood the 3D PDN rail picker. Returns
+/// `(visible_rails, hidden_signal_count)`. Falls back to all discovered nets
+/// when the board has zero recognizable power/ground rails.
+pub fn filtered_power_rails(project: &Project, show_all_nets: bool) -> (Vec<(Id, String)>, usize) {
+    let all = discover_power_rails(project);
+    if show_all_nets {
+        return (all, 0);
+    }
+    let power_only: Vec<(Id, String)> = all
+        .iter()
+        .filter(|(id, name)| is_power_or_ground_net(project, *id, name))
+        .cloned()
+        .collect();
+    if power_only.is_empty() {
+        (all, 0)
+    } else {
+        let hidden = all.len().saturating_sub(power_only.len());
+        (power_only, hidden)
     }
 }
 
@@ -1088,6 +1132,58 @@ mod tests {
         assert_eq!(legend.mode, PdnOverlayMode::CurrentDensity);
         assert_eq!(legend.unit, "A/mm²");
         assert!(legend.max_val > 0.0);
+        assert!(
+            legend.badges_text().contains("Actual copper"),
+            "active ActualCopper mode must display explicit badge: {}",
+            legend.badges_text()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn power_rail_filtering_hides_signal_nets_by_default_and_shows_all_when_toggled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        // Add 3 power/ground rails + 25 signal nets with tracks.
+        let mut add_net = |id: u64, name: &str| {
+            project.nets.push(sparksmith_core::model::Net {
+                id,
+                name: name.to_owned(),
+                terminals: Vec::new(),
+            });
+            project.tracks.push(sparksmith_core::model::Track {
+                id: 1000 + id,
+                net: id,
+                start: sparksmith_core::units::PointNm::ORIGIN,
+                end: sparksmith_core::units::PointNm::from_mm_f64_rounded([5.0, 0.0])
+                    .unwrap_or(sparksmith_core::units::PointNm::ORIGIN),
+                width_nm: sparksmith_core::units::Nm::from_mm_f64_rounded(0.2)
+                    .unwrap_or(sparksmith_core::units::Nm::ZERO),
+                layer: CopperLayer::Top,
+                arc: None,
+                teardrop: None,
+                locked: false,
+            });
+        };
+        add_net(1, "GND");
+        add_net(2, "3V3");
+        add_net(3, "5V_VBUS");
+        for i in 0..25u64 {
+            add_net(10 + i, &format!("SPI_DATA_{i}"));
+        }
+
+        let (filtered, hidden) = filtered_power_rails(&project, false);
+        assert_eq!(
+            filtered.len(),
+            3,
+            "only power/ground rails shown by default"
+        );
+        assert_eq!(hidden, 25, "25 signal nets hidden by default");
+        assert!(filtered.iter().all(|(_, n)| !n.starts_with("SPI_DATA_")));
+
+        let (all, hidden_all) = filtered_power_rails(&project, true);
+        assert_eq!(all.len(), 28, "Show all nets exposes all 28 nets");
+        assert_eq!(hidden_all, 0);
         Ok(())
     }
 }

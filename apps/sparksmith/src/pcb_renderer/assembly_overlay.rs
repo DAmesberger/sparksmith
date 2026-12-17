@@ -113,7 +113,30 @@ pub struct MeasureDimension {
     pub label: String,
 }
 
-/// Complete display-only overlay payload for the live 3D Assembly Viewport.
+/// Translucent ghosted mating plug + cable overmold + insertion-sweep prism
+/// rendered on an external `MatingPort` when `Mating Connectors & Plug Envelopes`
+/// is toggled ON. Turns crimson red when colliding with an enclosure wall.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatingPlugOverlay {
+    pub label: String,
+    /// 8 world-space corners of the oriented plug prism in mm:
+    /// `[0..4]` near face (port mouth), `[4..8]` far face (cable overmold end).
+    pub corners_mm: [[f32; 3]; 8],
+    /// Insertion-sweep centerline start & end in world mm.
+    pub sweep_from_mm: [f32; 3],
+    pub sweep_to_mm: [f32; 3],
+    /// True when this plug envelope collides with a solid enclosure body.
+    pub colliding: bool,
+}
+
+/// Translucent port keepout clearance prism rendered when the `Keepouts`
+/// 3D visibility layer is toggled ON.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeepoutOverlay {
+    pub corners_mm: [[f32; 3]; 8],
+}
+
+/// Complete display-only overlay payload for the live 3D Assembly & PCB 3D Viewport.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AssemblyOverlay {
     pub collisions: Vec<CollisionBox>,
@@ -121,6 +144,8 @@ pub struct AssemblyOverlay {
     pub snap_guide: Option<SnapGuide>,
     pub ports: Vec<PortGizmo>,
     pub measure: Option<MeasureDimension>,
+    pub mating_plugs: Vec<MatingPlugOverlay>,
+    pub keepouts: Vec<KeepoutOverlay>,
 }
 
 /// Palette slots inside [`AssemblyOverlay::to_gpu_scene`].
@@ -138,6 +163,11 @@ const PAL_PORT_SELECTED: PaletteIndex = PaletteIndex(10);
 const PAL_PORT_COMPAT: PaletteIndex = PaletteIndex(11);
 const PAL_PORT_INCOMPAT: PaletteIndex = PaletteIndex(12);
 const PAL_MEASURE: PaletteIndex = PaletteIndex(13);
+const PAL_PLUG_LINE: PaletteIndex = PaletteIndex(14);
+const PAL_PLUG_FILL: PaletteIndex = PaletteIndex(15);
+const PAL_PLUG_COLLIDE_FILL: PaletteIndex = PaletteIndex(16);
+const PAL_KEEPOUT_LINE: PaletteIndex = PaletteIndex(17);
+const PAL_KEEPOUT_FILL: PaletteIndex = PaletteIndex(18);
 
 impl AssemblyOverlay {
     pub fn is_empty(&self) -> bool {
@@ -149,11 +179,13 @@ impl AssemblyOverlay {
             && self.snap_guide.is_none()
             && self.ports.is_empty()
             && self.measure.is_none()
+            && self.mating_plugs.is_empty()
+            && self.keepouts.is_empty()
     }
 
     /// Pack collision AABB wireframes, translucent warning/error faces, gizmo axes/rings,
-    /// snap guides, MatingPort frame gizmos, and 3D Measure triads into a [`GpuScene`]
-    /// ready for [`super::PcbRenderer`].
+    /// snap guides, MatingPort frame gizmos, 3D Measure triads, mating-plug envelopes,
+    /// and keepout prisms into a [`GpuScene`] ready for [`super::PcbRenderer`].
     pub fn to_gpu_scene(&self) -> GpuScene {
         if self.is_empty() {
             return GpuScene::default();
@@ -173,6 +205,11 @@ impl AssemblyOverlay {
             [34, 197, 94, 255],   // 11: compatible port ring (emerald green)
             [100, 116, 139, 140], // 12: incompatible port ring (dim muted)
             [56, 189, 248, 255],  // 13: direct 3D measurement witness line (sky cyan)
+            [125, 211, 252, 225], // 14: ghosted mating plug wireframe (cool steel-ice)
+            [96, 178, 255, 56],   // 15: ghosted mating plug translucent fill
+            [239, 68, 68, 96],    // 16: colliding mating plug crimson highlight fill
+            [192, 132, 252, 210], // 17: keepout envelope wireframe (soft violet)
+            [192, 132, 252, 34],  // 18: keepout envelope translucent fill
         ]);
         let mut scene = GpuScene::with_palette(palette);
         let mut builder = BlockBuilder::default();
@@ -196,6 +233,21 @@ impl AssemblyOverlay {
 
         if let Some(measure) = &self.measure {
             emit_measure_dimension(&mut builder, measure);
+        }
+
+        for plug in &self.mating_plugs {
+            emit_mating_plug(&mut builder, &mut scene, plug);
+        }
+
+        for keepout in &self.keepouts {
+            emit_oriented_prism(
+                &mut builder,
+                &mut scene,
+                &keepout.corners_mm,
+                PAL_KEEPOUT_LINE,
+                PAL_KEEPOUT_FILL,
+                1.4,
+            );
         }
 
         builder.end_body();
@@ -515,6 +567,79 @@ fn emit_measure_dimension(builder: &mut BlockBuilder, m: &MeasureDimension) {
     }
 }
 
+fn emit_oriented_prism(
+    builder: &mut BlockBuilder,
+    scene: &mut GpuScene,
+    c: &[[f32; 3]; 8],
+    line_col: PaletteIndex,
+    fill_col: PaletteIndex,
+    line_width: f32,
+) {
+    let edges: [(usize, usize); 12] = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    for (a, b) in edges {
+        builder.line(c[a], c[b], line_col, line_width);
+    }
+    let faces: [[usize; 4]; 6] = [
+        [4, 5, 6, 7], // far face (+mating_axis)
+        [0, 3, 2, 1], // near face (-mating_axis)
+        [1, 2, 6, 5], // +X
+        [0, 4, 7, 3], // -X
+        [3, 7, 6, 2], // +Y
+        [0, 1, 5, 4], // -Y
+    ];
+    for q in faces {
+        let e1 = sub3(c[q[1]], c[q[0]]);
+        let e2 = sub3(c[q[2]], c[q[0]]);
+        let n = normalize3(cross3(e1, e2), [0.0, 0.0, 1.0]);
+        for idx in [q[0], q[1], q[2], q[0], q[2], q[3]] {
+            scene.trans_tri(c[idx], n, fill_col);
+        }
+    }
+}
+
+fn emit_mating_plug(builder: &mut BlockBuilder, scene: &mut GpuScene, plug: &MatingPlugOverlay) {
+    let (line_col, fill_col, width) = if plug.colliding {
+        (PAL_ERR_LINE, PAL_PLUG_COLLIDE_FILL, 2.4)
+    } else {
+        (PAL_PLUG_LINE, PAL_PLUG_FILL, 1.6)
+    };
+    emit_oriented_prism(builder, scene, &plug.corners_mm, line_col, fill_col, width);
+
+    // Subtle insertion-sweep centerline arrow along +mating_axis.
+    let a = plug.sweep_from_mm;
+    let b = plug.sweep_to_mm;
+    let delta = sub3(b, a);
+    let len = dot3(delta, delta).sqrt();
+    if len > 1e-3 {
+        let dir = scale3(delta, 1.0 / len);
+        builder.line(a, b, line_col, width);
+        let up = if dir[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let u = normalize3(cross3(dir, up), [1.0, 0.0, 0.0]);
+        let barb_len = (len * 0.16).clamp(1.0, 3.0);
+        let neck = sub3(b, scale3(dir, barb_len));
+        let spread = barb_len * 0.45;
+        builder.line(b, add3(neck, scale3(u, spread)), line_col, width);
+        builder.line(b, add3(neck, scale3(u, -spread)), line_col, width);
+    }
+}
+
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
@@ -610,6 +735,8 @@ mod tests {
             }),
             ports: Vec::new(),
             measure: None,
+            mating_plugs: Vec::new(),
+            keepouts: Vec::new(),
         };
         let gpu = overlay.to_gpu_scene();
         assert_eq!(gpu.blocks.len(), 1);
@@ -638,6 +765,8 @@ mod tests {
                 status: PortGizmoStatus::Compatible,
             }],
             measure: None,
+            mating_plugs: Vec::new(),
+            keepouts: Vec::new(),
         };
         let rot_gpu = rot_overlay.to_gpu_scene();
         let rot_lines = rot_gpu.blocks[0].bytes.lines.len() / LINE_SIZE;

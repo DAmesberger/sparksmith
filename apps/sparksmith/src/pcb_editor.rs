@@ -417,6 +417,9 @@ pub struct PcbEditor {
     pub(crate) first: Vec<Operation>,
     /// 3-state display mode for linked `.sc` mechanical enclosure shells in PCB 3D.
     enclosure_mode: crate::model_scene::MechanicalDisplayMode,
+    /// Cached linked `.sc` enclosure meshes used for live mating-plug collision
+    /// highlighting when `Mating Connectors & Plug Envelopes` is toggled ON.
+    enclosure_mesh_cache: crate::scene::MechanicalDesignCache,
     /// Pending off-thread `layout.fanout` request queued by the Ribbon or palette.
     pending_fanout: Option<layout::autoroute::FanoutRequest>,
     /// Why the last Ribbon or palette tool did nothing, for a toast
@@ -720,6 +723,7 @@ impl Default for PcbEditor {
         Self {
             first: Vec::new(),
             enclosure_mode: crate::model_scene::MechanicalDisplayMode::XRay,
+            enclosure_mesh_cache: crate::scene::MechanicalDesignCache::default(),
             pending_fanout: None,
             tool_refused: None,
             unroute_confirm: false,
@@ -1174,6 +1178,162 @@ impl PcbEditor {
             mode: self.enclosure_mode,
             links,
         }
+    }
+
+    /// Return `(link_id, display_hint)` for any linked `.sc` enclosure whose
+    /// resolved file does not exist on disk, so PCB 3D can surface an explicit
+    /// warning banner instead of failing silently.
+    pub fn missing_enclosure_links(
+        &self,
+        project: &Project,
+    ) -> Vec<(
+        sparksmith_core::model::assembly_link::AssemblyLinkId,
+        String,
+    )> {
+        if project.assembly_links.is_empty() {
+            return Vec::new();
+        }
+        let base = self
+            .project_path
+            .as_deref()
+            .or(self.project_origin.as_deref());
+        project
+            .assembly_links
+            .iter()
+            .filter_map(|link| {
+                let resolved = interface_card::resolved(base, &link.assembly_hint);
+                (!resolved.exists()).then(|| (link.id, link.assembly_hint.clone()))
+            })
+            .collect()
+    }
+
+    /// Build the display-only 3D visibility overlay for single-board PCB 3D
+    /// (`Mating Connectors & Plug Envelopes`, `Port Gizmos`, `Keepouts`).
+    /// Returns `None` when none of those overlay toggles are active (zero cost,
+    /// zero mesh rebuilds).
+    pub fn build_pcb_3d_overlay(
+        &mut self,
+        project: &Project,
+    ) -> Option<crate::pcb_renderer::AssemblyOverlay> {
+        let vis = self.layer_view().scene_visibility();
+        if !vis.mating_plug_envelopes && !vis.port_gizmos && !vis.keepouts {
+            return None;
+        }
+        use crate::pcb_renderer::{
+            AssemblyOverlay, KeepoutOverlay, MatingPlugOverlay, PortGizmo, PortGizmoStatus,
+        };
+        use sparksmith_assembly::{
+            Aabb3, FLUSH_TOL_MM, MatingPlugEnvelope, PreparedSolidMesh,
+            derive_mating_plug_envelope, is_external_mating_port,
+        };
+        use sparksmith_core::interface::package::all_board_ports;
+
+        let mut overlay = AssemblyOverlay::default();
+        let ports = all_board_ports(project);
+
+        // If Mating Plug Envelopes are shown and the board has linked .sc
+        // enclosures, prepare solid meshes from the warm cache for red
+        // interference highlighting (zero repeated disk parsing).
+        let prepared_mechs: Vec<PreparedSolidMesh> =
+            if vis.mating_plug_envelopes && !project.assembly_links.is_empty() {
+                let cfg = self.enclosure_config(project);
+                let mut out = Vec::new();
+                for link in &cfg.links {
+                    if let Ok(loaded) = self
+                        .enclosure_mesh_cache
+                        .load(&link.sc_path, Some(&link.design_path))
+                    {
+                        for solid in loaded.to_assembly_solid_meshes(
+                            &link.label,
+                            &sparksmith_core::geometry::Transform3::IDENTITY,
+                        ) {
+                            let prep = PreparedSolidMesh::build(&solid);
+                            if prep.triangle_count() > 0 {
+                                out.push(prep);
+                            }
+                        }
+                    }
+                }
+                out
+            } else {
+                Vec::new()
+            };
+
+        for placed in &ports {
+            if vis.port_gizmos {
+                overlay.ports.push(PortGizmo {
+                    label: placed.name.clone(),
+                    origin_mm: placed.origin_mm.map(|v| v as f32),
+                    mating_axis: placed.mating_axis.map(|v| v as f32),
+                    index_axis: placed.index_axis.map(|v| v as f32),
+                    radius_mm: 2.2,
+                    status: PortGizmoStatus::Neutral,
+                });
+            }
+            if vis.keepouts
+                && let Some(ko) = placed.keepout
+            {
+                let hx = ko.aperture_mm[0] * 0.5;
+                let hy = ko.aperture_mm[1] * 0.5;
+                if hx > 0.05 && hy > 0.05 && ko.reach_mm > 0.3 {
+                    let env = MatingPlugEnvelope {
+                        family_label: String::new(),
+                        local_box: Aabb3 {
+                            min: [-hx, -hy, 0.25],
+                            max: [hx, hy, ko.reach_mm],
+                        },
+                        width_mm: ko.aperture_mm[0],
+                        height_mm: ko.aperture_mm[1],
+                        reach_mm: ko.reach_mm,
+                    };
+                    let corners = env.world_corners(
+                        placed.origin_mm,
+                        placed.index_axis,
+                        placed.normal_axis,
+                        placed.mating_axis,
+                    );
+                    overlay.keepouts.push(KeepoutOverlay {
+                        corners_mm: corners.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]),
+                    });
+                }
+            }
+            if vis.mating_plug_envelopes
+                && is_external_mating_port(placed.external, &placed.interface)
+                && let Some(plug) =
+                    derive_mating_plug_envelope(&placed.interface, placed.keepout, &placed.name)
+            {
+                let colliding = prepared_mechs.iter().any(|mesh| {
+                    mesh.intersect_oriented_box(
+                        placed.origin_mm,
+                        placed.index_axis,
+                        placed.normal_axis,
+                        placed.mating_axis,
+                        &plug.local_box,
+                        FLUSH_TOL_MM,
+                    )
+                    .is_some()
+                });
+                let corners = plug.world_corners(
+                    placed.origin_mm,
+                    placed.index_axis,
+                    placed.normal_axis,
+                    placed.mating_axis,
+                );
+                let sweep_to = [
+                    (placed.origin_mm[0] + placed.mating_axis[0] * plug.reach_mm) as f32,
+                    (placed.origin_mm[1] + placed.mating_axis[1] * plug.reach_mm) as f32,
+                    (placed.origin_mm[2] + placed.mating_axis[2] * plug.reach_mm) as f32,
+                ];
+                overlay.mating_plugs.push(MatingPlugOverlay {
+                    label: format!("{} ({})", placed.name, plug.family_label),
+                    corners_mm: corners.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]),
+                    sweep_from_mm: placed.origin_mm.map(|v| v as f32),
+                    sweep_to_mm: sweep_to,
+                    colliding,
+                });
+            }
+        }
+        (!overlay.is_empty()).then_some(overlay)
     }
     /// Switch between Layout and 3D. 3D has no 2D tools: an armed Route
     /// ends, so no 2D tool card shows there; selection is kept. The

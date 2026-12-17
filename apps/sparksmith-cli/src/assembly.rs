@@ -5,12 +5,12 @@
 use super::{Result, print};
 use serde_json::json;
 use sparksmith_assembly::{
-    AssemblyCheckReport, AssemblyConnection, AssemblyMate, AssemblyMaterialKind, AssemblyMeshPart,
-    AssemblySpec, BoardSourceRef, CableHarnessInput, CompatibilityMode, ConductorKind,
-    FfcCableType, HarnessWire, MateKind, NetBridge, NetBridgePurpose, PinMapMode, PortRef,
-    ResolvedAssembly, ResolvedHarness, bom, build_unified_bom_with_solver,
-    check_placed_port_compatibility, check_resolved_assembly_with_mechanical_meshes,
-    collect_assembly_mesh_parts, resolve_all_interconnects,
+    AssemblyCheckOptions, AssemblyCheckReport, AssemblyConnection, AssemblyMate,
+    AssemblyMaterialKind, AssemblyMeshPart, AssemblySpec, BoardSourceRef, CableHarnessInput,
+    CompatibilityMode, ConductorKind, FfcCableType, HarnessWire, MateKind, NetBridge,
+    NetBridgePurpose, PinMapMode, PortRef, ResolvedAssembly, ResolvedHarness, bom,
+    build_unified_bom_with_solver, check_placed_port_compatibility,
+    check_resolved_assembly_with_options, collect_assembly_mesh_parts, resolve_all_interconnects,
 };
 use sparksmith_core::format::EditorFile;
 use sparksmith_core::geometry::Transform3;
@@ -28,7 +28,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The usage lines.
-pub const USAGE: &str = "assembly check FILE.sparksmith-asm.json [--min-clearance-mm MM]
+pub const USAGE: &str =
+    "assembly check FILE.sparksmith-asm.json [--min-clearance-mm MM] [--check-mating-plugs]
                                    solve 3D parametric mates, FFC contact-side pin maps,
                                    cross-board ERC, and 3D collision/clearance checks
   assembly ports FILE.sparksmith-asm.json
@@ -263,6 +264,7 @@ fn check_assembly_with_loaded_mechanicals(
     base_dir: Option<&Path>,
     container_entries: &BTreeMap<String, PreservedEntry>,
     mechanical_manifest: &[(String, String)],
+    options: AssemblyCheckOptions,
 ) -> Result<AssemblyCheckReport> {
     let container_bytes: BTreeMap<String, &[u8]> = container_entries
         .iter()
@@ -274,22 +276,24 @@ fn check_assembly_with_loaded_mechanicals(
     let resolved =
         ResolvedAssembly::solve_with(spec, refs, &mech_ports, &SolidCraftAssemblySolver)?;
     let mech_meshes = mechanicals.solid_meshes(&resolved);
-    Ok(check_resolved_assembly_with_mechanical_meshes(
+    Ok(check_resolved_assembly_with_options(
         spec,
         &resolved,
         refs,
         &mech_meshes,
+        options,
     )?)
 }
 
 fn run_check(args: &[String]) -> Result<()> {
     let [asm_arg, rest @ ..] = args else {
         return Err(format!(
-            "usage: {CLI} assembly check FILE.(sparksmith-asm.json|sparksmith) [--min-clearance-mm MM]"
+            "usage: {CLI} assembly check FILE.(sparksmith-asm.json|sparksmith) [--min-clearance-mm MM] [--check-mating-plugs]"
         )
         .into());
     };
     let mut min_clearance_mm: Option<f64> = None;
+    let mut check_mating_plugs = false;
     let mut flags = rest.iter();
     while let Some(flag) = flags.next() {
         match flag.as_str() {
@@ -304,6 +308,9 @@ fn run_check(args: &[String]) -> Result<()> {
                     return Err("--min-clearance-mm must be a non-negative finite number".into());
                 }
                 min_clearance_mm = Some(val);
+            }
+            "--check-mating-plugs" => {
+                check_mating_plugs = true;
             }
             other => return Err(format!("unknown option '{other}'").into()),
         }
@@ -324,6 +331,7 @@ fn run_check(args: &[String]) -> Result<()> {
         loaded.base_dir.as_deref(),
         &loaded.container_entries,
         &loaded.mechanical_manifest,
+        AssemblyCheckOptions { check_mating_plugs },
     )?;
     let passed = report.passed();
     print(&json!({
@@ -971,6 +979,7 @@ fn run_connect(args: &[String]) -> Result<()> {
         asm_path.parent(),
         &BTreeMap::new(),
         &[],
+        AssemblyCheckOptions::default(),
     )?;
     print(&json!({
         "assembly": spec.name,
@@ -1090,6 +1099,7 @@ fn run_bridge_net(args: &[String]) -> Result<()> {
         asm_path.parent(),
         &BTreeMap::new(),
         &[],
+        AssemblyCheckOptions::default(),
     )?;
     let remaining_mismatches = report
         .findings
