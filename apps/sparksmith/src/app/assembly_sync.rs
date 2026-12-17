@@ -231,6 +231,7 @@ impl HolisticSyncBackend for LiveHubBackend {
                 public_fab: None,
                 keypair: None,
                 recipient_id: None,
+                org_slug: None,
                 org_escrow: None,
             })
             .map_err(|e| {

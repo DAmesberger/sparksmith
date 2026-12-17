@@ -277,6 +277,16 @@ fn the_publishing_vectors_read_and_write_as_committed() -> Fallible {
     };
     round_trips::<Submission<Box<RawValue>, Box<RawValue>>>(vectors::SUBMISSION)?;
     round_trips::<PublisherRequest>(vectors::PUBLISHER_REQUEST)?;
+    // Handle-only `PublisherRequest` (omitting Ed25519 key for project sync / Hub Web)
+    // and key-bearing `PublisherRequest` (Desktop part signing) both round-trip cleanly.
+    let handle_only_bytes = br#"{"slug":"maker"}"#;
+    round_trips::<PublisherRequest>(handle_only_bytes)?;
+    let handle_only: PublisherRequest = serde_json::from_slice(handle_only_bytes)?;
+    assert_eq!(handle_only.slug.as_str(), "maker");
+    assert_eq!(handle_only.key, None);
+    let with_key: PublisherRequest = serde_json::from_slice(vectors::PUBLISHER_REQUEST)?;
+    assert_eq!(with_key.slug.as_str(), "maker");
+    assert!(with_key.key.is_some());
     round_trips::<PartList>(vectors::PART_LIST)?;
     round_trips::<VisibilityRequest>(vectors::VISIBILITY_REQUEST)?;
     round_trips::<ReviewRequest>(vectors::REVIEW_REQUEST)?;

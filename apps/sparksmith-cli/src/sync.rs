@@ -14,9 +14,9 @@ use sparksmith_assist::e2ee::AccountKeypair;
 use sparksmith_assist::fab_order::{FabProvidersManifest, fetch_fab_providers_manifest};
 use sparksmith_assist::project_sync::{
     InitialProjectSettings, LocalSyncRecord, ProjectSyncClient, ProjectSyncStore, PublicFabContext,
-    PushRevisionRequest, SyncBoardSlug, SyncEntryName, SyncHash, SyncPage, SyncProjectRef,
-    SyncSpdx, SyncUpdateProjectRequest, SyncVisibility, build_contract_bom, parse_project_ref,
-    suggest_project_slug,
+    PushRevisionRequest, SyncBoardSlug, SyncEntryName, SyncHash, SyncOrgSlug, SyncPage,
+    SyncProjectRef, SyncPublisherSlug, SyncSpdx, SyncUpdateProjectRequest, SyncVisibility,
+    build_contract_bom, parse_project_ref, suggest_project_slug,
 };
 use sparksmith_core::format::{EditorFile, MultiBoardFile};
 use sparksmith_core::rules::RuleProfile;
@@ -24,7 +24,7 @@ use sparksmith_io::settings::DEFAULT_REGISTRY_URL;
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
-sync push FILE.sparksmith [--board SLUG] [--project SLUG] [--visibility private|public|link | --public | --private] [--e2ee] [--licence SPDX] [--download | --no-download] [--registry URL]
+sync push FILE.sparksmith [--board SLUG] [--project SLUG] [--org ORG_SLUG | --claim-handle SLUG] [--visibility private|public|link | --public | --private] [--e2ee] [--licence SPDX] [--download | --no-download] [--registry URL]
                                    sync a saved board revision with your Sparksmith account
   sync list [--limit N] [--offset N] [--registry URL]
                                    list projects synced to your Sparksmith account
@@ -35,7 +35,7 @@ sync push FILE.sparksmith [--board SLUG] [--project SLUG] [--visibility private|
   sync visibility <PUBLISHER/PROJECT> <private|public|link> [--licence SPDX] [--download | --no-download] [--registry URL]
                                    change a synced project's visibility and sharing settings";
 
-pub const PUSH_USAGE: &str = "usage: sparksmith sync push FILE.sparksmith [--board SLUG] [--project SLUG] [--visibility private|public|link | --public | --private] [--e2ee] [--licence SPDX] [--download | --no-download] [--registry URL]";
+pub const PUSH_USAGE: &str = "usage: sparksmith sync push FILE.sparksmith [--board SLUG] [--project SLUG] [--org ORG_SLUG | --claim-handle SLUG] [--visibility private|public|link | --public | --private] [--e2ee] [--licence SPDX] [--download | --no-download] [--registry URL]";
 pub const LIST_USAGE: &str =
     "usage: sparksmith sync list [--limit N] [--offset N] [--registry URL]";
 pub const HISTORY_USAGE: &str = "usage: sparksmith sync history <FILE.sparksmith | PUBLISHER/PROJECT --board SLUG> [--board SLUG] [--limit N] [--offset N] [--registry URL]";
@@ -116,6 +116,8 @@ struct PushArgs {
     file: PathBuf,
     board: Option<String>,
     project_slug: Option<String>,
+    org_slug: Option<String>,
+    claim_handle: Option<String>,
     visibility: Option<SyncVisibility>,
     licence: Option<String>,
     download: Option<bool>,
@@ -128,6 +130,8 @@ fn parse_push_args(args: &[String]) -> Result<PushArgs> {
     let mut file: Option<PathBuf> = None;
     let mut board: Option<String> = None;
     let mut project_slug: Option<String> = None;
+    let mut org_slug: Option<String> = None;
+    let mut claim_handle: Option<String> = None;
     let mut visibility: Option<SyncVisibility> = None;
     let mut licence: Option<String> = None;
     let mut download: Option<bool> = None;
@@ -145,6 +149,8 @@ fn parse_push_args(args: &[String]) -> Result<PushArgs> {
         match arg.as_str() {
             "--board" => board = Some(next("--board")?),
             "--project" => project_slug = Some(next("--project")?),
+            "--org" => org_slug = Some(next("--org")?),
+            "--claim-handle" => claim_handle = Some(next("--claim-handle")?),
             "--visibility" => visibility = Some(parse_visibility(&next("--visibility")?)?),
             "--public" => visibility = Some(SyncVisibility::Public),
             "--private" => visibility = Some(SyncVisibility::Private),
@@ -165,6 +171,8 @@ fn parse_push_args(args: &[String]) -> Result<PushArgs> {
         file,
         board,
         project_slug,
+        org_slug,
+        claim_handle,
         visibility,
         licence,
         download,
@@ -309,6 +317,24 @@ fn push_with_client(
                 .into(),
         );
     }
+    if opts.org_slug.is_some() && opts.claim_handle.is_some() {
+        return Err(
+            "Cannot combine --org and --claim-handle: organization projects use the org slug directly without claiming a personal handle."
+                .into(),
+        );
+    }
+    let org_slug = opts
+        .org_slug
+        .as_deref()
+        .map(|raw| {
+            let trimmed = raw.trim();
+            SyncOrgSlug::parse(trimmed).ok_or_else(|| {
+                format!(
+                    "invalid organization slug {raw:?} (use lowercase letters, digits, and hyphens)"
+                )
+            })
+        })
+        .transpose()?;
 
     let (multi, _) = sparksmith_io::open_multi_board_project(&abs)?;
     let (board_slug, editor_file) = resolve_container_board(&multi, opts.board.as_deref())?;
@@ -345,13 +371,44 @@ fn push_with_client(
                     );
                 }
             };
-            let account = client.fetch_account()?;
-            let publisher = account
-                .publisher
-                .ok_or(
-                    "Syncing projects requires a publisher name on your Sparksmith account first.",
-                )?
-                .slug;
+            let publisher = if let Some(org) = org_slug.as_ref() {
+                // Organization workspace sync uses `<org-slug>/<project>` directly
+                // without requiring a personal publisher handle.
+                SyncPublisherSlug::parse(org.as_str()).ok_or_else(|| {
+                    format!(
+                        "organization slug {:?} cannot be used as a project namespace (must be 2–39 lowercase letters, digits, and single hyphens)",
+                        org.as_str()
+                    )
+                })?
+            } else {
+                let account = client.fetch_account()?;
+                match (account.publisher, opts.claim_handle.as_deref()) {
+                    (Some(own), Some(requested)) if own.slug.as_str() != requested.trim() => {
+                        return Err(format!(
+                            "Your Sparksmith account already has publisher handle '@{}' (cannot claim '{}').",
+                            own.slug.as_str(),
+                            requested.trim()
+                        )
+                        .into());
+                    }
+                    (Some(own), _) => own.slug,
+                    (None, Some(requested)) => {
+                        let trimmed = requested.trim();
+                        let slug = SyncPublisherSlug::parse(trimmed).ok_or_else(|| {
+                            format!(
+                                "invalid handle {requested:?} (use 2–39 lowercase letters, digits, and single hyphens)"
+                            )
+                        })?;
+                        client.claim_publisher(&slug)?.slug
+                    }
+                    (None, None) => {
+                        return Err(
+                            "Syncing personal projects requires a Sparksmith handle first. Pass --claim-handle <slug> to claim one, or --org <org-slug> to sync to an organization."
+                                .into(),
+                        );
+                    }
+                }
+            };
             let slug_raw = opts.project_slug.clone().unwrap_or_else(|| {
                 let stem = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("board");
                 suggest_project_slug(stem)
@@ -418,6 +475,7 @@ fn push_with_client(
         }),
         keypair,
         recipient_id: None,
+        org_slug,
         org_escrow: None,
     }) {
         Ok(pushed) => {
@@ -1432,6 +1490,125 @@ mod tests {
             restore_err.to_string().contains("--board"),
             "unexpected restore error: {restore_err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_push_claim_handle_and_org_flags_work_without_existing_publisher() -> Result<()> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let dir = tempfile::tempdir()?;
+        let board_path = dir.path().join("onboard-board.sparksmith");
+        let file_bytes = write_fixture_board(&board_path)?;
+        let sha =
+            SyncHash::parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .ok_or("hash")?;
+
+        let account_no_pub = serde_json::to_vec(&json!({
+            "id": 99,
+            "email": "fresh@example.com",
+            "providers": ["email"],
+            "publisher": null
+        }))?;
+        let claimed = serde_json::to_vec(&json!({
+            "slug": "fresh-maker",
+            "keys": []
+        }))?;
+        let not_found = serde_json::to_vec(&json!({
+            "error": { "code": "registry.not_found", "message": "not found" }
+        }))?;
+        let rev_reply = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": sha.to_string(),
+                "bytes": file_bytes.len(),
+                "uploaded_at": 1_765_012_000u64
+            },
+            "machine": "Sparksmith CLI"
+        }))?;
+
+        // 1. Personal push with `--claim-handle fresh-maker` claims handle without key, then pushes!
+        let (url, seen, handle) = spawn_mock_hub(vec![
+            (200, "application/json", account_no_pub),
+            (200, "application/json", claimed),
+            (404, "application/json", not_found.clone()),
+            (404, "application/json", not_found.clone()),
+            (200, "application/json", rev_reply.clone()),
+        ])?;
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_cli_claim").ok_or("tok")?)?;
+        let store_path = dir.path().join("store-claim.json");
+        let mut store = ProjectSyncStore::default();
+        let opts = parse_push_args(&[
+            board_path.display().to_string(),
+            "--claim-handle".into(),
+            "fresh-maker".into(),
+            "--project".into(),
+            "first-board".into(),
+            "--private".into(),
+        ])?;
+        let manifest = FabProvidersManifest::builtin_defaults();
+        let reply = push_with_client(
+            &client,
+            &mut store,
+            &store_path,
+            &opts,
+            &[],
+            &manifest,
+            None,
+        )?;
+        let _ = handle.join();
+        assert_eq!(reply["synced"], true);
+        assert_eq!(reply["project"], "fresh-maker/first-board");
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert!(reqs[1].starts_with("POST /v1/publisher "));
+        assert_eq!(http_body(&reqs[1]), r#"{"slug":"fresh-maker"}"#);
+
+        // 2. Organization push with `--org suessco` skips GET /v1/account & POST /v1/publisher completely!
+        let org_policy = serde_json::to_vec(&json!({ "require_e2ee": false }))?;
+        let created_org_proj = serde_json::to_vec(&json!({
+            "project": { "publisher": "suessco", "project": "sensor-hub" },
+            "title": "Onboard Board",
+            "description": "",
+            "visibility": "private",
+            "org_slug": "suessco",
+            "role": "owner",
+            "e2ee_enabled": false,
+            "updated_at": 1_765_012_100u64
+        }))?;
+        let (url2, seen2, handle2) = spawn_mock_hub(vec![
+            (404, "application/json", not_found.clone()),
+            (404, "application/json", not_found),
+            (200, "application/json", org_policy),
+            (200, "application/json", created_org_proj),
+            (200, "application/json", rev_reply),
+        ])?;
+        let client2 = ProjectSyncClient::new(&url2, Secret::new("tok_cli_org").ok_or("tok")?)?;
+        let store_path2 = dir.path().join("store-org.json");
+        let mut store2 = ProjectSyncStore::default();
+        let opts2 = parse_push_args(&[
+            board_path.display().to_string(),
+            "--org".into(),
+            "suessco".into(),
+            "--project".into(),
+            "sensor-hub".into(),
+            "--private".into(),
+        ])?;
+        let reply2 = push_with_client(
+            &client2,
+            &mut store2,
+            &store_path2,
+            &opts2,
+            &[],
+            &manifest,
+            None,
+        )?;
+        let _ = handle2.join();
+        assert_eq!(reply2["synced"], true);
+        assert_eq!(reply2["project"], "suessco/sensor-hub");
+        let reqs2 = seen2.lock().map_err(|_| "lock")?;
+        assert!(reqs2.iter().all(|r| !r.starts_with("POST /v1/publisher ")));
+        assert!(reqs2.iter().all(|r| !r.starts_with("GET /v1/account ")));
+        assert!(reqs2[2].starts_with("GET /v1/orgs/suessco/policy "));
+        assert!(reqs2[3].starts_with("POST /v1/projects "));
+        assert!(http_body(&reqs2[3]).contains(r#""org_slug":"suessco""#));
         Ok(())
     }
 }

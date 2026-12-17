@@ -30,6 +30,9 @@ pub enum ProgramHubAction {
     SelectOrg {
         org_slug: String,
     },
+    SyncBoardToOrg {
+        org_slug: String,
+    },
     SelectProject {
         project: SyncProjectRef,
     },
@@ -481,6 +484,19 @@ pub fn program_hub_panel_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Pro
             if let Some(detail) = state.org_detail.clone() {
                 ui.add_space(6.0);
                 ui_kit::section_heading(ui, &format!("Projects in {}", detail.org.name));
+                kit::actions(ui, |ui| {
+                    if ui_kit::button(
+                        ui,
+                        format!("Sync current board to {}", detail.org.name),
+                        Button::Primary,
+                    )
+                    .clicked()
+                    {
+                        actions.push(ProgramHubAction::SyncBoardToOrg {
+                            org_slug: detail.org.slug.clone(),
+                        });
+                    }
+                });
                 if detail.projects.is_empty() {
                     kit::note(ui, "No projects in this organization yet.");
                 } else {

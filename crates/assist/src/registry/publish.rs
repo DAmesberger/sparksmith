@@ -199,7 +199,7 @@ impl RegistryClient {
     ) -> Result<Publisher, String> {
         let body = serde_json::to_value(PublisherRequest {
             slug: slug.clone(),
-            key,
+            key: Some(key),
         })
         .map_err(|e| e.to_string())?;
         let reply = self.signed(&Route::Publisher, Some(&body))?;
