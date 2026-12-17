@@ -41,8 +41,8 @@ use crate::instances;
 use crate::library::{Rotation, TextMetric};
 use crate::model::block::SheetBlockRegion;
 use crate::model::{
-    ComponentInstance, Label, LabelKind, Paper, PaperOrientation, PortShape, PowerStyle, Project,
-    SheetSide, SymbolOccurrence, Wire, WireEnd,
+    ComponentInstance, Corner, Label, LabelKind, Paper, PaperOrientation, PortShape, PowerStyle,
+    Project, SheetPinRef, SheetSide, SymbolOccurrence, Wire, WireEnd,
 };
 use crate::nets;
 use crate::units::{NM_PER_MM, Nm, PointNm};
@@ -86,6 +86,9 @@ pub(super) const EPS_MM: f64 = 1e-4;
 /// Maximum usable page fill density before auto-promoting paper or splitting
 /// into hierarchical child sheets (Locked D3: 65%).
 const MAX_PAGE_DENSITY: f64 = 0.65;
+/// Minimum component count before auto-splitting a schematic into hierarchical
+/// child sheets; smaller boards stay on a single A4/A3/A2/A1 sheet.
+const MIN_MULTI_SHEET_PARTS: usize = 30;
 /// Maximum single-sheet component count on A3 before auto-splitting into
 /// hierarchical multi-sheet diagrams (Locked D3: ~35–40 parts).
 const MAX_SINGLE_SHEET_PARTS_A3: usize = 40;
@@ -421,11 +424,14 @@ pub fn auto_layout(project: &mut Project, params: AutoLayoutParams) -> Result<Au
             None
         };
 
-    // If A3 overflows (or dense >40-part sheet!) and sheet can become a hierarchical
-    // root diagram, auto-split along low-cut FM community cuts!
+    // If A3 overflows (or dense >40-part sheet!) and sheet has enough parts to
+    // justify a hierarchical root block diagram, auto-split along low-cut FM
+    // community cuts! Smaller (< 30-part) boards stay on ONE single sheet
+    // (promoting A3 -> A2 -> A1 below if needed).
     if single_sheet_fit.is_none()
         && !has_existing_hierarchy
         && !has_multi_sheet_units
+        && sheet_instances.len() >= MIN_MULTI_SHEET_PARTS
         && groups.len() >= 2
     {
         return auto_paginate_multi_sheet(
@@ -445,8 +451,8 @@ pub fn auto_layout(project: &mut Project, params: AutoLayoutParams) -> Result<Au
         );
     }
 
-    // Commit single-sheet placement (upgrading to A3/A2 if single-sheet fallback
-    // is forced on an already-hierarchical sheet so nothing ever clips!).
+    // Commit single-sheet placement (upgrading to A3/A2/A1 if single-sheet
+    // fallback is used so nothing ever clips!).
     let group_deltas = match single_sheet_fit {
         Some((_, _, deltas)) => deltas,
         None => {
@@ -461,9 +467,13 @@ pub fn auto_layout(project: &mut Project, params: AutoLayoutParams) -> Result<Au
                     &flow,
                     &net_infos,
                 )? {
-                    if paper != cur_page.paper {
+                    if paper != cur_page.paper
+                        || cur_page.orientation != PaperOrientation::Landscape
+                    {
                         sheets::set_page(project, sheet, paper, PaperOrientation::Landscape)?;
-                        report.promoted_paper = Some(paper);
+                        if paper != cur_page.paper {
+                            report.promoted_paper = Some(paper);
+                        }
                     }
                     chosen = Some(deltas);
                     break;
@@ -671,10 +681,49 @@ fn auto_paginate_multi_sheet(
     for (gi, &bucket) in partition.iter().enumerate() {
         bucket_groups.entry(bucket).or_default().push(gi);
     }
-    let ordered_buckets: Vec<Vec<usize>> = bucket_groups.into_values().collect();
+    let mut ordered_buckets: Vec<Vec<usize>> = bucket_groups.into_values().collect();
     if ordered_buckets.len() < 2 {
         return Err(invalid("Unable to split schematic into multiple sheets."));
     }
+    // Sort buckets left-to-right by signal flow (mean `flow.ranks`, then mean
+    // functional column, then smallest group key for determinism) so power/input
+    // blocks sit on the left, MCU/core in the middle, and outputs/IO on the right.
+    ordered_buckets.sort_by(|a, b| {
+        let mean_rank = |gs: &[usize]| -> f64 {
+            if gs.is_empty() {
+                return 0.0;
+            }
+            let sum: usize = gs
+                .iter()
+                .map(|&gi| {
+                    flow.ranks
+                        .get(gi)
+                        .copied()
+                        .unwrap_or_else(|| groups.get(gi).map_or(0, |g| g.column.index()))
+                })
+                .sum();
+            sum as f64 / gs.len() as f64
+        };
+        let mean_col = |gs: &[usize]| -> f64 {
+            if gs.is_empty() {
+                return 0.0;
+            }
+            let sum: usize = gs
+                .iter()
+                .map(|&gi| groups.get(gi).map_or(0, |g| g.column.index()))
+                .sum();
+            sum as f64 / gs.len() as f64
+        };
+        let min_key = |gs: &[usize]| {
+            gs.iter()
+                .filter_map(|&gi| groups.get(gi).map(|g| g.key))
+                .min()
+        };
+        mean_rank(a)
+            .total_cmp(&mean_rank(b))
+            .then_with(|| mean_col(a).total_cmp(&mean_col(b)))
+            .then_with(|| min_key(a).cmp(&min_key(b)))
+    });
 
     // Collect rigid block internal geometry per group before clearing root wires.
     let mut rigid_wires: BTreeSet<Id> = BTreeSet::new();
@@ -701,18 +750,10 @@ fn auto_paginate_multi_sheet(
         l.sheet != root_sheet || rigid_labels.contains(&l.id) || protected.labels.contains(&l.id)
     });
 
-    // Ensure root sheet has plenty of breathing room for the block diagram (A4 or A3).
-    let root_paper = if ordered_buckets.len() > 4 {
-        Paper::A3
-    } else {
-        project.sheet(root_sheet).map_or(Paper::A4, |s| s.paper)
-    };
-    if project.sheet(root_sheet).map(|s| s.paper) != Some(root_paper) {
-        sheets::set_page(project, root_sheet, root_paper, PaperOrientation::Landscape)?;
-        report.promoted_paper = Some(root_paper);
-    }
+    let orig_root_paper = project.sheet(root_sheet).map_or(Paper::A4, |s| s.paper);
 
-    // Create child sheets and place their SheetSymbols cleanly on `root_sheet`.
+    // Create child sheets and initial SheetSymbols on `root_sheet` (sized,
+    // packed, pinned, and wired by `layout_and_wire_root_sheet_symbols` below).
     let mut child_sheets: Vec<(SheetId, Id, BTreeSet<Id>)> =
         Vec::with_capacity(ordered_buckets.len());
     let mut inst_to_child_sheet: BTreeMap<Id, SheetId> = BTreeMap::new();
@@ -728,23 +769,20 @@ fn auto_paginate_multi_sheet(
         .cloned()
         .ok_or_else(|| invalid("Unknown sheet."))?;
     let [r_left, r_top] = root_page.top_left();
-    let [r_w, r_h] = root_page.size_mm();
-    let r_inner_w = r_w - 2.0 * PAGE_MARGIN_MM;
-    let sym_w = 55.88_f64
-        .min((r_inner_w / ordered_buckets.len() as f64) - 15.24)
-        .max(30.48);
-    let sym_h = 40.64_f64;
 
     for (bi, g_indices) in ordered_buckets.iter().enumerate() {
         let mut bucket_insts = BTreeSet::new();
         for &gi in g_indices {
-            bucket_insts.extend(groups[gi].instances.iter().copied());
+            if let Some(g) = groups.get(gi) {
+                bucket_insts.extend(g.instances.iter().copied());
+            }
         }
         // Pick a unique readable sheet name from the largest community in this bucket.
         let base_name = g_indices
             .iter()
-            .max_by_key(|&&gi| groups[gi].instances.len())
-            .map(|&gi| groups[gi].name.clone())
+            .filter_map(|&gi| groups.get(gi))
+            .max_by_key(|g| g.instances.len())
+            .map(|g| g.name.clone())
             .unwrap_or_else(|| format!("Subsystem {}", bi + 1));
         let mut sheet_name = base_name.clone();
         let mut suffix = 2usize;
@@ -753,18 +791,10 @@ fn auto_paginate_multi_sheet(
             suffix += 1;
         }
 
-        // Initial sheet symbol grid slot on root sheet (refined after syncing pins!).
-        let cols_per_row = ordered_buckets.len().clamp(1, 3);
-        let col = bi % cols_per_row;
-        let row = bi / cols_per_row;
-        let sx = snap_mm(
-            r_left + PAGE_MARGIN_MM + col as f64 * (sym_w + 25.4),
-            GRID_MM,
-        );
-        let sy = snap_mm(
-            (r_top - PAGE_MARGIN_MM - row as f64 * (sym_h + 25.4)).max(r_top - r_h + 55.88 + sym_h),
-            GRID_MM,
-        );
+        let init_pos = [
+            snap_mm(r_left + PAGE_MARGIN_MM, GRID_MM),
+            snap_mm(r_top - PAGE_MARGIN_MM, GRID_MM),
+        ];
 
         let (sym_id, child_id) = sheets::place_symbol(
             project,
@@ -772,8 +802,8 @@ fn auto_paginate_multi_sheet(
                 sheet: root_sheet,
                 child: None,
                 name: Some(sheet_name),
-                position: sheet_point([sx, sy])?,
-                size: sheet_point([sym_w, sym_h])?,
+                position: sheet_point(init_pos)?,
+                size: sheet_point([30.48, 20.32])?,
             },
         )?;
         // Default child sheets to A3 landscape if >18 parts, else A4 landscape (auto-promoted below if needed).
@@ -854,8 +884,8 @@ fn auto_paginate_multi_sheet(
 
     // Seed each child sheet with its preserved electrical connectivity (power ports,
     // hierarchical ports for cross-sheet signals, and local labels for intra-sheet
-    // signals), then run our full single-sheet layout + channel router on EACH child sheet!
-    for &(child_id, sym_id, ref bucket_insts) in &child_sheets {
+    // signals), then lay out & wire the root block diagram before laying out each child!
+    for &(child_id, _, ref bucket_insts) in &child_sheets {
         // Attach clean initial labels per net on `child_id` so the child sheet
         // snapshots exact electrical nets & hierarchical port intent!
         for net in net_infos {
@@ -899,15 +929,19 @@ fn auto_paginate_multi_sheet(
                 )?;
             }
         }
-
-        // Sync hierarchical SheetPins onto this child's SheetSymbol on `root_sheet`,
-        // distributing pins neatly down left & right edges and keeping the box inside root page!
-        sync_and_pack_sheet_symbol_pins(project, sym_id, &cross_sheet_nets, child_id)?;
     }
 
-    // Position SheetSymbols neatly inside `root_sheet`'s `SafeRect \ TITLE_BLOCK_MM`
-    // and connect matching SheetPins across symbols on `root_sheet` via clean local labels!
-    pack_and_connect_root_sheet_symbols(project, root_sheet)?;
+    // Size, pack, pin (facing edges, vertically centered & Y-aligned), and
+    // connect all SheetSymbols on `root_sheet` with direct orthogonal wires on
+    // adjacent facing 2-pin nets (and clean outward stubs only for fanout/non-adjacent)!
+    layout_and_wire_root_sheet_symbols(
+        project,
+        root_sheet,
+        &child_sheets,
+        &cross_sheet_nets,
+        orig_root_paper,
+        &mut report,
+    )?;
 
     // Reconcile hierarchy & nets so child sheets have complete reconciled nets!
     hierarchy::reconcile(pre_split_project, project, true, || false)?;
@@ -1010,182 +1044,772 @@ fn auto_paginate_multi_sheet(
     Ok(report)
 }
 
-/// Add hierarchical `SheetPin`s to `sym_id` for every cross-sheet net touching
-/// `child_id`, split neatly between `Left` and `Right` sides and resizing the
-/// symbol box cleanly to fit.
-fn sync_and_pack_sheet_symbol_pins(
-    project: &mut Project,
-    sym_id: Id,
-    cross_sheet_nets: &BTreeMap<Id, (String, BTreeSet<SheetId>)>,
-    child_id: SheetId,
-) -> Result<()> {
-    let mut names: Vec<String> = cross_sheet_nets
-        .values()
-        .filter(|(_, sheets)| sheets.contains(&child_id))
-        .map(|(name, _)| name.clone())
-        .collect();
-    names.sort();
-    names.dedup();
-    if names.is_empty() {
-        return Ok(());
-    }
+/// Minimum width (mm) of a hierarchical `SheetSymbol` on the root block diagram.
+const ROOT_SYM_MIN_W_MM: f64 = 30.48;
+/// Maximum width (mm) of a hierarchical `SheetSymbol` on the root block diagram.
+const ROOT_SYM_MAX_W_MM: f64 = 76.2;
+/// Minimum height (mm) of a hierarchical `SheetSymbol` on the root block diagram.
+const ROOT_SYM_MIN_H_MM: f64 = 20.32;
+/// Vertical pitch (mm) between adjacent `SheetPin`s on one edge of a `SheetSymbol`.
+const ROOT_PIN_PITCH_MM: f64 = 5.08;
+/// Minimum vertical margin (mm) between top/bottom `SheetPin` and box corners.
+const ROOT_PIN_MARGIN_MM: f64 = 5.08;
+/// Vertical gap (mm) between wrapped rows of `SheetSymbol`s on the root block diagram.
+const ROOT_ROW_GAP_MM: f64 = 20.32;
 
-    let half = names.len().div_ceil(2);
-    let pitch_mm = 5.08;
-    let needed_h = snap_up_mm(((half + 1) as f64 * pitch_mm).max(25.4), GRID_MM);
-    let max_name_len = names.iter().map(String::len).max().unwrap_or(6);
-    let needed_w = snap_up_mm(
-        (max_name_len as f64 * 2.2 + 24.0).clamp(40.64, 76.2),
-        GRID_MM,
-    );
-
-    sheets::resize_symbol(project, sym_id, sheet_point([needed_w, needed_h])?)?;
-
-    for (idx, name) in names.into_iter().enumerate() {
-        let (side, slot) = if idx < half {
-            (SheetSide::Left, idx)
-        } else {
-            (SheetSide::Right, idx - half)
-        };
-        let offset_mm = snap_mm((slot + 1) as f64 * pitch_mm, GRID_MM);
-        let offset = Nm::from_mm_f64_rounded(offset_mm).map_err(|_| invalid(super::POINT_RANGE))?;
-        sheets::add_pin(
-            project,
-            NewSheetPin {
-                symbol: sym_id,
-                name,
-                shape: PortShape::Bidirectional,
-                side,
-                offset,
-            },
-        )?;
-    }
-    Ok(())
+/// One deduplicated cross-sheet signal net spanning two or more ordered child sheets.
+#[derive(Clone, Debug)]
+struct RootCrossNet {
+    name: String,
+    /// Sorted indices (`0..n`) into `child_sheets`.
+    sheets: Vec<usize>,
 }
 
-/// Pack all `SheetSymbol`s on `root_sheet` strictly inside `SafeRect \ TITLE_BLOCK_MM`
-/// and attach matching local net labels to every `SheetPin` so inter-sheet nets
-/// join cleanly across the hierarchy with zero overlapping symbols or labels.
-fn pack_and_connect_root_sheet_symbols(project: &mut Project, root_sheet: SheetId) -> Result<()> {
-    let sym_ids: Vec<Id> = project
-        .sheet_symbols
-        .iter()
-        .filter(|s| s.sheet == root_sheet)
-        .map(|s| s.id)
-        .collect();
-    if sym_ids.is_empty() {
+/// Planned placement of one `SheetPin` on the left or right edge of a `SheetSymbol`.
+#[derive(Clone, Debug)]
+struct PlannedRootPin {
+    net_idx: usize,
+    name: String,
+    /// Partner child index when this net touches exactly 2 child sheets.
+    partner: Option<usize>,
+}
+
+/// Assign facing-edge `SheetPin`s, size each `SheetSymbol` tightly to its pins
+/// and title, pack rows cleanly inside `SafeRect \ TITLE_BLOCK_MM`, align
+/// adjacent 2-endpoint facing pins in Y, connect adjacent facing pins with
+/// direct orthogonal wires (zero redundant `Local` stub labels!), and attach
+/// outward `Local` stubs only for fanout (`> 2` sheets) or non-adjacent/cross-row
+/// nets.
+fn layout_and_wire_root_sheet_symbols(
+    project: &mut Project,
+    root_sheet: SheetId,
+    child_sheets: &[(SheetId, Id, BTreeSet<Id>)],
+    cross_sheet_nets: &BTreeMap<Id, (String, BTreeSet<SheetId>)>,
+    orig_root_paper: Paper,
+    report: &mut AutoLayoutReport,
+) -> Result<()> {
+    let n = child_sheets.len();
+    if n == 0 {
         return Ok(());
     }
 
-    // Ensure root sheet paper is large enough for all sheet symbols + their side labels.
-    let mut placed = false;
-    for paper in [Paper::A4, Paper::A3, Paper::A2] {
-        let Some(page) = project.sheet(root_sheet).cloned() else {
-            break;
-        };
-        let [left, top] = page.top_left();
-        let [w, h] = paper.portrait_mm();
-        let [pw, ph] = [h, w]; // Landscape
-        let inner = Bounds {
-            min: [left + PAGE_MARGIN_MM, top - ph + PAGE_MARGIN_MM],
-            max: [left + pw - PAGE_MARGIN_MM, top - PAGE_MARGIN_MM],
-        };
-        let tb = Bounds {
-            min: [
-                left + pw - scene::FRAME_INNER_MM - scene::TITLE_BLOCK_MM[0] - 5.08,
-                top - ph + scene::FRAME_INNER_MM,
-            ],
-            max: [
-                left + pw - scene::FRAME_INNER_MM,
-                top - ph + scene::FRAME_INNER_MM + scene::TITLE_BLOCK_MM[1] + 5.08,
-            ],
-        };
+    let (cross_nets, left_pins, right_pins) = plan_root_sheet_pins(child_sheets, cross_sheet_nets);
 
-        let label_pad_x = 22.86;
-        let row_gap = 15.24;
-        let mut cursor_x = snap_up_mm(inner.min[0] + label_pad_x, GRID_MM);
-        let mut cursor_y = snap_down_mm(inner.max[1] - 5.08, GRID_MM);
-        let mut row_min_y = cursor_y;
-        let mut positions: Vec<(Id, Point)> = Vec::with_capacity(sym_ids.len());
-        let mut fits = true;
+    // 1. Compute tight proportional (width, height) for every SheetSymbol and resize.
+    let mut sym_sizes: Vec<[f64; 2]> = Vec::with_capacity(n);
+    for (i, &(child_id, sym_id, _)) in child_sheets.iter().enumerate() {
+        let title = project
+            .sheet_symbol(sym_id)
+            .and_then(|s| s.name.clone())
+            .or_else(|| project.sheet(child_id).map(|s| s.name.clone()))
+            .unwrap_or_default();
+        let max_left_len = left_pins
+            .get(i)
+            .and_then(|ps| ps.iter().map(|p| p.name.len()).max())
+            .unwrap_or(0);
+        let max_right_len = right_pins
+            .get(i)
+            .and_then(|ps| ps.iter().map(|p| p.name.len()).max())
+            .unwrap_or(0);
+        let left_in = if max_left_len > 0 {
+            1.8 + 0.95 * max_left_len as f64
+        } else {
+            0.0
+        };
+        let right_in = if max_right_len > 0 {
+            1.8 + 0.95 * max_right_len as f64
+        } else {
+            0.0
+        };
+        let pin_w = if max_left_len > 0 && max_right_len > 0 {
+            left_in + right_in + 6.0
+        } else if max_left_len > 0 || max_right_len > 0 {
+            left_in + right_in + 8.0
+        } else {
+            0.0
+        };
+        let title_w = 1.14 * title.len() as f64 + 6.0;
+        let needed_w = snap_up_mm(
+            pin_w
+                .max(title_w)
+                .clamp(ROOT_SYM_MIN_W_MM, ROOT_SYM_MAX_W_MM),
+            GRID_MM,
+        );
 
-        for &sid in &sym_ids {
-            let Some(sym) = project.sheet_symbol(sid) else {
-                continue;
-            };
-            let [sw, sh] = sym.size_mm();
-            if cursor_x + sw + label_pad_x > inner.max[0] {
-                cursor_x = snap_up_mm(inner.min[0] + label_pad_x, GRID_MM);
-                cursor_y = snap_down_mm(row_min_y - row_gap, GRID_MM);
-                row_min_y = cursor_y;
-            }
-            let box_with_labels = Bounds {
-                min: [cursor_x - label_pad_x, cursor_y - sh - 5.08],
-                max: [cursor_x + sw + label_pad_x, cursor_y + 5.08],
-            };
-            if box_with_labels.min[1] < inner.min[1]
-                || box_with_labels.max[0] > inner.max[0]
-                || bounds_overlap(&box_with_labels, &tb)
-            {
-                fits = false;
-                break;
-            }
-            positions.push((sid, [cursor_x, cursor_y]));
-            row_min_y = row_min_y.min(cursor_y - sh);
-            cursor_x = snap_up_mm(cursor_x + sw + 2.0 * label_pad_x + 10.16, GRID_MM);
-        }
+        let left_cnt = left_pins.get(i).map_or(0, Vec::len);
+        let right_cnt = right_pins.get(i).map_or(0, Vec::len);
+        let max_side_pins = left_cnt.max(right_cnt);
+        let raw_h = if max_side_pins == 0 {
+            ROOT_SYM_MIN_H_MM
+        } else {
+            ((max_side_pins - 1) as f64 * ROOT_PIN_PITCH_MM + 2.0 * ROOT_PIN_MARGIN_MM)
+                .max(ROOT_SYM_MIN_H_MM)
+        };
+        // Snap height up to `2 * GRID_MM` (5.08 mm) so half-height is always an exact
+        // `GRID_MM` multiple and vertically centered pins align cleanly across boxes!
+        let needed_h = snap_up_mm(raw_h, 2.0 * GRID_MM);
 
+        sheets::resize_symbol(project, sym_id, sheet_point([needed_w, needed_h])?)?;
+        sym_sizes.push([needed_w, needed_h]);
+    }
+
+    // 2. Pack SheetSymbols into left-to-right signal-flow rows strictly inside
+    //    `SafeRect \ TITLE_BLOCK_MM` on the smallest landscape paper that fits.
+    let candidate_papers: &[Paper] = match orig_root_paper {
+        Paper::A4 => &[Paper::A4, Paper::A3, Paper::A2, Paper::A1],
+        Paper::A3 => &[Paper::A3, Paper::A2, Paper::A1],
+        Paper::A2 => &[Paper::A2, Paper::A1],
+        _ => &[orig_root_paper, Paper::A3, Paper::A2, Paper::A1],
+    };
+
+    let page_top_left = project
+        .sheet(root_sheet)
+        .map_or([0.0, 0.0], |s| s.top_left());
+    let mut chosen: Option<(Paper, Vec<Point>, Vec<bool>)> = None;
+    let mut fallback: Option<(Paper, Vec<Point>, Vec<bool>)> = None;
+
+    for &paper in candidate_papers {
+        let (positions, same_row_next, fits) =
+            pack_root_sheet_rows(page_top_left, paper, &sym_sizes, &left_pins, &right_pins);
         if fits {
-            sheets::set_page(project, root_sheet, paper, PaperOrientation::Landscape)?;
-            for (sid, pos) in positions {
-                sheets::move_symbol(project, sid, sheet_point(pos)?)?;
-            }
-            placed = true;
+            chosen = Some((paper, positions, same_row_next));
             break;
+        }
+        fallback = Some((paper, positions, same_row_next));
+    }
+
+    let Some((chosen_paper, sym_positions, same_row_next)) = chosen.or(fallback) else {
+        return Ok(());
+    };
+    if project.sheet(root_sheet).map(|s| (s.paper, s.orientation))
+        != Some((chosen_paper, PaperOrientation::Landscape))
+    {
+        sheets::set_page(
+            project,
+            root_sheet,
+            chosen_paper,
+            PaperOrientation::Landscape,
+        )?;
+    }
+    if chosen_paper != orig_root_paper {
+        report.promoted_paper = Some(chosen_paper);
+    }
+    for (i, &(_, sym_id, _)) in child_sheets.iter().enumerate() {
+        if let Some(&pos) = sym_positions.get(i) {
+            sheets::move_symbol(project, sym_id, sheet_point(pos)?)?;
         }
     }
 
-    let _ = placed;
+    // 3. Vertically center pins along each edge and align facing direct-wire
+    //    pin blocks across adjacent same-row symbols to matching world Y.
+    let mut left_start: Vec<f64> = vec![0.0; n];
+    let mut right_start: Vec<f64> = vec![0.0; n];
+    for i in 0..n {
+        let h = sym_sizes.get(i).map_or(ROOT_SYM_MIN_H_MM, |s| s[1]);
+        let lc = left_pins.get(i).map_or(0, Vec::len);
+        let rc = right_pins.get(i).map_or(0, Vec::len);
+        if lc > 0 {
+            let span = (lc - 1) as f64 * ROOT_PIN_PITCH_MM;
+            left_start[i] = snap_mm((h - span) * 0.5, GRID_MM).max(ROOT_PIN_MARGIN_MM);
+        }
+        if rc > 0 {
+            let span = (rc - 1) as f64 * ROOT_PIN_PITCH_MM;
+            right_start[i] = snap_mm((h - span) * 0.5, GRID_MM).max(ROOT_PIN_MARGIN_MM);
+        }
+    }
 
-    // Connect each SheetPin on `root_sheet` to a crisp outward Local label of
-    // the same net name so matching pins across symbols join cleanly!
-    let pin_specs: Vec<(Id, String, Point, SheetSide)> = project
-        .sheet_symbols
+    for (i, r_start) in right_start.iter_mut().enumerate().take(n.saturating_sub(1)) {
+        if !same_row_next.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let j = i + 1;
+        let direct_cnt = right_pins
+            .get(i)
+            .map_or(0, |ps| ps.iter().filter(|p| p.partner == Some(j)).count());
+        if direct_cnt == 0 {
+            continue;
+        }
+        let Some(&pos_i) = sym_positions.get(i) else {
+            continue;
+        };
+        let Some(&pos_j) = sym_positions.get(j) else {
+            continue;
+        };
+        let h_i = sym_sizes.get(i).map_or(ROOT_SYM_MIN_H_MM, |s| s[1]);
+        let h_j = sym_sizes.get(j).map_or(ROOT_SYM_MIN_H_MM, |s| s[1]);
+        let rc = right_pins.get(i).map_or(0, Vec::len);
+        let lc = left_pins.get(j).map_or(0, Vec::len);
+        if rc == 0 || lc == 0 {
+            continue;
+        }
+        let y_r0 = pos_i[1] - *r_start;
+        let y_l0 = pos_j[1] - left_start[j];
+        if (y_r0 - y_l0).abs() <= EPS_MM {
+            continue;
+        }
+        let fits_edge = |start: f64, cnt: usize, h: f64| -> bool {
+            let end = start + (cnt - 1) as f64 * ROOT_PIN_PITCH_MM;
+            start >= ROOT_PIN_MARGIN_MM - EPS_MM && end <= h - ROOT_PIN_MARGIN_MM + EPS_MM
+        };
+        let cand_l = snap_mm(pos_j[1] - y_r0, GRID_MM);
+        let cand_r = snap_mm(pos_i[1] - y_l0, GRID_MM);
+        if fits_edge(cand_l, lc, h_j) {
+            left_start[j] = cand_l;
+        } else if fits_edge(cand_r, rc, h_i) {
+            *r_start = cand_r;
+        } else {
+            let mid_y = snap_mm((y_r0 + y_l0) * 0.5, GRID_MM);
+            let mid_r = snap_mm(pos_i[1] - mid_y, GRID_MM);
+            let mid_l = snap_mm(pos_j[1] - mid_y, GRID_MM);
+            if fits_edge(mid_r, rc, h_i) && fits_edge(mid_l, lc, h_j) {
+                *r_start = mid_r;
+                left_start[j] = mid_l;
+            }
+        }
+    }
+
+    // 4. Create all SheetPins on the root SheetSymbols.
+    let mut pin_ids: BTreeMap<(usize, usize), Id> = BTreeMap::new();
+    for (i, &(_, sym_id, _)) in child_sheets.iter().enumerate() {
+        for (slot, plan) in left_pins.get(i).into_iter().flatten().enumerate() {
+            let offset_mm = snap_mm(left_start[i] + slot as f64 * ROOT_PIN_PITCH_MM, GRID_MM);
+            let offset =
+                Nm::from_mm_f64_rounded(offset_mm).map_err(|_| invalid(super::POINT_RANGE))?;
+            let pid = sheets::add_pin(
+                project,
+                NewSheetPin {
+                    symbol: sym_id,
+                    name: plan.name.clone(),
+                    shape: PortShape::Bidirectional,
+                    side: SheetSide::Left,
+                    offset,
+                },
+            )?;
+            pin_ids.insert((i, plan.net_idx), pid);
+        }
+        for (slot, plan) in right_pins.get(i).into_iter().flatten().enumerate() {
+            let offset_mm = snap_mm(right_start[i] + slot as f64 * ROOT_PIN_PITCH_MM, GRID_MM);
+            let offset =
+                Nm::from_mm_f64_rounded(offset_mm).map_err(|_| invalid(super::POINT_RANGE))?;
+            let pid = sheets::add_pin(
+                project,
+                NewSheetPin {
+                    symbol: sym_id,
+                    name: plan.name.clone(),
+                    shape: PortShape::Bidirectional,
+                    side: SheetSide::Right,
+                    offset,
+                },
+            )?;
+            pin_ids.insert((i, plan.net_idx), pid);
+        }
+    }
+
+    // 5. Connect adjacent facing 2-pin nets directly with clean orthogonal wires
+    //    (ZERO redundant duplicate Local stubs!) and connect non-adjacent/fanout
+    //    nets with clean outward Local net-label stubs.
+    wire_root_sheet_channels(
+        project,
+        root_sheet,
+        &cross_nets,
+        &left_pins,
+        &right_pins,
+        &same_row_next,
+        &pin_ids,
+    )
+}
+
+/// Deduplicate `cross_sheet_nets` and assign each `(net, child_idx)` to the
+/// facing edge (`SheetSide::Right` toward partners `j > i`, `SheetSide::Left`
+/// toward partners `j < i`), ordering direct adjacent pins identically first.
+fn plan_root_sheet_pins(
+    child_sheets: &[(SheetId, Id, BTreeSet<Id>)],
+    cross_sheet_nets: &BTreeMap<Id, (String, BTreeSet<SheetId>)>,
+) -> (
+    Vec<RootCrossNet>,
+    Vec<Vec<PlannedRootPin>>,
+    Vec<Vec<PlannedRootPin>>,
+) {
+    let n = child_sheets.len();
+    let child_index: BTreeMap<SheetId, usize> = child_sheets
         .iter()
-        .filter(|s| s.sheet == root_sheet)
-        .flat_map(|s| {
-            s.pins
-                .iter()
-                .map(|p| (p.id, p.name.clone(), s.pin_position(p), p.side))
+        .enumerate()
+        .map(|(idx, (child_id, _, _))| (*child_id, idx))
+        .collect();
+
+    let mut by_key: BTreeMap<String, (String, BTreeSet<usize>)> = BTreeMap::new();
+    for (name, sheets_set) in cross_sheet_nets.values() {
+        let key = name.to_lowercase();
+        let entry = by_key
+            .entry(key)
+            .or_insert_with(|| (name.clone(), BTreeSet::new()));
+        for cs in sheets_set {
+            if let Some(&idx) = child_index.get(cs) {
+                entry.1.insert(idx);
+            }
+        }
+    }
+
+    let cross_nets: Vec<RootCrossNet> = by_key
+        .into_values()
+        .filter(|(_, s)| s.len() >= 2)
+        .map(|(name, s)| RootCrossNet {
+            name,
+            sheets: s.into_iter().collect(),
         })
         .collect();
 
-    for (pin_id, name, pin_pt, side) in pin_specs {
-        let (dx, rot) = match side {
-            SheetSide::Left => (-5.08, Rotation::R180),
-            SheetSide::Right => (5.08, Rotation::R0),
-            SheetSide::Top => (0.0, Rotation::R90),
-            SheetSide::Bottom => (0.0, Rotation::R270),
+    let mut left_pins: Vec<Vec<PlannedRootPin>> = vec![Vec::new(); n];
+    let mut right_pins: Vec<Vec<PlannedRootPin>> = vec![Vec::new(); n];
+
+    for (net_idx, net) in cross_nets.iter().enumerate() {
+        let partner_for = |i: usize| -> Option<usize> {
+            if net.sheets.len() == 2 {
+                net.sheets.iter().copied().find(|&j| j != i)
+            } else {
+                None
+            }
         };
-        let dy = match side {
-            SheetSide::Top => 5.08,
-            SheetSide::Bottom => -5.08,
-            _ => 0.0,
+        for &i in &net.sheets {
+            let left_cnt = net.sheets.iter().filter(|&&j| j < i).count();
+            let right_cnt = net.sheets.iter().filter(|&&j| j > i).count();
+            let go_right = if right_cnt > 0 && left_cnt == 0 {
+                true
+            } else if left_cnt > 0 && right_cnt == 0 {
+                false
+            } else if right_cnt > left_cnt {
+                true
+            } else if left_cnt > right_cnt {
+                false
+            } else {
+                right_pins.get(i).map_or(0, Vec::len) < left_pins.get(i).map_or(0, Vec::len)
+            };
+            let plan = PlannedRootPin {
+                net_idx,
+                name: net.name.clone(),
+                partner: partner_for(i),
+            };
+            if go_right {
+                if let Some(v) = right_pins.get_mut(i) {
+                    v.push(plan);
+                }
+            } else if let Some(v) = left_pins.get_mut(i) {
+                v.push(plan);
+            }
+        }
+    }
+
+    // Place direct adjacent partner pins first (sorted identically by name) so
+    // facing edges share exact monotonic order and align horizontally!
+    for i in 0..n {
+        if let Some(rp) = right_pins.get_mut(i) {
+            rp.sort_by(|a, b| {
+                let a_adj = a.partner == Some(i + 1);
+                let b_adj = b.partner == Some(i + 1);
+                b_adj.cmp(&a_adj).then_with(|| a.name.cmp(&b.name))
+            });
+        }
+        if let Some(lp) = left_pins.get_mut(i) {
+            lp.sort_by(|a, b| {
+                let a_adj = i > 0 && a.partner == Some(i - 1);
+                let b_adj = i > 0 && b.partner == Some(i - 1);
+                b_adj.cmp(&a_adj).then_with(|| a.name.cmp(&b.name))
+            });
+        }
+    }
+
+    (cross_nets, left_pins, right_pins)
+}
+
+/// Horizontal clearance (mm) required outside a `SheetSymbol` edge for any
+/// outward `Local` net-label stubs (0.0 when every pin on the edge is directly wired).
+fn root_stub_extent_mm(
+    pins: &[PlannedRootPin],
+    is_direct: impl Fn(&PlannedRootPin) -> bool,
+) -> f64 {
+    let max_len = pins
+        .iter()
+        .filter(|p| !is_direct(p))
+        .map(|p| p.name.len())
+        .max()
+        .unwrap_or(0);
+    if max_len == 0 {
+        0.0
+    } else {
+        snap_up_mm((5.08 + 0.95 * max_len as f64 + 4.5).max(12.70), GRID_MM)
+    }
+}
+
+/// Pack root `SheetSymbol`s left-to-right into balanced rows on `paper`
+/// (landscape), returning `(positions, same_row_next, fits_cleanly)`.
+fn pack_root_sheet_rows(
+    page_top_left: Point,
+    paper: Paper,
+    sym_sizes: &[[f64; 2]],
+    left_pins: &[Vec<PlannedRootPin>],
+    right_pins: &[Vec<PlannedRootPin>],
+) -> (Vec<Point>, Vec<bool>, bool) {
+    let n = sym_sizes.len();
+    let [left, top] = page_top_left;
+    let [w, h] = paper.portrait_mm();
+    let [pw, ph] = [h, w]; // Landscape
+    let inner = Bounds {
+        min: [left + PAGE_MARGIN_MM, top - ph + PAGE_MARGIN_MM],
+        max: [left + pw - PAGE_MARGIN_MM, top - PAGE_MARGIN_MM],
+    };
+    let tb = Bounds {
+        min: [
+            left + pw - scene::FRAME_INNER_MM - scene::TITLE_BLOCK_MM[0] - 5.08,
+            top - ph + scene::FRAME_INNER_MM,
+        ],
+        max: [
+            left + pw - scene::FRAME_INNER_MM,
+            top - ph + scene::FRAME_INNER_MM + scene::TITLE_BLOCK_MM[1] + 5.08,
+        ],
+    };
+
+    let channel_gap = |prev: usize, curr: usize| -> f64 {
+        let prev_rp = right_pins.get(prev).map_or(&[][..], Vec::as_slice);
+        let curr_lp = left_pins.get(curr).map_or(&[][..], Vec::as_slice);
+        let direct_cnt = prev_rp.iter().filter(|p| p.partner == Some(curr)).count();
+        let prev_stub = root_stub_extent_mm(prev_rp, |p| p.partner == Some(curr));
+        let curr_stub = root_stub_extent_mm(curr_lp, |p| p.partner == Some(prev));
+        let track_zone = if direct_cnt > 0 {
+            snap_up_mm(((direct_cnt + 2) as f64 * GRID_MM).max(20.32), GRID_MM)
+        } else {
+            15.24
         };
-        let pos = sheet_point([pin_pt[0] + dx, pin_pt[1] + dy])?;
-        labels::place(
-            project,
-            NewLabel {
-                sheet: root_sheet,
-                name,
-                kind: LabelKind::Local,
-                position: pos,
-                rotation: rot,
-                attach: Some(WireTarget::SheetPin(crate::model::SheetPinRef {
-                    sheet_pin: pin_id,
-                })),
-            },
-        )?;
+        snap_up_mm((prev_stub + track_zone + curr_stub).max(20.32), GRID_MM)
+    };
+
+    // Greedily partition `0..n` into left-to-right rows that fit `inner` width.
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut cur_row: Vec<usize> = Vec::new();
+    let mut cur_x_end = inner.min[0];
+
+    for i in 0..n {
+        let sw = sym_sizes.get(i).map_or(ROOT_SYM_MIN_W_MM, |s| s[0]);
+        let lp = left_pins.get(i).map_or(&[][..], Vec::as_slice);
+        let rp = right_pins.get(i).map_or(&[][..], Vec::as_slice);
+        let end_right_pad = root_stub_extent_mm(rp, |_| false);
+
+        if let Some(&prev) = cur_row.last() {
+            let gap = channel_gap(prev, i);
+            let next_end = cur_x_end + gap + sw;
+            if next_end + end_right_pad <= inner.max[0] {
+                cur_row.push(i);
+                cur_x_end = next_end;
+                continue;
+            }
+            rows.push(std::mem::take(&mut cur_row));
+        }
+
+        let start_left_pad = root_stub_extent_mm(lp, |_| false);
+        let start_x = snap_up_mm(inner.min[0] + start_left_pad, GRID_MM);
+        cur_row.push(i);
+        cur_x_end = start_x + sw;
+    }
+    if !cur_row.is_empty() {
+        rows.push(cur_row);
+    }
+
+    let mut same_row_next = vec![false; n];
+    for row in &rows {
+        for pair in row.windows(2) {
+            if let [a, b] = *pair
+                && b == a + 1
+                && let Some(slot) = same_row_next.get_mut(a)
+            {
+                *slot = true;
+            }
+        }
+    }
+
+    // Compute exact per-symbol uncentered coordinates (row-by-row, vertically
+    // centering symbols within each row around `row_center_y`).
+    let mut positions = vec![[inner.min[0], inner.max[1]]; n];
+    let mut row_left_pads: Vec<f64> = Vec::with_capacity(rows.len());
+    let mut row_right_pads: Vec<f64> = Vec::with_capacity(rows.len());
+    let mut row_widths: Vec<f64> = Vec::with_capacity(rows.len());
+    let mut row_top = snap_down_mm(inner.max[1] - 5.08, GRID_MM);
+    let mut diagram_min_y = row_top;
+
+    for row in &rows {
+        let row_max_h = row
+            .iter()
+            .map(|&i| sym_sizes.get(i).map_or(ROOT_SYM_MIN_H_MM, |s| s[1]))
+            .fold(ROOT_SYM_MIN_H_MM, f64::max);
+        let row_center_y = snap_mm(row_top - row_max_h * 0.5, GRID_MM);
+
+        let first = row.first().copied().unwrap_or(0);
+        let last = row.last().copied().unwrap_or(0);
+        let first_lp = left_pins.get(first).map_or(&[][..], Vec::as_slice);
+        let last_rp = right_pins.get(last).map_or(&[][..], Vec::as_slice);
+        let lpad = root_stub_extent_mm(first_lp, |_| false);
+        let rpad = root_stub_extent_mm(last_rp, |_| false);
+        row_left_pads.push(lpad);
+        row_right_pads.push(rpad);
+
+        let mut x = snap_up_mm(inner.min[0] + lpad, GRID_MM);
+        let row_x_start = x - lpad;
+        let mut row_x_end = x;
+        for (col_idx, &i) in row.iter().enumerate() {
+            if col_idx > 0
+                && let Some(&prev) = row.get(col_idx - 1)
+            {
+                x = snap_up_mm(x + channel_gap(prev, i), GRID_MM);
+            }
+            let [sw, sh] = sym_sizes
+                .get(i)
+                .copied()
+                .unwrap_or([ROOT_SYM_MIN_W_MM, ROOT_SYM_MIN_H_MM]);
+            let y = row_center_y + sh * 0.5;
+            if let Some(slot) = positions.get_mut(i) {
+                *slot = [x, y];
+            }
+            diagram_min_y = diagram_min_y.min(y - sh - 5.08);
+            x += sw;
+            row_x_end = x;
+        }
+        row_widths.push((row_x_end + rpad) - row_x_start);
+        row_top = snap_down_mm(row_top - row_max_h - ROOT_ROW_GAP_MM, GRID_MM);
+    }
+
+    let check_layout = |cand: &[Point]| -> bool {
+        for (r_idx, row) in rows.iter().enumerate() {
+            let row_len = row.len();
+            let row_lpad = row_left_pads.get(r_idx).copied().unwrap_or(0.0);
+            let row_rpad = row_right_pads.get(r_idx).copied().unwrap_or(0.0);
+            for (c_idx, &i) in row.iter().enumerate() {
+                let Some(&[sx, sy]) = cand.get(i) else {
+                    continue;
+                };
+                let [sw, sh] = sym_sizes
+                    .get(i)
+                    .copied()
+                    .unwrap_or([ROOT_SYM_MIN_W_MM, ROOT_SYM_MIN_H_MM]);
+                let lp = if c_idx == 0 {
+                    row_lpad
+                } else {
+                    let prev = row.get(c_idx - 1).copied().unwrap_or(0);
+                    root_stub_extent_mm(left_pins.get(i).map_or(&[][..], Vec::as_slice), |p| {
+                        p.partner == Some(prev)
+                    })
+                };
+                let rp = if c_idx + 1 == row_len {
+                    row_rpad
+                } else {
+                    let next = row.get(c_idx + 1).copied().unwrap_or(0);
+                    root_stub_extent_mm(right_pins.get(i).map_or(&[][..], Vec::as_slice), |p| {
+                        p.partner == Some(next)
+                    })
+                };
+                let b = Bounds {
+                    min: [sx - lp, sy - sh - 5.08],
+                    max: [sx + sw + rp, sy + 5.08],
+                };
+                if b.min[0] < inner.min[0] - EPS_MM
+                    || b.max[0] > inner.max[0] + EPS_MM
+                    || b.min[1] < inner.min[1] - EPS_MM
+                    || b.max[1] > inner.max[1] + EPS_MM
+                    || bounds_overlap(&b, &tb)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    // Try centering each row horizontally and centering the block diagram vertically
+    // in the upper safe zone above the title block; keep any shift only if clean!
+    let mut centered = positions.clone();
+    let inner_w = inner.max[0] - inner.min[0];
+    for (r_idx, row) in rows.iter().enumerate() {
+        let rw = row_widths.get(r_idx).copied().unwrap_or(inner_w);
+        let slack_x = inner_w - rw;
+        if slack_x > 2.0 * GRID_MM {
+            let dx = snap_mm(slack_x * 0.5, GRID_MM);
+            for &i in row {
+                if let Some(p) = centered.get_mut(i) {
+                    p[0] += dx;
+                }
+            }
+        }
+    }
+    let diag_top = snap_down_mm(inner.max[1] - 5.08, GRID_MM) + 5.08;
+    let safe_bottom = tb.max[1] + 10.16;
+    let diag_h = diag_top - diagram_min_y;
+    let safe_h = (inner.max[1] - 5.08) - safe_bottom;
+    if safe_h > diag_h + 2.0 * GRID_MM {
+        let target_top = snap_mm((inner.max[1] - 5.08) - (safe_h - diag_h) * 0.5, GRID_MM);
+        let dy = snap_mm(target_top - (diag_top - 5.08), GRID_MM);
+        if dy < -EPS_MM {
+            let mut v_centered = centered.clone();
+            for p in &mut v_centered {
+                p[1] += dy;
+            }
+            if check_layout(&v_centered) {
+                return (v_centered, same_row_next, true);
+            }
+        }
+    }
+
+    if check_layout(&centered) {
+        return (centered, same_row_next, true);
+    }
+    let fits = check_layout(&positions);
+    (positions, same_row_next, fits)
+}
+
+/// Wire every adjacent same-row 2-endpoint cross-sheet net directly between its
+/// facing `Right -> Left` `SheetPin`s (0 redundant `Local` stubs!), and place
+/// clean outward `Local` net-label stubs only for fanout (`> 2` sheets) or
+/// non-adjacent / cross-row nets.
+fn wire_root_sheet_channels(
+    project: &mut Project,
+    root_sheet: SheetId,
+    cross_nets: &[RootCrossNet],
+    left_pins: &[Vec<PlannedRootPin>],
+    right_pins: &[Vec<PlannedRootPin>],
+    same_row_next: &[bool],
+    pin_ids: &BTreeMap<(usize, usize), Id>,
+) -> Result<()> {
+    let n = right_pins.len();
+    let mut wired_net_indices: BTreeSet<usize> = BTreeSet::new();
+
+    // 1. Direct orthogonal inter-sheet wires for adjacent same-row 2-endpoint nets.
+    for i in 0..n.saturating_sub(1) {
+        if !same_row_next.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let j = i + 1;
+        let prev_rp = right_pins.get(i).map_or(&[][..], Vec::as_slice);
+        let curr_lp = left_pins.get(j).map_or(&[][..], Vec::as_slice);
+
+        let mut direct_wires: Vec<(usize, Id, Id, Point, Point)> = Vec::new();
+        for plan in prev_rp {
+            if plan.partner != Some(j) {
+                continue;
+            }
+            let Some(&pin_a) = pin_ids.get(&(i, plan.net_idx)) else {
+                continue;
+            };
+            let Some(&pin_b) = pin_ids.get(&(j, plan.net_idx)) else {
+                continue;
+            };
+            let Some((sym_a, pa)) = project.sheet_pin(pin_a) else {
+                continue;
+            };
+            let Some((sym_b, pb)) = project.sheet_pin(pin_b) else {
+                continue;
+            };
+            let pos_a = sym_a.pin_position(pa);
+            let pos_b = sym_b.pin_position(pb);
+            direct_wires.push((plan.net_idx, pin_a, pin_b, pos_a, pos_b));
+        }
+
+        if direct_wires.is_empty() {
+            continue;
+        }
+
+        let prev_stub = root_stub_extent_mm(prev_rp, |p| p.partner == Some(j));
+        let curr_stub = root_stub_extent_mm(curr_lp, |p| p.partner == Some(i));
+
+        // Separate straight horizontal wires from jogged staircase wires.
+        let mut jogged: Vec<(usize, Id, Id, Point, Point)> = Vec::new();
+        for item in direct_wires {
+            let (net_idx, pin_a, pin_b, pos_a, pos_b) = item;
+            if (pos_a[1] - pos_b[1]).abs() <= EPS_MM {
+                let wire_id = project.allocate()?;
+                project.wires.push(Wire {
+                    id: wire_id,
+                    sheet: root_sheet,
+                    from: WireEnd::sheet_pin(pin_a),
+                    to: WireEnd::sheet_pin(pin_b),
+                    corners: Vec::new(),
+                });
+                wired_net_indices.insert(net_idx);
+            } else {
+                jogged.push(item);
+            }
+        }
+
+        if !jogged.is_empty() {
+            let m = jogged.len();
+            let ax = jogged[0].3[0];
+            let bx = jogged[0].4[0];
+            let zone_lo = snap_up_mm(ax + prev_stub + GRID_MM, GRID_MM);
+            let zone_hi = snap_down_mm(bx - curr_stub - GRID_MM, GRID_MM);
+            let span_x = (m.saturating_sub(1)) as f64 * GRID_MM;
+            let track_start = snap_mm((zone_lo + zone_hi - span_x) * 0.5, GRID_MM)
+                .clamp(zone_lo, zone_hi.max(zone_lo));
+
+            for (idx, (net_idx, pin_a, pin_b, pos_a, pos_b)) in jogged.into_iter().enumerate() {
+                // Non-crossing staircase ordering: top wire takes rightmost track
+                // when stepping down, leftmost track when stepping up.
+                let track_idx = if pos_a[1] > pos_b[1] {
+                    m.saturating_sub(1).saturating_sub(idx)
+                } else {
+                    idx
+                };
+                let x_track =
+                    (track_start + track_idx as f64 * GRID_MM).clamp(zone_lo, zone_hi.max(zone_lo));
+                let c1 = Corner::sharp(sheet_point([x_track, pos_a[1]])?);
+                let c2 = Corner::sharp(sheet_point([x_track, pos_b[1]])?);
+                let wire_id = project.allocate()?;
+                project.wires.push(Wire {
+                    id: wire_id,
+                    sheet: root_sheet,
+                    from: WireEnd::sheet_pin(pin_a),
+                    to: WireEnd::sheet_pin(pin_b),
+                    corners: vec![c1, c2],
+                });
+                wired_net_indices.insert(net_idx);
+            }
+        }
+    }
+
+    // 2. Attach crisp outward Local net-label stubs ONLY for cross-sheet nets
+    //    that were not directly wired (fanout > 2 sheets, non-adjacent, or cross-row).
+    for (net_idx, net) in cross_nets.iter().enumerate() {
+        if wired_net_indices.contains(&net_idx) {
+            continue;
+        }
+        for &sym_idx in &net.sheets {
+            let Some(&pin_id) = pin_ids.get(&(sym_idx, net_idx)) else {
+                continue;
+            };
+            let Some((pin_pt, side)) = project
+                .sheet_pin(pin_id)
+                .map(|(s, p)| (s.pin_position(p), p.side))
+            else {
+                continue;
+            };
+            let (dx, rot) = match side {
+                SheetSide::Left => (-5.08, Rotation::R180),
+                SheetSide::Right => (5.08, Rotation::R0),
+                SheetSide::Top => (0.0, Rotation::R90),
+                SheetSide::Bottom => (0.0, Rotation::R270),
+            };
+            let dy = match side {
+                SheetSide::Top => 5.08,
+                SheetSide::Bottom => -5.08,
+                _ => 0.0,
+            };
+            let pos = sheet_point([pin_pt[0] + dx, pin_pt[1] + dy])?;
+            labels::place(
+                project,
+                NewLabel {
+                    sheet: root_sheet,
+                    name: net.name.clone(),
+                    kind: LabelKind::Local,
+                    position: pos,
+                    rotation: rot,
+                    attach: Some(WireTarget::SheetPin(SheetPinRef { sheet_pin: pin_id })),
+                },
+            )?;
+        }
     }
 
     Ok(())
@@ -6185,6 +6809,722 @@ mod tests {
             "electrical equivalence failed: {ver:?}"
         );
         assert_eq!(ElectricalSignature::capture(&proj), before_sig);
+        Ok(())
+    }
+
+    #[test]
+    fn medium_20_part_mcu_buck_usbc_schematic_stays_single_sheet() -> Result<()> {
+        let mut engine = Engine::default();
+
+        let usbc_f = component(
+            &mut engine,
+            &Spec {
+                name: "USB-C Receptacle",
+                terminals: vec![
+                    (1, "VBUS", power_out()),
+                    (2, "GND", power_out()),
+                    (3, "CC1", passive()),
+                    (4, "CC2", passive()),
+                    (5, "D_N", passive()),
+                    (6, "D_P", passive()),
+                ],
+                units: vec![(
+                    1,
+                    "A",
+                    vec![
+                        (1, [7.62, 7.62]),
+                        (2, [7.62, -7.62]),
+                        (3, [7.62, 2.54]),
+                        (4, [7.62, -2.54]),
+                        (5, [7.62, 5.08]),
+                        (6, [7.62, 0.0]),
+                    ],
+                )],
+                package: (1..=6).map(|i| (i, "1")).collect(),
+                mapping: (1..=6).map(|i| (i, i)).collect(),
+                physical: false,
+            },
+        )?;
+        let esd_f = component(
+            &mut engine,
+            &Spec {
+                name: "USBLC6 ESD Protection",
+                terminals: vec![
+                    (1, "VBUS", power_in()),
+                    (2, "GND", power_in()),
+                    (3, "IO1", passive()),
+                    (4, "IO2", passive()),
+                ],
+                units: vec![(
+                    1,
+                    "A",
+                    vec![
+                        (1, [-5.08, 2.54]),
+                        (2, [-5.08, -2.54]),
+                        (3, [5.08, 2.54]),
+                        (4, [5.08, -2.54]),
+                    ],
+                )],
+                package: (1..=4).map(|i| (i, "1")).collect(),
+                mapping: (1..=4).map(|i| (i, i)).collect(),
+                physical: false,
+            },
+        )?;
+        let buck_f = component(
+            &mut engine,
+            &Spec {
+                name: "Buck Converter 3V3",
+                terminals: vec![
+                    (1, "VIN", power_in()),
+                    (2, "GND", power_in()),
+                    (3, "SW", output()),
+                    (4, "FB", input()),
+                    (5, "PGOOD", output()),
+                ],
+                units: vec![(
+                    1,
+                    "A",
+                    vec![
+                        (1, [-7.62, 5.08]),
+                        (2, [-7.62, -5.08]),
+                        (3, [7.62, 5.08]),
+                        (4, [7.62, 0.0]),
+                        (5, [7.62, -5.08]),
+                    ],
+                )],
+                package: (1..=5).map(|i| (i, "1")).collect(),
+                mapping: (1..=5).map(|i| (i, i)).collect(),
+                physical: false,
+            },
+        )?;
+        let mcu_f = component(
+            &mut engine,
+            &Spec {
+                name: "ESP32-S3 MCU",
+                terminals: vec![
+                    (1, "VDD1", power_in()),
+                    (2, "VDD2", power_in()),
+                    (3, "GND1", power_in()),
+                    (4, "GND2", power_in()),
+                    (5, "USB_DM", passive()),
+                    (6, "USB_DP", passive()),
+                    (7, "PGOOD_IN", input()),
+                    (8, "XTAL_IN", passive()),
+                    (9, "XTAL_OUT", passive()),
+                    (10, "I2C_SDA", passive()),
+                    (11, "I2C_SCL", passive()),
+                    (12, "EN", input()),
+                ],
+                units: vec![(
+                    1,
+                    "A",
+                    (1..=12)
+                        .map(|i| {
+                            if i <= 6 {
+                                (i, [-10.16, 7.62 - (i as f64 - 1.0) * 2.54])
+                            } else {
+                                (i, [10.16, 7.62 - (i as f64 - 7.0) * 2.54])
+                            }
+                        })
+                        .collect(),
+                )],
+                package: (1..=12).map(|i| (i, "1")).collect(),
+                mapping: (1..=12).map(|i| (i, i)).collect(),
+                physical: false,
+            },
+        )?;
+        let res_f = component(&mut engine, &two_pin_spec("Resistor 0603", "1", "2"))?;
+        let cap_f = component(&mut engine, &two_pin_spec("Capacitor 0603", "1", "2"))?;
+        let ind_f = component(&mut engine, &two_pin_spec("Inductor 4.7uH", "1", "2"))?;
+        let xtal_f = component(&mut engine, &two_pin_spec("Crystal 40MHz", "X1", "X2"))?;
+
+        // 1. USB-C Input + ESD (4 parts).
+        let j1 = place_at(&mut engine, &usbc_f, "J1", [0.0, 0.0])?;
+        let u_esd = place_at(&mut engine, &esd_f, "U_ESD", [2.0, -2.0])?;
+        let r_cc1 = place_at(&mut engine, &res_f, "R_CC1", [4.0, -4.0])?;
+        let r_cc2 = place_at(&mut engine, &res_f, "R_CC2", [6.0, -6.0])?;
+
+        // 2. Buck Power Stage (6 parts).
+        let u_buck = place_at(&mut engine, &buck_f, "U2", [8.0, -8.0])?;
+        let c_in = place_at(&mut engine, &cap_f, "C_IN", [10.0, -10.0])?;
+        let l1 = place_at(&mut engine, &ind_f, "L1", [12.0, -12.0])?;
+        let r_fbt = place_at(&mut engine, &res_f, "R_FBT", [14.0, -14.0])?;
+        let r_fbb = place_at(&mut engine, &res_f, "R_FBB", [16.0, -16.0])?;
+        let c_out = place_at(&mut engine, &cap_f, "C_OUT", [18.0, -18.0])?;
+
+        // 3. MCU Core + Crystal + 4 Decoupling Caps + 2 I2C Pull-Ups (10 parts -> 20 total).
+        let u_mcu = place_at(&mut engine, &mcu_f, "U1", [20.0, -20.0])?;
+        let y1 = place_at(&mut engine, &xtal_f, "Y1", [22.0, -22.0])?;
+        let cx1 = place_at(&mut engine, &cap_f, "C_X1", [24.0, -24.0])?;
+        let cx2 = place_at(&mut engine, &cap_f, "C_X2", [26.0, -26.0])?;
+        let r_sda = place_at(&mut engine, &res_f, "R_SDA", [28.0, -28.0])?;
+        let r_scl = place_at(&mut engine, &res_f, "R_SCL", [30.0, -30.0])?;
+        let mut decaps = Vec::new();
+        for k in 0..4 {
+            let c = place_at(
+                &mut engine,
+                &cap_f,
+                &format!("C_DEC{}", k + 1),
+                [32.0 + k as f64, -32.0],
+            )?;
+            apply(
+                &mut engine,
+                Operation::Instance(InstanceCommand::SetCompanion {
+                    instance: c,
+                    target: Some(CompanionTarget {
+                        instance: u_mcu,
+                        terminal: Some(TerminalId(1)),
+                    }),
+                }),
+            )?;
+            decaps.push(c);
+        }
+
+        // Group into 3 explicit functional blocks so even if A4 overflows, we test
+        // that < MIN_MULTI_SHEET_PARTS promotes single-sheet instead of splitting.
+        for (name, parts) in [
+            ("USB-C Input", vec![j1, u_esd, r_cc1, r_cc2]),
+            ("Power Stage", vec![u_buck, c_in, l1, r_fbt, r_fbb, c_out]),
+            (
+                "MCU Core",
+                vec![
+                    u_mcu, y1, cx1, cx2, r_sda, r_scl, decaps[0], decaps[1], decaps[2], decaps[3],
+                ],
+            ),
+        ] {
+            apply(
+                &mut engine,
+                Operation::Block(BlockCommand::Add {
+                    name: Some(name.into()),
+                    parts,
+                }),
+            )?;
+        }
+
+        let bar = LabelKind::Power {
+            style: PowerStyle::Bar,
+        };
+        let gnd = LabelKind::Power {
+            style: PowerStyle::Ground,
+        };
+        label_pins(
+            &mut engine,
+            "VBUS",
+            bar,
+            &[(j1, 1), (u_esd, 1), (u_buck, 1), (c_in, 1)],
+        )?;
+        let mut v33 = vec![
+            (l1, 2),
+            (r_fbt, 1),
+            (c_out, 1),
+            (u_mcu, 1),
+            (u_mcu, 2),
+            (r_sda, 1),
+            (r_scl, 1),
+        ];
+        let mut gnd_pins = vec![
+            (j1, 2),
+            (u_esd, 2),
+            (r_cc1, 2),
+            (r_cc2, 2),
+            (u_buck, 2),
+            (c_in, 2),
+            (r_fbb, 2),
+            (c_out, 2),
+            (u_mcu, 3),
+            (u_mcu, 4),
+            (cx1, 2),
+            (cx2, 2),
+        ];
+        for &c in &decaps {
+            v33.push((c, 1));
+            gnd_pins.push((c, 2));
+        }
+        label_pins(&mut engine, "+3V3", bar, &v33)?;
+        label_pins(&mut engine, "GND", gnd, &gnd_pins)?;
+        label_pins(&mut engine, "CC1", LabelKind::Local, &[(j1, 3), (r_cc1, 1)])?;
+        label_pins(&mut engine, "CC2", LabelKind::Local, &[(j1, 4), (r_cc2, 1)])?;
+        label_pins(
+            &mut engine,
+            "USB_DM",
+            LabelKind::Local,
+            &[(j1, 5), (u_esd, 3), (u_mcu, 5)],
+        )?;
+        label_pins(
+            &mut engine,
+            "USB_DP",
+            LabelKind::Local,
+            &[(j1, 6), (u_esd, 4), (u_mcu, 6)],
+        )?;
+        label_pins(&mut engine, "SW", LabelKind::Local, &[(u_buck, 3), (l1, 1)])?;
+        label_pins(
+            &mut engine,
+            "FB",
+            LabelKind::Local,
+            &[(u_buck, 4), (r_fbt, 2), (r_fbb, 1)],
+        )?;
+        label_pins(
+            &mut engine,
+            "PGOOD",
+            LabelKind::Local,
+            &[(u_buck, 5), (u_mcu, 7)],
+        )?;
+        label_pins(
+            &mut engine,
+            "OSC_IN",
+            LabelKind::Local,
+            &[(u_mcu, 8), (y1, 1), (cx1, 1)],
+        )?;
+        label_pins(
+            &mut engine,
+            "OSC_OUT",
+            LabelKind::Local,
+            &[(u_mcu, 9), (y1, 2), (cx2, 1)],
+        )?;
+        label_pins(
+            &mut engine,
+            "I2C_SDA",
+            LabelKind::Local,
+            &[(u_mcu, 10), (r_sda, 2)],
+        )?;
+        label_pins(
+            &mut engine,
+            "I2C_SCL",
+            LabelKind::Local,
+            &[(u_mcu, 11), (r_scl, 2)],
+        )?;
+
+        let mut proj = engine.project().clone();
+        assert_eq!(proj.instances.len(), 20, "fixture must have 20 parts");
+        let before_sig = ElectricalSignature::capture(&proj);
+        let root_sheet = proj.sheets.first();
+
+        let report = auto_layout(&mut proj, AutoLayoutParams::default())?;
+
+        // 20-part board (< MIN_MULTI_SHEET_PARTS = 30) MUST stay on ONE crisp sheet!
+        assert_eq!(
+            report.sheets_created, 0,
+            "20-part board must not auto-split into hierarchical sub-sheets: {report:?}"
+        );
+        assert_eq!(
+            proj.sheets.list.len(),
+            1,
+            "expected exactly 1 sheet, got {}",
+            proj.sheets.list.len()
+        );
+        assert!(
+            proj.sheet_symbols.is_empty(),
+            "expected zero SheetSymbols on single-sheet layout"
+        );
+        assert_eq!(proj.occurrences.len(), 20);
+        assert!(proj.occurrences.iter().all(|o| o.sheet == root_sheet));
+
+        let ver = report
+            .verification
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("expected verification".into()))?;
+        assert!(
+            ver.is_clean(),
+            "20-part single-sheet layout failed verify: {ver:?}"
+        );
+        assert_eq!(ElectricalSignature::capture(&proj), before_sig);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_sheet_root_diagram_places_facing_pins_with_direct_wires_and_no_duplicate_stubs()
+    -> Result<()> {
+        let mut engine = Engine::default();
+
+        // Build a 42-component two-subsystem schematic (> MAX_SINGLE_SHEET_PARTS_A3
+        // and >= MIN_MULTI_SHEET_PARTS so it cleanly auto-paginates into 2 child
+        // sheets: Power/Input on the left and MCU Core on the right) connected by
+        // 3 cross-sheet 2-endpoint signals (`USB_DM`, `USB_DP`, `PGOOD`) plus rails!
+        let usbc_f = component(
+            &mut engine,
+            &Spec {
+                name: "USB-C Input Controller",
+                terminals: vec![
+                    (1, "VBUS", power_out()),
+                    (2, "GND", power_out()),
+                    (3, "USB_DM", output()),
+                    (4, "USB_DP", output()),
+                    (5, "CC1", passive()),
+                    (6, "CC2", passive()),
+                ],
+                units: vec![(
+                    1,
+                    "A",
+                    vec![
+                        (1, [-7.62, 5.08]),
+                        (2, [-7.62, -5.08]),
+                        (3, [7.62, 5.08]),
+                        (4, [7.62, 2.54]),
+                        (5, [7.62, -2.54]),
+                        (6, [7.62, -5.08]),
+                    ],
+                )],
+                package: (1..=6).map(|i| (i, "1")).collect(),
+                mapping: (1..=6).map(|i| (i, i)).collect(),
+                physical: false,
+            },
+        )?;
+        let buck_f = component(
+            &mut engine,
+            &Spec {
+                name: "Buck Converter 3V3",
+                terminals: vec![
+                    (1, "VIN", power_in()),
+                    (2, "GND", power_in()),
+                    (3, "SW", output()),
+                    (4, "FB", input()),
+                    (5, "PGOOD", output()),
+                ],
+                units: vec![(
+                    1,
+                    "A",
+                    vec![
+                        (1, [-7.62, 5.08]),
+                        (2, [-7.62, -5.08]),
+                        (3, [7.62, 5.08]),
+                        (4, [7.62, 0.0]),
+                        (5, [7.62, -5.08]),
+                    ],
+                )],
+                package: (1..=5).map(|i| (i, "1")).collect(),
+                mapping: (1..=5).map(|i| (i, i)).collect(),
+                physical: false,
+            },
+        )?;
+        let mcu_f = component(
+            &mut engine,
+            &Spec {
+                name: "STM32G4 MCU Core",
+                terminals: (1..=16)
+                    .map(|i| {
+                        let (name, func) = match i {
+                            1 => ("VDD", power_in()),
+                            2 => ("GND", power_in()),
+                            3 => ("USB_DM", input()),
+                            4 => ("USB_DP", input()),
+                            5 => ("PGOOD", input()),
+                            6 => ("XTAL_IN", passive()),
+                            7 => ("XTAL_OUT", passive()),
+                            _ => ("GPIO", output()),
+                        };
+                        (i, name, func)
+                    })
+                    .collect(),
+                units: vec![(
+                    1,
+                    "A",
+                    (1..=16)
+                        .map(|i| {
+                            if i <= 8 {
+                                (i, [-10.16, 10.16 - (i as f64 - 1.0) * 2.54])
+                            } else {
+                                (i, [10.16, 10.16 - (i as f64 - 9.0) * 2.54])
+                            }
+                        })
+                        .collect(),
+                )],
+                package: (1..=16).map(|i| (i, "1")).collect(),
+                mapping: (1..=16).map(|i| (i, i)).collect(),
+                physical: false,
+            },
+        )?;
+        let res_f = component(&mut engine, &two_pin_spec("Resistor 0603", "1", "2"))?;
+        let cap_f = component(&mut engine, &two_pin_spec("Capacitor 0603", "1", "2"))?;
+        let ind_f = component(&mut engine, &two_pin_spec("Inductor 4.7uH", "1", "2"))?;
+        let xtal_f = component(&mut engine, &two_pin_spec("Crystal 16MHz", "X1", "X2"))?;
+
+        let bar = LabelKind::Power {
+            style: PowerStyle::Bar,
+        };
+        let gnd = LabelKind::Power {
+            style: PowerStyle::Ground,
+        };
+
+        let mut vbus_pins: Vec<(Id, u32)> = Vec::new();
+        let mut v33_pins: Vec<(Id, u32)> = Vec::new();
+        let mut gnd_pins: Vec<(Id, u32)> = Vec::new();
+
+        // Subsystem 1: Power & USB Input (21 parts in one cohesive block).
+        let mut power_parts = Vec::new();
+        let j_usb = place_at(&mut engine, &usbc_f, "J1", [0.0, 0.0])?;
+        let r_cc1 = place_at(&mut engine, &res_f, "R_CC1", [1.0, -1.0])?;
+        let r_cc2 = place_at(&mut engine, &res_f, "R_CC2", [2.0, -2.0])?;
+        power_parts.extend([j_usb, r_cc1, r_cc2]);
+        vbus_pins.push((j_usb, 1));
+        gnd_pins.extend([(j_usb, 2), (r_cc1, 2), (r_cc2, 2)]);
+        label_pins(
+            &mut engine,
+            "CC1",
+            LabelKind::Local,
+            &[(j_usb, 5), (r_cc1, 1)],
+        )?;
+        label_pins(
+            &mut engine,
+            "CC2",
+            LabelKind::Local,
+            &[(j_usb, 6), (r_cc2, 1)],
+        )?;
+
+        let mut pgood_src = None;
+        for s in 0..3 {
+            let u = place_at(
+                &mut engine,
+                &buck_f,
+                &format!("U_PWR{}", s + 1),
+                [3.0 + s as f64, -3.0],
+            )?;
+            let cin = place_at(&mut engine, &cap_f, &format!("C_IN{}", s + 1), [4.0, -4.0])?;
+            let l = place_at(&mut engine, &ind_f, &format!("L{}", s + 1), [5.0, -5.0])?;
+            let r1 = place_at(&mut engine, &res_f, &format!("R_FBT{}", s + 1), [6.0, -6.0])?;
+            let r2 = place_at(&mut engine, &res_f, &format!("R_FBB{}", s + 1), [7.0, -7.0])?;
+            let cout = place_at(&mut engine, &cap_f, &format!("C_OUT{}", s + 1), [8.0, -8.0])?;
+            power_parts.extend([u, cin, l, r1, r2, cout]);
+            vbus_pins.extend([(u, 1), (cin, 1)]);
+            v33_pins.extend([(l, 2), (r1, 1), (cout, 1)]);
+            gnd_pins.extend([(u, 2), (cin, 2), (r2, 2), (cout, 2)]);
+            label_pins(
+                &mut engine,
+                &format!("SW_{s}"),
+                LabelKind::Local,
+                &[(u, 3), (l, 1)],
+            )?;
+            label_pins(
+                &mut engine,
+                &format!("FB_{s}"),
+                LabelKind::Local,
+                &[(u, 4), (r1, 2), (r2, 1)],
+            )?;
+            if s == 0 {
+                pgood_src = Some(u);
+            }
+        }
+        assert_eq!(power_parts.len(), 21);
+
+        // Subsystem 2: MCU Core + Crystal + Decaps + GPIO Pull-Ups (21 parts in one cohesive block).
+        let mut mcu_parts = Vec::new();
+        let u_mcu = place_at(&mut engine, &mcu_f, "U_MCU", [10.0, -10.0])?;
+        let y1 = place_at(&mut engine, &xtal_f, "Y1", [11.0, -11.0])?;
+        let cx1 = place_at(&mut engine, &cap_f, "C_X1", [12.0, -12.0])?;
+        let cx2 = place_at(&mut engine, &cap_f, "C_X2", [13.0, -13.0])?;
+        mcu_parts.extend([u_mcu, y1, cx1, cx2]);
+        v33_pins.push((u_mcu, 1));
+        gnd_pins.extend([(u_mcu, 2), (cx1, 2), (cx2, 2)]);
+        label_pins(
+            &mut engine,
+            "HSE_IN",
+            LabelKind::Local,
+            &[(u_mcu, 6), (y1, 1), (cx1, 1)],
+        )?;
+        label_pins(
+            &mut engine,
+            "HSE_OUT",
+            LabelKind::Local,
+            &[(u_mcu, 7), (y1, 2), (cx2, 1)],
+        )?;
+        for k in 0..8 {
+            let c = place_at(
+                &mut engine,
+                &cap_f,
+                &format!("C_DEC{}", k + 1),
+                [14.0 + k as f64, -14.0],
+            )?;
+            mcu_parts.push(c);
+            v33_pins.push((c, 1));
+            gnd_pins.push((c, 2));
+        }
+        for k in 0..9 {
+            let r = place_at(
+                &mut engine,
+                &res_f,
+                &format!("R_IO{}", k + 1),
+                [15.0 + k as f64, -15.0],
+            )?;
+            mcu_parts.push(r);
+            v33_pins.push((r, 1));
+            let gpio_pin = 8 + (k as u32);
+            label_pins(
+                &mut engine,
+                &format!("GPIO_{k}"),
+                LabelKind::Local,
+                &[(u_mcu, gpio_pin), (r, 2)],
+            )?;
+        }
+        assert_eq!(mcu_parts.len(), 21);
+
+        // Put the two subsystems into explicit functional blocks so FM community
+        // cuts cleanly separate `Power Stage` vs `MCU Core` into 2 child sheets.
+        apply(
+            &mut engine,
+            Operation::Block(BlockCommand::Add {
+                name: Some("Power Stage".into()),
+                parts: power_parts,
+            }),
+        )?;
+        apply(
+            &mut engine,
+            Operation::Block(BlockCommand::Add {
+                name: Some("MCU Core".into()),
+                parts: mcu_parts,
+            }),
+        )?;
+
+        // Cross-sheet 2-endpoint signal nets between Power Stage and MCU Core!
+        label_pins(
+            &mut engine,
+            "USB_DM",
+            LabelKind::Local,
+            &[(j_usb, 3), (u_mcu, 3)],
+        )?;
+        label_pins(
+            &mut engine,
+            "USB_DP",
+            LabelKind::Local,
+            &[(j_usb, 4), (u_mcu, 4)],
+        )?;
+        let u_pwr1 = pgood_src.ok_or_else(|| Error::Invalid("missing buck".into()))?;
+        label_pins(
+            &mut engine,
+            "PGOOD",
+            LabelKind::Local,
+            &[(u_pwr1, 5), (u_mcu, 5)],
+        )?;
+        label_pins(&mut engine, "VBUS", bar, &vbus_pins)?;
+        label_pins(&mut engine, "+3V3", bar, &v33_pins)?;
+        label_pins(&mut engine, "GND", gnd, &gnd_pins)?;
+
+        let mut proj = engine.project().clone();
+        assert_eq!(proj.instances.len(), 42);
+        let root_sheet = proj.sheets.first();
+        let before_sig = ElectricalSignature::capture(&proj);
+
+        let report = auto_layout(&mut proj, AutoLayoutParams::default())?;
+
+        // 1. Auto-paginated into 2 child sheets on root block diagram.
+        assert_eq!(
+            report.sheets_created, 2,
+            "expected 2 child sheets (Power Stage + MCU Core), got {report:?}"
+        );
+        let mut root_syms: Vec<&crate::model::SheetSymbol> = proj
+            .sheet_symbols
+            .iter()
+            .filter(|s| s.sheet == root_sheet)
+            .collect();
+        assert_eq!(root_syms.len(), 2);
+        root_syms.sort_by(|a, b| a.position_mm()[0].total_cmp(&b.position_mm()[0]));
+        let left_sym = root_syms[0];
+        let right_sym = root_syms[1];
+
+        // 2. Signal-flow left -> right ordering (Power Stage left of MCU Core).
+        let left_name = proj
+            .sheet(left_sym.child)
+            .map(|s| s.name.as_str())
+            .unwrap_or("");
+        let right_name = proj
+            .sheet(right_sym.child)
+            .map(|s| s.name.as_str())
+            .unwrap_or("");
+        assert_eq!(
+            left_name, "Power Stage",
+            "expected Power Stage on left, got {left_name} -> {right_name}"
+        );
+        assert_eq!(
+            right_name, "MCU Core",
+            "expected MCU Core on right, got {left_name} -> {right_name}"
+        );
+        assert!(
+            left_sym.position_mm()[0] + left_sym.size_mm()[0] < right_sym.position_mm()[0],
+            "left and right sheet symbols must be separated horizontally"
+        );
+
+        // 3. Tight, proportional box sizing & vertically centered facing pins!
+        for sym in [left_sym, right_sym] {
+            let [sw, sh] = sym.size_mm();
+            assert!(
+                (30.48..=45.72).contains(&sw),
+                "expected compact width for 3 short pins, got {sw}"
+            );
+            assert!(
+                (20.32..=25.40).contains(&sh),
+                "expected compact height for 3 pins, got {sh}"
+            );
+        }
+
+        // 4. Every shared 2-endpoint net (`PGOOD`, `USB_DM`, `USB_DP`) has facing
+        //    Right <-> Left SheetPins at matching Y connected by a direct wire,
+        //    with ZERO redundant Local label stubs on `root_sheet`!
+        let root_local_labels: Vec<&Label> = proj
+            .labels
+            .iter()
+            .filter(|l| l.sheet == root_sheet && l.kind == LabelKind::Local)
+            .collect();
+        assert!(
+            root_local_labels.is_empty(),
+            "adjacent 2-pin cross-sheet nets must use direct wires, NOT redundant Local stubs: {root_local_labels:?}"
+        );
+
+        for net_name in ["PGOOD", "USB_DM", "USB_DP"] {
+            let pin_a = left_sym
+                .pins
+                .iter()
+                .find(|p| p.name == net_name)
+                .ok_or_else(|| Error::Invalid(format!("missing {net_name} on left symbol")))?;
+            let pin_b = right_sym
+                .pins
+                .iter()
+                .find(|p| p.name == net_name)
+                .ok_or_else(|| Error::Invalid(format!("missing {net_name} on right symbol")))?;
+            assert_eq!(
+                pin_a.side,
+                SheetSide::Right,
+                "left symbol's {net_name} pin must face Right"
+            );
+            assert_eq!(
+                pin_b.side,
+                SheetSide::Left,
+                "right symbol's {net_name} pin must face Left"
+            );
+            let pos_a = left_sym.pin_position(pin_a);
+            let pos_b = right_sym.pin_position(pin_b);
+            assert!(
+                (pos_a[1] - pos_b[1]).abs() < 0.01,
+                "facing {net_name} pins should align in Y: {pos_a:?} vs {pos_b:?}"
+            );
+            let direct_wire = proj.wires.iter().any(|w| {
+                w.sheet == root_sheet
+                    && ((w.from == WireEnd::sheet_pin(pin_a.id)
+                        && w.to == WireEnd::sheet_pin(pin_b.id))
+                        || (w.from == WireEnd::sheet_pin(pin_b.id)
+                            && w.to == WireEnd::sheet_pin(pin_a.id)))
+            });
+            assert!(
+                direct_wire,
+                "expected direct wire on root_sheet connecting facing SheetPins for {net_name}"
+            );
+        }
+
+        // 5. Hard verification gate + exact electrical signature + 0 hierarchy ERC issues!
+        let ver = report
+            .verification
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("expected verification".into()))?;
+        assert!(
+            ver.is_clean(),
+            "multi-sheet root diagram failed verify: {ver:?}"
+        );
+        assert_eq!(ElectricalSignature::capture(&proj), before_sig);
+        let hier_findings: Vec<_> = crate::erc::checks(&proj)
+            .into_iter()
+            .filter(|f| f.code == crate::diagnostics::FindingCode::ErcHierarchyMismatch)
+            .collect();
+        assert!(
+            hier_findings.is_empty(),
+            "expected 0 ErcHierarchyMismatch findings, got {hier_findings:?}"
+        );
         Ok(())
     }
 }
