@@ -24,6 +24,7 @@ pub mod ids;
 pub mod instances;
 pub mod interface;
 pub mod issues;
+pub mod label_solve;
 pub mod layout;
 pub mod library;
 pub mod materials;

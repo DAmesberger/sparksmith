@@ -9,6 +9,7 @@ use super::{PlacedUnit, junction_dots, labels, placed_unit, wiring};
 use crate::geometry::{Bounds, Point, Shape, Transform2};
 use crate::ids::Id;
 use crate::ids::SheetId;
+use crate::label_solve::{self, LabelItem, LabelSlot, SolveConfig};
 use crate::library::Rotation;
 use crate::library::graphics::{PIN_TEXT_HEIGHT_MM, SYMBOL_MODULE_MM, TEXT_LINE_SPACING};
 use crate::library::{HAlign, Justify, TextMetric, VAlign};
@@ -364,6 +365,26 @@ fn along(text: String, at: Point, dir: Point) -> PlacedText {
     }
 }
 
+/// The usable inner page rectangle and title-block exclusion box of `sheet`,
+/// in sheet millimetres (y up). Single source of truth shared by scene label
+/// placement, auto-layout packing, channel routing, and print verification.
+pub fn page_safe_rect(project: &Project, sheet: SheetId) -> Option<(Bounds, Bounds)> {
+    let page = project.sheet(sheet)?;
+    let [left, top] = page.top_left();
+    let [w, h] = page.size_mm();
+    let i = FRAME_INNER_MM;
+    let inner = Bounds {
+        min: [left + i, top - h + i],
+        max: [left + w - i, top - i],
+    };
+    let [bw, bh] = TITLE_BLOCK_MM;
+    let title_block = Bounds {
+        min: [left + w - i - bw, top - h + i],
+        max: [left + w - i, top - h + i + bh],
+    };
+    Some((inner, title_block))
+}
+
 /// Boxes of everything a drawing inks, one per stroke and text.
 fn ink_boxes(d: &Drawing, m: TextMetric) -> Vec<Bounds> {
     d.strokes
@@ -371,6 +392,216 @@ fn ink_boxes(d: &Drawing, m: TextMetric) -> Vec<Bounds> {
         .map(|s| s.shape.bounds(s.width))
         .chain(d.texts.iter().map(|t| t.bounds(m)))
         .collect()
+}
+
+/// Tight bounding box of a label's symbol/flag/text (excluding thin leader
+/// wires added before the label origin), used for conflict-graph solving.
+fn label_core_bounds(d: &Drawing, leader_stroke_count: usize, m: TextMetric) -> Bounds {
+    d.strokes
+        .iter()
+        .skip(leader_stroke_count)
+        .map(|s| s.shape.bounds(s.width))
+        .chain(d.texts.iter().map(|t| t.bounds(m)))
+        .reduce(Bounds::union)
+        .or_else(|| d.bounds(m))
+        .unwrap_or_else(|| Bounds::point([0.0, 0.0]))
+}
+
+/// Candidate drawing for one self-placing label.
+struct LabelCandidate {
+    drawing: Drawing,
+    rotation: Rotation,
+    core_bounds: Bounds,
+    ink: Vec<Bounds>,
+    pref_cost: i64,
+}
+
+/// Build all legal candidate placements for a self-placing label attached to
+/// pin `end` with outward axis `d`.
+///
+/// Enforces the strict power-port polarity invariant: every `LabelKind::Power`
+/// port ALWAYS uses `Rotation::R0` (positive rails UP, grounds DOWN) — never
+/// `R180` upside-down or sideways `R90`/`R270`. Horizontal or opposite-facing
+/// power pins take crisp orthogonal `2.54 mm` stubs before turning UP/DOWN.
+fn build_label_candidates(
+    l: &Label,
+    end: Point,
+    d: Point,
+    start_offset: f64,
+    crowded: bool,
+    m: TextMetric,
+) -> Vec<LabelCandidate> {
+    let mut cands = Vec::new();
+    let step_mm = 2.54;
+
+    match l.kind {
+        LabelKind::Power { style } => {
+            let up = if matches!(style, PowerStyle::Ground) {
+                -1.0
+            } else {
+                1.0
+            };
+            let names: &[bool] = if crowded && d[1] != 0.0 {
+                &[true, false]
+            } else {
+                &[false, true]
+            };
+
+            let push_power = |cands: &mut Vec<LabelCandidate>,
+                              drawing: Drawing,
+                              leader_strokes: usize,
+                              cost: i64| {
+                let core_bounds = label_core_bounds(&drawing, leader_strokes, m);
+                let ink = ink_boxes(&drawing, m);
+                cands.push(LabelCandidate {
+                    drawing,
+                    rotation: Rotation::R0,
+                    core_bounds,
+                    ink,
+                    pref_cost: cost,
+                });
+            };
+
+            if d[1] * up > 0.5 {
+                // Aligned vertical pin (supply pointing UP, or ground pointing DOWN):
+                // straight stem along `d` with R0, then step-aside L-stubs if blocked.
+                for step in 0..=MAX_LEADER_STEPS {
+                    let leader = start_offset + step as f64 * step_mm;
+                    for (ni, &upright) in names.iter().enumerate() {
+                        let d_draw = label_at(l, end, Rotation::R0, leader, upright);
+                        let leader_strokes = usize::from(leader > 0.0);
+                        let cost = (step as i64) * 20 + (ni as i64) * 5;
+                        push_power(&mut cands, d_draw, leader_strokes, cost);
+                    }
+                }
+                for step in 1..=MAX_LEADER_STEPS {
+                    for side in [1.0_f64, -1.0] {
+                        for (ti, turn) in [0.5_f64, 0.2, 0.8].into_iter().enumerate() {
+                            let out = start_offset + turn * step_mm;
+                            let bend = [end[0], end[1] + d[1] * out];
+                            let corner = [bend[0] + side * step as f64 * step_mm, bend[1]];
+                            for (ni, &upright) in names.iter().enumerate() {
+                                let mut dr = Drawing::default();
+                                dr.line(end, bend, WIRE_MM);
+                                dr.line(bend, corner, WIRE_MM);
+                                dr.extend(label_at(l, corner, Rotation::R0, 0.0, upright));
+                                let cost =
+                                    200 + (step as i64) * 25 + (ti as i64) * 3 + (ni as i64) * 5;
+                                push_power(&mut cands, dr, 2, cost);
+                            }
+                        }
+                    }
+                }
+            } else if d[0].abs() > 0.5 {
+                // Horizontal pin (LEFT or RIGHT):
+                // 1. Direct upright R0 at pin end when clear (cost 0).
+                if start_offset <= 0.0 {
+                    for (ni, &upright) in names.iter().enumerate() {
+                        let dr = label_at(l, end, Rotation::R0, 0.0, upright);
+                        push_power(&mut cands, dr, 0, (ni as i64) * 5);
+                    }
+                }
+                // 2. Crisp orthogonal horizontal stub along `d` (including
+                //    fractional turns for narrow 4 mm gaps and extended runs up
+                //    to 10 grids for dense stacked rows) then turn UP/DOWN with R0!
+                let h_stubs: &[f64] = &[
+                    1.0, 0.5, 0.8, 0.25, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0,
+                ];
+                for (hi, &h_mult) in h_stubs.iter().enumerate() {
+                    let h_len = start_offset + h_mult * step_mm;
+                    let bend = [end[0] + d[0] * h_len, end[1]];
+                    for v_step in 0..=6usize {
+                        let v_leader = v_step as f64 * step_mm;
+                        for (ni, &upright) in names.iter().enumerate() {
+                            let mut dr = Drawing::default();
+                            dr.line(end, bend, WIRE_MM);
+                            dr.extend(label_at(l, bend, Rotation::R0, v_leader, upright));
+                            let leader_strokes = 1 + usize::from(v_leader > 0.0);
+                            let cost =
+                                15 + (hi as i64) * 18 + (v_step as i64) * 24 + (ni as i64) * 5;
+                            push_power(&mut cands, dr, leader_strokes, cost);
+                        }
+                    }
+                }
+            } else {
+                // Opposite-facing vertical pin (e.g. Ground on TOP pin or Supply on
+                // BOTTOM pin): NEVER rotate to R180! Take a crisp vertical stem away
+                // from the symbol body, jog sideways by >= 2.54 mm, and place an
+                // upright R0 power port strictly beyond the pin end.
+                let min_clear_mm = if matches!(style, PowerStyle::Ground) {
+                    6.35
+                } else {
+                    5.80
+                };
+                for v_step in 0..=5usize {
+                    let out = start_offset + min_clear_mm + v_step as f64 * step_mm;
+                    let bend = [end[0], end[1] + d[1] * out];
+                    for h_step in 1..=6usize {
+                        for side in [1.0_f64, -1.0] {
+                            let corner = [bend[0] + side * h_step as f64 * step_mm, bend[1]];
+                            for (ni, &upright) in names.iter().enumerate() {
+                                let mut dr = Drawing::default();
+                                dr.line(end, bend, WIRE_MM);
+                                dr.line(bend, corner, WIRE_MM);
+                                dr.extend(label_at(l, corner, Rotation::R0, 0.0, upright));
+                                let cost = 30
+                                    + (v_step as i64) * 16
+                                    + (h_step as i64) * 14
+                                    + (ni as i64) * 40;
+                                push_power(&mut cands, dr, 2, cost);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            // Non-power label (Local, Global, Hierarchical): align outward along `d`,
+            // stepping out along a straight leader or stepping aside on a bent leader.
+            let rotation = labels::auto_rotation(l.kind, d);
+            for step in 0..=MAX_LEADER_STEPS {
+                let leader = start_offset + step as f64 * LEADER_STEP_MM;
+                let dr = label_at(l, end, rotation, leader, false);
+                let leader_strokes = usize::from(leader > 0.0);
+                let core_bounds = label_core_bounds(&dr, leader_strokes, m);
+                let ink = ink_boxes(&dr, m);
+                cands.push(LabelCandidate {
+                    drawing: dr,
+                    rotation,
+                    core_bounds,
+                    ink,
+                    pref_cost: (step as i64) * 20,
+                });
+            }
+            let across = [-d[1], d[0]];
+            for step in 1..=MAX_LEADER_STEPS {
+                for side in [1.0_f64, -1.0] {
+                    for (ti, turn) in [0.5_f64, 0.2, 0.8].into_iter().enumerate() {
+                        let out = start_offset + turn * LEADER_STEP_MM;
+                        let bend = [end[0] + d[0] * out, end[1] + d[1] * out];
+                        let by = side * step as f64 * LEADER_STEP_MM;
+                        let corner = [bend[0] + across[0] * by, bend[1] + across[1] * by];
+                        let mut dr = Drawing::default();
+                        dr.line(end, bend, WIRE_MM);
+                        dr.line(bend, corner, WIRE_MM);
+                        dr.extend(label_at(l, corner, rotation, 0.0, false));
+                        let core_bounds = label_core_bounds(&dr, 2, m);
+                        let ink = ink_boxes(&dr, m);
+                        let cost = 200 + (step as i64) * 25 + (ti as i64) * 3;
+                        cands.push(LabelCandidate {
+                            drawing: dr,
+                            rotation,
+                            core_bounds,
+                            ink,
+                            pref_cost: cost,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    cands
 }
 
 /// Whether two boxes overlap by more than touching.
@@ -426,6 +657,11 @@ fn labels_on(project: &Project, sheet: SheetId, units: &[PlacedUnit]) -> Vec<(Id
 }
 
 /// [`sheet_labels`] with the rotation each self-placing label settled on.
+///
+/// Uses the shared deterministic [`crate::label_solve`] 2-SAT / conflict-graph
+/// solver to eliminate label↔label, label↔symbol, label↔wire, and
+/// label↔title-block overlaps while keeping every power port strictly upright
+/// (`Rotation::R0`).
 fn placed_labels(
     project: &Project,
     sheet: SheetId,
@@ -434,6 +670,20 @@ fn placed_labels(
     let mut turns = BTreeMap::new();
     let m = LABEL_METRIC;
     let (mut taken, stubs) = unit_obstacles(units, m);
+    // Add sheet symbols and title block as static obstacles for self-placing labels.
+    for sym in project.sheet_symbols.iter().filter(|s| s.sheet == sheet) {
+        let [x, y] = sym.position_mm();
+        let [w, h] = sym.size_mm();
+        taken.push(Bounds {
+            min: [x, y - h],
+            max: [x + w, y],
+        });
+    }
+    let page_rects = page_safe_rect(project, sheet);
+    if let Some((_, title_block)) = page_rects {
+        taken.push(title_block);
+    }
+
     let on_sheet: Vec<&Label> = project.labels.iter().filter(|l| l.sheet == sheet).collect();
     let mut drawn: Vec<Option<Drawing>> = vec![None; on_sheet.len()];
     // Where each self-placing label's pin ends and which way it faces.
@@ -475,6 +725,16 @@ fn placed_labels(
             }
         }
     }
+
+    if auto.is_empty() {
+        let drawings = on_sheet
+            .iter()
+            .zip(drawn)
+            .filter_map(|(l, d)| Some((l.id, d?)))
+            .collect();
+        return (drawings, turns);
+    }
+
     // Row by row: by facing, then across the row, then along it.
     let key = |p: Point, d: Point| {
         let side = (d[0] * 2.0 + d[1]) as i64;
@@ -490,142 +750,97 @@ fn placed_labels(
         )
     };
     auto.sort_by_key(|(i, p, d)| (key(*p, *d), *i));
+
     // Each self-placing label's pin end, facing and name width.
     let rows: Vec<(Point, Point, f64)> = auto
         .iter()
         .filter_map(|(i, p, d)| Some((*p, *d, text_width(&on_sheet.get(*i)?.name, LABEL_TEXT_MM))))
         .collect();
-    for (i, end, d) in auto {
+
+    // Only enforce `safe_rect` inside `label_solve` when all self-placing pins
+    // already lie inside the page frame (protects unpaginated raw tests).
+    let enforce_safe = page_rects.and_then(|(inner, _)| {
+        let all_in = auto
+            .iter()
+            .all(|(_, end, _)| label_solve::box_contained(&Bounds::point(*end), &inner));
+        all_in.then_some(inner)
+    });
+
+    // Generate candidate lists and static obstacle hit counts per item.
+    let mut cand_lists: Vec<(usize, Id, Point, Vec<LabelCandidate>)> =
+        Vec::with_capacity(auto.len());
+    let mut solve_items: Vec<LabelItem> = Vec::with_capacity(auto.len());
+
+    for &(i, end, d) in &auto {
         let Some(l) = on_sheet.get(i) else {
             continue;
         };
-        let rotation = labels::auto_rotation(l.kind, d);
-        let others = |b: &Bounds| {
-            taken.iter().filter(|t| overlap(b, t)).count()
-                + stubs
-                    .iter()
-                    .filter(|(at, s)| *at != end && overlap(b, s))
-                    .count()
-        };
-        // A power port's name may also read along its stem, and does so
-        // from the start when it would reach across a neighbouring label
-        // on the same row (a port pointing up or down from a pin row).
         let crowded = rows.iter().any(|(p, e, width)| {
             *e == d && (p[0] - end[0]) * d[0] + (p[1] - end[1]) * d[1] == 0.0 && {
                 let gap = ((p[0] - end[0]) * d[1]).abs() + ((p[1] - end[1]) * d[0]).abs();
                 gap > 1e-9 && gap < (width + text_width(&l.name, LABEL_TEXT_MM)) / 2.0 + 0.5
             }
         });
-        let names: &[bool] = match l.kind {
-            LabelKind::Power { .. } if crowded && d[1] != 0.0 => &[true],
-            LabelKind::Power { .. } => &[false, true],
-            _ => &[false],
-        };
-        let mut best: Option<(usize, Drawing, Rotation)> = None;
-        // A power port on a horizontal pin stands upright on the pin's end
-        // (a ground down, a supply up) where that is clear. A stem further
-        // out would cross the neighbours' wires, so on a dense row it faces
-        // along its pin as below.
-        if matches!(l.kind, LabelKind::Power { .. }) && d[0] != 0.0 {
-            for upright in names {
-                let candidate = label_at(l, end, Rotation::R0, 0.0, *upright);
-                let clear = ink_boxes(&candidate, m)
+        let cands = build_label_candidates(l, end, d, start[i], crowded, m);
+        let slots: Vec<LabelSlot> = cands
+            .iter()
+            .enumerate()
+            .map(|(si, cand)| {
+                // Penalize any ink box (including bent leader strokes) that hits
+                // a static obstacle or a foreign pin stub so `label_solve` prefers
+                // completely clean strokes while solving pairwise label conflicts.
+                let static_hits: usize = cand
+                    .ink
                     .iter()
-                    .all(|b| others(&b.inflated(LABEL_CLEARANCE_MM)) == 0);
-                if clear {
-                    best = Some((0, candidate, Rotation::R0));
-                    break;
-                }
-            }
-        }
-        'search: for step in 0..=MAX_LEADER_STEPS {
-            if best.as_ref().is_some_and(|(h, ..)| *h == 0) {
-                break;
-            }
-            for upright in names {
-                let leader = start[i] + step as f64 * LEADER_STEP_MM;
-                let candidate = label_at(l, end, rotation, leader, *upright);
-                let hits: usize = ink_boxes(&candidate, m)
-                    .iter()
-                    .map(|b| others(&b.inflated(LABEL_CLEARANCE_MM)))
-                    .sum();
-                if best.as_ref().is_none_or(|(h, ..)| hits < *h) {
-                    best = Some((hits, candidate, rotation));
-                }
-                if hits == 0 {
-                    break 'search;
-                }
-            }
-        }
-        // No room along the pin (another label or port faces it across a
-        // short gap): step aside, a module at a time either way, on a
-        // leader that runs a little beyond the pin's end and turns, so it
-        // never runs along the row of pin ends. The turn comes at a fifth,
-        // a half or four fifths of a module, so the leaders of neighbouring
-        // labels that both step aside pass each other.
-        if best.as_ref().is_some_and(|(h, ..)| *h > 0) {
-            let across = [-d[1], d[0]];
-            // A ground steps down first and a supply up, so a turned port
-            // still points the usual way where it can.
-            let up = match l.kind {
-                LabelKind::Power {
-                    style: PowerStyle::Ground,
-                } => -1.0,
-                LabelKind::Power { .. } => 1.0,
-                _ => 0.0,
-            };
-            let sides = if across[1] * up < 0.0 {
-                [-1.0, 1.0]
-            } else {
-                [1.0, -1.0]
-            };
-            'aside: for step in 1..=MAX_LEADER_STEPS {
-                for side in sides {
-                    for turn in [0.5, 0.2, 0.8] {
-                        let out = start[i] + turn * LEADER_STEP_MM;
-                        let bend = [end[0] + d[0] * out, end[1] + d[1] * out];
-                        let by = side * step as f64 * LEADER_STEP_MM;
-                        let corner = [bend[0] + across[0] * by, bend[1] + across[1] * by];
-                        for upright in names {
-                            let (mut candidate, turned) = match l.kind {
-                                // A port turns with its leader: its stem
-                                // runs aside and its symbol ends it.
-                                LabelKind::Power { .. } => {
-                                    let turned = labels::auto_rotation(
-                                        l.kind,
-                                        [across[0] * side, across[1] * side],
-                                    );
-                                    let leader = (step - 1) as f64 * LEADER_STEP_MM;
-                                    (label_at(l, bend, turned, leader, *upright), turned)
-                                }
-                                _ => {
-                                    let mut flag = label_at(l, corner, rotation, 0.0, *upright);
-                                    flag.line(bend, corner, WIRE_MM);
-                                    (flag, rotation)
-                                }
-                            };
-                            candidate.line(end, bend, WIRE_MM);
-                            let hits: usize = ink_boxes(&candidate, m)
+                    .map(|b| {
+                        let inf = b.inflated(LABEL_CLEARANCE_MM);
+                        taken.iter().filter(|t| overlap(&inf, t)).count()
+                            + stubs
                                 .iter()
-                                .map(|b| others(&b.inflated(LABEL_CLEARANCE_MM)))
-                                .sum();
-                            if best.as_ref().is_none_or(|(h, ..)| hits < *h) {
-                                best = Some((hits, candidate, turned));
-                            }
-                            if hits == 0 {
-                                break 'aside;
-                            }
-                        }
-                    }
+                                .filter(|(at, s)| *at != end && overlap(&inf, s))
+                                .count()
+                    })
+                    .sum();
+                let full_bounds = cand
+                    .ink
+                    .iter()
+                    .copied()
+                    .reduce(Bounds::union)
+                    .unwrap_or(cand.core_bounds);
+                LabelSlot {
+                    bounds: full_bounds,
+                    detail_boxes: cand.ink.clone(),
+                    cost: cand.pref_cost,
+                    static_hits,
+                    tag: si as u32,
                 }
-            }
-        }
-        if let Some((_, d, turned)) = best {
-            taken.extend(ink_boxes(&d, m));
-            drawn[i] = Some(d);
-            turns.insert(l.id, turned);
+            })
+            .collect();
+        solve_items.push(LabelItem { id: l.id, slots });
+        cand_lists.push((i, l.id, end, cands));
+    }
+
+    let cfg = SolveConfig {
+        clearance_mm: LABEL_CLEARANCE_MM,
+        safe_rect: enforce_safe,
+        forbidden_rects: Vec::new(), // Static hits already exact-scored per ink box!
+        max_2opt_passes: 8,
+    };
+    let solved = label_solve::solve(&solve_items, &cfg);
+
+    for (orig_i, id, _, cands) in cand_lists {
+        let si = solved
+            .chosen
+            .get(&id)
+            .copied()
+            .filter(|&s| s < cands.len())
+            .unwrap_or(0);
+        if let Some(cand) = cands.into_iter().nth(si) {
+            drawn[orig_i] = Some(cand.drawing);
+            turns.insert(id, cand.rotation);
         }
     }
+
     let drawings = on_sheet
         .iter()
         .zip(drawn)

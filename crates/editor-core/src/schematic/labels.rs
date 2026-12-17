@@ -16,7 +16,7 @@ use crate::geometry::{Bounds, Point};
 use crate::ids::{Endpoint, Id, SheetId, TerminalId};
 use crate::instances;
 use crate::library::Rotation;
-use crate::model::{Junction, Label, LabelKind, PowerStyle, Project, WireEnd};
+use crate::model::{Junction, Label, LabelKind, Project, WireEnd};
 use crate::nets;
 use crate::units::{NM_PER_MM, Nm, PointNm};
 use std::collections::BTreeSet;
@@ -240,16 +240,11 @@ fn pin_has_label(
     })
 }
 
-/// Rotation for a label placed outward along `d`: non-power labels and
-/// vertical-pin power ports face away from the symbol body; power ports on
-/// horizontal pins stand upright (`R0`: ground down, supply up) while
-/// `scene::sheet_labels` turns them along the pin on a crowded row.
+/// Rotation for a label placed outward along `d`: every power port stays
+/// upright (`R0`: supply UP, ground DOWN — never inverted or sideways);
+/// non-power net labels face away from the symbol body along `d`.
 fn connect_label_rotation(kind: LabelKind, d: Point) -> Rotation {
-    if matches!(kind, LabelKind::Power { .. }) && d[0] != 0.0 {
-        Rotation::R0
-    } else {
-        auto_rotation(kind, d)
-    }
+    auto_rotation(kind, d)
 }
 
 /// Place a label. Attached to a point on a wire, the label sits on that
@@ -456,10 +451,16 @@ pub fn outward(unit: &PlacedUnit, terminal: TerminalId) -> Option<Point> {
     })
 }
 
-/// How a label of `kind` turns to face along the axis `d`: a flag or text
-/// runs along it, and a supply port's bar or arrow or a ground's bars lie
-/// beyond the pin's end.
+/// How a label of `kind` turns to face along the axis `d`:
+/// - Power ports (`Bar`, `Arrow`, `Ground`) ALWAYS remain upright (`Rotation::R0`):
+///   positive rails face UP, grounds face DOWN — never `R180` upside-down or
+///   sideways (`R90`/`R270`). Horizontal or opposite-facing power pins take an
+///   orthogonal stub in [`super::scene`] before placing the upright symbol.
+/// - Non-power labels (local, global, hierarchical) align along `d`.
 pub fn auto_rotation(kind: LabelKind, d: Point) -> Rotation {
+    if matches!(kind, LabelKind::Power { .. }) {
+        return Rotation::R0;
+    }
     // Quarter turns from +x to d.
     let turns: u8 = if d[0] > 0.5 {
         0
@@ -470,16 +471,7 @@ pub fn auto_rotation(kind: LabelKind, d: Point) -> Rotation {
     } else {
         3
     };
-    // Which way the drawing faces unturned, in quarter turns from +x: a
-    // supply port up, a ground down, anything else along +x.
-    let facing: u8 = match kind {
-        LabelKind::Power {
-            style: PowerStyle::Ground,
-        } => 3,
-        LabelKind::Power { .. } => 1,
-        _ => 0,
-    };
-    match (turns + 4 - facing) % 4 {
+    match turns % 4 {
         0 => Rotation::R0,
         1 => Rotation::R90,
         2 => Rotation::R180,

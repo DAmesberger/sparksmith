@@ -89,8 +89,17 @@ impl Arrangement {
             Self::Move { .. } => rotation,
             Self::Rotate { .. } => rotation.turned(1),
             Self::Mirror { .. } => {
-                let along_x = i64::from(labels::auto_rotation(kind, [1.0, 0.0]).quarter_turns());
-                Rotation::from_quarter_turns(2 * along_x + 2 - i64::from(rotation.quarter_turns()))
+                if matches!(kind, LabelKind::Power { .. }) {
+                    // Upright power/ground ports are symmetric about the y-axis;
+                    // sideways rotations swap left/right (R90 <-> R270).
+                    Rotation::from_quarter_turns(-i64::from(rotation.quarter_turns()))
+                } else {
+                    let along_x =
+                        i64::from(labels::auto_rotation(kind, [1.0, 0.0]).quarter_turns());
+                    Rotation::from_quarter_turns(
+                        2 * along_x + 2 - i64::from(rotation.quarter_turns()),
+                    )
+                }
             }
         }
     }
