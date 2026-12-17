@@ -17,6 +17,9 @@
 //!
 //! Lives in `crate::plan` so `crate::layout` never imports `crate::plan`
 //! (preserving the `core-modules` layering invariant).
+use super::co_opt::{CongestionFeedback, DefaultCongestionFeedback, compute_separation_forces};
+use super::place::PlacedObstacles;
+use super::pose_solver::{PoseSolverConfig, optimize_poses_with_config};
 use super::propose::{
     PinSwapRequest, apply_pin_swap, apply_proposal_ops, suggest_pin_swaps,
     suggest_proposals_with_diagnostics,
@@ -439,6 +442,84 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
                     true,
                     false,
                 ));
+            }
+        }
+
+        // (b2) Congestion-driven continuous pose nudge feeding actual `λ_e` cut
+        // duals and open/congested net boosts directly into `pose_solver` (never
+        // touching `locked` placements!).
+        if options.optimize_placement && round_best.as_ref().is_none_or(|(bs, ..)| bs.clean != 1) {
+            let fb = DefaultCongestionFeedback::new(profile.clone());
+            let snap = fb.extract_congestion(&best_project, &best_report);
+            let (sep_forces, boost_nets) = compute_separation_forces(&best_project, &snap);
+            if !boost_nets.is_empty() || !sep_forces.is_empty() {
+                let mut cand = best_project.clone();
+                let mut obs = PlacedObstacles::from_project_for(&cand, &BTreeSet::new());
+                let pose_cfg = PoseSolverConfig {
+                    congestion_boost_nets: boost_nets,
+                    seed: round as u64,
+                    max_sa_iters: 80,
+                    separation_forces: sep_forces,
+                    ..Default::default()
+                };
+                let pose_res = optimize_poses_with_config(&cand, &mut obs, &pose_cfg);
+                if !pose_res.operations.is_empty() {
+                    let mut applied_ok = true;
+                    let mut moved_parts: Vec<crate::layout::arrange::PartMove> = Vec::new();
+                    for cmd in &pose_res.operations {
+                        if let crate::layout::LayoutCommand::MoveParts { moves, .. } = cmd {
+                            moved_parts.extend(moves.iter().cloned());
+                        }
+                        if layout::apply(&mut cand, cmd.clone()).is_err() {
+                            applied_ok = false;
+                            break;
+                        }
+                    }
+                    if applied_ok && assert_locked_poses_unchanged(project, &cand).is_ok() {
+                        let shift = fb.evaluate_shift_feasibility(&best_project, &moved_parts);
+                        if shift.feasible {
+                            let mut reroute_brief = options.brief.clone();
+                            if !shift.swept_nets.is_empty() {
+                                let un_req = UnrouteRequest {
+                                    nets: shift.swept_nets.into_iter().collect(),
+                                    ..Default::default()
+                                };
+                                let _ = unroute::apply(&mut cand, &un_req);
+                                reroute_brief.rip_up_existing = false;
+                            } else {
+                                reroute_brief.rip_up_existing = true;
+                            }
+                            if let Ok(plan) = plan_autoroute_with_strategy_and_hooks(
+                                &cand,
+                                &reroute_brief,
+                                profile,
+                                active_strategy,
+                                hooks,
+                            ) {
+                                let routed = apply_plan_to_clone(&cand, &plan);
+                                let craft = evaluate_craftsmanship(&routed, &plan.report);
+                                let score = BoardScore::of(&plan.report, &craft);
+                                if score > best_score
+                                    && round_best.as_ref().is_none_or(|(bs, ..)| score > *bs)
+                                {
+                                    round_best = Some((
+                                        score,
+                                        routed,
+                                        plan.report,
+                                        craft,
+                                        format!(
+                                            "congestion_pose_nudge: {} moves",
+                                            moved_parts.len()
+                                        ),
+                                        None,
+                                        true,
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

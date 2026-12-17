@@ -1972,6 +1972,72 @@ pub fn suggest_pin_swaps(project: &Project) -> Vec<PinSwapProposal> {
     out
 }
 
+/// Suggest deterministic, fork-verified [`PinSwapProposal`]s using exact
+/// Hungarian minimum-cost bipartite matching over declared `SwapGroup`s.
+pub fn suggest_pin_swaps_hungarian(
+    project: &Project,
+    boost_nets: &BTreeSet<Id>,
+    skip_locked: bool,
+) -> Vec<PinSwapProposal> {
+    let mut trial = project.clone();
+    let Ok(diffs) =
+        super::co_opt::apply_hungarian_declared_pin_swaps(&mut trial, boost_nets, skip_locked)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for diff in diffs {
+        if let super::co_opt::BackAnnotationDiff::PinSwap {
+            instance,
+            designator,
+            group,
+            swaps,
+            ..
+        } = diff
+        {
+            let mut verify = project.clone();
+            let req = PinSwapRequest {
+                instance,
+                group: group.clone(),
+                swaps: swaps.clone(),
+            };
+            if let Ok(outcome) = apply_pin_swap(&mut verify, &req) {
+                let reduction = outcome
+                    .crossings_before
+                    .saturating_sub(outcome.crossings_after);
+                let delta = outcome.hpwl_after_mm - outcome.hpwl_before_mm;
+                out.push(PinSwapProposal {
+                    instance,
+                    designator: designator.clone(),
+                    group: group.clone(),
+                    swaps,
+                    crossing_reduction: reduction,
+                    hpwl_delta_mm: round3_local(delta),
+                    summary: format!(
+                        "Hungarian swap {} in declared group {} (-{} crossings, {:+.1} mm HPWL)",
+                        designator, group, reduction, delta
+                    ),
+                    metrics: vec![
+                        ProposalMetric {
+                            label: format!("{designator} airwire crossings"),
+                            before: format!("{}", outcome.crossings_before),
+                            after: format!("{}", outcome.crossings_after),
+                            improved: Some(outcome.crossings_after < outcome.crossings_before),
+                        },
+                        ProposalMetric {
+                            label: format!("{designator} HPWL"),
+                            before: format!("{} mm", limits::mm(outcome.hpwl_before_mm)),
+                            after: format!("{} mm", limits::mm(outcome.hpwl_after_mm)),
+                            improved: Some(outcome.hpwl_after_mm < outcome.hpwl_before_mm),
+                        },
+                    ],
+                });
+            }
+        }
+    }
+    out
+}
+
 fn measure_instance_airwire_metrics(project: &Project, instance: Id) -> (usize, f64) {
     let all_pads = layout::pads(project);
     let mut segs: Vec<(Id, Point, Point)> = Vec::new();

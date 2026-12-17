@@ -4,17 +4,22 @@
 //! Every mutation is a [`PlanCommand`] applied through `Engine::apply` on a
 //! copy-on-write candidate, so no-op restatements take no undo step and failed
 //! operations leave the document untouched.
+pub mod co_opt;
 pub mod companion;
 pub mod diff;
 pub mod follow;
 pub mod geometry;
+pub mod isolation;
+pub mod mating_edge;
 pub mod notes;
 pub mod place;
 pub mod pose_solver;
+pub mod power_flow;
 pub mod profiles;
 pub mod propose;
 pub mod route_loop;
 pub mod sample;
+pub mod silkscreen;
 pub mod validate;
 
 #[cfg(test)]
