@@ -8,7 +8,7 @@
 use crate::ai::AiPrivacyMode;
 use crate::assembly::{AssemblySummary, BoardSubstrateKind};
 use crate::e2ee::{E2eeEnvelope, E2eeProjectInit, E2eeRevisionEnvelopes, ProjectE2eePolicy};
-use crate::fab_order::{FabProviderId, PublicFabOrderLink};
+use crate::fab_order::{FabCompatibilityEntry, PublicFabOrderLink, check_fab_compatibility_list};
 use crate::hash::{base64_decode, bytes_hash};
 use crate::ids::{BoardSlug, ContentHash};
 use crate::limits::{
@@ -22,7 +22,6 @@ use crate::publish::{EntryName, EntryRef, Page, PublisherSlug, Spdx, Text, Visib
 use crate::review::{ResearchDocSummary, WorkspaceReviewCounts, WorkspaceRole};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 /// The `format` of a [`Bom`].
 pub const BOM_FORMAT: u32 = 1;
@@ -436,10 +435,10 @@ pub struct ProjectUpload {
     /// on public, non-E2EE revisions only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_fab_zip_sha256: Option<ContentHash>,
-    /// Optional list of fab providers whose manufacturing rules this board
-    /// passed locally (1.13, non-E2EE revisions only).
+    /// Rich per-fab compatibility evaluation for public, non-E2EE revisions
+    /// (contract 1.16; cleanly replaces `compatible_fab_providers`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub compatible_fab_providers: Vec<FabProviderId>,
+    pub fab_compatibility: Vec<FabCompatibilityEntry>,
 }
 
 /// Immutable engineering quality scorecard attached to a hardware ECO revision (1.9).
@@ -714,13 +713,18 @@ impl ProjectUpload {
                 ));
             }
         }
-        if !self.compatible_fab_providers.is_empty() {
+        if !self.fab_compatibility.is_empty() {
             if self.is_e2ee() {
                 return Err(Error::Invalid(
-                    "compatible_fab_providers is forbidden on E2EE revisions".into(),
+                    "fab_compatibility is forbidden on E2EE revisions".into(),
                 ));
             }
-            check_unique_fab_providers(&self.compatible_fab_providers)?;
+            if matches!(self.visibility, Some(vis) if vis != Visibility::Public) {
+                return Err(Error::Invalid(
+                    "fab_compatibility is only allowed on public revisions".into(),
+                ));
+            }
+            check_fab_compatibility_list(&self.fab_compatibility)?;
         }
         Ok(())
     }
@@ -809,6 +813,10 @@ pub struct RevisionInfo {
     /// non-E2EE revisions only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_fab_zip_sha256: Option<ContentHash>,
+    /// Rich per-fab compatibility evaluation (contract 1.16, public non-E2EE
+    /// revisions only; single source of truth read via `SharePage::revision`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fab_compatibility: Vec<FabCompatibilityEntry>,
 }
 
 impl RevisionInfo {
@@ -823,7 +831,8 @@ impl RevisionInfo {
     }
 
     /// Validate optional ECO/E2EE metadata and enforce that
-    /// `public_fab_zip_sha256` is never attached to an E2EE revision.
+    /// `public_fab_zip_sha256` and `fab_compatibility` are never attached to an
+    /// E2EE revision.
     pub fn check(&self) -> Result<()> {
         if let Some(eco) = &self.eco {
             eco.check()?;
@@ -835,6 +844,14 @@ impl RevisionInfo {
             return Err(Error::Invalid(
                 "public_fab_zip_sha256 is forbidden on E2EE revisions".into(),
             ));
+        }
+        if !self.fab_compatibility.is_empty() {
+            if self.e2ee_assets.is_some() {
+                return Err(Error::Invalid(
+                    "fab_compatibility is forbidden on E2EE revisions".into(),
+                ));
+            }
+            check_fab_compatibility_list(&self.fab_compatibility)?;
         }
         Ok(())
     }
@@ -1168,15 +1185,12 @@ pub struct SharePage {
     /// non-E2EE boards only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fab_order_links: Vec<PublicFabOrderLink>,
-    /// Optional list of fab providers whose manufacturing rules this board
-    /// passed locally (1.13, non-E2EE boards only).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub compatible_fab_providers: Vec<FabProviderId>,
 }
 
 impl SharePage {
     /// Validate share page invariants, including refusal of public fab ZIP
-    /// metadata, compatibility lists, or order links on E2EE share pages.
+    /// metadata, `revision.fab_compatibility`, or order links on E2EE share
+    /// pages.
     pub fn check(&self) -> Result<()> {
         self.revision.check()?;
         self.bom.check()?;
@@ -1184,13 +1198,12 @@ impl SharePage {
         if (self.e2ee.is_some() || self.revision.e2ee_assets.is_some())
             && (self.fab_zip_bytes.is_some()
                 || !self.fab_order_links.is_empty()
-                || !self.compatible_fab_providers.is_empty())
+                || !self.revision.fab_compatibility.is_empty())
         {
             return Err(Error::Invalid(
                 "public fab ordering artifacts are forbidden on E2EE share pages".into(),
             ));
         }
-        check_unique_fab_providers(&self.compatible_fab_providers)?;
         if let Some(bytes) = self.fab_zip_bytes
             && bytes > MAX_FAB_ZIP_BYTES as u64
         {
@@ -1203,18 +1216,6 @@ impl SharePage {
         }
         Ok(())
     }
-}
-
-fn check_unique_fab_providers(providers: &[FabProviderId]) -> Result<()> {
-    let mut seen = BTreeSet::new();
-    for &id in providers {
-        if !seen.insert(id) {
-            return Err(Error::Invalid(format!(
-                "duplicate fab provider '{id}' in compatible_fab_providers"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// A file of a share page, of its shown revision; served as itself, not as

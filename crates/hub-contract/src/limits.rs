@@ -231,6 +231,23 @@ pub const MAX_ASSEMBLY_PINS: usize = 512;
 /// Characters of a 3D review pin glTF `node_key` (`pcb__<id>`, `mech__<id>`, `ic__<id>`).
 pub const MAX_NOTE_NODE_KEY: usize = 128;
 
+// Rich fab compatibility, browser E2EE vault & scoped snapshot shares (contract 1.16).
+
+/// Maximum fab providers listed in one manifest or `fab_compatibility` list (contract 1.16).
+pub const MAX_FAB_PROVIDERS: usize = 64;
+/// Maximum failure summaries carried on one incompatible `FabCompatibilityEntry` (contract 1.16).
+pub const MAX_FAB_FAILURE_SUMMARIES: usize = 16;
+/// Maximum recovery slots in one `AccountRecoveryDescriptor` (`passkey_prf` + `passphrase`, contract 1.16).
+pub const MAX_RECOVERY_SLOTS: usize = 2;
+/// Maximum assets authorized in one scoped encrypted snapshot share (`top|bottom|model|bom|file`, contract 1.16).
+pub const MAX_SNAPSHOT_ASSETS: usize = 5;
+/// Maximum lifetime of a scoped encrypted snapshot share (30 days in seconds, contract 1.16).
+pub const MAX_SNAPSHOT_LIFETIME_SECS: u64 = 30 * 24 * 3600;
+/// Maximum size of a single RFC 9807 OPAQUE binary wire message (4 KiB, contract 1.16).
+pub const MAX_OPAQUE_MESSAGE_BYTES: usize = 4096;
+/// Maximum size of a WebAuthn registration/assertion payload field (32 KiB, contract 1.16).
+pub const MAX_WEBAUTHN_PAYLOAD_BYTES: usize = 32 * 1024;
+
 const _: () = assert!(MAX_ASSET_BYTES.div_ceil(3) * 4 <= MAX_PACKED_BYTES);
 const _: () = assert!((MAX_PACKED_BYTES as u64) < MAX_BUNDLE_BYTES);
 const _: () =

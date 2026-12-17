@@ -446,11 +446,6 @@ fn push_with_client(
             );
             store.set(&abs, next_record);
             store.save_to(store_path)?;
-            let compat_providers: Vec<&str> = pushed
-                .compatible_fab_providers
-                .iter()
-                .map(|p| p.as_str())
-                .collect();
             Ok(json!({
                 "synced": true,
                 "project": format!("{}/{}", pref.publisher.as_str(), pref.project.as_str()),
@@ -466,7 +461,7 @@ fn push_with_client(
                     .then(|| client.share_url(&pref)),
                 "public_fab_zip_sha256": pushed.public_fab_zip_sha256.map(|h| h.to_string()),
                 "public_fab_zip_error": pushed.public_fab_zip_error,
-                "compatible_fab_providers": compat_providers,
+                "fab_compatibility": pushed.fab_compatibility,
             }))
         }
         Err(err) if err.is_diverged() => {

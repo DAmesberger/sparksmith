@@ -7,9 +7,11 @@
 //! docs, ECO metadata and live co-op frames locally with `AES-256-GCM` and
 //! wrap per-project Data Encryption Keys (DEKs) with `X25519` per collaborator,
 //! optional org escrow key, or share-link fragment key.
+use crate::hash::{base64_decode, base64url_decode};
 use crate::limits::{
     MAX_BOM_BYTES, MAX_E2EE_FIELD_BYTES, MAX_E2EE_RECOVERY_BLOB_BYTES, MAX_PREVIEW_MODEL_BYTES,
-    MAX_PROJECT_BYTES, MAX_RENDER_BYTES, MAX_WRAPPED_DEKS,
+    MAX_PROJECT_BYTES, MAX_RECOVERY_SLOTS, MAX_RENDER_BYTES, MAX_TITLE, MAX_WEBAUTHN_PAYLOAD_BYTES,
+    MAX_WRAPPED_DEKS,
 };
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,38 @@ use std::fmt;
 
 /// Current [`E2eeEnvelope`] format version.
 pub const E2EE_ENVELOPE_VERSION: u8 = 1;
+
+/// Current [`AccountRecoveryDescriptor`] format version (contract 1.16).
+pub const ACCOUNT_RECOVERY_VERSION: u8 = 1;
+
+/// Canonical browser account recovery suite identifier (`"account-recovery-v1"`, contract 1.16).
+pub const ACCOUNT_RECOVERY_SUITE: &str = "account-recovery-v1";
+
+/// Fixed Argon2id KDF profile for passphrase recovery slots (`"argon2id-64m-v1"`, contract 1.16):
+/// Argon2id v19, 65536 KiB memory, 3 passes, 4 lanes, 32-byte output (RFC 9106 §4).
+pub const ARGON2ID_64M_V1_PROFILE: &str = "argon2id-64m-v1";
+/// Argon2id memory parameter in KiB for [`ARGON2ID_64M_V1_PROFILE`].
+pub const ARGON2ID_64M_V1_MEMORY_KIB: u32 = 65_536;
+/// Argon2id time cost (passes) for [`ARGON2ID_64M_V1_PROFILE`].
+pub const ARGON2ID_64M_V1_PASSES: u32 = 3;
+/// Argon2id parallelism (lanes) for [`ARGON2ID_64M_V1_PROFILE`].
+pub const ARGON2ID_64M_V1_LANES: u32 = 4;
+/// Argon2id output key length in bytes for [`ARGON2ID_64M_V1_PROFILE`].
+pub const ARGON2ID_64M_V1_OUTPUT_BYTES: usize = 32;
+/// Minimum UTF-16 code units of a recovery passphrase before NFC normalization.
+pub const MIN_RECOVERY_PASSPHRASE_UTF16_UNITS: usize = 1;
+/// Maximum UTF-16 code units of a recovery passphrase before NFC normalization.
+pub const MAX_RECOVERY_PASSPHRASE_UTF16_UNITS: usize = 1024;
+/// Exact AES-256-GCM nonce length in bytes (96-bit).
+pub const E2EE_NONCE_BYTES: usize = 12;
+/// Exact 256-bit key / X25519 scalar / PRF salt length in bytes.
+pub const E2EE_KEY_BYTES: usize = 32;
+/// Exact Argon2id passphrase salt length in bytes (128-bit).
+pub const RECOVERY_PASSPHRASE_SALT_BYTES: usize = 16;
+/// Exact AES-256-GCM wrapped 32-byte secret + 16-byte tag length in bytes.
+pub const E2EE_WRAPPED_32B_BYTES: usize = 48;
+/// Exact WebAuthn challenge byte length (32 random bytes).
+pub const WEBAUTHN_CHALLENGE_BYTES: usize = 32;
 
 /// Canonical AEAD AAD `scope_id` used for all revision-level encrypted
 /// artifacts (`project`, `top`, `bottom`, `model`, `bom`) (1.14).
@@ -530,29 +564,553 @@ impl E2eeProjectInit {
     }
 }
 
-/// `GET` / `PUT /v1/account/e2ee/keys` document (1.9).
+/// Kind of recovery slot in [`AccountRecoveryDescriptor`] (contract 1.16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoverySlotKind {
+    /// WebAuthn Level 3 PRF extension slot (`"passkey_prf"`).
+    PasskeyPrf,
+    /// Argon2id passphrase slot (`"passphrase"`).
+    Passphrase,
+}
+
+impl RecoverySlotKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PasskeyPrf => "passkey_prf",
+            Self::Passphrase => "passphrase",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "passkey_prf" => Some(Self::PasskeyPrf),
+            "passphrase" => Some(Self::Passphrase),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RecoverySlotKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One browser-unlockable recovery slot wrapping the 32-byte account recovery
+/// key (`account-recovery-v1`, contract 1.16).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecoverySlot {
+    /// WebAuthn PRF recovery slot: HKDF-SHA-256 over 32-byte PRF result with
+    /// decoded `prf_salt_b64` as salt and `slot_aad` as info.
+    PasskeyPrf {
+        /// Unpadded Base64url WebAuthn credential ID.
+        credential_id_b64url: String,
+        /// Relying Party ID (configured Hub hostname, e.g. `"hub.sparksmith.io"`).
+        rp_id: String,
+        /// Standard padded Base64 32-byte PRF evaluation salt.
+        prf_salt_b64: String,
+        /// Standard padded Base64 48-byte AES-256-GCM ciphertext (32B key + 16B tag).
+        wrapped_recovery_key_b64: String,
+        /// Standard padded Base64 12-byte AES-256-GCM nonce.
+        nonce_b64: String,
+    },
+    /// Passphrase recovery slot: fixed [`ARGON2ID_64M_V1_PROFILE`] KDF over
+    /// NFC-normalized UTF-8 passphrase (1–1024 UTF-16 code units before NFC,
+    /// without trimming) and random 16-byte salt.
+    Passphrase {
+        /// Must equal [`ARGON2ID_64M_V1_PROFILE`] (`"argon2id-64m-v1"`).
+        kdf_profile: String,
+        /// Standard padded Base64 16-byte Argon2id salt.
+        salt_b64: String,
+        /// Standard padded Base64 48-byte AES-256-GCM ciphertext (32B key + 16B tag).
+        wrapped_recovery_key_b64: String,
+        /// Standard padded Base64 12-byte AES-256-GCM nonce.
+        nonce_b64: String,
+    },
+}
+
+impl RecoverySlot {
+    /// Slot kind discriminant.
+    pub fn kind(&self) -> RecoverySlotKind {
+        match self {
+            Self::PasskeyPrf { .. } => RecoverySlotKind::PasskeyPrf,
+            Self::Passphrase { .. } => RecoverySlotKind::Passphrase,
+        }
+    }
+
+    /// Validate slot crypto profile, identifier encoding, and exact byte lengths.
+    pub fn check(&self) -> Result<()> {
+        match self {
+            Self::PasskeyPrf {
+                credential_id_b64url,
+                rp_id,
+                prf_salt_b64,
+                wrapped_recovery_key_b64,
+                nonce_b64,
+            } => {
+                check_b64url_bounded(credential_id_b64url, 1, 1024, "credential_id_b64url")?;
+                check_rp_id(rp_id)?;
+                let _ = decode_exact_b64::<E2EE_KEY_BYTES>(prf_salt_b64, "prf_salt_b64")?;
+                let _ = decode_exact_b64::<E2EE_WRAPPED_32B_BYTES>(
+                    wrapped_recovery_key_b64,
+                    "wrapped_recovery_key_b64",
+                )?;
+                let _ = decode_exact_b64::<E2EE_NONCE_BYTES>(nonce_b64, "nonce_b64")?;
+                Ok(())
+            }
+            Self::Passphrase {
+                kdf_profile,
+                salt_b64,
+                wrapped_recovery_key_b64,
+                nonce_b64,
+            } => {
+                if kdf_profile != ARGON2ID_64M_V1_PROFILE {
+                    return Err(Error::Invalid(format!(
+                        "unsupported passphrase kdf_profile '{kdf_profile}' (expected '{ARGON2ID_64M_V1_PROFILE}')"
+                    )));
+                }
+                let _ = decode_exact_b64::<RECOVERY_PASSPHRASE_SALT_BYTES>(salt_b64, "salt_b64")?;
+                let _ = decode_exact_b64::<E2EE_WRAPPED_32B_BYTES>(
+                    wrapped_recovery_key_b64,
+                    "wrapped_recovery_key_b64",
+                )?;
+                let _ = decode_exact_b64::<E2EE_NONCE_BYTES>(nonce_b64, "nonce_b64")?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Structured browser vault recovery descriptor (`account-recovery-v1`, contract 1.16).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRecoveryDescriptor {
+    /// Must be [`ACCOUNT_RECOVERY_VERSION`] (`1`).
+    pub version: u8,
+    /// Must be [`ACCOUNT_RECOVERY_SUITE`] (`"account-recovery-v1"`).
+    pub suite: String,
+    /// Account identifier derived from the authenticated session (strict ASCII).
+    pub account_id: String,
+    /// Immutable unpadded Base64url identifier for this account key generation.
+    pub key_id: String,
+    /// Standard padded Base64 12-byte AES-256-GCM nonce used for `recovery_blob_b64`.
+    pub nonce_b64: String,
+    /// One or two recovery slots (at most one per [`RecoverySlotKind`]).
+    pub slots: Vec<RecoverySlot>,
+}
+
+impl AccountRecoveryDescriptor {
+    /// Validate descriptor version, suite, identifiers, nonce, and slots.
+    pub fn check(&self) -> Result<()> {
+        if self.version != ACCOUNT_RECOVERY_VERSION {
+            return Err(Error::Invalid(format!(
+                "unsupported account recovery version {} (expected {ACCOUNT_RECOVERY_VERSION})",
+                self.version
+            )));
+        }
+        if self.suite != ACCOUNT_RECOVERY_SUITE {
+            return Err(Error::Invalid(format!(
+                "unsupported account recovery suite '{}' (expected '{ACCOUNT_RECOVERY_SUITE}')",
+                self.suite
+            )));
+        }
+        check_recovery_ascii_ident(&self.account_id, 128, "account_id")?;
+        check_recovery_key_id(&self.key_id)?;
+        let _ = decode_exact_b64::<E2EE_NONCE_BYTES>(&self.nonce_b64, "recovery.nonce_b64")?;
+        if self.slots.is_empty() {
+            return Err(Error::Invalid(
+                "account recovery descriptor must include at least one slot".into(),
+            ));
+        }
+        if self.slots.len() > MAX_RECOVERY_SLOTS {
+            return Err(Error::TooLarge(format!(
+                "account recovery descriptor supports at most {MAX_RECOVERY_SLOTS} slots"
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for slot in &self.slots {
+            slot.check()?;
+            if !seen.insert(slot.kind()) {
+                return Err(Error::Invalid(format!(
+                    "duplicate recovery slot kind '{}'",
+                    slot.kind()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Canonical JSON context `C` for `account-recovery-v1`:
+/// compact JSON serialization of `["account-recovery-v1",account_id,key_id,x25519_pub_b64]`.
+///
+/// Enforces strict ASCII `[A-Za-z0-9+/=_-]` identifiers and a canonical 32-byte
+/// padded Base64 `x25519_pub_b64` so Rust `serde_json::to_string` and JavaScript
+/// `JSON.stringify` always produce byte-identical UTF-8 bytes.
+pub fn account_recovery_context(
+    account_id: &str,
+    key_id: &str,
+    x25519_pub_b64: &str,
+) -> Result<String> {
+    check_recovery_ascii_ident(account_id, 128, "account_id")?;
+    check_recovery_key_id(key_id)?;
+    let _ = decode_exact_b64::<E2EE_KEY_BYTES>(x25519_pub_b64, "x25519_pub_b64")?;
+    serde_json::to_string(&[ACCOUNT_RECOVERY_SUITE, account_id, key_id, x25519_pub_b64])
+        .map_err(Error::from)
+}
+
+/// Canonical AEAD AAD for one `account-recovery-v1` slot: `C + "|" + kind`.
+pub fn account_recovery_slot_aad(
+    account_id: &str,
+    key_id: &str,
+    x25519_pub_b64: &str,
+    kind: RecoverySlotKind,
+) -> Result<String> {
+    let context = account_recovery_context(account_id, key_id, x25519_pub_b64)?;
+    Ok(format!("{context}|{}", kind.as_str()))
+}
+
+/// WebAuthn passkey ceremony operation (`POST /v1/account/e2ee/passkeys/challenges`, contract 1.16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasskeyChallengeOperation {
+    /// Register a new PRF-capable WebAuthn credential.
+    Register,
+    /// Unlock the browser vault with an existing registered credential.
+    Unlock,
+}
+
+impl PasskeyChallengeOperation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::Unlock => "unlock",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "register" => Some(Self::Register),
+            "unlock" => Some(Self::Unlock),
+            _ => None,
+        }
+    }
+}
+
+/// `POST /v1/account/e2ee/passkeys/challenges` request (contract 1.16).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyChallengeRequest {
+    pub operation: PasskeyChallengeOperation,
+    pub key_id: String,
+    /// Required for `operation == Unlock`, omitted for `operation == Register`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id_b64url: Option<String>,
+}
+
+impl PasskeyChallengeRequest {
+    pub fn check(&self) -> Result<()> {
+        check_recovery_key_id(&self.key_id)?;
+        match (self.operation, self.credential_id_b64url.as_deref()) {
+            (PasskeyChallengeOperation::Register, None) => Ok(()),
+            (PasskeyChallengeOperation::Register, Some(_)) => Err(Error::Invalid(
+                "register passkey challenge must not include credential_id_b64url".into(),
+            )),
+            (PasskeyChallengeOperation::Unlock, None) => Err(Error::Invalid(
+                "unlock passkey challenge requires credential_id_b64url".into(),
+            )),
+            (PasskeyChallengeOperation::Unlock, Some(cid)) => {
+                check_b64url_bounded(cid, 1, 1024, "credential_id_b64url")
+            }
+        }
+    }
+}
+
+/// `POST /v1/account/e2ee/passkeys/challenges` 200 reply (contract 1.16).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyChallengeReply {
+    pub id: String,
+    pub account_id: String,
+    pub key_id: String,
+    /// Present for `unlock` challenges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id_b64url: Option<String>,
+    /// Unpadded Base64url 32-byte WebAuthn challenge.
+    pub challenge_b64url: String,
+    pub rp_id: String,
+    /// Present for `register` challenges (e.g. `"Sparksmith Hub"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rp_name: Option<String>,
+    /// Present for `register` challenges (unpadded Base64url user handle, <= 64 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_handle_b64url: Option<String>,
+    /// COSE algorithm IDs for `register` challenges (e.g. `[-7, -257]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub algorithms: Vec<i32>,
+    /// Must be `"required"`.
+    pub user_verification: String,
+    pub expires_at: u64,
+}
+
+impl PasskeyChallengeReply {
+    pub fn check(&self) -> Result<()> {
+        check_b64url_bounded(&self.id, 1, 128, "id")?;
+        check_recovery_ascii_ident(&self.account_id, 128, "account_id")?;
+        check_recovery_key_id(&self.key_id)?;
+        if let Some(cid) = &self.credential_id_b64url {
+            check_b64url_bounded(cid, 1, 1024, "credential_id_b64url")?;
+        }
+        let _ = decode_exact_b64url::<WEBAUTHN_CHALLENGE_BYTES>(
+            &self.challenge_b64url,
+            "challenge_b64url",
+        )?;
+        check_rp_id(&self.rp_id)?;
+        if let Some(rp_name) = &self.rp_name {
+            if rp_name.trim().is_empty() || rp_name.chars().any(char::is_control) {
+                return Err(Error::Invalid(
+                    "rp_name must be non-empty printable text".into(),
+                ));
+            }
+            if rp_name.chars().count() > MAX_TITLE {
+                return Err(Error::TooLarge(format!(
+                    "rp_name exceeds {MAX_TITLE} characters"
+                )));
+            }
+        }
+        if let Some(handle) = &self.user_handle_b64url {
+            check_b64url_bounded(handle, 1, 64, "user_handle_b64url")?;
+        }
+        if self.user_verification != "required" {
+            return Err(Error::Invalid(format!(
+                "passkey user_verification must be 'required', got '{}'",
+                self.user_verification
+            )));
+        }
+        if self.expires_at == 0 {
+            return Err(Error::Invalid(
+                "passkey challenge expires_at must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `POST /v1/account/e2ee/passkeys/verify` request (contract 1.16).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyVerifyRequest {
+    pub id: String,
+    pub credential_id_b64url: String,
+    pub client_data_json_b64url: String,
+    /// Registration verification payload (`attestation_object_b64url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_object_b64url: Option<String>,
+    /// Unlock assertion verification payload (`authenticator_data_b64url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticator_data_b64url: Option<String>,
+    /// Unlock assertion verification payload (`signature_b64url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_b64url: Option<String>,
+}
+
+impl PasskeyVerifyRequest {
+    pub fn check(&self) -> Result<()> {
+        check_b64url_bounded(&self.id, 1, 128, "id")?;
+        check_b64url_bounded(&self.credential_id_b64url, 1, 1024, "credential_id_b64url")?;
+        check_b64url_bounded(
+            &self.client_data_json_b64url,
+            1,
+            MAX_WEBAUTHN_PAYLOAD_BYTES,
+            "client_data_json_b64url",
+        )?;
+        match (
+            self.attestation_object_b64url.as_deref(),
+            self.authenticator_data_b64url.as_deref(),
+            self.signature_b64url.as_deref(),
+        ) {
+            (Some(att), None, None) => check_b64url_bounded(
+                att,
+                1,
+                MAX_WEBAUTHN_PAYLOAD_BYTES,
+                "attestation_object_b64url",
+            ),
+            (None, Some(auth), Some(sig)) => {
+                check_b64url_bounded(
+                    auth,
+                    1,
+                    MAX_WEBAUTHN_PAYLOAD_BYTES,
+                    "authenticator_data_b64url",
+                )?;
+                check_b64url_bounded(sig, 1, MAX_WEBAUTHN_PAYLOAD_BYTES, "signature_b64url")
+            }
+            _ => Err(Error::Invalid(
+                "passkey verify request must carry either attestation_object_b64url (register) or both authenticator_data_b64url and signature_b64url (unlock)".into(),
+            )),
+        }
+    }
+}
+
+/// `POST /v1/account/e2ee/passkeys/verify` 200 reply (contract 1.16).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyVerifyReply {
+    pub verified: bool,
+    pub credential_id_b64url: String,
+}
+
+impl PasskeyVerifyReply {
+    pub fn check(&self) -> Result<()> {
+        check_b64url_bounded(&self.credential_id_b64url, 1, 1024, "credential_id_b64url")
+    }
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// `GET` / `PUT /v1/account/e2ee/keys` document (1.9, extended in 1.16 with
+/// structured `account-recovery-v1` descriptor and `expected_updated_at` CAS).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountE2eeKeys {
-    /// Account's X25519 public key (base64) for receiving wrapped project DEKs.
+    /// Account's X25519 public key (standard padded base64, 32 bytes) for
+    /// receiving wrapped project DEKs.
     pub x25519_pub_b64: String,
-    /// Optional client-encrypted recovery backup blob (Argon2id + AEAD, base64);
-    /// passphrase never leaves the client.
+    /// Optional client-encrypted recovery backup blob (standard padded base64;
+    /// exact 48-byte AES-256-GCM ciphertext when `recovery` is present);
+    /// passphrase / PRF key never leaves the client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_blob_b64: Option<String>,
-    /// Seconds since the Unix epoch when keys were last updated.
-    #[serde(default)]
+    /// Seconds since the Unix epoch when keys were last updated (returned by
+    /// `GET`, omitted on `PUT`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub updated_at: u64,
+    /// Optional structured browser vault recovery descriptor (`account-recovery-v1`, 1.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<AccountRecoveryDescriptor>,
+    /// Optimistic compare-and-swap guard on `PUT /v1/account/e2ee/keys` (`0` for
+    /// first creation; server returns `409 e2ee.recovery_conflict` on mismatch, 1.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_updated_at: Option<u64>,
 }
 
 impl AccountE2eeKeys {
-    /// Validate public key and optional recovery blob bounds.
+    /// Validate public key, optional recovery blob, and optional
+    /// `account-recovery-v1` descriptor invariants.
     pub fn check(&self) -> Result<()> {
         check_non_empty_field(&self.x25519_pub_b64, MAX_E2EE_FIELD_BYTES, "x25519_pub_b64")?;
-        if let Some(blob) = &self.recovery_blob_b64 {
+        if let Some(recovery) = &self.recovery {
+            let _ = decode_exact_b64::<E2EE_KEY_BYTES>(&self.x25519_pub_b64, "x25519_pub_b64")?;
+            let Some(blob) = &self.recovery_blob_b64 else {
+                return Err(Error::Invalid(
+                    "recovery descriptor requires recovery_blob_b64".into(),
+                ));
+            };
+            let _ = decode_exact_b64::<E2EE_WRAPPED_32B_BYTES>(blob, "recovery_blob_b64")?;
+            recovery.check()?;
+        } else if let Some(blob) = &self.recovery_blob_b64 {
             check_non_empty_field(blob, MAX_E2EE_RECOVERY_BLOB_BYTES, "recovery_blob_b64")?;
         }
         Ok(())
     }
+}
+
+pub(crate) fn decode_exact_b64<const N: usize>(value: &str, field: &str) -> Result<[u8; N]> {
+    let raw = base64_decode(value).ok_or_else(|| {
+        Error::Invalid(format!("{field} must be canonical standard padded Base64"))
+    })?;
+    raw.try_into().map_err(|v: Vec<u8>| {
+        Error::Invalid(format!(
+            "{field} must decode to exactly {N} bytes (got {})",
+            v.len()
+        ))
+    })
+}
+
+pub(crate) fn decode_exact_b64url<const N: usize>(value: &str, field: &str) -> Result<[u8; N]> {
+    let raw = base64url_decode(value)
+        .ok_or_else(|| Error::Invalid(format!("{field} must be canonical unpadded Base64url")))?;
+    raw.try_into().map_err(|v: Vec<u8>| {
+        Error::Invalid(format!(
+            "{field} must decode to exactly {N} bytes (got {})",
+            v.len()
+        ))
+    })
+}
+
+pub(crate) fn check_b64url_bounded(
+    value: &str,
+    min_bytes: usize,
+    max_bytes: usize,
+    field: &str,
+) -> Result<()> {
+    if value.is_empty() {
+        return Err(Error::Invalid(format!("{field} must not be empty")));
+    }
+    let max_chars = (max_bytes * 4).div_ceil(3);
+    if value.len() > max_chars {
+        return Err(Error::TooLarge(format!(
+            "{field} exceeds {max_bytes} decoded bytes"
+        )));
+    }
+    let raw = base64url_decode(value)
+        .ok_or_else(|| Error::Invalid(format!("{field} must be canonical unpadded Base64url")))?;
+    if raw.len() < min_bytes {
+        return Err(Error::Invalid(format!(
+            "{field} must decode to at least {min_bytes} bytes"
+        )));
+    }
+    if raw.len() > max_bytes {
+        return Err(Error::TooLarge(format!(
+            "{field} exceeds {max_bytes} decoded bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn check_recovery_ascii_ident(value: &str, max_bytes: usize, field: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(Error::Invalid(format!("{field} must not be empty")));
+    }
+    if value.len() > max_bytes {
+        return Err(Error::TooLarge(format!(
+            "{field} exceeds {max_bytes} bytes"
+        )));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
+    {
+        return Err(Error::Invalid(format!(
+            "{field} must contain only ASCII [A-Za-z0-9+/=_-]"
+        )));
+    }
+    Ok(())
+}
+
+fn check_recovery_key_id(key_id: &str) -> Result<()> {
+    check_b64url_bounded(key_id, 1, 64, "key_id")
+}
+
+fn check_rp_id(rp_id: &str) -> Result<()> {
+    if rp_id.is_empty() || rp_id.len() > 253 {
+        return Err(Error::Invalid(format!("invalid rp_id '{rp_id}'")));
+    }
+    for label in rp_id.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(Error::Invalid(format!("invalid rp_id '{rp_id}'")));
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return Err(Error::Invalid(format!("invalid rp_id '{rp_id}'")));
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return Err(Error::Invalid(format!(
+                "rp_id '{rp_id}' must be a lowercase DNS hostname"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn check_non_empty_field(value: &str, max_bytes: usize, field: &str) -> Result<()> {

@@ -444,9 +444,15 @@ fn routes_say_who_may_ask_and_what_may_be_kept() -> Fallible {
     let open = [Route::Notice, Route::DeviceCode, Route::DeviceToken];
     for (method, target) in &cases.routes {
         let route = Route::parse(method, target).map_err(|e| format!("{target}: {e:?}"))?;
-        // Every write carries a sign-in but a legal notice and sign-in
-        // itself; nothing an account owns is kept by a shared cache.
-        if route.method() != Method::Get && !open.contains(&route) {
+        // Every write carries a sign-in except legal notice, device sign-in,
+        // and anonymous guest OPAQUE Share PIN auth (`snapshot-v1`); nothing
+        // an account owns is kept by a shared cache.
+        let is_public_write = open.contains(&route)
+            || matches!(
+                route,
+                Route::SnapshotPinStart(_) | Route::SnapshotPinFinish(_)
+            );
+        if route.method() != Method::Get && !is_public_write {
             assert_eq!(route.auth(), Auth::Required, "{target}");
         }
         if route.auth() == Auth::Required {
@@ -545,7 +551,7 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
 
     // Current PlanLimits, AiSearchInfo, and ShardEntry round-trip cleanly.
     let current_limits = PlanLimits {
@@ -935,7 +941,7 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
     };
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
 
     // 1. Committed 1.9 vectors round-trip byte-for-byte and pass check().
     round_trips::<E2eeEnvelope>(vectors::E2EE_ENVELOPE)?;
@@ -1031,6 +1037,7 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
     let mut upload: ProjectUpload = serde_json::from_slice(vectors::PROJECT_UPLOAD)?;
     assert_eq!(upload.eco, None);
     assert_eq!(upload.e2ee_assets, None);
+    upload.fab_compatibility.clear();
     upload.eco = Some(Box::new(eco.clone()));
     upload.e2ee_assets = Some(Box::new(crate::e2ee::E2eeRevisionEnvelopes {
         project: env.clone(),
@@ -1260,7 +1267,7 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
 
     // 1. EntryKind::Block round-trips cleanly alongside existing kinds.
     assert_eq!(serde_json::to_string(&EntryKind::Block)?, "\"block\"");
@@ -1523,7 +1530,7 @@ fn contract_1_11_feedback_issues_round_trip_bounds_and_png_magic() -> Fallible {
     use crate::route::{Auth, CREATE_FEEDBACK_ISSUE, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
     assert_eq!(codes::FEEDBACK_RATE_LIMITED, "feedback.rate_limited");
 
     // Enum wire spelling & labels.
@@ -1670,7 +1677,7 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
     };
     use crate::route::{Auth, Caching, Method};
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
 
     // 1. BoardSlug validation (explicit only, no Default impl).
     assert_eq!(BoardSlug::main().as_str(), DEFAULT_BOARD_SLUG);
@@ -1868,6 +1875,8 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
         node_key: Some(mech_node_key("shell-top")),
         local_pos_mm: Some([12.5, -4.2, 8.0]),
         normal_dir: Some([0.0, 0.0, 1.0]),
+        discipline: Some(ReviewDiscipline::Me),
+        severity: Some(crate::review::NoteSeverity::Blocking),
         body: "Increase standoff clearance by 0.5 mm.".into(),
     };
     note_3d.check()?;
@@ -1891,6 +1900,8 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
         node_key: Some(mech_node_key("shell-top")),
         local_pos_mm: Some([12.5, -4.2, 8.0]),
         normal_dir: Some([0.0, 0.0, 1.0]),
+        discipline: Some(ReviewDiscipline::Me),
+        severity: Some(crate::review::NoteSeverity::Blocking),
         status: crate::review::NoteStatus::Open,
         author_email: "me@acme.com".into(),
         body: "Increase standoff clearance by 0.5 mm.".into(),
@@ -2115,7 +2126,7 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
     use crate::route::{Auth, Caching, MEDIA_TYPE, Method};
     use std::str::FromStr;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
     assert_eq!(FAB_PROVIDERS_MANIFEST_PATH, "/v1/fab-providers.json");
     assert_eq!(FAB_PROVIDERS_SCHEMA_VERSION, 1);
     assert_eq!(MAX_FAB_ZIP_BYTES, 16 * 1024 * 1024);
@@ -2390,14 +2401,32 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
     assert_eq!(upload.download, Some(true));
     upload.fab_zip = Some(base64_encode(zip_bytes));
     upload.public_fab_zip_sha256 = Some(zip_sha);
-    upload.compatible_fab_providers = vec![FabProviderId::Aisler, FabProviderId::OshPark];
+    let aisler_compat = crate::fab_order::FabCompatibilityEntry {
+        provider: "aisler".into(),
+        profile_id: "aisler-2-layer".into(),
+        profile_name: "AISLER 2-layer".into(),
+        compatible: true,
+        readback_verified: true,
+        failure_count: 0,
+        failure_summaries: Vec::new(),
+    };
+    let oshpark_compat = crate::fab_order::FabCompatibilityEntry {
+        provider: "oshpark".into(),
+        profile_id: "oshpark-2-layer".into(),
+        profile_name: "OSH Park 2-layer".into(),
+        compatible: true,
+        readback_verified: true,
+        failure_count: 0,
+        failure_summaries: Vec::new(),
+    };
+    upload.fab_compatibility = vec![aisler_compat.clone(), oshpark_compat.clone()];
     upload.check()?;
     let decoded = upload.decode()?;
     assert_eq!(decoded.fab_zip.as_deref(), Some(zip_bytes.as_slice()));
 
-    // Duplicate compatible_fab_providers rejected.
+    // Duplicate fab_compatibility provider rejected.
     let mut dup_compat = upload.clone();
-    dup_compat.compatible_fab_providers = vec![FabProviderId::Aisler, FabProviderId::Aisler];
+    dup_compat.fab_compatibility = vec![aisler_compat.clone(), aisler_compat.clone()];
     assert!(matches!(dup_compat.check(), Err(Error::Invalid(_))));
 
     let e2ee_assets = crate::e2ee::E2eeRevisionEnvelopes {
@@ -2408,12 +2437,21 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
         bom: None,
     };
 
-    // E2EE + compatible_fab_providers (even without fab_zip) MUST be refused!
+    // E2EE + fab_compatibility (even without fab_zip) MUST be refused!
     let mut e2ee_compat_only = upload.clone();
     e2ee_compat_only.fab_zip = None;
     e2ee_compat_only.public_fab_zip_sha256 = None;
     e2ee_compat_only.e2ee_assets = Some(Box::new(e2ee_assets.clone()));
     assert!(matches!(e2ee_compat_only.check(), Err(Error::Invalid(_))));
+
+    // Non-public visibility + fab_compatibility (even without fab_zip) MUST be refused!
+    for non_public in [Visibility::Private, Visibility::Link] {
+        let mut non_pub_compat = upload.clone();
+        non_pub_compat.fab_zip = None;
+        non_pub_compat.public_fab_zip_sha256 = None;
+        non_pub_compat.visibility = Some(non_public);
+        assert!(matches!(non_pub_compat.check(), Err(Error::Invalid(_))));
+    }
 
     // Mismatched hash rejected.
     let mut bad_hash_upload = upload.clone();
@@ -2438,6 +2476,7 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
 
     let mut e2ee_with_sha_only = upload.clone();
     e2ee_with_sha_only.fab_zip = None;
+    e2ee_with_sha_only.fab_compatibility.clear();
     e2ee_with_sha_only.e2ee_assets = Some(Box::new(e2ee_assets.clone()));
     assert!(matches!(e2ee_with_sha_only.check(), Err(Error::Invalid(_))));
 
@@ -2448,7 +2487,7 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
         assert!(matches!(non_pub_upload.check(), Err(Error::Invalid(_))));
     }
 
-    // RevisionInfo check refuses E2EE + public_fab_zip_sha256.
+    // RevisionInfo check refuses E2EE + public_fab_zip_sha256 or fab_compatibility.
     let mut rev_info = RevisionInfo {
         sha256: bytes_hash(b"board"),
         parent: None,
@@ -2457,21 +2496,25 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
         eco: None,
         e2ee_assets: None,
         public_fab_zip_sha256: Some(zip_sha),
+        fab_compatibility: vec![aisler_compat.clone()],
     };
     rev_info.check()?;
-    rev_info.e2ee_assets = Some(Box::new(e2ee_assets));
+    rev_info.e2ee_assets = Some(Box::new(e2ee_assets.clone()));
+    assert!(matches!(rev_info.check(), Err(Error::Invalid(_))));
+    rev_info.public_fab_zip_sha256 = None;
     assert!(matches!(rev_info.check(), Err(Error::Invalid(_))));
 
-    // SharePage check accepts public fab metadata and refuses E2EE + fab metadata or evil URLs.
+    // SharePage check accepts public fab metadata (Option A: via revision.fab_compatibility)
+    // and refuses E2EE + fab metadata or evil URLs.
     let mut share: SharePage = serde_json::from_slice(vectors::SHARE)?;
     share.fab_zip_bytes = Some(zip_bytes.len() as u64);
     share.fab_order_links = links;
-    share.compatible_fab_providers = vec![FabProviderId::Aisler, FabProviderId::OshPark];
+    share.revision.fab_compatibility = vec![aisler_compat.clone(), oshpark_compat];
     share.check()?;
 
     let mut share_dup_compat = share.clone();
-    share_dup_compat.compatible_fab_providers =
-        vec![FabProviderId::OshPark, FabProviderId::OshPark];
+    share_dup_compat.revision.fab_compatibility =
+        vec![aisler_compat.clone(), aisler_compat.clone()];
     assert!(matches!(share_dup_compat.check(), Err(Error::Invalid(_))));
 
     let mut share_e2ee = share.clone();
@@ -2480,7 +2523,7 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
 
     let mut share_e2ee_compat_only = serde_json::from_slice::<SharePage>(vectors::SHARE)?;
     share_e2ee_compat_only.e2ee = Some(e2ee_policy);
-    share_e2ee_compat_only.compatible_fab_providers = vec![FabProviderId::Aisler];
+    share_e2ee_compat_only.revision.fab_compatibility = vec![aisler_compat];
     assert!(matches!(
         share_e2ee_compat_only.check(),
         Err(Error::Invalid(_))
@@ -2524,7 +2567,7 @@ fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
     use crate::route::{Auth, Caching, MEDIA_TYPE, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 15));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
     assert_eq!(codes::E2EE_EPOCH_CONFLICT, "e2ee.epoch_conflict");
     assert_eq!(codes::E2EE_REQUIRED, "e2ee.required");
     assert_eq!(codes::E2EE_COLLAB_UNSUPPORTED, "e2ee.collab_unsupported");
@@ -2737,6 +2780,7 @@ fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
     // ProjectUpload with canonical e2ee_assets + encrypted_bom_b64 decodes cleanly.
     let bom_ct = b"encrypted-bom-ciphertext-bytes";
     let mut e2ee_upload = minimal_upload.clone();
+    e2ee_upload.fab_compatibility.clear();
     e2ee_upload.e2ee_assets = Some(Box::new(envs.clone()));
     e2ee_upload.encrypted_bom_b64 = Some(base64_encode(bom_ct));
     assert!(e2ee_upload.is_e2ee());
@@ -2764,6 +2808,7 @@ fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
         eco: None,
         e2ee_assets: Some(Box::new(envs.clone())),
         public_fab_zip_sha256: None,
+        fab_compatibility: Vec::new(),
     };
     rev_info.check()?;
     rev_info.public_fab_zip_sha256 = Some(bytes_hash(b"zip"));
@@ -2905,7 +2950,7 @@ fn contract_v1_15_collab_replay_and_board_scoped_review_state() -> Fallible {
     use crate::review::{WorkspaceReviewCounts, WorkspaceRole, WorkspaceSummary};
     use crate::status::codes;
 
-    assert_eq!(crate::version::MINOR, 15);
+    assert_eq!(crate::version::MINOR, 16);
     assert_eq!(codes::COLLAB_RESYNC_REQUIRED, "collab.resync_required");
     assert_eq!(codes::BOARD_AMBIGUOUS, "project.board_ambiguous");
     assert_eq!(codes::E2EE_COLLAB_UNSUPPORTED, "e2ee.collab_unsupported");
@@ -3033,5 +3078,554 @@ fn contract_v1_15_collab_replay_and_board_scoped_review_state() -> Fallible {
     let rt_board: BoardSummary = serde_json::from_slice(&serde_json::to_vec(&board_summary)?)?;
     assert_eq!(rt_board, board_summary);
 
+    Ok(())
+}
+
+#[test]
+fn contract_1_16_fab_compatibility_note_severity_recovery_and_snapshot_shares() -> Fallible {
+    use crate::e2ee::{
+        ARGON2ID_64M_V1_PROFILE, AccountE2eeKeys, E2eeBlobAsset, PasskeyChallengeOperation,
+        PasskeyChallengeReply, PasskeyChallengeRequest, PasskeyVerifyReply, PasskeyVerifyRequest,
+        RecoverySlotKind, account_recovery_context, account_recovery_slot_aad,
+    };
+    use crate::fab_order::{FabCompatibilityEntry, check_fab_compatibility_list};
+    use crate::hash::{base64_encode, base64url_decode, base64url_encode};
+    use crate::ids::BoardSlug;
+    use crate::limits::{MAX_FAB_FAILURE_SUMMARIES, MAX_FAB_PROVIDERS, MAX_SNAPSHOT_LIFETIME_SECS};
+    use crate::project::{ProjectRef, SharePage};
+    use crate::publish::{EntryName, PublisherSlug, Text};
+    use crate::review::{CreateNoteRequest, NoteSeverity, NoteView, ProjectNote, ReviewDiscipline};
+    use crate::route::{Auth, Caching, Method, Route};
+    use crate::snapshot::{
+        CreateSnapshotShareReply, CreateSnapshotShareRequest, RevokeSnapshotShareReply,
+        SNAPSHOT_PIN_PROFILE, SealSnapshotShareReply, SealSnapshotShareRequest,
+        SnapshotAssetUploadReply, SnapshotId, SnapshotInfoReply, SnapshotManifest,
+        SnapshotManifestAsset, SnapshotManifestEnvelope, SnapshotPinAuthFinishReply,
+        SnapshotPinAuthFinishRequest, SnapshotPinAuthStartReply, SnapshotPinAuthStartRequest,
+        SnapshotPinEnrollFinishReply, SnapshotPinEnrollFinishRequest, SnapshotPinEnrollStartReply,
+        SnapshotPinEnrollStartRequest, SnapshotShareListReply, SnapshotShareState,
+        SnapshotUnlockMode, snapshot_asset_aad, snapshot_context, snapshot_manifest_aad,
+    };
+    use crate::status::codes;
+
+    assert_eq!(crate::version::MAJOR, 1);
+    assert_eq!(crate::version::MINOR, 16);
+
+    // 1. Canonical unpadded base64url round-trip & strict non-canonical rejection.
+    for len in 0..=35 {
+        let raw: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+        let enc = base64url_encode(&raw);
+        assert!(!enc.contains('='));
+        assert!(!enc.contains('+'));
+        assert!(!enc.contains('/'));
+        assert_eq!(base64url_decode(&enc), Some(raw));
+    }
+    assert!(base64url_decode("AAAA=").is_none());
+    assert!(base64url_decode("A").is_none());
+    assert!(base64url_decode("AB").is_none()); // stray low bits in 2-char quantum
+
+    // 2. FabCompatibilityEntry strict invariants + Option A (no top-level field on SharePage).
+    let good_compat = FabCompatibilityEntry {
+        provider: "aisler".into(),
+        profile_id: "aisler-2-layer".into(),
+        profile_name: "AISLER 2-layer".into(),
+        compatible: true,
+        readback_verified: true,
+        failure_count: 0,
+        failure_summaries: Vec::new(),
+    };
+    good_compat.check()?;
+
+    let good_no_profile = FabCompatibilityEntry {
+        provider: "oshpark".into(),
+        profile_id: String::new(),
+        profile_name: String::new(),
+        compatible: false,
+        readback_verified: false,
+        failure_count: 2,
+        failure_summaries: vec![Text::new("No 6-layer profile available.").ok_or("text")?],
+    };
+    good_no_profile.check()?;
+    check_fab_compatibility_list(&[good_compat.clone(), good_no_profile.clone()])?;
+
+    // Negative invariants on FabCompatibilityEntry.
+    let mut bad_provider = good_compat.clone();
+    bad_provider.provider = "AISLER".into();
+    assert!(matches!(bad_provider.check(), Err(Error::Invalid(_))));
+
+    let mut bad_empty_profile = good_compat.clone();
+    bad_empty_profile.profile_id.clear();
+    assert!(matches!(bad_empty_profile.check(), Err(Error::Invalid(_))));
+
+    let mut bad_compat_failures = good_compat.clone();
+    bad_compat_failures.failure_count = 1;
+    assert!(matches!(
+        bad_compat_failures.check(),
+        Err(Error::Invalid(_))
+    ));
+
+    let mut bad_incompat_readback = good_no_profile.clone();
+    bad_incompat_readback.readback_verified = true;
+    assert!(matches!(
+        bad_incompat_readback.check(),
+        Err(Error::Invalid(_))
+    ));
+
+    let mut bad_incompat_zero = good_no_profile.clone();
+    bad_incompat_zero.failure_count = 0;
+    bad_incompat_zero.failure_summaries.clear();
+    assert!(matches!(bad_incompat_zero.check(), Err(Error::Invalid(_))));
+
+    let mut bad_summaries_gt_count = good_no_profile.clone();
+    bad_summaries_gt_count.failure_count = 1;
+    bad_summaries_gt_count.failure_summaries =
+        vec![Text::new("a").ok_or("a")?, Text::new("b").ok_or("b")?];
+    assert!(matches!(
+        bad_summaries_gt_count.check(),
+        Err(Error::Invalid(_))
+    ));
+
+    let mut too_many_summaries = good_no_profile;
+    too_many_summaries.failure_count = (MAX_FAB_FAILURE_SUMMARIES + 1) as u32;
+    too_many_summaries.failure_summaries =
+        vec![Text::new("err").ok_or("e")?; MAX_FAB_FAILURE_SUMMARIES + 1];
+    assert!(matches!(
+        too_many_summaries.check(),
+        Err(Error::TooLarge(_))
+    ));
+
+    let too_many_providers: Vec<FabCompatibilityEntry> = (0..=MAX_FAB_PROVIDERS)
+        .map(|i| FabCompatibilityEntry {
+            provider: format!("fab-{i}"),
+            ..good_compat.clone()
+        })
+        .collect();
+    assert!(matches!(
+        check_fab_compatibility_list(&too_many_providers),
+        Err(Error::TooLarge(_))
+    ));
+
+    // Option A verification: SharePage carries fab_compatibility under `revision`, NEVER at top level.
+    let share: SharePage = serde_json::from_slice(vectors::SHARE)?;
+    share.check()?;
+    let share_val: serde_json::Value = serde_json::to_value(&share)?;
+    assert!(share_val.get("fab_compatibility").is_none());
+    assert!(share_val.get("compatible_fab_providers").is_none());
+    assert!(share_val["revision"]["fab_compatibility"].is_array());
+
+    // 3. NoteSeverity & ReviewDiscipline on CreateNoteRequest & ProjectNote.
+    for sev in NoteSeverity::ALL {
+        assert_eq!(NoteSeverity::parse(sev.as_str()), Some(sev));
+        assert!(!sev.display_label().is_empty());
+    }
+    let note_vec: ProjectNote = serde_json::from_slice(vectors::PROJECT_NOTE)?;
+    assert_eq!(note_vec.discipline, Some(ReviewDiscipline::Ee));
+    assert_eq!(note_vec.severity, Some(NoteSeverity::Blocking));
+    let req_with_meta = CreateNoteRequest {
+        view: NoteView::Layout,
+        discipline: Some(ReviewDiscipline::Firmware),
+        severity: Some(NoteSeverity::Question),
+        body: "Confirm SWD pull-up value".into(),
+        ..Default::default()
+    };
+    req_with_meta.check()?;
+    let encoded_req = serde_json::to_string(&req_with_meta)?;
+    assert!(encoded_req.contains(r#""discipline":"firmware""#));
+    assert!(encoded_req.contains(r#""severity":"question""#));
+    assert_eq!(
+        serde_json::from_str::<CreateNoteRequest>(&encoded_req)?,
+        req_with_meta
+    );
+
+    // 4. Browser E2EE Vault (`account-recovery-v1`) WebAuthn + golden vector validation.
+    let rec_vec: serde_json::Value = serde_json::from_slice(vectors::ACCOUNT_RECOVERY_V1)?;
+    let keys: AccountE2eeKeys =
+        serde_json::from_value(rec_vec["expected"]["account_e2ee_keys"].clone())?;
+    keys.check()?;
+    let rec = keys.recovery.as_ref().ok_or("recovery")?;
+    let ctx = account_recovery_context(&rec.account_id, &rec.key_id, &keys.x25519_pub_b64)?;
+    assert_eq!(ctx, rec_vec["expected"]["context_c"].as_str().ok_or("c")?);
+    assert_eq!(
+        account_recovery_slot_aad(
+            &rec.account_id,
+            &rec.key_id,
+            &keys.x25519_pub_b64,
+            RecoverySlotKind::Passphrase
+        )?,
+        rec_vec["expected"]["passphrase_slot_aad"]
+            .as_str()
+            .ok_or("pass aad")?
+    );
+    assert_eq!(
+        account_recovery_slot_aad(
+            &rec.account_id,
+            &rec.key_id,
+            &keys.x25519_pub_b64,
+            RecoverySlotKind::PasskeyPrf
+        )?,
+        rec_vec["expected"]["passkey_prf_slot_aad"]
+            .as_str()
+            .ok_or("prf aad")?
+    );
+    assert_eq!(ARGON2ID_64M_V1_PROFILE, "argon2id-64m-v1");
+
+    // Every invalid descriptor in the shared golden vector MUST be rejected by check().
+    let invalid_list = rec_vec["negative_cases"]["invalid_descriptors"]
+        .as_array()
+        .ok_or("invalid_descriptors")?;
+    assert!(!invalid_list.is_empty());
+    for item in invalid_list {
+        let doc: AccountE2eeKeys = serde_json::from_value(item["document"].clone())?;
+        assert!(
+            doc.check().is_err(),
+            "expected invalid descriptor '{}' to fail check()",
+            item["reason"]
+        );
+    }
+
+    // WebAuthn passkey challenge & verify wire structs.
+    let key_id = base64url_encode(&[0x11u8; 16]);
+    let cid = base64url_encode(&[0x22u8; 16]);
+    let ch_reg = PasskeyChallengeRequest {
+        operation: PasskeyChallengeOperation::Register,
+        key_id: key_id.clone(),
+        credential_id_b64url: None,
+    };
+    ch_reg.check()?;
+    let ch_unlock = PasskeyChallengeRequest {
+        operation: PasskeyChallengeOperation::Unlock,
+        key_id: key_id.clone(),
+        credential_id_b64url: Some(cid.clone()),
+    };
+    ch_unlock.check()?;
+    let ch_bad = PasskeyChallengeRequest {
+        operation: PasskeyChallengeOperation::Unlock,
+        key_id: key_id.clone(),
+        credential_id_b64url: None,
+    };
+    assert!(ch_bad.check().is_err());
+
+    let ch_reply = PasskeyChallengeReply {
+        id: base64url_encode(&[0x33u8; 16]),
+        account_id: "acct_1".into(),
+        key_id,
+        credential_id_b64url: None,
+        challenge_b64url: base64url_encode(&[0x44u8; 32]),
+        rp_id: "hub.sparksmith.io".into(),
+        rp_name: Some("Sparksmith Hub".into()),
+        user_handle_b64url: Some(base64url_encode(&[0x55u8; 16])),
+        algorithms: vec![-7, -257],
+        user_verification: "required".into(),
+        expires_at: 1_765_300_060,
+    };
+    ch_reply.check()?;
+
+    let verify_reg = PasskeyVerifyRequest {
+        id: ch_reply.id.clone(),
+        credential_id_b64url: cid.clone(),
+        client_data_json_b64url: base64url_encode(b"{}"),
+        attestation_object_b64url: Some(base64url_encode(b"att")),
+        authenticator_data_b64url: None,
+        signature_b64url: None,
+    };
+    verify_reg.check()?;
+    let verify_unlock = PasskeyVerifyRequest {
+        id: ch_reply.id.clone(),
+        credential_id_b64url: cid.clone(),
+        client_data_json_b64url: base64url_encode(b"{}"),
+        attestation_object_b64url: None,
+        authenticator_data_b64url: Some(base64url_encode(b"auth")),
+        signature_b64url: Some(base64url_encode(b"sig")),
+    };
+    verify_unlock.check()?;
+    let verify_mixed = PasskeyVerifyRequest {
+        attestation_object_b64url: Some(base64url_encode(b"att")),
+        ..verify_unlock
+    };
+    assert!(verify_mixed.check().is_err());
+    let verify_reply = PasskeyVerifyReply {
+        verified: true,
+        credential_id_b64url: cid,
+    };
+    verify_reply.check()?;
+
+    // 5. Scoped Encrypted Snapshot Shares (`snapshot-v1` + `opaque-v1`) golden vector & routes.
+    let snap_vec: serde_json::Value = serde_json::from_slice(vectors::SNAPSHOT_V1)?;
+    for case_name in ["fragment_case", "fragment_and_pin_case"] {
+        let case = &snap_vec[case_name];
+        let info: SnapshotInfoReply = serde_json::from_value(case["expected"]["info"].clone())?;
+        info.check()?;
+        let env: SnapshotManifestEnvelope =
+            serde_json::from_value(case["expected"]["manifest_envelope"].clone())?;
+        env.check()?;
+        let seal: SealSnapshotShareRequest =
+            serde_json::from_value(case["expected"]["seal_request"].clone())?;
+        seal.check()?;
+        let manifest: SnapshotManifest =
+            serde_json::from_value(case["expected"]["manifest"].clone())?;
+        manifest.check(&env.manifest_nonce_b64)?;
+
+        let s = snapshot_context(&info.id, &info.snapshot, info.expires_at, info.unlock)?;
+        assert_eq!(s, case["expected"]["context_s"].as_str().ok_or("s")?);
+        assert_eq!(
+            snapshot_manifest_aad(&s),
+            case["expected"]["manifest_aad"].as_str().ok_or("m aad")?
+        );
+        for kind in [E2eeBlobAsset::Top, E2eeBlobAsset::Bom] {
+            assert_eq!(
+                snapshot_asset_aad(
+                    &s,
+                    &manifest.publisher,
+                    &manifest.project,
+                    &manifest.board,
+                    &manifest.revision,
+                    kind
+                )?,
+                case["expected"]["asset_aads"][kind.as_str()]
+                    .as_str()
+                    .ok_or("a aad")?
+            );
+        }
+
+        // Manifest nonce reused on an asset MUST fail check().
+        let mut reused = manifest.clone();
+        reused.assets[0].nonce_b64 = env.manifest_nonce_b64.clone();
+        assert!(reused.check(&env.manifest_nonce_b64).is_err());
+    }
+
+    // Negative SnapshotInfoReply fixtures from snapshot-v1.json MUST fail check().
+    for key in [
+        "invalid_info_same_id_and_snapshot",
+        "invalid_info_fragment_with_pin_profile",
+        "invalid_info_pin_missing_profile",
+    ] {
+        let bad: SnapshotInfoReply =
+            serde_json::from_value(snap_vec["negative_cases"][key].clone())?;
+        assert!(bad.check().is_err(), "{key} must fail check()");
+    }
+
+    // Snapshot lifecycle & opaque-v1 wire validation.
+    let id = SnapshotId::from_bytes(&[0x11u8; 32]);
+    let salt = SnapshotId::from_bytes(&[0x22u8; 32]);
+    let board = BoardSlug::parse("sensor").ok_or("board")?;
+    let rev =
+        ContentHash::parse("24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93")
+            .ok_or("rev")?;
+    let create_req = CreateSnapshotShareRequest {
+        board: board.clone(),
+        revision: rev,
+        assets: vec![E2eeBlobAsset::Top, E2eeBlobAsset::Bom],
+        expires_at: 1_765_386_400,
+        unlock: SnapshotUnlockMode::FragmentAndPin,
+    };
+    create_req.check_against_now(1_765_300_000)?;
+    assert!(
+        create_req
+            .check_against_now(1_765_386_400 - MAX_SNAPSHOT_LIFETIME_SECS - 1)
+            .is_err()
+    );
+    let mut dup_assets = create_req;
+    dup_assets.assets.push(E2eeBlobAsset::Top);
+    assert!(dup_assets.check().is_err());
+
+    CreateSnapshotShareReply {
+        id: id.clone(),
+        snapshot: salt,
+        state: SnapshotShareState::Uploading,
+        upload_deadline: 1_765_300_900,
+        expires_at: 1_765_386_400,
+    }
+    .check()?;
+    SnapshotAssetUploadReply {
+        sha256: rev,
+        bytes: 10_816,
+    }
+    .check()?;
+    SealSnapshotShareReply {
+        state: SnapshotShareState::Active,
+        path: format!("/b/maker/blinky?snapshot={id}"),
+        expires_at: 1_765_386_400,
+    }
+    .check()?;
+    assert!(
+        SealSnapshotShareReply {
+            state: SnapshotShareState::Active,
+            path: format!("/b/maker/blinky?snapshot={id}#secret"),
+            expires_at: 1_765_386_400,
+        }
+        .check()
+        .is_err()
+    );
+    SnapshotShareListReply::default().check()?;
+    RevokeSnapshotShareReply {
+        state: SnapshotShareState::Revoked,
+        revoked_at: 1_765_300_600,
+    }
+    .check()?;
+
+    // opaque-v1 wire messages
+    assert_eq!(SNAPSHOT_PIN_PROFILE, "opaque-v1");
+    let msg = base64_encode(&[0xaa; 64]);
+    let tok = base64url_encode(&[0xbb; 16]);
+    SnapshotPinEnrollStartRequest {
+        registration_request_b64: msg.clone(),
+    }
+    .check()?;
+    SnapshotPinEnrollStartReply {
+        enrollment: tok.clone(),
+        registration_response_b64: msg.clone(),
+        expires_at: 1_765_300_060,
+    }
+    .check()?;
+    SnapshotPinEnrollFinishRequest {
+        enrollment: tok.clone(),
+        registration_record_b64: msg.clone(),
+    }
+    .check()?;
+    assert!(
+        SnapshotPinEnrollFinishReply {
+            pin_registered: true
+        }
+        .pin_registered
+    );
+    SnapshotPinAuthStartRequest {
+        ke1_b64: msg.clone(),
+    }
+    .check()?;
+    SnapshotPinAuthStartReply {
+        attempt: tok.clone(),
+        ke2_b64: msg.clone(),
+        expires_at: 1_765_300_060,
+    }
+    .check()?;
+    SnapshotPinAuthFinishRequest {
+        attempt: tok,
+        ke3_b64: msg,
+    }
+    .check()?;
+    SnapshotPinAuthFinishReply {
+        verified: true,
+        expires_at: 1_765_300_300,
+    }
+    .check()?;
+
+    // Verify all 14 new 1.16 routes round-trip via Route::parse with exact Auth & Caching.
+    let pref = ProjectRef {
+        publisher: PublisherSlug::parse("maker").ok_or("pub")?,
+        project: EntryName::parse("blinky").ok_or("proj")?,
+    };
+    let routes_1_16 = [
+        (
+            Route::AccountE2eePasskeyChallenges,
+            Method::Post,
+            Auth::Required,
+            Caching::Never,
+        ),
+        (
+            Route::AccountE2eePasskeyVerify,
+            Method::Post,
+            Auth::Required,
+            Caching::Never,
+        ),
+        (
+            Route::ProjectShares(pref.clone()),
+            Method::Get,
+            Auth::Required,
+            Caching::Never,
+        ),
+        (
+            Route::CreateProjectShare(pref.clone()),
+            Method::Post,
+            Auth::Required,
+            Caching::Never,
+        ),
+        (
+            Route::ProjectShare(pref.clone(), id.clone()),
+            Method::Delete,
+            Auth::Required,
+            Caching::Never,
+        ),
+        (
+            Route::ProjectShareAsset(pref.clone(), id.clone(), board.clone(), E2eeBlobAsset::Top),
+            Method::Put,
+            Auth::Required,
+            Caching::Never,
+        ),
+        (
+            Route::ProjectShareSeal(pref.clone(), id.clone()),
+            Method::Post,
+            Auth::Required,
+            Caching::Never,
+        ),
+        (
+            Route::ProjectSharePinStart(pref.clone(), id.clone()),
+            Method::Post,
+            Auth::Required,
+            Caching::Never,
+        ),
+        (
+            Route::ProjectSharePinFinish(pref, id.clone()),
+            Method::Post,
+            Auth::Required,
+            Caching::Never,
+        ),
+        (
+            Route::SnapshotInfo(id.clone()),
+            Method::Get,
+            Auth::Public,
+            Caching::Never,
+        ),
+        (
+            Route::SnapshotManifest(id.clone()),
+            Method::Get,
+            Auth::Public,
+            Caching::Never,
+        ),
+        (
+            Route::SnapshotAsset(id.clone(), board, E2eeBlobAsset::Top),
+            Method::Get,
+            Auth::Public,
+            Caching::Never,
+        ),
+        (
+            Route::SnapshotPinStart(id.clone()),
+            Method::Post,
+            Auth::Public,
+            Caching::Never,
+        ),
+        (
+            Route::SnapshotPinFinish(id),
+            Method::Post,
+            Auth::Public,
+            Caching::Never,
+        ),
+    ];
+    for (route, method, auth, caching) in &routes_1_16 {
+        assert_eq!(route.method(), *method);
+        assert_eq!(route.auth(), *auth);
+        assert_eq!(route.caching(), *caching);
+        let parsed = Route::parse(route.method().as_str(), &route.target())
+            .map_err(|e| format!("failed to parse {}: {e:?}", route.target()))?;
+        assert_eq!(parsed, *route);
+    }
+
+    // Error codes exist with exact wire spelling.
+    assert_eq!(codes::E2EE_RECOVERY_CONFLICT, "e2ee.recovery_conflict");
+    assert_eq!(codes::E2EE_RECOVERY_UNVERIFIED, "e2ee.recovery_unverified");
+    assert_eq!(codes::SNAPSHOT_EXPIRED, "snapshot.expired");
+    assert_eq!(codes::SNAPSHOT_REVOKED, "snapshot.revoked");
+    assert_eq!(codes::SNAPSHOT_SEAL_CONFLICT, "snapshot.seal_conflict");
+    assert_eq!(codes::SNAPSHOT_PIN_REQUIRED, "snapshot.pin_required");
+
+    // Verify SnapshotAsset returns application/octet-stream.
+    let asset_route = &routes_1_16[11].0;
+    assert_eq!(asset_route.reply_media_type(), "application/octet-stream");
+
+    let _ = SnapshotManifestAsset {
+        asset: E2eeBlobAsset::Top,
+        nonce_b64: base64_encode(&[0u8; 12]),
+        sha256: rev,
+        bytes: 16,
+    };
     Ok(())
 }

@@ -21,7 +21,8 @@
 //! | [`org`] | organizations, members, org security policy, and org projects |
 //! | [`publish`] | publishers, entries, visibility, trust, moderation, submissions, review |
 //! | [`project`] | holistic projects, boards, revisions, ECO metadata, signed milestones, rolled-up BOM, share page |
-//! | [`e2ee`] | Zero-Knowledge E2EE envelopes, canonical AAD, wrapped DEKs, project & account keys |
+//! | [`e2ee`] | Zero-Knowledge E2EE envelopes, canonical AAD, wrapped DEKs, project & account keys, browser vault recovery (`account-recovery-v1`) |
+//! | [`snapshot`] | Scoped, revocable encrypted snapshot shares (`snapshot-v1`) & Share PIN PAKE wire types (`opaque-v1`, contract 1.16) |
 //! | [`fab_order`] | 1-click PCB fab ordering manifest (`GET /v1/fab-providers.json`), HTTPS allowlist & URL builders (contract 1.13) |
 //! | [`feedback`] | unified in-app feedback & bug reporting (`POST /v1/feedback/issues`, contract 1.11) |
 //! | [`sparkroute_repro`] | structurally anonymized SparkRoute stuck-route reproducers & opt-in turn metrics |
@@ -52,6 +53,7 @@ pub mod publish;
 pub mod review;
 pub mod route;
 pub mod sign;
+pub mod snapshot;
 pub mod sparkroute_repro;
 pub mod status;
 pub mod version;

@@ -31,8 +31,9 @@ unicode-normalization = "0.1"
 schemars.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
-# Zero-Knowledge E2EE private PCBs (X25519 + HKDF-SHA256 + AES-256-GCM).
+# Zero-Knowledge E2EE private PCBs (X25519 + HKDF-SHA256 + AES-256-GCM + Argon2id).
 aes-gcm = "0.10"
+argon2 = "0.5"
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
 hkdf = "0.12"
 zeroize = { version = "1", features = ["derive"] }

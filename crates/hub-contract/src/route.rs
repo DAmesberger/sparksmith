@@ -21,6 +21,7 @@ use crate::project::{
 use crate::publish::{EntryId, EntryName, EntryRef, EntryVersion, Page, PublisherSlug};
 use crate::review::{DocSlug, NoteStatusFilter, ProjectReviewsQuery};
 use crate::sign::Ed25519Key;
+use crate::snapshot::SnapshotId;
 
 /// The media type of every request and reply body but the files a
 /// [`Route::reply_media_type`] names.
@@ -418,6 +419,62 @@ pub enum Route {
     /// `GET /v1/fab-providers.json`:
     /// [`crate::fab_order::FabProvidersManifest`] (`Auth::Public`, `max-age=300`, 1.13).
     FabProvidersManifest,
+
+    // Browser E2EE Vault WebAuthn passkey ceremonies (`account-recovery-v1`, 1.16).
+    /// `POST /v1/account/e2ee/passkeys/challenges`:
+    /// [`crate::e2ee::PasskeyChallengeRequest`], replies
+    /// [`crate::e2ee::PasskeyChallengeReply`] (1.16).
+    AccountE2eePasskeyChallenges,
+    /// `POST /v1/account/e2ee/passkeys/verify`:
+    /// [`crate::e2ee::PasskeyVerifyRequest`], replies
+    /// [`crate::e2ee::PasskeyVerifyReply`] (1.16).
+    AccountE2eePasskeyVerify,
+
+    // Scoped revocable encrypted snapshot shares (`snapshot-v1` + `opaque-v1`, 1.16).
+    /// `GET /v1/projects/{publisher}/{project}/shares`:
+    /// [`crate::snapshot::SnapshotShareListReply`] (1.16).
+    ProjectShares(ProjectRef),
+    /// `POST /v1/projects/{publisher}/{project}/shares`:
+    /// [`crate::snapshot::CreateSnapshotShareRequest`], replies 201
+    /// [`crate::snapshot::CreateSnapshotShareReply`] (1.16).
+    CreateProjectShare(ProjectRef),
+    /// `DELETE /v1/projects/{publisher}/{project}/shares/{id}`:
+    /// idempotent revocation, replies [`crate::snapshot::RevokeSnapshotShareReply`] (1.16).
+    ProjectShare(ProjectRef, SnapshotId),
+    /// `PUT /v1/projects/{publisher}/{project}/shares/{id}/assets/{board}/{asset}`:
+    /// raw `application/octet-stream` ciphertext with tag (`If-None-Match: *`),
+    /// replies 201 [`crate::snapshot::SnapshotAssetUploadReply`] (1.16).
+    ProjectShareAsset(ProjectRef, SnapshotId, BoardSlug, E2eeBlobAsset),
+    /// `POST /v1/projects/{publisher}/{project}/shares/{id}/seal`:
+    /// [`crate::snapshot::SealSnapshotShareRequest`], replies
+    /// [`crate::snapshot::SealSnapshotShareReply`] (1.16).
+    ProjectShareSeal(ProjectRef, SnapshotId),
+    /// `POST /v1/projects/{publisher}/{project}/shares/{id}/pin/start`:
+    /// [`crate::snapshot::SnapshotPinEnrollStartRequest`], replies
+    /// [`crate::snapshot::SnapshotPinEnrollStartReply`] (1.16).
+    ProjectSharePinStart(ProjectRef, SnapshotId),
+    /// `POST /v1/projects/{publisher}/{project}/shares/{id}/pin/finish`:
+    /// [`crate::snapshot::SnapshotPinEnrollFinishRequest`], replies
+    /// [`crate::snapshot::SnapshotPinEnrollFinishReply`] (1.16).
+    ProjectSharePinFinish(ProjectRef, SnapshotId),
+    /// `GET /v1/snapshots/{id}`:
+    /// [`crate::snapshot::SnapshotInfoReply`] (1.16).
+    SnapshotInfo(SnapshotId),
+    /// `GET /v1/snapshots/{id}/manifest`:
+    /// [`crate::snapshot::SnapshotManifestEnvelope`] (scoped session cookie required
+    /// for `fragment_and_pin` grants, 1.16).
+    SnapshotManifest(SnapshotId),
+    /// `GET /v1/snapshots/{id}/assets/{board}/{asset}`:
+    /// raw `application/octet-stream` ciphertext with strong `ETag` (1.16).
+    SnapshotAsset(SnapshotId, BoardSlug, E2eeBlobAsset),
+    /// `POST /v1/snapshots/{id}/pin/start`:
+    /// [`crate::snapshot::SnapshotPinAuthStartRequest`], replies
+    /// [`crate::snapshot::SnapshotPinAuthStartReply`] (1.16).
+    SnapshotPinStart(SnapshotId),
+    /// `POST /v1/snapshots/{id}/pin/finish`:
+    /// [`crate::snapshot::SnapshotPinAuthFinishRequest`], replies
+    /// [`crate::snapshot::SnapshotPinAuthFinishReply`] + scoped cookie (1.16).
+    SnapshotPinFinish(SnapshotId),
 }
 
 /// Constant alias for [`Route::CreateFeedbackIssue`] (`POST /v1/feedback/issues`, 1.11).
@@ -469,7 +526,15 @@ impl Route {
             | Self::SparkrouteReproducers
             | Self::TelemetryTurnMetrics
             | Self::CreateEntryIssue(_)
-            | Self::CreateFeedbackIssue => Method::Post,
+            | Self::CreateFeedbackIssue
+            | Self::AccountE2eePasskeyChallenges
+            | Self::AccountE2eePasskeyVerify
+            | Self::CreateProjectShare(_)
+            | Self::ProjectShareSeal(..)
+            | Self::ProjectSharePinStart(..)
+            | Self::ProjectSharePinFinish(..)
+            | Self::SnapshotPinStart(_)
+            | Self::SnapshotPinFinish(_) => Method::Post,
             Self::UpsertBoard(..)
             | Self::BoardCollabAssetPut(..)
             | Self::UploadAssemblyBlob(..)
@@ -479,7 +544,8 @@ impl Route {
             | Self::UpdateProjectAiPreferences(_)
             | Self::UpdateAccountE2eeKeys
             | Self::UpdateProjectE2eePolicy(_)
-            | Self::PutProjectWrappedDeks(_) => Method::Put,
+            | Self::PutProjectWrappedDeks(_)
+            | Self::ProjectShareAsset(..) => Method::Put,
             Self::UpdateProject(_) => Method::Patch,
             Self::Revoke
             | Self::DeleteVersion(_)
@@ -489,7 +555,8 @@ impl Route {
             | Self::DeleteProjectNote(..)
             | Self::DeleteProjectDoc(..)
             | Self::DeleteOrg(_)
-            | Self::RemoveOrgMember(..) => Method::Delete,
+            | Self::RemoveOrgMember(..)
+            | Self::ProjectShare(..) => Method::Delete,
             Self::Index
             | Self::Shard(_)
             | Self::Search(_)
@@ -537,7 +604,11 @@ impl Route {
             | Self::BoardE2eeBlob(..)
             | Self::GeneratorBundle(_)
             | Self::EntryIssues(..)
-            | Self::FabProvidersManifest => Method::Get,
+            | Self::FabProvidersManifest
+            | Self::ProjectShares(_)
+            | Self::SnapshotInfo(_)
+            | Self::SnapshotManifest(_)
+            | Self::SnapshotAsset(..) => Method::Get,
         }
     }
 
@@ -677,6 +748,25 @@ impl Route {
             }
             Self::CreateFeedbackIssue => "/v1/feedback/issues".into(),
             Self::FabProvidersManifest => FAB_PROVIDERS_MANIFEST_PATH.into(),
+            Self::AccountE2eePasskeyChallenges => "/v1/account/e2ee/passkeys/challenges".into(),
+            Self::AccountE2eePasskeyVerify => "/v1/account/e2ee/passkeys/verify".into(),
+            Self::ProjectShares(p) | Self::CreateProjectShare(p) => {
+                format!("{}/shares", project(p))
+            }
+            Self::ProjectShare(p, id) => format!("{}/shares/{id}", project(p)),
+            Self::ProjectShareAsset(p, id, b, asset) => {
+                format!("{}/shares/{id}/assets/{b}/{asset}", project(p))
+            }
+            Self::ProjectShareSeal(p, id) => format!("{}/shares/{id}/seal", project(p)),
+            Self::ProjectSharePinStart(p, id) => format!("{}/shares/{id}/pin/start", project(p)),
+            Self::ProjectSharePinFinish(p, id) => format!("{}/shares/{id}/pin/finish", project(p)),
+            Self::SnapshotInfo(id) => format!("/v1/snapshots/{id}"),
+            Self::SnapshotManifest(id) => format!("/v1/snapshots/{id}/manifest"),
+            Self::SnapshotAsset(id, b, asset) => {
+                format!("/v1/snapshots/{id}/assets/{b}/{asset}")
+            }
+            Self::SnapshotPinStart(id) => format!("/v1/snapshots/{id}/pin/start"),
+            Self::SnapshotPinFinish(id) => format!("/v1/snapshots/{id}/pin/finish"),
         }
     }
 
@@ -784,7 +874,12 @@ impl Route {
             | Self::Share(_)
             | Self::ShareFile(..)
             | Self::Notice
-            | Self::FabProvidersManifest => Auth::Public,
+            | Self::FabProvidersManifest
+            | Self::SnapshotInfo(_)
+            | Self::SnapshotManifest(_)
+            | Self::SnapshotAsset(..)
+            | Self::SnapshotPinStart(_)
+            | Self::SnapshotPinFinish(_) => Auth::Public,
             Self::Account
             | Self::Revoke
             | Self::AccountAi
@@ -856,7 +951,16 @@ impl Route {
             | Self::BoardE2eeBlob(..)
             | Self::SparkrouteReproducers
             | Self::TelemetryTurnMetrics
-            | Self::CreateEntryIssue(_) => Auth::Required,
+            | Self::CreateEntryIssue(_)
+            | Self::AccountE2eePasskeyChallenges
+            | Self::AccountE2eePasskeyVerify
+            | Self::ProjectShares(_)
+            | Self::CreateProjectShare(_)
+            | Self::ProjectShare(..)
+            | Self::ProjectShareAsset(..)
+            | Self::ProjectShareSeal(..)
+            | Self::ProjectSharePinStart(..)
+            | Self::ProjectSharePinFinish(..) => Auth::Required,
         }
     }
 
@@ -900,15 +1004,18 @@ impl Route {
             | Self::OrgDetail(_)
             | Self::ProjectWrappedDeks(_)
             | Self::PutProjectWrappedDeks(_)
-            | Self::EntryIssues(..) => MAX_LIST_BYTES,
+            | Self::EntryIssues(..)
+            | Self::ProjectShares(_) => MAX_LIST_BYTES,
             Self::BoardFile(..) => MAX_PROJECT_BYTES as u64,
-            Self::BoardE2eeBlob(_, _, _, asset) => asset.max_bytes(),
+            Self::BoardE2eeBlob(_, _, _, asset) | Self::SnapshotAsset(_, _, asset) => {
+                asset.max_bytes()
+            }
             Self::BoardCollabAssetGet(..) => MAX_COLLAB_ASSET_BYTES,
             Self::AssemblyBlob(..) => MAX_ASSEMBLY_BLOB_BYTES,
             Self::CreateAssembly(_) | Self::AssemblyDetail(..) => MAX_ASSEMBLY_REQUEST_BYTES,
             Self::DownloadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
             Self::ProjectBom(..) => MAX_BOM_BYTES,
-            Self::Share(_) => MAX_SHARE_BYTES,
+            Self::Share(_) | Self::SnapshotManifest(_) => MAX_SHARE_BYTES,
             Self::ShareFile(_, file) => file.max_bytes() as u64,
             Self::Export => MAX_EXPORT_BYTES,
             Self::Manifest(_) => MAX_MANIFEST_BYTES,
@@ -969,7 +1076,18 @@ impl Route {
             | Self::UpdateProjectE2eePolicy(_)
             | Self::SparkrouteReproducers
             | Self::TelemetryTurnMetrics
-            | Self::CreateEntryIssue(_) => MAX_ACCOUNT_BYTES,
+            | Self::CreateEntryIssue(_)
+            | Self::AccountE2eePasskeyChallenges
+            | Self::AccountE2eePasskeyVerify
+            | Self::CreateProjectShare(_)
+            | Self::ProjectShare(..)
+            | Self::ProjectShareAsset(..)
+            | Self::ProjectShareSeal(..)
+            | Self::ProjectSharePinStart(..)
+            | Self::ProjectSharePinFinish(..)
+            | Self::SnapshotInfo(_)
+            | Self::SnapshotPinStart(_)
+            | Self::SnapshotPinFinish(_) => MAX_ACCOUNT_BYTES,
         }
     }
 
@@ -979,6 +1097,8 @@ impl Route {
             Self::Submit => MAX_SUBMISSION_BYTES,
             Self::UploadBoardRevision(..) => MAX_PROJECT_UPLOAD_BYTES,
             Self::BoardCollabAssetPut(..) => MAX_COLLAB_ASSET_BYTES,
+            Self::ProjectShareAsset(_, _, _, asset) => asset.max_bytes(),
+            Self::ProjectShareSeal(..) => MAX_SHARE_BYTES,
             Self::UploadAssemblyBlob(..) => MAX_ASSEMBLY_BLOB_BYTES,
             Self::CreateAssembly(_) => MAX_ASSEMBLY_REQUEST_BYTES,
             Self::UpsertProjectDoc(..) => MAX_RESEARCH_DOC_BYTES,
@@ -1021,6 +1141,7 @@ impl Route {
         match self {
             Self::BoardFile(..)
             | Self::BoardE2eeBlob(..)
+            | Self::SnapshotAsset(..)
             | Self::BoardCollabAssetGet(..)
             | Self::AssemblyBlob(..)
             | Self::DownloadProjectDocAsset(..) => ShareFile::Project.media_type(),
@@ -1059,6 +1180,8 @@ impl Route {
                     Self::AccountE2eeKeys
                 }
             }
+            "account/e2ee/passkeys/challenges" => Self::AccountE2eePasskeyChallenges,
+            "account/e2ee/passkeys/verify" => Self::AccountE2eePasskeyVerify,
             "telemetry/sparkroute-reproducer" => Self::SparkrouteReproducers,
             "telemetry/turn-metrics" => Self::TelemetryTurnMetrics,
             "orgs" => {
@@ -1349,6 +1472,40 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
         ["share", p, n, file] => project(p, n)
             .zip(ShareFile::parse(file))
             .map(|(r, f)| Route::ShareFile(r, f)),
+
+        // Scoped revocable encrypted snapshot shares (`snapshot-v1` + `opaque-v1`, 1.16).
+        ["projects", p, n, "shares"] => project(p, n).map(|r| {
+            if method == Method::Post.as_str() {
+                Route::CreateProjectShare(r)
+            } else {
+                Route::ProjectShares(r)
+            }
+        }),
+        ["projects", p, n, "shares", id] => project(p, n)
+            .zip(SnapshotId::parse(id))
+            .map(|(r, id)| Route::ProjectShare(r, id)),
+        ["projects", p, n, "shares", id, "assets", b, asset] => project(p, n)
+            .zip(SnapshotId::parse(id))
+            .zip(BoardSlug::parse(b))
+            .zip(E2eeBlobAsset::parse(asset))
+            .map(|(((r, id), b), a)| Route::ProjectShareAsset(r, id, b, a)),
+        ["projects", p, n, "shares", id, "seal"] => project(p, n)
+            .zip(SnapshotId::parse(id))
+            .map(|(r, id)| Route::ProjectShareSeal(r, id)),
+        ["projects", p, n, "shares", id, "pin", "start"] => project(p, n)
+            .zip(SnapshotId::parse(id))
+            .map(|(r, id)| Route::ProjectSharePinStart(r, id)),
+        ["projects", p, n, "shares", id, "pin", "finish"] => project(p, n)
+            .zip(SnapshotId::parse(id))
+            .map(|(r, id)| Route::ProjectSharePinFinish(r, id)),
+        ["snapshots", id] => SnapshotId::parse(id).map(Route::SnapshotInfo),
+        ["snapshots", id, "manifest"] => SnapshotId::parse(id).map(Route::SnapshotManifest),
+        ["snapshots", id, "assets", b, asset] => SnapshotId::parse(id)
+            .zip(BoardSlug::parse(b))
+            .zip(E2eeBlobAsset::parse(asset))
+            .map(|((id, b), a)| Route::SnapshotAsset(id, b, a)),
+        ["snapshots", id, "pin", "start"] => SnapshotId::parse(id).map(Route::SnapshotPinStart),
+        ["snapshots", id, "pin", "finish"] => SnapshotId::parse(id).map(Route::SnapshotPinFinish),
         _ => None,
     })
 }

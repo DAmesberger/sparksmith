@@ -1,0 +1,334 @@
+{
+  "expected": {
+    "account_e2ee_keys": {
+      "recovery": {
+        "account_id": "acct_1",
+        "key_id": "EREREREREREREREREREREQ",
+        "nonce_b64": "YGFiY2RlZmdoaWpr",
+        "slots": [
+          {
+            "credential_id_b64url": "kJCQkJCQkJCQkJCQkJCQkA",
+            "kind": "passkey_prf",
+            "nonce_b64": "4OHi4+Tl5ufo6err",
+            "prf_salt_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+            "rp_id": "hub.sparksmith.io",
+            "wrapped_recovery_key_b64": "LB94kbAzxEY6X7CmvUtJ5Cexb3jmAnL3oIQFgXLDRn5VLywCmBFwUBV1Y5ejsFO6"
+          },
+          {
+            "kdf_profile": "argon2id-64m-v1",
+            "kind": "passphrase",
+            "nonce_b64": "gIGCg4SFhoeIiYqL",
+            "salt_b64": "cHFyc3R1dnd4eXp7fH1+fw==",
+            "wrapped_recovery_key_b64": "8g1ps7BB5QPzCsebu9eYFalIrBwCRf5Usj75usnWr+p196TAcFmkqKZmeGrq0vqK"
+          }
+        ],
+        "suite": "account-recovery-v1",
+        "version": 1
+      },
+      "recovery_blob_b64": "6R4H50AY5AwbFCiCPfa49jgQaCbC2k/RO1BE7tMeBHe9/wAXJaCiAZCZ+AUQ5h2J",
+      "updated_at": 1765300000,
+      "x25519_pub_b64": "2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y="
+    },
+    "context_c": "[\"account-recovery-v1\",\"acct_1\",\"EREREREREREREREREREREQ\",\"2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y=\"]",
+    "passkey_prf_slot_aad": "[\"account-recovery-v1\",\"acct_1\",\"EREREREREREREREREREREQ\",\"2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y=\"]|passkey_prf",
+    "passphrase_slot_aad": "[\"account-recovery-v1\",\"acct_1\",\"EREREREREREREREREREREQ\",\"2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y=\"]|passphrase"
+  },
+  "inputs": {
+    "account_id": "acct_1",
+    "key_id": "EREREREREREREREREREREQ",
+    "passkey_prf": {
+      "credential_id_b64url": "kJCQkJCQkJCQkJCQkJCQkA",
+      "derived_slot_key_b64": "CBnUts4hNtZdbHOZkW4KIKdHNpiXsysOdUjJqYCAORA=",
+      "prf_output_b64": "wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8=",
+      "prf_salt_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+      "rp_id": "hub.sparksmith.io",
+      "slot_nonce_b64": "4OHi4+Tl5ufo6err"
+    },
+    "passphrase": {
+      "derived_slot_key_b64": "nE9Q4igxccE0vEfJArddI02eev70TJCkfH/TQRbEOAY=",
+      "kdf_profile": "argon2id-64m-v1",
+      "normalized_nfc": "café spark-2026 ",
+      "raw_nfd": "café spark-2026 ",
+      "salt_b64": "cHFyc3R1dnd4eXp7fH1+fw==",
+      "slot_nonce_b64": "gIGCg4SFhoeIiYqL"
+    },
+    "recovery_key_b64": "MDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk8=",
+    "recovery_nonce_b64": "YGFiY2RlZmdoaWpr",
+    "x25519_pub_b64": "2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y=",
+    "x25519_secret_b64": "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8="
+  },
+  "member_unwrap_chain": {
+    "dek_b64": "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=",
+    "ephemeral_secret_b64": "KysrKysrKysrKysrKysrKysrKysrKysrKysrKysrKys=",
+    "key_epoch": 2,
+    "project_id": "maker/blinky",
+    "wrap_info_and_aad": "sparksmith-e2ee-wrap-v1|maker/blinky|account|acct_1|2",
+    "wrap_nonce_b64": "HBwcHBwcHBwcHBwc",
+    "wrapped_dek": {
+      "ephemeral_x25519_pub_b64": "RcfgFQstarnyXIJXGUsUmMdCIhgTabXh/w2XqYUVmlM=",
+      "key_epoch": 2,
+      "nonce_b64": "HBwcHBwcHBwcHBwc",
+      "recipient_id": "acct_1",
+      "recipient_kind": "account",
+      "wrapped_key_b64": "rJFHFXFBzJ203tKYOO/DKl058dB3+NDjBCoQjMUncO61TuVgvlb2X+ha0h3EYqIm"
+    }
+  },
+  "negative_cases": {
+    "invalid_descriptors": [
+      {
+        "document": {
+          "recovery": {
+            "account_id": "acct_1",
+            "key_id": "EREREREREREREREREREREQ",
+            "nonce_b64": "YGFiY2RlZmdoaWpr",
+            "slots": [
+              {
+                "credential_id_b64url": "kJCQkJCQkJCQkJCQkJCQkA",
+                "kind": "passkey_prf",
+                "nonce_b64": "4OHi4+Tl5ufo6err",
+                "prf_salt_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+                "rp_id": "hub.sparksmith.io",
+                "wrapped_recovery_key_b64": "LB94kbAzxEY6X7CmvUtJ5Cexb3jmAnL3oIQFgXLDRn5VLywCmBFwUBV1Y5ejsFO6"
+              },
+              {
+                "kdf_profile": "argon2id-64m-v1",
+                "kind": "passphrase",
+                "nonce_b64": "gIGCg4SFhoeIiYqL",
+                "salt_b64": "cHFyc3R1dnd4eXp7fH1+fw==",
+                "wrapped_recovery_key_b64": "8g1ps7BB5QPzCsebu9eYFalIrBwCRf5Usj75usnWr+p196TAcFmkqKZmeGrq0vqK"
+              }
+            ],
+            "suite": "account-recovery-v1",
+            "version": 2
+          },
+          "recovery_blob_b64": "6R4H50AY5AwbFCiCPfa49jgQaCbC2k/RO1BE7tMeBHe9/wAXJaCiAZCZ+AUQ5h2J",
+          "updated_at": 1765300000,
+          "x25519_pub_b64": "2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y="
+        },
+        "reason": "unsupported version"
+      },
+      {
+        "document": {
+          "recovery": {
+            "account_id": "acct_1",
+            "key_id": "EREREREREREREREREREREQ",
+            "nonce_b64": "YGFiY2RlZmdoaWpr",
+            "slots": [
+              {
+                "credential_id_b64url": "kJCQkJCQkJCQkJCQkJCQkA",
+                "kind": "passkey_prf",
+                "nonce_b64": "4OHi4+Tl5ufo6err",
+                "prf_salt_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+                "rp_id": "hub.sparksmith.io",
+                "wrapped_recovery_key_b64": "LB94kbAzxEY6X7CmvUtJ5Cexb3jmAnL3oIQFgXLDRn5VLywCmBFwUBV1Y5ejsFO6"
+              },
+              {
+                "kdf_profile": "argon2id-64m-v1",
+                "kind": "passphrase",
+                "nonce_b64": "gIGCg4SFhoeIiYqL",
+                "salt_b64": "cHFyc3R1dnd4eXp7fH1+fw==",
+                "wrapped_recovery_key_b64": "8g1ps7BB5QPzCsebu9eYFalIrBwCRf5Usj75usnWr+p196TAcFmkqKZmeGrq0vqK"
+              }
+            ],
+            "suite": "account-recovery-v2",
+            "version": 1
+          },
+          "recovery_blob_b64": "6R4H50AY5AwbFCiCPfa49jgQaCbC2k/RO1BE7tMeBHe9/wAXJaCiAZCZ+AUQ5h2J",
+          "updated_at": 1765300000,
+          "x25519_pub_b64": "2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y="
+        },
+        "reason": "unsupported suite"
+      },
+      {
+        "document": {
+          "recovery": {
+            "account_id": "acct_1",
+            "key_id": "EREREREREREREREREREREQ",
+            "nonce_b64": "YGFiY2RlZmdoaWpr",
+            "slots": [
+              {
+                "credential_id_b64url": "kJCQkJCQkJCQkJCQkJCQkA",
+                "kind": "passkey_prf",
+                "nonce_b64": "4OHi4+Tl5ufo6err",
+                "prf_salt_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+                "rp_id": "hub.sparksmith.io",
+                "wrapped_recovery_key_b64": "LB94kbAzxEY6X7CmvUtJ5Cexb3jmAnL3oIQFgXLDRn5VLywCmBFwUBV1Y5ejsFO6"
+              },
+              {
+                "kdf_profile": "argon2id-16m-v1",
+                "kind": "passphrase",
+                "nonce_b64": "gIGCg4SFhoeIiYqL",
+                "salt_b64": "cHFyc3R1dnd4eXp7fH1+fw==",
+                "wrapped_recovery_key_b64": "8g1ps7BB5QPzCsebu9eYFalIrBwCRf5Usj75usnWr+p196TAcFmkqKZmeGrq0vqK"
+              }
+            ],
+            "suite": "account-recovery-v1",
+            "version": 1
+          },
+          "recovery_blob_b64": "6R4H50AY5AwbFCiCPfa49jgQaCbC2k/RO1BE7tMeBHe9/wAXJaCiAZCZ+AUQ5h2J",
+          "updated_at": 1765300000,
+          "x25519_pub_b64": "2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y="
+        },
+        "reason": "unsupported kdf_profile"
+      },
+      {
+        "document": {
+          "recovery": {
+            "account_id": "acct_1",
+            "key_id": "EREREREREREREREREREREQ",
+            "nonce_b64": "YGFiY2RlZmdoaWpr",
+            "slots": [],
+            "suite": "account-recovery-v1",
+            "version": 1
+          },
+          "recovery_blob_b64": "6R4H50AY5AwbFCiCPfa49jgQaCbC2k/RO1BE7tMeBHe9/wAXJaCiAZCZ+AUQ5h2J",
+          "updated_at": 1765300000,
+          "x25519_pub_b64": "2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y="
+        },
+        "reason": "empty slots"
+      },
+      {
+        "document": {
+          "recovery": {
+            "account_id": "acct_1",
+            "key_id": "EREREREREREREREREREREQ",
+            "nonce_b64": "YGFiY2RlZmdoaWpr",
+            "slots": [
+              {
+                "credential_id_b64url": "kJCQkJCQkJCQkJCQkJCQkA",
+                "kind": "passkey_prf",
+                "nonce_b64": "4OHi4+Tl5ufo6err",
+                "prf_salt_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+                "rp_id": "hub.sparksmith.io",
+                "wrapped_recovery_key_b64": "LB94kbAzxEY6X7CmvUtJ5Cexb3jmAnL3oIQFgXLDRn5VLywCmBFwUBV1Y5ejsFO6"
+              },
+              {
+                "credential_id_b64url": "kJCQkJCQkJCQkJCQkJCQkA",
+                "kind": "passkey_prf",
+                "nonce_b64": "4OHi4+Tl5ufo6err",
+                "prf_salt_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+                "rp_id": "hub.sparksmith.io",
+                "wrapped_recovery_key_b64": "LB94kbAzxEY6X7CmvUtJ5Cexb3jmAnL3oIQFgXLDRn5VLywCmBFwUBV1Y5ejsFO6"
+              }
+            ],
+            "suite": "account-recovery-v1",
+            "version": 1
+          },
+          "recovery_blob_b64": "6R4H50AY5AwbFCiCPfa49jgQaCbC2k/RO1BE7tMeBHe9/wAXJaCiAZCZ+AUQ5h2J",
+          "updated_at": 1765300000,
+          "x25519_pub_b64": "2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y="
+        },
+        "reason": "duplicate slot kind"
+      },
+      {
+        "document": {
+          "recovery": {
+            "account_id": "acct_1",
+            "key_id": "EREREREREREREREREREREQ",
+            "nonce_b64": "AAAAAAAAAAAAAAA=",
+            "slots": [
+              {
+                "credential_id_b64url": "kJCQkJCQkJCQkJCQkJCQkA",
+                "kind": "passkey_prf",
+                "nonce_b64": "4OHi4+Tl5ufo6err",
+                "prf_salt_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+                "rp_id": "hub.sparksmith.io",
+                "wrapped_recovery_key_b64": "LB94kbAzxEY6X7CmvUtJ5Cexb3jmAnL3oIQFgXLDRn5VLywCmBFwUBV1Y5ejsFO6"
+              },
+              {
+                "kdf_profile": "argon2id-64m-v1",
+                "kind": "passphrase",
+                "nonce_b64": "gIGCg4SFhoeIiYqL",
+                "salt_b64": "cHFyc3R1dnd4eXp7fH1+fw==",
+                "wrapped_recovery_key_b64": "8g1ps7BB5QPzCsebu9eYFalIrBwCRf5Usj75usnWr+p196TAcFmkqKZmeGrq0vqK"
+              }
+            ],
+            "suite": "account-recovery-v1",
+            "version": 1
+          },
+          "recovery_blob_b64": "6R4H50AY5AwbFCiCPfa49jgQaCbC2k/RO1BE7tMeBHe9/wAXJaCiAZCZ+AUQ5h2J",
+          "updated_at": 1765300000,
+          "x25519_pub_b64": "2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y="
+        },
+        "reason": "11-byte recovery nonce"
+      },
+      {
+        "document": {
+          "recovery": {
+            "account_id": "acct_1",
+            "key_id": "EREREREREREREREREREREQ",
+            "nonce_b64": "YGFiY2RlZmdoaWpr",
+            "slots": [
+              {
+                "credential_id_b64url": "kJCQkJCQkJCQkJCQkJCQkA",
+                "kind": "passkey_prf",
+                "nonce_b64": "4OHi4+Tl5ufo6err",
+                "prf_salt_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+                "rp_id": "hub.sparksmith.io",
+                "wrapped_recovery_key_b64": "LB94kbAzxEY6X7CmvUtJ5Cexb3jmAnL3oIQFgXLDRn5VLywCmBFwUBV1Y5ejsFO6"
+              },
+              {
+                "kdf_profile": "argon2id-64m-v1",
+                "kind": "passphrase",
+                "nonce_b64": "gIGCg4SFhoeIiYqL",
+                "salt_b64": "cHFyc3R1dnd4eXp7fH1+fw==",
+                "wrapped_recovery_key_b64": "8g1ps7BB5QPzCsebu9eYFalIrBwCRf5Usj75usnWr+p196TAcFmkqKZmeGrq0vqK"
+              }
+            ],
+            "suite": "account-recovery-v1",
+            "version": 1
+          },
+          "recovery_blob_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+          "updated_at": 1765300000,
+          "x25519_pub_b64": "2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y="
+        },
+        "reason": "47-byte recovery_blob_b64"
+      },
+      {
+        "document": {
+          "recovery": {
+            "account_id": "acct with space",
+            "key_id": "EREREREREREREREREREREQ",
+            "nonce_b64": "YGFiY2RlZmdoaWpr",
+            "slots": [
+              {
+                "credential_id_b64url": "kJCQkJCQkJCQkJCQkJCQkA",
+                "kind": "passkey_prf",
+                "nonce_b64": "4OHi4+Tl5ufo6err",
+                "prf_salt_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+                "rp_id": "hub.sparksmith.io",
+                "wrapped_recovery_key_b64": "LB94kbAzxEY6X7CmvUtJ5Cexb3jmAnL3oIQFgXLDRn5VLywCmBFwUBV1Y5ejsFO6"
+              },
+              {
+                "kdf_profile": "argon2id-64m-v1",
+                "kind": "passphrase",
+                "nonce_b64": "gIGCg4SFhoeIiYqL",
+                "salt_b64": "cHFyc3R1dnd4eXp7fH1+fw==",
+                "wrapped_recovery_key_b64": "8g1ps7BB5QPzCsebu9eYFalIrBwCRf5Usj75usnWr+p196TAcFmkqKZmeGrq0vqK"
+              }
+            ],
+            "suite": "account-recovery-v1",
+            "version": 1
+          },
+          "recovery_blob_b64": "6R4H50AY5AwbFCiCPfa49jgQaCbC2k/RO1BE7tMeBHe9/wAXJaCiAZCZ+AUQ5h2J",
+          "updated_at": 1765300000,
+          "x25519_pub_b64": "2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y="
+        },
+        "reason": "non-ASCII/space account_id"
+      }
+    ],
+    "low_order_x25519_pubs_b64": [
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    ],
+    "mutated_account_id": "acct_2",
+    "mutated_key_id": "IiIiIiIiIiIiIiIiIiIiIg",
+    "mutated_recovery_nonce_b64": "YWFiY2RlZmdoaWpr",
+    "mutated_slot_nonce_b64": "gYGCg4SFhoeIiYqL",
+    "mutated_x25519_pub_b64": "HPV5q6RaELodHvBtkfyiqp7QoRUFFWUxVUBdCxjLmmc=",
+    "wrong_passphrase_trimmed": "café spark-2026",
+    "wrong_prf_output_b64": "wcHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8="
+  },
+  "suite": "account-recovery-v1",
+  "version": 1
+}
