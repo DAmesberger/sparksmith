@@ -476,8 +476,51 @@ impl App {
             "ai_run_id": ai_run_id,
             "items": serialized_items,
         });
-        let redacted = sparksmith_assist::feedback::redact_chat_log_json(&raw_log);
+        let redactor = self.build_chat_log_redactor();
+        let redacted = redactor.redact_json(&raw_log);
         (Some(signals), Some(redacted), ai_run_id)
+    }
+
+    /// Seed a deterministic [`sparksmith_assist::feedback::ChatLogRedactor`]
+    /// from the active project, multi-board workspace, open file path, and
+    /// signed-in Hub metadata so zero local paths or design identifiers leak
+    /// into exported bug reports.
+    pub(super) fn build_chat_log_redactor(&self) -> sparksmith_assist::feedback::ChatLogRedactor {
+        let mut redactor = sparksmith_assist::feedback::ChatLogRedactor::new();
+        redactor.add_project(self.engine.project());
+        for slot in self.project_workspace.boards.values() {
+            redactor.add_board_name(&slot.id);
+            redactor.add_board_name(&slot.name);
+            if let Some(renamed) = slot.renamed_title.as_deref() {
+                redactor.add_board_name(renamed);
+            }
+            if let Some(engine) = &slot.engine {
+                redactor.add_project(engine.project());
+            }
+        }
+        for asm in &self.project_workspace.assemblies {
+            redactor.add_board_name(&asm.id);
+            redactor.add_board_name(&asm.name);
+            redactor.add_path_str(&asm.path);
+        }
+        for mech in &self.project_workspace.mechanical {
+            redactor.add_part_name(&mech.id);
+            redactor.add_path_str(&mech.path);
+        }
+        if let Some(path) = self.files.path() {
+            redactor.add_path(path);
+        }
+        if let Some(rec) = &self.project_sync.record {
+            redactor.add_redacted(rec.project.publisher.as_str());
+            redactor.add_project_name(rec.project.project.as_str());
+        }
+        if let Some(handle) = self.signed_in_handle() {
+            redactor.add_redacted(&handle);
+            if let Some(stripped) = handle.strip_prefix('@') {
+                redactor.add_redacted(stripped);
+            }
+        }
+        redactor
     }
 
     /// The chat's grant and reach: the shipped reach profile, with the
@@ -888,8 +931,19 @@ impl App {
             super::welcome::request_composer_focus(ctx);
             return;
         }
-        self.assistant.toggle();
+        let override_id = egui::Id::unique(ASSISTANT_NARROW_UNFOLD_ID);
+        let narrow =
+            should_auto_fold_assistant(ctx.content_rect().width(), self.inspector_mode.shown());
+        let user_unfolded = ctx
+            .data(|d| d.get_temp::<bool>(override_id))
+            .unwrap_or(false);
+        if self.assistant.shown() && narrow && !user_unfolded {
+            ctx.data_mut(|d| d.insert_temp(override_id, true));
+        } else {
+            self.assistant.toggle();
+        }
         if self.assistant.shown() {
+            ctx.data_mut(|d| d.insert_temp(override_id, true));
             // Auto-collapse the opposing left Browser sidebar on narrower
             // viewports so the Assistant and active CAD canvas have ample room.
             if self.browser_visible && ctx.content_rect().width() < 1440.0 {
@@ -897,6 +951,8 @@ impl App {
             }
             self.assistant.setup_checked = false;
             ctx.memory_mut(|m| m.request_focus(assistant::Assistant::composer_id()));
+        } else {
+            ctx.data_mut(|d| d.remove_temp::<bool>(override_id));
         }
     }
 
@@ -2251,6 +2307,9 @@ impl App {
                 } => {
                     self.assistant.open = true;
                     self.assistant.folded = false;
+                    ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::unique(ASSISTANT_NARROW_UNFOLD_ID), true);
+                    });
                     self.assistant.snapshots.push(*snapshot);
                     crate::spot_tool::sync_queued_markers(&self.assistant.snapshots);
                     if !prompt.is_empty() {

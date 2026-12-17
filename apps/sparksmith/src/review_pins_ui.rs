@@ -95,6 +95,53 @@ pub fn set_active_review_target(
     guard.current_revision_sha = revision_sha;
 }
 
+/// Hydrate the shared canvas review session (`signed_in`, `role`, and active
+/// `(project, board, revision_sha)` target) from live account & sync state
+/// without requiring the user to manually open the `Review` tab first.
+///
+/// Preserves loaded canvas pins while the user stays on the same
+/// `(project, board)`, clears stale pins when switching projects/boards, and
+/// clears all session state immediately when `signed_in == false`.
+pub fn sync_canvas_context(
+    signed_in: bool,
+    role: WorkspaceRole,
+    project: Option<ProjectRef>,
+    board: Option<BoardSlug>,
+    revision_sha: Option<ContentHash>,
+) {
+    let mut guard = CANVAS_PINS.lock().unwrap_or_else(PoisonError::into_inner);
+    if !signed_in {
+        guard.signed_in = false;
+        guard.role = WorkspaceRole::Viewer;
+        guard.notes.clear();
+        guard.selected_note_id = None;
+        guard.reply_draft.clear();
+        guard.pending_actions.clear();
+        guard.current_project = None;
+        guard.current_board = None;
+        guard.current_revision_sha = None;
+        return;
+    }
+    let scope_changed = guard.current_project != project || guard.current_board != board;
+    guard.signed_in = true;
+    guard.role = role;
+    guard.current_project = project;
+    guard.current_board = board;
+    guard.current_revision_sha = revision_sha;
+    if scope_changed {
+        guard.notes.clear();
+        guard.selected_note_id = None;
+    }
+}
+
+/// Whether the shared canvas review snapshot currently considers the user
+/// signed in to Sparksmith Hub.
+#[cfg(test)]
+pub fn is_canvas_signed_in() -> bool {
+    let guard = CANVAS_PINS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.signed_in
+}
+
 /// Read the active `(project, board, revision_sha)` snapshot captured for Spot
 /// Tool Team Notes.
 pub fn active_review_target() -> (Option<ProjectRef>, Option<BoardSlug>, Option<ContentHash>) {

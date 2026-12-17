@@ -607,3 +607,97 @@ fn file_menu_and_command_palette_include_fab_files_and_publish_commands() -> Tes
     );
     Ok(())
 }
+
+/// At narrow `1000×720` (and `760×560`) viewports, the 26-item in-window
+/// `File` menu stays bounded within screen height via a vertical `ScrollArea`
+/// and cleanly exposes bottom items (`Report UI Issue…`, `Quit`) via scroll.
+#[test]
+fn file_menu_dropdown_scrolls_within_1000x720_and_exposes_report_issue_and_quit() -> TestResult {
+    use crate::kit::text::tests::{Screen, painted};
+    let registry = Registry::standard();
+    let active = active_contexts(Context::PcbLayout);
+    let rows = rows(&now(&registry, &active, false, &all), IN_WINDOW_FILE);
+
+    for (w, h) in [(1000.0_f32, 720.0_f32), (760.0_f32, 560.0_f32)] {
+        let screen = Screen::new(egui::vec2(w, h));
+        let frame_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let chosen = std::cell::Cell::new(None);
+        let mut draw = |ui: &mut egui::Ui| {
+            let resp = egui::Frame::menu(ui.style()).show(ui, |ui| {
+                show_dropdown(ui, ("file-menu-scroll-test", w as i32, h as i32), |ui| {
+                    if let Some(id) = show_rows(ui, &rows) {
+                        chosen.set(Some(id));
+                    }
+                });
+            });
+            frame_rect.set(resp.response.rect);
+        };
+
+        screen.run(vec![], &mut draw);
+        screen.run(vec![], &mut draw);
+        let bounds = frame_rect.get();
+        let expected_max = (h - 64.0).max(200.0);
+        assert!(
+            bounds.height() <= expected_max + 24.0 && bounds.bottom() <= h,
+            "at {w}×{h}, File menu rect {bounds:?} exceeded viewport height"
+        );
+
+        // Scroll down inside the dropdown and verify `Report UI Issue…` and `Quit`
+        // become visible within the menu viewport and clickable.
+        let hover = bounds.center();
+        for _ in 0..8 {
+            screen.run(
+                vec![
+                    egui::Event::PointerMoved(hover),
+                    egui::Event::MouseWheel {
+                        source: egui::MouseWheelSource::Unknown,
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -240.0),
+                        modifiers: egui::Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                    },
+                ],
+                &mut draw,
+            );
+        }
+        let scrolled = screen.run(vec![], &mut draw);
+        let texts = painted(&scrolled);
+        for target in ["Report UI Issue…", "Quit"] {
+            let rect = texts
+                .iter()
+                .find(|(t, ..)| t == target)
+                .map(|(_, r, ..)| *r)
+                .ok_or_else(|| format!("at {w}×{h}, '{target}' not reachable after scrolling"))?;
+            assert!(
+                rect.top() >= bounds.top() - 1.0 && rect.bottom() <= bounds.bottom() + 1.0,
+                "at {w}×{h}, '{target}' ({rect:?}) fell outside menu bounds ({bounds:?})"
+            );
+        }
+
+        let quit_pos = texts
+            .iter()
+            .find(|(t, ..)| t == "Quit")
+            .map(|(_, r, ..)| r.center())
+            .ok_or("Quit row center")?;
+        screen.run(
+            vec![
+                egui::Event::PointerMoved(quit_pos),
+                egui::Event::PointerButton {
+                    pos: quit_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: quit_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut draw,
+        );
+        assert_eq!(chosen.get(), Some("app.quit"), "at {w}×{h}, clicking Quit");
+    }
+    Ok(())
+}

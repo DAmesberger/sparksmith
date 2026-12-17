@@ -1735,4 +1735,129 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn exported_bug_report_zip_has_zero_unredacted_chat_log_leaks() -> Result<(), String> {
+        use sparksmith_assist::feedback::ChatLogRedactor;
+        use sparksmith_core::ids::{DefinitionId, Revision};
+        use sparksmith_core::library::{DefinitionMeta, PartDefinition, Published};
+        use sparksmith_core::model::{Net, Project};
+        use std::path::Path;
+
+        let mut project = Project {
+            name: "SparkBench".into(),
+            ..Default::default()
+        };
+        project.nets.extend([
+            Net {
+                id: 1,
+                name: "VBUS_PD".into(),
+                terminals: Vec::new(),
+            },
+            Net {
+                id: 2,
+                name: "USB_DM".into(),
+                terminals: Vec::new(),
+            },
+            Net {
+                id: 3,
+                name: "QSPI".into(),
+                terminals: Vec::new(),
+            },
+            Net {
+                id: 4,
+                name: "OUT_LED_DRV".into(),
+                terminals: Vec::new(),
+            },
+            Net {
+                id: 5,
+                name: "CAN_BUS".into(),
+                terminals: Vec::new(),
+            },
+        ]);
+        project.library.parts.push(Published {
+            id: DefinitionId(1),
+            revision: Revision(1),
+            meta: DefinitionMeta {
+                name: "RES-0603-10K".into(),
+                ..Default::default()
+            },
+            definition: PartDefinition {
+                manufacturer: "Yageo".into(),
+                mpn: "RC0603FR-0710KL".into(),
+                ..Default::default()
+            },
+        });
+
+        let mut redactor = ChatLogRedactor::new();
+        redactor.add_project(&project);
+        redactor.add_path(Path::new(
+            "/home/tester/work/SparkBench/sparkbench-main.sparksmith",
+        ));
+
+        let raw_chat_log = serde_json::json!({
+            "turn_id": 3,
+            "items": [
+                {
+                    "kind": "you",
+                    "text": "Inspect SparkBench at /home/tester/work/SparkBench/sparkbench-main.sparksmith and check VBUS_PD, USB_DM, QSPI, OUT_LED_DRV, CAN_BUS."
+                },
+                {
+                    "kind": "reasoning",
+                    "text": "Reading /results/beta3/work and checking Yageo RC0603FR-0710KL near VBUS_PD."
+                },
+                {
+                    "kind": "call",
+                    "line": "query layout.pads",
+                    "state": "done",
+                    "input": "{\"net\":\"USB_DM\"}",
+                    "reply": "{\"file\":\"/results/beta3/work/sparkbench-main.sparksmith\",\"nets\":[\"VBUS_PD\",\"USB_DM\",\"QSPI\",\"OUT_LED_DRV\",\"CAN_BUS\"],\"mfr\":\"Yageo\",\"mpn\":\"RC0603FR-0710KL\"}"
+                },
+                {
+                    "kind": "reply",
+                    "text": "Found RC0603FR-0710KL (Yageo) tied to OUT_LED_DRV and CAN_BUS on SparkBench."
+                }
+            ]
+        });
+
+        let redacted_chat_log = redactor.redact_json(&raw_chat_log);
+
+        let mut modal = FeedbackModal::default();
+        let mut ctx = sample_context(FeedbackEntryPoint::AiChatTurn, false);
+        ctx.chat_log_json = Some(redacted_chat_log.clone());
+        modal.open(ctx);
+        modal.include_chat_log = true;
+        modal.title = "Routing stall near power rail".into();
+        modal.description = "Autoroute stopped early.".into();
+
+        let zip_bytes = modal.build_local_zip_bytes()?;
+        let zip_lower = String::from_utf8_lossy(&zip_bytes).to_ascii_lowercase();
+        let log_lower = redacted_chat_log.to_ascii_lowercase();
+
+        for leaked in [
+            "/home/tester/work/sparkbench/sparkbench-main.sparksmith",
+            "/home/tester",
+            "/results/beta3/work",
+            "sparkbench",
+            "vbus_pd",
+            "usb_dm",
+            "qspi",
+            "out_led_drv",
+            "can_bus",
+            "yageo",
+            "rc0603fr-0710kl",
+        ] {
+            assert!(
+                !log_lower.contains(leaked),
+                "chat_log.json leaked '{leaked}':\n{redacted_chat_log}"
+            );
+            assert!(
+                !zip_lower.contains(leaked),
+                "exported .zip leaked '{leaked}'"
+            );
+        }
+        assert!(zip_lower.contains("chat_log.json"));
+        assert!(zip_lower.contains("payload.json"));
+        Ok(())
+    }
 }

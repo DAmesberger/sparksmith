@@ -421,25 +421,27 @@ impl App {
             .menu(&file)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
             .show(|ui| {
-                chosen = menu_bar::show_rows(ui, &head);
-                if split < IN_WINDOW_FILE.len() {
-                    // A kit row like its siblings (icon column, arrow),
-                    // with egui's flyout behaviour (beta.2 QA S1-03).
-                    sparksmith_ui::ui_kit::menu::submenu(
-                        ui,
-                        "file.open-recent",
-                        RECENT_TITLE,
-                        "open",
-                        |ui| {
-                            open = recent_menu(ui, &projects);
-                            if open.is_some() {
-                                ui.close();
-                            }
-                            chosen = chosen.or(menu_bar::show_rows(ui, &clear));
-                        },
-                    );
-                }
-                chosen = chosen.or(menu_bar::show_rows(ui, &tail));
+                menu_bar::show_dropdown(ui, "file-menu-scroll", |ui| {
+                    chosen = menu_bar::show_rows(ui, &head);
+                    if split < IN_WINDOW_FILE.len() {
+                        // A kit row like its siblings (icon column, arrow),
+                        // with egui's flyout behaviour (beta.2 QA S1-03).
+                        sparksmith_ui::ui_kit::menu::submenu(
+                            ui,
+                            "file.open-recent",
+                            RECENT_TITLE,
+                            "open",
+                            |ui| {
+                                open = recent_menu(ui, &projects);
+                                if open.is_some() {
+                                    ui.close();
+                                }
+                                chosen = chosen.or(menu_bar::show_rows(ui, &clear));
+                            },
+                        );
+                    }
+                    chosen = chosen.or(menu_bar::show_rows(ui, &tail));
+                });
             });
         if open.is_some() || chosen.is_some() {
             Container::close_all_popups(&ctx);
