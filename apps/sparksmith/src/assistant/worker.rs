@@ -573,6 +573,7 @@ pub fn start_run(
                             let _ = reply_tx.send(sparksmith_assist::subagent::SubagentSnapshot {
                                 engine: session.engine().fork(),
                                 grant: grant_copy,
+                                online: session.online_source(),
                             });
                         });
                         if tx_snap.send(FromRun::Work(work, done_tx)).is_err() {
@@ -682,6 +683,7 @@ pub struct QuickAskStart {
     pub ai_mode: Option<sparksmith_assist::model::AiPrivacyMode>,
     pub hub_project: Option<String>,
     pub engine_snapshot: sparksmith_core::Engine,
+    pub online: Option<Arc<dyn sparksmith_automation::session::online::OnlineSource>>,
     pub grant: Grant,
     pub prior_messages: Vec<sparksmith_assist::model::Message>,
     pub prompt: String,
@@ -717,6 +719,9 @@ pub fn start_quick_ask(
                     Err(why) => return (String::new(), Some(why)),
                 };
                 let mut session = sparksmith_automation::Session::new(start.engine_snapshot);
+                if let Some(online) = start.online {
+                    session.set_online(Some(online));
+                }
                 let ro_grant = sparksmith_assist::subagent::read_only_grant(&start.grant);
                 let ro_tools: Vec<sparksmith_assist::model::ToolSpec> = if start.allow_tools {
                     sparksmith_assist::verbs::tools()

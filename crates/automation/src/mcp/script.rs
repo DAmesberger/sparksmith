@@ -24,7 +24,7 @@ pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 /// Fuel budget for syntax checking / compiling one workflow script.
 pub const SCRIPT_COMPILE_FUEL: u64 = 10_000_000;
 /// Fuel budget for executing one workflow script.
-pub const SCRIPT_EVAL_FUEL: u64 = 250_000_000;
+pub const SCRIPT_EVAL_FUEL: u64 = 1_000_000_000;
 /// Maximum engine/catalog host calls (`query`, `apply`, `act`, `find`,
 /// `describe`, `show`) a single script invocation may issue.
 pub const MAX_HOST_CALLS: usize = 128;

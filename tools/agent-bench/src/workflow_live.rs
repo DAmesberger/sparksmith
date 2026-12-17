@@ -127,7 +127,14 @@ fn full_session() -> Result<Session> {
     let defaults = sparksmith_io::new_project::shipped()?;
     let mut engine = Engine::new(&defaults.board);
     engine.set_context(sparksmith_io::standards::shipped_context()?);
-    Ok(Session::fixture(engine))
+    let mut session = Session::fixture(engine);
+    if let Ok(url) = std::env::var("SPARKSMITH_HUB_URL")
+        && !url.trim().is_empty()
+        && let Ok(client) = sparksmith_assist::registry::RegistryClient::new(url.trim(), None)
+    {
+        session.set_online(Some(Arc::new(client)));
+    }
+    Ok(session)
 }
 
 fn full_grant(out: &Path) -> Grant {
@@ -539,6 +546,7 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
             Ok(SubagentSnapshot {
                 engine: guard.engine().fork(),
                 grant: snap_grant.clone(),
+                online: guard.online_source(),
             })
         }),
         candidates: Arc::new(CandidateStore::new()),
@@ -549,7 +557,6 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
 
     let mut inputs = Map::new();
     inputs.insert("brief".into(), Value::String(brief));
-    inputs.insert("profile".into(), Value::String("default".into()));
 
     let mut desk = SharedSessionDesk(Arc::clone(&shared_session));
     let mut person = LivePerson::new(
@@ -724,6 +731,7 @@ pub fn run_subagent_live(args: &[String]) -> Result<()> {
         Ok(SubagentSnapshot {
             engine: cloned,
             grant: snap_grant.clone(),
+            online: None,
         })
     });
 

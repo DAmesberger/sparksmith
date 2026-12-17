@@ -1,7 +1,7 @@
 M48
-; Sparksmith 0.3.0 drill file: plated
-; #@! TF.GenerationSoftware,Sparksmith,Sparksmith,0.3.0
-; #@! TF.ProjectId,ESP32-S31 dev board,0188a811-ab10-8cff-b796-09e24d249360,0188a811ab10ecff
+; Sparksmith 0.3.1 drill file: plated
+; #@! TF.GenerationSoftware,Sparksmith,Sparksmith,0.3.1
+; #@! TF.ProjectId,ESP32-S31 dev board,fb5c1d19-a075-8ba5-a519-1e286e1f6404,fb5c1d19a0752ba5
 ; #@! TF.SameCoordinates
 ; #@! TF.FileFunction,Plated,1,4,PTH
 ; #@! TF.FilePolarity,Positive

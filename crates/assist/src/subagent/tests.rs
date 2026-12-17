@@ -127,6 +127,7 @@ fn demo_snapshot() -> Result<SubagentSnapshot> {
     Ok(SubagentSnapshot {
         engine,
         grant: library.reach.grant(),
+        online: None,
     })
 }
 
@@ -388,6 +389,7 @@ fn shared_cancel_token_stops_all_running_subagents_within_50ms() -> Fallible {
             Ok(SubagentSnapshot {
                 engine: snap_engine.fork(),
                 grant: snap_grant.clone(),
+                online: None,
             })
         }),
         candidates: Arc::new(CandidateStore::new()),
@@ -522,6 +524,7 @@ fn read_only_isolation_refuses_mutations_and_leaves_parent_engine_untouched() ->
             Ok(SubagentSnapshot {
                 engine: snapshot_engine.fork(),
                 grant: grant.clone(),
+                online: None,
             })
         }),
         candidates: Arc::new(CandidateStore::new()),
@@ -649,6 +652,7 @@ fn board_clone_candidates_compute_deterministic_scorecards_and_apply_in_one_undo
             Ok(SubagentSnapshot {
                 engine: snap_engine.fork(),
                 grant: snap_grant.clone(),
+                online: None,
             })
         }),
         candidates: Arc::clone(&candidates),
@@ -1087,6 +1091,7 @@ fn workflow_runner_exposes_subagents_runs_parallel_fanout_applies_candidate_and_
             Ok(SubagentSnapshot {
                 engine: guard.engine().fork(),
                 grant: snap_grant.clone(),
+                online: None,
             })
         }),
         candidates: Arc::new(CandidateStore::new()),

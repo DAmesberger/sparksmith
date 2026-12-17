@@ -1488,7 +1488,7 @@ mod build_board_tests {
             .map_err(|e| Error::Config(format!("build-board parse: {e}")))?;
         assert_eq!(workflow.format, 1);
         assert_eq!(workflow.id, "build-board");
-        assert_eq!(workflow.version, "1.21");
+        assert_eq!(workflow.version, "1.22");
         let fab = workflow
             .input("fab_profile")
             .ok_or_else(|| Error::Config("missing fab_profile input".into()))?;

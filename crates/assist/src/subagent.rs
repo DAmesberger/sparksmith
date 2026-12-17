@@ -540,6 +540,10 @@ impl CandidateStore {
 pub struct SubagentSnapshot {
     pub engine: Engine,
     pub grant: Grant,
+    /// Optional online registry (`hub.sparksmith.io`) inherited from the parent
+    /// session so read-only `research` and `board_clone` subagents can query
+    /// Sparksmith Hub before recommending custom part generation.
+    pub online: Option<Arc<dyn sparksmith_automation::session::online::OnlineSource>>,
 }
 
 /// Factory closure for creating a fresh [`ModelBackend`] per subagent worker.
@@ -1009,7 +1013,11 @@ pub(crate) fn execute_apply_candidate_on_desk(
         });
     }
     // Verify atomicity on an isolated fork before touching the live session.
+    let dry_online = crate::desk::with(desk, |s| s.online_source()).flatten();
     let mut dry = Session::new(forked);
+    if let Some(online) = dry_online {
+        dry.set_online(Some(online));
+    }
     for step in &changeset.mutations {
         let mut input = step.input.clone();
         if let Some(obj) = input.as_object_mut()
@@ -1085,6 +1093,7 @@ fn run_fan_out_inner(
     let base_revision = snapshot.engine.revision();
     let check_settings = *snapshot.engine.check_settings();
     let base_grant = Arc::new(snapshot.grant);
+    let online = snapshot.online;
 
     // Prepare one cheap copy-on-write forked Engine per task (at most MAX_FAN_OUT = 6)
     // so each worker owns its isolated Engine without requiring Sync on Engine.
@@ -1105,6 +1114,7 @@ fn run_fan_out_inner(
             let results = &results;
             let ev_tx = ev_tx.clone();
             let base_grant = Arc::clone(&base_grant);
+            let online = online.clone();
             scope.spawn(move || {
                 loop {
                     let next = match queue.lock() {
@@ -1150,6 +1160,7 @@ fn run_fan_out_inner(
                         base_revision,
                         &check_settings,
                         &base_grant,
+                        online.clone(),
                         runtime,
                         &ev_tx,
                         cancel,
@@ -1214,6 +1225,7 @@ fn run_single_subagent(
     base_revision: u64,
     check_settings: &sparksmith_core::layout::CheckSettings,
     base_grant: &Grant,
+    online: Option<Arc<dyn sparksmith_automation::session::online::OnlineSource>>,
     runtime: &SubagentRuntime,
     ev_tx: &mpsc::Sender<Event>,
     cancel: &AtomicBool,
@@ -1245,6 +1257,9 @@ fn run_single_subagent(
         .or_else(|| Some(group_id.to_owned()));
 
     let mut session = Session::new(sandbox_engine);
+    if let Some(online) = online {
+        session.set_online(Some(online));
+    }
     let sandbox_start_rev = session.engine().revision();
     let grant = match task.isolation {
         Isolation::ReadOnly => read_only_grant(base_grant),
@@ -1692,7 +1707,7 @@ fn subagent_system_prompt() -> &'static str {
 fn subagent_user_prompt(task: &SubagentTaskSpec) -> String {
     let role_guidance = match task.role {
         AgentRole::Research => {
-            "Role: research — inspect the project, components, nets, and datasheets to answer the goal accurately."
+            "Role: research — inspect the project, local libraries, and Sparksmith Hub (`query library.search` automatically searches Hub when local hits < 5, or pass `src:online` explicitly) plus generators/datasheets to answer the goal accurately. Always prefer existing verified Hub or local parts (`act library.place_from_folder {library, lineage}`) over generating new parts from scratch."
         }
         AgentRole::PartAuthor => {
             "Role: part_author — verify pinouts, packages, footprints, and component specifications with precision."

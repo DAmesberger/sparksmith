@@ -2488,6 +2488,7 @@ impl App {
             ai_mode: Some(self.assistant.conversation.ai_privacy_mode),
             hub_project: self.assistant.conversation.hub_project.clone(),
             engine_snapshot: self.engine.fork(),
+            online: self.assistant.session.online_source(),
             grant,
             prior_messages,
             prompt,
@@ -2545,6 +2546,7 @@ impl App {
             ai_mode: Some(self.assistant.conversation.ai_privacy_mode),
             hub_project: self.assistant.conversation.hub_project.clone(),
             engine_snapshot: self.engine.fork(),
+            online: None,
             grant,
             prior_messages: Vec::new(),
             prompt,
@@ -2708,6 +2710,7 @@ impl App {
                             sparksmith_assist::subagent::SubagentSnapshot {
                                 engine: self.engine.fork(),
                                 grant,
+                                online: self.assistant.session.online_source(),
                             }
                         });
                         let _ = reply.send(snap);

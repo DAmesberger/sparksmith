@@ -5109,7 +5109,7 @@ mod tests {
         let text = "**Gathering Initial Requirements**\n- Check `USB_DP` impedance\n> Keep **GND** unbroken.";
 
         let run_frame = |expanded: bool| -> Vec<String> {
-            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let out = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
                 egui::Frame::NONE.show(ui, |ui| {
                     let preview = markdown::preview_line(text);
                     let _ = disclosure(ui, expanded, &preview, "", None);
@@ -5182,7 +5182,7 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            let out = ctx.run_ui(input, |ui| {
+            let out = crate::test_frame::run(&ctx, input, |ui| {
                 egui::Frame::NONE.show(ui, |ui| {
                     ui.set_width(360.0);
                     let _ = render_call_row(ui, &row, true);
@@ -5268,7 +5268,7 @@ mod tests {
         let mut assistant = Assistant::default();
         assistant.conversation.active_checkpoint = Some(("requirements_and_parts".into(), brief));
         let ctx = egui::Context::default();
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let out = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             egui::Frame::NONE.show(ui, |ui| {
                 ui.set_width(360.0);
                 let mut actions = Vec::new();
