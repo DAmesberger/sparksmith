@@ -66,7 +66,7 @@ pub enum SpaceEncoding {
 
 /// What a space-model obstacle represents.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum SpaceObstacleKind {
@@ -405,7 +405,18 @@ impl SpacePortal {
 
 /// Drilling / layer-span classification of a candidate via site.
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ViaSiteKind {
@@ -537,6 +548,95 @@ impl LayerSpace {
             .map_or("?", |o| o.label.as_str());
         format!("{la}|{lb}")
     }
+
+    /// True when `portal` is a degenerate chord between two vertices of the
+    /// same non-board-edge obstacle (e.g. an internal diagonal of a rectangular
+    /// pad or keepout polygon). Such chords always have `0.00 mm` clear width
+    /// by construction and must NEVER be emitted as routing bottleneck cuts.
+    pub fn is_same_obstacle_chord(&self, portal: &SpacePortal) -> bool {
+        let (Some(oa), Some(ob)) = (
+            self.obstacles.get(portal.obs_a as usize),
+            self.obstacles.get(portal.obs_b as usize),
+        ) else {
+            return false;
+        };
+        if oa.is_board_edge || ob.is_board_edge {
+            return false;
+        }
+        portal.obs_a == portal.obs_b || (oa.object.is_some() && oa.object == ob.object)
+    }
+
+    /// Compute a stable physical [`ResourceKey`] for `portal` that survives
+    /// [`RouteSpace`] rebuilds independent of construction-local obstacle and
+    /// portal indices.
+    pub fn portal_resource_key(&self, portal: &SpacePortal) -> ResourceKey {
+        let obs_key = |obs_id: u32| -> PhysicalObstacleKey {
+            self.obstacles.get(obs_id as usize).map_or_else(
+                || PhysicalObstacleKey {
+                    kind: SpaceObstacleKind::BoardEdge,
+                    label: String::new(),
+                    net: None,
+                },
+                |o| PhysicalObstacleKey {
+                    kind: o.kind,
+                    label: o.label.clone(),
+                    net: o.net,
+                },
+            )
+        };
+        let ea = (obs_key(portal.obs_a), quantize_point_um(portal.a));
+        let eb = (obs_key(portal.obs_b), quantize_point_um(portal.b));
+        let (endpoint_a, endpoint_b) = if ea <= eb { (ea, eb) } else { (eb, ea) };
+        ResourceKey::Portal {
+            layer: self.layer,
+            endpoint_a,
+            endpoint_b,
+        }
+    }
+}
+
+/// Stable physical identity of an obstacle endpoint in [`RouteSpace`],
+/// independent of construction-local `SpaceObstacle::id` numbering.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PhysicalObstacleKey {
+    pub kind: SpaceObstacleKind,
+    pub label: String,
+    pub net: Option<Id>,
+}
+
+/// Stable physical identity of a routing resource (portal or via site) that
+/// survives [`RouteSpace`] rebuilds when tracks or vias are added or removed.
+///
+/// Construction-local numeric IDs (`SpacePortal::id`, `ViaSite::id`) are valid
+/// only within a single `RouteSpace` snapshot. PathFinder congestion history
+/// carried across rebuilds MUST be keyed by `ResourceKey` and remapped to the
+/// new snapshot's local indices.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResourceKey {
+    /// Physical portal between two obstacles on `layer`, canonicalized with
+    /// sorted endpoint order and 1 µm (`1_000 nm`) quantized coordinates.
+    Portal {
+        layer: CopperLayer,
+        endpoint_a: (PhysicalObstacleKey, [i64; 2]),
+        endpoint_b: (PhysicalObstacleKey, [i64; 2]),
+    },
+    /// Physical candidate via site quantized to 1 µm (`1_000 nm`) with its
+    /// drilling span kind.
+    ViaSite {
+        position_um: [i64; 2],
+        kind: ViaSiteKind,
+    },
+}
+
+fn quantize_point_um(p: Point) -> [i64; 2] {
+    let q = |v: f64| -> i64 {
+        if v.is_finite() {
+            (v * 1000.0).round() as i64
+        } else {
+            0
+        }
+    };
+    [q(p[0]), q(p[1])]
 }
 
 /// Under-IC / thermal-pad keep-clear zone across all copper layers:
@@ -688,6 +788,79 @@ impl RouteSpace {
 
     pub fn layer(&self, layer: CopperLayer) -> Option<&LayerSpace> {
         self.layers.iter().find(|l| l.layer == layer)
+    }
+
+    /// Look up the stable physical [`ResourceKey`] for `(layer, portal_id)` in
+    /// this snapshot, returning `None` if the local portal ID does not exist.
+    pub fn portal_key(&self, layer: CopperLayer, portal_id: u32) -> Option<ResourceKey> {
+        let ls = self.layer(layer)?;
+        let p = ls.portals.get(portal_id as usize)?;
+        Some(ls.portal_resource_key(p))
+    }
+
+    /// Compute the stable physical [`ResourceKey`] for a candidate [`ViaSite`].
+    pub fn via_site_resource_key(site: &ViaSite) -> ResourceKey {
+        ResourceKey::ViaSite {
+            position_um: quantize_point_um(site.position),
+            kind: site.kind,
+        }
+    }
+
+    /// Look up the stable physical [`ResourceKey`] for `via_id` in this
+    /// snapshot, returning `None` if no matching via site exists.
+    pub fn via_site_key(&self, via_id: u32) -> Option<ResourceKey> {
+        self.via_sites
+            .iter()
+            .find(|s| s.id == via_id)
+            .map(Self::via_site_resource_key)
+    }
+
+    /// Remap physical [`ResourceKey`]-keyed congestion history onto this
+    /// snapshot's local `[layer_idx][portal_id]` portal history table.
+    ///
+    /// Unmatched or invalidated keys from earlier snapshots are cleanly dropped
+    /// rather than aliasing unrelated portal indices.
+    pub fn resolve_portal_history(&self, history: &BTreeMap<ResourceKey, f64>) -> Vec<Vec<f64>> {
+        let mut out: Vec<Vec<f64>> = self
+            .layers
+            .iter()
+            .map(|l| vec![0.0; l.portals.len()])
+            .collect();
+        if history.is_empty() {
+            return out;
+        }
+        for (li, ls) in self.layers.iter().enumerate() {
+            for p in &ls.portals {
+                let key = ls.portal_resource_key(p);
+                if let Some(&pen) = history.get(&key)
+                    && pen.is_finite()
+                    && pen > 0.0
+                    && let Some(slot) = out.get_mut(li).and_then(|row| row.get_mut(p.id as usize))
+                {
+                    *slot += pen;
+                }
+            }
+        }
+        out
+    }
+
+    /// Remap physical [`ResourceKey`]-keyed via congestion history onto this
+    /// snapshot's local `via_sites` index vector.
+    pub fn resolve_via_history(&self, history: &BTreeMap<ResourceKey, f64>) -> Vec<f64> {
+        let mut out = vec![0.0; self.via_sites.len()];
+        if history.is_empty() {
+            return out;
+        }
+        for (vi, site) in self.via_sites.iter().enumerate() {
+            let key = Self::via_site_resource_key(site);
+            if let Some(&pen) = history.get(&key)
+                && pen.is_finite()
+                && pen > 0.0
+            {
+                out[vi] += pen;
+            }
+        }
+        out
     }
 
     /// Incrementally patch portal capacities and via-site clearance for tracks
@@ -868,7 +1041,9 @@ impl RouteSpace {
             let portals: Vec<PortalReport> = ls
                 .portals
                 .iter()
-                .filter(|p| !p.is_constraint && in_window_portal(p))
+                .filter(|p| {
+                    !p.is_constraint && !ls.is_same_obstacle_chord(p) && in_window_portal(p)
+                })
                 .map(|p| {
                     let side = |obs_id: u32| {
                         ls.obstacles
@@ -3050,6 +3225,105 @@ mod tests {
             assert!(report.layers[0].portals.is_empty());
             assert!(!report.compact_lines.is_empty());
         }
+    }
+
+    #[test]
+    fn route_space_report_excludes_same_obstacle_self_chords() {
+        let Ok(engine) = crate::Engine::demo() else {
+            return;
+        };
+        let space = RouteSpace::of(engine.project());
+        let report = space.report(None, SpaceEncoding::Full);
+        for layer_rep in &report.layers {
+            for p in &layer_rep.portals {
+                let same_non_edge = p.side_a.obstacle_id == p.side_b.obstacle_id
+                    && !p.side_a.label.eq_ignore_ascii_case("board edge");
+                assert!(
+                    !same_non_edge,
+                    "RouteSpace::report must never emit same-obstacle chord: {} ({:?})",
+                    p.name, p
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resource_key_remaps_portal_history_stably_across_space_rebuilds()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = crate::Engine::demo()?;
+        let mut proj = engine.project().clone();
+        proj.tracks.clear();
+        proj.vias.clear();
+
+        let space_before = RouteSpace::of(&proj);
+        let top_before = space_before
+            .layer(CopperLayer::Top)
+            .ok_or("demo has Top layer")?;
+        // Pick a real non-constraint portal between two distinct static pads
+        // far away from the corner where we will insert a new track.
+        let target_portal = top_before
+            .portals
+            .iter()
+            .find(|p| {
+                !p.is_constraint
+                    && !top_before.is_same_obstacle_chord(p)
+                    && p.clear_width_mm > 0.5
+                    && top_before
+                        .obstacles
+                        .get(p.obs_a as usize)
+                        .is_some_and(|o| !o.is_board_edge)
+                    && top_before
+                        .obstacles
+                        .get(p.obs_b as usize)
+                        .is_some_and(|o| !o.is_board_edge)
+                    && euclid(p.midpoint(), [1.5, 1.5]) > 10.0
+            })
+            .ok_or("expected a free inter-pad portal")?;
+        let target_key = top_before.portal_resource_key(target_portal);
+
+        let mut history: BTreeMap<ResourceKey, f64> = BTreeMap::new();
+        history.insert(target_key.clone(), 12.5);
+
+        // Add an unrelated track in a distant corner to force CDT re-indexing
+        // of local obstacle and portal IDs on rebuild without splitting `target_portal`.
+        proj.tracks.push(crate::model::Track {
+            id: 99_001,
+            net: 1,
+            layer: CopperLayer::Top,
+            start: pt_nm([1.0, 1.0]),
+            end: pt_nm([2.5, 1.0]),
+            width_nm: nm(0.25),
+            arc: None,
+            teardrop: Default::default(),
+            locked: false,
+        });
+        let space_after = RouteSpace::of(&proj);
+        let resolved = space_after.resolve_portal_history(&history);
+        let top_idx = space_after
+            .layers
+            .iter()
+            .position(|l| l.layer == CopperLayer::Top)
+            .ok_or("Top index")?;
+        let top_after = &space_after.layers[top_idx];
+
+        let mut matched_count = 0usize;
+        for (pid, &pen) in resolved[top_idx].iter().enumerate() {
+            if pen > 0.0 {
+                let p = &top_after.portals[pid];
+                assert_eq!(
+                    top_after.portal_resource_key(p),
+                    target_key,
+                    "history must map ONLY to the portal with the same physical ResourceKey"
+                );
+                assert!((pen - 12.5).abs() < 1e-9);
+                matched_count += 1;
+            }
+        }
+        assert_eq!(
+            matched_count, 1,
+            "expected exact 1-to-1 physical ResourceKey match across RouteSpace rebuild"
+        );
+        Ok(())
     }
 
     /// Performance benchmark for A1 target (< 100 ms on a 10,000-via board in

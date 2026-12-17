@@ -4672,49 +4672,254 @@ fn duplicate_pad_track_tap(
     })
 }
 
-/// Find Prim-MST edges between component instances that carry both halves of
-/// `pair` and are not yet joined on both halves in `CopperGraph`.
-pub(crate) fn open_pair_instance_edges(
-    project: &Project,
-    pair: &DiffPair,
-) -> Vec<([WorldPad; 2], [WorldPad; 2])> {
+/// Classification of one coupled endpoint stage of a differential pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DifferentialEndpointKind {
+    /// Both positive and negative polarities terminate on the same component
+    /// instance (e.g., MCU, transceiver, ESD array, multi-pin connector).
+    SameInstance { instance: Id },
+    /// Positive and negative polarities terminate on two distinct matched
+    /// component instances (e.g., discrete series resistors `R_USB_DP`/`R_USB_DM`,
+    /// AC-coupling capacitors, discrete ESD diodes, or paired single-pin pads).
+    MatchedDiscrete {
+        positive_instance: Id,
+        negative_instance: Id,
+    },
+}
+
+/// One coupled `[positive, negative]` channel endpoint stage of a [`DiffPair`].
+#[derive(Clone, Debug)]
+pub struct DifferentialEndpoint {
+    pub kind: DifferentialEndpointKind,
+    pub positive: WorldPad,
+    pub negative: WorldPad,
+    pub center: Point,
+    pub span_mm: f64,
+}
+
+impl DifferentialEndpoint {
+    /// Return `[positive, negative]` pads for coupled router APIs.
+    pub fn pads(&self) -> [WorldPad; 2] {
+        [self.positive.clone(), self.negative.clone()]
+    }
+}
+
+/// Maximum coupled-pair search distance (mm) when pairing two distinct
+/// matched discrete components (same component definition or both 2-pin
+/// passives/devices).
+const DISCRETE_MATCHED_PAIR_MAX_SPAN_MM: f64 = 50.0;
+
+/// Maximum coupled-pair search distance (mm) when pairing arbitrary distinct
+/// single-polarity component instances.
+const DISCRETE_GENERIC_PAIR_MAX_SPAN_MM: f64 = 25.0;
+
+/// Group all physical pads of `pair` into coupled [`DifferentialEndpoint`]
+/// stages, handling both:
+/// 1. Same-instance polarity pairs `(inst, pos_pad, neg_pad)`, and
+/// 2. Distinct-instance matched discrete components (such as discrete series
+///    resistors `R_USB_DP` & `R_USB_DM`, AC-coupling capacitors, or discrete
+///    ESD diodes) within coupled-pair search distance.
+pub fn differential_endpoints(project: &Project, pair: &DiffPair) -> Vec<DifferentialEndpoint> {
     let graph = CopperGraph::of(project);
+    differential_endpoints_from_graph(project, &graph, pair)
+}
+
+fn differential_endpoints_from_graph(
+    project: &Project,
+    graph: &CopperGraph,
+    pair: &DiffPair,
+) -> Vec<DifferentialEndpoint> {
     let mut by_inst: BTreeMap<Id, (Vec<WorldPad>, Vec<WorldPad>)> = BTreeMap::new();
+    let mut pad_count_by_inst: BTreeMap<Id, usize> = BTreeMap::new();
     for pad in graph.pads() {
+        *pad_count_by_inst.entry(pad.instance).or_default() += 1;
         if pad.net == pair.positive {
             by_inst.entry(pad.instance).or_default().0.push(pad.clone());
         } else if pad.net == pair.negative {
             by_inst.entry(pad.instance).or_default().1.push(pad.clone());
         }
     }
-    let mut insts: Vec<(Id, [WorldPad; 2], Point)> = Vec::new();
+
+    let layers = project.stackup.layers();
+    let share_copper_layer =
+        |a: &WorldPad, b: &WorldPad| -> bool { layers.iter().any(|&l| a.on(l) && b.on(l)) };
+
+    let mut endpoints: Vec<DifferentialEndpoint> = Vec::new();
+    let mut solo_pos: BTreeMap<Id, Vec<WorldPad>> = BTreeMap::new();
+    let mut solo_neg: BTreeMap<Id, Vec<WorldPad>> = BTreeMap::new();
+
+    // 1. Same-instance endpoints: component carries both positive and negative pads.
     for (inst, (pos_pads, neg_pads)) in by_inst {
-        if pos_pads.is_empty() || neg_pads.is_empty() {
-            continue;
+        if !pos_pads.is_empty() && !neg_pads.is_empty() {
+            let mut best: Option<(i64, u32, u32, WorldPad, WorldPad, f64)> = None;
+            for pp in &pos_pads {
+                for np in &neg_pads {
+                    let d = euclid(pp.position, np.position);
+                    let d_nm = (d * 1_000_000.0).round() as i64;
+                    let key = (d_nm, pp.pad.0, np.pad.0);
+                    if best.as_ref().is_none_or(|b| key < (b.0, b.1, b.2)) {
+                        best = Some((d_nm, pp.pad.0, np.pad.0, pp.clone(), np.clone(), d));
+                    }
+                }
+            }
+            if let Some((_, _, _, pp, np, span_mm)) = best {
+                let center = midpoint(pp.position, np.position);
+                endpoints.push(DifferentialEndpoint {
+                    kind: DifferentialEndpointKind::SameInstance { instance: inst },
+                    positive: pp,
+                    negative: np,
+                    center,
+                    span_mm,
+                });
+            }
+        } else if !pos_pads.is_empty() {
+            solo_pos.insert(inst, pos_pads);
+        } else if !neg_pads.is_empty() {
+            solo_neg.insert(inst, neg_pads);
         }
-        // Pick the closest `[pos, neg]` pad pair on this instance.
-        let mut best: Option<(f64, WorldPad, WorldPad)> = None;
-        for pp in &pos_pads {
-            for np in &neg_pads {
-                let d = euclid(pp.position, np.position);
-                if best.as_ref().is_none_or(|b| d < b.0) {
-                    best = Some((d, pp.clone(), np.clone()));
+    }
+
+    // 2. Distinct-instance matched discrete endpoints (e.g. `R_USB_DP` + `R_USB_DM`).
+    if !solo_pos.is_empty() && !solo_neg.is_empty() {
+        let explicit_pairs: BTreeSet<(Id, Id)> = pair
+            .endpoints
+            .map(|ends| {
+                let mut set = BTreeSet::new();
+                for k in 0..2 {
+                    set.insert((ends.positive[k].instance, ends.negative[k].instance));
+                }
+                set
+            })
+            .unwrap_or_default();
+
+        struct DiscretePairCandidate {
+            tier: u8,
+            dist_nm: i64,
+            pos_inst: Id,
+            neg_inst: Id,
+            pos_pad_id: u32,
+            neg_pad_id: u32,
+            pos_pad: WorldPad,
+            neg_pad: WorldPad,
+            span_mm: f64,
+        }
+        let mut candidates: Vec<DiscretePairCandidate> = Vec::new();
+        for (&p_inst, p_pads) in &solo_pos {
+            let p_comp = project.instance(p_inst).map(|i| i.component.id);
+            let p_count = pad_count_by_inst.get(&p_inst).copied().unwrap_or(0);
+            for (&n_inst, n_pads) in &solo_neg {
+                let n_comp = project.instance(n_inst).map(|i| i.component.id);
+                let n_count = pad_count_by_inst.get(&n_inst).copied().unwrap_or(0);
+                let is_explicit = explicit_pairs.contains(&(p_inst, n_inst));
+                let same_component = p_comp.is_some() && p_comp == n_comp;
+                let both_two_pin = p_count == 2 && n_count == 2;
+                let same_pad_count = p_count > 0 && p_count == n_count;
+
+                let max_span_mm = if is_explicit {
+                    f64::INFINITY
+                } else if same_component || both_two_pin || same_pad_count {
+                    DISCRETE_MATCHED_PAIR_MAX_SPAN_MM
+                } else {
+                    DISCRETE_GENERIC_PAIR_MAX_SPAN_MM
+                };
+                let tier: u8 = if is_explicit {
+                    0
+                } else if same_component && both_two_pin {
+                    1
+                } else if same_component || both_two_pin {
+                    2
+                } else if same_pad_count {
+                    3
+                } else {
+                    4
+                };
+
+                let mut best_pad_pair: Option<(i64, u32, u32, WorldPad, WorldPad, f64)> = None;
+                for pp in p_pads {
+                    for np in n_pads {
+                        if !share_copper_layer(pp, np) {
+                            continue;
+                        }
+                        let d = euclid(pp.position, np.position);
+                        if d > max_span_mm {
+                            continue;
+                        }
+                        let d_nm = (d * 1_000_000.0).round() as i64;
+                        let key = (d_nm, pp.pad.0, np.pad.0);
+                        if best_pad_pair.as_ref().is_none_or(|b| key < (b.0, b.1, b.2)) {
+                            best_pad_pair =
+                                Some((d_nm, pp.pad.0, np.pad.0, pp.clone(), np.clone(), d));
+                        }
+                    }
+                }
+                if let Some((dist_nm, pos_pad_id, neg_pad_id, pos_pad, neg_pad, span_mm)) =
+                    best_pad_pair
+                {
+                    candidates.push(DiscretePairCandidate {
+                        tier,
+                        dist_nm,
+                        pos_inst: p_inst,
+                        neg_inst: n_inst,
+                        pos_pad_id,
+                        neg_pad_id,
+                        pos_pad,
+                        neg_pad,
+                        span_mm,
+                    });
                 }
             }
         }
-        if let Some((_, pp, np)) = best {
-            let center = [
-                0.5 * (pp.position[0] + np.position[0]),
-                0.5 * (pp.position[1] + np.position[1]),
-            ];
-            insts.push((inst, [pp, np], center));
+
+        candidates.sort_by_key(|c| {
+            (
+                c.tier,
+                c.dist_nm,
+                c.pos_inst,
+                c.neg_inst,
+                c.pos_pad_id,
+                c.neg_pad_id,
+            )
+        });
+
+        let mut used_pos: BTreeSet<Id> = BTreeSet::new();
+        let mut used_neg: BTreeSet<Id> = BTreeSet::new();
+        for cand in candidates {
+            if used_pos.contains(&cand.pos_inst) || used_neg.contains(&cand.neg_inst) {
+                continue;
+            }
+            used_pos.insert(cand.pos_inst);
+            used_neg.insert(cand.neg_inst);
+            let center = midpoint(cand.pos_pad.position, cand.neg_pad.position);
+            endpoints.push(DifferentialEndpoint {
+                kind: DifferentialEndpointKind::MatchedDiscrete {
+                    positive_instance: cand.pos_inst,
+                    negative_instance: cand.neg_inst,
+                },
+                positive: cand.pos_pad,
+                negative: cand.neg_pad,
+                center,
+                span_mm: cand.span_mm,
+            });
         }
     }
-    if insts.len() < 2 {
+
+    endpoints
+}
+
+/// Find Prim-MST channel edges between coupled [`DifferentialEndpoint`] stages
+/// (both same-instance and matched discrete-component endpoints) that are not
+/// yet joined on both halves in `CopperGraph`.
+pub(crate) fn open_pair_channel_edges(
+    project: &Project,
+    pair: &DiffPair,
+) -> Vec<(DifferentialEndpoint, DifferentialEndpoint)> {
+    let graph = CopperGraph::of(project);
+    let endpoints = differential_endpoints_from_graph(project, &graph, pair);
+    if endpoints.len() < 2 {
         return Vec::new();
     }
 
-    // Check which instances are already connected on BOTH halves in CopperGraph.
+    // Check which endpoints are already connected on BOTH halves in CopperGraph.
     let islands = graph.islands();
     let island_of_pad = |pad: &WorldPad| -> Option<usize> {
         let idx = graph
@@ -4724,7 +4929,7 @@ pub(crate) fn open_pair_instance_edges(
         islands.iter().position(|isl| isl.pads.contains(&idx))
     };
 
-    let n = insts.len();
+    let n = endpoints.len();
     let mut in_tree = vec![false; n];
     in_tree[0] = true;
     let mut edges = Vec::new();
@@ -4738,7 +4943,7 @@ pub(crate) fn open_pair_instance_edges(
                 if in_tree[j] {
                     continue;
                 }
-                let d = euclid(insts[i].2, insts[j].2);
+                let d = euclid(endpoints[i].center, endpoints[j].center);
                 if best_edge.is_none_or(|b| d < b.0) {
                     best_edge = Some((d, i, j));
                 }
@@ -4746,14 +4951,27 @@ pub(crate) fn open_pair_instance_edges(
         }
         let Some((_, i, j)) = best_edge else { break };
         in_tree[j] = true;
-        let already_joined = island_of_pad(&insts[i].1[0]) == island_of_pad(&insts[j].1[0])
-            && island_of_pad(&insts[i].1[1]) == island_of_pad(&insts[j].1[1])
-            && island_of_pad(&insts[i].1[0]).is_some();
+        let already_joined = island_of_pad(&endpoints[i].positive)
+            == island_of_pad(&endpoints[j].positive)
+            && island_of_pad(&endpoints[i].negative) == island_of_pad(&endpoints[j].negative)
+            && island_of_pad(&endpoints[i].positive).is_some();
         if !already_joined {
-            edges.push((insts[i].1.clone(), insts[j].1.clone()));
+            edges.push((endpoints[i].clone(), endpoints[j].clone()));
         }
     }
     edges
+}
+
+/// Find Prim-MST pad-pair edges between coupled channel endpoints of `pair`
+/// that are not yet joined on both halves in `CopperGraph`.
+pub(crate) fn open_pair_instance_edges(
+    project: &Project,
+    pair: &DiffPair,
+) -> Vec<([WorldPad; 2], [WorldPad; 2])> {
+    open_pair_channel_edges(project, pair)
+        .into_iter()
+        .map(|(a, b)| (a.pads(), b.pads()))
+        .collect()
 }
 
 /// Route one coupled differential-pair link `[start_p, start_n] -> [end_p, end_n]`

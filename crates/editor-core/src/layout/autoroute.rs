@@ -28,11 +28,13 @@ pub mod wavefront;
 pub use blueprint::BlockBlueprintAdherence;
 pub use board::{
     AutorouteHooks, AutoroutePlan, AutorouteProgress, AutorouteReport, AutorouteStage,
-    StageGradeSummary, plan_autoroute, plan_autoroute_with_hooks,
-    plan_autoroute_with_strategy_and_hooks,
+    RIGHT_ANGLE_DOT_TOL, RightAngleBend, StageGradeSummary, count_right_angle_bends,
+    count_right_angle_bends_on_net, find_right_angle_bends, plan_autoroute,
+    plan_autoroute_with_hooks, plan_autoroute_with_strategy_and_hooks,
 };
 pub use connect::{
-    ConnectReport, RouteConnectRequest, diff_route_edits, plan_route_connect, route_connect,
+    ConnectReport, DifferentialEndpoint, DifferentialEndpointKind, RouteConnectRequest,
+    diff_route_edits, differential_endpoints, plan_route_connect, route_connect,
 };
 pub use diagnostics::{
     BottleneckPart, CorridorTelemetry, LayerSaturation, PortalOverflow, RepairOption,
@@ -56,7 +58,7 @@ pub use prior::{
 };
 pub use profile::RoutingProfile;
 pub use repair::{
-    BoardRepairSummary, BottleneckPortalCore, UnsatCore, WindowRepairOutcome,
+    BoardRepairSummary, BottleneckPortalCore, ProofScope, UnsatCore, WindowRepairOutcome,
     repair_unresolved_windows, solve_local_window,
 };
 pub use report::{
@@ -74,6 +76,9 @@ pub use wavefront::{
     WavefrontHotspot, WavefrontNet, WavefrontPortal, WavefrontProblem, build_wavefront_problem,
     compute_wavefront_congestion, compute_wavefront_congestion_with_backend,
 };
+
+#[cfg(test)]
+mod pregate_tests;
 
 #[cfg(test)]
 mod tests {

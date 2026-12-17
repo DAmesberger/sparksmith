@@ -25,9 +25,11 @@ use super::sample::{SamplePlacementsRequest, sample_placements};
 use crate::diagnostics::{Error, Result};
 use crate::ids::Id;
 use crate::layout::autoroute::board::{AutorouteHooks, AutorouteReport};
+use crate::layout::autoroute::connect::diff_route_edits;
 use crate::layout::autoroute::diagnostics::diagnose_board;
 use crate::layout::autoroute::global::AutorouteBrief;
 use crate::layout::autoroute::profile::RoutingProfile;
+use crate::layout::autoroute::report::route_report;
 use crate::layout::autoroute::strategy::{RoutingStrategy, plan_autoroute_with_strategy_and_hooks};
 use crate::layout::autoroute::synth::{
     CraftsmanshipMetrics, apply_plan_to_clone, evaluate_craftsmanship,
@@ -129,6 +131,104 @@ impl BoardScore {
     }
 }
 
+/// Verify that every `locked == true` placement in `before` is preserved
+/// bit-identically in `after`:
+/// - `0 nm` XY position drift (exact integer `PointNm` equality),
+/// - `0 mdeg` rotation drift (exact integer `Angle` equality),
+/// - identical board `layer`, and
+/// - `locked == true` still set.
+///
+/// Returns `Ok(())` when every locked placement is unchanged, or
+/// `Err(Error::Conflict(...))` detailing the first violated locked placement.
+pub fn assert_locked_poses_unchanged(before: &Project, after: &Project) -> Result<()> {
+    let after_by_inst: BTreeMap<Id, &crate::model::Placement> =
+        after.placements.iter().map(|p| (p.instance, p)).collect();
+    for before_p in &before.placements {
+        if !before_p.locked {
+            continue;
+        }
+        let desig = before.instance(before_p.instance).map_or_else(
+            || format!("instance {}", before_p.instance),
+            |i| i.designator.clone(),
+        );
+        let Some(after_p) = after_by_inst.get(&before_p.instance) else {
+            return Err(Error::Conflict(format!(
+                "locked_immutability: locked placement {desig} was removed"
+            )));
+        };
+        if !after_p.locked {
+            return Err(Error::Conflict(format!(
+                "locked_immutability: locked placement {desig} was unlocked"
+            )));
+        }
+        if after_p.position != before_p.position {
+            let dx_nm = after_p
+                .position
+                .x_nm
+                .get()
+                .saturating_sub(before_p.position.x_nm.get());
+            let dy_nm = after_p
+                .position
+                .y_nm
+                .get()
+                .saturating_sub(before_p.position.y_nm.get());
+            return Err(Error::Conflict(format!(
+                "locked_immutability: locked placement {desig} drifted by ({dx_nm} nm, {dy_nm} nm)"
+            )));
+        }
+        if after_p.rotation_mdeg != before_p.rotation_mdeg {
+            let d_mdeg = after_p
+                .rotation_mdeg
+                .millidegrees()
+                .saturating_sub(before_p.rotation_mdeg.millidegrees());
+            return Err(Error::Conflict(format!(
+                "locked_immutability: locked placement {desig} rotated by {d_mdeg} mdeg"
+            )));
+        }
+        if after_p.layer != before_p.layer {
+            let layer_name = |l: crate::model::Layer| match l {
+                crate::model::Layer::Top => "top",
+                crate::model::Layer::Bottom => "bottom",
+            };
+            return Err(Error::Conflict(format!(
+                "locked_immutability: locked placement {desig} changed layer from {} to {}",
+                layer_name(before_p.layer),
+                layer_name(after_p.layer)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resynchronize `report` telemetry directly from the committed `project` state
+/// (relative to `base`), ensuring lengths, track/via counts, open connections,
+/// and `clean_pass` reflect post-tuning and pour-refill edits accurately.
+pub fn resync_autoroute_report(
+    project: &Project,
+    base: &Project,
+    report: &mut AutorouteReport,
+    extra_findings: &[String],
+) {
+    let fresh = route_report(project, &BTreeMap::new(), &BTreeSet::new());
+    let edits = diff_route_edits(base, project);
+    report.nets_total = fresh.nets_total;
+    report.nets_routed = fresh.nets_routed;
+    report.nets_open = fresh.nets_open;
+    report.open_connections = fresh.open_connections;
+    report.total_tracks = fresh.total_tracks;
+    report.total_vias = fresh.total_vias;
+    report.total_length_mm = fresh.total_length_mm;
+    report.tracks_added = edits.add.len();
+    report.vias_added = edits.vias.len();
+    report.nets = fresh.nets;
+    for finding in extra_findings {
+        if !report.findings_new.contains(finding) {
+            report.findings_new.push(finding.clone());
+        }
+    }
+    report.clean_pass = report.open_connections == 0 && report.findings_new.is_empty();
+}
+
 /// Execute the full deterministic offline neurosymbolic routing closed loop on
 /// a cloned candidate without mutating `project`.
 pub fn run_neurosymbolic_route_loop(
@@ -169,9 +269,20 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
         let _ = unroute::apply(&mut base, &req);
     }
 
+    let active_strategy = if profile.experimental_neural_prior {
+        strategy
+    } else {
+        None
+    };
+
     // Step 1: Initial Layer 1 + Layer 2 autoroute on the starting placement.
-    let initial_plan =
-        plan_autoroute_with_strategy_and_hooks(&base, &options.brief, profile, strategy, hooks)?;
+    let initial_plan = plan_autoroute_with_strategy_and_hooks(
+        &base,
+        &options.brief,
+        profile,
+        active_strategy,
+        hooks,
+    )?;
     let initial_report = initial_plan.report.clone();
     let mut best_project = apply_plan_to_clone(&base, &initial_plan);
     let mut best_report = initial_plan.report;
@@ -227,13 +338,16 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
             if apply_pin_swap(&mut cand, &req).is_err() {
                 continue;
             }
+            if assert_locked_poses_unchanged(project, &cand).is_err() {
+                continue;
+            }
             let mut reroute_brief = options.brief.clone();
             reroute_brief.rip_up_existing = false;
             let Ok(plan) = plan_autoroute_with_strategy_and_hooks(
                 &cand,
                 &reroute_brief,
                 profile,
-                strategy,
+                active_strategy,
                 hooks,
             ) else {
                 if hooks.is_cancelled() {
@@ -274,13 +388,11 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
             let Ok(outcome) = apply_proposal_ops(&mut cand, &prop.operations) else {
                 continue;
             };
-            let mut moved_part = false;
-            for cmd in outcome.layout_commands {
-                if layout::apply(&mut cand, cmd).is_err() {
-                    moved_part = false;
-                    break;
-                }
-                moved_part = true;
+            // `apply_proposal_ops` already applied all `outcome.layout_commands`
+            // atomically onto `cand` — do NOT replay them a second time.
+            let moved_part = !outcome.layout_commands.is_empty();
+            if assert_locked_poses_unchanged(project, &cand).is_err() {
+                continue;
             }
             // Selectively unroute affected nets (or full rip-up if a part moved
             // or corridor geometry changed significantly).
@@ -293,7 +405,9 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
                     nets: affected_nets.into_iter().collect(),
                     ..Default::default()
                 };
-                let _ = unroute::apply(&mut cand, &un_req);
+                if unroute::apply(&mut cand, &un_req).is_err() {
+                    continue;
+                }
                 reroute_brief.rip_up_existing = false;
             }
 
@@ -301,7 +415,7 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
                 &cand,
                 &reroute_brief,
                 profile,
-                strategy,
+                active_strategy,
                 hooks,
             ) else {
                 if hooks.is_cancelled() {
@@ -343,7 +457,7 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
                 num_steps: 12,
                 seed: 0,
             };
-            if let Ok(sampled) = sample_placements(&base, &req, strategy) {
+            if let Ok(sampled) = sample_placements(&base, &req, active_strategy) {
                 for opt in sampled.options.iter().take(2) {
                     if round_best.as_ref().is_some_and(|(bs, ..)| bs.clean == 1) {
                         break;
@@ -359,7 +473,7 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
                             break;
                         }
                     }
-                    if !applied_ok {
+                    if !applied_ok || assert_locked_poses_unchanged(project, &cand).is_err() {
                         continue;
                     }
                     let mut reroute_brief = options.brief.clone();
@@ -368,7 +482,7 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
                         &cand,
                         &reroute_brief,
                         profile,
-                        strategy,
+                        active_strategy,
                         hooks,
                     ) else {
                         if hooks.is_cancelled() {
@@ -455,8 +569,16 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
             let mut tuned_proj = best_project.clone();
             if apply_routes(&mut tuned_proj, tune_plan.edits).is_ok() {
                 refill_stale_pours(&mut tuned_proj);
-                let new_craft = evaluate_craftsmanship(&tuned_proj, &best_report);
+                let mut resynced_report = best_report.clone();
+                resync_autoroute_report(
+                    &tuned_proj,
+                    &base,
+                    &mut resynced_report,
+                    &tune_plan.report.findings_new,
+                );
+                let new_craft = evaluate_craftsmanship(&tuned_proj, &resynced_report);
                 best_project = tuned_proj;
+                best_report = resynced_report;
                 best_craft = new_craft;
                 tuned_pairs = tune_plan
                     .report
@@ -467,6 +589,8 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
             }
         }
     }
+
+    assert_locked_poses_unchanged(project, &best_project)?;
 
     let report = NeuroLoopReport {
         initial_report,
@@ -544,5 +668,143 @@ fn refill_stale_pours(project: &mut Project) {
                 fill.computed = Some(fc.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+    use crate::model::{CopperLayer, Layer, Track};
+    use crate::units::{Angle, Nm, PointNm};
+
+    #[test]
+    fn assert_locked_poses_unchanged_enforces_zero_nm_and_zero_mdeg_drift()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let mut before = engine.project().clone();
+        let locked_idx = 0usize;
+        before.placements[locked_idx].locked = true;
+        let locked_inst = before.placements[locked_idx].instance;
+
+        // Identical poses pass.
+        assert!(assert_locked_poses_unchanged(&before, &before).is_ok());
+
+        // 1 nm XY drift fails.
+        let mut drift_xy = before.clone();
+        drift_xy.placements[locked_idx].position.x_nm =
+            Nm::new(drift_xy.placements[locked_idx].position.x_nm.get() + 1)?;
+        assert!(assert_locked_poses_unchanged(&before, &drift_xy).is_err());
+
+        // 1 mdeg rotation drift fails.
+        let mut drift_rot = before.clone();
+        drift_rot.placements[locked_idx].rotation_mdeg = Angle::normalized(
+            i64::from(
+                drift_rot.placements[locked_idx]
+                    .rotation_mdeg
+                    .millidegrees(),
+            ) + 1,
+        );
+        assert!(assert_locked_poses_unchanged(&before, &drift_rot).is_err());
+
+        // Board-side flip fails.
+        let mut drift_layer = before.clone();
+        drift_layer.placements[locked_idx].layer = match before.placements[locked_idx].layer {
+            Layer::Top => Layer::Bottom,
+            Layer::Bottom => Layer::Top,
+        };
+        assert!(assert_locked_poses_unchanged(&before, &drift_layer).is_err());
+
+        // Silent unlock fails.
+        let mut unlocked = before.clone();
+        unlocked.placements[locked_idx].locked = false;
+        assert!(assert_locked_poses_unchanged(&before, &unlocked).is_err());
+
+        // Moving a DIFFERENT unlocked part passes.
+        if let Some(other) = before
+            .placements
+            .iter()
+            .position(|p| p.instance != locked_inst)
+        {
+            let mut moved_unlocked = before.clone();
+            moved_unlocked.placements[other].locked = false;
+            moved_unlocked.placements[other].position.x_nm =
+                Nm::new(moved_unlocked.placements[other].position.x_nm.get() + 1_000_000)?;
+            assert!(assert_locked_poses_unchanged(&before, &moved_unlocked).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resync_autoroute_report_tracks_post_tuning_copper_state()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let mut base = engine.project().clone();
+        base.tracks.clear();
+        base.vias.clear();
+
+        let opts = NeuroLoopOptions {
+            max_repair_rounds: 1,
+            optimize_placement: false,
+            run_tune_pairs: false,
+            brief: AutorouteBrief::default(),
+        };
+        let profile = RoutingProfile::default();
+        let (mut routed, mut loop_rep) =
+            run_neurosymbolic_route_loop(&base, &profile, None, &opts)?;
+        let len_before = loop_rep.final_report.total_length_mm;
+        let tracks_before = loop_rep.final_report.total_tracks;
+
+        // Simulate post-tuning adding a 5 mm meander segment on an existing routed net.
+        let target_net = routed
+            .tracks
+            .first()
+            .map(|t| t.net)
+            .ok_or("expected routed track")?;
+        routed.tracks.push(Track {
+            id: 777_001,
+            net: target_net,
+            layer: CopperLayer::Top,
+            start: PointNm::from_mm_f64_rounded([2.0, 2.0])?,
+            end: PointNm::from_mm_f64_rounded([7.0, 2.0])?,
+            width_nm: Nm::from_mm_f64_rounded(0.25)?,
+            arc: None,
+            teardrop: Default::default(),
+            locked: false,
+        });
+
+        resync_autoroute_report(&routed, &base, &mut loop_rep.final_report, &[]);
+        assert_eq!(loop_rep.final_report.total_tracks, tracks_before + 1);
+        assert!(
+            (loop_rep.final_report.total_length_mm - (len_before + 5.0)).abs() < 0.05,
+            "resynced length {} should reflect added 5 mm track (was {})",
+            loop_rep.final_report.total_length_mm,
+            len_before
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn route_loop_preserves_locked_placements_at_zero_nm()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let mut base = engine.project().clone();
+        base.tracks.clear();
+        base.vias.clear();
+        base.placements[0].locked = true;
+
+        // Full neurosymbolic route loop with placement optimization enabled
+        // must preserve every locked placement at 0 nm / 0 mdeg / same layer.
+        let opts = NeuroLoopOptions {
+            max_repair_rounds: 1,
+            optimize_placement: true,
+            run_tune_pairs: true,
+            brief: AutorouteBrief::default(),
+        };
+        let profile = RoutingProfile::default();
+        let (routed, rep) = run_neurosymbolic_route_loop(&base, &profile, None, &opts)?;
+        assert_locked_poses_unchanged(&base, &routed)?;
+        assert_eq!(rep.final_report.open_connections, 0);
+        Ok(())
     }
 }
