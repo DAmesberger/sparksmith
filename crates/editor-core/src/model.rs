@@ -50,9 +50,9 @@ pub use sheet::{
 pub use stackup::{
     BarrelPlating, BendLine, COPPER_NM_RANGE, COPPER_UM_RANGE, CopperFoil, CopperLayer, DF_RANGE,
     DIELECTRIC_MM_RANGE, DIELECTRIC_NM_RANGE, DK_RANGE, Dielectric, DielectricKind,
-    DielectricSheet, GlassDk, GlassStep, GlassStyle, MASK_NM_RANGE, MASK_UM_RANGE,
-    MAX_COPPER_LAYERS, MIN_COPPER_LAYERS, OUNCE_UM, PickedStackup, PresetDielectric, Stackup,
-    StackupPresets, StackupZone, StackupZoneId, Unsaved, sheets_dk, weighted_dk,
+    DielectricSheet, GlassDk, GlassStep, GlassStyle, LayerRole, MASK_NM_RANGE, MASK_UM_RANGE,
+    MAX_COPPER_LAYERS, MIN_COPPER_LAYERS, OUNCE_UM, PickedStackup, PresetDielectric, SignalPolicy,
+    Stackup, StackupPresets, StackupZone, StackupZoneId, Unsaved, sheets_dk, weighted_dk,
 };
 pub use variants::{AssemblyVariant, AssemblyVariants, Population, VariantOverride};
 pub use via::{Via, ViaBackdrill, ViaFill, ViaSpan, ViaTenting};

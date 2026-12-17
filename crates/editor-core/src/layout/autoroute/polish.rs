@@ -17,6 +17,8 @@ use super::connect::{
     LocalDrcAnchor, adds_drc_defect, drc_defect_counts, fill_covers_point, net_constraints,
     plane_layers_for,
 };
+use super::journal::{CopperJournal, IncrementalCopperState};
+use super::sketch::{bisector_shove_shortfall_nm, bundle_chamfer_leg_nm};
 use crate::geometry::{Point, distance, segments_cross};
 use crate::ids::Id;
 use crate::layout::connectivity::CopperGraph;
@@ -93,6 +95,8 @@ pub struct PolishReport {
     pub foldbacks_collapsed: usize,
     pub pad_exits_aligned: usize,
     pub segments_centered: usize,
+    #[serde(default)]
+    pub right_angles_chamfered: usize,
     pub length_saved_mm: f64,
 }
 
@@ -378,6 +382,20 @@ pub fn gloss_board_cancellable(
             &pair_list,
             open_before,
             &mut anchor,
+            &baseline_drc,
+            cancel,
+        );
+    }
+
+    // 9. Track 1 closed-form concentric parallel bundle 45° chamfering
+    //    (b_k = a + k·(2 - √2)·p) and residual 90°-bend elimination, driven by
+    //    incremental CopperJournal + SpatialDirtyBoxDrc with final exact DRC
+    //    certification.
+    if !is_cancelled() {
+        report.right_angles_chamfered += chamfer_right_angle_bends_with_bundles(
+            project,
+            &target_nets,
+            open_before,
             &baseline_drc,
             cancel,
         );
@@ -1346,15 +1364,18 @@ fn try_commit_chain(
     if edits.add.is_empty() {
         return false;
     }
-    let mut trial = project.clone();
-    if apply_routes(&mut trial, edits).is_err() {
+    let mut journal = CopperJournal::new();
+    let mark = journal.mark(project);
+    if journal.apply_route_edits(project, edits).is_err() {
+        journal.rollback(project, mark);
         return false;
     }
-    if candidate_valid(&trial, open_before, anchor, baseline_drc) {
-        *project = trial;
+    if candidate_valid(project, open_before, anchor, baseline_drc) {
+        journal.commit();
         anchor.sync_copper(project);
         true
     } else {
+        journal.rollback(project, mark);
         false
     }
 }
@@ -3206,6 +3227,434 @@ fn polish_drc_keys_with(project: &Project, graph: &CopperGraph) -> BTreeMap<Stri
 
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
+}
+
+// ---------------------------------------------------------------------------
+// Sub-pass 9: Closed-Form Concentric Bundle 45° Chamfers & 90°-Bend Closure
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Corner90Candidate {
+    net: Id,
+    layer: CopperLayer,
+    width_mm: f64,
+    width_nm: i64,
+    track_a: Id,
+    track_b: Id,
+    prev_nm: (i64, i64),
+    corner_nm: (i64, i64),
+    next_nm: (i64, i64),
+    len_a_nm: i64,
+    len_b_nm: i64,
+    /// Quantized unit incoming/outgoing axis pair identifying parallel corner orientation.
+    dir_sig: (i8, i8, i8, i8),
+    /// Inward bisector direction sign `(bx, by)` pointing from corner toward the inside of the bend.
+    bisector_in: (i8, i8),
+}
+
+fn axis_sign_i8(d: i64) -> i8 {
+    if d > 0 {
+        1
+    } else if d < 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn dist_i64_nm(a: (i64, i64), b: (i64, i64)) -> i64 {
+    let dx = b.0 as i128 - a.0 as i128;
+    let dy = b.1 as i128 - a.1 as i128;
+    super::sketch::isqrt_i128(dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)))
+}
+
+fn step_pt_nm(from: (i64, i64), to: (i64, i64), dist_nm: i64) -> [f64; 2] {
+    let total = dist_i64_nm(from, to) as i128;
+    if total <= 0 {
+        return [from.0 as f64 / 1_000_000.0, from.1 as f64 / 1_000_000.0];
+    }
+    let dx = to.0 as i128 - from.0 as i128;
+    let dy = to.1 as i128 - from.1 as i128;
+    let nx = from.0 as i128 + (dx.saturating_mul(dist_nm as i128)) / total;
+    let ny = from.1 as i128 + (dy.saturating_mul(dist_nm as i128)) / total;
+    [nx as f64 / 1_000_000.0, ny as f64 / 1_000_000.0]
+}
+
+fn collect_degree2_right_angle_corners(
+    project: &Project,
+    target_set: &BTreeSet<Id>,
+) -> Vec<Corner90Candidate> {
+    // Collect pad and via anchor points (nm) to avoid chamfering directly across
+    // a pad center or via barrel.
+    let mut anchors: BTreeMap<CopperLayer, Vec<(i64, i64)>> = BTreeMap::new();
+    for pad in layout::pads(project) {
+        let p = (
+            (pad.position[0] * 1_000_000.0).round() as i64,
+            (pad.position[1] * 1_000_000.0).round() as i64,
+        );
+        for l in project.stackup.layers() {
+            if pad.on(l) {
+                anchors.entry(l).or_default().push(p);
+            }
+        }
+    }
+    for v in project.vias.iter() {
+        let p = (v.position.x_nm.get(), v.position.y_nm.get());
+        for l in project.stackup.layers() {
+            anchors.entry(l).or_default().push(p);
+        }
+    }
+
+    // Group unlocked target-net tracks by exact integer nm endpoints per (net, layer).
+    let mut incidence: BTreeMap<(Id, CopperLayer, i64, i64), Vec<usize>> = BTreeMap::new();
+    for (idx, t) in project.tracks.iter().enumerate() {
+        let s = (t.start.x_nm.get(), t.start.y_nm.get());
+        let e = (t.end.x_nm.get(), t.end.y_nm.get());
+        incidence
+            .entry((t.net, t.layer, s.0, s.1))
+            .or_default()
+            .push(idx);
+        incidence
+            .entry((t.net, t.layer, e.0, e.1))
+            .or_default()
+            .push(idx);
+    }
+
+    let mut out = Vec::new();
+    for ((net, layer, vx, vy), idxs) in incidence {
+        if !target_set.contains(&net) || idxs.len() != 2 {
+            continue;
+        }
+        let ta = &project.tracks[idxs[0]];
+        let tb = &project.tracks[idxs[1]];
+        if ta.locked || tb.locked || ta.id == tb.id {
+            continue;
+        }
+        if (ta.width_nm.get() - tb.width_nm.get()).abs() > 1_000 {
+            continue;
+        }
+        let vtx = (vx, vy);
+        let near_anchor = anchors
+            .get(&layer)
+            .is_some_and(|pts| pts.iter().any(|&a| dist_i64_nm(a, vtx) < 50_000));
+        if near_anchor {
+            continue;
+        }
+
+        let other_a = if (ta.start.x_nm.get(), ta.start.y_nm.get()) == vtx {
+            (ta.end.x_nm.get(), ta.end.y_nm.get())
+        } else {
+            (ta.start.x_nm.get(), ta.start.y_nm.get())
+        };
+        let other_b = if (tb.start.x_nm.get(), tb.start.y_nm.get()) == vtx {
+            (tb.end.x_nm.get(), tb.end.y_nm.get())
+        } else {
+            (tb.start.x_nm.get(), tb.start.y_nm.get())
+        };
+
+        let len_a = dist_i64_nm(other_a, vtx);
+        let len_b = dist_i64_nm(vtx, other_b);
+        if len_a < 80_000 || len_b < 80_000 {
+            continue;
+        }
+
+        // Exact integer orthogonality test: |dot(u, v)| <= 0.02 * |u| * |v|.
+        let ux = other_a.0 as i128 - vtx.0 as i128;
+        let uy = other_a.1 as i128 - vtx.1 as i128;
+        let vx_d = other_b.0 as i128 - vtx.0 as i128;
+        let vy_d = other_b.1 as i128 - vtx.1 as i128;
+        let dot = ux
+            .saturating_mul(vx_d)
+            .saturating_add(uy.saturating_mul(vy_d))
+            .abs();
+        let prod = (len_a as i128).saturating_mul(len_b as i128);
+        if dot.saturating_mul(50) > prod {
+            continue;
+        }
+
+        // Canonicalize incoming/outgoing leg order so parallel corners share `dir_sig`.
+        let sa = (
+            axis_sign_i8(other_a.0 - vtx.0),
+            axis_sign_i8(other_a.1 - vtx.1),
+        );
+        let sb = (
+            axis_sign_i8(other_b.0 - vtx.0),
+            axis_sign_i8(other_b.1 - vtx.1),
+        );
+        let (prev_nm, next_nm, track_a, track_b, len_a_nm, len_b_nm, d1, d2) = if sa <= sb {
+            (other_a, other_b, ta.id, tb.id, len_a, len_b, sa, sb)
+        } else {
+            (other_b, other_a, tb.id, ta.id, len_b, len_a, sb, sa)
+        };
+        let bisector_in = (
+            axis_sign_i8((d1.0 + d2.0) as i64),
+            axis_sign_i8((d1.1 + d2.1) as i64),
+        );
+        out.push(Corner90Candidate {
+            net,
+            layer,
+            width_mm: ta.width_mm(),
+            width_nm: ta.width_nm.get(),
+            track_a,
+            track_b,
+            prev_nm,
+            corner_nm: vtx,
+            next_nm,
+            len_a_nm,
+            len_b_nm,
+            dir_sig: (d1.0, d1.1, d2.0, d2.1),
+            bisector_in,
+        });
+    }
+    out
+}
+
+fn build_corner_chamfer_edits(
+    c: &Corner90Candidate,
+    leg_nm: i64,
+    edits: &mut RouteEditSet,
+) -> bool {
+    let min_keep = 30_000i64;
+    if leg_nm < 40_000
+        || leg_nm.saturating_add(min_keep) >= c.len_a_nm
+        || leg_nm.saturating_add(min_keep) >= c.len_b_nm
+    {
+        return false;
+    }
+    let pa = step_pt_nm(c.corner_nm, c.prev_nm, leg_nm);
+    let pb = step_pt_nm(c.corner_nm, c.next_nm, leg_nm);
+    let prev_mm = [
+        c.prev_nm.0 as f64 / 1_000_000.0,
+        c.prev_nm.1 as f64 / 1_000_000.0,
+    ];
+    let next_mm = [
+        c.next_nm.0 as f64 / 1_000_000.0,
+        c.next_nm.1 as f64 / 1_000_000.0,
+    ];
+    if distance(prev_mm, pa) < MIN_SEGMENT_MM
+        || distance(pa, pb) < MIN_SEGMENT_MM
+        || distance(pb, next_mm) < MIN_SEGMENT_MM
+    {
+        return false;
+    }
+    edits.remove.push(c.track_a);
+    edits.remove.push(c.track_b);
+    edits.add.push(RouteRequest {
+        net: c.net,
+        start: prev_mm,
+        end: pa,
+        width: c.width_mm,
+        layer: c.layer,
+    });
+    edits.add.push(RouteRequest {
+        net: c.net,
+        start: pa,
+        end: pb,
+        width: c.width_mm,
+        layer: c.layer,
+    });
+    edits.add.push(RouteRequest {
+        net: c.net,
+        start: pb,
+        end: next_mm,
+        width: c.width_mm,
+        layer: c.layer,
+    });
+    true
+}
+
+/// Eliminate residual 90° bends using closed-form concentric parallel bundle
+/// chamfers (`b_k = a + k·(2 - √2)·p`) and graduated isolated 45° chamfers,
+/// gated by incremental [`IncrementalCopperState`] (`CopperJournal` +
+/// `SpatialDirtyBoxDrc`) and one final exact DRC certification pass.
+fn chamfer_right_angle_bends_with_bundles(
+    project: &mut Project,
+    target_nets: &[Id],
+    open_before: usize,
+    baseline_drc: &BTreeMap<String, String>,
+    cancel: Option<&AtomicBool>,
+) -> usize {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if target_nets.is_empty() || is_cancelled() {
+        return 0;
+    }
+    let target_set: BTreeSet<Id> = target_nets.iter().copied().collect();
+    let candidates = collect_degree2_right_angle_corners(project, &target_set);
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    let mut state = IncrementalCopperState::build(project);
+    let pass_mark = state.mark(project);
+    let mut chamfered = 0usize;
+    let mut used_tracks: BTreeSet<Id> = BTreeSet::new();
+
+    // 1. Group concentric parallel corners by (layer, dir_sig) and cluster corners
+    //    aligned along the 45° bend bisector into parallel bundles.
+    type CornerGroupKey = (CopperLayer, (i8, i8, i8, i8));
+    let mut groups: BTreeMap<CornerGroupKey, Vec<usize>> = BTreeMap::new();
+    for (i, c) in candidates.iter().enumerate() {
+        groups.entry((c.layer, c.dir_sig)).or_default().push(i);
+    }
+
+    let mut handled: BTreeSet<usize> = BTreeSet::new();
+    let default_clr_nm =
+        (BoardRules::of(project).clearance(CopperObject::Track, None, CopperObject::Track, None)
+            * 1_000_000.0)
+            .round() as i64;
+
+    for (_key, indices) in groups {
+        if is_cancelled() {
+            break;
+        }
+        if indices.len() < 2 {
+            continue;
+        }
+        // Sort innermost-first along `bisector_in` projection (largest projection
+        // onto `bisector_in` is the innermost track of the concentric turn).
+        let mut sorted = indices.clone();
+        sorted.sort_by(|&ia, &ib| {
+            let ca = &candidates[ia];
+            let cb = &candidates[ib];
+            let proj_a = (ca.corner_nm.0 as i128) * (ca.bisector_in.0 as i128)
+                + (ca.corner_nm.1 as i128) * (ca.bisector_in.1 as i128);
+            let proj_b = (cb.corner_nm.0 as i128) * (cb.bisector_in.0 as i128)
+                + (cb.corner_nm.1 as i128) * (cb.bisector_in.1 as i128);
+            proj_b.cmp(&proj_a).then_with(|| ia.cmp(&ib))
+        });
+
+        // Build concentric chains where adjacent corners step outward along `-bisector_in`.
+        let mut bundle: Vec<usize> = Vec::new();
+        for &idx in &sorted {
+            if handled.contains(&idx) {
+                continue;
+            }
+            let cur = &candidates[idx];
+            if used_tracks.contains(&cur.track_a) || used_tracks.contains(&cur.track_b) {
+                continue;
+            }
+            let fits_bundle = match bundle.last() {
+                None => true,
+                Some(&prev_idx) => {
+                    let prev = &candidates[prev_idx];
+                    let dx = (cur.corner_nm.0 - prev.corner_nm.0).abs();
+                    let dy = (cur.corner_nm.1 - prev.corner_nm.1).abs();
+                    let max_pitch = cur
+                        .width_nm
+                        .saturating_add(default_clr_nm)
+                        .saturating_mul(3)
+                        .max(900_000);
+                    dx <= max_pitch && dy <= max_pitch && (dx - dy).abs() <= max_pitch / 2
+                }
+            };
+            if fits_bundle {
+                bundle.push(idx);
+            }
+        }
+
+        if bundle.len() >= 2 {
+            let first = &candidates[bundle[0]];
+            let second = &candidates[bundle[1]];
+            let pitch_nm = (first.corner_nm.0 - second.corner_nm.0)
+                .abs()
+                .max((first.corner_nm.1 - second.corner_nm.1).abs())
+                .max(first.width_nm.saturating_add(default_clr_nm));
+
+            for &inner_a_nm in &[450_000i64, 300_000, 200_000, 120_000, 60_000] {
+                let mut edits = RouteEditSet::default();
+                let mut all_built = true;
+                for (k, &ci) in bundle.iter().enumerate() {
+                    let leg_k = bundle_chamfer_leg_nm(inner_a_nm, pitch_nm, k);
+                    if !build_corner_chamfer_edits(&candidates[ci], leg_k, &mut edits) {
+                        all_built = false;
+                        break;
+                    }
+                }
+                if !all_built || edits.add.is_empty() {
+                    continue;
+                }
+                let trial_mark = state.mark(project);
+                let Ok(delta) = state.apply_edits(project, edits) else {
+                    state.rollback(project, trial_mark);
+                    continue;
+                };
+                if !state.dirty_box_clean(project, &delta)
+                    || state.open_count(project, None) > open_before
+                {
+                    state.rollback(project, trial_mark);
+                    continue;
+                }
+                for &ci in &bundle {
+                    handled.insert(ci);
+                    used_tracks.insert(candidates[ci].track_a);
+                    used_tracks.insert(candidates[ci].track_b);
+                }
+                chamfered += bundle.len();
+                break;
+            }
+        }
+    }
+
+    // 2. Graduated 45° chamfer (plus bisector shortfall scaling) for every
+    //    remaining isolated 90° bend.
+    for (idx, c) in candidates.iter().enumerate() {
+        if is_cancelled() {
+            break;
+        }
+        if handled.contains(&idx)
+            || used_tracks.contains(&c.track_a)
+            || used_tracks.contains(&c.track_b)
+        {
+            continue;
+        }
+        let shove_hint = bisector_shove_shortfall_nm(c.width_nm, default_clr_nm);
+        let max_leg = (c.len_a_nm.min(c.len_b_nm) * 2 / 5).max(50_000);
+        let try_legs = [
+            500_000i64.min(max_leg),
+            350_000i64.min(max_leg),
+            250_000i64.min(max_leg),
+            150_000i64.min(max_leg),
+            shove_hint.max(100_000).min(max_leg),
+            60_000i64.min(max_leg),
+        ];
+        for leg_nm in try_legs {
+            let mut edits = RouteEditSet::default();
+            if !build_corner_chamfer_edits(c, leg_nm, &mut edits) {
+                continue;
+            }
+            let trial_mark = state.mark(project);
+            let Ok(delta) = state.apply_edits(project, edits) else {
+                state.rollback(project, trial_mark);
+                continue;
+            };
+            if !state.dirty_box_clean(project, &delta) {
+                state.rollback(project, trial_mark);
+                continue;
+            }
+            if state.open_count(project, None) > open_before {
+                state.rollback(project, trial_mark);
+                continue;
+            }
+            used_tracks.insert(c.track_a);
+            used_tracks.insert(c.track_b);
+            chamfered += 1;
+            break;
+        }
+    }
+
+    // 3. Single final exact DRC certification for the entire Step 9 batch.
+    if chamfered > 0 {
+        let g = CopperGraph::of(project);
+        let after = polish_drc_keys_with(project, &g);
+        let regressed =
+            g.airwires().len() > open_before || after.keys().any(|k| !baseline_drc.contains_key(k));
+        if regressed {
+            state.rollback(project, pass_mark);
+            return 0;
+        }
+    }
+    state.commit();
+    chamfered
 }
 
 #[cfg(test)]

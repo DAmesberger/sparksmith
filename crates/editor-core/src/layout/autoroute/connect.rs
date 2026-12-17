@@ -27,7 +27,9 @@ use crate::layout::router::{self, RouteIndex, RouteMode, RoutePlan, RouteStepReq
 use crate::layout::{self, CURVE_SLACK_MM, EPS, ViaRequest, WorldPad, apply_routes, via_class};
 use crate::library::{PadKind, PasteRule};
 use crate::model::fill::{Fill, FillRegion};
-use crate::model::{CopperLayer, Project, Track, ViaFill, ViaSpan, ViaTenting};
+use crate::model::{
+    CopperLayer, LayerRole, Project, SignalPolicy, Track, ViaFill, ViaSpan, ViaTenting,
+};
 use crate::rules::signal::{DiffPair, DiffPairId};
 use crate::rules::{ClassLayer, ClassSpan, CopperObject};
 use schemars::JsonSchema;
@@ -216,12 +218,109 @@ fn select_hdi_via_span(
     (ViaSpan::Through, drill, diameter)
 }
 
+/// Resolve the functional [`LayerRole`] of every copper layer on `project`.
+///
+/// Rules:
+/// - Inner layers marked `plane: true` in `project.stackup` or carrying a
+///   single board-wide ground/return plane fill resolve to
+///   `LayerRole::Reference { owner, exclusive: true }`, structurally forbidding
+///   foreign signal routing.
+/// - Inner layers carrying non-exclusive power plane fill(s) resolve to
+///   `LayerRole::Power { owners, signal_policy: SignalPolicy::ShortSlowOnly }`.
+/// - Outer layers carrying a board-scale pour on a 2-layer board resolve to
+///   `LayerRole::Mixed`; all other layers resolve to `LayerRole::Signal`.
+pub fn resolve_layer_roles(project: &Project) -> BTreeMap<CopperLayer, LayerRole> {
+    let layers = project.stackup.layers();
+    let mut roles = BTreeMap::new();
+    let has_inner_layers = layers.iter().any(|l| matches!(l, CopperLayer::Inner(_)));
+
+    for (idx, &layer) in layers.iter().enumerate() {
+        let foil_plane = project.stackup.copper.get(idx).is_some_and(|c| c.plane);
+        let fill_owners: Vec<Id> = project
+            .fills
+            .iter()
+            .filter(|f| f.layer == layer && is_plane_fill(project, f))
+            .filter_map(|f| f.net)
+            .collect::<BTreeSet<Id>>()
+            .into_iter()
+            .collect();
+
+        let is_ground_net = |net_id: Id| {
+            let name = project.net_name(net_id);
+            let upper = name.to_ascii_uppercase();
+            upper == "GND"
+                || upper == "AGND"
+                || upper == "DGND"
+                || upper == "PGND"
+                || upper == "VSS"
+                || upper.starts_with("GND_")
+                || upper.ends_with("_GND")
+        };
+
+        let role = match layer {
+            CopperLayer::Inner(_) => {
+                if foil_plane {
+                    let owner = if fill_owners.len() == 1 {
+                        fill_owners.first().copied()
+                    } else {
+                        fill_owners.iter().copied().find(|&n| is_ground_net(n))
+                    };
+                    LayerRole::Reference {
+                        owner,
+                        exclusive: true,
+                    }
+                } else if fill_owners.len() == 1 && is_ground_net(fill_owners[0]) {
+                    LayerRole::Reference {
+                        owner: Some(fill_owners[0]),
+                        exclusive: true,
+                    }
+                } else if !fill_owners.is_empty() {
+                    LayerRole::Power {
+                        owners: fill_owners,
+                        signal_policy: SignalPolicy::ShortSlowOnly,
+                    }
+                } else {
+                    LayerRole::Signal
+                }
+            }
+            CopperLayer::Top | CopperLayer::Bottom => {
+                if !has_inner_layers && !fill_owners.is_empty() {
+                    LayerRole::Mixed
+                } else {
+                    LayerRole::Signal
+                }
+            }
+        };
+        roles.insert(layer, role);
+    }
+    roles
+}
+
+/// Exclusive reference-plane layers (`LayerRole::Reference { exclusive: true }`)
+/// that structurally forbid foreign traces of nets outside `own_nets`.
+pub fn exclusive_reference_planes_for(project: &Project, own_nets: &[Id]) -> BTreeSet<CopperLayer> {
+    let roles = resolve_layer_roles(project);
+    roles
+        .into_iter()
+        .filter_map(|(layer, role)| match role {
+            LayerRole::Reference {
+                owner,
+                exclusive: true,
+            } => {
+                let is_owner = owner.is_some_and(|o| own_nets.contains(&o));
+                (!is_owner).then_some(layer)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Inner copper layers that act as reference planes for signals of
 /// `own_nets`: inner layers marked `plane` in the stackup, or carrying a plane
 /// fill of another net. Inner layers where one of `own_nets` owns a plane fill
 /// are not reference planes for those nets.
 pub fn inner_reference_planes_for(project: &Project, own_nets: &[Id]) -> BTreeSet<CopperLayer> {
-    let mut planes = BTreeSet::new();
+    let mut planes = exclusive_reference_planes_for(project, own_nets);
     let layers = project.stackup.layers();
     for (i, &l) in layers.iter().enumerate() {
         if matches!(l, CopperLayer::Inner(_))
@@ -254,22 +353,34 @@ pub fn inner_reference_planes_for(project: &Project, own_nets: &[Id]) -> BTreeSe
     planes
 }
 
-/// [`net_constraints`] without the inner reference-plane exclusion: the
-/// last-resort layer set used only after normal routing left a net open.
+/// [`net_constraints`] without non-exclusive inner power-plane exclusion, while
+/// ALWAYS enforcing [`LayerRole::Reference`] (`exclusive: true`) so dedicated
+/// ground/reference planes (e.g. L2 GND) can never carry foreign signal tracks.
 pub fn net_constraints_with_inner_planes(
     project: &Project,
     net: Id,
     max_vias_override: Option<u32>,
 ) -> Result<(Vec<CopperLayer>, u32)> {
     let stack = project.stackup.layers();
+    let exclusive_refs = exclusive_reference_planes_for(project, &[net]);
     let class = layout::net_class(project, net).and_then(|c| project.rules.class(c));
-    let allowed_layers: Vec<CopperLayer> = match class.and_then(|c| c.layers.as_ref()) {
+    let raw_layers: Vec<CopperLayer> = match class.and_then(|c| c.layers.as_ref()) {
         Some(list) => stack
             .iter()
             .copied()
             .filter(|l| list.contains(&ClassLayer::from(*l)))
             .collect(),
         None => stack,
+    };
+    let filtered: Vec<CopperLayer> = raw_layers
+        .iter()
+        .copied()
+        .filter(|l| !exclusive_refs.contains(l))
+        .collect();
+    let allowed_layers = if filtered.is_empty() {
+        raw_layers
+    } else {
+        filtered
     };
     if allowed_layers.is_empty() {
         return Err(Error::Invalid(format!(

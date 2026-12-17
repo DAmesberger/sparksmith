@@ -13,11 +13,13 @@ pub mod escape;
 pub mod floorplan;
 pub mod funnel;
 pub mod global;
+pub mod journal;
 pub mod polish;
 pub mod prior;
 pub mod profile;
 pub mod repair;
 pub mod report;
+pub mod sketch;
 pub mod strategy;
 pub mod synth;
 pub mod topo;
@@ -25,16 +27,19 @@ pub mod tune;
 pub mod unroute;
 pub mod wavefront;
 
+pub use crate::model::{LayerRole, SignalPolicy};
 pub use blueprint::BlockBlueprintAdherence;
 pub use board::{
     AutorouteHooks, AutoroutePlan, AutorouteProgress, AutorouteReport, AutorouteStage,
-    RIGHT_ANGLE_DOT_TOL, RightAngleBend, StageGradeSummary, count_right_angle_bends,
-    count_right_angle_bends_on_net, find_right_angle_bends, plan_autoroute,
-    plan_autoroute_with_hooks, plan_autoroute_with_strategy_and_hooks,
+    RIGHT_ANGLE_DOT_TOL, RightAngleBend, StageGradeSummary, count_foreign_reference_plane_tracks,
+    count_right_angle_bends, count_right_angle_bends_on_net, extract_sketch_congestion_duals,
+    find_right_angle_bends, plan_autoroute, plan_autoroute_with_hooks,
+    plan_autoroute_with_strategy_and_hooks,
 };
 pub use connect::{
     ConnectReport, DifferentialEndpoint, DifferentialEndpointKind, RouteConnectRequest,
-    diff_route_edits, differential_endpoints, plan_route_connect, route_connect,
+    diff_route_edits, differential_endpoints, exclusive_reference_planes_for, plan_route_connect,
+    resolve_layer_roles, route_connect,
 };
 pub use diagnostics::{
     BottleneckPart, CorridorTelemetry, LayerSaturation, PortalOverflow, RepairOption,
@@ -51,6 +56,10 @@ pub use global::{
     AutorouteBrief, GlobalPlan, NetBrief, solve_global, solve_global_with_context,
     solve_global_with_wavefront,
 };
+pub use journal::{
+    CopperCheckpoint, CopperJournal, DirtyBoxDelta, DirtyDrcOutcome, DirtyViolation,
+    IncrementalCopperState, JournalMark, SpatialDirtyBoxDrc,
+};
 pub use polish::{PolishReport, gloss_board};
 pub use prior::{
     NetPortalPrior, PortalPriorBackend, PriorBatch, PriorField, PriorLayer, PriorPrecision,
@@ -64,6 +73,15 @@ pub use repair::{
 pub use report::{
     NetRouteRow, NetRouteStatus, RouteReport, route_report, route_report_diagnosed,
     route_report_with_diagnostics,
+};
+pub use sketch::{
+    BundleChamferResult, CompactionLpStatus, CompactionResult, CutCongestionDuals, CutEdgeId,
+    CutForceSensitivity, EdgeId, EdgeOccupancy, HomotopyStep, HomotopyWord, MaleyCutReport,
+    MaterializedPolyline, NmCoord, ObstacleId, ObstacleKind, OctDir, OctilinearAudit,
+    OctilinearCompactor, PointI64, RibbonToken, SigLayer, Sketch, SketchJournal, SketchJournalMark,
+    StaticCdt, StaticObstacle, TightenedChain, TightenedWire, TransportResult, TriId, VertexId,
+    ViaActivationError, ViaSiteId, WireId, audit_octilinear_polyline, bisector_shove_shortfall_nm,
+    bundle_chamfer_leg_nm, chamfer_parallel_bundle_90, isqrt_i128,
 };
 pub use topo::{CutObstacle, CutReport, ViaSitePricing};
 pub use tune::{

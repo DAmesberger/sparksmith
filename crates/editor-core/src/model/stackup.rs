@@ -10,6 +10,7 @@
 //! holds only the build logic and the input bounds.
 use super::Layer;
 use crate::diagnostics::{Error, Result};
+use crate::ids::Id;
 pub use crate::rules::CopperLayer;
 use crate::units::{Nm, PointNm, SignedAngle};
 use schemars::JsonSchema;
@@ -117,6 +118,93 @@ impl CopperFoil {
     /// Finished copper thickness in mm.
     pub fn thickness_mm(&self) -> f64 {
         self.thickness_nm.to_mm_f64()
+    }
+}
+
+/// Signal-routing policy permitted on a [`LayerRole::Power`] copper layer.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalPolicy {
+    /// No foreign signal traces are allowed on this power layer.
+    Forbidden,
+    /// Only short, non-critical signal segments that preserve plane continuity
+    /// and do not cut under critical adjacent-layer return paths are allowed.
+    #[default]
+    ShortSlowOnly,
+    /// General signal traces may share this layer with power distribution.
+    Unrestricted,
+}
+
+/// Functional copper layer role used by autorouting, reference-plane integrity
+/// enforcement, and stackup diagnostics.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LayerRole {
+    /// General signal routing layer.
+    #[default]
+    Signal,
+    /// Dedicated return/reference plane (e.g. L2 GND in a 4-layer stackup).
+    /// When `exclusive` is `true`, NO foreign signal trace may route on this
+    /// layer under any fallback stage.
+    Reference {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<Id>,
+        #[serde(default = "default_exclusive_true")]
+        exclusive: bool,
+    },
+    /// Power distribution plane/pour layer with an explicit foreign-signal
+    /// policy.
+    Power {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        owners: Vec<Id>,
+        #[serde(default)]
+        signal_policy: SignalPolicy,
+    },
+    /// Mixed signal and pour layer (e.g. a 2-layer board outer layer carrying
+    /// both signals and a local ground pour).
+    Mixed,
+}
+
+const fn default_exclusive_true() -> bool {
+    true
+}
+
+impl LayerRole {
+    /// Whether this layer is an exclusive reference plane that structurally
+    /// forbids foreign signal traces.
+    pub const fn is_exclusive_reference(&self) -> bool {
+        matches!(
+            self,
+            Self::Reference {
+                exclusive: true,
+                ..
+            }
+        )
+    }
+
+    /// Whether a trace belonging to `net` is allowed to route on a layer with
+    /// this role.
+    pub fn allows_signal_for(&self, net: Id) -> bool {
+        match self {
+            Self::Signal | Self::Mixed => true,
+            Self::Reference { owner, exclusive } => {
+                if *exclusive {
+                    owner.is_some_and(|o| o == net)
+                } else {
+                    true
+                }
+            }
+            Self::Power {
+                owners,
+                signal_policy,
+            } => {
+                owners.contains(&net)
+                    || matches!(
+                        signal_policy,
+                        SignalPolicy::ShortSlowOnly | SignalPolicy::Unrestricted
+                    )
+            }
+        }
     }
 }
 
@@ -860,6 +948,25 @@ impl Stackup {
             CopperLayer::Inner(n) => usize::from(n),
             CopperLayer::Bottom => self.copper.len().checked_sub(1)?,
         })
+    }
+
+    /// Default [`LayerRole`] implied by the stackup foil flags alone (without
+    /// board fills or net ownership): inner foils marked `plane: true` default
+    /// to an exclusive reference plane; all other layers default to
+    /// [`LayerRole::Signal`].
+    pub fn default_layer_role(&self, layer: CopperLayer) -> LayerRole {
+        let Some(idx) = self.index(layer) else {
+            return LayerRole::Signal;
+        };
+        let is_plane = self.copper.get(idx).is_some_and(|c| c.plane);
+        if is_plane && matches!(layer, CopperLayer::Inner(_)) {
+            LayerRole::Reference {
+                owner: None,
+                exclusive: true,
+            }
+        } else {
+            LayerRole::Signal
+        }
     }
 
     /// Total dielectric thickness in mm, foils excluded. The laminate's

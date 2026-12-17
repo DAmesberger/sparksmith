@@ -23,7 +23,8 @@ use crate::geometry::{
     Bounds, Point, polygon_contains, polyline_polygon_distance, segment_distance,
 };
 use crate::ids::Id;
-use crate::model::{BoardShape, CopperLayer, Keepout, Project};
+use crate::model::fill::FillRegion;
+use crate::model::{BoardShape, CopperLayer, Keepout, LayerRole, Project, SignalPolicy};
 use crate::rules::{CopperObject, NetClassId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -863,6 +864,95 @@ impl RouteSpace {
         out
     }
 
+    /// Resolve the functional [`LayerRole`] of `layer` for route-space queries.
+    /// Inner foils marked `plane: true` or carrying a board-wide GND fill resolve
+    /// to `LayerRole::Reference { owner, exclusive: true }`.
+    pub fn layer_role(&self, project: &Project, layer: CopperLayer) -> LayerRole {
+        let default_role = project.stackup.default_layer_role(layer);
+        let fill_owners: Vec<Id> = project
+            .fills
+            .iter()
+            .filter(|f| f.layer == layer && f.region == FillRegion::Board)
+            .filter_map(|f| f.net)
+            .collect::<BTreeSet<Id>>()
+            .into_iter()
+            .collect();
+        let is_ground = |net_id: Id| {
+            let u = project.net_name(net_id).to_ascii_uppercase();
+            u == "GND"
+                || u == "AGND"
+                || u == "DGND"
+                || u == "PGND"
+                || u == "VSS"
+                || u.starts_with("GND_")
+                || u.ends_with("_GND")
+        };
+        if matches!(layer, CopperLayer::Inner(_)) {
+            if default_role.is_exclusive_reference() {
+                let owner = if fill_owners.len() == 1 {
+                    fill_owners.first().copied()
+                } else {
+                    fill_owners.iter().copied().find(|&n| is_ground(n))
+                };
+                return LayerRole::Reference {
+                    owner,
+                    exclusive: true,
+                };
+            }
+            if fill_owners.len() == 1 && is_ground(fill_owners[0]) {
+                return LayerRole::Reference {
+                    owner: Some(fill_owners[0]),
+                    exclusive: true,
+                };
+            }
+            if !fill_owners.is_empty() {
+                return LayerRole::Power {
+                    owners: fill_owners,
+                    signal_policy: SignalPolicy::ShortSlowOnly,
+                };
+            }
+        }
+        default_role
+    }
+
+    /// Whether `layer` is an exclusive reference plane that forbids traces of `net`.
+    pub fn is_exclusive_reference(&self, project: &Project, layer: CopperLayer, net: Id) -> bool {
+        let role = self.layer_role(project, layer);
+        role.is_exclusive_reference() && !role.allows_signal_for(net)
+    }
+
+    /// Incrementally patch portals and via sites intersecting a dirty bounding box.
+    pub fn patch_dirty_box(
+        &mut self,
+        project: &Project,
+        dirty: &Bounds,
+        added_tracks: &[crate::model::Track],
+        added_vias: &[crate::model::Via],
+    ) {
+        let grow = |b: &Bounds, d: f64| Bounds {
+            min: [b.min[0] - d, b.min[1] - d],
+            max: [b.max[0] + d, b.max[1] + d],
+        };
+        let filtered_tracks: Vec<crate::model::Track> = added_tracks
+            .iter()
+            .filter(|t| {
+                Bounds::of([t.start_mm(), t.end_mm()])
+                    .is_some_and(|b| b.intersects(&grow(dirty, t.width_mm() + 0.5)))
+            })
+            .cloned()
+            .collect();
+        let filtered_vias: Vec<crate::model::Via> = added_vias
+            .iter()
+            .filter(|v| {
+                let p = v.position_mm();
+                let vb = Bounds { min: p, max: p };
+                vb.intersects(&grow(dirty, v.diameter_mm() + 0.5))
+            })
+            .cloned()
+            .collect();
+        self.patch_local(project, &filtered_tracks, &filtered_vias);
+    }
+
     /// Incrementally patch portal capacities and via-site clearance for tracks
     /// and vias appended after `(t_before, v_before)`. Falls back to a full
     /// rebuild when cleanup/rip-up shrank either collection below the mark.
@@ -920,9 +1010,21 @@ impl RouteSpace {
                     p.clear_width_mm = (p.clear_width_mm - occupied).max(0.0);
                 }
             }
-            // Shrink or invalidate via sites near this track on its layer.
+            // Shrink or invalidate via sites near this track on its layer (with fast AABB filter).
+            let via_reach = t_width * 0.5 + via_clear + default_via_diam;
+            let expanded_tb = Bounds {
+                min: [tb.min[0] - via_reach, tb.min[1] - via_reach],
+                max: [tb.max[0] + via_reach, tb.max[1] + via_reach],
+            };
             for site in &mut self.via_sites {
                 if site.max_diameter_mm <= 0.0 || !site.layers.contains(&track.layer) {
+                    continue;
+                }
+                if site.position[0] < expanded_tb.min[0]
+                    || site.position[0] > expanded_tb.max[0]
+                    || site.position[1] < expanded_tb.min[1]
+                    || site.position[1] > expanded_tb.max[1]
+                {
                     continue;
                 }
                 let d = segment_distance(site.position, t_start, t_end);
@@ -967,8 +1069,14 @@ impl RouteSpace {
                     }
                 }
             }
+            let via_site_reach = via_r + via_clear + default_via_diam;
             for site in &mut self.via_sites {
                 if site.max_diameter_mm <= 0.0 {
+                    continue;
+                }
+                if (site.position[0] - via_pos[0]).abs() > via_site_reach
+                    || (site.position[1] - via_pos[1]).abs() > via_site_reach
+                {
                     continue;
                 }
                 let shares_layer = site

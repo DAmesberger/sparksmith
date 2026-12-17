@@ -90,6 +90,11 @@ pub struct RoutingProfile {
     /// so the default critical path runs pure deterministic exact math.
     #[serde(default)]
     pub experimental_neural_prior: bool,
+    /// Enforce [`crate::model::stackup::LayerRole::Reference`] (`exclusive: true`)
+    /// so foreign signal tracks are structurally forbidden on dedicated inner
+    /// reference planes (e.g. L2 GND in 4-layer stackups).
+    #[serde(default = "default_exclusive_reference_planes")]
+    pub exclusive_reference_planes: bool,
 }
 
 impl Default for RoutingProfile {
@@ -127,8 +132,13 @@ impl Default for RoutingProfile {
             shove_max_probes: default_shove_max_probes(),
             walk_max_blocks: default_walk_max_blocks(),
             experimental_neural_prior: false,
+            exclusive_reference_planes: default_exclusive_reference_planes(),
         }
     }
+}
+
+fn default_exclusive_reference_planes() -> bool {
+    true
 }
 
 fn default_floorplan_corridor_discount() -> f64 {
