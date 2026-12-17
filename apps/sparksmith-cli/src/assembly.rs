@@ -5,16 +5,17 @@
 use super::{Result, print};
 use serde_json::json;
 use sparksmith_assembly::{
-    AssemblyConnection, AssemblyMate, AssemblyMaterialKind, AssemblyMeshPart, AssemblySpec,
-    BoardSourceRef, CableHarnessInput, CompatibilityMode, ConductorKind, FfcCableType, HarnessWire,
-    MateKind, NetBridge, NetBridgePurpose, PinMapMode, PortRef, ResolvedAssembly, ResolvedHarness,
-    bom, build_unified_bom_with_solver, check_assembly_with_solver,
-    check_placed_port_compatibility, collect_assembly_mesh_parts, resolve_all_interconnects,
+    AssemblyCheckReport, AssemblyConnection, AssemblyMate, AssemblyMaterialKind, AssemblyMeshPart,
+    AssemblySpec, BoardSourceRef, CableHarnessInput, CompatibilityMode, ConductorKind,
+    FfcCableType, HarnessWire, MateKind, NetBridge, NetBridgePurpose, PinMapMode, PortRef,
+    ResolvedAssembly, ResolvedHarness, bom, build_unified_bom_with_solver,
+    check_placed_port_compatibility, check_resolved_assembly_with_mechanical_meshes,
+    collect_assembly_mesh_parts, resolve_all_interconnects,
 };
 use sparksmith_core::format::EditorFile;
 use sparksmith_core::geometry::Transform3;
 use sparksmith_core::model::board::BoardFeatureId;
-use sparksmith_core::model::{Layer, Project};
+use sparksmith_core::model::{Layer, PreservedEntry, Project};
 use sparksmith_core::product::SHORT_NAME as CLI;
 use sparksmith_core::units::{Angle, Nm};
 use sparksmith_solidcraft::SolidCraftAssemblySolver;
@@ -22,6 +23,7 @@ use sparksmith_solidcraft::export::{
     AssemblyFlexBend, AssemblyGlbBoard, AssemblyGlbMeshPart, AssemblyGlbScene, WireHarnessScSpec,
     export_assembly_glb, export_wire_harness_sc,
 };
+use sparksmith_solidcraft::mechanical_mesh::AssemblyMechanicals;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -121,10 +123,165 @@ pub fn load_assembly_and_projects(
     Ok((spec, projects))
 }
 
+fn is_container_path(path: &Path) -> bool {
+    path.is_dir()
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sparksmith"))
+}
+
+struct LoadedCliAssembly {
+    spec: AssemblySpec,
+    projects: BTreeMap<String, Project>,
+    base_dir: Option<PathBuf>,
+    container_entries: BTreeMap<String, PreservedEntry>,
+    mechanical_manifest: Vec<(String, String)>,
+}
+
+fn load_assembly_check_context(asm_path: &Path) -> Result<LoadedCliAssembly> {
+    if is_container_path(asm_path) {
+        let multi = sparksmith_io::persistence::read_multi_board_project(asm_path).map_err(
+            |e| format!("cannot open multi-board project '{}': {e}", asm_path.display()),
+        )?;
+        let asm_entry_path = multi
+            .assemblies
+            .first()
+            .map(|a| a.path.clone())
+            .or_else(|| {
+                multi
+                    .extra_entries
+                    .keys()
+                    .find(|k| k.starts_with("assemblies/") && k.ends_with(".json"))
+                    .cloned()
+            })
+            .ok_or_else(|| {
+                format!(
+                    "multi-board project '{}' does not contain an embedded assembly manifest",
+                    asm_path.display()
+                )
+            })?;
+        let raw = multi.extra_entries.get(&asm_entry_path).ok_or_else(|| {
+            format!(
+                "embedded assembly '{asm_entry_path}' is missing from '{}'",
+                asm_path.display()
+            )
+        })?;
+        let spec: AssemblySpec = serde_json::from_slice(raw.as_slice()).map_err(|e| {
+            format!(
+                "invalid embedded assembly '{asm_entry_path}' in '{}': {e}",
+                asm_path.display()
+            )
+        })?;
+        spec.validate()?;
+
+        let base_dir = asm_path.parent().map(Path::to_path_buf);
+        let mut projects = BTreeMap::new();
+        for entry in &spec.boards {
+            match entry.source_ref() {
+                Some(BoardSourceRef::ContainerBoard { board_id }) => {
+                    let file = multi.boards.get(board_id).ok_or_else(|| {
+                        format!(
+                            "board '{}' references missing container board '{board_id}' in '{}'",
+                            entry.id,
+                            asm_path.display()
+                        )
+                    })?;
+                    projects.insert(entry.id.clone(), file.project.clone());
+                }
+                Some(BoardSourceRef::ExternalProject {
+                    project_path,
+                    board_id,
+                }) => {
+                    let p = Path::new(project_path);
+                    let full = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else if let Some(dir) = base_dir.as_deref() {
+                        dir.join(p)
+                    } else {
+                        p.to_path_buf()
+                    };
+                    let project = if let Some(slug) = board_id {
+                        let loaded = sparksmith_io::persistence::read_multi_board_project(&full)?;
+                        loaded
+                            .boards
+                            .get(slug)
+                            .ok_or_else(|| {
+                                format!(
+                                    "board '{}' slug '{slug}' not found in '{}'",
+                                    entry.id,
+                                    full.display()
+                                )
+                            })?
+                            .project
+                            .clone()
+                    } else {
+                        sparksmith_io::persistence::read_project(&full)?.project
+                    };
+                    projects.insert(entry.id.clone(), project);
+                }
+                None => {
+                    return Err(format!(
+                        "board '{}' has neither project_path nor board_id",
+                        entry.id
+                    )
+                    .into());
+                }
+            }
+        }
+        let mechanical_manifest = multi
+            .mechanical
+            .iter()
+            .map(|m| (m.id.clone(), m.path.clone()))
+            .collect();
+        return Ok(LoadedCliAssembly {
+            spec,
+            projects,
+            base_dir,
+            container_entries: multi.extra_entries,
+            mechanical_manifest,
+        });
+    }
+
+    let (spec, projects) = load_assembly_and_projects(asm_path)?;
+    Ok(LoadedCliAssembly {
+        spec,
+        projects,
+        base_dir: asm_path.parent().map(Path::to_path_buf),
+        container_entries: BTreeMap::new(),
+        mechanical_manifest: Vec::new(),
+    })
+}
+
+fn check_assembly_with_loaded_mechanicals(
+    spec: &AssemblySpec,
+    refs: &BTreeMap<String, &Project>,
+    base_dir: Option<&Path>,
+    container_entries: &BTreeMap<String, PreservedEntry>,
+    mechanical_manifest: &[(String, String)],
+) -> Result<AssemblyCheckReport> {
+    let container_bytes: BTreeMap<String, &[u8]> = container_entries
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_slice()))
+        .collect();
+    let mechanicals =
+        AssemblyMechanicals::load(spec, base_dir, &container_bytes, mechanical_manifest);
+    let mech_ports = mechanicals.named_origin_ports();
+    let resolved =
+        ResolvedAssembly::solve_with(spec, refs, &mech_ports, &SolidCraftAssemblySolver)?;
+    let mech_meshes = mechanicals.solid_meshes(&resolved);
+    Ok(check_resolved_assembly_with_mechanical_meshes(
+        spec,
+        &resolved,
+        refs,
+        &mech_meshes,
+    )?)
+}
+
 fn run_check(args: &[String]) -> Result<()> {
     let [asm_arg, rest @ ..] = args else {
         return Err(format!(
-            "usage: {CLI} assembly check FILE.sparksmith-asm.json [--min-clearance-mm MM]"
+            "usage: {CLI} assembly check FILE.(sparksmith-asm.json|sparksmith) [--min-clearance-mm MM]"
         )
         .into());
     };
@@ -148,12 +305,22 @@ fn run_check(args: &[String]) -> Result<()> {
         }
     }
 
-    let (mut spec, projects) = load_assembly_and_projects(Path::new(asm_arg))?;
+    let mut loaded = load_assembly_check_context(Path::new(asm_arg))?;
     if let Some(mm) = min_clearance_mm {
-        spec.min_clearance_nm = Some(Nm::from_mm_f64_rounded(mm)?);
+        loaded.spec.min_clearance_nm = Some(Nm::from_mm_f64_rounded(mm)?);
     }
-    let refs: BTreeMap<String, &Project> = projects.iter().map(|(k, v)| (k.clone(), v)).collect();
-    let report = check_assembly_with_solver(&spec, &refs, &SolidCraftAssemblySolver)?;
+    let refs: BTreeMap<String, &Project> = loaded
+        .projects
+        .iter()
+        .map(|(k, v)| (k.clone(), v))
+        .collect();
+    let report = check_assembly_with_loaded_mechanicals(
+        &loaded.spec,
+        &refs,
+        loaded.base_dir.as_deref(),
+        &loaded.container_entries,
+        &loaded.mechanical_manifest,
+    )?;
     let passed = report.passed();
     print(&json!({
         "passed": passed,
@@ -794,7 +961,13 @@ fn run_connect(args: &[String]) -> Result<()> {
         }
     }
 
-    let report = check_assembly_with_solver(&spec, &refs, &SolidCraftAssemblySolver)?;
+    let report = check_assembly_with_loaded_mechanicals(
+        &spec,
+        &refs,
+        asm_path.parent(),
+        &BTreeMap::new(),
+        &[],
+    )?;
     print(&json!({
         "assembly": spec.name,
         "connection_count": spec.connections.len(),
@@ -907,7 +1080,13 @@ fn run_bridge_net(args: &[String]) -> Result<()> {
         save_assembly_spec(asm_path, &spec)?;
     }
 
-    let report = check_assembly_with_solver(&spec, &refs, &SolidCraftAssemblySolver)?;
+    let report = check_assembly_with_loaded_mechanicals(
+        &spec,
+        &refs,
+        asm_path.parent(),
+        &BTreeMap::new(),
+        &[],
+    )?;
     let remaining_mismatches = report
         .findings
         .iter()
@@ -1302,6 +1481,7 @@ mod tests {
     use super::*;
     use sparksmith_assembly::{
         BoardEntry, BoardSubstrate, ConductorKind, HarnessWire, PortRef, TransformSpec,
+        check_assembly_with_solver,
     };
     use sparksmith_core::Engine;
     use sparksmith_core::format::{EditorFile, FILE_VERSION};
@@ -1464,6 +1644,51 @@ mod tests {
             bom_out.display().to_string(),
         ])?;
         assert!(bom_out.join("unified-bom.csv").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_assembly_check_catches_real_sc_enclosure_collision_and_passes_when_clear() -> Result<()>
+    {
+        use sparksmith_assembly::LinkedMechanicalRef;
+        use sparksmith_solidcraft::linked_design::LinkedDesign;
+
+        let dir = tempfile::tempdir()?;
+        let asm_path = write_two_board_assembly(dir.path())?;
+        let sc_path = dir.path().join("enclosure.sc");
+
+        // Build a real SolidCraft `.sc` solid lid slicing right through `main` board (z = 0.5..3.0 mm).
+        let mut sc = LinkedDesign::new("CliEnclosure")?;
+        sc.solid_box("TopLid", [0.0, 0.0, 0.5], [55.0, 45.0, 2.5])?;
+        let sc_str = sc_path.to_str().ok_or("non-utf8 tempdir path")?;
+        let write_sc = |target: &str,
+                        write: &mut dyn FnMut(&str) -> sparksmith_solidcraft::Result<()>|
+         -> sparksmith_solidcraft::Result<()> { write(target) };
+        sc.save(sparksmith_solidcraft::native::files::NewFile::new(
+            sc_str, &write_sc,
+        ))?;
+
+        let mut spec: AssemblySpec = serde_json::from_slice(&std::fs::read(&asm_path)?)?;
+        spec.linked_mechanicals
+            .push(LinkedMechanicalRef::new("enclosure", "enclosure.sc"));
+        std::fs::write(&asm_path, serde_json::to_string_pretty(&spec)?)?;
+
+        // Colliding enclosure must fail `assembly check`.
+        let err = run(&["check".into(), asm_path.display().to_string()])
+            .err()
+            .ok_or("expected CLI assembly check to fail on colliding .sc lid")?;
+        assert!(
+            err.to_string().contains("assembly check failed"),
+            "unexpected error: {err}"
+        );
+
+        // Move the enclosure +25 mm along Z so it clears both boards and harness -> passes!
+        spec.linked_mechanicals[0].initial_pose = TransformSpec::new(
+            [Nm::ZERO, Nm::ZERO, Nm::from_mm_f64_rounded(25.0)?],
+            [Angle::ZERO; 3],
+        );
+        std::fs::write(&asm_path, serde_json::to_string_pretty(&spec)?)?;
+        run(&["check".into(), asm_path.display().to_string()])?;
         Ok(())
     }
 

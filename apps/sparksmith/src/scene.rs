@@ -414,6 +414,10 @@ pub struct MechanicalDesignCache {
         MechanicalCacheKey,
         Arc<sparksmith_solidcraft::mechanical_mesh::LoadedMechanicalDesign>,
     >,
+    bytes_entries: std::collections::HashMap<
+        sparksmith_core::ids::ContentHash,
+        Arc<sparksmith_solidcraft::mechanical_mesh::LoadedMechanicalDesign>,
+    >,
 }
 
 impl MechanicalDesignCache {
@@ -475,9 +479,33 @@ impl MechanicalDesignCache {
         Ok(loaded)
     }
 
+    /// Load (or fetch from cache) all mechanical body meshes and `NamedOrigin`
+    /// ports from an in-memory `.sc` / `.solidcraft` byte payload (such as an
+    /// in-container `mechanical/<id>.sc` archive entry).
+    pub fn load_bytes(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Arc<sparksmith_solidcraft::mechanical_mesh::LoadedMechanicalDesign>, String> {
+        let key = sparksmith_core::interface::assembly_link::file_hash(bytes);
+        if let Some(hit) = self.bytes_entries.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+        let linked = sparksmith_solidcraft::linked_design::LinkedDesign::open_bytes(bytes)
+            .map_err(|e| format!("Cannot open embedded mechanical design: {e}"))?;
+        let extracted = linked
+            .extract_mechanical_bodies(None)
+            .map_err(|e| format!("Cannot extract embedded mechanical bodies: {e}"))?;
+        let loaded = Arc::new(extracted);
+        if self.bytes_entries.len() >= 32 {
+            self.bytes_entries.clear();
+        }
+        self.bytes_entries.insert(key, Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.bytes_entries.len()
     }
 }
 

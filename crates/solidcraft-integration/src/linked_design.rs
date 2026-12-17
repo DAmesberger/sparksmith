@@ -677,6 +677,14 @@ impl LinkedDesign {
         Ok((Self { native }, newer))
     }
 
+    /// Open a saved `.sc` / `.solidcraft` design directly from raw bytes in
+    /// memory (e.g. an in-container `mechanical/<id>.sc` archive payload).
+    pub fn open_bytes(bytes: &[u8]) -> Result<Self> {
+        Ok(Self {
+            native: Native::open_bytes(bytes)?,
+        })
+    }
+
     /// Save this design as a new file (test fixtures).
     pub fn save(&self, output: crate::native::files::NewFile<'_>) -> Result<()> {
         self.native.save_new(output)

@@ -7,13 +7,14 @@
 //! - Unified `CrossBoardNetGraph` with intra-board closed Net Ties, cross-board `NetBridge`s & `assembly.net_name_mismatch`
 //! - 3D bounding-volume collision/clearance checking, unified BOM/cut-list, flex folding & mixed-panel bridge.
 use sparksmith_assembly::{
-    ASSEMBLY_FORMAT, ASSEMBLY_FORMAT_VERSION, AssemblyConductorRef, AssemblyConnection,
-    AssemblyMate, AssemblyMaterialKind, AssemblyPanelDefaults, AssemblySpec, BoardEntry,
-    BoardSourceRef, BoardSubstrate, BomItemKind, CompatibilityMode, ConductorKind, ContactSide,
-    FfcCableType, FfcPinOrder, FlexBendRegion, FlexStiffenerZone, HarnessWire, InterconnectContext,
-    InterconnectModel, LinkedMechanicalRef, MateKind, MechanicalSourceRef, NetBridge,
-    NetBridgePurpose, NetDomain, PinMapMode, PortRef, ResolvedAssembly, TransformSpec, bom,
-    build_flex_stiffener_meshes, build_unified_bom, check_assembly, check_port_compatibility,
+    ASSEMBLY_FORMAT, ASSEMBLY_FORMAT_VERSION, AcyclicTreeSolver, AssemblyConductorRef,
+    AssemblyConnection, AssemblyMate, AssemblyMaterialKind, AssemblyPanelDefaults, AssemblySpec,
+    BoardEntry, BoardSourceRef, BoardSubstrate, BomItemKind, CompatibilityMode, ConductorKind,
+    ContactSide, FfcCableType, FfcPinOrder, FindingSeverity, FlexBendRegion, FlexStiffenerZone,
+    HarnessWire, InterconnectContext, InterconnectModel, LinkedMechanicalRef, MateKind,
+    MechanicalSolidMesh, MechanicalSourceRef, NetBridge, NetBridgePurpose, NetDomain, PinMapMode,
+    PortRef, ResolvedAssembly, TransformSpec, bom, build_flex_stiffener_meshes, build_unified_bom,
+    check_assembly, check_assembly_with_mechanical_meshes, check_port_compatibility,
     classify_net_name, collect_assembly_mesh_parts, effective_bend_regions,
     fold_point_on_flex_board, generate_assembly_panel, match_contacts_by_geometry,
     suggest_assembly_panel,
@@ -2376,5 +2377,514 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
 
     let panel = suggest_assembly_panel(&spec, &projects, None)?;
     assert_eq!(panel.distinct_boards, 2);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Real 3D Solid-Mesh Enclosure Interference & Opening-Clearance ERC tests
+// ---------------------------------------------------------------------------
+
+/// Build a closed outward-wound box mesh `[min, max]` in assembly millimetres.
+fn solid_box_mesh(
+    mechanical_id: &str,
+    body_name: &str,
+    min: [f64; 3],
+    max: [f64; 3],
+) -> MechanicalSolidMesh {
+    let [x0, y0, z0] = min;
+    let [x1, y1, z1] = max;
+    let vertices_mm = vec![
+        [x0, y0, z0],
+        [x1, y0, z0],
+        [x1, y1, z0],
+        [x0, y1, z0],
+        [x0, y0, z1],
+        [x1, y0, z1],
+        [x1, y1, z1],
+        [x0, y1, z1],
+    ];
+    let triangles = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [3, 7, 6],
+        [3, 6, 2],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 2, 6],
+        [1, 6, 5],
+    ];
+    MechanicalSolidMesh {
+        mechanical_id: mechanical_id.into(),
+        body_name: body_name.into(),
+        vertices_mm,
+        triangles,
+    }
+}
+
+/// Build a flat wall plate with a rectangular through-cutout opening by stitching
+/// 4 solid sub-boxes around the hole `[hole_x0..hole_x1, hole_y0..hole_y1]` (or
+/// X/Z cutout on a front wall).
+fn merge_solid_boxes(
+    mechanical_id: &str,
+    body_name: &str,
+    boxes: &[([f64; 3], [f64; 3])],
+) -> MechanicalSolidMesh {
+    let mut vertices_mm = Vec::new();
+    let mut triangles = Vec::new();
+    for &(lo, hi) in boxes {
+        let b = solid_box_mesh(mechanical_id, body_name, lo, hi);
+        let base = vertices_mm.len() as u32;
+        vertices_mm.extend(b.vertices_mm);
+        triangles.extend(
+            b.triangles
+                .into_iter()
+                .map(|[a, b, c]| [a + base, b + base, c + base]),
+        );
+    }
+    MechanicalSolidMesh {
+        mechanical_id: mechanical_id.into(),
+        body_name: body_name.into(),
+        vertices_mm,
+        triangles,
+    }
+}
+
+/// Build a single-board project containing ONLY one explicitly placed component
+/// with custom envelope dimensions and optional mating port (so demo clutter
+/// does not obscure exact collision assertions).
+fn make_clean_board_with_component(
+    board_w: f64,
+    board_h: f64,
+    designator: &str,
+    at_mm: [f64; 2],
+    envelope_mm: [f64; 3],
+    port: Option<MatingPort>,
+) -> Fallible<Project> {
+    let mut proj = Engine::demo()?.project().clone();
+    proj.board_size = pt([board_w, board_h])?;
+    proj.tracks.clear();
+    proj.vias.clear();
+    proj.fills.clear();
+    let base_inst = proj
+        .instances
+        .first()
+        .cloned()
+        .ok_or("demo project must contain an instance")?;
+    proj.placements.clear();
+    proj.instances.clear();
+    proj.library.packages.truncate(1);
+    proj.library.bindings.truncate(1);
+    proj.library.components.truncate(1);
+
+    let pkg = proj
+        .library
+        .packages
+        .first_mut()
+        .ok_or("demo package missing")?;
+    pkg.definition.model = sparksmith_core::library::PackageModel::default();
+    pkg.definition.placement = sparksmith_core::library::ModelPlacement::default();
+    pkg.definition.envelope_nm = [nm(envelope_mm[0])?, nm(envelope_mm[1])?, nm(envelope_mm[2])?];
+    pkg.definition.terminals = vec![PackageTerminal {
+        id: PackageTerminalId(1),
+        designation: "1".into(),
+    }];
+    pkg.definition.ports = port.into_iter().collect();
+    let pkg_ref = PackageRef::new(pkg.id, pkg.revision);
+
+    let comp = proj
+        .library
+        .components
+        .first_mut()
+        .ok_or("demo component missing")?;
+    comp.definition.terminals = vec![Terminal {
+        id: TerminalId(1),
+        name: "1".into(),
+        class: TerminalClass::Electrical(TerminalFunctions::default()),
+    }];
+    let comp_id = comp.id;
+
+    let binding = proj
+        .library
+        .bindings
+        .first_mut()
+        .ok_or("demo binding missing")?;
+    binding.definition.component = comp_id;
+    binding.definition.package = pkg_ref;
+    binding.definition.mappings = vec![TerminalMap {
+        package_terminal: PackageTerminalId(1),
+        terminal: TerminalId(1),
+        pin_delay: None,
+    }];
+    let bind_id = binding.id;
+    let fp_id = binding
+        .definition
+        .footprints
+        .first()
+        .map(|f| f.id)
+        .ok_or("demo footprint missing")?;
+    let bind_ref = BindingRef::new(binding.id, binding.revision);
+    let comp = proj
+        .library
+        .components
+        .first_mut()
+        .ok_or("demo component missing")?;
+    comp.definition.implementations = vec![bind_ref];
+    let comp_ref = ComponentRef::new(comp.id, comp.revision);
+
+    let inst_id = 101;
+    proj.instances.push(ComponentInstance {
+        id: inst_id,
+        component: comp_ref,
+        designator: designator.into(),
+        physical: Some(PhysicalChoice {
+            binding: bind_id,
+            footprint: fp_id,
+        }),
+        unused_units: BTreeSet::new(),
+        no_connect: BTreeSet::new(),
+        ..base_inst
+    });
+    proj.placements.push(Placement {
+        instance: inst_id,
+        position: pt(at_mm)?,
+        rotation_mdeg: Angle::ZERO,
+        layer: Layer::Top,
+        locked: false,
+        fill_override: Default::default(),
+        pad_fill_overrides: Vec::new(),
+    });
+    Ok(proj)
+}
+
+#[test]
+fn solid_enclosure_misaligned_top_lid_slices_tall_2x3_pin_header() -> Fallible {
+    // Exact SparkBench 100W bug repro: tall 2x3 gold pin header J2 (7.62 x 5.08 x 11.5 mm)
+    // seated on top of a 1.6 mm mainboard at (35, 20), reaching z = 13.1 mm.
+    // The enclosure top lid sits at z = 10.0..12.0 mm with a MISALIGNED cutout at x = 5..15 mm,
+    // so the solid lid literally slices through J2!
+    let header_port = MatingPort {
+        name: "mating".into(),
+        frame: PortFrame {
+            origin_nm: [Nm::ZERO, Nm::ZERO, nm(11.5)?],
+            mating_axis: [0.0, 0.0, 1.0],
+            index_axis: [1.0, 0.0, 0.0],
+        },
+        interface: PortInterface::PinHeader {
+            pitch_nm: nm(2.54)?,
+            row_pitch_nm: Some(nm(2.54)?),
+            rows: 2,
+            columns: 3,
+            gender: PortGender::Male,
+            shrouded: false,
+            post_length_nm: Some(nm(6.0)?),
+        },
+        keying: Keying::Symmetric180,
+        engagement_nm: nm(6.0)?,
+        keepout: None,
+        contacts: vec![PortContact {
+            index: 1,
+            terminal: PackageTerminalId(1),
+            position_nm: [Nm::ZERO, Nm::ZERO, nm(11.5)?],
+            contact_side: None,
+        }],
+        external: false,
+        origin: PortOrigin::Authored,
+    };
+    let proj = make_clean_board_with_component(
+        60.0,
+        40.0,
+        "J2",
+        [35.0, 20.0],
+        [7.62, 5.08, 11.5],
+        Some(header_port),
+    )?;
+    let mut spec = AssemblySpec::new(
+        "sparkbench-lid-repro",
+        vec![rigid_board("main", Some("A"), true, TransformSpec::IDENTITY)],
+    );
+    spec.linked_mechanicals
+        .push(LinkedMechanicalRef::new("enclosure", "enclosure.sc"));
+
+    let mut projects = BTreeMap::new();
+    projects.insert("main".to_owned(), &proj);
+
+    // Top lid z = 10..12 mm with cutout at x = 5..15 (MISALIGNED — J2 is at x = 35!).
+    let lid = merge_solid_boxes(
+        "enclosure",
+        "TopLid",
+        &[
+            ([-2.0, -2.0, 10.0], [5.0, 42.0, 12.0]),
+            ([15.0, -2.0, 10.0], [62.0, 42.0, 12.0]),
+            ([5.0, -2.0, 10.0], [15.0, 10.0, 12.0]),
+            ([5.0, 30.0, 10.0], [15.0, 42.0, 12.0]),
+        ],
+    );
+
+    let report =
+        check_assembly_with_mechanical_meshes(&spec, &projects, &AcyclicTreeSolver, &[lid])?;
+    assert!(!report.passed(), "misaligned lid must fail ERC");
+    let hit = report
+        .findings
+        .iter()
+        .find(|f| f.code == "assembly.enclosure_collision_3d")
+        .ok_or("expected assembly.enclosure_collision_3d finding")?;
+    assert_eq!(hit.severity, FindingSeverity::Error);
+    assert!(
+        hit.message.contains("main:J2") && hit.message.contains("TopLid"),
+        "expected J2 & TopLid in message: {}",
+        hit.message
+    );
+    assert_eq!(hit.boards, vec!["main".to_owned()]);
+    let at = hit.at_mm.ok_or("expected collision at_mm")?;
+    assert!(
+        (at[0] - 35.0).abs() < 5.0 && (at[1] - 20.0).abs() < 4.0 && (at[2] - 11.0).abs() < 2.0,
+        "at_mm should point right at the header/lid intersection, got {at:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn solid_enclosure_ray_cast_catches_component_buried_inside_thick_wall() -> Fallible {
+    // Small component R1 (2.0 x 1.2 x 0.8 mm) completely swallowed inside a huge solid wall
+    // [20..40, 10..30, 1.5..20.0] where zero mesh triangles cross R1's shrunk AABB!
+    let proj =
+        make_clean_board_with_component(60.0, 40.0, "R1", [30.0, 20.0], [2.0, 1.2, 0.8], None)?;
+    let mut spec = AssemblySpec::new(
+        "buried-comp",
+        vec![rigid_board("main", None, true, TransformSpec::IDENTITY)],
+    );
+    spec.linked_mechanicals
+        .push(LinkedMechanicalRef::new("enclosure", "enclosure.sc"));
+
+    let mut projects = BTreeMap::new();
+    projects.insert("main".to_owned(), &proj);
+
+    // Solid block strictly enclosing R1 ([29..31, 19.4..20.6, 1.6..2.4]) with margin on all 6 sides.
+    let thick_wall = solid_box_mesh("enclosure", "ThickBlock", [20.0, 10.0, 1.55], [40.0, 30.0, 20.0]);
+    let report = check_assembly_with_mechanical_meshes(
+        &spec,
+        &projects,
+        &AcyclicTreeSolver,
+        &[thick_wall],
+    )?;
+    assert!(!report.passed());
+    let hit = report
+        .findings
+        .iter()
+        .find(|f| f.code == "assembly.enclosure_collision_3d" && f.message.contains("main:R1"))
+        .ok_or("expected ray-cast containment collision on main:R1")?;
+    assert_eq!(hit.severity, FindingSeverity::Error);
+    assert!(
+        hit.message.contains("buried inside"),
+        "expected buried-inside message from ray-cast containment, got: {}",
+        hit.message
+    );
+    Ok(())
+}
+
+#[test]
+fn solid_enclosure_flush_seated_board_and_standoff_zero_false_positives() -> Fallible {
+    // Board bottom at z = 0.00 mm sits FLUSH on an internal enclosure shelf (z = -2.0..0.00 mm),
+    // and standoff H1 (height 10.00 mm on board top z = 1.6 mm -> top at z = 11.60 mm) seats
+    // FLUSH against an upper lid boss (z = 11.60..14.00 mm) with 0.00 mm gap!
+    let proj =
+        make_clean_board_with_component(50.0, 40.0, "H1", [10.0, 10.0], [5.0, 5.0, 10.0], None)?;
+    let board_top_z = proj.stackup.thickness_mm();
+    let standoff_top_z = board_top_z + 10.0;
+
+    let mut spec = AssemblySpec::new(
+        "flush-seated",
+        vec![rigid_board("main", None, true, TransformSpec::IDENTITY)],
+    );
+    spec.linked_mechanicals
+        .push(LinkedMechanicalRef::new("enclosure", "enclosure.sc"));
+
+    let mut projects = BTreeMap::new();
+    projects.insert("main".to_owned(), &proj);
+
+    let shelf = solid_box_mesh("enclosure", "BottomShelf", [0.0, 0.0, -2.0], [50.0, 40.0, 0.0]);
+    let lid_boss = solid_box_mesh(
+        "enclosure",
+        "LidBoss",
+        [5.0, 5.0, standoff_top_z],
+        [15.0, 15.0, standoff_top_z + 2.5],
+    );
+    let report = check_assembly_with_mechanical_meshes(
+        &spec,
+        &projects,
+        &AcyclicTreeSolver,
+        &[shelf, lid_boss],
+    )?;
+    assert!(
+        report.passed() && report.errors().count() == 0,
+        "flush-seated board/standoff must have 0 errors, got: {:?}",
+        report.findings
+    );
+    Ok(())
+}
+
+#[test]
+fn solid_enclosure_solid_wall_blocks_usbc_opening_keepout() -> Fallible {
+    // USB-C receptacle J1 placed near the Y=0 edge of the board, facing -Y,
+    // with explicit keepout (9.0 x 3.4 mm aperture, 12.0 mm reach along -Y).
+    let usbc_port = MatingPort {
+        name: "opening".into(),
+        frame: PortFrame {
+            origin_nm: [Nm::ZERO, nm(-3.5)?, nm(1.6)?],
+            mating_axis: [0.0, -1.0, 0.0],
+            index_axis: [1.0, 0.0, 0.0],
+        },
+        interface: PortInterface::PanelIo {
+            standard: "usb-c".into(),
+            gender: PortGender::Female,
+        },
+        keying: Keying::Symmetric180,
+        engagement_nm: nm(6.5)?,
+        keepout: Some(PortKeepout {
+            aperture_nm: [nm(9.0)?, nm(3.4)?],
+            corner_radius_nm: nm(1.2)?,
+            reach_nm: nm(12.0)?,
+        }),
+        contacts: vec![PortContact {
+            index: 1,
+            terminal: PackageTerminalId(1),
+            position_nm: [Nm::ZERO, nm(-1.0)?, nm(1.6)?],
+            contact_side: None,
+        }],
+        external: true,
+        origin: PortOrigin::Authored,
+    };
+    let proj = make_clean_board_with_component(
+        60.0,
+        40.0,
+        "J1",
+        [30.0, 4.0],
+        [9.0, 7.0, 3.2],
+        Some(usbc_port),
+    )?;
+    let mut spec = AssemblySpec::new(
+        "blocked-usbc",
+        vec![rigid_board("main", None, true, TransformSpec::IDENTITY)],
+    );
+    spec.linked_mechanicals
+        .push(LinkedMechanicalRef::new("enclosure", "enclosure.sc"));
+
+    let mut projects = BTreeMap::new();
+    projects.insert("main".to_owned(), &proj);
+
+    // Solid front wall at y = -4.0..-2.0 mm (J1 body stops at y = +0.5 mm so ZERO body collision,
+    // but J1's opening keepout shoots from y = +0.25 to -11.5 mm straight through the solid wall!).
+    let front_wall = solid_box_mesh("enclosure", "FrontWall", [-2.0, -4.0, -2.0], [62.0, -2.0, 15.0]);
+    let report = check_assembly_with_mechanical_meshes(
+        &spec,
+        &projects,
+        &AcyclicTreeSolver,
+        &[front_wall],
+    )?;
+    assert!(!report.passed());
+    assert!(
+        !report.has_code("assembly.enclosure_collision_3d"),
+        "body clears wall; only opening should be blocked: {:?}",
+        report.findings
+    );
+    let blocked = report
+        .findings
+        .iter()
+        .find(|f| f.code == "assembly.enclosure_opening_blocked")
+        .ok_or("expected assembly.enclosure_opening_blocked error")?;
+    assert_eq!(blocked.severity, FindingSeverity::Error);
+    assert!(
+        blocked.message.contains("main:J1:opening") && blocked.message.contains("FrontWall"),
+        "unexpected blocked message: {}",
+        blocked.message
+    );
+    assert!(blocked.at_mm.is_some());
+    Ok(())
+}
+
+#[test]
+fn solid_enclosure_aligned_cutouts_pass_with_zero_errors() -> Fallible {
+    // USB-C receptacle J1 facing -Y with keepout at x=30, z=3.2 (aperture 9 x 3.4 mm, reach 12 mm)
+    // inside a hollow enclosure with:
+    // - flush bottom shelf at z = -2.0..0.0 mm
+    // - top lid well above at z = 12.0..14.0 mm
+    // - front wall at y = -4.0..-2.0 mm WITH an aligned 10 x 5 mm cutout around (x=30, z=3.2)!
+    let usbc_port = MatingPort {
+        name: "opening".into(),
+        frame: PortFrame {
+            origin_nm: [Nm::ZERO, nm(-3.5)?, nm(1.6)?],
+            mating_axis: [0.0, -1.0, 0.0],
+            index_axis: [1.0, 0.0, 0.0],
+        },
+        interface: PortInterface::PanelIo {
+            standard: "usb-c".into(),
+            gender: PortGender::Female,
+        },
+        keying: Keying::Symmetric180,
+        engagement_nm: nm(6.5)?,
+        keepout: Some(PortKeepout {
+            aperture_nm: [nm(9.0)?, nm(3.4)?],
+            corner_radius_nm: nm(1.2)?,
+            reach_nm: nm(12.0)?,
+        }),
+        contacts: vec![PortContact {
+            index: 1,
+            terminal: PackageTerminalId(1),
+            position_nm: [Nm::ZERO, nm(-1.0)?, nm(1.6)?],
+            contact_side: None,
+        }],
+        external: true,
+        origin: PortOrigin::Authored,
+    };
+    let proj = make_clean_board_with_component(
+        60.0,
+        40.0,
+        "J1",
+        [30.0, 4.0],
+        [9.0, 7.0, 3.2],
+        Some(usbc_port),
+    )?;
+    let board_top_z = proj.stackup.thickness_mm();
+    let port_z = board_top_z + 1.6;
+
+    let mut spec = AssemblySpec::new(
+        "aligned-enclosure",
+        vec![rigid_board("main", None, true, TransformSpec::IDENTITY)],
+    );
+    spec.linked_mechanicals
+        .push(LinkedMechanicalRef::new("enclosure", "enclosure.sc"));
+
+    let mut projects = BTreeMap::new();
+    projects.insert("main".to_owned(), &proj);
+
+    let bottom = solid_box_mesh("enclosure", "Bottom", [-2.0, -4.0, -2.0], [62.0, 44.0, 0.0]);
+    let top = solid_box_mesh("enclosure", "TopLid", [-2.0, -4.0, 12.0], [62.0, 44.0, 14.0]);
+    let front_with_cutout = merge_solid_boxes(
+        "enclosure",
+        "FrontWall",
+        &[
+            ([-2.0, -4.0, 0.0], [25.0, -2.0, 12.0]),
+            ([35.0, -4.0, 0.0], [62.0, -2.0, 12.0]),
+            ([25.0, -4.0, 0.0], [35.0, -2.0, port_z - 2.5]),
+            ([25.0, -4.0, port_z + 2.5], [35.0, -2.0, 12.0]),
+        ],
+    );
+    let back = solid_box_mesh("enclosure", "BackWall", [-2.0, 42.0, 0.0], [62.0, 44.0, 12.0]);
+
+    let report = check_assembly_with_mechanical_meshes(
+        &spec,
+        &projects,
+        &AcyclicTreeSolver,
+        &[bottom, top, front_with_cutout, back],
+    )?;
+    assert!(
+        report.passed() && report.errors().count() == 0,
+        "properly cleared enclosure with aligned cutouts must have 0 errors, got: {:?}",
+        report.findings
+    );
     Ok(())
 }

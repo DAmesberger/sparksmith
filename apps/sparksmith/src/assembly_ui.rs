@@ -31,8 +31,9 @@ use sparksmith_assembly::{
     FfcPinOrder, FindingSeverity, FlexInterconnectInput, HarnessWire, MateKind, NetBridge,
     NetBridgePurpose, NetDomain, PinMapMode, PortRef, ResolvedAssembly, ResolvedFfc,
     ResolvedHarness, ResolvedInterconnect, ResolvedPort, TransformSpec, UnifiedAssemblyBom, bom,
-    build_unified_bom_with_resolved, check_placed_port_compatibility, check_resolved_assembly,
-    classify_net_name, collect_assembly_mesh_parts,
+    build_unified_bom_with_resolved, check_placed_port_compatibility,
+    check_resolved_assembly_with_mechanical_meshes, classify_net_name,
+    collect_assembly_mesh_parts,
 };
 use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
 use sparksmith_core::fabrication::panel_suggest::DepanelPreference;
@@ -1014,6 +1015,8 @@ pub struct AssemblyInspectorState {
     picking_add_board: Option<Receiver<Option<PathBuf>>>,
     picking_export_dir: Option<Receiver<Option<PathBuf>>>,
     mechanical_cache: MechanicalDesignCache,
+    container_mechanical_entries: BTreeMap<String, sparksmith_core::model::PreservedEntry>,
+    container_mechanical_manifest: Vec<(String, String)>,
 }
 
 impl Default for AssemblyInspectorState {
@@ -1077,6 +1080,8 @@ impl Default for AssemblyInspectorState {
             picking_add_board: None,
             picking_export_dir: None,
             mechanical_cache: MechanicalDesignCache::default(),
+            container_mechanical_entries: BTreeMap::new(),
+            container_mechanical_manifest: Vec::new(),
         }
     }
 }
@@ -1545,8 +1550,14 @@ impl AssemblyInspectorState {
             .map(|(k, v)| (k.clone(), v))
             .collect();
         let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) =
-            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
+        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
+            &candidate,
+            &refs,
+            base_dir,
+            &self.container_mechanical_entries,
+            &self.container_mechanical_manifest,
+            &mut self.mechanical_cache,
+        )?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1597,8 +1608,14 @@ impl AssemblyInspectorState {
             .map(|(k, v)| (k.clone(), v))
             .collect();
         let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) =
-            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
+        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
+            &candidate,
+            &refs,
+            base_dir,
+            &self.container_mechanical_entries,
+            &self.container_mechanical_manifest,
+            &mut self.mechanical_cache,
+        )?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1673,8 +1690,14 @@ impl AssemblyInspectorState {
             .map(|(k, v)| (k.clone(), v))
             .collect();
         let base_dir = loaded_mut.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) =
-            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
+        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
+            &candidate,
+            &refs,
+            base_dir,
+            &self.container_mechanical_entries,
+            &self.container_mechanical_manifest,
+            &mut self.mechanical_cache,
+        )?;
         loaded_mut.spec = candidate;
         loaded_mut.resolved = resolved;
         loaded_mut.report = report;
@@ -1726,8 +1749,14 @@ impl AssemblyInspectorState {
             .map(|(k, v)| (k.clone(), v))
             .collect();
         let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) =
-            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
+        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
+            &candidate,
+            &refs,
+            base_dir,
+            &self.container_mechanical_entries,
+            &self.container_mechanical_manifest,
+            &mut self.mechanical_cache,
+        )?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1788,8 +1817,14 @@ impl AssemblyInspectorState {
             .map(|(k, v)| (k.clone(), v))
             .collect();
         let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) =
-            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
+        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
+            &candidate,
+            &refs,
+            base_dir,
+            &self.container_mechanical_entries,
+            &self.container_mechanical_manifest,
+            &mut self.mechanical_cache,
+        )?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -1925,8 +1960,14 @@ impl AssemblyInspectorState {
             .map(|(k, v)| (k.clone(), v))
             .collect();
         let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) =
-            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
+        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
+            &candidate,
+            &refs,
+            base_dir,
+            &self.container_mechanical_entries,
+            &self.container_mechanical_manifest,
+            &mut self.mechanical_cache,
+        )?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
@@ -5091,6 +5132,19 @@ impl AssemblyInspectorState {
             }
         }
 
+        // Cache in-container mechanical entries for live 3D solid-mesh ERC.
+        self.container_mechanical_entries = workspace
+            .extra_entries
+            .iter()
+            .filter(|(k, _)| k.starts_with("mechanical/"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.container_mechanical_manifest = workspace
+            .mechanical
+            .iter()
+            .map(|m| (m.id.clone(), m.path.clone()))
+            .collect();
+
         // Solve only when every referenced board is loaded and the spec is valid;
         // surface any missing-board or solver error explicitly (never silently emit empty BOM).
         let refs: BTreeMap<String, &Project> =
@@ -5120,7 +5174,14 @@ impl AssemblyInspectorState {
                 Some(err),
             )
         } else {
-            match solve_assembly_full(&spec, &refs, None, &mut self.mechanical_cache) {
+            match solve_assembly_full_with_container(
+                &spec,
+                &refs,
+                None,
+                &self.container_mechanical_entries,
+                &self.container_mechanical_manifest,
+                &mut self.mechanical_cache,
+            ) {
                 Ok((r, rep, bom)) => (r, rep, bom, None),
                 Err(err) => (
                     empty_resolved_assembly(),
@@ -5305,7 +5366,8 @@ impl AssemblyInspectorState {
                 let is_collision = f.code.contains("collision")
                     || f.code.contains("clearance")
                     || f.code.contains("overlap")
-                    || f.code.contains("bounds");
+                    || f.code.contains("bounds")
+                    || f.code.contains("opening_blocked");
                 if !is_collision {
                     continue;
                 }
@@ -6838,42 +6900,86 @@ fn resolve_mechanical_design_path(
     }
 }
 
-/// Extract SolidCraft `NamedOrigin` ports for every `LinkedMechanicalRef` whose
-/// `.sc` file resolves on disk, reusing `cache` so unchanged files are never
-/// re-opened.
-fn extract_mechanical_ports(
+/// Load all resolvable SolidCraft `.sc` / `.solidcraft` designs for
+/// `spec.linked_mechanicals` (from external paths or in-container `mechanical/`
+/// payloads), reusing `cache` so unchanged designs are never re-opened.
+fn load_cached_mechanical_designs(
     spec: &AssemblySpec,
     base_dir: Option<&Path>,
+    container_entries: &BTreeMap<String, sparksmith_core::model::PreservedEntry>,
+    mechanical_manifest: &[(String, String)],
     cache: &mut MechanicalDesignCache,
-) -> BTreeMap<String, Vec<sparksmith_core::interface::package::PlacedPort>> {
+) -> BTreeMap<String, Arc<sparksmith_solidcraft::mechanical_mesh::LoadedMechanicalDesign>> {
+    let container_bytes: BTreeMap<String, &[u8]> = container_entries
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_slice()))
+        .collect();
     let mut out = BTreeMap::new();
     for lm in &spec.linked_mechanicals {
-        let Some(sc_path) = resolve_mechanical_design_path(lm.design_path.as_deref(), base_dir)
-        else {
-            continue;
-        };
-        if let Ok(loaded) = cache.load(&sc_path, None)
-            && !loaded.named_origins.is_empty()
+        if let Some(sc_path) = resolve_mechanical_design_path(lm.design_path.as_deref(), base_dir)
+            && let Ok(loaded) = cache.load(&sc_path, None)
         {
-            out.insert(lm.id.clone(), loaded.named_origins.clone());
+            out.insert(lm.id.clone(), loaded);
+            continue;
+        }
+        if let Some(bytes) = sparksmith_solidcraft::mechanical_mesh::find_container_mechanical_bytes(
+            lm,
+            &container_bytes,
+            mechanical_manifest,
+        ) && let Ok(loaded) = cache.load_bytes(bytes)
+        {
+            out.insert(lm.id.clone(), loaded);
         }
     }
     out
 }
 
 /// Solve an assembly with real SolidCraft `NamedOrigin` mechanical ports wired
-/// into [`ResolvedAssembly::solve_with`], then run ERC and unified BOM rollup
-/// against the exact solved poses.
+/// into [`ResolvedAssembly::solve_with`], then run full solid-mesh enclosure
+/// interference & opening-clearance ERC and unified BOM rollup against the
+/// exact solved poses.
 fn solve_assembly_full(
     spec: &AssemblySpec,
     projects: &BTreeMap<String, &Project>,
     base_dir: Option<&Path>,
     cache: &mut MechanicalDesignCache,
 ) -> Result<(ResolvedAssembly, AssemblyCheckReport, UnifiedAssemblyBom), String> {
-    let mech_ports = extract_mechanical_ports(spec, base_dir, cache);
+    solve_assembly_full_with_container(spec, projects, base_dir, &BTreeMap::new(), &[], cache)
+}
+
+fn solve_assembly_full_with_container(
+    spec: &AssemblySpec,
+    projects: &BTreeMap<String, &Project>,
+    base_dir: Option<&Path>,
+    container_entries: &BTreeMap<String, sparksmith_core::model::PreservedEntry>,
+    mechanical_manifest: &[(String, String)],
+    cache: &mut MechanicalDesignCache,
+) -> Result<(ResolvedAssembly, AssemblyCheckReport, UnifiedAssemblyBom), String> {
+    let loaded_mechs = load_cached_mechanical_designs(
+        spec,
+        base_dir,
+        container_entries,
+        mechanical_manifest,
+        cache,
+    );
+    let mech_ports: BTreeMap<String, Vec<sparksmith_core::interface::package::PlacedPort>> =
+        loaded_mechs
+            .iter()
+            .filter(|(_, d)| !d.named_origins.is_empty())
+            .map(|(id, d)| (id.clone(), d.named_origins.clone()))
+            .collect();
     let resolved =
         ResolvedAssembly::solve_with(spec, projects, &mech_ports, &SolidCraftAssemblySolver)?;
-    let report = check_resolved_assembly(spec, &resolved, projects)?;
+    let mut mech_meshes = Vec::new();
+    for (id, design) in &loaded_mechs {
+        let to_assembly = resolved
+            .mechanicals
+            .get(id)
+            .map_or(Transform3::IDENTITY, |rm| rm.transform);
+        mech_meshes.extend(design.to_assembly_solid_meshes(id, &to_assembly));
+    }
+    let report =
+        check_resolved_assembly_with_mechanical_meshes(spec, &resolved, projects, &mech_meshes)?;
     let bom = build_unified_bom_with_resolved(spec, &resolved, projects)?;
     Ok((resolved, report, bom))
 }
@@ -7096,8 +7202,14 @@ impl AssemblyInspectorState {
             .map(|(k, v)| (k.clone(), v))
             .collect();
         let base_dir = loaded.path.as_deref().and_then(Path::parent);
-        let (resolved, report, unified_bom) =
-            solve_assembly_full(&candidate, &refs, base_dir, &mut self.mechanical_cache)?;
+        let (resolved, report, unified_bom) = solve_assembly_full_with_container(
+            &candidate,
+            &refs,
+            base_dir,
+            &self.container_mechanical_entries,
+            &self.container_mechanical_manifest,
+            &mut self.mechanical_cache,
+        )?;
         loaded.spec = candidate;
         loaded.resolved = resolved;
         loaded.report = report;
