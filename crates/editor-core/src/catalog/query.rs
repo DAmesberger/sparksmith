@@ -244,7 +244,7 @@ pub struct FieldTest {
     pub unitless: bool,
 }
 
-/// The reserved completeness badges `has:` and `missing:` name.
+/// The reserved completeness and smart-part capability badges `has:` and `missing:` name.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Badge {
@@ -252,24 +252,103 @@ pub enum Badge {
     Footprint,
     Model,
     Mpn,
+    Pinout,
+    Blueprint,
+    PinRules,
+    MatingPorts,
+    Spice,
+    DigitalSim,
+    Ibis,
+    Touchstone,
+    Thermal,
 }
 
 impl Badge {
-    pub const ALL: [Self; 4] = [Self::Symbol, Self::Footprint, Self::Model, Self::Mpn];
+    /// Core readiness badges always shown in compact UI rows.
+    pub const CORE: [Self; 4] = [Self::Symbol, Self::Footprint, Self::Model, Self::Mpn];
+    /// Additive smart-part capability badges shown when present.
+    pub const CAPABILITIES: [Self; 9] = [
+        Self::Pinout,
+        Self::Blueprint,
+        Self::PinRules,
+        Self::MatingPorts,
+        Self::Spice,
+        Self::DigitalSim,
+        Self::Ibis,
+        Self::Touchstone,
+        Self::Thermal,
+    ];
+    pub const ALL: [Self; 13] = [
+        Self::Symbol,
+        Self::Footprint,
+        Self::Model,
+        Self::Mpn,
+        Self::Pinout,
+        Self::Blueprint,
+        Self::PinRules,
+        Self::MatingPorts,
+        Self::Spice,
+        Self::DigitalSim,
+        Self::Ibis,
+        Self::Touchstone,
+        Self::Thermal,
+    ];
+
+    /// Canonical snake_case key matching [`super::Badges`] field names.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Symbol => "symbol",
+            Self::Footprint => "footprint",
+            Self::Model => "model",
+            Self::Mpn => "mpn",
+            Self::Pinout => "pinout",
+            Self::Blueprint => "blueprint",
+            Self::PinRules => "pin_rules",
+            Self::MatingPorts => "mating_ports",
+            Self::Spice => "spice",
+            Self::DigitalSim => "digital_sim",
+            Self::Ibis => "ibis",
+            Self::Touchstone => "touchstone",
+            Self::Thermal => "thermal",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Symbol => "sym",
             Self::Footprint => "fp",
             Self::Model => "3D",
             Self::Mpn => "MPN",
+            Self::Pinout => "Pinout",
+            Self::Blueprint => "Blueprint",
+            Self::PinRules => "Pin rules",
+            Self::MatingPorts => "Ports",
+            Self::Spice => "SPICE",
+            Self::DigitalSim => "Digital",
+            Self::Ibis => "IBIS",
+            Self::Touchstone => "S-param",
+            Self::Thermal => "Thermal",
         }
     }
-    fn parse(text: &str) -> Option<Self> {
-        match text {
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match fold(text).as_str() {
             "symbol" | "sym" => Some(Self::Symbol),
             "footprint" | "fp" => Some(Self::Footprint),
             "3d" | "model" => Some(Self::Model),
             "mpn" => Some(Self::Mpn),
+            "pinout" | "pins" | "pin" => Some(Self::Pinout),
+            "blueprint" | "blueprints" | "bp" | "block" => Some(Self::Blueprint),
+            "pin_rules" | "pin-rules" | "pinrules" | "rules" => Some(Self::PinRules),
+            "mating_ports" | "mating-ports" | "matingports" | "ports" | "port" => {
+                Some(Self::MatingPorts)
+            }
+            "spice" => Some(Self::Spice),
+            "digital_sim" | "digital-sim" | "digitalsim" | "digital" | "verilog" | "vhdl"
+            | "verilog_ams" | "verilog-ams" => Some(Self::DigitalSim),
+            "ibis" => Some(Self::Ibis),
+            "touchstone" | "sparam" | "s-param" | "s_param" => Some(Self::Touchstone),
+            "thermal" => Some(Self::Thermal),
             _ => None,
         }
     }
@@ -877,8 +956,11 @@ fn predicate(
         }
         "has" | "missing" => {
             filter_op()?;
-            let badge = Badge::parse(&fold(value))
-                .ok_or_else(|| format!("‘{value}’ is not symbol, footprint, 3d or mpn"))?;
+            let badge = Badge::parse(&fold(value)).ok_or_else(|| {
+                format!(
+                    "‘{value}’ is not a known badge (symbol, footprint, 3d, mpn, pinout, blueprint, pin_rules, mating_ports, spice, digital_sim, ibis, touchstone, thermal)"
+                )
+            })?;
             return Ok(Term::Has {
                 badge,
                 present: folded == "has",

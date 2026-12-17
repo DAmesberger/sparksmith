@@ -3037,36 +3037,77 @@ fn template_preview(ui: &mut Ui, hit: &PresetHit) {
     });
 }
 
-/// The badges a row shows, always all four (with clear semantic tooltips).
+/// Semantic hover description for every readiness and capability badge.
+fn badge_tip(badge: catalog::Badge, present: bool) -> &'static str {
+    match (badge, present) {
+        (catalog::Badge::Symbol, true) => "Has schematic symbol",
+        (catalog::Badge::Symbol, false) => "Missing schematic symbol",
+        (catalog::Badge::Footprint, true) => "Has PCB footprint",
+        (catalog::Badge::Footprint, false) => "Missing PCB footprint",
+        (catalog::Badge::Model, true) => "Has 3D package model",
+        (catalog::Badge::Model, false) => "Missing 3D package model",
+        (catalog::Badge::Mpn, true) => "Orderable manufacturer part number",
+        (catalog::Badge::Mpn, false) => "Generic component (no MPN assigned)",
+        (catalog::Badge::Pinout, true) => "Has pinout metadata",
+        (catalog::Badge::Pinout, false) => "No pinout metadata",
+        (catalog::Badge::Blueprint, true) => "Has reference layout blueprint",
+        (catalog::Badge::Blueprint, false) => "No reference layout blueprint",
+        (catalog::Badge::PinRules, true) => "Has smart pin rules",
+        (catalog::Badge::PinRules, false) => "No smart pin rules",
+        (catalog::Badge::MatingPorts, true) => "Has 3D mating ports",
+        (catalog::Badge::MatingPorts, false) => "No 3D mating ports",
+        (catalog::Badge::Spice, true) => "Has SPICE simulation model",
+        (catalog::Badge::Spice, false) => "No SPICE simulation model",
+        (catalog::Badge::DigitalSim, true) => "Has digital / HDL simulation model",
+        (catalog::Badge::DigitalSim, false) => "No digital / HDL simulation model",
+        (catalog::Badge::Ibis, true) => "Has IBIS simulation model",
+        (catalog::Badge::Ibis, false) => "No IBIS simulation model",
+        (catalog::Badge::Touchstone, true) => "Has Touchstone S-parameter model",
+        (catalog::Badge::Touchstone, false) => "No Touchstone S-parameter model",
+        (catalog::Badge::Thermal, true) => "Has thermal ratings",
+        (catalog::Badge::Thermal, false) => "No thermal ratings",
+    }
+}
+
+/// The core readiness badges a row shows, always all four (with clear semantic tooltips).
 fn badges(entry: &CatalogEntry) -> [kit::SearchBadge<'static>; 4] {
-    catalog::Badge::ALL.map(|badge| {
+    catalog::Badge::CORE.map(|badge| {
         let present = entry.badges.get(badge);
-        let tip = match (badge, present) {
-            (catalog::Badge::Symbol, true) => "Has schematic symbol",
-            (catalog::Badge::Symbol, false) => "Missing schematic symbol",
-            (catalog::Badge::Footprint, true) => "Has PCB footprint",
-            (catalog::Badge::Footprint, false) => "Missing PCB footprint",
-            (catalog::Badge::Model, true) => "Has 3D package model",
-            (catalog::Badge::Model, false) => "Missing 3D package model",
-            (catalog::Badge::Mpn, true) => "Orderable manufacturer part number",
-            (catalog::Badge::Mpn, false) => "Generic component (no MPN assigned)",
-        };
         kit::SearchBadge {
             label: badge.label(),
             present,
-            tip,
+            accent: false,
+            tip: badge_tip(badge, present),
         }
     })
 }
 
-/// Badges displayed in the Place palette row list: omit the absent `MPN` chip
-/// on generic components so it never visually mimics an active orderable MPN
-/// badge in Light mode (P1-8 / P2 polish).
-fn visible_row_badges(entry: &CatalogEntry) -> Vec<kit::SearchBadge<'static>> {
-    badges(entry)
+/// Active smart-part capability badges, rendered as subtle accent pills only when present.
+fn capability_badges(entry: &CatalogEntry) -> Vec<kit::SearchBadge<'static>> {
+    catalog::Badge::CAPABILITIES
         .into_iter()
-        .filter(|b| !(b.label == "MPN" && !b.present && entry.kind == DefinitionKind::Component))
+        .filter(|badge| entry.badges.get(*badge))
+        .map(|badge| kit::SearchBadge {
+            label: badge.label(),
+            present: true,
+            accent: true,
+            tip: badge_tip(badge, true),
+        })
         .collect()
+}
+
+/// Badges displayed in the Place palette row list: active smart-part capability
+/// pills followed by the compact core readiness row (omitting the absent `MPN`
+/// chip on generic components so it never visually mimics an active orderable
+/// MPN badge in Light mode).
+fn visible_row_badges(entry: &CatalogEntry) -> Vec<kit::SearchBadge<'static>> {
+    let mut out = capability_badges(entry);
+    out.extend(
+        badges(entry).into_iter().filter(|b| {
+            !(b.label == "MPN" && !b.present && entry.kind == DefinitionKind::Component)
+        }),
+    );
+    out
 }
 
 fn detail(entry: &CatalogEntry, rows: &RowContext) -> String {
@@ -3213,17 +3254,27 @@ fn choice(ui: &mut Ui, pick: &FolderPick, message: &str) -> Option<Choice> {
     chosen
 }
 
-/// The present badges, then the missing ones: "sym · fp · 3D · no MPN".
+/// The present core readiness badges, then the missing ones: `"sym · fp · 3D · no MPN"`.
 fn has_line(badges: &catalog::Badges) -> String {
-    let present = catalog::Badge::ALL
+    let present = catalog::Badge::CORE
         .iter()
         .filter(|b| badges.get(**b))
         .map(|b| b.label().to_owned());
-    let missing = catalog::Badge::ALL
+    let missing = catalog::Badge::CORE
         .iter()
         .filter(|b| !badges.get(**b))
         .map(|b| format!("no {}", b.label()));
     present.chain(missing).collect::<Vec<_>>().join(" · ")
+}
+
+/// Active smart-part capability badges for the preview pane: e.g. `"Pinout · SPICE · Thermal"`.
+fn capabilities_line(badges: &catalog::Badges) -> String {
+    catalog::Badge::CAPABILITIES
+        .iter()
+        .filter(|b| badges.get(**b))
+        .map(|b| b.label())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// The field values a row shows, shown fields first: "10 kΩ · ±1%".
@@ -3275,6 +3326,10 @@ fn folder_preview(ui: &mut Ui, entry: &CatalogEntry, source: &str) {
             kit::value_row(ui, "Package", &entry.packages.join(", "));
         }
         kit::value_row(ui, "Has", &has_line(&entry.badges));
+        let capabilities = capabilities_line(&entry.badges);
+        if !capabilities.is_empty() {
+            kit::value_row(ui, "Capabilities", &capabilities);
+        }
         kit::hint(
             ui,
             "Placing copies it into the project",
@@ -3908,6 +3963,10 @@ fn component_section(
             }
         }
         kit::value_row(ui, "Has", &has_line(&entry.badges));
+        let capabilities = capabilities_line(&entry.badges);
+        if !capabilities.is_empty() {
+            kit::value_row(ui, "Capabilities", &capabilities);
+        }
         if entry.draft {
             kit::hint(
                 ui,
@@ -5777,5 +5836,121 @@ mod tests {
             "fiducial must remain Direct (not PlaceInSchematic): {fid_action:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn capability_badges_render_only_when_present_and_cover_all_13_tips() {
+        let mut entry = CatalogEntry {
+            source: Source::Project,
+            kind: DefinitionKind::Component,
+            lineage: sparksmith_core::ids::DefinitionId(42),
+            revision: Some(sparksmith_core::ids::Revision::FIRST),
+            name: "Smart MCU".into(),
+            description: String::new(),
+            draft: false,
+            fields: Vec::new(),
+            packages: Vec::new(),
+            badges: catalog::Badges {
+                symbol: true,
+                footprint: true,
+                model: true,
+                mpn: false,
+                pinout: true,
+                blueprint: true,
+                pin_rules: true,
+                mating_ports: false,
+                spice: true,
+                digital_sim: true,
+                ibis: false,
+                touchstone: false,
+                thermal: true,
+            },
+            used: 0,
+            manufacturer: None,
+            mpn: None,
+            implements: None,
+            source_lineage: None,
+            update: None,
+            origin: None,
+            shapes: Vec::new(),
+            generated: None,
+            takes: Vec::new(),
+            recipe: None,
+            fits: Vec::new(),
+            reference_blocks: Vec::new(),
+            advisory: None,
+        };
+
+        // Core row always stays 4 items (symbol, footprint, 3D, MPN).
+        let core: Vec<(&str, bool, bool)> = badges(&entry)
+            .iter()
+            .map(|b| (b.label, b.present, b.accent))
+            .collect();
+        assert_eq!(
+            core,
+            [
+                ("sym", true, false),
+                ("fp", true, false),
+                ("3D", true, false),
+                ("MPN", false, false),
+            ]
+        );
+
+        // Row badges include only active capabilities (as accent pills) + visible core badges.
+        let visible: Vec<(&str, bool, bool)> = visible_row_badges(&entry)
+            .iter()
+            .map(|b| (b.label, b.present, b.accent))
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                ("Pinout", true, true),
+                ("Blueprint", true, true),
+                ("Pin rules", true, true),
+                ("SPICE", true, true),
+                ("Digital", true, true),
+                ("Thermal", true, true),
+                ("sym", true, false),
+                ("fp", true, false),
+                ("3D", true, false),
+            ]
+        );
+
+        // `has_line` stays the compact core readiness summary; `capabilities_line`
+        // lists active smart-part capabilities only.
+        assert_eq!(has_line(&entry.badges), "sym · fp · 3D · no MPN");
+        assert_eq!(
+            capabilities_line(&entry.badges),
+            "Pinout · Blueprint · Pin rules · SPICE · Digital · Thermal"
+        );
+
+        // A plain part with no capabilities shows only the compact core badges.
+        entry.badges = catalog::Badges {
+            symbol: true,
+            footprint: true,
+            model: false,
+            mpn: false,
+            ..catalog::Badges::default()
+        };
+        let plain: Vec<(&str, bool, bool)> = visible_row_badges(&entry)
+            .iter()
+            .map(|b| (b.label, b.present, b.accent))
+            .collect();
+        assert_eq!(
+            plain,
+            [
+                ("sym", true, false),
+                ("fp", true, false),
+                ("3D", false, false),
+            ]
+        );
+        assert_eq!(has_line(&entry.badges), "sym · fp · no 3D · no MPN");
+        assert!(capabilities_line(&entry.badges).is_empty());
+
+        // All 13 Badge variants have non-empty tips for both present and missing states.
+        for badge in catalog::Badge::ALL {
+            assert!(!badge_tip(badge, true).is_empty());
+            assert!(!badge_tip(badge, false).is_empty());
+        }
     }
 }
