@@ -18,6 +18,10 @@ on:
         description: "Sign the macOS package with Developer ID and notarize it (needs the signing secrets; docs/releasing.md)"
         type: boolean
         default: false
+      release:
+        description: "Build with --release (enables update checks in the packaged app)"
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -69,7 +73,12 @@ jobs:
           SPARKSMITH_MAC_SIGNING: ${{ env.SIGNED == 'true' && 'required' || '' }}
           SPARKSMITH_NOTARY_KEY_ID: ${{ env.SIGNED == 'true' && secrets.APPSTORE_API_KEY_ID || '' }}
           SPARKSMITH_NOTARY_ISSUER: ${{ env.SIGNED == 'true' && secrets.APPSTORE_API_ISSUER_ID || '' }}
-        run: cargo xtask package --out packages
+        run: |
+          flags=""
+          if [ "${{ inputs.release }}" = "true" ] || [ "${{ inputs.signed }}" = "true" ]; then
+            flags="--release"
+          fi
+          cargo xtask package --out packages $flags
       - name: Install a display and a software Vulkan driver
         if: runner.os == 'Linux'
         run: |
