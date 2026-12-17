@@ -28,6 +28,13 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
+pub mod perimeter_dp;
+pub use perimeter_dp::{
+    ComponentEscapeCongestion, EscapeCongestionSummary, EscapeState, PackageSide,
+    PadAccessPreflight, PerimeterKind, SideDualWeights, SideEscapeCongestion,
+    analyze_escape_congestion, preflight_perimeter_access, score_instance_escape_at_rotation,
+};
+
 /// Request payload for `layout.fanout`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -123,6 +130,7 @@ pub struct FanoutReport {
 pub struct FanoutPlan {
     pub edits: RouteEditSet,
     pub report: FanoutReport,
+    pub congestion: EscapeCongestionSummary,
 }
 
 // ---------------------------------------------------------------------------
@@ -422,7 +430,7 @@ pub fn plan_fanout(project: &Project, request: &FanoutRequest) -> Result<FanoutP
 
     let baseline_drc = fanout_drc_keys(project);
     let mut work = project.clone();
-    let report = apply_fanout_inner(&mut work, request, None, &baseline_drc);
+    let (report, congestion) = apply_fanout_inner(&mut work, request, None, &baseline_drc);
     let edits = diff_route_edits(project, &work);
 
     let after_drc = fanout_drc_keys(&work);
@@ -440,12 +448,14 @@ pub fn plan_fanout(project: &Project, request: &FanoutRequest) -> Result<FanoutP
     Ok(FanoutPlan {
         edits,
         report: final_report,
+        congestion,
     })
 }
 
-/// Optional Stage 0.5 of `plan_autoroute`: runs automatic BGA / fine-pitch
-/// escape fanout ONLY on qualifying high-pin-count BGA grids (`>= 16` pads,
-/// `>= 4x4`) with open connections so inner balls escape cleanly before global
+/// Stage 2 of `plan_autoroute`: runs automatic BGA dogbone MCF escape AND
+/// unified cyclic perimeter DP escape on qualifying high-pin-count BGA grids
+/// (`>= 16` active pads) and fine-pitch perimeter packages (QFN/QFP/USB-C/FFC,
+/// `pitch <= 0.65 mm`, `>= 12` active pads) with open connections before global
 /// PathFinder negotiation.
 pub(crate) fn apply_stage_fanout(
     work: &mut Project,
@@ -454,8 +464,9 @@ pub(crate) fn apply_stage_fanout(
 ) -> FanoutReport {
     // Only fan out nets that actually have open connections and are not
     // differential pairs (which are realized coupled in Stage 2a at exact
-    // impedance-matched width and gap). Single-pin / unconnected pads must
-    // never receive stub tracks that would create `board.track_dangling`.
+    // impedance-matched width and gap). Single-pin / unconnected / `no_connect`
+    // pads must never receive stub tracks that would create `board.track_dangling`.
+    let (active_terminals_by_net, plane_nets) = fanout_net_obligations(work);
     let graph = CopperGraph::of(work);
     let mut open_nets: BTreeSet<Id> = graph.airwires().into_iter().map(|(a, _)| a.net).collect();
     for dp in &work.rules.diff_pairs {
@@ -472,32 +483,39 @@ pub(crate) fn apply_stage_fanout(
     let all_pads = layout::pads(work);
     let mut smd_by_inst: BTreeMap<Id, Vec<WorldPad>> = BTreeMap::new();
     for p in all_pads {
-        if !p.through && open_nets.contains(&p.net) {
+        if !p.through
+            && open_nets.contains(&p.net)
+            && pad_has_fanout_obligation(work, &p, &active_terminals_by_net, &plane_nets)
+        {
             smd_by_inst.entry(p.instance).or_default().push(p);
         }
     }
-    // Auto-trigger in Stage 0.5 only on genuine BGA grid arrays (>= 16 active
-    // SMD pads with >= 4 interior balls) so standard modules/QFNs with a single
-    // central thermal pad stay untouched.
-    let mut bga_instances = Vec::new();
+    // Auto-trigger in Stage 2 on genuine BGA grid arrays (`>= 16` active pads)
+    // AND fine-pitch perimeter packages (`QFN`, `QFP`, `FFC-ZIF`, `USB-C`,
+    // `pitch <= 0.65 mm`, `>= 12` active pads).
+    let mut target_instances = Vec::new();
     for (inst_id, pads) in &smd_by_inst {
-        if pads.len() < 16 {
-            continue;
-        }
-        if matches!(classify_package_pads(pads), PackageTopology::BgaGrid { .. }) {
-            bga_instances.push(*inst_id);
+        match classify_package_pads(pads) {
+            PackageTopology::BgaGrid { .. } if pads.len() >= 16 => {
+                target_instances.push(*inst_id);
+            }
+            PackageTopology::Perimeter { pitch, .. } if pads.len() >= 12 && pitch <= 0.65 => {
+                target_instances.push(*inst_id);
+            }
+            _ => {}
         }
     }
-    if bga_instances.is_empty() {
+    if target_instances.is_empty() {
         return FanoutReport::default();
     }
     let baseline_drc = fanout_drc_keys(work);
     let req = FanoutRequest {
-        instances: bga_instances,
+        instances: target_instances,
         mode,
         ..Default::default()
     };
-    apply_fanout_inner(work, &req, Some(&open_nets), &baseline_drc)
+    let (report, _) = apply_fanout_inner(work, &req, Some(&open_nets), &baseline_drc);
+    report
 }
 
 /// Compute `(active_terminals_by_net, plane_nets)` for fanout obligation checks.
@@ -505,7 +523,7 @@ pub(crate) fn apply_stage_fanout(
 /// A terminal counts as active only when its owning instance does NOT mark it
 /// in `no_connect`. A net is in `plane_nets` when it owns at least one
 /// board-scale copper plane fill to stitch to.
-fn fanout_net_obligations(project: &Project) -> (BTreeMap<Id, usize>, BTreeSet<Id>) {
+pub(crate) fn fanout_net_obligations(project: &Project) -> (BTreeMap<Id, usize>, BTreeSet<Id>) {
     let mut active_terminals_by_net: BTreeMap<Id, usize> = BTreeMap::new();
     let mut plane_nets: BTreeSet<Id> = BTreeSet::new();
     for net in &project.nets {
@@ -609,8 +627,9 @@ fn apply_fanout_inner(
     request: &FanoutRequest,
     scope: Option<&BTreeSet<Id>>,
     baseline_drc: &BTreeMap<String, String>,
-) -> FanoutReport {
+) -> (FanoutReport, EscapeCongestionSummary) {
     let mut report = FanoutReport::default();
+    let mut congestion = EscapeCongestionSummary::default();
     let targets = if request.instances.is_empty() {
         auto_select_instances(work, scope)
     } else {
@@ -620,7 +639,7 @@ fn apply_fanout_inner(
         v
     };
     if targets.is_empty() {
-        return report;
+        return (report, congestion);
     }
 
     let (active_terminals_by_net, plane_nets) = fanout_net_obligations(work);
@@ -645,48 +664,63 @@ fn apply_fanout_inner(
         report.instances_processed += 1;
 
         let topo = classify_package_pads(&inst_pads);
-        let (inst_results, cost_nm) = match topo {
+        let (inst_results, cost_nm, inst_cong) = match topo {
             PackageTopology::BgaGrid {
                 xs,
                 ys,
                 pitch_x,
                 pitch_y,
                 pad_rc,
-            } => fanout_bga_mcf(
-                work,
-                &space,
-                inst_id,
-                &inst_pads,
-                &xs,
-                &ys,
-                pitch_x,
-                pitch_y,
-                &pad_rc,
-                request,
-                margin,
-                baseline_drc,
-            ),
+            } => {
+                let (res, cost) = fanout_bga_mcf(
+                    work,
+                    &space,
+                    inst_id,
+                    &inst_pads,
+                    &xs,
+                    &ys,
+                    pitch_x,
+                    pitch_y,
+                    &pad_rc,
+                    request,
+                    margin,
+                    baseline_drc,
+                );
+                (res, cost, None)
+            }
             PackageTopology::Perimeter {
                 min_x,
                 max_x,
                 min_y,
                 max_y,
                 pitch,
-            } => fanout_perimeter_mcf(
-                work,
-                &space,
-                inst_id,
-                &inst_pads,
-                min_x,
-                max_x,
-                min_y,
-                max_y,
-                pitch,
-                request,
-                margin,
-                baseline_drc,
-            ),
+            } => {
+                let (res, cost, cong) = fanout_perimeter_dp(
+                    work,
+                    &space,
+                    inst_id,
+                    &inst_pads,
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                    pitch,
+                    request,
+                    margin,
+                    baseline_drc,
+                );
+                (res, cost, Some(cong))
+            }
         };
+
+        if let Some(c) = inst_cong {
+            congestion.total_pads += c.total_pads;
+            congestion.total_escaped_pads += c.escaped_pads;
+            congestion.total_blocked_pads += c.blocked_pads.len();
+            congestion.max_component_pressure_ppm =
+                congestion.max_component_pressure_ppm.max(c.pressure_ppm);
+            congestion.components.push(c);
+        }
 
         let escaped_cnt = inst_results.iter().filter(|r| r.escaped).count();
         let failed_cnt = inst_results.len() - escaped_cnt;
@@ -707,7 +741,7 @@ fn apply_fanout_inner(
         report.pads.extend(inst_results);
     }
 
-    report
+    (report, congestion)
 }
 
 // ---------------------------------------------------------------------------
@@ -715,14 +749,14 @@ fn apply_fanout_inner(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-struct PlannedEscape {
-    pad_idx: usize,
-    escape_layer: CopperLayer,
-    via_pos: Option<Point>,
-    via_kind: Option<ViaSiteKind>,
-    via_fill: ViaFill,
-    waypoints: Vec<Point>,
-    ring_depth: usize,
+pub(crate) struct PlannedEscape {
+    pub(crate) pad_idx: usize,
+    pub(crate) escape_layer: CopperLayer,
+    pub(crate) via_pos: Option<Point>,
+    pub(crate) via_kind: Option<ViaSiteKind>,
+    pub(crate) via_fill: ViaFill,
+    pub(crate) waypoints: Vec<Point>,
+    pub(crate) ring_depth: usize,
 }
 
 /// Computes a legal HDI via chain connecting `from_layer` to `to_layer` on
@@ -1588,11 +1622,11 @@ fn fanout_bga_mcf(
 }
 
 // ---------------------------------------------------------------------------
-// Perimeter Fine-Pitch (0.4–0.5 mm QFN / QFP / USB-C) Yan-Wong MCF Escape
+// Perimeter Fine-Pitch (QFN / QFP / Dual-Row USB-C / FFC-ZIF) Cyclic DP Escape
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn fanout_perimeter_mcf(
+fn fanout_perimeter_dp(
     work: &mut Project,
     space: &RouteSpace,
     inst_id: Id,
@@ -1605,241 +1639,45 @@ fn fanout_perimeter_mcf(
     request: &FanoutRequest,
     margin: f64,
     baseline_drc: &BTreeMap<String, String>,
-) -> (Vec<FanoutPadResult>, i64) {
+) -> (Vec<FanoutPadResult>, i64, ComponentEscapeCongestion) {
     let pad_layer = CopperLayer::from(pads[0].layer);
-    let stack_layers = work.stackup.layers();
-    let escape_layers: Vec<CopperLayer> = if request.layers.is_empty() {
-        default_escape_layers(work, &stack_layers)
-    } else {
-        request
-            .layers
-            .iter()
-            .copied()
-            .filter(|l| stack_layers.contains(l))
-            .collect()
-    };
     let (default_drill, default_via_d) = work.rules.via_size(None).value;
-    let cx = 0.5 * (min_x + max_x);
-    let cy = 0.5 * (min_y + max_y);
 
-    // Group pads by package side (North, South, East, West) and sort along each side.
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    enum EdgeSide {
-        South,
-        East,
-        North,
-        West,
-    }
-    let mut side_groups: BTreeMap<EdgeSide, Vec<usize>> = BTreeMap::new();
-    for (pi, pad) in pads.iter().enumerate() {
-        let d_left = (pad.position[0] - min_x).abs();
-        let d_right = (max_x - pad.position[0]).abs();
-        let d_bot = (pad.position[1] - min_y).abs();
-        let d_top = (max_y - pad.position[1]).abs();
-        let side = if d_bot <= d_left && d_bot <= d_right && d_bot <= d_top {
-            EdgeSide::South
-        } else if d_top <= d_left && d_top <= d_right {
-            EdgeSide::North
-        } else if d_left <= d_right {
-            EdgeSide::West
-        } else {
-            EdgeSide::East
-        };
-        side_groups.entry(side).or_default().push(pi);
-    }
-    for (side, list) in &mut side_groups {
-        list.sort_by(|&a, &b| match side {
-            EdgeSide::South | EdgeSide::North => pads[a].position[0]
-                .total_cmp(&pads[b].position[0])
-                .then(pads[a].pad.cmp(&pads[b].pad)),
-            EdgeSide::West | EdgeSide::East => pads[a].position[1]
-                .total_cmp(&pads[b].position[1])
-                .then(pads[a].pad.cmp(&pads[b].pad)),
-        });
-    }
+    let dp_sol = perimeter_dp::solve_perimeter_dp(
+        work,
+        Some(space),
+        inst_id,
+        pads,
+        min_x,
+        max_x,
+        min_y,
+        max_y,
+        pitch,
+        &request.layers,
+        request.allow_microvia,
+        margin,
+        None,
+    );
 
-    // Build Yan-Wong MCF assigning every perimeter pad to a unique non-overlapping
-    // radial escape slot (direct on `pad_layer`, OR staggered fanout via to inner
-    // plane/layer for plane-filled rails).
-    let mut mcf = MinCostFlow::new(2);
-    let source = 0usize;
-    let sink = 1usize;
+    // Realize inner-ring / via-drop and direct escapes cleanly in deterministic order
+    // (direct/ring-0 stubs first, then staggered outer rings, tie-broken by PadId).
+    let mut ordered_plans = dp_sol.plans.clone();
+    ordered_plans.sort_by(|a, b| {
+        a.via_pos
+            .is_some()
+            .cmp(&b.via_pos.is_some())
+            .then(a.ring_depth.cmp(&b.ring_depth))
+            .then(pads[a.pad_idx].pad.cmp(&pads[b.pad_idx].pad))
+    });
 
-    let mut pad_nodes = Vec::with_capacity(pads.len());
-    for _ in 0..pads.len() {
-        let u = mcf.add_node();
-        mcf.add_edge(source, u, 1, 0);
-        pad_nodes.push(u);
-    }
-
-    #[derive(Clone, Debug)]
-    struct PerimSlot {
-        escape_layer: CopperLayer,
-        via_pos: Option<Point>,
-        via_kind: Option<ViaSiteKind>,
-        waypoints: Vec<Point>,
-    }
-    let mut slots: Vec<PerimSlot> = Vec::new();
-    let mut node_to_slot: BTreeMap<usize, usize> = BTreeMap::new();
-
-    let via_pitch = (default_via_d + 0.25).max(0.85);
-    let stagger_rows = ((via_pitch / pitch.max(0.2)).ceil() as usize).clamp(1, 4);
-
-    for (side, list) in &side_groups {
-        let count = list.len();
-        let (out_n, tang): ([f64; 2], [f64; 2]) = match side {
-            EdgeSide::South => ([0.0, -1.0], [1.0, 0.0]),
-            EdgeSide::North => ([0.0, 1.0], [1.0, 0.0]),
-            EdgeSide::West => ([-1.0, 0.0], [0.0, 1.0]),
-            EdgeSide::East => ([1.0, 0.0], [0.0, 1.0]),
-        };
-
-        for (rank, &pi) in list.iter().enumerate() {
-            let pad = &pads[pi];
-            let pad_half_out = if out_n[0].abs() > 0.5 {
-                0.5 * pad.size[0]
-            } else {
-                0.5 * pad.size[1]
-            };
-            // Fan angle spread from edge center so outer pins flare gently while
-            // center pins run straight out, keeping exact lateral clearance!
-            let center_offset = rank as f64 - 0.5 * (count.saturating_sub(1)) as f64;
-            let flare_step = (margin * 0.12).min(0.25);
-            let exit_stub_len = (pad_half_out + 0.35).max(0.55);
-            let p_exit = [
-                pad.position[0] + out_n[0] * exit_stub_len,
-                pad.position[1] + out_n[1] * exit_stub_len,
-            ];
-            let fan_dist = margin.max(exit_stub_len + 0.5);
-            let p_fan = [
-                pad.position[0] + out_n[0] * fan_dist + tang[0] * (center_offset * flare_step),
-                pad.position[1] + out_n[1] * fan_dist + tang[1] * (center_offset * flare_step),
-            ];
-
-            // Slot A: Direct pad-layer radial fanout (capacity 1, lowest cost).
-            let slot_node = mcf.add_node();
-            let slot_idx = slots.len();
-            slots.push(PerimSlot {
-                escape_layer: pad_layer,
-                via_pos: None,
-                via_kind: None,
-                waypoints: vec![p_exit, p_fan],
-            });
-            node_to_slot.insert(slot_node, slot_idx);
-            let direct_cost = mm_to_nm(distance(pad.position, p_exit) + distance(p_exit, p_fan));
-            mcf.add_edge(pad_nodes[pi], slot_node, 1, direct_cost);
-            mcf.add_edge(slot_node, sink, 1, 0);
-
-            // Slot B: Staggered fanout via drop onto inner/opposite layer (preferred
-            // for plane-filled rails, or as secondary escape slot if direct is blocked).
-            let own_planes = own_plane_layers(work, pad.net);
-            let target_via_layer = own_planes
-                .first()
-                .copied()
-                .or_else(|| escape_layers.iter().copied().find(|&l| l != pad_layer));
-            if let Some(vlayer) = target_via_layer
-                && via_class::check_change(work, pad.net, vlayer, true).is_ok()
-            {
-                let row_idx = rank % stagger_rows;
-                let via_dist = pad_half_out + 0.55 + row_idx as f64 * via_pitch;
-                let vpos_nom = [
-                    pad.position[0] + out_n[0] * via_dist,
-                    pad.position[1] + out_n[1] * via_dist,
-                ];
-                let space_site = space
-                    .via_sites
-                    .iter()
-                    .filter(|vs| {
-                        (request.allow_microvia || vs.kind.is_through())
-                            && vs.layers.contains(&vlayer)
-                            && distance(vs.position, vpos_nom) <= 0.3
-                    })
-                    .min_by(|a, b| {
-                        distance(a.position, vpos_nom)
-                            .total_cmp(&distance(b.position, vpos_nom))
-                            .then(a.id.cmp(&b.id))
-                    });
-                let (vpos, vkind) = if let Some(vs) = space_site {
-                    (vs.position, vs.kind)
-                } else {
-                    (vpos_nom, ViaSiteKind::Through)
-                };
-                let vnode = mcf.add_node();
-                let vslot_idx = slots.len();
-                let post_via_wp = if own_planes.contains(&vlayer) {
-                    Vec::new()
-                } else {
-                    vec![[vpos[0] + out_n[0] * 0.8, vpos[1] + out_n[1] * 0.8]]
-                };
-                slots.push(PerimSlot {
-                    escape_layer: vlayer,
-                    via_pos: Some(vpos),
-                    via_kind: Some(vkind),
-                    waypoints: post_via_wp,
-                });
-                node_to_slot.insert(vnode, vslot_idx);
-                // Prefer plane-via drops strongly for plane-filled rails; otherwise prefer direct top escape.
-                let via_cost = if own_planes.contains(&vlayer) {
-                    mm_to_nm(via_dist * 0.5)
-                } else {
-                    mm_to_nm(via_dist + 3.0)
-                };
-                mcf.add_edge(pad_nodes[pi], vnode, 1, via_cost);
-                mcf.add_edge(vnode, sink, 1, 0);
-            }
-        }
-    }
-
-    let _ = (cx, cy);
-    let (_flow, flow_cost_nm) = mcf.min_cost_max_flow(source, sink, pads.len() as i32);
-
-    let mut results = Vec::with_capacity(pads.len());
-    for (pi, pad) in pads.iter().enumerate() {
-        let Some(node_path) = mcf.peel_unit_path(pad_nodes[pi], sink) else {
-            results.push(FanoutPadResult {
-                instance: inst_id,
-                pad: pad.pad,
-                net: pad.net,
-                escaped: false,
-                layer: pad_layer,
-                via_position: None,
-                via_kind: None,
-                escape_point: None,
-                reason: Some("No perimeter escape slot available".into()),
-            });
-            continue;
-        };
-        let slot = node_path
-            .iter()
-            .find_map(|u| node_to_slot.get(u).map(|&si| &slots[si]));
-        let Some(slot) = slot else {
-            results.push(FanoutPadResult {
-                instance: inst_id,
-                pad: pad.pad,
-                net: pad.net,
-                escaped: false,
-                layer: pad_layer,
-                via_position: None,
-                via_kind: None,
-                escape_point: None,
-                reason: Some("Empty perimeter escape slot".into()),
-            });
-            continue;
-        };
-        let plan = PlannedEscape {
-            pad_idx: pi,
-            escape_layer: slot.escape_layer,
-            via_pos: slot.via_pos,
-            via_kind: slot.via_kind,
-            via_fill: ViaFill::None,
-            waypoints: slot.waypoints.clone(),
-            ring_depth: 0,
-        };
+    let mut results_by_idx: BTreeMap<usize, FanoutPadResult> = BTreeMap::new();
+    for plan in &ordered_plans {
+        let pad = &pads[plan.pad_idx];
         let res = realize_single_escape(
             work,
             inst_id,
             pad,
-            &plan,
+            plan,
             pitch,
             default_drill,
             default_via_d,
@@ -1847,10 +1685,29 @@ fn fanout_perimeter_mcf(
             request.mode,
             baseline_drc,
         );
-        results.push(res);
+        results_by_idx.insert(plan.pad_idx, res);
     }
 
-    (results, flow_cost_nm)
+    let mut results = Vec::with_capacity(pads.len());
+    for (pi, pad) in pads.iter().enumerate() {
+        if let Some(r) = results_by_idx.remove(&pi) {
+            results.push(r);
+        } else {
+            results.push(FanoutPadResult {
+                instance: inst_id,
+                pad: pad.pad,
+                net: pad.net,
+                escaped: false,
+                layer: pad_layer,
+                via_position: None,
+                via_kind: None,
+                escape_point: None,
+                reason: Some("No legal cyclic perimeter DP escape slot available".into()),
+            });
+        }
+    }
+
+    (results, dp_sol.total_cost_nm, dp_sol.congestion)
 }
 
 // ---------------------------------------------------------------------------
@@ -2119,7 +1976,7 @@ fn outward_escape_point(
     }
 }
 
-fn mm_to_nm(mm: f64) -> i64 {
+pub(crate) fn mm_to_nm(mm: f64) -> i64 {
     (mm * 1_000_000.0).round() as i64
 }
 
@@ -2158,7 +2015,10 @@ fn fanout_drc_keys(project: &Project) -> BTreeMap<String, String> {
 /// Default signal escape layers: the stackup minus inner reference planes
 /// (signals never escape into a GND/power plane by default), or the whole
 /// stackup when nothing else is left.
-fn default_escape_layers(work: &Project, stack_layers: &[CopperLayer]) -> Vec<CopperLayer> {
+pub(crate) fn default_escape_layers(
+    work: &Project,
+    stack_layers: &[CopperLayer],
+) -> Vec<CopperLayer> {
     let planes = inner_reference_planes_for(work, &[]);
     let kept: Vec<CopperLayer> = stack_layers
         .iter()
@@ -2807,6 +2667,423 @@ mod tests {
             "single-pin net with an own-plane pour should still escape, got: {plane_pad:?}"
         );
         assert!(plan.report.findings_new.is_empty());
+        Ok(())
+    }
+
+    /// Helper to build a custom perimeter SMD footprint test project cleanly.
+    fn build_custom_smd_project(
+        designator: &str,
+        inst_id: Id,
+        sink_id: Id,
+        pad_specs: &[([f64; 2], [f64; 2], Option<Id>)],
+        placement_xy: [f64; 2],
+    ) -> Fallible<Project> {
+        let engine = Engine::demo()?;
+        let mut project = engine.project().clone();
+        project.tracks.clear();
+        project.vias.clear();
+        project.fills.clear();
+        project.board_size = crate::units::PointNm::from_mm_f64_rounded([60.0, 60.0])?;
+        project.stackup = Stackup::preset(4)?;
+        project.stackup.copper[1].plane = true; // L2 Inner1 GND reference plane
+        project.rules.profile = Some(crate::rules::fixtures::fine()?);
+
+        let base_inst = project.instances[0].clone();
+        let base_phys = base_inst.physical.ok_or("no physical")?;
+        let fp = project
+            .library
+            .footprints
+            .iter_mut()
+            .find(|f| f.id == base_phys.footprint)
+            .ok_or("no footprint")?;
+
+        let mut pads = Vec::with_capacity(pad_specs.len());
+        let mut mappings = Vec::with_capacity(pad_specs.len());
+        let mut nets_by_id: BTreeMap<Id, Net> = BTreeMap::new();
+        let mut idx = 1u32;
+        for &(pos, size, shared_net) in pad_specs {
+            let pad = Pad::smd_rect_mm(
+                PadId(idx),
+                PackageTerminalId(idx),
+                format!("{idx}"),
+                pos,
+                size,
+            )?;
+            pads.push(pad);
+            mappings.push(TerminalMap {
+                package_terminal: PackageTerminalId(idx),
+                terminal: TerminalId(idx),
+                pin_delay: None,
+            });
+            let nid = shared_net.unwrap_or(4000 + u64::from(idx));
+            let entry = nets_by_id.entry(nid).or_insert_with(|| Net {
+                id: nid,
+                name: format!("{designator}_N{nid}"),
+                terminals: vec![Endpoint {
+                    instance: sink_id,
+                    terminal: TerminalId(idx),
+                }],
+            });
+            entry.terminals.push(Endpoint {
+                instance: inst_id,
+                terminal: TerminalId(idx),
+            });
+            idx += 1;
+        }
+        fp.definition.pads = pads;
+        if let Some(comp) = project
+            .library
+            .components
+            .iter_mut()
+            .find(|c| c.id == base_inst.component.id)
+            && let Some(tpl_t) = comp.definition.terminals.first().cloned()
+        {
+            comp.definition.terminals = (1..idx)
+                .map(|i| {
+                    let mut t = tpl_t.clone();
+                    t.id = TerminalId(i);
+                    t.name = format!("{i}");
+                    t
+                })
+                .collect();
+        }
+        let pkg_id = project
+            .library
+            .bindings
+            .iter()
+            .find(|b| b.id == base_phys.binding)
+            .map(|b| b.definition.package.id);
+        if let Some(pid) = pkg_id
+            && let Some(pkg) = project.library.packages.iter_mut().find(|p| p.id == pid)
+            && let Some(tpl_pt) = pkg.definition.terminals.first().cloned()
+        {
+            pkg.definition.terminals = (1..idx)
+                .map(|i| {
+                    let mut pt = tpl_pt.clone();
+                    pt.id = PackageTerminalId(i);
+                    pt.designation = format!("{i}");
+                    pt
+                })
+                .collect();
+        }
+        if let Some(b) = project
+            .library
+            .bindings
+            .iter_mut()
+            .find(|b| b.id == base_phys.binding)
+        {
+            b.definition.mappings = mappings;
+        }
+        let mut comp_inst = base_inst.clone();
+        comp_inst.id = inst_id;
+        comp_inst.designator = designator.into();
+        let mut sink = base_inst;
+        sink.id = sink_id;
+        sink.designator = format!("J_{designator}_SINK");
+        *project.instances = vec![comp_inst, sink];
+        *project.placements = vec![Placement {
+            instance: inst_id,
+            position: crate::units::PointNm::from_mm_f64_rounded(placement_xy)?,
+            rotation_mdeg: crate::units::Angle::ZERO,
+            layer: Layer::Top,
+            locked: false,
+            fill_override: Default::default(),
+            pad_fill_overrides: Default::default(),
+        }];
+        *project.nets = nets_by_id.into_values().collect();
+        Ok(project)
+    }
+
+    #[test]
+    fn cyclic_dp_escapes_64pin_05mm_qfp_with_zero_drc_and_byte_identical_replay() -> Fallible {
+        let per_side = 16usize;
+        let pitch = 0.5_f64;
+        let half_body = 0.5 * per_side as f64 * pitch + 1.0; // 5.0 mm
+        let mut specs = Vec::new();
+        for side in 0..4usize {
+            for k in 0..per_side {
+                let offset = (k as f64 - 0.5 * (per_side - 1) as f64) * pitch;
+                let (pos, size) = match side {
+                    0 => ([offset, -half_body], [0.26, 0.80]), // South
+                    1 => ([half_body, offset], [0.80, 0.26]),  // East
+                    2 => ([offset, half_body], [0.26, 0.80]),  // North
+                    _ => ([-half_body, offset], [0.80, 0.26]), // West
+                };
+                specs.push((pos, size, None));
+            }
+        }
+        let project = build_custom_smd_project("U_QFP64", 801, 802, &specs, [30.0, 30.0])?;
+        let req = FanoutRequest {
+            instances: vec![801],
+            escape_margin_mm: Some(1.6),
+            ..Default::default()
+        };
+        let p1 = plan_fanout(&project, &req)?;
+        let p2 = plan_fanout(&project, &req)?;
+
+        assert_eq!(p1.report.pads_total, 64);
+        assert_eq!(
+            p1.report.pads_escaped,
+            64,
+            "expected all 64 pins of 0.5 mm QFP-64 escaped cleanly: {:?}",
+            p1.report
+                .pads
+                .iter()
+                .filter(|r| !r.escaped)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            p1.report.findings_new.is_empty(),
+            "expected 0 DRC findings on 0.5 mm QFP-64: {:?}",
+            p1.report.findings_new
+        );
+        // Zero foreign signal tracks on exclusive L2 GND reference plane!
+        assert!(
+            p1.edits
+                .add
+                .iter()
+                .all(|t| t.layer != CopperLayer::Inner(1)),
+            "signal escape tracks must NEVER be placed on L2 Inner1 GND plane"
+        );
+        assert_eq!(
+            serde_json::to_vec(&p1.edits)?,
+            serde_json::to_vec(&p2.edits)?,
+            "QFP-64 escape must be byte-identical"
+        );
+        assert_eq!(p1.congestion.components.len(), 1);
+        assert_eq!(p1.congestion.components[0].package_kind, PerimeterKind::Qfp);
+        assert_eq!(p1.congestion.total_blocked_pads, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cyclic_dp_escapes_16pin_and_24pin_dual_row_usbc_with_zero_drc_and_determinism() -> Fallible {
+        for (pin_count, per_row, inst_id) in [(16usize, 8usize, 811u64), (24usize, 12usize, 821u64)]
+        {
+            let pitch = 0.5_f64;
+            let mut specs = Vec::with_capacity(pin_count);
+            // Row A (outer PCB-facing row at y = +0.75 mm) and Row B (rear row at y = -0.75 mm).
+            for k in 0..per_row {
+                let x = (k as f64 - 0.5 * (per_row - 1) as f64) * pitch;
+                specs.push(([x, 0.75], [0.26, 0.70], None));
+            }
+            for k in 0..per_row {
+                let x = (k as f64 - 0.5 * (per_row - 1) as f64) * pitch;
+                specs.push(([x, -0.75], [0.26, 0.70], None));
+            }
+            let mut project = build_custom_smd_project(
+                &format!("J_USBC{pin_count}"),
+                inst_id,
+                inst_id + 1,
+                &specs,
+                [30.0, 30.0],
+            )?;
+            // Declare a differential pair on middle adjacent pins of Row A (USB D+/D-).
+            let mid_pos = 4000 + (per_row as u64 / 2);
+            let mid_neg = mid_pos + 1;
+            project
+                .rules
+                .diff_pairs
+                .push(crate::rules::signal::DiffPair {
+                    id: crate::rules::signal::DiffPairId(1),
+                    name: "USB_D".into(),
+                    positive: mid_pos,
+                    negative: mid_neg,
+                    target: None,
+                    endpoints: None,
+                });
+
+            let req = FanoutRequest {
+                instances: vec![inst_id],
+                escape_margin_mm: Some(1.6),
+                ..Default::default()
+            };
+            let p1 = plan_fanout(&project, &req)?;
+            let p2 = plan_fanout(&project, &req)?;
+
+            assert_eq!(p1.report.pads_total, pin_count);
+            assert_eq!(
+                p1.report.pads_escaped,
+                pin_count,
+                "expected all {pin_count} pins of dual-row USB-C escaped cleanly: {:?}",
+                p1.report
+                    .pads
+                    .iter()
+                    .filter(|r| !r.escaped)
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                p1.report.findings_new.is_empty(),
+                "expected 0 DRC on {pin_count}-pin USB-C: {:?}",
+                p1.report.findings_new
+            );
+            assert!(
+                p1.edits
+                    .add
+                    .iter()
+                    .all(|t| t.layer != CopperLayer::Inner(1)),
+                "USB-C signal escapes must never route on L2 GND plane"
+            );
+            assert_eq!(
+                serde_json::to_vec(&p1.edits)?,
+                serde_json::to_vec(&p2.edits)?,
+                "{pin_count}-pin USB-C escape must be byte-identical"
+            );
+            assert_eq!(
+                p1.congestion.components[0].package_kind,
+                PerimeterKind::DualRowConnector
+            );
+            // Coupled pair pins must share the same escape layer!
+            let dp_pos_layer = p1
+                .report
+                .pads
+                .iter()
+                .find(|r| r.net == mid_pos)
+                .map(|r| r.layer);
+            let dp_neg_layer = p1
+                .report
+                .pads
+                .iter()
+                .find(|r| r.net == mid_neg)
+                .map(|r| r.layer);
+            assert_eq!(
+                dp_pos_layer, dp_neg_layer,
+                "coupled USB diff-pair pads must escape on the same layer"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cyclic_dp_escapes_24pin_05mm_ffc_zif_with_zero_drc_and_byte_identical_replay() -> Fallible {
+        let count = 24usize;
+        let pitch = 0.5_f64;
+        let mut specs = Vec::with_capacity(count);
+        for k in 0..count {
+            let x = (k as f64 - 0.5 * (count - 1) as f64) * pitch;
+            specs.push(([x, 0.0], [0.28, 1.05], None));
+        }
+        let project = build_custom_smd_project("J_FFC24", 831, 832, &specs, [30.0, 30.0])?;
+        let req = FanoutRequest {
+            instances: vec![831],
+            escape_margin_mm: Some(1.6),
+            ..Default::default()
+        };
+        let p1 = plan_fanout(&project, &req)?;
+        let p2 = plan_fanout(&project, &req)?;
+
+        assert_eq!(p1.report.pads_total, 24);
+        assert_eq!(
+            p1.report.pads_escaped,
+            24,
+            "expected all 24 pins of 0.5 mm FFC-ZIF escaped cleanly: {:?}",
+            p1.report
+                .pads
+                .iter()
+                .filter(|r| !r.escaped)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            p1.report.findings_new.is_empty(),
+            "expected 0 DRC on 24-pin 0.5 mm FFC-ZIF: {:?}",
+            p1.report.findings_new
+        );
+        assert!(
+            p1.edits
+                .add
+                .iter()
+                .all(|t| t.layer != CopperLayer::Inner(1)),
+            "FFC signal escapes must never touch L2 GND plane"
+        );
+        assert_eq!(
+            serde_json::to_vec(&p1.edits)?,
+            serde_json::to_vec(&p2.edits)?,
+            "24-pin FFC-ZIF escape must be byte-identical"
+        );
+        assert_eq!(
+            p1.congestion.components[0].package_kind,
+            PerimeterKind::SingleRowConnector
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cyclic_dp_respects_locked_copper_qfn_ep_portal_and_exports_track3_congestion_api() -> Fallible
+    {
+        let mut project = build_qfn48_project(0.4)?;
+        project.stackup.copper[1].plane = true;
+
+        // Place a locked copper wall just outside the East edge of U_QFN48 (`x = 25 + 3.2 = 28.2`,
+        // wall at `x = 29.1`, `y = 22..28`) on Top layer -> DP must route East pads cleanly
+        // around/under via Drop or respect the locked wall with 0 DRC and 0 mutation of locked track!
+        let locked_id = project.allocate()?;
+        let locked_net = 3099u64;
+        project.nets.push(Net {
+            id: locked_net,
+            name: "LOCKED_BARRIER".into(),
+            terminals: Vec::new(),
+        });
+        let pt_nm = |xy: [f64; 2]| -> Fallible<crate::units::PointNm> {
+            Ok(crate::units::PointNm::from_mm_f64_rounded(xy)?)
+        };
+        let locked_track = crate::model::Track {
+            id: locked_id,
+            net: locked_net,
+            start: pt_nm([29.1, 21.0])?,
+            end: pt_nm([29.1, 29.0])?,
+            width_nm: crate::units::Nm::from_mm_f64_rounded(0.25)?,
+            layer: CopperLayer::Top,
+            arc: None,
+            teardrop: None,
+            locked: true,
+        };
+        project.tracks.push(locked_track.clone());
+
+        // Track 3 read-only congestion summary & rotation scoring API.
+        let summary = analyze_escape_congestion(&project, &[701]);
+        assert_eq!(summary.components.len(), 1);
+        let c0 = score_instance_escape_at_rotation(&project, 701, crate::units::Angle::ZERO)
+            .ok_or("missing congestion at 0 deg")?;
+        let c90 = score_instance_escape_at_rotation(
+            &project,
+            701,
+            crate::units::Angle::normalized(90_000),
+        )
+        .ok_or("missing congestion at 90 deg")?;
+        assert_eq!(c0.total_pads, 48);
+        assert_eq!(c90.total_pads, 48);
+        assert_eq!(c0.sides.len(), 4);
+
+        let plan = plan_fanout(
+            &project,
+            &FanoutRequest {
+                instances: vec![701],
+                escape_margin_mm: Some(1.6),
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            plan.report.findings_new.is_empty(),
+            "locked copper must never be violated: {:?}",
+            plan.report.findings_new
+        );
+        // Locked track must NOT be deleted or replaced.
+        assert!(
+            !plan.edits.remove.contains(&locked_id),
+            "locked track must never be removed by fanout"
+        );
+        assert!(
+            plan.edits.replace.iter().all(|t| t.id != locked_id),
+            "locked track must never be replaced by fanout"
+        );
+        // Zero foreign signal tracks on L2 Inner1 GND plane.
+        assert!(
+            plan.edits
+                .add
+                .iter()
+                .all(|t| t.layer != CopperLayer::Inner(1)),
+            "signal escapes must never route on L2 Inner1 GND"
+        );
         Ok(())
     }
 }
