@@ -1,72 +1,53 @@
-//! Async non-blocking cached project thumbnails for the Home screen.
-//!
-//! Thumbnails are stored as `320×200` PNGs under
-//! `<SPARKSMITH_CACHE_DIR>/thumbnails/<path-hash>.png` alongside a small
-//! `.mtime` sidecar recording the project file's canonical path and last
-//! modification timestamp.
-//!
-//! **Performance invariant:** thumbnail generation NEVER runs synchronously
-//! inside `File › Save` (`Cmd+S`). Captures are scheduled asynchronously on a
-//! throttled background worker after a save completes, and disk loads happen
-//! off the UI thread. Whenever no cached PNG exists yet, callers paint the
-//! stylized dark-green PCB vector graphic placeholder via
-//! [`paint_pcb_placeholder`].
+//! Home thumbnails. One serialized queue serves cold opens and completed saves.
+//! Only the worker touches project paths (including canonicalization), decodes
+//! PNGs or builds geometry. The UI only uploads the resulting pixels.
 
-use egui::{
-    Color32, CornerRadius, Painter, Rect, Stroke, TextureHandle, TextureId, Vec2, pos2, vec2,
-};
-use image::{ImageBuffer, Rgba};
-use sparksmith_core::{MaskColour, Project};
+use egui::{Color32, CornerRadius, Painter, Rect, Stroke, TextureHandle, TextureId, Vec2, vec2};
+use image::{Rgba, RgbaImage};
+use sparksmith_core::geometry::{Shape, stroke_outline};
+use sparksmith_core::layout::{self, BoardDrawing, PlacedItem};
+use sparksmith_core::{CopperLayer, Layer, MaskColour, Point, Project, SilkscreenColour};
+use sparksmith_io::settings::MAX_RECENT_PROJECTS;
+use sparksmith_solidcraft::material::BodyKind;
+use sparksmith_solidcraft::pad_outline::{Contour, FLATTEN_TOLERANCE_MM};
+use sparksmith_solidcraft::project::plan;
 use sparksmith_ui::theme::Tokens;
-use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Weak};
+use std::time::UNIX_EPOCH;
 
-/// Cached thumbnail width in pixels.
-pub const THUMB_WIDTH: u32 = 320;
-/// Cached thumbnail height in pixels.
-pub const THUMB_HEIGHT: u32 = 200;
+pub const THUMB_WIDTH: u32 = 640;
+pub const THUMB_HEIGHT: u32 = 400;
 
-/// Minimum interval between background thumbnail captures so rapid saves never
-/// queue duplicate renders.
-const CAPTURE_MIN_INTERVAL_SECS: f64 = 3.0;
-
-#[derive(Clone)]
-enum ThumbEntry {
-    Loading {
-        mtime_ns: Option<u128>,
-    },
-    Ready {
-        mtime_ns: Option<u128>,
-        handle: TextureHandle,
-    },
-    Missing {
-        mtime_ns: Option<u128>,
-    },
-}
-
-struct LoadedThumb {
+struct Entry {
     path: PathBuf,
-    mtime_ns: Option<u128>,
-    image: Option<egui::ColorImage>,
+    // The availability poll can lag the worker. Remember both timestamps
+    // so catching up doesn't trigger another decode.
+    requested: Option<u128>,
+    actual: Option<u128>,
+    texture: Option<TextureHandle>,
 }
 
-struct CapturedThumb {
+struct Job {
     path: PathBuf,
-    mtime_ns: Option<u128>,
-    image: Option<egui::ColorImage>,
+    saved: Option<Weak<Project>>,
 }
 
-/// Non-blocking thumbnail cache owned by [`crate::app::App`].
+struct Active {
+    path: PathBuf,
+    result: Receiver<(Option<u128>, Option<egui::ColorImage>)>,
+}
+
+/// At most one active worker and one pending job per recent path. No joins,
+/// blocking sends, or queued copies of potentially large project documents.
 pub struct ProjectThumbnails {
     cache_dir: Option<PathBuf>,
-    entries: HashMap<PathBuf, ThumbEntry>,
-    load_tx: Sender<LoadedThumb>,
-    load_rx: Receiver<LoadedThumb>,
-    capture_rx: Option<Receiver<CapturedThumb>>,
-    last_capture_at: Option<f64>,
+    entries: VecDeque<Entry>,
+    pending: VecDeque<Job>,
+    active: Option<Active>,
 }
 
 impl Default for ProjectThumbnails {
@@ -76,161 +57,165 @@ impl Default for ProjectThumbnails {
 }
 
 impl ProjectThumbnails {
-    /// Create a thumbnail cache backed by `cache_dir` (e.g.
-    /// `<SPARKSMITH_CACHE_DIR>/thumbnails`).
     pub fn new(cache_dir: Option<PathBuf>) -> Self {
-        let (load_tx, load_rx) = channel();
         Self {
             cache_dir,
-            entries: HashMap::new(),
-            load_tx,
-            load_rx,
-            capture_rx: None,
-            last_capture_at: None,
+            entries: VecDeque::new(),
+            pending: VecDeque::new(),
+            active: None,
         }
     }
 
-    /// Drain completed off-thread loads and background captures into GPU
-    /// textures. Safe and cheap to call every frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
-        while let Ok(loaded) = self.load_rx.try_recv() {
-            let entry = match loaded.image {
-                Some(image) => {
-                    let key = format!("project-thumb-{}", path_hash(&loaded.path));
-                    let handle = ctx.load_texture(key, image, egui::TextureOptions::LINEAR);
-                    ThumbEntry::Ready {
-                        mtime_ns: loaded.mtime_ns,
-                        handle,
-                    }
-                }
-                None => ThumbEntry::Missing {
-                    mtime_ns: loaded.mtime_ns,
-                },
-            };
-            self.entries.insert(loaded.path, entry);
+        let Some(active) = &self.active else { return };
+        let (actual, image) = match active.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => (None, None),
+        };
+        // A newer save or timestamp supersedes even a successful render.
+        if !self.pending.iter().any(|job| job.path == active.path)
+            && let Some(entry) = self.entries.iter_mut().find(|e| e.path == active.path)
+        {
+            entry.actual = actual;
+            entry.texture = image.map(|pixels| {
+                ctx.load_texture(
+                    format!("project-thumb-{}", active.path.display()),
+                    pixels,
+                    egui::TextureOptions::LINEAR,
+                )
+            });
         }
-
-        if let Some(rx) = &self.capture_rx {
-            match rx.try_recv() {
-                Ok(captured) => {
-                    self.capture_rx = None;
-                    if let Some(image) = captured.image {
-                        let key = format!("project-thumb-{}", path_hash(&captured.path));
-                        let handle = ctx.load_texture(key, image, egui::TextureOptions::LINEAR);
-                        self.entries.insert(
-                            captured.path,
-                            ThumbEntry::Ready {
-                                mtime_ns: captured.mtime_ns,
-                                handle,
-                            },
-                        );
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.capture_rx = None;
-                }
-            }
-        }
+        self.active = None;
+        self.start_next(ctx);
     }
 
-    /// Return the cached thumbnail texture for `path`, kicking off an off-thread
-    /// disk read if the cache entry has not been checked for `mtime_ns` yet.
-    ///
-    /// Never blocks the UI thread on disk IO or PNG decoding.
     pub fn texture_for(
         &mut self,
         ctx: &egui::Context,
         path: &Path,
         mtime_ns: Option<u128>,
     ) -> Option<(TextureId, Vec2)> {
-        if let Some(entry) = self.entries.get(path) {
-            match entry {
-                ThumbEntry::Ready {
-                    mtime_ns: cached,
-                    handle,
-                } if *cached == mtime_ns => {
-                    return Some((handle.id(), handle.size_vec2()));
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.path == path) {
+            if mtime_ns.is_none() || entry.requested == mtime_ns || entry.actual == mtime_ns {
+                if mtime_ns.is_some() {
+                    entry.requested = mtime_ns;
                 }
-                ThumbEntry::Loading { mtime_ns: cached }
-                | ThumbEntry::Missing { mtime_ns: cached }
-                    if *cached == mtime_ns =>
-                {
-                    return None;
-                }
-                _ => {}
+                return entry
+                    .texture
+                    .as_ref()
+                    .map(|tex| (tex.id(), tex.size_vec2()));
+            }
+            // Availability often supplies the initial stamp mid-load. Compare
+            // it with the result on the next frame before scheduling more work.
+            if entry.requested.is_none() && self.active.as_ref().is_some_and(|job| job.path == path)
+            {
+                return None;
             }
         }
-
-        let Some(dir) = self.cache_dir.clone() else {
-            self.entries
-                .insert(path.to_path_buf(), ThumbEntry::Missing { mtime_ns });
-            return None;
-        };
-
-        self.entries
-            .insert(path.to_path_buf(), ThumbEntry::Loading { mtime_ns });
-        let tx = self.load_tx.clone();
-        let req_path = path.to_path_buf();
-        let repaint = ctx.clone();
-        let _ = std::thread::Builder::new()
-            .name("sparksmith-thumb-load".into())
-            .spawn(move || {
-                let image = load_cached_thumbnail(&dir, &req_path, mtime_ns);
-                let _ = tx.send(LoadedThumb {
-                    path: req_path,
-                    mtime_ns,
-                    image,
-                });
-                repaint.request_repaint();
-            });
+        self.enqueue(ctx, path.to_owned(), mtime_ns, None);
         None
     }
 
-    /// Schedule an asynchronous background thumbnail capture for `path` after a
-    /// project save.
-    ///
-    /// Throttled so rapid saves never queue duplicate work, and strictly off
-    /// the save critical path.
+    /// The editor may have advanced since the file worker took its snapshot.
+    /// For files the worker uses the saved bytes. Folder projects can only
+    /// be previewed from the supplied model without taking a save lock.
     pub fn schedule_capture(
         &mut self,
         ctx: &egui::Context,
         path: PathBuf,
         project: Arc<Project>,
-        now: f64,
+        _now: f64,
     ) {
-        if self.capture_rx.is_some() {
-            return;
+        self.enqueue(ctx, path, None, Some(Arc::downgrade(&project)));
+    }
+
+    fn enqueue(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        stamp: Option<u128>,
+        saved: Option<Weak<Project>>,
+    ) {
+        self.entries.retain(|entry| entry.path != path);
+        if let Some(job) = self.pending.iter_mut().find(|job| job.path == path) {
+            if saved.is_some() {
+                job.saved = saved;
+            }
+        } else {
+            if self.pending.len() >= MAX_RECENT_PROJECTS {
+                // A visible miss will retry after the next completion.
+                return;
+            }
+            self.pending.push_back(Job {
+                path: path.clone(),
+                saved,
+            });
         }
-        if self
-            .last_capture_at
-            .is_some_and(|at| now >= at && now - at < CAPTURE_MIN_INTERVAL_SECS)
-        {
-            return;
-        }
-        let Some(dir) = self.cache_dir.clone() else {
-            return;
-        };
-        self.last_capture_at = Some(now);
-        let (tx, rx) = channel();
-        self.capture_rx = Some(rx);
-        let repaint = ctx.clone();
-        if std::thread::Builder::new()
-            .name("sparksmith-thumb-capture".into())
-            .spawn(move || {
-                let mtime_ns = file_mtime_ns(&path);
-                let image = render_and_store_thumbnail(&dir, &path, mtime_ns, &project);
-                let _ = tx.send(CapturedThumb {
-                    path,
-                    mtime_ns,
-                    image,
-                });
+        self.entries.push_front(Entry {
+            path,
+            requested: stamp,
+            actual: None,
+            texture: None,
+        });
+        self.entries.truncate(2 * MAX_RECENT_PROJECTS);
+        self.start_next(ctx);
+    }
+
+    fn start_next(&mut self, ctx: &egui::Context) {
+        while self.active.is_none() {
+            let Some(job) = self.pending.pop_front() else {
+                break;
+            };
+            let path = job.path.clone();
+            let dir = self.cache_dir.clone();
+            let repaint = ctx.clone();
+            let (tx, result) = channel();
+            let work = sparksmith_core::library::standards::carried(move || {
+                let stamp = file_mtime_ns(&job.path);
+                let image = load_or_render(dir.as_deref(), &job, stamp);
+                let _ = tx.send((stamp, image));
                 repaint.request_repaint();
-            })
-            .is_err()
-        {
-            self.capture_rx = None;
+            });
+            if std::thread::Builder::new()
+                .name("sparksmith-thumbnail".into())
+                .spawn(work)
+                .is_ok()
+            {
+                self.active = Some(Active { path, result });
+            }
         }
+    }
+}
+
+fn load_or_render(dir: Option<&Path>, job: &Job, stamp: Option<u128>) -> Option<egui::ColorImage> {
+    let path = &job.path;
+    if job.saved.is_none()
+        && let Some(dir) = dir
+        && let Some(image) = load_cached_thumbnail(dir, path, stamp)
+    {
+        return (file_mtime_ns(path) == stamp).then_some(image);
+    }
+    // Opening a folder project can replay an interrupted journal or take a
+    // shared lock that refuses a concurrent save. Never do that for a preview.
+    let metadata = std::fs::metadata(path).ok()?;
+    let project = if metadata.is_file() {
+        sparksmith_io::persistence::check_project_path(path).ok()?;
+        Arc::new(
+            sparksmith_io::persistence::container::read_container(path)
+                .ok()?
+                .project,
+        )
+    } else if metadata.is_dir() {
+        job.saved.as_ref()?.upgrade()?
+    } else {
+        return None;
+    };
+    if let Some(dir) = dir {
+        render_and_store_thumbnail(dir, path, stamp, &project)
+    } else {
+        let rgba = render_project_thumbnail(&project, THUMB_WIDTH, THUMB_HEIGHT)?;
+        (file_mtime_ns(path) == stamp).then(|| color_image(&rgba))
     }
 }
 
@@ -274,354 +259,350 @@ pub fn file_mtime_ns(path: &Path) -> Option<u128> {
         .map(|d| d.as_nanos())
 }
 
-/// Read and decode a cached thumbnail PNG if present and still fresh for
-/// `expected_mtime_ns`.
+fn color_image(rgba: &RgbaImage) -> egui::ColorImage {
+    egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    )
+}
+
+fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+/// A missing or malformed stamp, corrupt PNG or older 320×200 render is a miss.
 pub fn load_cached_thumbnail(
     cache_dir: &Path,
     project_path: &Path,
     expected_mtime_ns: Option<u128>,
 ) -> Option<egui::ColorImage> {
-    let png_path = thumbnail_png_path(cache_dir, project_path);
-    if !png_path.is_file() {
+    let expected = expected_mtime_ns?;
+    let stamp = read_bounded(&thumbnail_meta_path(cache_dir, project_path), 48)?;
+    if std::str::from_utf8(&stamp)
+        .ok()?
+        .trim()
+        .parse::<u128>()
+        .ok()?
+        != expected
+    {
         return None;
     }
-    if let Some(expected) = expected_mtime_ns {
-        let meta_path = thumbnail_meta_path(cache_dir, project_path);
-        if let Ok(stored) = std::fs::read_to_string(&meta_path) {
-            let stored_ns = stored.trim().parse::<u128>().ok();
-            if stored_ns != Some(expected) {
-                return None;
-            }
-        }
+    let bytes = read_bounded(
+        &thumbnail_png_path(cache_dir, project_path),
+        2 * 1024 * 1024,
+    )?;
+    let reader = image::ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Png);
+    if reader.into_dimensions().ok()? != (THUMB_WIDTH, THUMB_HEIGHT) {
+        return None;
     }
-    let bytes = std::fs::read(&png_path).ok()?;
     let rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
         .ok()?
         .to_rgba8();
-    let (w, h) = rgba.dimensions();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [w as usize, h as usize],
-        rgba.as_raw(),
-    ))
+    Some(color_image(&rgba))
 }
 
-/// Render a fast `320×200` 2D board preview PNG from `project` and store it
-/// atomically under `cache_dir`. Returns the decoded image for immediate UI
-/// texture upload.
+/// Publish the timestamp only after replacing the PNG. A read-only cache
+/// directory still permits an in-memory preview.
 pub fn render_and_store_thumbnail(
     cache_dir: &Path,
     project_path: &Path,
     mtime_ns: Option<u128>,
     project: &Project,
 ) -> Option<egui::ColorImage> {
-    let (rgba, png_bytes) = render_board_thumbnail_png(project, THUMB_WIDTH, THUMB_HEIGHT)?;
-    if std::fs::create_dir_all(cache_dir).is_err() {
+    let (rgba, png) = render_board_thumbnail_png(project, THUMB_WIDTH, THUMB_HEIGHT)?;
+    if file_mtime_ns(project_path) != mtime_ns {
         return None;
     }
-    let png_path = thumbnail_png_path(cache_dir, project_path);
-    let tmp_path = cache_dir.join(format!("{}.png.tmp", path_hash(project_path)));
-    if std::fs::write(&tmp_path, &png_bytes).is_ok() {
-        let _ = std::fs::rename(&tmp_path, &png_path);
+    if let Some(stamp) = mtime_ns
+        && std::fs::create_dir_all(cache_dir).is_ok()
+        && sparksmith_io::persistence::atomic_write(
+            &thumbnail_png_path(cache_dir, project_path),
+            &png,
+        )
+        .is_ok()
+    {
+        let _ = sparksmith_io::persistence::atomic_write(
+            &thumbnail_meta_path(cache_dir, project_path),
+            stamp.to_string().as_bytes(),
+        );
     }
-    let stamp = mtime_ns.or_else(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .map(|d| d.as_nanos())
-    });
-    if let Some(ns) = stamp {
-        let _ = std::fs::write(thumbnail_meta_path(cache_dir, project_path), ns.to_string());
-    }
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [THUMB_WIDTH as usize, THUMB_HEIGHT as usize],
-        rgba.as_raw(),
-    ))
+    Some(color_image(&rgba))
 }
 
-/// Rendered RGBA bitmap and encoded PNG bytes for a cached board thumbnail.
-pub type RenderedThumbnail = (ImageBuffer<Rgba<u8>, Vec<u8>>, Vec<u8>);
+pub type RenderedThumbnail = (RgbaImage, Vec<u8>);
 
-struct MaskPalette {
-    bg: Rgba<u8>,
-    board_fill: Rgba<u8>,
-    board_edge: Rgba<u8>,
-    trace_col: Rgba<u8>,
-    part_fill: Rgba<u8>,
-    part_edge: Rgba<u8>,
-}
-
-/// Render a crisp top-down stylized `width×height` PNG preview of `project`
-/// purely on CPU so background captures never stall the GPU or save path.
 pub fn render_board_thumbnail_png(
     project: &Project,
     width: u32,
     height: u32,
 ) -> Option<RenderedThumbnail> {
-    if width < 16 || height < 16 {
+    let image = render_project_thumbnail(project, width, height)?;
+    let mut bytes = Vec::new();
+    image
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .ok()?;
+    Some((image, bytes))
+}
+
+// Rasterize the same board-space contours as Layout, at four samples per
+// output pixel. Each edge contributes crossings only to the rows it spans.
+// Pairing crossings across *all* loops keeps cutouts and pour islands intact.
+struct Raster {
+    center: Point,
+    scale: f64,
+    surface: image::GrayImage,
+    crossings: Vec<Vec<f64>>,
+    remaining: usize,
+}
+
+impl Raster {
+    fn paint(&mut self, contours: &[Contour], material: u8) -> Option<()> {
+        self.paint_rings(
+            contours
+                .iter()
+                .map(|c| c.flatten(FLATTEN_TOLERANCE_MM).ok()),
+            material,
+        )
+    }
+
+    fn paint_rings(
+        &mut self,
+        rings: impl IntoIterator<Item = Option<Vec<Point>>>,
+        material: u8,
+    ) -> Option<()> {
+        let w = self.surface.width() as usize;
+        let h = self.crossings.len();
+        let mut first = h;
+        let mut last = 0;
+        // Limit temporary crossing storage for an individual complex pour.
+        let mut crossing_budget = 2_000_000usize;
+        let [cx, cy] = self.center;
+        let scale = self.scale;
+        let pixel = |[x, y]: Point| {
+            [
+                w as f64 * 0.5 + (x - cx) * scale,
+                h as f64 * 0.5 + (cy - y) * scale,
+            ]
+        };
+        for ring in rings {
+            let ring = ring?;
+            self.remaining = self.remaining.checked_sub(ring.len())?;
+            let Some(&last_point) = ring.last() else {
+                continue;
+            };
+            let mut previous = pixel(last_point);
+            for point in ring {
+                let [ax, ay] = previous;
+                let [bx, by] = pixel(point);
+                previous = [bx, by];
+                // Half-open intervals count a shared vertex just once.
+                let start = (ay.min(by).round() as usize).min(h);
+                let end = (ay.max(by).round() as usize).min(h);
+                if start == end {
+                    continue;
+                }
+                crossing_budget = crossing_budget.checked_sub(end - start)?;
+                self.remaining = self.remaining.checked_sub(end - start)?;
+                first = first.min(start);
+                last = last.max(end);
+                let slope = (bx - ax) / (by - ay);
+                for (offset, row) in self.crossings[start..end].iter_mut().enumerate() {
+                    row.push(ax + ((start + offset) as f64 + 0.5 - ay) * slope);
+                }
+            }
+        }
+        for y in first..last {
+            let row = &mut self.crossings[y];
+            row.sort_unstable_by(f64::total_cmp);
+            for pair in row.chunks_exact(2) {
+                let left = (pair[0].round() as usize).min(w);
+                let right = (pair[1].round() as usize).min(w);
+                self.remaining = self.remaining.checked_sub(right.checked_sub(left)?)?;
+                self.surface
+                    .as_flat_samples_mut()
+                    .samples
+                    .get_mut(y * w + left..y * w + right)?
+                    .fill(material);
+            }
+            row.clear();
+        }
+        Some(())
+    }
+
+    fn ink(&mut self, shape: &Shape, width: f64, filled: bool) -> Option<()> {
+        let tolerance = (0.25 / self.scale).max(FLATTEN_TOLERANCE_MM);
+        if filled && shape.is_closed() {
+            self.paint_rings([Some(shape.flatten(tolerance))], SILK)?;
+        }
+        // Stroke caps overlap. Paint each region independently to avoid
+        // punching alternating holes through the joins.
+        for ring in stroke_outline(shape, width, tolerance) {
+            self.paint_rings([Some(ring)], SILK)?;
+        }
+        Some(())
+    }
+
+    fn legend(&mut self, project: &Project) -> Option<()> {
+        if project.stackup.silkscreen_top {
+            let rules = project.rules.effective().silkscreen;
+            for graphic in layout::placed_graphics(project) {
+                if graphic.layer != BoardDrawing::Silkscreen(Layer::Top) {
+                    continue;
+                }
+                match graphic.item {
+                    PlacedItem::Shape {
+                        shape,
+                        width,
+                        filled,
+                    } => self.ink(&shape, width, filled)?,
+                    PlacedItem::Text(text) => {
+                        let glyphs = layout::legend::text_strokes(&text, &rules);
+                        for points in glyphs.strokes {
+                            self.ink(&Shape::polyline(points), glyphs.width, false)?;
+                        }
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+const MASK: u8 = 1;
+const POUR: u8 = 2;
+const TRACK: u8 = 3;
+const LAND: u8 = 4;
+const SILK: u8 = 5;
+
+fn mask_color(mask: MaskColour) -> Color32 {
+    match mask {
+        MaskColour::Green => Color32::from_rgb(22, 99, 78),
+        MaskColour::Blue => Color32::from_rgb(31, 78, 136),
+        MaskColour::Red => Color32::from_rgb(147, 47, 53),
+        MaskColour::Purple => Color32::from_rgb(91, 56, 134),
+        MaskColour::Yellow => Color32::from_rgb(197, 149, 40),
+        MaskColour::Black => Color32::from_rgb(44, 49, 59),
+        MaskColour::White => Color32::from_rgb(222, 229, 230),
+        MaskColour::Clear => Color32::from_rgb(138, 126, 67),
+    }
+}
+
+/// A top copper view, with the actual board silhouette and no invented
+/// components on a blank document. The neutral studio lighting is shared by
+/// both themes, so switching theme never invalidates the cached PNG.
+fn render_project_thumbnail(project: &Project, width: u32, height: u32) -> Option<RgbaImage> {
+    if !(16..=2048).contains(&width) || !(16..=2048).contains(&height) {
         return None;
     }
-    let MaskPalette {
-        bg,
-        board_fill,
-        board_edge,
-        trace_col,
-        part_fill,
-        part_edge,
-    } = mask_palette(project.fabrication.mask_colour);
-
-    let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(width, height, bg);
-
-    let [raw_bw, raw_bh] = project.board_size_mm();
-    let bw = raw_bw.max(1.0);
-    let bh = raw_bh.max(1.0);
-    let margin = 22.0_f64;
-    let avail_w = (f64::from(width) - 2.0 * margin).max(16.0);
-    let avail_h = (f64::from(height) - 2.0 * margin).max(16.0);
-    let scale = (avail_w / bw).min(avail_h / bh);
-    let draw_w = (bw * scale).round().max(12.0);
-    let draw_h = (bh * scale).round().max(12.0);
-    let ox = ((f64::from(width) - draw_w) * 0.5).round();
-    let oy = ((f64::from(height) - draw_h) * 0.5).round();
-
-    let to_px = |x_mm: f64, y_mm: f64| -> (i32, i32) {
-        let px = (ox + x_mm * scale).round() as i32;
-        let py = (oy + (bh - y_mm) * scale).round() as i32;
-        (px, py)
+    let board = plan::of(project).ok()?;
+    // The bottom dielectric has the through cuts without inner foil recesses.
+    let slab = board.laminate.last()?;
+    let (lo, hi) = slab.bounds().ok()?;
+    let (w, h) = (2 * width, 2 * height);
+    let scale = 0.84 * (f64::from(w) / (hi[0] - lo[0])).min(f64::from(h) / (hi[1] - lo[1]));
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let mut raster = Raster {
+        center: [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5],
+        scale,
+        surface: image::GrayImage::new(w, h),
+        crossings: vec![Vec::new(); h as usize],
+        // Bound both pathological edge density and repeated overdraw.
+        remaining: 64 * 1024 * 1024,
+    };
+    raster.paint(&slab.board_loops(), MASK)?;
+    let silhouette = image::GrayImage::from_fn(w, h, |x, y| {
+        image::Luma([if raster.surface.get_pixel(x, y)[0] == MASK {
+            255
+        } else {
+            0
+        }])
+    });
+    let shadow = image::imageops::fast_blur(&silhouette, h as f32 * 0.018);
+    // Keep exposed lands clear of silk and trace ends.
+    for body in board.layer_copper(CopperLayer::Top) {
+        let ink = match body.kind {
+            BodyKind::FillCopper => POUR,
+            BodyKind::CopperTrack => TRACK,
+            _ => continue,
+        };
+        raster.paint(&body.board_loops(), ink)?;
+    }
+    raster.legend(project)?;
+    for body in board.layer_copper(CopperLayer::Top) {
+        if matches!(body.kind, BodyKind::PadCopper | BodyKind::ViaCopper) {
+            raster.paint(&body.board_loops(), LAND)?;
+        }
+    }
+    let silk = match project.fabrication.silkscreen_colour {
+        SilkscreenColour::White => Color32::from_rgb(233, 239, 231),
+        SilkscreenColour::Black => Color32::from_rgb(20, 25, 32),
+        SilkscreenColour::Yellow => Color32::from_rgb(253, 226, 98),
     };
 
-    // Board substrate rectangle + 2px crisp outline.
-    fill_rect(
-        &mut img,
-        ox as i32,
-        oy as i32,
-        draw_w as i32,
-        draw_h as i32,
-        board_fill,
-    );
-    stroke_rect(
-        &mut img,
-        ox as i32,
-        oy as i32,
-        draw_w as i32,
-        draw_h as i32,
-        2,
-        board_edge,
-    );
-
-    // Copper tracks (up to 400 segments so even huge boards finish in ~1 ms).
-    for track in project.tracks.iter().take(400) {
-        let start = track.start_mm();
-        let end = track.end_mm();
-        let a = to_px(start[0], start[1]);
-        let b = to_px(end[0], end[1]);
-        let thick = ((track.width_mm() * scale).round() as i32).clamp(1, 3);
-        draw_line(&mut img, a, b, thick, trace_col);
-    }
-
-    // Placed component footprints as crisp IC / passive blocks.
-    for placement in project.placements.iter().take(250) {
-        let pos = placement.position_mm();
-        let (cx, cy) = to_px(pos[0], pos[1]);
-        let is_ic = project.instance(placement.instance).is_some_and(|inst| {
-            inst.designator.starts_with('U') || inst.designator.starts_with('J')
-        });
-        let half_w = if is_ic {
-            (4.5 * scale).round() as i32
+    let mask = mask_color(project.fabrication.mask_colour);
+    let contrast = if matches!(
+        project.fabrication.mask_colour,
+        MaskColour::White | MaskColour::Yellow
+    ) {
+        Color32::from_rgb(65, 49, 26)
+    } else {
+        Color32::from_rgb(189, 237, 208)
+    };
+    let pour = mask.lerp_to_gamma(contrast, 0.12);
+    let trace = mask.lerp_to_gamma(contrast, 0.42);
+    let edge = mask.lerp_to_gamma(contrast, 0.67);
+    let gold = Color32::from_rgb(239, 191, 102);
+    let studio = Color32::from_rgb(25, 30, 39);
+    let image = RgbaImage::from_fn(w, h, |x, y| {
+        let light = 1.0 - 0.35 * x as f32 / w as f32 - 0.65 * y as f32 / h as f32;
+        let color = if silhouette.get_pixel(x, y)[0] == 0 {
+            let shade = shadow.get_pixel(x, y.saturating_sub(h / 55))[0];
+            studio
+                .lerp_to_gamma(Color32::WHITE, 0.07 * light)
+                .lerp_to_gamma(Color32::BLACK, f32::from(shade) * 0.75 / 255.0)
         } else {
-            (1.8 * scale).round() as i32
-        }
-        .clamp(3, 28);
-        let half_h = if is_ic {
-            (4.5 * scale).round() as i32
-        } else {
-            (1.2 * scale).round() as i32
-        }
-        .clamp(3, 24);
-        fill_rect(
-            &mut img,
-            cx - half_w,
-            cy - half_h,
-            half_w * 2,
-            half_h * 2,
-            part_fill,
-        );
-        stroke_rect(
-            &mut img,
-            cx - half_w,
-            cy - half_h,
-            half_w * 2,
-            half_h * 2,
-            1,
-            part_edge,
-        );
-    }
-
-    // If the board is still blank (no placements or tracks), draw a clean
-    // schematic-style reference motif inside the board so it never looks empty.
-    if project.placements.is_empty() && project.tracks.is_empty() {
-        let x0 = ox as i32;
-        let y0 = oy as i32;
-        let w = draw_w as i32;
-        let h = draw_h as i32;
-        let ic_x = x0 + (w * 38) / 100;
-        let ic_y = y0 + (h * 30) / 100;
-        let ic_w = (w * 24) / 100;
-        let ic_h = (h * 40) / 100;
-        draw_line(
-            &mut img,
-            (x0 + w / 8, y0 + h / 4),
-            (ic_x, y0 + h / 4),
-            2,
-            trace_col,
-        );
-        draw_line(
-            &mut img,
-            (ic_x + ic_w, y0 + h / 2),
-            (x0 + (w * 7) / 8, y0 + h / 2),
-            2,
-            trace_col,
-        );
-        draw_line(
-            &mut img,
-            (ic_x + ic_w / 2, ic_y + ic_h),
-            (ic_x + ic_w / 2, y0 + (h * 84) / 100),
-            2,
-            trace_col,
-        );
-        fill_rect(&mut img, ic_x, ic_y, ic_w, ic_h, part_fill);
-        stroke_rect(&mut img, ic_x, ic_y, ic_w, ic_h, 1, part_edge);
-    }
-
-    let mut png_bytes = Vec::new();
-    let mut cursor = std::io::Cursor::new(&mut png_bytes);
-    img.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
-    Some((img, png_bytes))
+            let border = [
+                (x.saturating_sub(2), y),
+                (x + 2, y),
+                (x, y.saturating_sub(2)),
+                (x, y + 2),
+            ]
+            .into_iter()
+            .any(|(px, py)| {
+                silhouette
+                    .get_pixel_checked(px, py)
+                    .is_none_or(|p| p[0] == 0)
+            });
+            let base = match raster.surface.get_pixel(x, y)[0] {
+                LAND => gold,
+                SILK => silk,
+                _ if border => edge,
+                TRACK => trace,
+                POUR => pour,
+                _ => mask,
+            };
+            base.lerp_to_gamma(Color32::WHITE, 0.11 * light * light)
+        };
+        Rgba(color.to_array())
+    });
+    Some(image::imageops::resize(
+        &image,
+        width,
+        height,
+        image::imageops::FilterType::Triangle,
+    ))
 }
 
-fn mask_palette(mask: MaskColour) -> MaskPalette {
-    let bg = Rgba([22, 46, 31, 255]);
-    let gold = Rgba([214, 173, 74, 255]);
-    let part = Rgba([24, 34, 30, 255]);
-    match mask {
-        MaskColour::Green => MaskPalette {
-            bg,
-            board_fill: Rgba([28, 68, 42, 255]),
-            board_edge: Rgba([95, 191, 128, 255]),
-            trace_col: gold,
-            part_fill: part,
-            part_edge: Rgba([116, 204, 146, 255]),
-        },
-        MaskColour::Blue => MaskPalette {
-            bg: Rgba([20, 34, 54, 255]),
-            board_fill: Rgba([27, 52, 84, 255]),
-            board_edge: Rgba([112, 168, 232, 255]),
-            trace_col: gold,
-            part_fill: Rgba([22, 28, 40, 255]),
-            part_edge: Rgba([130, 184, 240, 255]),
-        },
-        MaskColour::Red => MaskPalette {
-            bg: Rgba([54, 22, 24, 255]),
-            board_fill: Rgba([86, 30, 34, 255]),
-            board_edge: Rgba([224, 118, 122, 255]),
-            trace_col: gold,
-            part_fill: Rgba([38, 20, 22, 255]),
-            part_edge: Rgba([232, 144, 146, 255]),
-        },
-        MaskColour::Purple => MaskPalette {
-            bg: Rgba([40, 24, 54, 255]),
-            board_fill: Rgba([62, 34, 86, 255]),
-            board_edge: Rgba([176, 134, 224, 255]),
-            trace_col: gold,
-            part_fill: Rgba([30, 22, 40, 255]),
-            part_edge: Rgba([190, 152, 234, 255]),
-        },
-        MaskColour::Black => MaskPalette {
-            bg: Rgba([24, 26, 30, 255]),
-            board_fill: Rgba([34, 38, 44, 255]),
-            board_edge: Rgba([132, 142, 156, 255]),
-            trace_col: gold,
-            part_fill: Rgba([18, 20, 24, 255]),
-            part_edge: Rgba([158, 168, 180, 255]),
-        },
-        MaskColour::White => MaskPalette {
-            bg: Rgba([42, 46, 52, 255]),
-            board_fill: Rgba([218, 222, 226, 255]),
-            board_edge: Rgba([116, 126, 138, 255]),
-            trace_col: Rgba([186, 140, 48, 255]),
-            part_fill: Rgba([48, 54, 62, 255]),
-            part_edge: Rgba([92, 102, 114, 255]),
-        },
-        MaskColour::Yellow | MaskColour::Clear => MaskPalette {
-            bg: Rgba([48, 40, 18, 255]),
-            board_fill: Rgba([98, 82, 28, 255]),
-            board_edge: Rgba([226, 196, 86, 255]),
-            trace_col: Rgba([244, 212, 112, 255]),
-            part_fill: Rgba([36, 32, 20, 255]),
-            part_edge: Rgba([234, 208, 112, 255]),
-        },
-    }
-}
-
-fn fill_rect(
-    img: &mut ImageBuffer<Rgba<u8>, Vec<u8>>,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    color: Rgba<u8>,
-) {
-    let max_x = img.width() as i32;
-    let max_y = img.height() as i32;
-    let x0 = x.clamp(0, max_x);
-    let y0 = y.clamp(0, max_y);
-    let x1 = (x + w).clamp(0, max_x);
-    let y1 = (y + h).clamp(0, max_y);
-    for py in y0..y1 {
-        for px in x0..x1 {
-            img.put_pixel(px as u32, py as u32, color);
-        }
-    }
-}
-
-fn stroke_rect(
-    img: &mut ImageBuffer<Rgba<u8>, Vec<u8>>,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    thick: i32,
-    color: Rgba<u8>,
-) {
-    fill_rect(img, x, y, w, thick, color);
-    fill_rect(img, x, y + h - thick, w, thick, color);
-    fill_rect(img, x, y, thick, h, color);
-    fill_rect(img, x + w - thick, y, thick, h, color);
-}
-
-fn draw_line(
-    img: &mut ImageBuffer<Rgba<u8>, Vec<u8>>,
-    a: (i32, i32),
-    b: (i32, i32),
-    thick: i32,
-    color: Rgba<u8>,
-) {
-    let dx = (b.0 - a.0).abs();
-    let dy = (b.1 - a.1).abs();
-    let steps = dx.max(dy).max(1);
-    let half = thick / 2;
-    for s in 0..=steps {
-        let t = s as f32 / steps as f32;
-        let x = (a.0 as f32 + (b.0 - a.0) as f32 * t).round() as i32;
-        let y = (a.1 as f32 + (b.1 - a.1) as f32 * t).round() as i32;
-        fill_rect(img, x - half, y - half, thick.max(1), thick.max(1), color);
-    }
-}
-
-/// Paint a crisp stylized dark-green PCB vector graphic placeholder when a
-/// recent project does not yet have a cached PNG thumbnail.
-///
-/// Adapts cleanly to Dark and Light themes while keeping the distinctive PCB
-/// board outline, IC silhouettes, and gold copper traces from the Home design.
+/// A small, deliberately illustrative QFN board for pending or unavailable
+/// previews. All dimensions below are in a 160 × 100 drawing, independent of DPI.
 pub fn paint_pcb_placeholder(
     painter: &Painter,
     rect: Rect,
@@ -629,113 +610,137 @@ pub fn paint_pcb_placeholder(
     seed: usize,
 ) {
     let t = Tokens::get();
-    let dark = u16::from(t.panel.r()) + u16::from(t.panel.g()) + u16::from(t.panel.b()) < 384;
-    let bg = if dark {
-        Color32::from_rgb(20, 48, 30)
+    let dark = sparksmith_ui::theme::is_dark();
+    let studio = if dark {
+        t.file_background
     } else {
-        Color32::from_rgb(29, 68, 43)
+        t.panel_header
     };
-    let board_edge = if dark {
-        Color32::from_rgb(78, 178, 110)
-    } else {
-        Color32::from_rgb(104, 206, 136)
-    };
-    let ic_fill = Color32::from_rgb(18, 32, 24);
-    let trace = Color32::from_rgb(218, 175, 76);
-
-    painter.rect_filled(rect, top_corners, bg);
-
-    // Inner PCB outline centered inside the thumbnail slot.
-    let pad_x = (rect.width() * 0.16).clamp(14.0, 28.0);
-    let pad_y = (rect.height() * 0.16).clamp(12.0, 22.0);
-    let board = rect.shrink2(vec2(pad_x, pad_y));
-    if board.width() < 24.0 || board.height() < 18.0 {
+    painter.rect_filled(rect, top_corners, studio);
+    let scale = (rect.width() / 160.0).min(rect.height() / 100.0);
+    if scale < 0.3 {
         return;
     }
-    painter.rect_stroke(
-        board,
-        CornerRadius::same(3),
-        Stroke::new(1.2, board_edge),
-        egui::StrokeKind::Inside,
+    let at = |x: f32, y: f32| rect.center() + vec2(x, y) * scale;
+    let block = |x, y, w, h| Rect::from_center_size(at(x, y), vec2(w, h) * scale);
+    let mask = mask_color(match seed % 4 {
+        1 => MaskColour::Blue,
+        2 => MaskColour::Purple,
+        _ => MaskColour::Green,
+    });
+    let edge = mask.lerp_to_gamma(Color32::WHITE, if dark { 0.42 } else { 0.28 });
+    let gold = Color32::from_rgb(240, 191, 106);
+    let silk = Color32::from_rgb(208, 227, 219);
+    let chip = Color32::from_rgb(26, 30, 36);
+    let trace = Stroke::new(0.82 * scale, mask.lerp_to_gamma(gold, 0.64));
+    let half = 62.0 + ((seed >> 3) % 4) as f32 * 2.0;
+    let board = block(0.0, 0.0, half * 2.0, 78.0);
+    painter.add(
+        egui::epaint::Shadow {
+            offset: [0, 3],
+            blur: 10,
+            spread: 0,
+            color: Color32::from_black_alpha(if dark { 150 } else { 72 }),
+        }
+        .as_shape(board, t.radius_lg),
     );
-
-    // Alternate IC placement slightly across cards so adjacent placeholders feel distinct.
-    let flip = seed % 2 == 1;
-    let bw = board.width();
-    let bh = board.height();
-    let ic_center = if flip {
-        pos2(board.left() + bw * 0.36, board.top() + bh * 0.42)
-    } else {
-        pos2(board.left() + bw * 0.48, board.top() + bh * 0.44)
-    };
-    let ic_size = vec2((bw * 0.24).clamp(14.0, 32.0), (bh * 0.40).clamp(14.0, 30.0));
-    let ic_rect = Rect::from_center_size(ic_center, ic_size);
-
-    let aux_center = if flip {
-        pos2(board.left() + bw * 0.70, board.top() + bh * 0.62)
-    } else {
-        pos2(board.left() + bw * 0.22, board.top() + bh * 0.68)
-    };
-    let aux_rect = Rect::from_center_size(
-        aux_center,
-        vec2((bw * 0.15).clamp(10.0, 22.0), (bh * 0.22).clamp(8.0, 16.0)),
-    );
-
-    // Gold copper trace segments and via pads.
-    let trace_stroke = Stroke::new(1.3, trace);
-    let top_y = board.top() + bh * 0.22;
-    let mid_y = ic_rect.center().y;
-    painter.line_segment(
-        [
-            pos2(board.left() + bw * 0.12, top_y),
-            pos2(ic_rect.left(), top_y),
-        ],
-        trace_stroke,
-    );
-    painter.line_segment(
-        [
-            pos2(ic_rect.right(), mid_y),
-            pos2(board.right() - bw * 0.12, mid_y),
-        ],
-        trace_stroke,
-    );
-    painter.line_segment(
-        [
-            pos2(ic_rect.center().x, ic_rect.bottom()),
-            pos2(ic_rect.center().x, board.bottom() - bh * 0.12),
-        ],
-        trace_stroke,
-    );
-    painter.line_segment(
-        [
-            pos2(aux_rect.center().x, aux_rect.top()),
-            pos2(aux_rect.center().x, mid_y),
-        ],
-        trace_stroke,
-    );
-    for via in [
-        pos2(board.left() + bw * 0.12, top_y),
-        pos2(board.right() - bw * 0.12, mid_y),
-        pos2(ic_rect.center().x, board.bottom() - bh * 0.12),
+    let corners = [
+        (-half + 5.0, -39.0),
+        (half - 5.0, -39.0),
+        (half, -34.0),
+        (half, 34.0),
+        (half - 5.0, 39.0),
+        (-half + 5.0, 39.0),
+        (-half, 34.0),
+        (-half, -34.0),
+    ];
+    for (dy, fill, stroke) in [
+        (1.7, mask.lerp_to_gamma(Color32::BLACK, 0.55), Stroke::NONE),
+        (0.0, mask, Stroke::new(0.8 * scale, edge)),
     ] {
-        painter.circle_filled(via, 2.2, trace);
+        painter.add(egui::Shape::convex_polygon(
+            corners.iter().map(|&(x, y)| at(x, y + dy)).collect(),
+            fill,
+            stroke,
+        ));
     }
+    let cx = ((seed >> 1) % 5) as f32 * 3.0 - 6.0;
+    let via = |x, y| {
+        painter.circle_filled(at(x, y), 1.25 * scale, gold);
+        painter.circle_filled(at(x, y), 0.64 * scale, chip);
+    };
 
-    // IC silhouettes on top of traces.
+    for side in [-1.0, 1.0] {
+        let x = side * (half - 8.0);
+        for y in [-31.0, 31.0] {
+            painter.circle_stroke(at(x, y), 5.4 * scale, Stroke::new(0.55 * scale, silk));
+            painter.circle_filled(at(x, y), 4.3 * scale, gold);
+            painter.circle_filled(at(x, y), 2.85 * scale, chip);
+            painter.circle_filled(at(x, y + 0.6), 2.3 * scale, studio);
+        }
+        // Fan out to a bank of plated vias. Offset adjacent bends to keep
+        // the diagonal portions parallel, with a 45° miter at each end.
+        for pin in 0..8 {
+            let y = (pin as f32 - 3.5) * 3.25;
+            let turn = cx + side * (21.0 + (3.5 - y.abs() / 3.25) * 2.0);
+            let rise = y.signum() * (4.0 + y.abs() * 0.32);
+            let end = side * (half - 10.0);
+            painter.add(egui::Shape::line(
+                vec![
+                    at(cx + side * 15.0, y),
+                    at(turn, y),
+                    at(turn + side * rise.abs(), y + rise),
+                    at(end, y + rise),
+                ],
+                trace,
+            ));
+            via(end, y + rise);
+            painter.rect_filled(block(cx + side * 15.5, y, 4.0, 1.72), 0, gold);
+            painter.rect_filled(block(cx + y, side * 15.5, 1.72, 4.0), 0, gold);
+            let tail = side * (24.0 + (pin % 3) as f32 * 3.0);
+            painter.line_segment([at(cx + y, side * 17.5), at(cx + y, tail)], trace);
+            via(cx + y, tail);
+        }
+        // Ceramic bypass parts with silver end caps and silk polarity marks.
+        for row in [-1.0, 1.0] {
+            for j in 0..3 {
+                let px = side * (23.0 + 7.0 * j as f32);
+                let py = row * (26.0 + ((seed >> 5) % 3) as f32);
+                painter.rect_filled(block(px, py, 4.0, 9.0), 1, silk);
+                painter.rect_filled(block(px, py, 4.2, 5.6), 1, Color32::from_rgb(185, 141, 93));
+            }
+            painter.line_segment(
+                [at(side * 19.0, row * 34.0), at(side * 41.0, row * 34.0)],
+                Stroke::new(0.65 * scale, silk),
+            );
+        }
+    }
+    let body = block(cx, 0.0, 30.0, 30.0);
     painter.rect(
-        ic_rect,
-        CornerRadius::same(2),
-        ic_fill,
-        Stroke::new(1.1, board_edge),
+        body,
+        1,
+        chip,
+        Stroke::new(0.8 * scale, Color32::from_gray(83)),
         egui::StrokeKind::Inside,
     );
-    painter.rect(
-        aux_rect,
-        CornerRadius::same(2),
-        ic_fill,
-        Stroke::new(1.0, board_edge),
-        egui::StrokeKind::Inside,
-    );
+    painter.circle_filled(at(cx - 11.0, -11.0), 1.35 * scale, silk);
+    painter.circle_filled(at(cx - 17.0, -17.0), 1.1 * scale, silk);
+    if scale >= 0.9 {
+        painter.text(
+            at(cx, 0.0),
+            egui::Align2::CENTER_CENTER,
+            "U1",
+            egui::FontId::monospace(6.0 * scale),
+            Color32::from_gray(173),
+        );
+        painter.text(
+            at(-44.0, -27.0),
+            egui::Align2::CENTER_CENTER,
+            "C1",
+            egui::FontId::monospace(4.5 * scale),
+            silk,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -744,8 +749,35 @@ mod tests {
     use sparksmith_core::Engine;
 
     #[test]
-    fn renders_and_caches_320x200_thumbnail_keyed_by_path_and_mtime()
+    fn drawn_copper_preserves_a_cutout_and_flips_board_y() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut raster = Raster {
+            center: [5.0, 5.0],
+            scale: 1.0,
+            surface: image::GrayImage::new(10, 10),
+            crossings: vec![Vec::new(); 10],
+            remaining: 1000,
+        };
+        let outer = vec![[1.0, 4.0], [9.0, 4.0], [9.0, 9.0], [1.0, 9.0]];
+        let hole = vec![[3.0, 5.0], [5.0, 5.0], [5.0, 7.0], [3.0, 7.0]];
+        raster
+            .paint_rings([Some(outer), Some(hole)], POUR)
+            .ok_or("rasterization failed")?;
+        let image = raster.surface;
+        assert_eq!(
+            image.pixels().filter(|p| p[0] == POUR).count(),
+            8 * 5 - 2 * 2
+        );
+        assert_eq!(image.get_pixel(4, 3)[0], 0);
+        assert_eq!(image.get_pixel(4, 2)[0], POUR);
+        assert_eq!(image.get_pixel(4, 7)[0], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn renders_and_caches_640x400_thumbnail_keyed_by_path_and_mtime()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _scope = sparksmith_core::library::standards::Context::fixture()?.enter();
         let dir = tempfile::tempdir()?;
         let cache_dir = dir.path().join("thumbnails");
         let project_path = dir.path().join("demo.sparksmith");
@@ -769,11 +801,108 @@ mod tests {
             .ok_or("cached thumbnail should reload with matching mtime")?;
         assert_eq!(reloaded.size, [THUMB_WIDTH as usize, THUMB_HEIGHT as usize]);
 
+        assert!(
+            rendered.pixels == reloaded.pixels,
+            "PNG roundtrip changed the pixels"
+        );
         let stale = load_cached_thumbnail(&cache_dir, &project_path, mtime.map(|n| n + 1));
         assert!(
             stale.is_none(),
             "changed mtime must invalidate cached thumbnail"
         );
+        std::fs::write(thumbnail_meta_path(&cache_dir, &project_path), "bad stamp")?;
+        assert!(load_cached_thumbnail(&cache_dir, &project_path, mtime).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn requests_coalesce_and_a_new_stamp_supersedes_an_active_load() {
+        let ctx = egui::Context::default();
+        let path = PathBuf::new();
+        let (sender, result) = channel();
+        let mut thumbs = ProjectThumbnails::new(None);
+        // Hold one result in flight so no filesystem timing is involved.
+        thumbs.active = Some(Active {
+            path: path.clone(),
+            result,
+        });
+        thumbs.entries.push_back(Entry {
+            path: path.clone(),
+            requested: Some(1),
+            actual: None,
+            texture: None,
+        });
+        for stamp in [1, 2, 2, 3] {
+            assert!(thumbs.texture_for(&ctx, &path, Some(stamp)).is_none());
+        }
+        assert_eq!(thumbs.pending.len(), 1);
+        assert_eq!(
+            thumbs.entries.front().and_then(|entry| entry.requested),
+            Some(3)
+        );
+        assert!(
+            sender
+                .send((
+                    Some(1),
+                    Some(egui::ColorImage::filled([1, 1], Color32::WHITE))
+                ))
+                .is_ok()
+        );
+        thumbs.poll(&ctx);
+        assert!(
+            thumbs
+                .entries
+                .front()
+                .is_some_and(|entry| entry.texture.is_none())
+        );
+    }
+
+    #[test]
+    fn cold_open_replaces_stale_pixels_without_a_save() -> Result<(), Box<dyn std::error::Error>> {
+        let _scope = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("thumbnails");
+        let project_path = dir.path().join("cold.sparksmith");
+        let mut file = Engine::demo()?.to_file();
+        let ctx = egui::Context::default();
+        let mut thumbs = ProjectThumbnails::new(Some(cache.clone()));
+        let mut previous: Option<Vec<Color32>> = None;
+        for mask in [MaskColour::Green, MaskColour::Blue] {
+            file.project.fabrication.mask_colour = mask;
+            sparksmith_io::write_project(&project_path, &file)?;
+            let stamp = file_mtime_ns(&project_path).ok_or("missing timestamp")?;
+            if previous.is_some() {
+                // Force a stale sidecar even on coarse timestamp filesystems.
+                std::fs::write(thumbnail_meta_path(&cache, &project_path), "0")?;
+                thumbs = ProjectThumbnails::new(Some(cache.clone()));
+            }
+            assert!(
+                thumbs
+                    .texture_for(&ctx, &project_path, Some(stamp))
+                    .is_none()
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let size = loop {
+                thumbs.poll(&ctx);
+                if let Some((_, size)) = thumbs.texture_for(&ctx, &project_path, Some(stamp)) {
+                    break size;
+                }
+                if thumbs.active.is_none() || std::time::Instant::now() > deadline {
+                    return Err("thumbnail worker did not produce a texture".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert_eq!(size, vec2(640.0, 400.0));
+            let pixels =
+                load_cached_thumbnail(&cache, &project_path, Some(stamp)).ok_or("missing cache")?;
+            if let Some(old) = previous {
+                assert!(
+                    pixels.pixels != old,
+                    "mask change must replace stale pixels"
+                );
+            }
+            previous = Some(pixels.pixels);
+        }
         Ok(())
     }
 

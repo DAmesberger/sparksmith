@@ -3,18 +3,14 @@
 //!
 //! Rendered directly as the full workspace surface when Sparksmith starts
 //! interactively without a CLI file argument or pending `sparksmith://` deep
-//! link. Provides a calm centered hero composer (shared `Guided | Full auto`
-//! control with tooltips, active AI mode label, starter chips), a two-column
-//! `START` / `RECENT` grid with inline crash-recovery rows and async cached
-//! project thumbnails, and curated **FEATURED EXAMPLES** cards fetched
-//! anonymously from Hub.
+//! link. The composer, local projects and anonymous Hub examples all use the
+//! workspace's current theme. Recovery actions precede the project grid.
 use crate::app::project_thumbnails::{self, ProjectThumbnails};
 use crate::assistant::AssistantMode;
 use crate::file_ui::RecoverySummary;
 use crate::recent_projects::{self, RecentItem};
-use egui::{CornerRadius, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use sparksmith_ui::theme::Tokens;
-use sparksmith_ui::ui_kit::file_view::RecentRow;
 use sparksmith_ui::ui_kit::{self, Button, Container, type_face};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,7 +18,7 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LOGO_PNG: &[u8] = include_bytes!("../../assets/sparksmith-icon.png");
-const LOGO_SIZE: f32 = 28.0;
+const LOGO_SIZE: f32 = 48.0;
 const LOGO_TEXTURE_ID: &str = "sparksmith-welcome-logo";
 const PROMPT_DATA_ID: &str = "sparksmith-welcome-prompt-text";
 const PROMPT_EDIT_ID: &str = "sparksmith-welcome-prompt-edit";
@@ -42,10 +38,6 @@ pub(super) fn request_composer_focus(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 const SHOW_ALL_RECENT_ID: &str = "sparksmith-home-show-all-recent";
-/// Default number of recent project cards shown before "Show all".
-const DEFAULT_RECENT_CARDS: usize = 2;
-/// Maximum number of recent project cards shown when expanded.
-const EXPANDED_RECENT_CARDS: usize = 6;
 
 /// Starter prompt chips shown beneath the hero composer.
 const STARTER_PROMPTS: [(&str, &str); 3] = [
@@ -192,43 +184,24 @@ pub(super) fn show(
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
 
     let mut choice = None;
-    let content_w = (avail.x - 2.0 * t.space_24).clamp(240.0, 860.0);
-    let top_pad = ((avail.y - 560.0) * 0.28).clamp(t.space_16, 72.0);
-    let side_pad = ((avail.x - content_w) * 0.5).max(t.space_12);
-
+    paint_canvas(ui, ui.available_rect_before_wrap());
+    let max_w = (avail.x * 0.74).clamp(980.0, 1200.0);
+    let content_w = (avail.x - 2.0 * t.space_24).min(max_w);
+    let top_pad = ((avail.y - 610.0) * 0.34).clamp(t.file_content_inset_x, 560.0);
+    let side_pad = (avail.x - content_w) * 0.5;
     egui::ScrollArea::vertical()
         .id_salt("home-start-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.add_space(top_pad);
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(side_pad);
                 ui.vertical(|ui| {
                     ui.set_width(content_w);
-                    ui.set_max_width(content_w);
-
-                    // 1. Hero heading: subtle Sparksmith emblem + "What are you building?"
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = t.space_10;
-                        if let Some(texture) = logo_texture(&ctx) {
-                            ui.add(
-                                egui::Image::new((texture.id(), vec2(LOGO_SIZE, LOGO_SIZE)))
-                                    .alt_text("Sparksmith logo"),
-                            );
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("What are you building?")
-                                    .font(type_face::semibold((t.font_title * 1.45).round()))
-                                    .color(t.text),
-                            )
-                            .truncate(),
-                        );
-                    });
-
-                    ui.add_space(t.space_16);
-
-                    // 2. Shared multi-line composer card
+                    ui.spacing_mut().item_spacing = vec2(t.space_8, 0.0);
+                    hero(ui, content_w);
+                    ui.add_space(t.space_24);
                     render_composer(
                         ui,
                         content_w,
@@ -238,18 +211,16 @@ pub(super) fn show(
                         &state.ai_mode_label,
                         &mut choice,
                     );
-
-                    ui.add_space(t.space_12);
-
-                    // 3. Quick starter prompt chips ("Try  [ESP32-S3...] [USB-C PD...] [RP2040...]")
+                    ui.add_space(t.space_14);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(t.space_8, t.space_6);
-                        let try_font = egui::FontId::proportional(t.font_small);
-                        let try_galley =
-                            ui.painter()
-                                .layout_no_wrap("Try".to_owned(), try_font, t.text_dim);
+                        let try_galley = ui.painter().layout_no_wrap(
+                            "Try".to_owned(),
+                            egui::FontId::proportional(t.font_small),
+                            t.text_dim,
+                        );
                         let (try_rect, _) = ui.allocate_exact_size(
-                            vec2(try_galley.size().x, t.control_height),
+                            vec2(try_galley.size().x + t.space_4, t.control_height),
                             Sense::hover(),
                         );
                         ui.painter().galley(
@@ -260,69 +231,29 @@ pub(super) fn show(
                             try_galley,
                             t.text_dim,
                         );
-                        for (chip_label, full_prompt) in STARTER_PROMPTS {
-                            if starter_chip(ui, chip_label).clicked() {
-                                prompt_text = full_prompt.to_owned();
+                        for (index, (chip_label, full_prompt)) in STARTER_PROMPTS.iter().enumerate()
+                        {
+                            if starter_chip(ui, chip_label, index)
+                                .on_hover_text(*full_prompt)
+                                .clicked()
+                            {
+                                prompt_text = (*full_prompt).to_owned();
                                 request_composer_focus(&ctx);
                             }
                         }
                     });
 
-                    ui.add_space(t.space_24 + t.space_4);
-
-                    // 4. Two-column lower section: START (left) + RECENT (right)
-                    let has_recent = state.recent.iter().any(|item| item.available);
-                    let gap = t.space_24;
-                    let two_col = content_w >= 640.0;
-                    if two_col {
-                        let start_w = 248.0_f32.min(content_w * 0.34);
-                        let recent_w = (content_w - start_w - gap).max(260.0);
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            ui.vertical(|ui| {
-                                ui.set_width(start_w);
-                                ui.set_max_width(start_w);
-                                render_start_column(ui, has_recent, &mut choice);
-                            });
-                            ui.vertical(|ui| {
-                                ui.set_width(recent_w);
-                                ui.set_max_width(recent_w);
-                                render_recent_column(
-                                    ui,
-                                    recent_w,
-                                    state,
-                                    now_ms,
-                                    &mut show_all_recent,
-                                    thumbnails,
-                                    &mut choice,
-                                );
-                            });
-                        });
-                    } else {
-                        render_start_column(ui, has_recent, &mut choice);
-                        ui.add_space(t.space_16);
-                        render_recent_column(
-                            ui,
-                            content_w,
-                            state,
-                            now_ms,
-                            &mut show_all_recent,
-                            thumbnails,
-                            &mut choice,
-                        );
-                    }
-
-                    ui.add_space(t.space_24);
-
-                    // 5. Live anonymous Featured Examples fetched from Sparksmith Hub.
-                    render_featured_examples_section(
+                    ui.add_space(t.file_content_inset_y);
+                    render_recoveries(ui, content_w, state, &mut choice);
+                    project_grid(
                         ui,
-                        content_w,
                         state,
+                        now_ms,
+                        &mut show_all_recent,
+                        thumbnails,
                         hub_previews,
                         &mut choice,
                     );
-
                     ui.add_space(t.space_24);
                 });
             });
@@ -341,6 +272,189 @@ pub(super) fn show(
     choice
 }
 
+fn project_grid(
+    ui: &mut Ui,
+    state: &HomeState,
+    now_ms: u64,
+    show_all_recent: &mut bool,
+    thumbnails: &mut ProjectThumbnails,
+    hub_previews: &BTreeMap<String, egui::TextureHandle>,
+    choice: &mut Option<Choice>,
+) {
+    let t = Tokens::get();
+    let content_w = ui.available_width();
+    let recent_count = state.recent.iter().filter(|item| item.available).count();
+    let featured_count = state.featured_examples.len();
+    let gap = t.space_16;
+    // A single Hub board sits on the same shelf as local
+    // projects. Two also fit when there is one local card.
+    let inline =
+        content_w >= 920.0 && (featured_count == 1 || (featured_count == 2 && recent_count <= 1));
+    let side_by_side = content_w >= 660.0;
+    let action_w = (content_w * 0.23).clamp(218.0, 264.0);
+    let shelf_w = if side_by_side {
+        content_w - action_w - gap
+    } else {
+        content_w
+    };
+    let hub_cols = if inline { featured_count } else { 0 };
+    let max_cols: usize = if shelf_w >= 630.0 {
+        3
+    } else if shelf_w >= 404.0 {
+        2
+    } else {
+        1
+    };
+    let local_cols = recent_count
+        .max(1)
+        .min(max_cols.saturating_sub(hub_cols).max(1));
+    let card_w = (shelf_w + gap) / (local_cols + hub_cols) as f32 - gap;
+    let recent_w = (card_w + gap) * local_cols as f32 - gap;
+    let action_h = if side_by_side {
+        let count = if recent_count > 0 { 4.0 } else { 3.0 };
+        let (_, height) = card_dimensions(card_w, card_w > 460.0);
+        ((height + t.space_8) / count - t.space_8).clamp(t.file_nav_height, 68.0)
+    } else {
+        t.file_nav_height
+    };
+    let mut recent = |ui: &mut Ui, choice: &mut Option<Choice>| {
+        ui.set_width(recent_w);
+        render_recent_column(
+            ui,
+            local_cols,
+            state,
+            now_ms,
+            show_all_recent,
+            thumbnails,
+            choice,
+        );
+    };
+    if side_by_side {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.vertical(|ui| {
+                ui.set_width(action_w);
+                render_start_column(ui, recent_count > 0, action_h, choice);
+            });
+            ui.vertical(|ui| recent(ui, choice));
+            if inline {
+                ui.vertical(|ui| {
+                    let width = (card_w + gap) * hub_cols as f32 - gap;
+                    ui.set_width(width);
+                    render_featured_examples_section(ui, width, state, hub_previews, true, choice);
+                });
+            }
+        });
+    } else {
+        ui.scope(|ui| render_start_column(ui, recent_count > 0, action_h, choice));
+        ui.add_space(t.space_24);
+        recent(ui, choice);
+    }
+    if !inline {
+        ui.add_space(t.file_section_gap);
+        render_featured_examples_section(ui, content_w, state, hub_previews, false, choice);
+    }
+}
+
+/// One gradient and one mesh for the entire drafting field. The quiet
+/// center leaves the headline and section labels clear of high-contrast dots.
+fn paint_canvas(ui: &Ui, rect: Rect) {
+    let t = Tokens::get();
+    let base = t.file_background;
+    let wash = base.lerp_to_gamma(
+        t.accent,
+        if sparksmith_ui::theme::is_dark() {
+            0.078
+        } else {
+            0.058
+        },
+    );
+    ui.painter().add(egui::Shape::gradient_rect(
+        rect,
+        egui::Direction::TopDown,
+        [wash, base],
+    ));
+    let pitch = t
+        .space_24
+        .max(rect.width() / 180.0)
+        .max(rect.height() / 120.0);
+    let mut dots = egui::Mesh::default();
+    let columns = (rect.width() / (2.0 * pitch)).floor() as i32;
+    let rows = (rect.height() / pitch).ceil() as i32;
+    for x in -columns..=columns {
+        let offset = x as f32 * pitch;
+        let strength = (offset.abs() / (rect.width() * 0.4)).min(1.0);
+        let ink = t.text_dim.gamma_multiply(0.10 + strength * 0.13);
+        for y in 0..rows {
+            let at = pos2(
+                rect.center().x + offset,
+                rect.top() + (y as f32 + 0.5) * pitch,
+            );
+            dots.add_colored_rect(Rect::from_center_size(at, vec2(1.3, 1.3)), ink);
+        }
+    }
+    ui.painter().add(dots);
+}
+
+fn elevation(raised: bool) -> egui::epaint::Shadow {
+    let dark = sparksmith_ui::theme::is_dark();
+    egui::epaint::Shadow {
+        offset: [0, if raised { 5 } else { 2 }],
+        blur: if raised { 18 } else { 8 },
+        spread: 0,
+        color: Color32::from_black_alpha(if dark { 55 } else { 19 }),
+    }
+}
+
+fn hero(ui: &mut Ui, width: f32) {
+    let t = Tokens::get();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = t.space_16;
+        if width >= 480.0
+            && let Some(texture) = logo_texture(ui.ctx())
+        {
+            let frame = egui::Frame::NONE
+                .fill(t.file_surface)
+                .corner_radius(t.radius_xl)
+                .stroke(t.container_border(t.file_border))
+                .inner_margin(egui::Margin::same(4))
+                .shadow(elevation(false));
+            Container::show_backing(ui, frame, |ui| {
+                ui.add(
+                    egui::Image::new((texture.id(), vec2(LOGO_SIZE, LOGO_SIZE)))
+                        .alt_text("Sparksmith logo"),
+                );
+            });
+        }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = t.space_3;
+            let size = if width >= 620.0 {
+                t.font_start_title + t.space_6
+            } else {
+                t.font_title
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new("What are you building?")
+                        .font(type_face::semibold(size))
+                        .color(t.text),
+                )
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Describe a circuit, open a board, or explore reference hardware.",
+                    )
+                    .size(t.font_heading)
+                    .color(t.form_dim),
+                )
+                .wrap(),
+            );
+        });
+    });
+}
+
 fn render_composer(
     ui: &mut Ui,
     width: f32,
@@ -351,19 +465,26 @@ fn render_composer(
     choice: &mut Option<Choice>,
 ) {
     let t = Tokens::get();
+    let edit_id = egui::Id::unique(PROMPT_EDIT_ID);
+    let had_focus = ui.memory(|m| m.has_focus(edit_id));
+    let border = if had_focus {
+        t.form_primary
+    } else {
+        t.control_border
+    };
     let frame = egui::Frame::NONE
-        .fill(t.panel)
-        .stroke(Stroke::new(1.0, t.border))
-        .corner_radius(t.radius_lg)
-        .inner_margin(egui::Margin::symmetric(t.space_14 as i8, t.space_12 as i8));
+        .fill(t.file_surface)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(t.radius_xl)
+        .shadow(elevation(true))
+        .inner_margin(egui::Margin::same(t.space_16 as i8));
 
     Container::show_backing(ui, frame, |ui| {
-        let inner_w = (width - 2.0 * t.space_14 - 2.0).max(180.0);
+        let inner_w = (width - 2.0 * t.space_16 - 2.0).max(150.0);
         ui.set_width(inner_w);
         ui.set_max_width(inner_w);
         ui.spacing_mut().item_spacing.y = t.space_10;
 
-        let edit_id = egui::Id::unique(PROMPT_EDIT_ID);
         let submit_hotkey = ui.input(|i| {
             i.events.iter().any(|ev| {
                 matches!(
@@ -377,14 +498,14 @@ fn render_composer(
                 )
             })
         });
-        let had_focus = ui.memory(|m| m.has_focus(edit_id));
 
         let edit = egui::TextEdit::multiline(prompt_text)
             .id(edit_id)
             .frame(egui::Frame::NONE)
+            .font(egui::FontId::proportional(t.font_subtitle))
             .desired_rows(3)
             .desired_width(inner_w)
-            .hint_text("Describe the board: function, connectors, power, layers, size…")
+            .hint_text("Describe your board, its connectors, power requirements, and dimensions…")
             .char_limit(4000);
         let resp = ui.add(edit);
         if ui
@@ -405,18 +526,18 @@ fn render_composer(
             });
         }
 
-        // Bottom control bar inside the composer card.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = t.space_8;
-
-            // Attach reference file button.
-            if attach_icon_button(ui).clicked() {
+        ui.add_space(t.space_4);
+        let compact = inner_w < 530.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_10;
+            if ui_kit::button(ui, "Attach", Button::Normal)
+                .on_hover_text("Attach a schematic, PDF datasheet, or reference file")
+                .clicked()
+            {
                 *choice = Some(Choice::AttachReference {
                     prompt: prompt_text.trim().to_owned(),
                 });
             }
-
-            // Shared single-border Guided | Full auto segmented pill (P2-4).
             let mut guided = mode == AssistantMode::Guided;
             if crate::assistant::mode_pill(
                 ui,
@@ -430,80 +551,92 @@ fn render_composer(
                     AssistantMode::FullAuto
                 }));
             }
-
-            let mode_hint = if guided {
-                "Stops for your review after each stage"
-            } else {
-                "Runs all stages without pausing for review"
-            };
-            if inner_w >= 580.0 {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(mode_hint)
-                            .size(t.font_small)
-                            .color(t.text_dim),
-                    )
-                    .selectable(false)
-                    .truncate(),
-                );
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = t.space_8;
-                if ai_ready {
-                    if ui_kit::button(ui, "Start building →", Button::Primary)
-                        .on_hover_text(
-                            "Open the 6-stage AI board workflow: requirements, schematic, floorplan, placement, SparkRoute, and fab",
-                        )
-                        .clicked()
-                    {
-                        *choice = Some(Choice::BuildBoardWithAi {
-                            prompt: prompt_text.trim().to_owned(),
-                        });
-                    }
-
-                    if !ai_mode_label.is_empty() {
-                        let mode_link = quiet_link_button(ui, ai_mode_label)
-                            .on_hover_text("Change AI mode or provider in Settings › AI");
-                        if mode_link.clicked() {
-                            *choice = Some(Choice::ConnectAi);
-                        }
-                    }
+            if inner_w >= 770.0 {
+                let hint = if guided {
+                    "Review each stage"
                 } else {
-                    if ui_kit::button(ui, "Start offline", Button::Primary)
-                        .on_hover_text(
-                            "Start locally in Schematic with the First board in 5 steps guide — no account or AI needed",
-                        )
-                        .clicked()
-                    {
-                        *choice = Some(Choice::FirstBoardGuide);
-                    }
-                    if ui_kit::button(ui, "Set up AI…", Button::Normal)
-                        .on_hover_text(
-                            "Connect a Sparksmith account or your own API key in Settings › AI (keeps your typed brief)",
-                        )
-                        .clicked()
-                    {
-                        *choice = Some(Choice::ConnectAi);
-                    }
-                }
-            });
+                    "Run all stages without review"
+                };
+                ui.label(RichText::new(hint).size(t.font_body).color(t.text_dim));
+            }
+            if !compact {
+                composer_actions(ui, ai_ready, ai_mode_label, prompt_text, choice);
+            }
         });
+        if compact {
+            ui.horizontal(|ui| composer_actions(ui, ai_ready, ai_mode_label, prompt_text, choice));
+        }
     });
 }
 
-fn render_start_column(ui: &mut Ui, has_recent: bool, choice: &mut Option<Choice>) {
+fn composer_actions(
+    ui: &mut Ui,
+    ready: bool,
+    mode: &str,
+    prompt: &str,
+    choice: &mut Option<Choice>,
+) {
+    let t = Tokens::get();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = t.space_12;
+        ui.spacing_mut().button_padding = vec2(t.space_14, t.space_8);
+        let (label, tip) = if ready {
+            (
+                "Start building →",
+                "Open the board workflow from requirements through fabrication",
+            )
+        } else {
+            (
+                "Start offline",
+                "Open the first board guide in Schematic without an account or AI",
+            )
+        };
+        if ui_kit::button(
+            ui,
+            RichText::new(label).font(type_face::semibold(t.font_button)),
+            Button::Primary,
+        )
+        .on_hover_text(tip)
+        .clicked()
+        {
+            *choice = Some(if ready {
+                Choice::BuildBoardWithAi {
+                    prompt: prompt.trim().to_owned(),
+                }
+            } else {
+                Choice::FirstBoardGuide
+            });
+        }
+        let (link, tip) = if ready {
+            (mode, "Change AI mode or provider in Settings › AI")
+        } else {
+            (
+                "Set up AI…",
+                "Connect your account or API key in Settings › AI. Your brief stays here.",
+            )
+        };
+        if !link.is_empty()
+            && quiet_link_button(ui, link)
+                .on_hover_text(format!("{link}\n{tip}"))
+                .clicked()
+        {
+            *choice = Some(Choice::ConnectAi);
+        }
+    });
+}
+
+fn render_start_column(ui: &mut Ui, has_recent: bool, height: f32, choice: &mut Option<Choice>) {
     let t = Tokens::get();
     let header_h = (t.font_small + t.space_8).max(20.0);
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), header_h),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            section_caption(ui, "START");
+            section_caption(ui, "QUICK ACTIONS");
         },
     );
     ui.add_space(t.space_8);
-    ui.spacing_mut().item_spacing.y = t.space_4;
+    ui.spacing_mut().item_spacing.y = t.space_8;
 
     let new_key = if cfg!(target_os = "macos") {
         "⌘N"
@@ -516,23 +649,24 @@ fn render_start_column(ui: &mut Ui, has_recent: bool, choice: &mut Option<Choice
         "Ctrl+O"
     };
 
-    if start_action_row(ui, "add", "Blank board", Some(new_key), true).clicked() {
+    if start_action_row(ui, "new", "Blank board", Some(new_key), height).clicked() {
         *choice = Some(Choice::BlankBoard);
     }
-    if start_action_row(ui, "open", "Open project…", Some(open_key), true).clicked() {
+    if start_action_row(ui, "open", "Open project…", Some(open_key), height).clicked() {
         *choice = Some(Choice::OpenProject);
     }
-    if start_action_row(ui, "library", "Browse Hub…", None, true).clicked() {
+    if start_action_row(ui, "library", "Browse Hub…", None, height).clicked() {
         *choice = Some(Choice::BrowseHub);
     }
-    if has_recent && start_action_row(ui, "help", "First board in 5 steps", None, true).clicked() {
+    if has_recent && start_action_row(ui, "help", "First board in 5 steps", None, height).clicked()
+    {
         *choice = Some(Choice::FirstBoardGuide);
     }
 }
 
 fn render_recent_column(
     ui: &mut Ui,
-    width: f32,
+    cols: usize,
     state: &HomeState,
     now_ms: u64,
     show_all: &mut bool,
@@ -541,14 +675,15 @@ fn render_recent_column(
 ) {
     let t = Tokens::get();
     let available: Vec<&RecentItem> = state.recent.iter().filter(|item| item.available).collect();
-    let has_more = available.len() > DEFAULT_RECENT_CARDS;
+    let width = ui.available_width();
+    let has_more = available.len() > cols;
 
     let header_h = (t.font_small + t.space_8).max(20.0);
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), header_h),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            section_caption(ui, "RECENT");
+            section_caption(ui, "RECENT PROJECTS");
             if has_more {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let label = if *show_all { "Show fewer" } else { "Show all" };
@@ -561,6 +696,36 @@ fn render_recent_column(
     );
     ui.add_space(t.space_8);
 
+    if available.is_empty() {
+        if first_board_guide_card(ui, width).clicked() {
+            *choice = Some(Choice::FirstBoardGuide);
+        }
+        return;
+    }
+    let gap = t.space_16;
+    let card_w = (width + gap) / cols as f32 - gap;
+    for (row, items) in available.chunks(cols).enumerate() {
+        if row > 0 {
+            if !*show_all {
+                break;
+            }
+            ui.add_space(gap);
+        }
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for item in items {
+                let age = recent_projects::relative_age(item.modified_unix_ms, now_ms);
+                let texture = thumbnails.texture_for(ui.ctx(), &item.path, item.mtime_ns);
+                if recent_project_card(ui, card_w, item, &age, texture).clicked() {
+                    *choice = Some(Choice::OpenRecent(item.path.clone()));
+                }
+            }
+        });
+    }
+}
+
+fn render_recoveries(ui: &mut Ui, width: f32, state: &HomeState, choice: &mut Option<Choice>) {
+    let t = Tokens::get();
     // 1. Highlighted Crash Recovery row(s) FIRST when unsaved recovery snapshots exist.
     // Show ALL recovery sessions (never silently capping at 3) with two-step discard confirmation.
     if !state.recoveries.is_empty() {
@@ -592,96 +757,48 @@ fn render_recent_column(
                 .ctx()
                 .data(|d| d.get_temp::<bool>(older_confirm_id))
                 .unwrap_or(false);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = t.space_6;
-                if !state.file_busy {
-                    if confirming_older {
-                        if ui_kit::button(ui, "Cancel", Button::Small).clicked() {
-                            confirming_older = false;
+            ui.allocate_ui_with_layout(
+                vec2(width, t.control_height),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_6;
+                    if !state.file_busy {
+                        if confirming_older {
+                            if ui_kit::button(ui, "Cancel", Button::Small).clicked() {
+                                confirming_older = false;
+                            }
+                            if ui_kit::button(ui, "Confirm discard older", Button::DangerOutlined)
+                                .clicked()
+                            {
+                                confirming_older = false;
+                                *choice = Some(Choice::DiscardOlderRecoveries);
+                            }
+                        } else if quiet_link_button(ui, "Discard older").clicked() {
+                            confirming_older = true;
                         }
-                        if ui_kit::button(ui, "Confirm discard older", Button::DangerOutlined)
-                            .clicked()
-                        {
-                            confirming_older = false;
-                            *choice = Some(Choice::DiscardOlderRecoveries);
-                        }
-                    } else if quiet_link_button(ui, "Discard older").clicked() {
-                        confirming_older = true;
                     }
-                }
-                let left_w = ui.available_width().max(0.0);
-                ui.allocate_ui_with_layout(
-                    vec2(left_w, t.control_height),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        let n = state.older_recovery_count;
-                        let noun = if n == 1 { "session" } else { "sessions" };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("{n} older unsaved {noun} not listed"))
-                                    .size(t.font_small)
-                                    .color(t.text_dim),
-                            )
-                            .truncate(),
-                        );
-                    },
-                );
-            });
+                    let left_w = ui.available_width().max(0.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, t.control_height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let n = state.older_recovery_count;
+                            let noun = if n == 1 { "session" } else { "sessions" };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{n} older unsaved {noun} not listed"))
+                                        .size(t.font_small)
+                                        .color(t.text_dim),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                },
+            );
             ui.ctx()
                 .data_mut(|d| d.insert_temp(older_confirm_id, confirming_older));
             ui.add_space(t.space_8);
-        }
-    }
-
-    // 2. When no recent projects exist, reuse the empty Recent space for the
-    //    guided "First board in 5 steps" card (avoiding a duplicate "Open project…").
-    //    Otherwise show recent project cards + "Open another project…".
-    let limit = if *show_all {
-        EXPANDED_RECENT_CARDS
-    } else {
-        DEFAULT_RECENT_CARDS
-    };
-    let visible: Vec<&RecentItem> = available.into_iter().take(limit).collect();
-    if visible.is_empty() {
-        if first_board_guide_card(ui, width).clicked() {
-            *choice = Some(Choice::FirstBoardGuide);
-        }
-        return;
-    }
-
-    let gap = t.space_12;
-    let cols = if width >= 460.0 {
-        3usize.min(visible.len() + 1).max(2)
-    } else if width >= 300.0 {
-        2usize
-    } else {
-        1usize
-    };
-    let card_w = ((width - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
-        .floor()
-        .max(140.0);
-
-    let total_cards = visible.len() + 1; // +1 for "Open another project…"
-    let mut index = 0usize;
-    while index < total_cards {
-        let row_end = (index + cols).min(total_cards);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for slot in index..row_end {
-                if let Some(item) = visible.get(slot) {
-                    let age = recent_projects::relative_age(item.modified_unix_ms, now_ms);
-                    let thumb = thumbnails.texture_for(ui.ctx(), &item.path, item.mtime_ns);
-                    if recent_project_card(ui, card_w, item, &age, thumb, slot).clicked() {
-                        *choice = Some(Choice::OpenRecent(item.path.clone()));
-                    }
-                } else if open_another_project_card(ui, card_w, true).clicked() {
-                    *choice = Some(Choice::OpenProject);
-                }
-            }
-        });
-        index = row_end;
-        if index < total_cards {
-            ui.add_space(gap);
         }
     }
 }
@@ -696,8 +813,8 @@ fn render_recovery_row(
 ) {
     let t = Tokens::get();
     let frame = egui::Frame::NONE
-        .fill(t.panel_header)
-        .stroke(Stroke::new(1.0, t.warning))
+        .fill(t.file_recovery)
+        .stroke(Stroke::new(1.0, t.file_recovery_border))
         .corner_radius(t.radius_md)
         .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_10 as i8));
 
@@ -716,125 +833,130 @@ fn render_recovery_row(
             ui.set_max_width(inner_w);
 
             let is_confirming = *confirming_idx == Some(recovery.index);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = t.space_6;
-                ui.add_enabled_ui(!busy, |ui| {
-                    if is_confirming {
-                        let cancel_btn = ui_kit::button(ui, "Cancel", Button::Small);
-                        if cancel_btn.clicked() {
-                            *confirming_idx = None;
-                        }
-                        let confirm_btn =
-                            ui_kit::button(ui, "Confirm discard", Button::DangerOutlined);
-                        confirm_btn.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::Role::Button,
-                                true,
-                                format!("Confirm discard {label_tag}"),
-                            )
-                        });
-                        if confirm_btn.clicked() {
-                            *confirming_idx = None;
-                            *choice = Some(Choice::DiscardRecovery(recovery.index));
-                        }
-                    } else {
-                        let discard_btn = ui_kit::button(ui, "Discard", Button::Small);
-                        discard_btn.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::Role::Button,
-                                true,
-                                format!("Discard {label_tag}"),
-                            )
-                        });
-                        if discard_btn.clicked() {
-                            *confirming_idx = Some(recovery.index);
-                        }
-                        let can_restore = recovery.error.is_none();
-                        ui.add_enabled_ui(can_restore, |ui| {
-                            let restore_btn = ui_kit::button(ui, "Restore", Button::Primary);
-                            restore_btn.widget_info(|| {
+            let row_h = (t.font_body + t.font_small + t.space_8).max(t.control_height + t.space_8);
+            ui.allocate_ui_with_layout(
+                vec2(inner_w, row_h),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_6;
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if is_confirming {
+                            let cancel_btn = ui_kit::button(ui, "Cancel", Button::Small);
+                            if cancel_btn.clicked() {
+                                *confirming_idx = None;
+                            }
+                            let confirm_btn =
+                                ui_kit::button(ui, "Confirm discard", Button::DangerOutlined);
+                            confirm_btn.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::Role::Button,
-                                    can_restore,
-                                    format!("Restore {label_tag}"),
+                                    true,
+                                    format!("Confirm discard {label_tag}"),
                                 )
                             });
-                            if restore_btn.clicked() {
+                            if confirm_btn.clicked() {
                                 *confirming_idx = None;
-                                *choice = Some(Choice::RestoreRecovery(recovery.index));
+                                *choice = Some(Choice::DiscardRecovery(recovery.index));
                             }
-                        });
-                    }
-                });
-
-                let left_w = ui.available_width().max(0.0);
-                ui.allocate_ui_with_layout(
-                    vec2(left_w, 0.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_max_width(left_w);
-                        ui.spacing_mut().item_spacing.x = t.space_8;
-                        let (icon_rect, _) =
-                            ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                        crate::kit::severity_glyph(
-                            ui.painter(),
-                            icon_rect.center(),
-                            15.0,
-                            crate::kit::severity::Level::Warning,
-                        );
-
-                        let title = if recovery.project_name.is_empty()
-                            || recovery.project_name.eq_ignore_ascii_case("Untitled")
-                        {
-                            "Unsaved session".to_owned()
                         } else {
-                            format!("Unsaved session · {}", recovery.project_name)
-                        };
-                        let mut detail_parts = vec![recovery.age.clone()];
-                        if !recovery.saved_timestamp.is_empty() {
-                            detail_parts.push(recovery.saved_timestamp.clone());
-                        }
-                        if recovery.error.is_some() {
-                            detail_parts.push("Unreadable snapshot".to_owned());
-                        } else {
-                            detail_parts.push(if recovery.instances == 1 {
-                                "1 instance".to_owned()
-                            } else {
-                                format!("{} instances", recovery.instances)
+                            let discard_btn = ui_kit::button(ui, "Discard", Button::Small);
+                            discard_btn.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    true,
+                                    format!("Discard {label_tag}"),
+                                )
+                            });
+                            if discard_btn.clicked() {
+                                *confirming_idx = Some(recovery.index);
+                            }
+                            let can_restore = recovery.error.is_none();
+                            ui.add_enabled_ui(can_restore, |ui| {
+                                let restore_btn = ui_kit::button(ui, "Restore", Button::Primary);
+                                restore_btn.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        can_restore,
+                                        format!("Restore {label_tag}"),
+                                    )
+                                });
+                                if restore_btn.clicked() {
+                                    *confirming_idx = None;
+                                    *choice = Some(Choice::RestoreRecovery(recovery.index));
+                                }
                             });
                         }
-                        if let Some(orig) = &recovery.original_path {
-                            detail_parts.push(orig.display().to_string());
-                        }
-                        let detail = detail_parts.join(" · ");
+                    });
 
-                        let text_w = (left_w - 16.0 - t.space_8).max(0.0);
-                        ui.vertical(|ui| {
-                            ui.set_max_width(text_w);
-                            ui.spacing_mut().item_spacing.y = t.space_2;
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(title)
-                                        .font(type_face::semibold(t.font_label))
-                                        .color(t.text),
-                                )
-                                .truncate(),
+                    let left_w = ui.available_width().max(0.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, 0.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(left_w);
+                            ui.spacing_mut().item_spacing.x = t.space_8;
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                            crate::kit::severity_glyph(
+                                ui.painter(),
+                                icon_rect.center(),
+                                15.0,
+                                crate::kit::severity::Level::Warning,
                             );
-                            let detail_lbl = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&detail).size(t.font_small).color(t.text_dim),
-                                )
-                                .truncate(),
-                            );
-                            if let Some(err) = &recovery.error {
-                                detail_lbl.on_hover_text(err);
+
+                            let title = if recovery.project_name.is_empty()
+                                || recovery.project_name.eq_ignore_ascii_case("Untitled")
+                            {
+                                "Unsaved session".to_owned()
                             } else {
-                                detail_lbl.on_hover_text(&detail);
+                                format!("Unsaved session · {}", recovery.project_name)
+                            };
+                            let mut detail_parts = vec![recovery.age.clone()];
+                            if !recovery.saved_timestamp.is_empty() {
+                                detail_parts.push(recovery.saved_timestamp.clone());
                             }
-                        });
-                    },
-                );
-            });
+                            if recovery.error.is_some() {
+                                detail_parts.push("Unreadable snapshot".to_owned());
+                            } else {
+                                detail_parts.push(if recovery.instances == 1 {
+                                    "1 instance".to_owned()
+                                } else {
+                                    format!("{} instances", recovery.instances)
+                                });
+                            }
+                            if let Some(orig) = &recovery.original_path {
+                                detail_parts.push(orig.display().to_string());
+                            }
+                            let detail = detail_parts.join(" · ");
+
+                            let text_w = (left_w - 16.0 - t.space_8).max(0.0);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(text_w);
+                                ui.spacing_mut().item_spacing.y = t.space_2;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(title)
+                                            .font(type_face::semibold(t.font_label))
+                                            .color(t.file_recovery_ink),
+                                    )
+                                    .truncate(),
+                                );
+                                let detail_lbl = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&detail).size(t.font_small).color(t.text_dim),
+                                    )
+                                    .truncate(),
+                                );
+                                if let Some(err) = &recovery.error {
+                                    detail_lbl.on_hover_text(err);
+                                } else {
+                                    detail_lbl.on_hover_text(&detail);
+                                }
+                            });
+                        },
+                    );
+                },
+            );
         });
     });
 }
@@ -844,6 +966,7 @@ fn render_featured_examples_section(
     width: f32,
     state: &HomeState,
     hub_previews: &BTreeMap<String, egui::TextureHandle>,
+    inline: bool,
     choice: &mut Option<Choice>,
 ) {
     let t = Tokens::get();
@@ -853,7 +976,7 @@ fn render_featured_examples_section(
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             section_caption(ui, "FEATURED EXAMPLES");
-            if state.featured_loading {
+            if state.featured_loading && width > 380.0 {
                 ui.add_space(t.space_8);
                 ui.add(
                     egui::Label::new(
@@ -863,7 +986,9 @@ fn render_featured_examples_section(
                     )
                     .selectable(false),
                 );
-            } else if state.featured_error.is_some() || state.featured_examples.is_empty() {
+            } else if !state.featured_loading
+                && (state.featured_error.is_some() || state.featured_examples.is_empty())
+            {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if quiet_accent_link(ui, "Retry").clicked() {
                         *choice = Some(Choice::RetryFeaturedExamples);
@@ -886,298 +1011,267 @@ fn render_featured_examples_section(
         return;
     }
 
-    let gap = t.space_12;
-    let cols = if width >= 660.0 {
-        3usize.min(state.featured_examples.len()).max(1)
-    } else if width >= 400.0 {
-        2usize.min(state.featured_examples.len()).max(1)
+    let gap = t.space_16;
+    let count = state.featured_examples.len();
+    let cols = if inline {
+        count
+    } else if width >= 930.0 {
+        count.min(3)
+    } else if width >= 610.0 {
+        count.min(2)
     } else {
-        1usize
+        1
     };
-    let card_w = ((width - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
-        .floor()
-        .max(160.0);
-
-    let mut index = 0usize;
-    while index < state.featured_examples.len() {
-        let row_end = (index + cols).min(state.featured_examples.len());
+    let card_w = (width + gap) / cols as f32 - gap;
+    for (row, cards) in state.featured_examples.chunks(cols).enumerate() {
+        if row > 0 {
+            ui.add_space(gap);
+        }
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for slot in index..row_end {
-                let card = &state.featured_examples[slot];
+            for (column, card) in cards.iter().enumerate() {
                 let thumb = hub_previews
                     .get(&card.thumbnail_key)
                     .map(|tex| (tex.id(), tex.size_vec2()));
-                if featured_example_card(ui, card_w, card, thumb, slot).clicked() {
-                    *choice = Some(Choice::OpenFeaturedExample(slot));
+                if featured_example_card(ui, card_w, card, thumb, !inline && card_w >= 290.0)
+                    .clicked()
+                {
+                    *choice = Some(Choice::OpenFeaturedExample(row * cols + column));
                 }
             }
         });
-        index = row_end;
-        if index < state.featured_examples.len() {
-            ui.add_space(gap);
-        }
     }
 }
 
-/// Compute cover-crop UV coordinates so a texture of `tex_size` fills
-/// `target_size` cleanly without stretching or black letterbox pillars.
-fn cover_uv(tex_size: egui::Vec2, target_size: egui::Vec2) -> Rect {
-    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
-        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    }
-    let tex_aspect = tex_size.x / tex_size.y;
-    let target_aspect = target_size.x / target_size.y;
-    if tex_aspect > target_aspect {
-        let keep_w = (target_aspect / tex_aspect).clamp(0.0, 1.0);
-        let pad = (1.0 - keep_w) * 0.5;
-        Rect::from_min_max(pos2(pad, 0.0), pos2(1.0 - pad, 1.0))
+type Preview = (egui::TextureId, egui::Vec2);
+
+/// One clickable, keyboard-focusable surface. The hit box stays put during
+/// hover and the preview reserves its full space before any texture arrives.
+struct ProjectCard {
+    response: egui::Response,
+    stage: Rect,
+    text: Rect,
+}
+
+fn card_dimensions(width: f32, horizontal: bool) -> (egui::Vec2, f32) {
+    let t = Tokens::get();
+    let inset = t.space_8;
+    let preview_w = if horizontal {
+        (width * 0.41).min(288.0)
     } else {
-        let keep_h = (tex_aspect / target_aspect).clamp(0.0, 1.0);
-        let pad = (1.0 - keep_h) * 0.5;
-        Rect::from_min_max(pos2(0.0, pad), pos2(1.0, 1.0 - pad))
+        width - 2.0 * inset
+    };
+    let preview_h = preview_w * 10.0 / 16.0;
+    let height = preview_h
+        + if horizontal {
+            2.0 * inset
+        } else {
+            inset + 68.0
+        };
+    (vec2(preview_w, preview_h), height)
+}
+
+fn project_card(ui: &mut Ui, width: f32, title: &str, horizontal: bool) -> ProjectCard {
+    let t = Tokens::get();
+    let inset = t.space_8;
+    let (preview_size, height) = card_dimensions(width, horizontal);
+    let (slot, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    let active = response.hovered() || response.has_focus();
+    let lift = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("lift"), active, 0.12);
+    let rect = slot.translate(vec2(0.0, -t.space_2 * lift));
+    ui.painter()
+        .add(elevation(active).as_shape(rect, t.radius_xl));
+    ui.painter().rect(
+        rect,
+        t.radius_xl,
+        t.file_surface,
+        Stroke::new(1.0, t.file_border.lerp_to_gamma(t.form_primary, lift)),
+        egui::StrokeKind::Inside,
+    );
+    let stage = Rect::from_min_size(rect.min + vec2(inset, inset), preview_size);
+    let text = if horizontal {
+        Rect::from_min_max(
+            pos2(stage.right() + t.space_14, stage.top()),
+            pos2(rect.right() - t.space_14, stage.bottom()),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(rect.left() + t.space_14, stage.bottom() + t.space_10),
+            rect.right_bottom() - vec2(t.space_14, t.space_10),
+        )
+    };
+    ProjectCard {
+        response: response.on_hover_cursor(egui::CursorIcon::PointingHand),
+        stage,
+        text,
     }
+}
+
+fn fit_preview(stage: Rect, size: egui::Vec2) -> Rect {
+    if size.x <= 0.0 || size.y <= 0.0 || !size.is_finite() {
+        return stage;
+    }
+    let scale = (stage.width() / size.x).min(stage.height() / size.y);
+    Rect::from_center_size(stage.center(), size * scale)
+}
+
+fn preview(ui: &Ui, stage: Rect, texture: Option<Preview>, seed: usize, hub: bool) {
+    if !ui.is_rect_visible(stage) {
+        return;
+    }
+    let t = Tokens::get();
+    let rounding = CornerRadius::same(t.radius_md);
+    let painter = ui.painter();
+    if let Some((id, size)) = texture {
+        // Hub's ortho PNG already has an opaque slate surround. Continue it
+        // through the inset and light the whole surface, including the margins.
+        let studio = Color32::from_rgb(24, 28, 35);
+        painter.rect_filled(stage, rounding, studio);
+        let image = fit_preview(stage, size);
+        painter.add(
+            egui::epaint::RectShape::filled(image, rounding, Color32::WHITE)
+                .with_texture(id, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
+        );
+        if hub {
+            // Grazing light over the entire stage avoids a hard transition
+            // between the image background and the extra space at the sides.
+            painter.add(egui::Shape::gradient_rect(
+                stage.shrink(1.0),
+                egui::Direction::TopDown,
+                [
+                    t.file_primary_ink.gamma_multiply(0.10),
+                    Color32::TRANSPARENT,
+                ],
+            ));
+        }
+    } else {
+        project_thumbnails::paint_pcb_placeholder(painter, stage, rounding, seed);
+    }
+    // Small registration marks are part of the frame, never the source image.
+    let marks = if texture.is_some() {
+        Color32::from_white_alpha(74)
+    } else {
+        t.text_dim.gamma_multiply(0.46)
+    };
+    for x in [-1.0, 1.0] {
+        for y in [-1.0, 1.0] {
+            let at = stage.center()
+                + vec2(
+                    x * (stage.width() * 0.5 - 8.0),
+                    y * (stage.height() * 0.5 - 8.0),
+                );
+            let stroke = Stroke::new(1.0, marks);
+            painter.line_segment([at, at - vec2(x * 5.0, 0.0)], stroke);
+            painter.line_segment([at, at - vec2(0.0, y * 5.0)], stroke);
+        }
+    }
+    painter.rect_stroke(
+        stage,
+        rounding,
+        Stroke::new(1.0, t.file_border.gamma_multiply(0.62)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn card_title(ui: &Ui, area: Rect, title: &str) {
+    let t = Tokens::get();
+    crate::kit::text::paint_line(
+        ui,
+        Rect::from_min_size(area.min, vec2(area.width(), 20.0)),
+        title,
+        type_face::semibold(t.font_heading),
+        t.form_ink,
+    );
 }
 
 fn featured_example_card(
     ui: &mut Ui,
     width: f32,
     card: &FeaturedExampleCard,
-    thumbnail: Option<(egui::TextureId, egui::Vec2)>,
-    seed: usize,
+    thumbnail: Option<Preview>,
+    horizontal: bool,
 ) -> egui::Response {
     let t = Tokens::get();
-    let pad_x = t.space_12;
-    let pad_y = t.space_10;
-    let title_font = type_face::semibold(t.font_label);
-    let sub_font = egui::FontId::proportional(t.font_small);
-    let badge = match (card.layers, card.part_count) {
-        (Some(l), Some(p)) => Some(format!("{l}L · {p} parts")),
-        (Some(l), None) => Some(format!("{l}L")),
-        (None, Some(p)) => Some(format!("{p} parts")),
-        (None, None) => None,
-    };
-    let subtitle = if !card.description.trim().is_empty() {
-        card.description.trim().to_owned()
-    } else {
-        badge.clone().unwrap_or_default()
-    };
-
-    // P2-2: Landscape hero card when wide (e.g. single featured example),
-    // placing a crisp aspect-preserving thumbnail beside title/metadata
-    // instead of stretching into a letterboxed black strip.
-    if width >= 440.0 {
-        let hero_h = 108.0_f32;
-        let thumb_w = (width * 0.34).clamp(176.0, 240.0);
-        let (rect, response) = ui.allocate_exact_size(vec2(width, hero_h), Sense::click());
-        let hovered = response.hovered();
-        let border = if hovered || response.has_focus() {
-            t.form_primary
-        } else {
-            t.file_border
-        };
-        let fill = if hovered {
-            t.panel_header
-        } else {
-            t.file_surface
-        };
-        ui.painter().rect(
-            rect,
-            t.radius_md,
-            fill,
-            Stroke::new(1.0, border),
-            egui::StrokeKind::Inside,
-        );
-
-        let thumb_rect = Rect::from_min_size(rect.min, vec2(thumb_w, hero_h));
-        let left_corners = CornerRadius {
-            nw: t.radius_md,
-            ne: 0,
-            sw: t.radius_md,
-            se: 0,
-        };
-        if let Some((tex_id, tex_size)) = thumbnail {
-            let inner = thumb_rect.shrink(1.0);
-            let uv = cover_uv(tex_size, inner.size());
-            ui.painter().image(tex_id, inner, uv, egui::Color32::WHITE);
-        } else {
-            project_thumbnails::paint_pcb_placeholder(
-                ui.painter(),
-                thumb_rect,
-                left_corners,
-                seed.wrapping_add(17),
-            );
-        }
-        ui.painter().line_segment(
-            [
-                pos2(thumb_rect.right(), rect.top() + 1.0),
-                pos2(thumb_rect.right(), rect.bottom() - 1.0),
-            ],
-            Stroke::new(1.0, t.border),
-        );
-
-        let text_left = thumb_rect.right() + pad_x;
-        let text_w = (rect.right() - text_left - pad_x).max(1.0);
-        let mut y = rect.top() + pad_y;
-        let title_galley =
-            crate::kit::text::one_line(ui, &card.title, title_font, t.form_ink, text_w);
-        let title_h = title_galley.size().y;
-        ui.painter()
-            .galley(pos2(text_left, y), title_galley, t.form_ink);
-        y += title_h;
-
-        if let Some(badge_text) = &badge
-            && !card.description.trim().is_empty()
-        {
-            y += t.space_4;
-            let badge_galley =
-                crate::kit::text::one_line(ui, badge_text, sub_font.clone(), t.accent, text_w);
-            let h = badge_galley.size().y;
-            ui.painter()
-                .galley(pos2(text_left, y), badge_galley, t.accent);
-            y += h;
-        }
-        if !subtitle.is_empty() {
-            y += t.space_4;
-            let sub_galley = ui
-                .painter()
-                .layout(subtitle.clone(), sub_font, t.form_dim, text_w);
-            let clip = Rect::from_min_max(
-                pos2(text_left, y),
-                pos2(rect.right() - pad_x, rect.bottom() - pad_y),
-            );
-            ui.painter()
-                .with_clip_rect(clip)
-                .galley(pos2(text_left, y), sub_galley, t.form_dim);
-        }
-
-        let accessible = card.title.clone();
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &accessible));
-        if hovered {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        let tip = match &badge {
-            Some(b) if !card.description.trim().is_empty() => {
-                format!("{} ({b})\n{}", card.title, card.description.trim())
+    let ProjectCard {
+        response,
+        stage,
+        text,
+    } = project_card(ui, width, &card.title, horizontal);
+    preview(
+        ui,
+        stage,
+        thumbnail,
+        egui::Id::unique(&card.thumbnail_key).value() as usize,
+        true,
+    );
+    let description = card.description.trim();
+    let specs = [
+        card.layers.map(|n| format!("{n}L")),
+        card.part_count.map(|n| {
+            if n == 1 {
+                "1 part".to_owned()
+            } else {
+                format!("{n} parts")
             }
-            Some(b) => format!("{} ({b})", card.title),
-            None => card.title.clone(),
-        };
-        return response.on_hover_text(tip);
-    }
-
-    let thumb_h = t.file_sample_image_height;
-    let pad_x = t.space_10;
-    let pad_y = t.space_8;
-    let title_h = ui
-        .painter()
-        .layout_no_wrap(card.title.clone(), title_font.clone(), t.form_ink)
-        .size()
-        .y;
-    let badge_h = if badge.is_some() && !card.description.trim().is_empty() {
-        ui.painter()
-            .layout_no_wrap("4L · 42 parts".to_owned(), sub_font.clone(), t.text_dim)
-            .size()
-            .y
-            + t.space_2
+        }),
+    ];
+    let mut x = text.left();
+    let mut tip = card.title.clone();
+    let has_specs = specs.iter().any(Option::is_some);
+    let rows = if horizontal {
+        ((text.height() - 48.0) / 16.0).floor().clamp(0.0, 3.0) as usize
     } else {
-        0.0
+        0
     };
-    let sub_h = if subtitle.is_empty() {
-        0.0
-    } else {
-        ui.painter()
-            .layout_no_wrap(subtitle.clone(), sub_font.clone(), t.form_dim)
-            .size()
-            .y
-            + t.space_2
-    };
-    let total_h = thumb_h + 2.0 * pad_y + title_h + badge_h + sub_h;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, total_h), Sense::click());
-    let hovered = response.hovered();
-    let border = if hovered || response.has_focus() {
-        t.form_primary
-    } else {
-        t.file_border
-    };
-    let fill = if hovered {
-        t.panel_header
-    } else {
-        t.file_surface
-    };
-    ui.painter().rect(
-        rect,
-        t.radius_md,
-        fill,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-
-    let thumb_rect = Rect::from_min_size(rect.min, vec2(width, thumb_h));
-    let top_corners = CornerRadius {
-        nw: t.radius_md,
-        ne: t.radius_md,
-        sw: 0,
-        se: 0,
-    };
-    if let Some((tex_id, tex_size)) = thumbnail {
-        let inner = thumb_rect.shrink(1.0);
-        let uv = cover_uv(tex_size, inner.size());
-        ui.painter().image(tex_id, inner, uv, egui::Color32::WHITE);
-    } else {
-        project_thumbnails::paint_pcb_placeholder(
-            ui.painter(),
-            thumb_rect,
-            top_corners,
-            seed.wrapping_add(17),
+    let detail = (!description.is_empty() && (rows > 0 || !has_specs)).then(|| {
+        crate::kit::text::wrapped(
+            ui,
+            description,
+            egui::FontId::proportional(t.font_body),
+            t.form_dim,
+            text.width(),
+            rows.max(1),
+        )
+    });
+    let content_h = 20.0
+        + if has_specs { 26.0 } else { 0.0 }
+        + detail.as_ref().map_or(0.0, |g| g.size().y + t.space_6);
+    let top = text.top() + ((text.height() - content_h) * 0.5).max(0.0);
+    card_title(ui, Rect::from_min_max(pos2(x, top), text.max), &card.title);
+    for spec in specs.iter().flatten() {
+        let galley = ui.painter().layout_no_wrap(
+            spec.clone(),
+            type_face::medium(t.font_caption),
+            t.file_primary_ink,
         );
-    }
-    ui.painter().line_segment(
-        [
-            pos2(rect.left() + 1.0, thumb_rect.bottom()),
-            pos2(rect.right() - 1.0, thumb_rect.bottom()),
-        ],
-        Stroke::new(1.0, t.border),
-    );
-
-    let text_left = rect.left() + pad_x;
-    let text_w = (width - 2.0 * pad_x).max(1.0);
-    let mut y = thumb_rect.bottom() + pad_y;
-    let title_galley = crate::kit::text::one_line(ui, &card.title, title_font, t.form_ink, text_w);
-    ui.painter()
-        .galley(pos2(text_left, y), title_galley, t.form_ink);
-    y += title_h;
-
-    if let Some(badge_text) = &badge
-        && !card.description.trim().is_empty()
-    {
-        y += t.space_2;
-        let badge_galley =
-            crate::kit::text::one_line(ui, badge_text, sub_font.clone(), t.accent, text_w);
-        let h = badge_galley.size().y;
-        ui.painter()
-            .galley(pos2(text_left, y), badge_galley, t.accent);
-        y += h;
-    }
-    if !subtitle.is_empty() {
-        y += t.space_2;
-        let sub_galley = crate::kit::text::one_line(ui, &subtitle, sub_font, t.form_dim, text_w);
-        ui.painter()
-            .galley(pos2(text_left, y), sub_galley, t.form_dim);
-    }
-
-    let accessible = card.title.clone();
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &accessible));
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let tip = match &badge {
-        Some(b) if !card.description.trim().is_empty() => {
-            format!("{} ({b})\n{}", card.title, card.description.trim())
+        let badge = Rect::from_min_size(
+            pos2(x, top + 26.0),
+            vec2(galley.size().x + t.space_14, 20.0),
+        );
+        if badge.right() <= text.right() {
+            ui.painter().rect_filled(badge, t.radius_sm, t.file_primary);
+            ui.painter().galley(
+                badge.center() - galley.size() * 0.5,
+                galley,
+                t.file_primary_ink,
+            );
+            x = badge.right() + t.space_6;
         }
-        Some(b) => format!("{} ({b})", card.title),
-        None => card.title.clone(),
-    };
+        tip.push_str(" · ");
+        tip.push_str(spec);
+    }
+    if let Some(detail) = detail {
+        let y = top + content_h - detail.size().y;
+        ui.painter()
+            .galley(pos2(text.left(), y), detail, t.form_dim);
+    }
+    if !description.is_empty() {
+        tip.push('\n');
+        tip.push_str(description);
+    }
     response.on_hover_text(tip)
 }
 
@@ -1186,246 +1280,75 @@ fn recent_project_card(
     width: f32,
     item: &RecentItem,
     age: &str,
-    thumbnail: Option<(egui::TextureId, egui::Vec2)>,
-    seed: usize,
+    thumbnail: Option<Preview>,
 ) -> egui::Response {
     let t = Tokens::get();
-    if thumbnail.is_some() {
-        let mut resp = None;
-        ui.vertical(|ui| {
-            ui.set_width(width);
-            ui.set_max_width(width);
-            let row = RecentRow {
-                title: &item.title,
-                path: &item.folder,
-                when: age,
-                workspace: "",
-                thumbnail,
-                thumbnail_failed: false,
-            };
-            resp = Some(row.show(ui));
-        });
-        if let Some(response) = resp {
-            return response;
-        }
-    }
-
-    // Matching card layout with stylized dark-green PCB vector graphic when no
-    // cached PNG thumbnail exists on disk yet.
-    let thumb_h = t.file_sample_image_height;
-    let pad_x = t.space_10;
-    let pad_y = t.space_8;
-    let title_font = type_face::semibold(t.font_label);
-    let sub_font = egui::FontId::proportional(t.font_small);
-    let title_h = ui
+    let ProjectCard {
+        response,
+        stage,
+        mut text,
+    } = project_card(ui, width, &item.title, width > 460.0);
+    // Hash only the supplied bytes here. Canonicalization belongs to the worker.
+    preview(
+        ui,
+        stage,
+        thumbnail,
+        egui::Id::unique(&item.path).value() as usize,
+        false,
+    );
+    text.min.y = text.center().y - 23.0;
+    card_title(ui, text, &item.title);
+    let font = egui::FontId::proportional(t.font_body);
+    let time = ui
         .painter()
-        .layout_no_wrap(item.title.clone(), title_font.clone(), t.form_ink)
-        .size()
-        .y;
-    let meta = if age.is_empty() {
-        item.folder.clone()
-    } else {
-        format!("{} · {age}", item.folder)
-    };
-    let meta_h = if meta.is_empty() {
-        0.0
-    } else {
-        ui.painter()
-            .layout_no_wrap(meta.clone(), sub_font.clone(), t.form_dim)
-            .size()
-            .y
-            + t.space_2
-    };
-    let total_h = thumb_h + 2.0 * pad_y + title_h + meta_h;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, total_h), Sense::click());
-    let hovered = response.hovered();
-    let border = if hovered || response.has_focus() {
-        t.form_primary
-    } else {
-        t.file_border
-    };
-    let fill = if hovered {
-        t.panel_header
-    } else {
-        t.file_surface
-    };
-    ui.painter().rect(
-        rect,
-        t.radius_md,
-        fill,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-
-    let thumb_rect = Rect::from_min_size(rect.min, vec2(width, thumb_h));
-    let top_corners = CornerRadius {
-        nw: t.radius_md,
-        ne: t.radius_md,
-        sw: 0,
-        se: 0,
-    };
-    project_thumbnails::paint_pcb_placeholder(ui.painter(), thumb_rect, top_corners, seed);
-    ui.painter().line_segment(
-        [
-            pos2(rect.left() + 1.0, thumb_rect.bottom()),
-            pos2(rect.right() - 1.0, thumb_rect.bottom()),
-        ],
-        Stroke::new(1.0, t.border),
-    );
-
-    let text_left = rect.left() + pad_x;
-    let text_w = (width - 2.0 * pad_x).max(1.0);
-    let title_rect = Rect::from_min_size(
-        pos2(text_left, thumb_rect.bottom() + pad_y),
-        vec2(text_w, title_h),
-    );
-    let title_galley = crate::kit::text::one_line(ui, &item.title, title_font, t.form_ink, text_w);
+        .layout_no_wrap(age.to_owned(), font.clone(), t.form_dim);
+    let y = text.top() + 35.0;
+    let time_x = text.right() - time.size().x;
+    let room = (time_x - text.left() - t.space_10).max(1.0);
     ui.painter()
-        .galley(title_rect.min, title_galley, t.form_ink);
-    if !meta.is_empty() {
-        let meta_top = title_rect.bottom() + t.space_2;
-        let meta_galley = crate::kit::text::one_line(ui, &meta, sub_font, t.form_dim, text_w);
-        ui.painter()
-            .galley(pos2(text_left, meta_top), meta_galley, t.form_dim);
+        .galley(pos2(time_x, y - time.size().y * 0.5), time, t.form_dim);
+    let mut folder = crate::kit::text::one_line(ui, &item.folder, font.clone(), t.form_dim, room);
+    if folder.elided
+        && let Some((_, tail)) = item.folder.rsplit_once(['/', '\\'])
+    {
+        folder = crate::kit::text::one_line(ui, &format!("…/{tail}"), font, t.form_dim, room);
     }
-
-    let accessible = item.title.clone();
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &accessible));
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    ui.painter().galley(
+        pos2(text.left(), y - folder.size().y * 0.5),
+        folder,
+        t.form_dim,
+    );
     response.on_hover_text(item.path.display().to_string())
 }
 
 fn first_board_guide_card(ui: &mut Ui, width: f32) -> egui::Response {
     let t = Tokens::get();
-    let title_font = type_face::semibold(t.font_label);
-    let sub_font = egui::FontId::proportional(t.font_small);
-    let pad_x = t.space_14;
-    let pad_y = t.space_12;
-    let text_w = (width - 2.0 * pad_x - 32.0).max(100.0);
-    let mut sub_job = egui::text::LayoutJob::simple(
-        "Start offline in Schematic: place parts, wire nets, update PCB, and inspect in 3D."
-            .to_owned(),
-        sub_font,
-        t.form_dim,
-        text_w,
-    );
-    sub_job.wrap.max_rows = 3;
-    let sub_galley = ui.painter().layout_job(sub_job);
-    let title_galley =
-        ui.painter()
-            .layout_no_wrap("First board in 5 steps".to_owned(), title_font, t.form_ink);
-    let content_h = title_galley.size().y + t.space_4 + sub_galley.size().y;
-    let total_h = (content_h + 2.0 * pad_y).max(96.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(width, total_h), Sense::click());
-    let hovered = response.hovered();
-    let border = if hovered || response.has_focus() {
-        t.form_primary
-    } else {
-        t.control_border
-    };
-    let fill = if hovered { t.panel_header } else { t.panel };
-    ui.painter().rect(
-        rect,
-        t.radius_md,
-        fill,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    let icon_rect = Rect::from_center_size(
-        pos2(rect.left() + pad_x + 10.0, rect.center().y),
-        vec2(20.0, 20.0),
-    );
-    sparksmith_ui::icons::paint_icon(
-        ui.painter(),
-        icon_rect,
-        "help",
-        if hovered { 1.0 } else { 0.85 },
-    );
-    let text_x = rect.left() + pad_x + 30.0;
-    let text_top = rect.center().y - content_h * 0.5;
-    let title_h = title_galley.size().y;
-    ui.painter()
-        .galley(pos2(text_x, text_top), title_galley, t.form_ink);
-    ui.painter().galley(
-        pos2(text_x, text_top + title_h + t.space_4),
-        sub_galley,
-        t.form_dim,
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, "First board in 5 steps")
-    });
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
-}
-
-fn open_another_project_card(ui: &mut Ui, width: f32, has_recent: bool) -> egui::Response {
-    let t = Tokens::get();
-    let title_font = type_face::semibold(t.font_label);
-    let sub_font = egui::FontId::proportional(t.font_small);
-    let title_h = ui
-        .painter()
-        .layout_no_wrap("Sample".to_owned(), title_font, t.form_ink)
-        .size()
-        .y;
-    let meta_h = ui
-        .painter()
-        .layout_no_wrap("Sample".to_owned(), sub_font.clone(), t.form_dim)
-        .size()
-        .y
-        + t.space_2;
-    let total_h = t.file_sample_image_height + 2.0 * t.space_8 + title_h + meta_h;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, total_h), Sense::click());
-    let hovered = response.hovered();
-    let border = if hovered || response.has_focus() {
-        t.form_primary
-    } else {
-        t.control_border
-    };
-    let fill = if hovered { t.panel_header } else { t.panel };
-    ui.painter().rect(
-        rect,
-        t.radius_md,
-        fill,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-
-    let center = rect.center();
-    let icon_rect = Rect::from_center_size(pos2(center.x, center.y - 12.0), vec2(18.0, 18.0));
-    let ink = if hovered { t.text } else { t.form_dim };
-    sparksmith_ui::icons::paint_icon(
-        ui.painter(),
-        icon_rect,
-        "open",
-        if hovered { 1.0 } else { 0.7 },
-    );
-
-    let label = if has_recent {
-        "Open another project…"
-    } else {
-        "Open project…"
-    };
-    let galley = crate::kit::text::one_line(
+    let title = "First board in 5 steps";
+    let ProjectCard {
+        response,
+        stage,
+        text,
+    } = project_card(ui, width, title, width > 460.0);
+    preview(ui, stage, None, 0, false);
+    let hint = "Place parts, wire nets, and inspect your PCB in 3D.";
+    let lines = if width > 460.0 { 3 } else { 1 };
+    let detail = crate::kit::text::wrapped(
         ui,
-        label,
-        sub_font,
-        ink,
-        (width - 2.0 * t.space_10).max(40.0),
+        hint,
+        egui::FontId::proportional(t.font_body),
+        t.form_dim,
+        text.width(),
+        lines,
     );
-    ui.painter().galley(
-        pos2(center.x - galley.size().x * 0.5, center.y + 6.0),
-        galley,
-        ink,
+    let y = text.center().y - (26.0 + detail.size().y) * 0.5;
+    card_title(
+        ui,
+        Rect::from_min_max(pos2(text.left(), y), text.max),
+        title,
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
+    ui.painter()
+        .galley(pos2(text.left(), y + 26.0), detail, t.form_dim);
+    response.on_hover_text(format!("{title}\n{hint}"))
 }
 
 fn section_caption(ui: &mut Ui, label: &str) {
@@ -1433,8 +1356,9 @@ fn section_caption(ui: &mut Ui, label: &str) {
     ui.add(
         egui::Label::new(
             RichText::new(label)
-                .font(type_face::semibold(t.font_small))
-                .color(t.text_dim),
+                .font(type_face::semibold(t.font_caption))
+                .extra_letter_spacing(0.7)
+                .color(t.form_dim),
         )
         .selectable(false),
     );
@@ -1445,38 +1369,34 @@ fn start_action_row(
     icon: &str,
     title: &str,
     shortcut: Option<&str>,
-    enabled: bool,
+    height: f32,
 ) -> egui::Response {
     let t = Tokens::get();
     let width = ui.available_width().max(120.0);
-    let height = (t.control_height + t.space_6).max(32.0);
-    let sense = if enabled {
-        Sense::click()
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let hovered = response.hovered() || response.has_focus();
+    let fill = if hovered {
+        t.file_primary
     } else {
-        Sense::hover()
+        t.file_surface
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
-    let hovered = enabled && (response.hovered() || response.has_focus());
-    if hovered {
-        ui.painter().rect(
-            rect,
-            t.radius_md,
-            t.panel_header,
-            Stroke::new(1.0, t.border),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let icon_rect = Rect::from_center_size(
-        pos2(rect.left() + t.space_10 + 7.5, rect.center().y),
-        vec2(15.0, 15.0),
+    let border = if hovered {
+        t.form_primary
+    } else {
+        t.file_border
+    };
+    ui.painter().rect(
+        rect,
+        t.radius_lg,
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
     );
-    let icon_opacity = if !enabled {
-        0.35
-    } else if hovered {
-        1.0
-    } else {
-        0.75
-    };
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + t.space_16 + 9.0, rect.center().y),
+        vec2(18.0, 18.0),
+    );
+    let icon_opacity = if hovered { 1.0 } else { 0.9 };
     sparksmith_ui::icons::paint_icon(ui.painter(), icon_rect, icon, icon_opacity);
 
     let mut text_right = rect.right() - t.space_10;
@@ -1491,15 +1411,20 @@ fn start_action_row(
             rect.center().y - key_galley.size().y * 0.5,
         );
         text_right = key_pos.x - t.space_8;
+        ui.painter().rect_filled(
+            Rect::from_min_size(key_pos, key_galley.size()).expand2(vec2(t.space_4, t.space_2)),
+            t.radius_sm,
+            t.panel_header,
+        );
         ui.painter().galley(key_pos, key_galley, t.text_dim);
     }
 
     let text_left = icon_rect.right() + t.space_10;
-    let text_ink = if enabled { t.text } else { t.text_dim };
+    let text_ink = t.text;
     let title_galley = crate::kit::text::one_line(
         ui,
         title,
-        type_face::medium(t.font_label),
+        type_face::medium(t.font_button),
         text_ink,
         (text_right - text_left).max(20.0),
     );
@@ -1508,22 +1433,35 @@ fn start_action_row(
         title_galley,
         text_ink,
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, title));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response
 }
 
-fn starter_chip(ui: &mut Ui, label: &str) -> egui::Response {
+fn starter_chip(ui: &mut Ui, label: &str, index: usize) -> egui::Response {
     let t = Tokens::get();
-    let font = egui::FontId::proportional(t.font_small);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, t.text);
-    let size = vec2(galley.size().x + t.space_16 + t.space_4, t.control_height);
+    let font = type_face::medium(t.font_body);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, t.form_ink);
+    let size = vec2(
+        galley.size().x + t.space_24 + t.space_16,
+        t.control_height + t.space_2,
+    );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hovered = response.hovered() || response.has_focus();
-    let fill = if hovered { t.panel_header } else { t.panel };
-    let border = if hovered { t.form_primary } else { t.border };
+    let fill = if hovered {
+        t.file_primary
+    } else {
+        t.file_surface
+    };
+    let border = if hovered {
+        t.form_primary
+    } else {
+        t.file_border
+    };
     ui.painter().rect(
         rect,
         t.radius_xl,
@@ -1531,53 +1469,66 @@ fn starter_chip(ui: &mut Ui, label: &str) -> egui::Response {
         Stroke::new(1.0, border),
         egui::StrokeKind::Inside,
     );
-    let ink = if hovered { t.text } else { t.text_dim };
-    ui.painter()
-        .galley(rect.center() - galley.size() * 0.5, galley, ink);
+    let center = pos2(rect.left() + t.space_14, rect.center().y);
+    let pen = Stroke::new(1.4, t.form_primary);
+    // A waveform, a power bolt and a motor winding, all in the same footprint.
+    match index {
+        0 => {
+            let path = [
+                (-6.0, 1.0),
+                (-3.0, 1.0),
+                (-1.0, -5.0),
+                (1.0, 5.0),
+                (3.0, -1.0),
+                (6.0, -1.0),
+            ];
+            ui.painter().add(egui::Shape::line(
+                path.map(|(x, y)| center + vec2(x, y)).to_vec(),
+                pen,
+            ));
+        }
+        1 => {
+            let path = [
+                (2.0, -6.0),
+                (-4.0, 1.0),
+                (1.0, 1.0),
+                (-2.0, 6.0),
+                (4.0, -1.0),
+                (-1.0, -1.0),
+                (2.0, -6.0),
+            ];
+            ui.painter().add(egui::Shape::line(
+                path.map(|(x, y)| center + vec2(x, y)).to_vec(),
+                pen,
+            ));
+        }
+        _ => {
+            ui.painter().circle_stroke(center, 5.0, pen);
+            ui.painter().circle_filled(center, 1.7, t.form_primary);
+        }
+    }
+    ui.painter().galley(
+        pos2(
+            rect.left() + t.space_24 + t.space_4,
+            center.y - galley.size().y * 0.5,
+        ),
+        galley,
+        t.form_ink,
+    );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
-}
-
-fn attach_icon_button(ui: &mut Ui) -> egui::Response {
-    let t = Tokens::get();
-    let size = vec2(t.control_height, t.control_height);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let hovered = response.hovered() || response.has_focus();
-    let fill = if hovered {
-        t.panel_header
-    } else {
-        t.input_fill()
-    };
-    let border = if hovered { t.form_primary } else { t.border };
-    ui.painter().rect(
-        rect,
-        t.control_radius,
-        fill,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    sparksmith_ui::icons::paint_icon(
-        ui.painter(),
-        rect.shrink(6.0),
-        "open",
-        if hovered { 1.0 } else { 0.75 },
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Attach file"));
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response.on_hover_text("Attach a schematic, PDF datasheet, or reference file")
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn quiet_link_button(ui: &mut Ui, label: &str) -> egui::Response {
     let t = Tokens::get();
-    let font = egui::FontId::proportional(t.font_small);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, t.text_dim);
+    let font = type_face::medium(t.font_body);
+    let galley = crate::kit::text::one_line(
+        ui,
+        label,
+        font,
+        t.form_dim,
+        (ui.available_width() - t.space_10).max(1.0),
+    );
     let size = vec2(galley.size().x + t.space_10, t.control_height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hovered = response.hovered() || response.has_focus();
@@ -1623,6 +1574,21 @@ mod tests {
     use crate::file_ui;
     use crate::shell::Workspace;
     use egui::accesskit::Role;
+
+    #[test]
+    fn hub_previews_fit_the_complete_image_without_stretching() {
+        let stage = Rect::from_min_size(pos2(40.0, 12.0), vec2(240.0, 150.0));
+        for (size, expected) in [
+            (vec2(960.0, 720.0), vec2(200.0, 150.0)),
+            (vec2(240.0, 480.0), vec2(75.0, 150.0)),
+            (vec2(800.0, 200.0), vec2(240.0, 60.0)),
+            (vec2(640.0, 400.0), stage.size()),
+        ] {
+            let fitted = fit_preview(stage, size);
+            assert_eq!(fitted.center(), stage.center());
+            assert_eq!(fitted.size(), expected);
+        }
+    }
 
     #[test]
     fn home_hides_browser_properties_issues_and_blank_board_enters_project() -> Fallible {
@@ -1733,10 +1699,31 @@ mod tests {
         ax.settle();
         assert!(ax.find(Role::Button, "USB-C Sensor Node").is_ok());
         assert!(
-            ax.texts.iter().any(|t| t.contains("4L · 24 parts")),
+            ax.texts.iter().any(|t| t == "4L") && ax.texts.iter().any(|t| t == "24 parts"),
             "featured card should show layer and part count badge: {:?}",
             ax.texts
         );
+        let sample = ax.app.project_sync.featured_examples[0].clone();
+        for (theme, size) in [
+            (egui::Theme::Light, vec2(1280.0, 800.0)),
+            (egui::Theme::Dark, vec2(3840.0, 2160.0)),
+        ] {
+            ax.theme = Some(theme);
+            ax.window = size;
+            for count in 1..=3 {
+                ax.app.project_sync.featured_examples = vec![sample.clone(); count];
+                ax.settle();
+                let cards = ax.all(Role::Button, "USB-C Sensor Node");
+                assert_eq!(cards.len(), count);
+                for card in &cards {
+                    assert!(card.rect.left() >= 0.0 && card.rect.right() <= size.x);
+                    assert!(card.rect.height() > 80.0);
+                }
+                for pair in cards.windows(2) {
+                    assert!(!pair[0].rect.intersects(pair[1].rect));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1918,6 +1905,9 @@ mod tests {
             ax.settle();
 
             assert!(ax.find(Role::Button, "V4px-MAIN").is_ok());
+            assert!(ax.find(Role::Button, "Open another project…").is_err());
+            assert_eq!(ax.all(Role::Button, "Open project…").len(), 1);
+            assert!(ax.find(Role::Button, "Attach").is_ok());
             let dir_str = dir.path().display().to_string();
             for text in &ax.texts {
                 let occurrences = text.matches(&dir_str).count();
@@ -2060,8 +2050,8 @@ mod tests {
         }
 
         // P2-2: START and RECENT section captions align on the same Y baseline.
-        let start_y = ax.find(Role::Label, "START")?.rect.center().y;
-        let recent_y = ax.find(Role::Label, "RECENT")?.rect.center().y;
+        let start_y = ax.find(Role::Label, "QUICK ACTIONS")?.rect.center().y;
+        let recent_y = ax.find(Role::Label, "RECENT PROJECTS")?.rect.center().y;
         assert!(
             (start_y - recent_y).abs() <= 1.0,
             "START ({start_y}) and RECENT ({recent_y}) headers must align"
