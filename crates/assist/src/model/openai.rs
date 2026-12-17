@@ -1569,6 +1569,7 @@ mod tests {
             (super::super::AgentRole::Review, "review"),
             (super::super::AgentRole::LayoutSandbox, "layout_sandbox"),
             (super::super::AgentRole::Summarize, "summarize"),
+            (super::super::AgentRole::QuickAsk, "quick_ask"),
         ];
         for (role, wire_str) in expected_wire {
             assert_eq!(super::super::AgentRole::parse_header(wire_str), Some(role));

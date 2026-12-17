@@ -241,16 +241,19 @@ pub enum AgentRole {
     Review,
     LayoutSandbox,
     Summarize,
+    /// Isolated ephemeral read-only side-question / Help Q&A role.
+    QuickAsk,
 }
 
 impl AgentRole {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Coordinator,
         Self::Research,
         Self::PartAuthor,
         Self::Review,
         Self::LayoutSandbox,
         Self::Summarize,
+        Self::QuickAsk,
     ];
 
     /// Exact canonical `X-Sparksmith-Agent-Role` wire string.
@@ -262,6 +265,7 @@ impl AgentRole {
             Self::Review => "review",
             Self::LayoutSandbox => "layout_sandbox",
             Self::Summarize => "summarize",
+            Self::QuickAsk => "quick_ask",
         }
     }
 
@@ -274,6 +278,7 @@ impl AgentRole {
             "review" => Some(Self::Review),
             "layout_sandbox" => Some(Self::LayoutSandbox),
             "summarize" => Some(Self::Summarize),
+            "quick_ask" | "quick-ask" | "quickask" => Some(Self::QuickAsk),
             _ => None,
         }
     }
@@ -287,12 +292,13 @@ impl AgentRole {
             Self::Review => "Review",
             Self::LayoutSandbox => "Layout Sandbox",
             Self::Summarize => "Summarize",
+            Self::QuickAsk => "Quick Ask",
         }
     }
 
-    /// True for specialist roles permitted inside `spawn_agents` (never `Coordinator`).
+    /// True for specialist roles permitted inside `spawn_agents` (never `Coordinator` or `QuickAsk`).
     pub const fn is_specialist(self) -> bool {
-        !matches!(self, Self::Coordinator)
+        !matches!(self, Self::Coordinator | Self::QuickAsk)
     }
 }
 

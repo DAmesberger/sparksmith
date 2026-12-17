@@ -461,6 +461,7 @@ pub fn turn_controlled(
     // Increment X-Sparksmith-Turn on every inner tool-loop LLM round-trip.
     let mut step_turn = config.harness.turn.unwrap_or(0);
     let mut inspect_dedupe = InspectDedupe::default();
+    let mut prefix_watermark = context::PrefixWatermark::default();
     let mut kv_tracker = crate::kv_cache::KvCacheTracker::default();
     let mut prefix_guard = crate::kv_cache::PrefixStabilityGuard::default();
     let mut escalation_tracker = config.escalation.clone().map(|policy| {
@@ -511,14 +512,20 @@ pub fn turn_controlled(
             Ok(allowance) => allowance,
             Err(stop) => break stop.into(),
         };
-        // Between requests: replies read and moved past go, together.
+        // Between requests: advance stride-aligned KV-cache watermark so
+        // `history[0..watermark]` remains byte-identical across turns.
         let before = estimate(history);
-        let cleared = config.history_strategy.clear_settled(history, policy);
+        let cleared = config.history_strategy.clear_settled_with_watermark(
+            history,
+            policy,
+            &mut prefix_watermark,
+        );
         if let Some(condensed) = config
             .history_strategy
             .condense(history, policy, context, &estimate)
         {
             inspect_dedupe.clear();
+            prefix_watermark.reset();
             events(Event::Condensed(Condensed {
                 cleared: condensed.cleared + cleared,
                 before_tokens: before,
@@ -786,7 +793,9 @@ pub fn turn_controlled(
             let mut body = if ok {
                 answer["result"].clone()
             } else {
-                answer["error"].clone()
+                let mut err = answer["error"].clone();
+                context::enrich_tool_error(&name, &input, &mut err);
+                err
             };
             crate::run::integers_as_text(&mut body);
             let used = estimate(history)

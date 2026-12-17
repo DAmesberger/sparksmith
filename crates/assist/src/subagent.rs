@@ -55,6 +55,8 @@ pub const MIN_SUBAGENT_TURNS: u32 = 8;
 pub const DEFAULT_SUBAGENT_TURNS: u32 = 10;
 /// Upper bound of per-subagent turn cap.
 pub const MAX_SUBAGENT_TURNS: u32 = 12;
+/// Maximum characters for a single tool reply inside a subagent turn.
+pub const SUBAGENT_REPLY_LIMIT_CHARS: usize = 12_000;
 /// Maximum `board_clone` candidate `ChangeSet`s kept in memory per store.
 pub const MAX_STORED_CANDIDATES: usize = 32;
 
@@ -133,11 +135,19 @@ pub struct SubagentTaskInfo {
     pub goal: String,
 }
 
-/// Deterministic ERC/DRC + routing scorecard computed on a `board_clone` sandbox.
+/// Deterministic ERC/DRC + placement/preflight + routing scorecard computed on a `board_clone` sandbox.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scorecard {
     pub erc_errors: u32,
     pub drc_errors: u32,
+    #[serde(default)]
+    pub unplaced_parts: u32,
+    #[serde(default)]
+    pub courtyard_overlaps: u32,
+    #[serde(default)]
+    pub outside_outline: u32,
+    #[serde(default)]
+    pub blocking_preflight: u32,
     pub unrouted_nets: u32,
     pub total_wire_length_mm: f64,
     pub via_count: u32,
@@ -145,15 +155,16 @@ pub struct Scorecard {
     pub score: f64,
 }
 
-/// Compute a deterministic ERC/DRC + unrouted-net scorecard for `project`.
+/// Compute a deterministic ERC/DRC + placement/preflight + unrouted-net scorecard for `project`.
 pub fn compute_scorecard(
     project: &Project,
     check_settings: &sparksmith_core::layout::CheckSettings,
     ops_count: u32,
 ) -> Scorecard {
+    let drafts = sparksmith_core::library::Drafts::default();
     let (erc_errors, drc_errors) = match sparksmith_core::issues::report(
         project,
-        &sparksmith_core::library::Drafts::default(),
+        &drafts,
         &sparksmith_core::issues::IssueScope::All,
         check_settings,
     ) {
@@ -185,6 +196,38 @@ pub fn compute_scorecard(
                 .unwrap_or(u32::MAX),
         ),
     };
+    let layout_findings = sparksmith_core::layout::checks(project, check_settings);
+    let board_unplaced_findings = layout_findings
+        .iter()
+        .filter(|f| f.code == "board.unplaced")
+        .count();
+    let placed_ids: BTreeSet<sparksmith_core::Id> =
+        project.placements.iter().map(|p| p.instance).collect();
+    let missing_placements = project
+        .instances
+        .iter()
+        .filter(|inst| !placed_ids.contains(&inst.id))
+        .count();
+    let unplaced_parts =
+        u32::try_from(board_unplaced_findings.max(missing_placements)).unwrap_or(u32::MAX);
+    let courtyard_overlaps = u32::try_from(
+        layout_findings
+            .iter()
+            .filter(|f| f.code == "board.courtyard_overlap")
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let outside_outline = u32::try_from(
+        layout_findings
+            .iter()
+            .filter(|f| f.code == "board.outside_outline")
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let blocking_preflight =
+        sparksmith_core::fabrication::preflight::report(project, &drafts, None, check_settings)
+            .map(|r| u32::try_from(r.blocking).unwrap_or(u32::MAX))
+            .unwrap_or(0);
     let airwires = sparksmith_core::layout::airwires(project);
     let unrouted_set: BTreeSet<sparksmith_core::Id> = airwires.iter().map(|(a, _)| a.net).collect();
     let unrouted_nets = u32::try_from(unrouted_set.len()).unwrap_or(u32::MAX);
@@ -204,6 +247,10 @@ pub fn compute_scorecard(
     let raw_score = 1000.0
         - f64::from(erc_errors) * 100.0
         - f64::from(drc_errors) * 50.0
+        - f64::from(unplaced_parts) * 80.0
+        - f64::from(courtyard_overlaps) * 60.0
+        - f64::from(outside_outline) * 60.0
+        - f64::from(blocking_preflight) * 40.0
         - f64::from(unrouted_nets) * 25.0
         - total_wire_length_mm * 0.1
         - f64::from(via_count);
@@ -211,6 +258,10 @@ pub fn compute_scorecard(
     Scorecard {
         erc_errors,
         drc_errors,
+        unplaced_parts,
+        courtyard_overlaps,
+        outside_outline,
+        blocking_preflight,
         unrouted_nets,
         total_wire_length_mm,
         via_count,
@@ -632,13 +683,14 @@ pub fn append_subagent_tools(tools: &mut Vec<ToolSpec>) {
 
 /// Tool catalog exposed to a subagent: NEVER contains `spawn_agents` or
 /// `apply_candidate` (`MAX_DEPTH = 1`), and restricts `read_only` workers to
-/// strictly read-only verbs (`find`, `describe`, `query`).
+/// strictly read-only verbs (`find`, `describe`, `query`, and `read_only` `script`).
 pub fn subagent_tools_for(isolation: Isolation) -> Vec<ToolSpec> {
     let allowed: &[&str] = match isolation {
         Isolation::ReadOnly => &[
             crate::verbs::FIND,
             crate::verbs::DESCRIBE,
             crate::verbs::QUERY,
+            crate::verbs::SCRIPT,
         ],
         Isolation::BoardClone => &[
             crate::verbs::FIND,
@@ -646,6 +698,7 @@ pub fn subagent_tools_for(isolation: Isolation) -> Vec<ToolSpec> {
             crate::verbs::QUERY,
             crate::verbs::APPLY,
             crate::verbs::ACT,
+            crate::verbs::SCRIPT,
         ],
     };
     crate::verbs::tools()
@@ -1209,14 +1262,77 @@ fn run_single_subagent(
     let mut turns_used: u32 = 0;
     let mut final_text = String::new();
     let mut status = SubagentStatus::Completed;
+    let mut inspect_dedupe = crate::chat::InspectDedupe::default();
+    let mut ended_with_tool_calls = false;
     let started = Instant::now();
     let max_duration = Duration::from_secs(300);
+
+    let apply_sovereign_cap = parent.profile.provider == crate::model::Provider::OpenAiCompatible
+        || parent.ai_mode == Some(AiPrivacyMode::EuSovereign);
+    let effective_thinking = if parent.profile.thinking_budget.is_empty() && apply_sovereign_cap {
+        crate::model::ThinkingBudget::sovereign_default()
+    } else {
+        parent.profile.thinking_budget
+    };
+    let subagent_max_output = effective_thinking
+        .effective_max_output(parent.profile.output.per_request, apply_sovereign_cap);
+    let subagent_reasoning = if apply_sovereign_cap || task.isolation == Isolation::ReadOnly {
+        Some(crate::model::reasoning::Reasoning::Low)
+    } else {
+        None
+    };
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             return cancelled_decision(task, turns_used);
         }
         if turns_used >= max_turns {
+            // Grant 1 final tool-free JSON grace turn so a subagent that hit
+            // its turn cap while gathering data still emits a clean structured
+            // decision rather than throwing away all collected findings.
+            if ended_with_tool_calls && started.elapsed() < max_duration {
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![Part::text(
+                        "Turn cap reached. Do not call any tools. Respond now with a single JSON object summarizing everything gathered so far: {\"summary\": \"...\", \"findings\": [...], \"recommendations\": [...]}",
+                    )],
+                });
+                let mut grace_harness = parent.harness.clone();
+                grace_harness.run_id = Some(child_run_id.clone());
+                grace_harness.parent_run_id = parent_run_id.clone();
+                grace_harness.agent_role = Some(task.role);
+                grace_harness.turn = Some(turns_used.saturating_add(1));
+                backend.set_harness_headers(grace_harness);
+                let grace_req = ModelRequest {
+                    system,
+                    tools: &[],
+                    messages: &messages,
+                    max_output_tokens: subagent_max_output.min(1_536),
+                    timeout: Some(max_duration.saturating_sub(started.elapsed())),
+                    reasoning: Some(crate::model::reasoning::Reasoning::Low),
+                    phase: parent.phase.map(DesignPhase::as_header),
+                    ai_mode: parent.ai_mode.map(AiPrivacyMode::as_header),
+                    hub_project: parent.hub_project.as_deref(),
+                };
+                if let Ok(grace_reply) = backend.stream(&grace_req, &mut |_| {}, cancel) {
+                    if grace_reply.stop == StopReason::Stopped || cancel.load(Ordering::Relaxed) {
+                        return cancelled_decision(task, turns_used);
+                    }
+                    let grace_parts: Vec<&str> = grace_reply
+                        .content
+                        .iter()
+                        .filter_map(|p| match p {
+                            Part::Text { text, .. } if !text.trim().is_empty() => {
+                                Some(text.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !grace_parts.is_empty() {
+                        final_text = grace_parts.join("\n\n");
+                    }
+                }
+            }
             if final_text.trim().is_empty() {
                 final_text =
                     format!("Reached subagent turn cap ({max_turns} turns) before final answer.");
@@ -1241,9 +1357,9 @@ fn run_single_subagent(
             system,
             tools: &tools,
             messages: &messages,
-            max_output_tokens: parent.profile.output.per_request,
+            max_output_tokens: subagent_max_output,
             timeout: Some(max_duration.saturating_sub(started.elapsed())),
-            reasoning: None,
+            reasoning: subagent_reasoning,
             phase: parent.phase.map(DesignPhase::as_header),
             ai_mode: parent.ai_mode.map(AiPrivacyMode::as_header),
             hub_project: parent.hub_project.as_deref(),
@@ -1316,9 +1432,10 @@ fn run_single_subagent(
         if calls.is_empty() {
             break;
         }
+        ended_with_tool_calls = true;
 
         let mut results: Vec<Part> = Vec::with_capacity(calls.len());
-        for (call_id, name, input, malformed) in calls {
+        for (call_id, name, mut input, malformed) in calls {
             if cancel.load(Ordering::Relaxed) {
                 return cancelled_decision(task, turns_used);
             }
@@ -1331,25 +1448,50 @@ fn run_single_subagent(
                 });
                 continue;
             }
-            let envelope = dispatch_subagent_tool(
-                task.isolation,
-                &mut session,
-                &grant,
-                &name,
-                &input,
-                &mut recorded_mutations,
-                &mut ops_count,
-            );
+            enforce_compact_surface(&name, &mut input);
+            let live_rev = session.engine().revision();
+            let (envelope, deduped) =
+                if let Some(cached) = inspect_dedupe.check_cached(&name, &input, Some(live_rev)) {
+                    (cached, true)
+                } else {
+                    (
+                        dispatch_subagent_tool(
+                            task.isolation,
+                            &mut session,
+                            &grant,
+                            &name,
+                            &input,
+                            &mut recorded_mutations,
+                            &mut ops_count,
+                        ),
+                        false,
+                    )
+                };
+            let after_rev = session.engine().revision();
             let ok = envelope["ok"] == true;
+            if !deduped {
+                inspect_dedupe.observe(
+                    &name,
+                    &input,
+                    ok,
+                    &envelope["result"],
+                    Some(live_rev),
+                    Some(after_rev),
+                );
+            }
             let mut body = if ok {
                 envelope["result"].clone()
             } else {
-                envelope["error"].clone()
+                let mut err = envelope["error"].clone();
+                crate::chat::context::enrich_tool_error(&name, &input, &mut err);
+                err
             };
             crate::run::integers_as_text(&mut body);
+            let text =
+                crate::chat::context::reply_text(&name, &input, body, SUBAGENT_REPLY_LIMIT_CHARS);
             results.push(Part::ToolResult {
                 call_id,
-                text: body.to_string(),
+                text,
                 error: !ok,
                 images: Vec::new(),
             });
@@ -1402,6 +1544,30 @@ fn run_single_subagent(
     }
 }
 
+/// Enforce compact surface view (`detail: "input"`) inside subagents so
+/// subagents never trigger 40–200 KB `describe(detail: "full")` schema bombs.
+fn enforce_compact_surface(verb: &str, input: &mut Value) {
+    let Some(fields) = input.as_object_mut() else {
+        return;
+    };
+    sparksmith_automation::mcp::tools::set_default_detail(
+        verb,
+        fields,
+        sparksmith_automation::session::SchemaDetail::Input,
+    );
+    if verb == crate::verbs::DESCRIBE
+        && fields.get("detail").and_then(Value::as_str) == Some("full")
+    {
+        fields.insert("detail".into(), Value::String("input".into()));
+    } else if verb == crate::verbs::QUERY
+        && fields.get("name").and_then(Value::as_str) == Some("project.schema")
+        && let Some(params) = fields.get_mut("params").and_then(Value::as_object_mut)
+        && params.get("detail").and_then(Value::as_str) == Some("full")
+    {
+        params.insert("detail".into(), Value::String("input".into()));
+    }
+}
+
 /// Dispatch one tool call inside a subagent sandbox, strictly enforcing
 /// `MAX_DEPTH = 1` and `ReadOnly` vs `BoardClone` isolation.
 fn dispatch_subagent_tool(
@@ -1429,14 +1595,30 @@ fn dispatch_subagent_tool(
         Isolation::ReadOnly => {
             if !matches!(
                 verb,
-                crate::verbs::FIND | crate::verbs::DESCRIBE | crate::verbs::QUERY
+                crate::verbs::FIND
+                    | crate::verbs::DESCRIBE
+                    | crate::verbs::QUERY
+                    | crate::verbs::SCRIPT
             ) {
                 return crate::verbs::failure(
                     "subagent.read_only",
                     format!(
-                        "Refused: verb {verb:?} is forbidden in read_only isolation; only find, describe, and query are permitted."
+                        "Refused: verb {verb:?} is forbidden in read_only isolation; only find, describe, query, and read_only script are permitted."
                     ),
                 );
+            }
+            let mut safe_input = input.clone();
+            if verb == crate::verbs::SCRIPT {
+                if safe_input.get("read_only").and_then(Value::as_bool) == Some(false) {
+                    return crate::verbs::failure(
+                        "subagent.read_only",
+                        "Refused: script with read_only: false is forbidden in read_only isolation."
+                            .into(),
+                    );
+                }
+                if let Some(obj) = safe_input.as_object_mut() {
+                    obj.insert("read_only".into(), Value::Bool(true));
+                }
             }
             Agent {
                 session,
@@ -1445,7 +1627,7 @@ fn dispatch_subagent_tool(
                 window: None,
                 asker: &mut NoOne,
             }
-            .verb(verb, input.clone())
+            .verb(verb, safe_input)
         }
         Isolation::BoardClone => {
             let before = session.engine().revision();
@@ -1498,9 +1680,9 @@ fn cancelled_decision(task: &SubagentTaskSpec, turns_used: u32) -> AgentDecision
 const SUBAGENT_SHARED_SYSTEM_PROMPT: &str = "\
 You are a focused Sparksmith EDA specialist subagent assisting a coordinator.\n\
 Follow the Role, Isolation, and Goal specified in the user message.\n\
-Use concise, scoped tool calls (`find`, `describe`, `query`; plus `apply`/`act` only when Isolation is `board_clone`).\n\
-Never guess parameter keys: use `query library.search {\"query\":\"...\"}` and `query help.topic {\"id\":\"...\"}`.\n\
-When finished, respond with a JSON object:\n\
+Use concise, scoped tool calls (`find`, `describe` with `detail: \"input\"`, `query`, and `script` with `read_only: true`; plus `apply`/`act`/mutating `script` only when Isolation is `board_clone`).\n\
+Never request `describe` with `detail: \"full\"` and never guess parameter keys: use `query library.search {\"query\":\"...\"}`, `query library.generators {\"text\":\"...\"}` (pick presets first), `query project.issues {\"scope\":{\"kind\":\"all\"}}`, and `query help.topic {\"id\":\"...\"}`.\n\
+When finished, respond with a concise JSON object (no raw tool dumps):\n\
 {\"summary\": \"...\", \"findings\": [\"...\"], \"recommendations\": [\"...\"]}";
 
 fn subagent_system_prompt() -> &'static str {
@@ -1524,14 +1706,14 @@ fn subagent_user_prompt(task: &SubagentTaskSpec) -> String {
         AgentRole::Summarize => {
             "Role: summarize — distill project facts, findings, and open risks clearly."
         }
-        AgentRole::Coordinator => "Role: specialist.",
+        AgentRole::Coordinator | AgentRole::QuickAsk => "Role: specialist.",
     };
     let iso_guidance = match task.isolation {
         Isolation::ReadOnly => {
-            "Isolation: read_only — inspect using find, describe, and query only; do not attempt mutations."
+            "Isolation: read_only — inspect using find, describe (input), query, and read_only script only; do not attempt mutations."
         }
         Isolation::BoardClone => {
-            "Isolation: board_clone — edits run on a sandboxed board clone and are scored deterministically for ERC/DRC/routing before the coordinator decides whether to apply them."
+            "Isolation: board_clone — edits run on a sandboxed board clone and are scored deterministically for ERC/DRC/unplaced/overlaps/preflight/routing before the coordinator decides whether to apply them."
         }
     };
     if task.context_refs.is_empty() {

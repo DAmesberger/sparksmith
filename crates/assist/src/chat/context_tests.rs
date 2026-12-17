@@ -785,3 +785,152 @@ fn mid_step_folding_hysteresis_keeps_prefix_immutable_for_next_20_turns() -> Fal
     }
     Ok(())
 }
+
+#[test]
+fn describe_full_schema_bomb_is_capped_with_warning_while_small_describe_stays_whole() {
+    let huge_schema = json!({
+        "name": "board.edit",
+        "class": "edit",
+        "schema": {
+            "properties": (0..250)
+                .map(|i| (format!("field_{i}"), json!({"type": "string", "description": "x".repeat(160)})))
+                .collect::<serde_json::Map<String, Value>>()
+        }
+    });
+    let raw_len = huge_schema.to_string().len();
+    assert!(raw_len > DESCRIBE_FULL_WARN_BYTES * 2, "raw_len={raw_len}");
+    let rendered = reply_text(
+        "describe",
+        &json!({"name": "board.edit", "detail": "full"}),
+        huge_schema,
+        12_000,
+    );
+    assert!(
+        rendered.len() <= DESCRIBE_FULL_WARN_BYTES,
+        "expected capped describe <= {DESCRIBE_FULL_WARN_BYTES} bytes, got {}",
+        rendered.len()
+    );
+    assert!(
+        rendered.contains("detail: \\\"input\\\"")
+            || rendered.contains("detail: \"input\"")
+            || rendered.contains("_warning")
+            || rendered.contains("_shortened"),
+        "expected cap warning in rendered describe: {}",
+        &rendered[..rendered.len().min(400)]
+    );
+}
+
+#[test]
+fn actionable_tool_error_hints_cover_scope_project_issues_and_wire_to_board() {
+    let mut err1 = json!({"code": "malformed_request", "message": "unknown variant `project`"});
+    enrich_tool_error(
+        "apply",
+        &json!({
+            "expected_revision": 1,
+            "operations": [{
+                "op": "library.generate_part",
+                "params": {"scope": "project", "generator": "chip", "preset": "chip-resistor-0603"}
+            }]
+        }),
+        &mut err1,
+    );
+    let hint1 = err1["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint1.contains("component") && hint1.contains("package"),
+        "expected scope component/package hint, got {err1}"
+    );
+
+    let mut err2 = json!({"code": "malformed_request", "message": "invalid scope"});
+    enrich_tool_error(
+        "query",
+        &json!({"name": "project.issues", "params": {"scope": {"kind": "schematic"}}}),
+        &mut err2,
+    );
+    let hint2 = err2["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint2.contains("area") && hint2.contains("schematic"),
+        "expected area schematic hint, got {err2}"
+    );
+
+    let mut err3 = json!({"code": "invalid_input", "message": "tab width out of range"});
+    enrich_tool_error(
+        "apply",
+        &json!({
+            "expected_revision": 1,
+            "operations": [{
+                "op": "library.generate_part",
+                "params": {"scope": "component", "generator": "wire-to-board", "params": {"pitch": 2.0}}
+            }]
+        }),
+        &mut err3,
+    );
+    let hint3 = err3["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint3.contains("preset") && hint3.contains("wire-to-board"),
+        "expected wire-to-board preset hint, got {err3}"
+    );
+}
+
+#[test]
+fn prefix_watermark_keeps_early_history_sha256_byte_identical_across_turns() -> Fallible {
+    use sha2::{Digest, Sha256};
+
+    let hash_prefix = |msgs: &[Message]| -> Vec<u8> {
+        let bytes = serde_json::to_vec(msgs).unwrap_or_default();
+        Sha256::digest(&bytes).to_vec()
+    };
+
+    let policy = Policy {
+        keep_rounds: 1,
+        bulky_chars: 1_500,
+        batch_chars: 2_000,
+        ..crate::chat::tests::config()?.policy
+    };
+    let mut watermark = PrefixWatermark::new(6);
+    let mut history = vec![user("Design a 4-layer USB-C telemetry board.")];
+    let mut frozen_snapshots: Vec<(usize, Vec<u8>)> = Vec::new();
+
+    for round in 1usize..=16 {
+        let id = format!("r{round}");
+        if round % 3 == 0 {
+            history.push(calls(&[(
+                &id,
+                "describe",
+                json!({"name": "plan.area_add"}),
+            )]));
+            history.push(results(&[(
+                &id,
+                json!({"schema": "s".repeat(2_000)}).to_string(),
+            )]));
+        } else {
+            history.push(calls(&[(
+                &id,
+                "query",
+                json!({"name": "library.search", "params": {"query": format!("part-{round}")}}),
+            )]));
+            history.push(results(&[(&id, bulky(40))]));
+        }
+
+        let _ = clear_settled_with_watermark(&mut history, &policy, &mut watermark);
+
+        // Every previously frozen prefix `history[0..w]` MUST remain SHA-256 byte-identical!
+        for &(w, ref expected_sha) in &frozen_snapshots {
+            assert_eq!(
+                hash_prefix(&history[..w]),
+                *expected_sha,
+                "round {round} retroactively mutated frozen prefix history[0..{w}]"
+            );
+        }
+        let w = watermark.watermark();
+        if w > 0 && frozen_snapshots.last().is_none_or(|(prev, _)| *prev != w) {
+            frozen_snapshots.push((w, hash_prefix(&history[..w])));
+        }
+    }
+
+    assert!(
+        frozen_snapshots.len() >= 3,
+        "expected multiple stride-aligned watermark checkpoints across 16 rounds, got {}",
+        frozen_snapshots.len()
+    );
+    Ok(())
+}

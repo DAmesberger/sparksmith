@@ -1050,6 +1050,73 @@ impl App {
                 self.assistant.setup_checked = false;
                 ctx.memory_mut(|m| m.request_focus(assistant::Assistant::composer_id()));
             }
+            Action::SetChatView(view) => {
+                self.assistant.chat_view = view;
+                match view {
+                    assistant::ChatView::Design => {
+                        ctx.memory_mut(|m| m.request_focus(assistant::Assistant::composer_id()));
+                    }
+                    assistant::ChatView::QuickAsk => {
+                        ctx.memory_mut(|m| {
+                            m.request_focus(assistant::Assistant::quick_ask_composer_id())
+                        });
+                    }
+                }
+            }
+            Action::SelectThread(id) => {
+                if id != self.assistant.threads.active_thread_id() {
+                    self.abort_all_assistant_work();
+                    self.workflow_cards.document_opened();
+                    let _ = self.assistant.switch_thread(&id);
+                } else {
+                    self.assistant.chat_view = assistant::ChatView::Design;
+                }
+                ctx.memory_mut(|m| m.request_focus(assistant::Assistant::composer_id()));
+            }
+            Action::NewThread => {
+                self.abort_all_assistant_work();
+                self.workflow_cards.document_opened();
+                let _ = self.assistant.new_thread(None);
+                self.assistant.composer.clear();
+                self.assistant.files.clear();
+                self.assistant.snapshots.clear();
+                self.assistant.attached_docs.clear();
+                self.assistant.candidates.clear();
+                ctx.memory_mut(|m| m.request_focus(assistant::Assistant::composer_id()));
+            }
+            Action::RenameThread { id, title } => {
+                let _ = self.assistant.rename_thread(&id, &title);
+            }
+            Action::DeleteThread(id) => {
+                let deleting_active = id == self.assistant.threads.active_thread_id();
+                if deleting_active {
+                    self.abort_all_assistant_work();
+                    self.workflow_cards.document_opened();
+                }
+                let _ = self.assistant.delete_thread(&id);
+            }
+            Action::SendQuickAsk => self.assistant_send_quick_ask(ctx),
+            Action::StopQuickAsk => {
+                if let Some(job) = self.assistant.quick_ask_job.take() {
+                    job.stop();
+                }
+                self.assistant
+                    .quick_ask
+                    .finish(String::new(), Some("Stopped.".into()));
+            }
+            Action::ClearQuickAsk => {
+                if let Some(job) = self.assistant.quick_ask_job.take() {
+                    job.stop();
+                }
+                self.assistant.quick_ask.clear();
+            }
+            Action::ContinueQuickAskInDesign(entry_id) => {
+                if let Some(entry) = self.assistant.quick_ask.entry(entry_id) {
+                    self.assistant.composer = assistant::QuickAskState::handoff_prompt(entry);
+                }
+                self.assistant.chat_view = assistant::ChatView::Design;
+                ctx.memory_mut(|m| m.request_focus(assistant::Assistant::composer_id()));
+            }
             Action::OpenAiModeSettings => {
                 self.settings_window.ai.focus_ai_mode();
                 if !self.settings_window.is_open() {
@@ -2215,6 +2282,7 @@ impl App {
             .iter()
             .map(|p| assistant::mentions::file_name(p))
             .collect();
+        self.assistant.threads.maybe_auto_title_active(&text);
         self.assistant.conversation.sent_with_snapshots(
             text.clone(),
             context_summary,
@@ -2331,10 +2399,106 @@ impl App {
         }
     }
 
+    /// Send a zero-pollution read-only `"Quick Ask / Help"` question on an
+    /// isolated forked `Engine` snapshot (`AgentRole::QuickAsk`). Works even
+    /// while a Design build turn or workflow run is actively running, never
+    /// modifies `self.assistant.history`, never opens `project.turn_begin`, and
+    /// never mutates `self.engine`.
+    pub(super) fn assistant_send_quick_ask(&mut self, ctx: &egui::Context) {
+        if self.assistant.quick_ask.running || self.assistant.quick_ask_job.is_some() {
+            return;
+        }
+        let question = self.assistant.quick_ask.composer.trim().to_owned();
+        if question.is_empty() {
+            return;
+        }
+        let choice = match self.chat_model() {
+            Ok(chosen) => chosen,
+            Err(why) => {
+                self.assistant.conversation.state = State::NotSetUp(why);
+                return;
+            }
+        };
+        let (grant, _) = match self.chat_grant() {
+            Ok(both) => both,
+            Err(why) => {
+                self.assistant.quick_ask.push_question(question, Vec::new());
+                self.assistant.quick_ask.composer.clear();
+                self.assistant.quick_ask.finish(String::new(), Some(why));
+                return;
+            }
+        };
+        let (window, engine) = self.window_and_engine();
+        let ctx_val = serde_json::to_value(window.context(engine)).unwrap_or_default();
+        let window_context = assistant::context_line(&ctx_val);
+        let digest = assistant::threads::build_project_digest(&self.engine, &window_context);
+        let help_hits = assistant::threads::search_offline_help(
+            &self.engine,
+            &question,
+            assistant::threads::QUICK_ASK_HELP_HITS,
+        );
+        let topic_badges: Vec<(String, String)> = help_hits
+            .iter()
+            .map(|h| (h.id.clone(), h.title.clone()))
+            .collect();
+        let prompt = assistant::threads::build_quick_ask_prompt(&question, &digest, &help_hits);
+
+        self.assistant
+            .quick_ask
+            .push_question(question, topic_badges);
+        self.assistant.quick_ask.composer.clear();
+
+        let wake_ctx = ctx.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
+        let start = worker::QuickAskStart {
+            profile: choice.model.profile,
+            ai_mode: Some(self.assistant.conversation.ai_privacy_mode),
+            hub_project: self.assistant.conversation.hub_project.clone(),
+            engine_snapshot: self.engine.fork(),
+            grant,
+            prompt,
+        };
+        match worker::start_quick_ask(start, choice.model.connect, wake) {
+            Ok(job) => self.assistant.quick_ask_job = Some(job),
+            Err(why) => self.assistant.quick_ask.finish(String::new(), Some(why)),
+        }
+    }
+
+    fn serve_quick_ask(&mut self, ctx: &egui::Context) {
+        let mut finished = None;
+        if let Some(job) = &self.assistant.quick_ask_job {
+            for _ in 0..PER_FRAME {
+                match job.rx.try_recv() {
+                    Ok(worker::FromQuickAsk::TextDelta(chunk)) => {
+                        self.assistant.quick_ask.append_delta(&chunk);
+                    }
+                    Ok(worker::FromQuickAsk::Done { answer, error }) => {
+                        finished = Some((answer, error));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = Some((
+                            String::new(),
+                            Some("Quick Ask stopped without an answer.".into()),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((answer, error)) = finished {
+            self.assistant.quick_ask_job = None;
+            self.assistant.quick_ask.finish(answer, error);
+            ctx.request_repaint();
+        }
+    }
+
     /// What the turn running sent since the last frame: its events, its
     /// tool calls and its end. Bounded by a 4 ms wall-clock frame budget so
     /// panning, panel dragging, and Stop clicks stay responsive at 60 FPS.
     pub(super) fn serve_assistant(&mut self, ctx: &egui::Context) {
+        self.serve_quick_ask(ctx);
         crate::spot_tool::enrich_captured_from_project(self.engine.project());
         crate::spot_tool::show_popover(ctx);
         self.drain_spot_tool_actions(ctx);
@@ -3512,6 +3676,7 @@ impl App {
             card.answer = Some(assistant::questions::Answered::Stopped);
         }
         self.assistant.history = history;
+        self.assistant.persist_threads_if_configured();
         let Some(mut turn) = self.assistant.turn.take() else {
             return;
         };

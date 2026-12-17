@@ -1343,3 +1343,221 @@ fn workflow_runner_exposes_subagents_runs_parallel_fanout_applies_candidate_and_
     assert!(guard.engine().revision() > start_rev);
     Ok(())
 }
+
+#[test]
+fn subagent_enforces_compact_surface_inspect_dedupe_reply_limit_thinking_budget_and_grace_turn()
+-> Fallible {
+    struct GuardrailBackend {
+        turn: usize,
+        saw_compact_describe: Arc<AtomicBool>,
+        saw_deduped_inspect: Arc<AtomicBool>,
+        saw_script_read_only_refusal: Arc<AtomicBool>,
+        saw_grace_turn_no_tools: Arc<AtomicBool>,
+        saw_capped_output: Arc<AtomicBool>,
+        max_reply_len: Arc<AtomicUsize>,
+    }
+
+    impl ModelBackend for GuardrailBackend {
+        fn label(&self) -> String {
+            "guardrail-subagent".into()
+        }
+        fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> Result<Option<u64>> {
+            Ok(None)
+        }
+        fn send(&mut self, request: &ModelRequest<'_>) -> Result<ModelReply> {
+            self.turn += 1;
+            if request.max_output_tokens
+                <= crate::model::profile::DEFAULT_SOVEREIGN_MAX_OUTPUT_TOKENS
+                && request.reasoning == Some(crate::model::reasoning::Reasoning::Low)
+            {
+                self.saw_capped_output.store(true, Ordering::SeqCst);
+            }
+            for msg in request.messages {
+                for part in &msg.content {
+                    if let Part::ToolResult {
+                        text,
+                        call_id,
+                        error,
+                        ..
+                    } = part
+                    {
+                        self.max_reply_len.fetch_max(text.len(), Ordering::SeqCst);
+                        if call_id == "desc_full" && !*error && text.len() < 20_000 {
+                            self.saw_compact_describe.store(true, Ordering::SeqCst);
+                        }
+                        if call_id == "insp_2"
+                            && let Ok(v) = serde_json::from_str::<Value>(text)
+                            && v["cached"] == true
+                        {
+                            self.saw_deduped_inspect.store(true, Ordering::SeqCst);
+                        }
+                        if call_id == "bad_script" && *error && text.contains("subagent.read_only")
+                        {
+                            self.saw_script_read_only_refusal
+                                .store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+            if request.tools.is_empty() {
+                self.saw_grace_turn_no_tools.store(true, Ordering::SeqCst);
+                return Ok(text_reply(
+                    r#"{"summary":"grace summary","findings":["compact describe","inspect deduped"],"recommendations":["use presets"]}"#,
+                ));
+            }
+            match self.turn {
+                1 => Ok(make_reply(
+                    vec![
+                        tool_call_part(
+                            "desc_full",
+                            "describe",
+                            json!({"name": "library.generate_part", "detail": "full"}),
+                        ),
+                        tool_call_part(
+                            "insp_1",
+                            "query",
+                            json!({"name": "project.inspect", "params": {"at": "/project/instances"}}),
+                        ),
+                        tool_call_part(
+                            "bad_script",
+                            "script",
+                            json!({"code": "return 1;", "read_only": false}),
+                        ),
+                    ],
+                    StopReason::ToolCalls,
+                )),
+                _ => Ok(make_reply(
+                    vec![tool_call_part(
+                        "insp_2",
+                        "query",
+                        json!({"name": "project.inspect", "params": {"at": "/project/instances"}}),
+                    )],
+                    StopReason::ToolCalls,
+                )),
+            }
+        }
+    }
+
+    let saw_compact_describe = Arc::new(AtomicBool::new(false));
+    let saw_deduped_inspect = Arc::new(AtomicBool::new(false));
+    let saw_script_read_only_refusal = Arc::new(AtomicBool::new(false));
+    let saw_grace_turn_no_tools = Arc::new(AtomicBool::new(false));
+    let saw_capped_output = Arc::new(AtomicBool::new(false));
+    let max_reply_len = Arc::new(AtomicUsize::new(0));
+
+    let c1 = Arc::clone(&saw_compact_describe);
+    let c2 = Arc::clone(&saw_deduped_inspect);
+    let c3 = Arc::clone(&saw_script_read_only_refusal);
+    let c4 = Arc::clone(&saw_grace_turn_no_tools);
+    let c5 = Arc::clone(&saw_capped_output);
+    let c6 = Arc::clone(&max_reply_len);
+
+    let runtime = SubagentRuntime {
+        connect: Arc::new(move || {
+            Ok(Box::new(GuardrailBackend {
+                turn: 0,
+                saw_compact_describe: Arc::clone(&c1),
+                saw_deduped_inspect: Arc::clone(&c2),
+                saw_script_read_only_refusal: Arc::clone(&c3),
+                saw_grace_turn_no_tools: Arc::clone(&c4),
+                saw_capped_output: Arc::clone(&c5),
+                max_reply_len: Arc::clone(&c6),
+            }))
+        }),
+        snapshot: Arc::new(demo_snapshot),
+        candidates: Arc::new(CandidateStore::new()),
+        apply_changeset: None,
+    };
+
+    let mut parent = parent_context("parent-guardrails");
+    parent.profile = ModelProfile::openai_compatible("qwen-local", 65_536);
+    parent.ai_mode = Some(AiPrivacyMode::EuSovereign);
+    parent.max_turns_override = Some(2);
+
+    let out = execute_spawn_agents(
+        &json!({
+            "tasks": [{
+                "id": "audit-1",
+                "role": "review",
+                "isolation": "read_only",
+                "goal": "Audit schematic and PCB"
+            }]
+        }),
+        &parent,
+        &runtime,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    );
+    assert_eq!(out["ok"], true, "{out}");
+    let decisions: Vec<AgentDecision> = serde_json::from_value(out["result"]["decisions"].clone())?;
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].turns_used, 2);
+    assert_eq!(decisions[0].summary, "grace summary");
+    assert_eq!(
+        decisions[0].findings,
+        vec!["compact describe", "inspect deduped"]
+    );
+    assert_eq!(decisions[0].recommendations, vec!["use presets"]);
+    assert!(saw_compact_describe.load(Ordering::SeqCst));
+    assert!(saw_deduped_inspect.load(Ordering::SeqCst));
+    assert!(saw_script_read_only_refusal.load(Ordering::SeqCst));
+    assert!(saw_grace_turn_no_tools.load(Ordering::SeqCst));
+    assert!(saw_capped_output.load(Ordering::SeqCst));
+    assert!(max_reply_len.load(Ordering::SeqCst) <= SUBAGENT_REPLY_LIMIT_CHARS);
+    // Ensure script is exposed in both isolation modes while spawn_agents/apply_candidate stay absent.
+    let ro_names: Vec<String> = subagent_tools_for(Isolation::ReadOnly)
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert!(ro_names.contains(&crate::verbs::SCRIPT.to_owned()));
+    assert!(!ro_names.contains(&SPAWN_AGENTS_TOOL.to_owned()));
+    assert!(!ro_names.contains(&APPLY_CANDIDATE_TOOL.to_owned()));
+    Ok(())
+}
+
+#[test]
+fn scorecard_penalizes_unplaced_parts_and_tracks_placement_health() -> Fallible {
+    let clean_engine = Engine::demo()?;
+    let check_settings = *clean_engine.check_settings();
+    let clean_score = compute_scorecard(clean_engine.project(), &check_settings, 0);
+
+    // Clone the project and remove all placements to simulate an unplaced board.
+    let mut unplaced_project = clean_engine.project().clone();
+    let expected_unplaced = unplaced_project.instances.len();
+    assert!(expected_unplaced > 0, "demo project must have instances");
+    unplaced_project.placements = sparksmith_core::Shared::new(Vec::new());
+    let unplaced_score = compute_scorecard(&unplaced_project, &check_settings, 0);
+
+    assert!(
+        unplaced_score.unplaced_parts >= u32::try_from(expected_unplaced).unwrap_or(1),
+        "expected unplaced_parts >= {expected_unplaced}, got {:?}",
+        unplaced_score
+    );
+    assert!(
+        unplaced_score.score < clean_score.score,
+        "unplaced board score ({}) must be strictly lower than placed demo score ({})",
+        unplaced_score.score,
+        clean_score.score
+    );
+    Ok(())
+}
+
+#[test]
+fn build_board_method_has_zero_scope_project_bug_and_documents_subagents() -> Fallible {
+    let shipped = sparksmith_io::shipped::ShippedLibrary::locate()?;
+    let bytes = shipped.read(
+        sparksmith_io::shipped::Shelf::Assist,
+        "workflows/build-board/method.md",
+        256 * 1024,
+    )?;
+    let text = String::from_utf8(bytes)?;
+    assert!(
+        !text.contains(r#""scope":"project""#) && !text.contains(r#""scope": "project""#),
+        "build-board/method.md must never instruct invalid scope:\"project\""
+    );
+    assert!(text.contains(r#""scope":"component""#));
+    assert!(text.contains("wire-to-board"));
+    assert!(text.contains("spawn_agents"));
+    assert!(text.contains("apply_candidate"));
+    Ok(())
+}

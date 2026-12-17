@@ -1,6 +1,6 @@
-Libraries, schematics, PCB layout and 3D share one catalog. Use find for unfamiliar steps and describe before calling; fetch def or detail "full" when needed. Reuse contracts per catalog version.
+Libraries, schematics, PCB layout and 3D share one catalog. Use find for unfamiliar steps and describe with detail "input" before calling (avoid detail "full" unless a specific nested definition requires it). Reuse contracts per catalog version.
 
-Use query to read, apply to edit, act for files/publishing, show for the window, and script (sandboxed JS) for multi-step inspect/filter/compute/apply loops in one turn (read_only: true for analysis). Keep the project handle, latest revision and stable IDs. Batch edits in apply; a failed edit changes nothing. Read errors before retrying.
+Use query to read, apply to edit, act for files/publishing, show for the window, script (sandboxed JS) for multi-step inspect/filter/compute/apply loops in one turn (read_only: true for analysis), and spawn_agents + apply_candidate to delegate parallel read_only research/review audits or board_clone layout/routing sandboxes without bloating coordinator context. Keep the project handle, latest revision and stable IDs. Batch edits in apply; a failed edit changes nothing. Read errors before retrying.
 
 Before wiring, state each net's intended endpoints. Read pins and board pad positions. Check the nets, connected copper and remaining airwires. Verify the saved project and any exports. Report production warnings.
 
