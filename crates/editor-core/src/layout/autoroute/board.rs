@@ -43,7 +43,7 @@ use super::escape;
 use super::floorplan::{FloorplanGuidance, RoutingTier, classify_routing_tiers, merge_net_prefs};
 use super::funnel::SiblingOrderTable;
 use super::global::{
-    AutorouteBrief, GlobalConnKind, GlobalPlan, GlobalPrior, solve_global_with_prior,
+    AutorouteBrief, GlobalConnKind, GlobalPlan, GlobalPrior, solve_global_with_resource_history,
 };
 use super::polish;
 use super::prior::{
@@ -64,7 +64,7 @@ use crate::layout::fill::{FillCache, compute_stale};
 use crate::layout::return_path::{
     ReferencePlaneIndex, ViaReturnStatus, audit_return_paths, check_via_return_stitching,
 };
-use crate::layout::route_space::RouteSpace;
+use crate::layout::route_space::{ResourceKey, RouteSpace};
 use crate::layout::several::Objects;
 use crate::layout::signal_class::classify_all_nets;
 use crate::layout::{self, RouteEditSet, WorldPad};
@@ -303,7 +303,13 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         )));
     }
     let run_stage = |stage: RoutingStage| -> bool { stage >= start_stage && stage <= end_stage };
-    let active_strategy = strategy.filter(|s| s.has_routing_models());
+    // Decision D1: freeze L3a..L6 learned strategy priors off the default
+    // critical path unless explicitly enabled via `profile.experimental_neural_prior`.
+    let active_strategy = if profile.experimental_neural_prior {
+        strategy.filter(|s| s.has_routing_models())
+    } else {
+        None
+    };
 
     let check_cancel = |routed: usize, total: usize, open: usize, pass: usize| -> Result<()> {
         if hooks.is_cancelled() {
@@ -689,9 +695,19 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         .or_else(|| hooks.prior.and_then(|b| b.default_tuning()))
         .unwrap_or_default()
         .sanitized();
-    let prior_backend = hooks
-        .prior
-        .filter(|_| prior_enabled(&work, brief.prior_model.as_deref(), true, &prior_tuning));
+    // Decision D1: freeze CondUNet / `route-infer` neural priors off the
+    // default critical path unless explicitly opted in via
+    // `profile.experimental_neural_prior` or an explicit non-"none"
+    // `brief.prior_model`.
+    let neural_prior_opted_in = profile.experimental_neural_prior
+        || brief.prior_model.as_deref().is_some_and(|m| {
+            let s = m.trim();
+            !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("off")
+        });
+    let prior_backend = hooks.prior.filter(|_| {
+        neural_prior_opted_in
+            && prior_enabled(&work, brief.prior_model.as_deref(), true, &prior_tuning)
+    });
     let mut prior_state = PriorRunState::default();
     if run_stage(RoutingStage::Critical)
         && let Some(backend) = prior_backend
@@ -780,17 +796,15 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             let mut stage3_brief = brief.clone();
             stage3_brief.nets = critical_nets.clone();
 
-            let mut extra_portal_history: BTreeMap<(CopperLayer, u32), f64> = BTreeMap::new();
-            let mut extra_via_history: BTreeMap<u32, f64> = BTreeMap::new();
-            let mut global_crit = solve_global_with_prior(
+            let mut extra_resource_history: BTreeMap<ResourceKey, f64> = BTreeMap::new();
+            let mut global_crit = solve_global_with_resource_history(
                 &work,
                 &stage3_brief,
                 profile,
                 &space,
                 &aux,
                 &guidance,
-                &extra_portal_history,
-                &extra_via_history,
+                &extra_resource_history,
                 active_strategy,
                 None,
                 None,
@@ -1074,8 +1088,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 &mut aux,
                 &mut guidance,
                 &mut global_crit,
-                &mut extra_portal_history,
-                &mut extra_via_history,
+                &mut extra_resource_history,
                 &mut prior_state,
                 &prior_tuning,
                 None,
@@ -1189,17 +1202,15 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             let mut stage4_brief = brief.clone();
             stage4_brief.nets = slow_nets.clone();
 
-            let mut extra_portal_history: BTreeMap<(CopperLayer, u32), f64> = BTreeMap::new();
-            let mut extra_via_history: BTreeMap<u32, f64> = BTreeMap::new();
-            let mut global_slow = solve_global_with_prior(
+            let mut extra_resource_history: BTreeMap<ResourceKey, f64> = BTreeMap::new();
+            let mut global_slow = solve_global_with_resource_history(
                 &work,
                 &stage4_brief,
                 profile,
                 &space,
                 &aux,
                 &guidance,
-                &extra_portal_history,
-                &extra_via_history,
+                &extra_resource_history,
                 active_strategy,
                 None,
                 None,
@@ -1250,8 +1261,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 &mut aux,
                 &mut guidance,
                 &mut global_slow,
-                &mut extra_portal_history,
-                &mut extra_via_history,
+                &mut extra_resource_history,
                 &mut prior_state,
                 &prior_tuning,
                 wave3_backend,
@@ -3217,8 +3227,7 @@ fn realize_stage_single_ended(
     aux: &mut SpaceGraphAux,
     guidance: &mut FloorplanGuidance,
     global: &mut GlobalPlan,
-    extra_portal_history: &mut BTreeMap<(CopperLayer, u32), f64>,
-    extra_via_history: &mut BTreeMap<u32, f64>,
+    extra_resource_history: &mut BTreeMap<ResourceKey, f64>,
     prior_state: &mut PriorRunState,
     prior_tuning: &PriorTuningConfig,
     wave3_backend: Option<&dyn PortalPriorBackend>,
@@ -3372,13 +3381,18 @@ fn realize_stage_single_ended(
                 ..
             } => {
                 for fp in fail_portals {
-                    *extra_portal_history.entry(fp).or_default() += profile.history_increment * 2.0;
-                    any_feedback = true;
+                    if let Some(key) = space.portal_key(fp.0, fp.1) {
+                        *extra_resource_history.entry(key).or_default() +=
+                            profile.history_increment * 2.0;
+                        any_feedback = true;
+                    }
                 }
                 for fv in fail_vias {
-                    *extra_via_history.entry(fv).or_default() +=
-                        profile.via_history_increment * 2.0;
-                    any_feedback = true;
+                    if let Some(key) = space.via_site_key(fv) {
+                        *extra_resource_history.entry(key).or_default() +=
+                            profile.via_history_increment * 2.0;
+                        any_feedback = true;
+                    }
                 }
                 stage_failed.push(FailedTask { net: *net, blocker });
                 blockers.insert(*net, (Some(reason), cuts));
@@ -3415,15 +3429,14 @@ fn realize_stage_single_ended(
             let targets = prior_target_nets(work, &open, prior_tuning.min_manhattan_mm);
             prior_state.predict(backend, work, space, &targets, prior_tuning, hooks.cancel);
         }
-        let reneg = solve_global_with_prior(
+        let reneg = solve_global_with_resource_history(
             work,
             stage_brief,
             &reneg_profile,
             space,
             aux,
             guidance,
-            extra_portal_history,
-            extra_via_history,
+            extra_resource_history,
             active_strategy,
             None,
             None,
@@ -4923,6 +4936,105 @@ fn copper_finding_keys(project: &Project) -> BTreeMap<String, String> {
         ) {
             let key = format!("{}:{}", f.code.as_str(), f.message);
             out.insert(key, format!("{}: {}", f.code.as_str(), f.message));
+        }
+    }
+    out
+}
+
+/// One detected degree-2 orthogonal (`90°`) trace join on a board.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RightAngleBend {
+    pub net: Id,
+    pub layer: CopperLayer,
+    /// Vertex position in mm (from the track endpoint geometry).
+    pub vertex: Point,
+    /// Dot product `u · v` of the two outgoing unit vectors at this vertex
+    /// (0.0 for an exact 90° join).
+    pub dot: f64,
+}
+
+/// Cosine tolerance for classifying a degree-2 join as an orthogonal `90°`
+/// bend: `|u · v| <= sin(5°) ≈ 0.0872`, i.e., interior angle in `[85°, 95°]`.
+///
+/// - Collinear continuation (`180°`): `u · v ≈ -1.0`
+/// - Octilinear `45°` miter (`135°` interior): `u · v ≈ -0.7071`
+/// - Orthogonal `90°` bend: `|u · v| <= 0.0872`
+/// - Acute acid-trap angle (`< 85°`): `u · v > 0.0872` (counted separately)
+pub const RIGHT_ANGLE_DOT_TOL: f64 = 0.0872;
+
+/// Enumerate every degree-2 orthogonal (`90°`) trace bend on `project` in
+/// deterministic `(net, layer, x_um, y_um)` order.
+///
+/// Standardized metric shared across Track 0 pre-gate, Track 1 bundle gloss,
+/// and benchmark scoring:
+/// - Groups non-degenerate track segments (`length >= 1e-6 mm`) by
+///   `(net, layer, vertex_um)` using `1 µm` (`1_000 nm`) endpoint snapping.
+/// - Inspects **degree-2** vertices only; T-junctions and cross-junctions
+///   (degree `>= 3`) are excluded because orthogonal branch joins are valid.
+/// - Reports a join whenever `|u · v| <= RIGHT_ANGLE_DOT_TOL` (`[85°, 95°]`).
+pub fn find_right_angle_bends(project: &Project) -> Vec<RightAngleBend> {
+    find_right_angle_bends_filtered(project, None)
+}
+
+/// Exact count of degree-2 orthogonal (`90°`) bends across all tracks on `project`.
+pub fn count_right_angle_bends(project: &Project) -> usize {
+    find_right_angle_bends(project).len()
+}
+
+/// Exact count of degree-2 orthogonal (`90°`) bends on a single `net`.
+pub fn count_right_angle_bends_on_net(project: &Project, net: Id) -> usize {
+    find_right_angle_bends_filtered(project, Some(net)).len()
+}
+
+fn find_right_angle_bends_filtered(project: &Project, only_net: Option<Id>) -> Vec<RightAngleBend> {
+    type Key = (Id, CopperLayer, i64, i64);
+    let snap = |pt: Point| -> (i64, i64) {
+        (
+            (pt[0] * 1000.0).round() as i64,
+            (pt[1] * 1000.0).round() as i64,
+        )
+    };
+    let mut vertex_dirs: BTreeMap<Key, (Point, Vec<[f64; 2]>)> = BTreeMap::new();
+    for t in &project.tracks {
+        if only_net.is_some_and(|n| t.net != n) {
+            continue;
+        }
+        let s = t.start_mm();
+        let e = t.end_mm();
+        let dx = e[0] - s[0];
+        let dy = e[1] - s[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if !len.is_finite() || len < 1e-6 {
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let (sx, sy) = snap(s);
+        let (ex, ey) = snap(e);
+        vertex_dirs
+            .entry((t.net, t.layer, sx, sy))
+            .or_insert_with(|| (s, Vec::new()))
+            .1
+            .push([ux, uy]);
+        vertex_dirs
+            .entry((t.net, t.layer, ex, ey))
+            .or_insert_with(|| (e, Vec::new()))
+            .1
+            .push([-ux, -uy]);
+    }
+
+    let mut out = Vec::new();
+    for ((net, layer, _, _), (vertex, dirs)) in vertex_dirs {
+        if dirs.len() == 2 {
+            let dot = dirs[0][0] * dirs[1][0] + dirs[0][1] * dirs[1][1];
+            if dot.abs() <= RIGHT_ANGLE_DOT_TOL {
+                out.push(RightAngleBend {
+                    net,
+                    layer,
+                    vertex,
+                    dot,
+                });
+            }
         }
     }
     out
@@ -6460,6 +6572,105 @@ mod tests {
             vec![end_net],
             "endpoint-seal fallback must target only endpoint-sealing non-plane neighbors"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn right_angle_bend_counter_reports_only_degree_two_orthogonal_joins() {
+        let mut p = Project::default();
+        let mut add = |id: u64, net: Id, a: Point, b: Point| {
+            p.tracks.push(crate::model::Track {
+                id,
+                net,
+                layer: CopperLayer::Top,
+                start: pt_nm(a),
+                end: pt_nm(b),
+                width_nm: nm_mm(0.2),
+                arc: None,
+                teardrop: Default::default(),
+                locked: false,
+            });
+        };
+        // Net 1: L-shaped 90° bend -> counts as 1.
+        add(1, 1, [0.0, 0.0], [5.0, 0.0]);
+        add(2, 1, [5.0, 0.0], [5.0, 5.0]);
+        // Net 2: 45° chamfered corner -> counts as 0.
+        add(3, 2, [10.0, 0.0], [14.0, 0.0]);
+        add(4, 2, [14.0, 0.0], [15.0, 1.0]);
+        add(5, 2, [15.0, 1.0], [15.0, 5.0]);
+        // Net 3: T-junction (degree 3 orthogonal) -> counts as 0.
+        add(6, 3, [20.0, 0.0], [25.0, 0.0]);
+        add(7, 3, [25.0, 0.0], [30.0, 0.0]);
+        add(8, 3, [25.0, 0.0], [25.0, 5.0]);
+        // Net 4: Collinear straight join -> counts as 0.
+        add(9, 4, [0.0, 10.0], [5.0, 10.0]);
+        add(10, 4, [5.0, 10.0], [10.0, 10.0]);
+
+        assert_eq!(count_right_angle_bends(&p), 1);
+        assert_eq!(count_right_angle_bends_on_net(&p, 1), 1);
+        assert_eq!(count_right_angle_bends_on_net(&p, 2), 0);
+        assert_eq!(count_right_angle_bends_on_net(&p, 3), 0);
+        assert_eq!(count_right_angle_bends_on_net(&p, 4), 0);
+        let bends = find_right_angle_bends(&p);
+        assert_eq!(bends.len(), 1);
+        assert_eq!(bends[0].net, 1);
+        assert!(bends[0].dot.abs() < 1e-9);
+    }
+
+    #[test]
+    fn d1_neural_strategy_is_frozen_off_by_default_and_opt_in_via_profile()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use super::super::strategy::{CostSchedulePolicy, L6_NUM_FEATURES};
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.tracks.clear();
+        p.vias.clear();
+
+        let strat = RoutingStrategy {
+            l6: Some(CostSchedulePolicy {
+                version: 1,
+                input_dim: L6_NUM_FEATURES,
+                hidden_dim: 2,
+                w1: vec![vec![0.5; L6_NUM_FEATURES]; 2],
+                b1: vec![0.1; 2],
+                w2: vec![vec![0.3; 2]; 4],
+                b2: vec![0.2; 4],
+            }),
+            ..RoutingStrategy::default()
+        };
+        assert!(strat.has_routing_models());
+
+        let brief = AutorouteBrief::default();
+        let default_profile = RoutingProfile::default();
+        assert!(!default_profile.experimental_neural_prior);
+
+        // With default profile, passing a populated RoutingStrategy MUST stay
+        // bit-identical to pure classical routing (D1).
+        let classical = plan_autoroute(&p, &brief, &default_profile)?;
+        let with_strat_default = plan_autoroute_with_strategy_and_hooks(
+            &p,
+            &brief,
+            &default_profile,
+            Some(&strat),
+            &AutorouteHooks::default(),
+        )?;
+        assert_eq!(with_strat_default.edits.add, classical.edits.add);
+        assert_eq!(with_strat_default.edits.vias, classical.edits.vias);
+        assert_eq!(with_strat_default.report, classical.report);
+
+        // Opting in via `experimental_neural_prior: true` succeeds cleanly.
+        let opt_in = RoutingProfile {
+            experimental_neural_prior: true,
+            ..default_profile
+        };
+        let with_strat_opt_in = plan_autoroute_with_strategy_and_hooks(
+            &p,
+            &brief,
+            &opt_in,
+            Some(&strat),
+            &AutorouteHooks::default(),
+        )?;
+        assert_eq!(with_strat_opt_in.report.open_connections, 0);
         Ok(())
     }
 }

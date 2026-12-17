@@ -1523,7 +1523,12 @@ fn diagnose_cuts(
     }
 
     // Collect non-wall frontier portals separating visited from unvisited free space.
+    // Keepout-wall boundaries are recorded separately and emitted ONLY when no
+    // traversable free-space narrow cut exists (e.g. a full-board keepout wall
+    // completely partitioning the board). Foreign solid pad interiors and
+    // non-keepout same-obstacle chords are NEVER emitted.
     let mut candidates: Vec<(f64, u32, CutReport)> = Vec::new();
+    let mut keepout_wall_candidates: Vec<(f64, u32, CutReport)> = Vec::new();
     let mut seen_portals: BTreeSet<(usize, u32)> = BTreeSet::new();
     for &(li, rid) in &visited {
         let Some(ls) = space.layers.get(li) else {
@@ -1554,7 +1559,49 @@ fn diagnose_cuts(
             if p.is_constraint && oa.is_board_edge && ob.is_board_edge {
                 continue;
             }
+
+            let other_traversable = region_traversable(ls, other, params);
+            if !other_traversable {
+                // Only record keepout-wall boundaries as fallback blockers;
+                // never emit foreign solid pad interiors as phantom cuts.
+                let other_in_keepout = ls.regions.get(other as usize).is_some_and(|r| r.in_keepout);
+                if other_in_keepout && (oa.is_keepout || ob.is_keepout) {
+                    let needed =
+                        portal_needed_width_for_endpoints(oa, ob, p, rules, start, end, params);
+                    let mid = p.midpoint();
+                    let dist_to_line = crate::geometry::segment_distance(mid, start, end);
+                    keepout_wall_candidates.push((
+                        dist_to_line,
+                        pid,
+                        CutReport {
+                            layer: ls.layer,
+                            portal: ls.portal_name(p),
+                            clear_width_mm: 0.0,
+                            needed_mm: (needed * 10_000.0).round() / 10_000.0,
+                            side_a: CutObstacle {
+                                label: oa.label.clone(),
+                                object: oa.object,
+                                net: oa.net,
+                            },
+                            side_b: CutObstacle {
+                                label: ob.label.clone(),
+                                object: ob.object,
+                                net: ob.net,
+                            },
+                        },
+                    ));
+                }
+                continue;
+            }
+            // Never emit degenerate `0.00 mm` same-obstacle chords
+            // (`U1 pad N | U1 pad N`).
+            if ls.is_same_obstacle_chord(p) {
+                continue;
+            }
             let needed = portal_needed_width_for_endpoints(oa, ob, p, rules, start, end, params);
+            if p.clear_width_mm + 1e-6 >= needed && !p.is_constraint {
+                continue;
+            }
             let mid = p.midpoint();
             let dist_to_line = crate::geometry::segment_distance(mid, start, end);
             let report = CutReport {
@@ -1575,6 +1622,9 @@ fn diagnose_cuts(
             };
             candidates.push((dist_to_line, pid, report));
         }
+    }
+    if candidates.is_empty() {
+        candidates = keepout_wall_candidates;
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     candidates.into_iter().take(6).map(|(_, _, c)| c).collect()
@@ -1801,5 +1851,101 @@ mod tests {
             ),
             (1.0, 0.0)
         );
+    }
+
+    #[test]
+    fn diagnose_cuts_filters_same_obstacle_chords_and_foreign_pad_interiors()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::demo()?;
+        let mut p = engine.project().clone();
+        p.tracks.clear();
+        p.vias.clear();
+        p.fills.clear();
+
+        // Add a horizontal barrier of foreign tracks across the entire board so
+        // routing from bottom-left to top-right is blocked on Top (with max_vias = 0),
+        // while the reachable half still borders polygonal SMD pads of the demo parts.
+        let size = p.board_size_mm();
+        p.tracks.push(crate::model::Track {
+            id: 88_001,
+            net: 1,
+            layer: CopperLayer::Top,
+            start: crate::units::PointNm::from_mm_f64_rounded([0.5, size[1] * 0.5])?,
+            end: crate::units::PointNm::from_mm_f64_rounded([size[0] - 0.5, size[1] * 0.5])?,
+            width_nm: crate::units::Nm::from_mm_f64_rounded(0.4)?,
+            arc: None,
+            teardrop: Default::default(),
+            locked: false,
+        });
+
+        let space = RouteSpace::of(&p);
+        let aux = SpaceGraphAux::of(&space);
+        let rules = BoardRules::of(&p);
+        let params = TopoParams {
+            net: 999,
+            pair_nets: None,
+            width: 0.25,
+            neck_width: None,
+            neck_radius_mm: 0.0,
+            via_diameter: 0.6,
+            allowed_layers: vec![CopperLayer::Top],
+            prefer_layers: Vec::new(),
+            plane_layers: BTreeSet::new(),
+            max_vias: 0,
+            via_cost: 4.5,
+            plane_layer_factor: 3.5,
+            non_preferred_factor: 1.6,
+            corridor_portals: BTreeSet::new(),
+            corridor_discount: 0.7,
+            banned_portals: BTreeSet::new(),
+            banned_vias: BTreeSet::new(),
+            max_expansions: 4000,
+            allow_non_through_vias: false,
+            needs_unbroken_reference: false,
+            plane_split_penalty: 0.0,
+            signal_class: SignalClass::SlowDigital,
+            relax_reference_hard_ban: false,
+        };
+        let outcome = find_path(
+            &space,
+            &aux,
+            &rules,
+            [2.0, 2.0],
+            &[CopperLayer::Top],
+            None,
+            [size[0] - 2.0, size[1] - 2.0],
+            &[CopperLayer::Top],
+            None,
+            &params,
+            &PortalPricing::default(),
+        );
+        match outcome {
+            TopoOutcome::Blocked { cuts } => {
+                for cut in &cuts {
+                    let is_self_chord =
+                        cut.side_a.object.is_some() && cut.side_a.object == cut.side_b.object;
+                    assert!(
+                        !is_self_chord,
+                        "diagnose_cuts must never emit same-obstacle self-chord: {cut:?}"
+                    );
+                    let same_non_edge_label = cut.side_a.label == cut.side_b.label
+                        && !cut.side_a.label.eq_ignore_ascii_case("board edge");
+                    assert!(
+                        !same_non_edge_label,
+                        "diagnose_cuts must never emit degenerate self-portal: {cut:?}"
+                    );
+                    assert!(
+                        cut.clear_width_mm < cut.needed_mm + 1e-4,
+                        "diagnose_cuts must never emit phantom cut where clear_width >= needed: {cut:?}"
+                    );
+                }
+            }
+            TopoOutcome::Found(_) => {
+                return Err(
+                    "expected route across full-width barrier with max_vias=0 to be blocked".into(),
+                );
+            }
+        }
+        Ok(())
     }
 }

@@ -83,6 +83,13 @@ pub struct RoutingProfile {
     /// Maximum obstacle clusters walked around per walkaround attempt.
     #[serde(default = "default_walk_max_blocks")]
     pub walk_max_blocks: usize,
+    /// Opt-in gate for experimental neural routing priors (`CondUNet` /
+    /// `route-infer` and `L3a..L6` learned strategy models).
+    ///
+    /// Decision D1: `false` by default in all deterministic autoroute profiles
+    /// so the default critical path runs pure deterministic exact math.
+    #[serde(default)]
+    pub experimental_neural_prior: bool,
 }
 
 impl Default for RoutingProfile {
@@ -119,6 +126,7 @@ impl Default for RoutingProfile {
             shove_max_shoves: default_shove_max_shoves(),
             shove_max_probes: default_shove_max_probes(),
             walk_max_blocks: default_walk_max_blocks(),
+            experimental_neural_prior: false,
         }
     }
 }

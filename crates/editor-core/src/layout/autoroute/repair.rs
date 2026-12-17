@@ -99,6 +99,25 @@ pub struct BottleneckPortalCore {
     pub side_b: CutObstacle,
 }
 
+/// Scope of the search/proof behind an [`UnsatCore`].
+///
+/// Distinguishes a bounded candidate-set / finite-expansion failure (where
+/// alternative routes outside the sampled corridors or window may still exist)
+/// from an exhaustive proof over the extracted local window's corridor space.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProofScope {
+    /// Only a bounded candidate subset (e.g., capped corridor generation,
+    /// finite A* expansion budget, or partial unlocked window) was explored.
+    /// `verified_minimal` MUST be `false` under this scope.
+    #[default]
+    BoundedCandidateSubset,
+    /// The exact CP solver exhaustively searched every corridor assignment in
+    /// the extracted window and proof-checked single-net deletion minimality
+    /// without hitting the node budget.
+    ExhaustiveWindow,
+}
+
 /// Minimal checked UNSAT conflict core emitted by Stage B when a bounded local
 /// window is provably over-constrained.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -108,6 +127,8 @@ pub struct UnsatCore {
     pub bottleneck_portals: Vec<BottleneckPortalCore>,
     pub total_missing_mm: f64,
     pub verified_minimal: bool,
+    #[serde(default)]
+    pub proof_scope: ProofScope,
     pub nodes_explored: usize,
     pub summary: String,
 }
@@ -1342,6 +1363,7 @@ pub fn extract_minimal_unsat_core(
     let check_budget = 2048usize;
 
     // Deletion pass (deterministic descending index order so seed net stays first).
+    let mut any_budget_exhausted = false;
     for candidate_drop in (0..window.nets.len()).rev() {
         if core_indices.len() <= 1 {
             break;
@@ -1356,14 +1378,18 @@ pub fn extract_minimal_unsat_core(
                 total_nodes += nodes_explored;
                 core_indices = subset;
             }
-            CpResult::Sat { nodes_explored, .. } | CpResult::BudgetExhausted { nodes_explored } => {
+            CpResult::Sat { nodes_explored, .. } => {
                 total_nodes += nodes_explored;
+            }
+            CpResult::BudgetExhausted { nodes_explored } => {
+                total_nodes += nodes_explored;
+                any_budget_exhausted = true;
             }
         }
     }
 
     // Proof check minimality: core itself MUST be UNSAT, and every single-element
-    // deletion (when len > 1) MUST be SAT.
+    // deletion (when len > 1) MUST be SAT without exhausting the search budget.
     let core_is_unsat = matches!(
         ExactCpSolver::solve(
             space,
@@ -1375,7 +1401,7 @@ pub fn extract_minimal_unsat_core(
         ),
         CpResult::Unsat { .. }
     );
-    let mut verified_minimal = core_is_unsat;
+    let mut verified_minimal = core_is_unsat && !any_budget_exhausted;
     if verified_minimal && core_indices.len() > 1 {
         for &drop_i in &core_indices {
             let sub: Vec<usize> = core_indices
@@ -1383,15 +1409,26 @@ pub fn extract_minimal_unsat_core(
                 .copied()
                 .filter(|&i| i != drop_i)
                 .collect();
-            if !matches!(
-                ExactCpSolver::solve(space, rules, window, sub, nogoods, check_budget),
-                CpResult::Sat { .. }
-            ) {
-                verified_minimal = false;
-                break;
+            match ExactCpSolver::solve(space, rules, window, sub, nogoods, check_budget) {
+                CpResult::Sat { .. } => {}
+                CpResult::BudgetExhausted { .. } => {
+                    any_budget_exhausted = true;
+                    verified_minimal = false;
+                    break;
+                }
+                CpResult::Unsat { .. } => {
+                    verified_minimal = false;
+                    break;
+                }
             }
         }
     }
+    let proof_scope = if verified_minimal && !any_budget_exhausted {
+        ProofScope::ExhaustiveWindow
+    } else {
+        verified_minimal = false;
+        ProofScope::BoundedCandidateSubset
+    };
 
     // Compute the exact bottleneck portals over `core_indices`!
     // A portal `p` is a bottleneck of the core if the core nets sharing `p` across
@@ -1489,6 +1526,7 @@ pub fn extract_minimal_unsat_core(
         bottleneck_portals: bottlenecks,
         total_missing_mm: round4(total_missing_mm),
         verified_minimal,
+        proof_scope,
         nodes_explored: total_nodes,
         summary,
     }
@@ -1527,7 +1565,7 @@ fn build_single_net_cut_core(
     let missing_mm = bottlenecks.first().map_or(wn.width_mm, |b| b.missing_mm);
     let summary = if let Some(b) = bottlenecks.first() {
         format!(
-            "Minimal UNSAT core on [{}] at portal {} ({}): needs {:.2} mm, has {:.2} mm (missing {:.2} mm)",
+            "Bounded-window UNSAT on [{}] at portal {} ({}): needs {:.2} mm, has {:.2} mm (missing {:.2} mm)",
             wn.name,
             b.portal,
             b.layer.name(),
@@ -1537,17 +1575,20 @@ fn build_single_net_cut_core(
         )
     } else {
         format!(
-            "Minimal UNSAT core on [{}]: completely disconnected by hard obstacles/keepouts (missing {:.2} mm)",
+            "Bounded-window UNSAT on [{}]: no feasible corridor found within local window (missing {:.2} mm)",
             project.net_name(wn.net),
             missing_mm
         )
     };
+    // Because corridor generation only explores a bounded candidate subset and
+    // finite local window, NEVER falsely assert `verified_minimal: true` here.
     UnsatCore {
         conflicting_nets: vec![wn.net],
         conflicting_net_names: vec![wn.name.clone()],
         bottleneck_portals: bottlenecks,
         total_missing_mm: round4(missing_mm),
-        verified_minimal: true,
+        verified_minimal: false,
+        proof_scope: ProofScope::BoundedCandidateSubset,
         nodes_explored: 1,
         summary,
     }
@@ -2284,6 +2325,11 @@ mod tests {
                     core.verified_minimal,
                     "UNSAT core must be proof-verified minimal: {core:?}"
                 );
+                assert_eq!(
+                    core.proof_scope,
+                    ProofScope::ExhaustiveWindow,
+                    "exhaustive window CP core must carry ExhaustiveWindow scope: {core:?}"
+                );
                 assert!(
                     core.conflicting_nets.len() >= 2,
                     "expected >= 2 conflicting nets in minimal core (since 1 net fits in 0.95 mm): {core:?}"
@@ -2317,5 +2363,50 @@ mod tests {
         assert!(!work.take(2));
         assert!(work.exhausted());
         assert!(!work.take(1));
+    }
+
+    #[test]
+    fn single_net_empty_corridor_core_never_claims_verified_minimal() -> Fallible {
+        // Slot of 0.20 mm is too narrow even for 1 net -> `window.corridors` is
+        // empty and `build_single_net_cut_core` is invoked. Because only a
+        // bounded candidate subset was explored, `proof_scope` MUST be
+        // `BoundedCandidateSubset` and `verified_minimal` MUST be `false`.
+        let mut project = build_bottleneck_board(0.20, 1, false)?;
+        let space = RouteSpace::of(&project);
+        let graph = CopperGraph::of(&project);
+        let (pa, pb) = graph
+            .airwires()
+            .into_iter()
+            .find(|(a, _)| a.net == 951)
+            .ok_or("no airwire")?;
+
+        let outcome = solve_local_window(
+            &mut project,
+            &space,
+            951,
+            &pa,
+            &pb,
+            &[],
+            &AutorouteBrief::default(),
+            &RoutingProfile::default(),
+            &BTreeSet::new(),
+        );
+        match outcome {
+            WindowRepairOutcome::Unsat(core) => {
+                assert_eq!(
+                    core.proof_scope,
+                    ProofScope::BoundedCandidateSubset,
+                    "bounded single-net corridor failure must have BoundedCandidateSubset scope: {core:?}"
+                );
+                assert!(
+                    !core.verified_minimal,
+                    "bounded single-net corridor failure must NEVER set verified_minimal=true: {core:?}"
+                );
+            }
+            other => {
+                return Err(format!("expected BoundedCandidateSubset Unsat, got {other:?}").into());
+            }
+        }
+        Ok(())
     }
 }

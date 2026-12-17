@@ -500,12 +500,69 @@ pub(crate) fn apply_stage_fanout(
     apply_fanout_inner(work, &req, Some(&open_nets), &baseline_drc)
 }
 
+/// Compute `(active_terminals_by_net, plane_nets)` for fanout obligation checks.
+///
+/// A terminal counts as active only when its owning instance does NOT mark it
+/// in `no_connect`. A net is in `plane_nets` when it owns at least one
+/// board-scale copper plane fill to stitch to.
+fn fanout_net_obligations(project: &Project) -> (BTreeMap<Id, usize>, BTreeSet<Id>) {
+    let mut active_terminals_by_net: BTreeMap<Id, usize> = BTreeMap::new();
+    let mut plane_nets: BTreeSet<Id> = BTreeSet::new();
+    for net in &project.nets {
+        let active_count = net
+            .terminals
+            .iter()
+            .filter(|ep| {
+                !project
+                    .instance(ep.instance)
+                    .is_some_and(|inst| inst.no_connect.contains(&ep.terminal))
+            })
+            .count();
+        active_terminals_by_net.insert(net.id, active_count);
+        if !own_plane_layers(project, net.id).is_empty() {
+            plane_nets.insert(net.id);
+        }
+    }
+    (active_terminals_by_net, plane_nets)
+}
+
+/// Whether `pad` has an actual electrical routing obligation and may receive
+/// fanout copper.
+///
+/// Explicitly returns `false` for:
+/// - unassigned pads (`net == 0`),
+/// - pins marked `no_connect` on their owning component instance, and
+/// - single-pin / unroutable nets with fewer than 2 active (non-`no_connect`)
+///   electrical terminals and no own-plane copper pour to stitch to.
+pub(crate) fn pad_has_fanout_obligation(
+    project: &Project,
+    pad: &WorldPad,
+    active_terminals_by_net: &BTreeMap<Id, usize>,
+    plane_nets: &BTreeSet<Id>,
+) -> bool {
+    if pad.net == 0 {
+        return false;
+    }
+    if project
+        .instance(pad.instance)
+        .is_some_and(|inst| inst.no_connect.contains(&pad.terminal.terminal))
+    {
+        return false;
+    }
+    active_terminals_by_net.get(&pad.net).copied().unwrap_or(0) >= 2
+        || plane_nets.contains(&pad.net)
+}
+
 /// Select target component instances when `request.instances` is empty.
 fn auto_select_instances(project: &Project, scope: Option<&BTreeSet<Id>>) -> Vec<Id> {
+    let (active_terminals_by_net, plane_nets) = fanout_net_obligations(project);
     let all_pads = layout::pads(project);
     let mut by_inst: BTreeMap<Id, Vec<WorldPad>> = BTreeMap::new();
     for p in all_pads {
-        if !p.through && scope.is_none_or(|s| s.contains(&p.net)) {
+        if !p.through
+            && scope.is_none_or(|s| s.contains(&p.net))
+            && pad_has_fanout_obligation(project, &p, &active_terminals_by_net, &plane_nets)
+        {
             by_inst.entry(p.instance).or_default().push(p);
         }
     }
@@ -535,9 +592,14 @@ fn escapable(pads: &[WorldPad]) -> bool {
 /// least 8 SMD pads), so a caller can refuse a part with none before it
 /// asks for a plan.
 pub fn fanout_eligible(project: &Project, instance: Id) -> bool {
+    let (active_terminals_by_net, plane_nets) = fanout_net_obligations(project);
     let pads: Vec<WorldPad> = layout::pads(project)
         .into_iter()
-        .filter(|p| p.instance == instance && !p.through)
+        .filter(|p| {
+            p.instance == instance
+                && !p.through
+                && pad_has_fanout_obligation(project, p, &active_terminals_by_net, &plane_nets)
+        })
         .collect();
     escapable(&pads)
 }
@@ -561,6 +623,7 @@ fn apply_fanout_inner(
         return report;
     }
 
+    let (active_terminals_by_net, plane_nets) = fanout_net_obligations(work);
     let margin = request.escape_margin_mm.unwrap_or(1.2);
     let space = RouteSpace::of(work);
 
@@ -569,7 +632,10 @@ fn apply_fanout_inner(
         let mut inst_pads: Vec<WorldPad> = all_pads
             .into_iter()
             .filter(|p| {
-                p.instance == inst_id && !p.through && scope.is_none_or(|s| s.contains(&p.net))
+                p.instance == inst_id
+                    && !p.through
+                    && scope.is_none_or(|s| s.contains(&p.net))
+                    && pad_has_fanout_obligation(work, p, &active_terminals_by_net, &plane_nets)
             })
             .collect();
         if inst_pads.is_empty() {
@@ -2163,10 +2229,16 @@ mod tests {
                 nets.push(Net {
                     id: 2000 + u64::from(idx),
                     name: format!("BGA_{r}_{c}"),
-                    terminals: vec![Endpoint {
-                        instance: 601,
-                        terminal: TerminalId(idx),
-                    }],
+                    terminals: vec![
+                        Endpoint {
+                            instance: 601,
+                            terminal: TerminalId(idx),
+                        },
+                        Endpoint {
+                            instance: 602,
+                            terminal: TerminalId(idx),
+                        },
+                    ],
                 });
                 idx += 1;
             }
@@ -2215,10 +2287,13 @@ mod tests {
         {
             b.definition.mappings = mappings;
         }
-        let mut bga = base_inst;
+        let mut bga = base_inst.clone();
         bga.id = 601;
         bga.designator = "U_BGA".into();
-        *project.instances = vec![bga];
+        let mut sink = base_inst;
+        sink.id = 602;
+        sink.designator = "J_BGA_SINK".into();
+        *project.instances = vec![bga, sink];
         *project.placements = vec![Placement {
             instance: 601,
             position: crate::units::PointNm::from_mm_f64_rounded([30.0, 30.0])?,
@@ -2252,7 +2327,7 @@ mod tests {
             .ok_or("no footprint")?;
 
         let per_side = 12usize;
-        let half_body = 3.2_f64;
+        let half_body = (0.5 * per_side as f64 * pitch + 0.8).max(3.2_f64);
         let mut pads = Vec::new();
         let mut mappings = Vec::new();
         let mut nets = Vec::new();
@@ -2284,10 +2359,16 @@ mod tests {
                 nets.push(Net {
                     id: 3000 + u64::from(idx),
                     name: format!("QFN_{idx}"),
-                    terminals: vec![Endpoint {
-                        instance: 701,
-                        terminal: TerminalId(idx),
-                    }],
+                    terminals: vec![
+                        Endpoint {
+                            instance: 701,
+                            terminal: TerminalId(idx),
+                        },
+                        Endpoint {
+                            instance: 702,
+                            terminal: TerminalId(idx),
+                        },
+                    ],
                 });
                 idx += 1;
             }
@@ -2336,10 +2417,13 @@ mod tests {
         {
             b.definition.mappings = mappings;
         }
-        let mut qfn = base_inst;
+        let mut qfn = base_inst.clone();
         qfn.id = 701;
         qfn.designator = "U_QFN48".into();
-        *project.instances = vec![qfn];
+        let mut sink = base_inst;
+        sink.id = 702;
+        sink.designator = "J_QFN_SINK".into();
+        *project.instances = vec![qfn, sink];
         *project.placements = vec![Placement {
             instance: 701,
             position: crate::units::PointNm::from_mm_f64_rounded([25.0, 25.0])?,
@@ -2618,6 +2702,111 @@ mod tests {
             plan.report.findings_new
         );
         assert!(plan.edits.vias.iter().any(|v| !v.span.is_through()));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_fanout_skips_no_connect_and_single_pin_nets() -> Fallible {
+        let mut project = build_qfn48_project(0.65)?;
+
+        // Pin 7 (`N93`-style explicit no_connect on a 1-pin net).
+        let nc_single_net = 3007u64;
+        if let Some(net) = project.nets.iter_mut().find(|n| n.id == nc_single_net) {
+            net.terminals.retain(|ep| ep.instance == 701);
+        }
+        // Pin 8 (explicit no_connect even though its net has a second terminal).
+        let nc_shared_net = 3008u64;
+        if let Some(inst) = project.instances.iter_mut().find(|i| i.id == 701) {
+            inst.no_connect.insert(TerminalId(7));
+            inst.no_connect.insert(TerminalId(8));
+        }
+
+        // Pin 9 (single-pin net without no_connect and without any own-plane pour).
+        let single_pin_net = 3009u64;
+        if let Some(net) = project.nets.iter_mut().find(|n| n.id == single_pin_net) {
+            net.terminals.retain(|ep| ep.instance == 701);
+        }
+
+        // Pin 1 (single-pin net WITH an own board-wide plane pour on L2 -> still eligible to stitch!).
+        let plane_pin_net = 3001u64;
+        if let Some(net) = project.nets.iter_mut().find(|n| n.id == plane_pin_net) {
+            net.terminals.retain(|ep| ep.instance == 701);
+        }
+        let fill_id = project.allocate()?;
+        let pt_nm = |xy: [f64; 2]| -> Fallible<crate::units::PointNm> {
+            Ok(crate::units::PointNm::from_mm_f64_rounded(xy)?)
+        };
+        project.fills.push(crate::model::fill::Fill {
+            id: fill_id,
+            name: "L2_PLANE".into(),
+            layer: CopperLayer::Inner(1),
+            net: Some(plane_pin_net),
+            region: crate::model::fill::FillRegion::Board,
+            outline: crate::library::Outline {
+                start: pt_nm([0.5, 0.5])?,
+                segments: vec![
+                    crate::library::Segment::Line {
+                        to: pt_nm([49.5, 0.5])?,
+                    },
+                    crate::library::Segment::Line {
+                        to: pt_nm([49.5, 49.5])?,
+                    },
+                    crate::library::Segment::Line {
+                        to: pt_nm([0.5, 49.5])?,
+                    },
+                    crate::library::Segment::Line {
+                        to: pt_nm([0.5, 0.5])?,
+                    },
+                ],
+            },
+            priority: 1,
+            settings: Default::default(),
+            locked: false,
+            computed: None,
+        });
+
+        let req = FanoutRequest {
+            instances: vec![701],
+            escape_margin_mm: Some(1.6),
+            ..Default::default()
+        };
+        let plan = plan_fanout(&project, &req)?;
+
+        // 48 total pads minus 3 ineligible (pins 7, 8, 9) = 45 routable pads.
+        assert_eq!(plan.report.pads_total, 45);
+        for skipped_net in [nc_single_net, nc_shared_net, single_pin_net] {
+            let tracks_on_net = plan
+                .edits
+                .add
+                .iter()
+                .filter(|t| t.net == skipped_net)
+                .count();
+            let vias_on_net = plan
+                .edits
+                .vias
+                .iter()
+                .filter(|v| v.net == skipped_net)
+                .count();
+            assert_eq!(
+                tracks_on_net, 0,
+                "ineligible/no_connect net {skipped_net} must receive 0 fanout tracks"
+            );
+            assert_eq!(
+                vias_on_net, 0,
+                "ineligible/no_connect net {skipped_net} must receive 0 fanout vias"
+            );
+            assert!(
+                !plan.report.pads.iter().any(|r| r.net == skipped_net),
+                "ineligible/no_connect net {skipped_net} must not appear in fanout pad results"
+            );
+        }
+        // Single-pin net WITH own-plane pour IS still eligible and included in fanout.
+        let plane_pad = plan.report.pads.iter().find(|r| r.net == plane_pin_net);
+        assert!(
+            plane_pad.is_some_and(|r| r.escaped),
+            "single-pin net with an own-plane pour should still escape, got: {plane_pad:?}"
+        );
+        assert!(plan.report.findings_new.is_empty());
         Ok(())
     }
 }

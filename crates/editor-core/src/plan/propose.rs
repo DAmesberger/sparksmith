@@ -1823,10 +1823,9 @@ pub fn apply_pin_swap(project: &mut Project, request: &PinSwapRequest) -> Result
             nets: affected_nets.into_iter().collect(),
             ..Default::default()
         };
-        if let Ok(un_rep) = unroute::apply(&mut candidate, &req) {
-            tracks_unrouted = un_rep.tracks_removed;
-            vias_unrouted = un_rep.vias_removed;
-        }
+        let un_rep = unroute::apply(&mut candidate, &req)?;
+        tracks_unrouted = un_rep.tracks_removed;
+        vias_unrouted = un_rep.vias_removed;
     }
 
     let (crossings_after, hpwl_after_mm) =

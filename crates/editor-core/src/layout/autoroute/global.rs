@@ -7,8 +7,8 @@
 //! `ViaSitePricing` (present + history), reference-plane split awareness, and
 //! priority-search net-order retry on stall.
 use super::connect::{
-    fine_pitch_pad_width_cap, net_constraints, open_pair_instance_edges, own_plane_layers,
-    plane_layers_for, resolve_corridor_portals,
+    differential_endpoints, fine_pitch_pad_width_cap, net_constraints, open_pair_channel_edges,
+    own_plane_layers, plane_layers_for, resolve_corridor_portals,
 };
 use super::floorplan::{FloorplanGuidance, RoutingTier, classify_routing_tiers, merge_net_prefs};
 use super::prior::{
@@ -33,7 +33,7 @@ use crate::ids::Id;
 use crate::layout::connectivity::CopperGraph;
 use crate::layout::limits::BoardRules;
 use crate::layout::return_path::{ReferencePlaneIndex, net_reference_requirement};
-use crate::layout::route_space::RouteSpace;
+use crate::layout::route_space::{ResourceKey, RouteSpace};
 use crate::layout::router::RouteMode;
 use crate::layout::signal_class::classify_all_nets;
 use crate::layout::{self, WorldPad, pair};
@@ -460,6 +460,54 @@ pub fn solve_global_with_prior(
     extra_portal_history: &BTreeMap<(CopperLayer, u32), f64>,
     extra_via_history: &BTreeMap<u32, f64>,
     strategy: Option<&RoutingStrategy>,
+    round_log: Option<&mut Vec<RoundTelemetry>>,
+    wavefront_backend: Option<&dyn WavefrontBackend>,
+    force_wavefront: bool,
+    cancel: Option<&AtomicBool>,
+    prior: Option<GlobalPrior<'_>>,
+) -> GlobalPlan {
+    let mut resource_history: BTreeMap<ResourceKey, f64> = BTreeMap::new();
+    for (&(layer, pid), &pen) in extra_portal_history {
+        if let Some(key) = space.portal_key(layer, pid) {
+            *resource_history.entry(key).or_default() += pen;
+        }
+    }
+    for (&vid, &pen) in extra_via_history {
+        if let Some(key) = space.via_site_key(vid) {
+            *resource_history.entry(key).or_default() += pen;
+        }
+    }
+    solve_global_with_resource_history(
+        project,
+        brief,
+        profile,
+        space,
+        aux,
+        guidance,
+        &resource_history,
+        strategy,
+        round_log,
+        wavefront_backend,
+        force_wavefront,
+        cancel,
+        prior,
+    )
+}
+
+/// Like [`solve_global_with_prior`], but accepts PathFinder congestion history
+/// keyed by stable physical [`ResourceKey`]s so learned failure penalties carry
+/// cleanly across [`RouteSpace`] rebuilds without aliasing construction-local
+/// portal or via-site indices.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_global_with_resource_history(
+    project: &Project,
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+    space: &RouteSpace,
+    aux: &SpaceGraphAux,
+    guidance: &FloorplanGuidance,
+    extra_resource_history: &BTreeMap<ResourceKey, f64>,
+    strategy: Option<&RoutingStrategy>,
     mut round_log: Option<&mut Vec<RoundTelemetry>>,
     wavefront_backend: Option<&dyn WavefrontBackend>,
     force_wavefront: bool,
@@ -483,9 +531,18 @@ pub fn solve_global_with_prior(
     let mut pair_nets_covered: BTreeSet<Id> = BTreeSet::new();
 
     // 1. Differential pairs (unified into the same PathFinder v2 loop with
-    //    `2*w + gap` envelope width and `PairVias` footprint).
+    //    `2*w + gap` envelope width and `PairVias` footprint). Supports both
+    //    same-instance endpoints and matched discrete-component endpoints
+    //    (e.g. separate `R_USB_DP` / `R_USB_DM` series resistors).
     for dp in &project.rules.diff_pairs {
         if !in_scope(dp.positive) && !in_scope(dp.negative) {
+            continue;
+        }
+        let endpoints = differential_endpoints(project, dp);
+        if endpoints.len() < 2 {
+            // No valid coupled channel endpoints exist for this pair; do not
+            // mark the nets covered so any asymmetric open pads are not
+            // silently black-holed.
             continue;
         }
         pair_nets_covered.insert(dp.positive);
@@ -493,13 +550,32 @@ pub fn solve_global_with_prior(
         let pref = brief
             .net_pref(project, dp.positive)
             .or_else(|| brief.net_pref(project, dp.negative));
-        let Ok((allowed_layers, via_budget)) = net_constraints(
-            project,
-            dp.positive,
-            pref.and_then(|p| p.max_vias)
-                .or(brief.max_vias)
-                .or(Some(profile.default_max_vias)),
-        ) else {
+        let max_vias_req = pref
+            .and_then(|p| p.max_vias)
+            .or(brief.max_vias)
+            .or(Some(profile.default_max_vias));
+        let Ok((pos_allowed, pos_via_budget)) = net_constraints(project, dp.positive, max_vias_req)
+        else {
+            continue;
+        };
+        let (allowed_layers, via_budget) = match net_constraints(project, dp.negative, max_vias_req)
+        {
+            Ok((neg_allowed, neg_via_budget)) => {
+                let intersected: Vec<CopperLayer> = pos_allowed
+                    .iter()
+                    .copied()
+                    .filter(|l| neg_allowed.contains(l))
+                    .collect();
+                let layers = if intersected.is_empty() {
+                    pos_allowed
+                } else {
+                    intersected
+                };
+                (layers, pos_via_budget.min(neg_via_budget))
+            }
+            Err(_) => (pos_allowed, pos_via_budget),
+        };
+        let Some(&first_allowed) = allowed_layers.first() else {
             continue;
         };
         let fp_hint = guidance.pair_hint([dp.positive, dp.negative]);
@@ -509,7 +585,7 @@ pub fn solve_global_with_prior(
         let priority = merged.priority;
         let via_cost = merged.via_cost;
         let corridor_portals = resolve_corridor_portals(space, &corridor_names);
-        let style = pair::style(project, dp.positive, allowed_layers[0]);
+        let style = pair::style(project, dp.positive, first_allowed);
         let envelope = 2.0 * style.width + style.gap;
         let class = layout::net_class(project, dp.positive);
         let (_, diam) = project.rules.via_size(class).value;
@@ -520,9 +596,11 @@ pub fn solve_global_with_prior(
             .copied()
             .unwrap_or(SignalClass::HighSpeedDiff);
 
-        for (start_pads, end_pads) in open_pair_instance_edges(project, dp) {
-            let start = midpoint(start_pads[0].position, start_pads[1].position);
-            let end = midpoint(end_pads[0].position, end_pads[1].position);
+        for (start_ep, end_ep) in open_pair_channel_edges(project, dp) {
+            let start_pads = start_ep.pads();
+            let end_pads = end_ep.pads();
+            let start = start_ep.center;
+            let end = end_ep.center;
             let start_layers: Vec<CopperLayer> = allowed_layers
                 .iter()
                 .copied()
@@ -774,29 +852,12 @@ pub fn solve_global_with_prior(
         .map(|(i, s)| (s.id, i))
         .collect();
 
-    // Seed initial portal & via history from any detailed realization feedback.
-    let mut base_portal_history: Vec<Vec<f64>> = space
-        .layers
-        .iter()
-        .map(|l| vec![0.0; l.portals.len()])
-        .collect();
-    for (li, ls) in space.layers.iter().enumerate() {
-        for (&(layer, pid), &pen) in extra_portal_history {
-            if layer == ls.layer
-                && let Some(slot) = base_portal_history
-                    .get_mut(li)
-                    .and_then(|v| v.get_mut(pid as usize))
-            {
-                *slot += pen;
-            }
-        }
-    }
-    let mut base_via_history: Vec<f64> = vec![0.0; space.via_sites.len()];
-    for (&vid, &pen) in extra_via_history {
-        if let Some(&vi) = via_id_to_idx.get(&vid) {
-            base_via_history[vi] += pen;
-        }
-    }
+    // Seed initial portal & via history from any detailed realization feedback,
+    // remapped from stable physical `ResourceKey`s onto this `RouteSpace`
+    // snapshot's local portal and via-site indices.
+    let mut base_portal_history: Vec<Vec<f64>> =
+        space.resolve_portal_history(extra_resource_history);
+    let base_via_history: Vec<f64> = space.resolve_via_history(extra_resource_history);
 
     // Large-board wavefront congestion pre-pass warm-starting `PortalPricing`
     // automatically when `tasks.len() >= LARGE_BOARD_NET_THRESHOLD` or when
@@ -1615,10 +1676,6 @@ fn powi(base: f64, exp: usize) -> f64 {
         acc *= base;
     }
     acc
-}
-
-fn midpoint(a: Point, b: Point) -> Point {
-    [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])]
 }
 
 fn euclid(a: Point, b: Point) -> f64 {

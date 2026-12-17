@@ -740,6 +740,18 @@ mod tests {
             prior: Some(&backend),
             ..Default::default()
         };
+        // Decision D1: default profile (`experimental_neural_prior: false`) with
+        // no explicit `prior_model` keeps neural priors OFF even when a backend
+        // is attached, routing bit-identically to classical.
+        let default_off =
+            plan_autoroute_with_hooks(&p, &AutorouteBrief::default(), &profile, &hooks)?;
+        assert_eq!(fingerprint(&default_off), fingerprint(&classical));
+        assert_eq!(default_off.report.prior_backend, None);
+
+        let opt_in_profile = RoutingProfile {
+            experimental_neural_prior: true,
+            ..profile.clone()
+        };
         let zero = AutorouteBrief {
             prior_tuning: Some(PriorTuningConfig {
                 strength: 0.0,
@@ -752,7 +764,7 @@ mod tests {
             ..Default::default()
         };
         for brief in [zero, off] {
-            let plan = plan_autoroute_with_hooks(&p, &brief, &profile, &hooks)?;
+            let plan = plan_autoroute_with_hooks(&p, &brief, &opt_in_profile, &hooks)?;
             assert_eq!(
                 fingerprint(&plan),
                 fingerprint(&classical),
@@ -761,8 +773,9 @@ mod tests {
             );
             assert_eq!(plan.report.prior_backend, None);
         }
-        // Full strength runs the prior and reports it.
-        let on = plan_autoroute_with_hooks(&p, &AutorouteBrief::default(), &profile, &hooks)?;
+        // Explicitly opted-in full strength runs the prior and reports it.
+        let on =
+            plan_autoroute_with_hooks(&p, &AutorouteBrief::default(), &opt_in_profile, &hooks)?;
         assert_eq!(on.report.prior_backend.as_deref(), Some("const"));
         assert!(on.report.prior_nets.is_some_and(|n| n > 0));
         assert_eq!(on.report.prior_infer_ms, Some(1.0));
