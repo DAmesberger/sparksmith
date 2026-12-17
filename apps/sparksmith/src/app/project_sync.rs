@@ -37,10 +37,10 @@ use sparksmith_assist::project_sync::{
     DownloadedRemix, InitialProjectSettings, LocalSyncRecord, OrgEscrowConfig, ProjectSyncClient,
     ProjectSyncStore, PublicFabContext, PushRevisionRequest, SyncBoardSlug, SyncEntryName,
     SyncError, SyncHash, SyncOwnerRevision, SyncPage, SyncProjectRef, SyncProjectRow,
-    SyncProjectSort, SyncPublicProjectRow, SyncPublicProjectsQuery, SyncRemixOf, SyncSpdx,
-    SyncUpdateProjectRequest, SyncVisibility, build_contract_bom, default_hub_downloads_dir,
-    default_remix_dir, download_public_project, fetch_public_projects, fetch_share_top_preview,
-    format_bytes, suggest_project_slug,
+    SyncProjectSort, SyncPublicProjectRow, SyncPublicProjectsQuery, SyncPublisherSlug, SyncRemixOf,
+    SyncSpdx, SyncUpdateProjectRequest, SyncVisibility, build_contract_bom,
+    default_hub_downloads_dir, default_remix_dir, download_public_project, fetch_public_projects,
+    fetch_share_top_preview, format_bytes, suggest_project_slug,
 };
 use sparksmith_core::collab::CollabPresence;
 use sparksmith_core::format::EditorFile;
@@ -614,6 +614,14 @@ pub(super) struct RecoveryKeyModal {
     pub copied_note: Option<String>,
 }
 
+/// Result of a non-blocking background onboarding context fetch (account
+/// publisher handle, organizations list, and per-org E2EE policies).
+struct OnboardingContextDone {
+    account_publisher: Option<Option<String>>,
+    orgs: Vec<OrgSummary>,
+    org_policies: BTreeMap<String, OrgPolicy>,
+}
+
 /// Result of a background current-project sync worker job.
 enum JobDone {
     Refreshed {
@@ -637,6 +645,7 @@ enum JobDone {
         share_url: Option<String>,
         generated_recovery: Option<RecoveryKeyModal>,
         public_fab_zip_error: Option<String>,
+        claimed_publisher: Option<String>,
     },
     Diverged {
         target_project: SyncProjectRef,
@@ -659,6 +668,10 @@ enum JobDone {
         target_board: SyncBoardSlug,
         opening_epoch: u64,
         tag: HubMilestoneTag,
+    },
+    FailedAfterClaim {
+        claimed_publisher: String,
+        error: String,
     },
     Failed(String),
 }
@@ -1103,6 +1116,20 @@ pub(super) struct ProjectSyncWindow {
     program_state: ProgramHubState,
     /// Active background Phase C org/program/AI worker receiver.
     program_job: Option<Receiver<ProgramJobDone>>,
+    /// Selected workspace scope for first sync (`None` = Personal workspace,
+    /// `Some(org_slug)` = Organization workspace `<org-slug>/<project>`).
+    selected_workspace_org: Option<String>,
+    /// Whether the signed-in account's personal publisher state has been read.
+    account_publisher_known: bool,
+    /// Signed-in account's personal publisher handle (`None` if not claimed yet).
+    account_publisher: Option<String>,
+    /// Inline `"Your Sparksmith handle"` text input shown for personal first-sync
+    /// when `account_publisher` is `None`.
+    claim_handle_input: String,
+    /// Cached per-organization E2EE policies fetched in the background.
+    org_policies: BTreeMap<String, OrgPolicy>,
+    /// Non-blocking background receiver fetching account handle, orgs, and org policies.
+    onboarding_job: Option<Receiver<OnboardingContextDone>>,
     /// Zero-Knowledge E2EE enabled for the current private project.
     e2ee_enabled: bool,
     /// Organization policy enforces E2EE (`require_e2ee == true`), locking the toggle ON.
@@ -1346,11 +1373,60 @@ impl App {
         if !self.project_sync.open || self.project_sync.for_path != current_path {
             self.project_sync.reset_for(current_path);
         }
+        if let Some(pub_opt) = self.sources.online().and_then(|o| o.account_publisher()) {
+            self.project_sync.account_publisher_known = true;
+            self.project_sync.account_publisher = pub_opt;
+        }
         self.project_sync.tab = SyncTab::CurrentProject;
         self.project_sync.open = true;
         if let Some(rec) = self.project_sync.record.clone() {
             self.start_sync_refresh(ctx, rec);
+        } else {
+            let registry_url = self.sources.registry_setting().url;
+            if self.is_project_sync_signed_in(&registry_url) {
+                self.start_onboarding_context_refresh(ctx);
+            }
         }
+    }
+
+    /// Fetch account publisher state, available organizations, and per-org E2EE
+    /// policies on a background thread so the Sync modal never blocks the UI.
+    fn start_onboarding_context_refresh(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        if self.project_sync.is_test_offline_override() {
+            return;
+        }
+        if self.project_sync.onboarding_job.is_some() {
+            return;
+        }
+        let registry_url = self.sources.registry_setting().url;
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        self.project_sync.onboarding_job = Some(rx);
+        std::thread::spawn(move || {
+            let account_publisher = ProjectSyncClient::from_keychain(&registry_url)
+                .ok()
+                .and_then(|c| c.fetch_account().ok())
+                .map(|acct| acct.publisher.map(|p| p.slug.as_str().to_owned()));
+            let mut orgs = Vec::new();
+            let mut org_policies = BTreeMap::new();
+            if let Some(org_client) = HubOrgClient::from_keychain_optional(&registry_url) {
+                orgs = org_client.list_orgs_or_empty();
+                for org in &orgs {
+                    if let Some(slug) = OrgSlug::parse(&org.slug)
+                        && let Ok(policy) = org_client.get_org_policy(&slug)
+                    {
+                        org_policies.insert(org.slug.clone(), policy);
+                    }
+                }
+            }
+            let _ = tx.send(OnboardingContextDone {
+                account_publisher,
+                orgs,
+                org_policies,
+            });
+            wake.request_repaint();
+        });
     }
 
     /// Open the Sparksmith Hub browser tab (`My Projects` + `Community Boards`).
@@ -1996,10 +2072,17 @@ impl App {
             let record = self.project_sync.record.clone();
             match record {
                 None => {
+                    if !self.project_sync.account_publisher_known
+                        && let Some(pub_opt) =
+                            self.sources.online().and_then(|o| o.account_publisher())
+                    {
+                        self.project_sync.account_publisher_known = true;
+                        self.project_sync.account_publisher = pub_opt;
+                    }
                     kit::section(ui, "sync-first", "First sync", true, None, |ui| {
                         kit::note(
                             ui,
-                            "Choose a project name and visibility before your first sync. Public and link-shared projects require a licence.",
+                            "Choose a workspace, project name, and visibility before your first sync. Public and link-shared projects require a licence.",
                         );
                         if let Some(remix) = &self.project_sync.pending_remix {
                             let short = &remix.revision.to_string()[..8];
@@ -2013,12 +2096,129 @@ impl App {
                                 ),
                             );
                         }
+
+                        // Workspace scope selector: Personal vs Organization (`<org-slug>/<project>`).
+                        let mut scope_options: Vec<(Option<String>, String)> =
+                            vec![(None, "Personal".to_owned())];
+                        for org in &self.project_sync.program_state.orgs {
+                            scope_options.push((
+                                Some(org.slug.clone()),
+                                format!("Org: {} ({})", org.name, org.slug),
+                            ));
+                        }
+                        if let Some(sel) = &self.project_sync.selected_workspace_org
+                            && !scope_options
+                                .iter()
+                                .any(|(k, _)| k.as_deref() == Some(sel.as_str()))
+                        {
+                            scope_options.push((Some(sel.clone()), format!("Org: {sel}")));
+                        }
+                        let scope_changed = kit::choice_row(
+                            ui,
+                            "Workspace scope",
+                            &mut self.project_sync.selected_workspace_org,
+                            &scope_options,
+                        );
+
+                        let selected_org = self.project_sync.selected_workspace_org.clone();
+                        let slug_preview = {
+                            let trimmed = self.project_sync.project_slug.trim();
+                            if trimmed.is_empty() { "project" } else { trimmed }
+                        };
+
+                        let mut workspace_ready = true;
+                        if let Some(org_slug) = selected_org.as_deref() {
+                            let cached_pol = self.project_sync.org_policies.get(org_slug);
+                            let summary_req_e2ee = self
+                                .project_sync
+                                .program_state
+                                .orgs
+                                .iter()
+                                .find(|o| o.slug == org_slug)
+                                .is_some_and(|o| o.require_e2ee);
+                            let req_e2ee =
+                                cached_pol.map(|p| p.require_e2ee).unwrap_or(summary_req_e2ee);
+                            self.project_sync.org_require_e2ee = req_e2ee;
+                            self.project_sync.org_escrow_pubkey_b64 =
+                                cached_pol.and_then(|p| p.escrow_pubkey_b64.clone());
+                            if req_e2ee {
+                                self.project_sync.e2ee_enabled = true;
+                            }
+                            kit::value_row(
+                                ui,
+                                "Target",
+                                &format!("{org_slug}/{slug_preview}"),
+                            );
+                            if OrgSlug::parse(org_slug).is_none()
+                                || SyncPublisherSlug::parse(org_slug).is_none()
+                            {
+                                workspace_ready = false;
+                                kit::refusal_wrapped(
+                                    ui,
+                                    "Invalid organization slug for Hub project namespace.",
+                                );
+                            }
+                        } else {
+                            if scope_changed {
+                                self.project_sync.org_require_e2ee = false;
+                                self.project_sync.org_escrow_pubkey_b64 = None;
+                            }
+                            if self.project_sync.account_publisher_known
+                                && self.project_sync.account_publisher.is_none()
+                            {
+                                let handle_trimmed =
+                                    self.project_sync.claim_handle_input.trim().to_owned();
+                                let handle_parsed = SyncPublisherSlug::parse(&handle_trimmed);
+                                let handle_invalid =
+                                    !handle_trimmed.is_empty() && handle_parsed.is_none();
+                                kit::checked_text_row(
+                                    ui,
+                                    "Your Sparksmith handle",
+                                    &mut self.project_sync.claim_handle_input,
+                                    "e.g. my-workshop",
+                                    handle_invalid,
+                                );
+                                if handle_invalid {
+                                    kit::refusal_wrapped(
+                                        ui,
+                                        "Use 2–39 lowercase letters, digits, and single hyphens (e.g. my-workshop).",
+                                    );
+                                } else {
+                                    kit::note(
+                                        ui,
+                                        "Your permanent @handle for personal projects. No signing key needed.",
+                                    );
+                                }
+                                if let Some(valid) = &handle_parsed {
+                                    kit::value_row(
+                                        ui,
+                                        "Target",
+                                        &format!("{}/{slug_preview}", valid.as_str()),
+                                    );
+                                } else {
+                                    workspace_ready = false;
+                                }
+                            } else if let Some(pub_slug) =
+                                self.project_sync.account_publisher.as_deref()
+                            {
+                                kit::value_row(
+                                    ui,
+                                    "Target",
+                                    &format!("{pub_slug}/{slug_preview}"),
+                                );
+                            }
+                        }
+
                         kit::text_row(ui, "Project name", &mut self.project_sync.project_slug);
                         let vis_options = [
                             (VisibilityChoice::Unset, "Choose visibility…".to_owned()),
                             (
                                 VisibilityChoice::Private,
-                                "Private (only your account)".to_owned(),
+                                if selected_org.is_some() {
+                                    "Private (organization members)".to_owned()
+                                } else {
+                                    "Private (only your account)".to_owned()
+                                },
                             ),
                             (
                                 VisibilityChoice::Link,
@@ -2067,20 +2267,29 @@ impl App {
                             current_vis,
                             VisibilityChoice::Public | VisibilityChoice::Link
                         ) {
-                            self.project_sync.e2ee_enabled = false;
-                            kit::text_row(ui, "Licence (SPDX)", &mut self.project_sync.licence);
-                            kit::note(
-                                ui,
-                                "Examples: MIT, CERN-OHL-S-2.0, CC-BY-4.0, or LicenseRef-All-Rights-Reserved. Publishing makes the board, 3D preview, and BOM viewable online.",
-                            );
-                            kit::check(
-                                ui,
-                                "Offer .sparksmith file for download on the share page",
-                                &mut self.project_sync.download,
-                            );
+                            if self.project_sync.org_require_e2ee {
+                                workspace_ready = false;
+                                kit::refusal_wrapped(
+                                    ui,
+                                    "Organization policy requires End-to-End Encryption. Select Private visibility.",
+                                );
+                            } else {
+                                self.project_sync.e2ee_enabled = false;
+                                kit::text_row(ui, "Licence (SPDX)", &mut self.project_sync.licence);
+                                kit::note(
+                                    ui,
+                                    "Examples: MIT, CERN-OHL-S-2.0, CC-BY-4.0, or LicenseRef-All-Rights-Reserved. Publishing makes the board, 3D preview, and BOM viewable online.",
+                                );
+                                kit::check(
+                                    ui,
+                                    "Offer .sparksmith file for download on the share page",
+                                    &mut self.project_sync.download,
+                                );
+                            }
                         }
                         let can_sync = !busy
                             && !dirty
+                            && workspace_ready
                             && current_vis.to_sync().is_some()
                             && !self.project_sync.project_slug.trim().is_empty()
                             && (current_vis == VisibilityChoice::Private
@@ -2574,6 +2783,14 @@ impl App {
         ctx: &egui::Context,
         action: ProgramHubAction,
     ) {
+        if let ProgramHubAction::SyncBoardToOrg { org_slug } = action {
+            self.project_sync.selected_workspace_org = Some(org_slug);
+            self.project_sync.tab = SyncTab::CurrentProject;
+            if self.project_sync.record.is_none() {
+                self.start_onboarding_context_refresh(ctx);
+            }
+            return;
+        }
         #[cfg(test)]
         if self.project_sync.is_test_offline_override() {
             return;
@@ -3103,6 +3320,39 @@ impl App {
             Some(self.project_sync.licence.trim().to_owned())
         };
         let download = self.project_sync.download;
+        let selected_org_slug = if existing.is_none() {
+            match self.project_sync.selected_workspace_org.as_deref() {
+                Some(raw) => match OrgSlug::parse(raw) {
+                    Some(org) => Some(org),
+                    None => {
+                        self.project_sync.error =
+                            Some(format!("Invalid organization slug '{raw}'."));
+                        return;
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        let claim_handle = if existing.is_none()
+            && selected_org_slug.is_none()
+            && self.project_sync.account_publisher.is_none()
+            && !self.project_sync.claim_handle_input.trim().is_empty()
+        {
+            match SyncPublisherSlug::parse(self.project_sync.claim_handle_input.trim()) {
+                Some(slug) => Some(slug),
+                None => {
+                    self.project_sync.error = Some(
+                        "Invalid Sparksmith handle. Use 2–39 lowercase letters, digits, and single hyphens."
+                            .into(),
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let e2ee_requested = visibility == SyncVisibility::Private
             && (self.project_sync.e2ee_enabled || self.project_sync.org_require_e2ee);
         let org_escrow_pubkey = self.project_sync.org_escrow_pubkey_b64.clone();
@@ -3146,6 +3396,8 @@ impl App {
                 licence,
                 download,
                 e2ee_requested,
+                selected_org_slug,
+                claim_handle,
                 org_escrow_pubkey,
             );
             let _ = tx.send(result);
@@ -3475,6 +3727,21 @@ impl App {
 
     fn poll_project_sync(&mut self, ctx: &egui::Context) {
         self.sync_active_board_and_review_target(ctx);
+        if let Some(rx) = &self.project_sync.onboarding_job
+            && let Ok(done) = rx.try_recv()
+        {
+            self.project_sync.onboarding_job = None;
+            if let Some(pub_opt) = done.account_publisher {
+                self.project_sync.account_publisher_known = true;
+                self.project_sync.account_publisher = pub_opt;
+            }
+            if !done.orgs.is_empty() || self.project_sync.program_state.orgs.is_empty() {
+                self.project_sync.program_state.orgs = done.orgs;
+            }
+            for (slug, pol) in done.org_policies {
+                self.project_sync.org_policies.insert(slug, pol);
+            }
+        }
         if let Some((_, rx)) = &self.project_sync.job
             && let Ok(done) = rx.try_recv()
         {
@@ -3552,7 +3819,16 @@ impl App {
                     share_url,
                     generated_recovery,
                     public_fab_zip_error,
+                    claimed_publisher,
                 } => {
+                    if let Some(slug) = claimed_publisher {
+                        self.project_sync.account_publisher = Some(slug);
+                        self.project_sync.account_publisher_known = true;
+                        self.project_sync.claim_handle_input.clear();
+                        if let Some(online) = self.sources.online() {
+                            online.refresh_account();
+                        }
+                    }
                     let short = record
                         .board_head(&board)
                         .map(|h| h.last_sha256.to_string()[..8].to_owned())
@@ -3662,6 +3938,18 @@ impl App {
                     self.project_sync.visibility = Some(VisibilityChoice::from_sync(visibility));
                     self.project_sync.share_url = share_url;
                     self.project_sync.status = Some("Visibility updated.".into());
+                }
+                JobDone::FailedAfterClaim {
+                    claimed_publisher,
+                    error,
+                } => {
+                    self.project_sync.account_publisher = Some(claimed_publisher);
+                    self.project_sync.account_publisher_known = true;
+                    self.project_sync.claim_handle_input.clear();
+                    if let Some(online) = self.sources.online() {
+                        online.refresh_account();
+                    }
+                    self.project_sync.error = Some(error);
                 }
                 JobDone::Failed(why) => {
                     if let Some(rec) = &self.project_sync.record {
@@ -5478,7 +5766,7 @@ fn run_program_action_job(
                 Err(e) => ProgramJobDone::Failed(e.to_string()),
             }
         }
-        ProgramHubAction::OpenProjectBoard { .. } => {
+        ProgramHubAction::OpenProjectBoard { .. } | ProgramHubAction::SyncBoardToOrg { .. } => {
             ProgramJobDone::Failed("Board open handled on UI thread.".into())
         }
     }
@@ -5506,6 +5794,8 @@ fn run_upload_job(
     licence: Option<String>,
     download: bool,
     e2ee_requested: bool,
+    selected_org_slug: Option<OrgSlug>,
+    claim_handle: Option<SyncPublisherSlug>,
     org_escrow_pubkey: Option<String>,
 ) -> JobDone {
     let client = match ProjectSyncClient::from_keychain(registry_url) {
@@ -5513,23 +5803,55 @@ fn run_upload_job(
         Err(e) => return JobDone::Failed(e.to_string()),
     };
     let is_new_project = existing.is_none();
+    let mut claimed_publisher: Option<String> = None;
+    let fail = |msg: String, claimed: &Option<String>| -> JobDone {
+        match claimed {
+            Some(slug) => JobDone::FailedAfterClaim {
+                claimed_publisher: slug.clone(),
+                error: msg,
+            },
+            None => JobDone::Failed(msg),
+        }
+    };
     let (pref, parent) = match existing.as_ref() {
         Some(rec) => (rec.project.clone(), rec.parent_for_board(board_slug)),
         None => {
-            let account = match client.fetch_account() {
-                Ok(a) => a,
-                Err(e) => return JobDone::Failed(e.to_string()),
-            };
-            let Some(publisher) = account.publisher.map(|p| p.slug) else {
-                return JobDone::Failed(
-                    "Syncing projects requires a publisher name on your Sparksmith account first."
-                        .into(),
-                );
-            };
             let Some(project) = SyncEntryName::parse(slug_raw) else {
                 return JobDone::Failed(format!(
                     "Invalid project name '{slug_raw}' (use lowercase letters, digits, and hyphens)."
                 ));
+            };
+            let publisher = if let Some(org) = selected_org_slug.as_ref() {
+                // Organization workspace sync uses `<org-slug>/<project>` directly —
+                // never requires or blocks on a personal publisher handle.
+                let Some(org_pub) = SyncPublisherSlug::parse(org.as_str()) else {
+                    return JobDone::Failed(format!(
+                        "Organization slug '{}' cannot be used as a Hub project namespace.",
+                        org.as_str()
+                    ));
+                };
+                org_pub
+            } else {
+                let account = match client.fetch_account() {
+                    Ok(a) => a,
+                    Err(e) => return JobDone::Failed(e.to_string()),
+                };
+                if let Some(publisher) = account.publisher.map(|p| p.slug) {
+                    publisher
+                } else if let Some(chosen) = claim_handle.as_ref() {
+                    match client.claim_publisher(chosen) {
+                        Ok(claimed) => {
+                            claimed_publisher = Some(claimed.slug.as_str().to_owned());
+                            claimed.slug
+                        }
+                        Err(e) => return JobDone::Failed(e.to_string()),
+                    }
+                } else {
+                    return JobDone::Failed(
+                        "Enter a Sparksmith handle in the Sync window before syncing a personal project, or select an organization workspace."
+                            .into(),
+                    );
+                }
             };
             (SyncProjectRef { publisher, project }, None)
         }
@@ -5538,18 +5860,28 @@ fn run_upload_job(
     let file_bytes =
         match sparksmith_io::encode_board_container_bytes(editor_file, board_slug.as_str()) {
             Ok(b) => b,
-            Err(e) => return JobDone::Failed(format!("Could not encode board container: {e}")),
+            Err(e) => {
+                return fail(
+                    format!("Could not encode board container: {e}"),
+                    &claimed_publisher,
+                );
+            }
         };
     let previews = match sparksmith_solidcraft::project_preview::build_sync_previews(
         &editor_file.project,
         None,
     ) {
         Ok(p) => p,
-        Err(e) => return JobDone::Failed(format!("Could not build board previews: {e}")),
+        Err(e) => {
+            return fail(
+                format!("Could not build board previews: {e}"),
+                &claimed_publisher,
+            );
+        }
     };
     let bom = match build_contract_bom(&editor_file.project) {
         Ok(b) => b,
-        Err(e) => return JobDone::Failed(e.to_string()),
+        Err(e) => return fail(e.to_string(), &claimed_publisher),
     };
     let remix_of = if parent.is_none() {
         pending_remix.or_else(|| {
@@ -5562,19 +5894,30 @@ fn run_upload_job(
         None
     };
 
+    // Determine if E2EE keypair provisioning is needed (including org policy `require_e2ee`
+    // for brand-new org projects even if background policy fetch had not yet settled).
+    let org_forces_e2ee = if !e2ee_requested && let Some(org) = selected_org_slug.as_ref() {
+        HubOrgClient::from_keychain_optional(registry_url)
+            .and_then(|oc| oc.get_org_policy(org).ok())
+            .is_some_and(|pol| pol.require_e2ee)
+    } else {
+        false
+    };
+    let effective_e2ee_requested = e2ee_requested || org_forces_e2ee;
+
     // Provision a local E2EE account keypair once if requested and missing, so
     // the copy-once Recovery Key modal is surfaced cleanly to the user.
     let mut generated_recovery: Option<RecoveryKeyModal> = None;
-    let provisioned_keypair: Option<AccountKeypair> = if e2ee_requested {
+    let provisioned_keypair: Option<AccountKeypair> = if effective_e2ee_requested {
         match keychain_load_keypair(registry_url) {
             Ok(Some(kp)) => Some(kp),
             Ok(None) => {
                 let kp = match AccountKeypair::generate() {
                     Ok(k) => k,
-                    Err(e) => return JobDone::Failed(e.to_string()),
+                    Err(e) => return fail(e.to_string(), &claimed_publisher),
                 };
                 if let Err(e) = keychain_store_keypair(registry_url, &kp) {
-                    return JobDone::Failed(e.to_string());
+                    return fail(e.to_string(), &claimed_publisher);
                 }
                 let rk = kp.export_recovery_key();
                 generated_recovery = Some(RecoveryKeyModal {
@@ -5585,7 +5928,7 @@ fn run_upload_job(
                 });
                 Some(kp)
             }
-            Err(e) => return JobDone::Failed(e.to_string()),
+            Err(e) => return fail(e.to_string(), &claimed_publisher),
         }
     } else {
         None
@@ -5619,7 +5962,7 @@ fn run_upload_job(
         parent,
         local_record: existing.as_ref(),
         initial_settings,
-        request_e2ee: e2ee_requested,
+        request_e2ee: effective_e2ee_requested,
         allow_browser_preview: false,
         file_bytes: &file_bytes,
         model_glb: &previews.model_glb,
@@ -5636,6 +5979,7 @@ fn run_upload_job(
         }),
         keypair: provisioned_keypair.as_ref(),
         recipient_id: None,
+        org_slug: selected_org_slug,
         org_escrow,
     };
 
@@ -5685,6 +6029,7 @@ fn run_upload_job(
                 share_url,
                 generated_recovery,
                 public_fab_zip_error: pushed.public_fab_zip_error,
+                claimed_publisher,
             }
         }
         Err(SyncError::Diverged { message }) => {
@@ -5713,7 +6058,7 @@ fn run_upload_job(
                 account_copy,
             }
         }
-        Err(e) => JobDone::Failed(e.to_string()),
+        Err(e) => fail(e.to_string(), &claimed_publisher),
     }
 }
 
@@ -5779,8 +6124,15 @@ mod tests {
 
     const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+    fn ax_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn project_sync_signed_out_prompts_settings_and_closes_on_escape() -> Fallible {
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app.project_sync.signed_in_override = Some(false);
         ax.app.open_project_sync(&ax.ctx);
@@ -5799,6 +6151,7 @@ mod tests {
 
     #[test]
     fn project_sync_first_sync_requires_explicit_visibility_and_licence() -> Fallible {
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app.project_sync.signed_in_override = Some(true);
         ax.app.open_project_sync(&ax.ctx);
@@ -5835,6 +6188,7 @@ mod tests {
 
     #[test]
     fn top_bar_hub_chip_shows_only_when_connected_and_signed_in() -> Fallible {
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app.project_sync.set_test_signed_in_handle(None);
         ax.settle();
@@ -6123,6 +6477,7 @@ mod tests {
         use sparksmith_core::{DefinitionKind, Revision};
 
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app.enter_home();
 
@@ -6296,6 +6651,7 @@ mod tests {
 
     #[test]
     fn project_sync_e2ee_toggle_locks_on_when_org_requires_e2ee() -> Fallible {
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app.project_sync.signed_in_override = Some(true);
         ax.app.open_project_sync(&ax.ctx);
@@ -6321,6 +6677,7 @@ mod tests {
 
     #[test]
     fn project_sync_renders_coop_room_section_and_top_bar_presence_pill() -> Fallible {
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app
             .project_sync
@@ -6376,6 +6733,7 @@ mod tests {
     /// storage success.
     #[test]
     fn gui15_e2ee_key_init_propagates_error_and_opens_modal_only_on_success() -> Fallible {
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         let url = "https://hub.sparksmith.test";
 
@@ -6426,6 +6784,7 @@ mod tests {
     /// when fetching fails (never stuck at "No community boards loaded yet").
     #[test]
     fn gui14_browse_hub_surfaces_loading_empty_and_error_feedback() -> Fallible {
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app.project_sync.signed_in_override = Some(false);
         ax.app.project_sync.open = true;
@@ -6491,6 +6850,7 @@ mod tests {
 
     #[test]
     fn coop_room_ui_and_start_refuse_e2ee_projects_and_disconnect_when_e2ee_enabled() -> Fallible {
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app
             .project_sync
@@ -6650,6 +7010,7 @@ mod tests {
         use sparksmith_core::commands::InstanceCommand;
         use sparksmith_core::schematic::SchematicCommand;
 
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         let base_sha = SyncHash::parse(SAMPLE_SHA).ok_or("valid sample sha")?;
         let pref = SyncProjectRef {
@@ -6868,6 +7229,7 @@ mod tests {
 
     #[test]
     fn desktop_sync_board_identity_follows_active_workspace_board() -> Fallible {
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app
             .project_sync
@@ -6929,6 +7291,7 @@ mod tests {
         use sparksmith_core::model::Layer;
         use sparksmith_core::schematic::SchematicCommand;
 
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app
             .project_sync
@@ -7425,6 +7788,7 @@ mod tests {
         }
 
         // 4. Delayed history & review responses for `sensor` after switching to `main` MUST be rejected!
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app
             .project_sync
@@ -7525,6 +7889,7 @@ mod tests {
         use sparksmith_core::collab::{CollabOpEnvelope, CollabOpPayload, CollabRole};
         use sparksmith_core::schematic::SchematicCommand;
 
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app
             .project_sync
@@ -7699,6 +8064,7 @@ mod tests {
 
     #[test]
     fn invalid_board_slug_fails_closed_before_io_without_main_fallback() -> Fallible {
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app
             .project_sync
@@ -7774,6 +8140,7 @@ mod tests {
         assert!(!review_pins_ui::is_canvas_signed_in());
         assert!(!review_pins_ui::can_submit_team_notes());
 
+        let _guard = ax_test_lock();
         let mut ax = Ax::new(Workspace::Pcb)?;
         ax.app
             .project_sync
@@ -7866,6 +8233,89 @@ mod tests {
 
         review_pins_ui::clear_canvas_pins();
         crate::spot_tool::reset_for_tests();
+        Ok(())
+    }
+
+    #[test]
+    fn first_sync_inline_handle_claim_and_org_workspace_bypass_personal_publisher() -> Fallible {
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.project_sync.signed_in_override = Some(true);
+        ax.app.project_sync.account_publisher_known = true;
+        ax.app.project_sync.account_publisher = None;
+        ax.app.project_sync.program_state.orgs = vec![OrgSummary {
+            id: 7,
+            slug: "suessco".into(),
+            name: "SuessCo".into(),
+            role: WorkspaceRole::Owner,
+            seats: 5,
+            editor_seats_limit: 5,
+            editor_seats_used: 1,
+            project_count: 0,
+            member_count: 1,
+            created_at: 1_765_000_000,
+            require_e2ee: true,
+        }];
+        ax.app.open_project_sync(&ax.ctx);
+        ax.app.project_sync.visibility = Some(VisibilityChoice::Private);
+        ax.settle();
+
+        // 1. Personal workspace with `account_publisher == None` shows inline handle input
+        //    and keeps "Sync project" disabled until a valid slug is entered.
+        ax.find(Role::TextInput, "Your Sparksmith handle")?;
+        let btn = ax.find(Role::Button, "Sync project")?;
+        assert!(
+            btn.disabled,
+            "personal sync without handle must remain disabled until handle is entered"
+        );
+
+        ax.app.project_sync.claim_handle_input = "Bad Handle!".into();
+        ax.settle();
+        let btn = ax.find(Role::Button, "Sync project")?;
+        assert!(btn.disabled, "invalid handle slug must keep sync disabled");
+
+        ax.app.project_sync.claim_handle_input = "roman-suessco".into();
+        ax.settle();
+        let btn = ax.find(Role::Button, "Sync project")?;
+        assert!(
+            !btn.disabled,
+            "valid inline handle must enable personal sync immediately"
+        );
+
+        // 2. Switching to Organization workspace hides the personal handle input,
+        //    locks E2EE ON per org policy, and enables sync WITHOUT any personal handle!
+        ax.app.project_sync.claim_handle_input.clear();
+        ax.app.project_sync.selected_workspace_org = Some("suessco".into());
+        ax.settle();
+        assert!(
+            ax.find(Role::TextInput, "Your Sparksmith handle").is_err(),
+            "org workspace sync must NOT ask for a personal publisher handle"
+        );
+        assert!(ax.app.project_sync.org_require_e2ee);
+        assert!(ax.app.project_sync.e2ee_enabled);
+        let btn = ax.find(Role::Button, "Sync project")?;
+        assert!(
+            !btn.disabled,
+            "org workspace sync must be enabled without a personal publisher handle"
+        );
+
+        // 3. Clicking "Sync current board to SuessCo" from Organizations tab pre-selects
+        //    the org and switches straight to the Sync tab.
+        ax.app.project_sync.selected_workspace_org = None;
+        ax.app.project_sync.tab = SyncTab::Programs;
+        ax.app.project_sync.program_state.org_detail = Some(OrgDetailReply {
+            org: ax.app.project_sync.program_state.orgs[0].clone(),
+            members: Vec::new(),
+            projects: Vec::new(),
+        });
+        ax.settle();
+        ax.click(Role::Button, "Sync current board to SuessCo")?;
+        ax.settle();
+        assert_eq!(ax.app.project_sync.tab, SyncTab::CurrentProject);
+        assert_eq!(
+            ax.app.project_sync.selected_workspace_org.as_deref(),
+            Some("suessco")
+        );
         Ok(())
     }
 }

@@ -31,6 +31,7 @@ use sparksmith_hub_contract::limits::{
     MAX_BOM_BYTES, MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES, MAX_CATALOG_BYTES,
     MAX_DESIGNATOR, MAX_INDEX_BYTES, MAX_LABEL, MAX_MACHINE, MAX_PROJECT_BYTES, MAX_SHARD_BYTES,
 };
+use sparksmith_hub_contract::org::{OrgPolicy, OrgSlug};
 use sparksmith_hub_contract::project::{
     BOM_FORMAT, Bom, BomLine, BomValue, CreateProjectRequest, MAX_BOM_PURCHASING_KEY,
     MilestoneList, MilestoneTag, OwnerRevision, Previews, ProjectDetail, ProjectList, ProjectRef,
@@ -38,8 +39,8 @@ use sparksmith_hub_contract::project::{
     RevisionEco, RevisionList, ShareFile, SharePage, UpdateProjectRequest,
 };
 use sparksmith_hub_contract::publish::{
-    EntryId, EntryName, EntryRef, EntryVersion, Page, PublisherSlug, Spdx, Text, Visibility,
-    VisibilityRequest,
+    EntryId, EntryName, EntryRef, EntryVersion, Page, Publisher, PublisherRequest, PublisherSlug,
+    Spdx, Text, Visibility, VisibilityRequest,
 };
 use sparksmith_hub_contract::route::Route;
 use sparksmith_hub_contract::status::{ErrorBody, codes};
@@ -49,6 +50,7 @@ use std::time::Duration;
 
 pub use sparksmith_hub_contract::account::{Account as SyncAccount, PlanLimits};
 pub use sparksmith_hub_contract::ids::{BoardSlug as SyncBoardSlug, ContentHash as SyncHash};
+pub use sparksmith_hub_contract::org::OrgSlug as SyncOrgSlug;
 pub use sparksmith_hub_contract::project::{
     CreateProjectRequest as SyncCreateProjectRequest, OwnerRevision as SyncOwnerRevision,
     ProjectDetail as SyncProjectDetail, ProjectList as SyncProjectList,
@@ -59,8 +61,8 @@ pub use sparksmith_hub_contract::project::{
     SharePage as SyncSharePage, UpdateProjectRequest as SyncUpdateProjectRequest,
 };
 pub use sparksmith_hub_contract::publish::{
-    EntryName as SyncEntryName, Page as SyncPage, PublisherSlug as SyncPublisherSlug,
-    Spdx as SyncSpdx, Visibility as SyncVisibility,
+    EntryName as SyncEntryName, Page as SyncPage, Publisher as SyncPublisher,
+    PublisherSlug as SyncPublisherSlug, Spdx as SyncSpdx, Visibility as SyncVisibility,
 };
 
 /// Maximum JSON reply size for account/list/revision endpoints (8 MiB).
@@ -1003,6 +1005,10 @@ pub struct PushRevisionRequest<'a> {
     pub keypair: Option<&'a AccountKeypair>,
     /// Optional explicit recipient ID for initial DEK wrapping (defaults to `project_ref.publisher`).
     pub recipient_id: Option<&'a str>,
+    /// Optional organization namespace (`<org-slug>/<project>`) when syncing to an
+    /// organization workspace. Passed in `CreateProjectRequest::org_slug` and
+    /// triggers an authoritative `GET /v1/orgs/{org}/policy` check before upload.
+    pub org_slug: Option<OrgSlug>,
     /// Optional organization escrow policy & public key for wrapping the DEK to
     /// `RecipientKind::OrgEscrow` alongside the user's account key.
     pub org_escrow: Option<OrgEscrowConfig<'a>>,
@@ -1105,6 +1111,45 @@ fn build_initial_e2ee_recipients(
     Ok((recipients, org_escrow_pubkey_b64))
 }
 
+fn map_claim_publisher_error(slug: &PublisherSlug, err: SyncError) -> SyncError {
+    match err {
+        SyncError::Api {
+            status,
+            code: Some(code),
+            message,
+        } => {
+            let needs_friendly = message.trim().is_empty()
+                || message.trim_start().starts_with('{')
+                || message.starts_with("project sync server answered HTTP");
+            let friendly = if needs_friendly {
+                match code.as_str() {
+                    codes::PUBLISHER_TAKEN => format!(
+                        "The handle '@{}' is already taken. Choose another Sparksmith handle.",
+                        slug.as_str()
+                    ),
+                    codes::PUBLISHER_RESERVED => format!(
+                        "The handle '@{}' is reserved. Choose another Sparksmith handle.",
+                        slug.as_str()
+                    ),
+                    codes::PUBLISHER_FIXED => {
+                        "Your account already has a different publisher handle (handles are fixed once chosen)."
+                            .to_owned()
+                    }
+                    _ => message,
+                }
+            } else {
+                message
+            };
+            SyncError::Api {
+                status,
+                code: Some(code),
+                message: friendly,
+            }
+        }
+        other => other,
+    }
+}
+
 fn map_hub_err(err: HubError) -> SyncError {
     match err {
         HubError::Config(m) => SyncError::Config(m),
@@ -1179,6 +1224,29 @@ impl ProjectSyncClient {
     /// `GET /v1/account` — fetch publisher handle, plan limits, and usage.
     pub fn fetch_account(&self) -> Result<Account, SyncError> {
         self.get_json(&Route::Account.path())
+    }
+
+    /// `POST /v1/publisher` (handle-only, `key: None`) — claim a permanent
+    /// personal publisher handle for project syncing / Hub Web without needing
+    /// an Ed25519 signing key.
+    pub fn claim_publisher(&self, slug: &PublisherSlug) -> Result<Publisher, SyncError> {
+        let req = PublisherRequest {
+            slug: slug.clone(),
+            key: None,
+        };
+        let body = serde_json::to_vec(&req).map_err(|e| {
+            SyncError::Config(format!("could not encode publisher claim JSON: {e}"))
+        })?;
+        let raw = self
+            .request(
+                "POST",
+                &Route::Publisher.path(),
+                Some((&body, "application/json")),
+                MAX_JSON_REPLY_BYTES,
+            )
+            .map_err(|err| map_claim_publisher_error(slug, err))?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| SyncError::Http(format!("invalid publisher claim reply JSON: {e}")))
     }
 
     /// `GET /v1/account/projects?limit=&offset=` — list the account's projects.
@@ -1373,10 +1441,46 @@ impl ProjectSyncClient {
             .get_project_policy_confirmed(&req.project_ref)
             .map_err(map_hub_err)?;
 
+        if project_detail.is_none()
+            && let Some(org_slug) = req.org_slug.as_ref()
+            && req.project_ref.publisher.as_str() != org_slug.as_str()
+        {
+            return Err(SyncError::Config(format!(
+                "Organization project publisher '{}' must match organization slug '{}'.",
+                req.project_ref.publisher.as_str(),
+                org_slug.as_str()
+            )));
+        }
+
+        // When syncing to an organization workspace, query authoritative org policy
+        // fail-closed BEFORE first upload so `require_e2ee` and `escrow_pubkey_b64`
+        // are enforced even on brand-new org projects.
+        let requested_org_policy: Option<(&OrgSlug, OrgPolicy)> = if let Some(org_slug) =
+            req.org_slug.as_ref()
+        {
+            let org_client = HubOrgClient::new(self.base_url(), self.token.clone())
+                .map_err(|e| SyncError::Config(e.to_string()))?;
+            let org_pol = org_client.get_org_policy(org_slug).map_err(|e| {
+                    SyncError::Http(format!(
+                        "Could not verify organization '{}' E2EE policy ({e}). Refusing to upload until organization policy can be confirmed.",
+                        org_slug.as_str()
+                    ))
+                })?;
+            Some((org_slug, org_pol))
+        } else {
+            None
+        };
+        let requested_org_escrow = requested_org_policy
+            .as_ref()
+            .and_then(|(slug, pol)| pol.escrow_pubkey_b64.as_deref().map(|k| (slug.as_str(), k)));
+        let org_requires_e2ee = requested_org_policy
+            .as_ref()
+            .is_some_and(|(_, pol)| pol.require_e2ee);
+
         let server_e2ee = server_policy.as_ref().is_some_and(|p| p.enabled)
             || project_detail.as_ref().is_some_and(|d| d.e2ee_enabled);
         let local_e2ee = req.local_record.is_some_and(|r| r.e2ee_enabled);
-        let must_encrypt = server_e2ee || local_e2ee || req.request_e2ee;
+        let must_encrypt = server_e2ee || local_e2ee || req.request_e2ee || org_requires_e2ee;
 
         if must_encrypt
             && project_detail
@@ -1386,6 +1490,21 @@ impl ProjectSyncClient {
             return Err(SyncError::Config(
                 "Cannot upload an end-to-end encrypted revision to a public project. Change the project visibility to Private first."
                     .into(),
+            ));
+        }
+        if must_encrypt
+            && project_detail.is_none()
+            && req
+                .initial_settings
+                .is_some_and(|s| s.visibility == Visibility::Public)
+        {
+            return Err(SyncError::Config(
+                if org_requires_e2ee {
+                    "Organization policy requires Zero-Knowledge E2EE; public visibility is not allowed."
+                } else {
+                    "Cannot create a public project with Zero-Knowledge E2EE enabled. Choose Private visibility."
+                }
+                .into(),
             ));
         }
 
@@ -1423,7 +1542,7 @@ impl ProjectSyncClient {
                     None,
                     server_policy.as_ref(),
                     req.org_escrow.as_ref(),
-                    None,
+                    requested_org_escrow,
                     recipient_id,
                     keypair,
                 )?;
@@ -1469,7 +1588,7 @@ impl ProjectSyncClient {
                     title: title.to_owned(),
                     description: String::new(),
                     visibility: Visibility::Private,
-                    org_slug: None,
+                    org_slug: req.org_slug.clone(),
                     licence: init_licence,
                     e2ee_init: Some(E2eeProjectInit { policy, deks }),
                 };
@@ -1523,17 +1642,21 @@ impl ProjectSyncClient {
                 // If this project belongs to an organization and the caller did not
                 // pass an explicit escrow config, query Hub's authoritative org policy
                 // fail-closed so configured org escrow keys are never silently omitted.
-                let fetched_org_escrow: Option<(String, String)> = if req.org_escrow.is_none()
+                let fetched_org_escrow: Option<(String, String)> = if let Some((slug, key)) =
+                    requested_org_escrow
+                {
+                    Some((slug.to_owned(), key.to_owned()))
+                } else if req.org_escrow.is_none()
                     && let Some(org_slug) = detail.org_slug.as_ref()
                 {
                     let org_client = HubOrgClient::new(self.base_url(), self.token.clone())
                         .map_err(|e| SyncError::Config(e.to_string()))?;
                     let org_pol = org_client.get_org_policy(org_slug).map_err(|e| {
-                        SyncError::Http(format!(
-                            "Could not verify organization '{}' E2EE escrow policy ({e}). Refusing to initialize E2EE until policy can be confirmed.",
-                            org_slug.as_str()
-                        ))
-                    })?;
+                            SyncError::Http(format!(
+                                "Could not verify organization '{}' E2EE escrow policy ({e}). Refusing to initialize E2EE until policy can be confirmed.",
+                                org_slug.as_str()
+                            ))
+                        })?;
                     org_pol
                         .escrow_pubkey_b64
                         .map(|k| (org_slug.as_str().to_owned(), k))
@@ -1621,26 +1744,66 @@ impl ProjectSyncClient {
             )?
         } else {
             // Plaintext revision push.
-            let (upload_visibility, upload_licence, upload_download) =
-                if let Some(detail) = &project_detail {
-                    // S3: Existing project — ALWAYS omit visibility/licence/download so Hub
-                    // preserves server-side policy!
-                    effective_visibility = detail.visibility;
-                    effective_licence = detail.licence.as_ref().map(|l| l.as_str().to_owned());
-                    effective_download = req.local_record.is_some_and(|r| r.download);
-                    (None, None, None)
+            let (upload_visibility, upload_licence, upload_download) = if let Some(detail) =
+                &project_detail
+            {
+                // S3: Existing project — ALWAYS omit visibility/licence/download so Hub
+                // preserves server-side policy!
+                effective_visibility = detail.visibility;
+                effective_licence = detail.licence.as_ref().map(|l| l.as_str().to_owned());
+                effective_download = req.local_record.is_some_and(|r| r.download);
+                (None, None, None)
+            } else if let Some(org_slug) = req.org_slug.as_ref() {
+                // Brand-new plaintext org project — create explicitly via POST /v1/projects
+                // with `org_slug: Some(org)` so Hub binds `<org-slug>/<project>` to the org.
+                let init = req.initial_settings.unwrap_or_default();
+                let init_licence = match (init.visibility, init.licence.map(str::trim)) {
+                        (Visibility::Public | Visibility::Link, None | Some("")) => {
+                            return Err(SyncError::Config(
+                                "Choose a licence (for example MIT, CERN-OHL-S-2.0, or LicenseRef-All-Rights-Reserved) before syncing a public or link-shared project."
+                                    .into(),
+                            ));
+                        }
+                        (_, Some(s)) if !s.is_empty() => Some(Spdx::parse(s).ok_or_else(|| {
+                            SyncError::Config(format!(
+                                "invalid licence '{s}' (use an SPDX identifier like MIT or CERN-OHL-S-2.0)"
+                            ))
+                        })?),
+                        _ => None,
+                    };
+                let title = if req.title.trim().is_empty() {
+                    req.project_ref.project.as_str()
                 } else {
-                    // Brand-new plaintext project — apply requested initial settings (default Private).
-                    let init = req.initial_settings.unwrap_or_default();
-                    effective_visibility = init.visibility;
-                    effective_licence = init
-                        .licence
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    effective_download = init.download;
-                    (Some(init.visibility), init.licence, Some(init.download))
+                    req.title.trim()
                 };
+                let create_req = CreateProjectRequest {
+                    publisher: req.project_ref.publisher.clone(),
+                    project: req.project_ref.project.clone(),
+                    title: title.to_owned(),
+                    description: String::new(),
+                    visibility: init.visibility,
+                    org_slug: Some(org_slug.clone()),
+                    licence: init_licence,
+                    e2ee_init: None,
+                };
+                let created = self.create_project(&create_req)?;
+                created_project = true;
+                effective_visibility = created.visibility;
+                effective_licence = created.licence.map(|l| l.as_str().to_owned());
+                effective_download = init.download;
+                (None, None, init.download.then_some(true))
+            } else {
+                // Brand-new plaintext project — apply requested initial settings (default Private).
+                let init = req.initial_settings.unwrap_or_default();
+                effective_visibility = init.visibility;
+                effective_licence = init
+                    .licence
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                effective_download = init.download;
+                (Some(init.visibility), init.licence, Some(init.download))
+            };
 
             // Layer 4 Public Hub fab_zip & fab_compatibility hook:
             // ONLY when confirmed Public AND non-E2EE!
@@ -2877,6 +3040,7 @@ mod tests {
             public_fab: None,
             keypair: Some(&kp),
             recipient_id: None,
+            org_slug: None,
             org_escrow: None,
         });
         let _ = handle.join();
@@ -2919,6 +3083,7 @@ mod tests {
             public_fab: None,
             keypair: Some(&kp),
             recipient_id: None,
+            org_slug: None,
             org_escrow: None,
         });
         let _ = handle2.join();
@@ -2976,6 +3141,7 @@ mod tests {
             public_fab: None,
             keypair: Some(&kp),
             recipient_id: None,
+            org_slug: None,
             org_escrow: None,
         })?;
         let _ = handle.join();
@@ -3125,6 +3291,7 @@ mod tests {
             public_fab: None,
             keypair: None,
             recipient_id: None,
+            org_slug: None,
             org_escrow: None,
         })?;
         assert_eq!(pushed.visibility, Visibility::Private);
@@ -3325,6 +3492,7 @@ mod tests {
             }),
             keypair: None,
             recipient_id: None,
+            org_slug: None,
             org_escrow: None,
         })?;
         let _ = handle.join();
@@ -3387,6 +3555,7 @@ mod tests {
             public_fab: None,
             keypair: Some(&user_kp),
             recipient_id: Some("acct-alice"),
+            org_slug: None,
             org_escrow: Some(OrgEscrowConfig {
                 org_id: Some("acme-hw"),
                 pubkey_b64: Some(&escrow_pub_b64),
@@ -3500,6 +3669,7 @@ mod tests {
             public_fab: None,
             keypair: Some(&user_kp),
             recipient_id: Some("acct-alice"),
+            org_slug: None,
             org_escrow: None,
         })?;
         let _ = handle2.join();
@@ -3574,6 +3744,7 @@ mod tests {
             public_fab: None,
             keypair: Some(&user_kp),
             recipient_id: None,
+            org_slug: None,
             org_escrow: Some(OrgEscrowConfig {
                 org_id: Some("acme-hw"),
                 pubkey_b64: None,
@@ -3619,6 +3790,7 @@ mod tests {
             public_fab: None,
             keypair: Some(&user_kp),
             recipient_id: None,
+            org_slug: None,
             org_escrow: Some(OrgEscrowConfig {
                 org_id: Some("acme-hw"),
                 pubkey_b64: Some("not-valid-base64!!!"),
@@ -3775,6 +3947,7 @@ mod tests {
             }),
             keypair: None,
             recipient_id: None,
+            org_slug: None,
             org_escrow: None,
         })?;
         let _ = handle.join();
@@ -4340,6 +4513,334 @@ mod tests {
             "fitted and DNP lines must have distinct purchasing_keys"
         );
         assert!(l1.fitted && l2.fitted && !l3.fitted);
+        Ok(())
+    }
+
+    #[test]
+    fn brand_new_account_claims_handle_without_key_and_syncs_personal_project() -> TestResult {
+        let account_no_pub = serde_json::to_vec(&json!({
+            "id": 42,
+            "email": "new-maker@example.com",
+            "providers": ["email"],
+            "publisher": null
+        }))?;
+        let claimed_publisher = serde_json::to_vec(&json!({
+            "slug": "new-maker",
+            "keys": []
+        }))?;
+        let not_found = serde_json::to_vec(&json!({
+            "error": { "code": "registry.not_found", "message": "project not found" }
+        }))?;
+        let file = b"PK\x03\x04brand-new-personal-board";
+        let sha = bytes_hash(file);
+        let rev_reply = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": sha.to_string(),
+                "bytes": file.len(),
+                "uploaded_at": 1_765_010_000u64
+            },
+            "machine": "Sparksmith on workstation"
+        }))?;
+
+        let (url, seen, handle) = spawn_fixture(vec![
+            (200, "application/json", account_no_pub),
+            (200, "application/json", claimed_publisher),
+            (404, "application/json", not_found.clone()),
+            (404, "application/json", not_found),
+            (200, "application/json", rev_reply),
+        ])?;
+
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_onboard_1").ok_or("tok")?)?;
+        let acct = client.fetch_account()?;
+        assert!(
+            acct.publisher.is_none(),
+            "brand-new account has no publisher"
+        );
+
+        let slug = PublisherSlug::parse("new-maker").ok_or("slug")?;
+        let claimed = client.claim_publisher(&slug)?;
+        assert_eq!(claimed.slug, slug);
+        assert!(claimed.keys.is_empty());
+
+        let pref = ProjectRef {
+            publisher: claimed.slug,
+            project: EntryName::parse("my-board").ok_or("project")?,
+        };
+        let pushed = client.push_revision(PushRevisionRequest {
+            project_ref: pref.clone(),
+            board: BoardSlug::main(),
+            title: "My Board",
+            parent: None,
+            local_record: None,
+            initial_settings: Some(InitialProjectSettings {
+                visibility: Visibility::Private,
+                licence: None,
+                download: false,
+            }),
+            request_e2ee: false,
+            allow_browser_preview: false,
+            file_bytes: file,
+            model_glb: b"glb",
+            top_png: b"top",
+            bottom_png: b"bot",
+            bom: empty_redacted_bom(),
+            remix_of: None,
+            eco: None,
+            public_fab: None,
+            keypair: None,
+            recipient_id: None,
+            org_slug: None,
+            org_escrow: None,
+        })?;
+        let _ = handle.join();
+
+        assert_eq!(pushed.visibility, Visibility::Private);
+        assert!(!pushed.e2ee_enabled);
+
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert_eq!(reqs.len(), 5);
+        assert!(reqs[0].starts_with("GET /v1/account "));
+        assert!(reqs[1].starts_with("POST /v1/publisher "));
+        let claim_body = extract_http_body(&reqs[1]);
+        assert_eq!(
+            claim_body, r#"{"slug":"new-maker"}"#,
+            "handle-only claim MUST omit 'key' field: {claim_body}"
+        );
+        assert!(
+            !claim_body.contains("\"key\""),
+            "handle-only claim must have NO key field"
+        );
+        assert!(reqs[4].starts_with("POST /v1/projects/new-maker/my-board/boards/main/revisions "));
+        Ok(())
+    }
+
+    #[test]
+    fn claim_publisher_maps_taken_reserved_and_fixed_errors_clearly() -> TestResult {
+        let taken = serde_json::to_vec(&json!({
+            "error": { "code": codes::PUBLISHER_TAKEN }
+        }))?;
+        let reserved = serde_json::to_vec(&json!({
+            "error": { "code": codes::PUBLISHER_RESERVED }
+        }))?;
+        let fixed = serde_json::to_vec(&json!({
+            "error": { "code": codes::PUBLISHER_FIXED }
+        }))?;
+        let (url, _, handle) = spawn_fixture(vec![
+            (409, "application/json", taken),
+            (403, "application/json", reserved),
+            (409, "application/json", fixed),
+        ])?;
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_claim_err").ok_or("tok")?)?;
+        let slug = PublisherSlug::parse("my-workshop").ok_or("slug")?;
+
+        let err_taken = client
+            .claim_publisher(&slug)
+            .err()
+            .ok_or("expected taken error")?;
+        assert_eq!(err_taken.code(), Some(codes::PUBLISHER_TAKEN));
+        assert!(err_taken.to_string().contains("already taken"));
+
+        let err_reserved = client
+            .claim_publisher(&slug)
+            .err()
+            .ok_or("expected reserved error")?;
+        assert_eq!(err_reserved.code(), Some(codes::PUBLISHER_RESERVED));
+        assert!(err_reserved.to_string().contains("reserved"));
+
+        let err_fixed = client
+            .claim_publisher(&slug)
+            .err()
+            .ok_or("expected fixed error")?;
+        assert_eq!(err_fixed.code(), Some(codes::PUBLISHER_FIXED));
+        assert!(err_fixed.to_string().contains("already has a different"));
+
+        let _ = handle.join();
+        Ok(())
+    }
+
+    #[test]
+    fn brand_new_account_without_publisher_syncs_org_project_directly() -> TestResult {
+        let user_kp = AccountKeypair::generate()?;
+        let escrow_kp = AccountKeypair::generate()?;
+        let escrow_pub_b64 = escrow_kp.public_key_b64();
+
+        let org_slug = OrgSlug::parse("acme-hw").ok_or("org slug")?;
+        let pref = ProjectRef {
+            publisher: PublisherSlug::parse(org_slug.as_str()).ok_or("pub slug")?,
+            project: EntryName::parse("sensor-node").ok_or("proj slug")?,
+        };
+        let not_found = serde_json::to_vec(&json!({
+            "error": { "code": "registry.not_found", "message": "not found" }
+        }))?;
+        let org_policy_e2ee = serde_json::to_vec(&json!({
+            "require_e2ee": true,
+            "escrow_pubkey_b64": escrow_pub_b64
+        }))?;
+        let created_detail = serde_json::to_vec(&json!({
+            "project": { "publisher": "acme-hw", "project": "sensor-node" },
+            "title": "Sensor Node",
+            "description": "",
+            "visibility": "private",
+            "org_slug": "acme-hw",
+            "role": "owner",
+            "e2ee_enabled": true,
+            "updated_at": 1_765_011_000u64
+        }))?;
+        let dummy_sha = bytes_hash(b"enc-sensor-node");
+        let rev_reply = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": dummy_sha.to_string(),
+                "bytes": 96,
+                "uploaded_at": 1_765_011_100u64
+            },
+            "machine": "Sparksmith on workstation"
+        }))?;
+
+        let (url, seen, handle) = spawn_fixture(vec![
+            (404, "application/json", not_found.clone()),
+            (404, "application/json", not_found.clone()),
+            (200, "application/json", org_policy_e2ee),
+            (200, "application/json", created_detail),
+            (200, "application/json", rev_reply.clone()),
+        ])?;
+
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_org_direct").ok_or("tok")?)?;
+        // Notice: `request_e2ee: false` — org policy `require_e2ee: true` automatically
+        // forces E2EE + org escrow BEFORE first upload, WITHOUT ever calling POST /v1/publisher!
+        let pushed = client.push_revision(PushRevisionRequest {
+            project_ref: pref.clone(),
+            board: BoardSlug::main(),
+            title: "Sensor Node",
+            parent: None,
+            local_record: None,
+            initial_settings: Some(InitialProjectSettings {
+                visibility: Visibility::Private,
+                licence: None,
+                download: false,
+            }),
+            request_e2ee: false,
+            allow_browser_preview: false,
+            file_bytes: b"PK\x03\x04org-sensor-node-plaintext",
+            model_glb: b"glTF-sensor-node",
+            top_png: b"\x89PNG-top",
+            bottom_png: b"\x89PNG-bot",
+            bom: empty_redacted_bom(),
+            remix_of: None,
+            eco: None,
+            public_fab: None,
+            keypair: Some(&user_kp),
+            recipient_id: Some("acct-new-member"),
+            org_slug: Some(org_slug.clone()),
+            org_escrow: None,
+        })?;
+        let _ = handle.join();
+
+        assert!(pushed.created_project);
+        assert!(pushed.e2ee_enabled);
+        assert_eq!(pushed.visibility, Visibility::Private);
+        assert_eq!(pushed.key_epoch, Some(1));
+
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert_eq!(reqs.len(), 5);
+        assert!(
+            reqs.iter().all(|r| !r.starts_with("POST /v1/publisher ")),
+            "org workspace sync must NEVER require or call POST /v1/publisher"
+        );
+        assert!(reqs[2].starts_with("GET /v1/orgs/acme-hw/policy "));
+        assert!(reqs[3].starts_with("POST /v1/projects "));
+        let create_req: CreateProjectRequest = serde_json::from_str(extract_http_body(&reqs[3]))?;
+        assert_eq!(create_req.publisher.as_str(), "acme-hw");
+        assert_eq!(create_req.project.as_str(), "sensor-node");
+        assert_eq!(create_req.org_slug, Some(org_slug.clone()));
+        let init = create_req
+            .e2ee_init
+            .ok_or("expected org-enforced e2ee_init")?;
+        assert!(init.policy.enabled);
+        assert_eq!(
+            init.policy.org_escrow_pubkey_b64.as_deref(),
+            Some(escrow_pub_b64.as_str())
+        );
+        assert!(init.deks.deks.iter().any(|d| {
+            d.recipient_kind == RecipientKind::OrgEscrow && d.recipient_id == "acme-hw"
+        }));
+        let escrow_dek = unwrap_project_dek(&escrow_kp, &init.deks, "acme-hw/sensor-node", 1)?;
+        let upload: ProjectUpload = serde_json::from_str(extract_http_body(&reqs[4]))?;
+        let assets = upload.e2ee_assets.as_deref().ok_or("missing e2ee_assets")?;
+        let decoded = upload.decode()?;
+        assert_eq!(
+            decrypt_revision_asset(
+                &escrow_dek,
+                "acme-hw",
+                "sensor-node",
+                E2eeBlobAsset::File,
+                &assets.project,
+                &decoded.file
+            )?,
+            b"PK\x03\x04org-sensor-node-plaintext"
+        );
+
+        // Also verify non-E2EE brand-new org project explicitly sends POST /v1/projects
+        // with `org_slug: Some("acme-hw")` and never calls POST /v1/publisher!
+        let org_policy_plain = serde_json::to_vec(&json!({
+            "require_e2ee": false
+        }))?;
+        let created_plain = serde_json::to_vec(&json!({
+            "project": { "publisher": "acme-hw", "project": "plain-node" },
+            "title": "Plain Node",
+            "description": "",
+            "visibility": "private",
+            "org_slug": "acme-hw",
+            "role": "owner",
+            "e2ee_enabled": false,
+            "updated_at": 1_765_011_200u64
+        }))?;
+        let plain_pref = ProjectRef {
+            publisher: PublisherSlug::parse("acme-hw").ok_or("pub")?,
+            project: EntryName::parse("plain-node").ok_or("proj")?,
+        };
+        let (url2, seen2, handle2) = spawn_fixture(vec![
+            (404, "application/json", not_found.clone()),
+            (404, "application/json", not_found),
+            (200, "application/json", org_policy_plain),
+            (200, "application/json", created_plain),
+            (200, "application/json", rev_reply),
+        ])?;
+        let client2 = ProjectSyncClient::new(&url2, Secret::new("tok_org_plain").ok_or("tok")?)?;
+        let pushed2 = client2.push_revision(PushRevisionRequest {
+            project_ref: plain_pref,
+            board: BoardSlug::main(),
+            title: "Plain Node",
+            parent: None,
+            local_record: None,
+            initial_settings: Some(InitialProjectSettings {
+                visibility: Visibility::Private,
+                licence: None,
+                download: false,
+            }),
+            request_e2ee: false,
+            allow_browser_preview: false,
+            file_bytes: b"PK\x03\x04plain-org-board",
+            model_glb: b"glb",
+            top_png: b"top",
+            bottom_png: b"bot",
+            bom: empty_redacted_bom(),
+            remix_of: None,
+            eco: None,
+            public_fab: None,
+            keypair: None,
+            recipient_id: None,
+            org_slug: Some(org_slug.clone()),
+            org_escrow: None,
+        })?;
+        let _ = handle2.join();
+        assert!(pushed2.created_project);
+        assert!(!pushed2.e2ee_enabled);
+        let reqs2 = seen2.lock().map_err(|_| "lock")?;
+        assert_eq!(reqs2.len(), 5);
+        assert!(reqs2.iter().all(|r| !r.starts_with("POST /v1/publisher ")));
+        let create_req2: CreateProjectRequest = serde_json::from_str(extract_http_body(&reqs2[3]))?;
+        assert_eq!(create_req2.org_slug, Some(org_slug));
+        assert!(create_req2.e2ee_init.is_none());
         Ok(())
     }
 }

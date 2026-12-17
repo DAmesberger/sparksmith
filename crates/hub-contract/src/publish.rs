@@ -381,11 +381,17 @@ pub enum Moderation {
 }
 
 /// `POST /v1/publisher`: the account's publisher name (fixed after the
-/// first time) and a public key to add to it. Each machine has its own key.
+/// first time) and an optional Ed25519 signing public key to add to it.
+/// Each machine registering for catalog part publishing sends its own key;
+/// claiming a handle for project syncing / Hub Web omits `key`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublisherRequest {
     pub slug: PublisherSlug,
-    pub key: Ed25519Key,
+    /// Optional Ed25519 signing public key (only needed when registering a
+    /// Desktop signing device for catalog part publishing; omitted when
+    /// claiming a publisher handle for project syncing / Hub Web).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<Ed25519Key>,
 }
 
 /// An account's publisher: its name and every key it signs with (a

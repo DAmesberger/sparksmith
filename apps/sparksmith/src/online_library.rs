@@ -282,6 +282,19 @@ impl OnlineLibrary {
         }
     }
 
+    /// The signed-in account's personal publisher slug once known:
+    /// - `Some(Some(slug))` when the account has a publisher handle,
+    /// - `Some(None)` when the signed-in account has not claimed a handle yet,
+    /// - `None` when signed out or still reading account state.
+    pub fn account_publisher(&self) -> Option<Option<String>> {
+        match self.worker.client().known() {
+            Some(Known::SignedIn(Some(account))) => {
+                Some(account.publisher.map(|p| p.slug.as_str().to_owned()))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the online library is reachable (neither offline nor failed).
     pub fn is_connected(&self) -> bool {
         !matches!(

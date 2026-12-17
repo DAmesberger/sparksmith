@@ -140,8 +140,10 @@ impl Registry {
                         keys: Vec::new(),
                     },
                 };
-                if !publisher.keys.contains(&request.key) {
-                    publisher.keys.push(request.key);
+                if let Some(key) = request.key
+                    && !publisher.keys.contains(&key)
+                {
+                    publisher.keys.push(key);
                 }
                 uploads.publisher = Some(Some(publisher.clone()));
                 Some((200, vec![], json(&publisher)))
@@ -460,6 +462,61 @@ fn the_publisher_key_is_made_kept_and_registered_on_first_publish() -> TestResul
     let other = slug("someone-else")?;
     let fixed = client.publishing(Some(&other)).err().unwrap_or_default();
     assert!(fixed.contains("Your publisher name is maker"), "{fixed}");
+    Ok(())
+}
+
+/// An account that first claimed its handle via handle-only `POST /v1/publisher`
+/// (`key: None`, `keys: []`) seamlessly generates and registers its Desktop
+/// Ed25519 signing key on its first catalog part publish.
+#[test]
+fn first_part_publish_after_keyless_handle_claim_registers_signing_key() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (registry, url, _store, client) = signed_in(dir.path())?;
+    let maker = slug("maker")?;
+
+    // 1. Claim publisher handle without any signing key (`key: None`).
+    let sync_client = crate::project_sync::ProjectSyncClient::new(
+        &url,
+        crate::model::Secret::new(TOKEN).ok_or("token")?,
+    )?;
+    let claimed = sync_client.claim_publisher(&maker)?;
+    assert_eq!(claimed.slug, maker);
+    assert!(
+        claimed.keys.is_empty(),
+        "handle-only claim should leave keys empty"
+    );
+    assert_eq!(registry.uploads().registrations, 1);
+
+    // Account now has the publisher handle, with zero keys registered yet.
+    let publishing = client.publishing(None)?;
+    assert_eq!(publishing.publisher, maker);
+    assert_eq!(client.publisher_key(&maker)?, None);
+
+    // 2. First part publish automatically creates & registers the Ed25519 key!
+    let part = client.publish(publication(
+        &client,
+        "maker",
+        "ex-r0603",
+        "1.0.0",
+        Visibility::Public,
+    )?)?;
+    assert_eq!(part.id, "maker/ex-r0603");
+    let key = client
+        .publisher_key(&maker)?
+        .ok_or("part publish must create a Desktop Ed25519 signing key")?;
+    let registered = registry.account().publisher.ok_or("no publisher")?;
+    assert_eq!(registered.slug, maker);
+    assert_eq!(registered.keys, vec![key]);
+    assert_eq!(
+        registry.uploads().registrations,
+        2,
+        "1 handle claim + 1 key registration"
+    );
+    let uploads = registry.uploads();
+    let (_, bytes, _) = uploads.parts.first().ok_or("nothing uploaded")?;
+    let manifest = Manifest::decode(bytes)?;
+    assert_eq!(manifest.signatures.publisher.key, key);
+    manifest.verify_publisher()?;
     Ok(())
 }
 

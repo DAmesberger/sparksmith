@@ -880,7 +880,7 @@ fn publishing_vectors(
             "publisher-request.json",
             json(&PublisherRequest {
                 slug: project.publisher.clone(),
-                key: publisher_key,
+                key: Some(publisher_key),
             }),
         ),
         (

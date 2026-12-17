@@ -116,6 +116,10 @@ pub const MAJOR: u32 = 1;
 ///   `opaque-v1` wire types, `SnapshotId`, `snapshot_context`, `snapshot_manifest_aad`,
 ///   `snapshot_asset_aad`, 12 snapshot & Share PIN routes, `codes::SNAPSHOT_*`),
 ///   plus shared Rust/WebCrypto positive + negative golden vectors.
+/// - Handle-only publisher claim (`PublisherRequest::key` is `Option<Ed25519Key>`,
+///   omitted when claiming a handle for project sync / Hub Web without registering
+///   a Desktop signing key) and organization-namespaced projects
+///   (`CreateProjectRequest::org_slug` with `<org-slug>/<project>`).
 pub const MINOR: u32 = 16;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";

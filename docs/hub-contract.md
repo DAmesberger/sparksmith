@@ -49,7 +49,7 @@ An approved sign-in's reply (`DeviceTokenReply`) carries the same account `GET /
 
 | Route | Body, reply | Sign-in |
 | --- | --- | --- |
-| `POST /v1/publisher` | `PublisherRequest` (name and a public key), `Publisher` | always |
+| `POST /v1/publisher` | `PublisherRequest` (name and optional public key), `Publisher` | always |
 | `GET /v1/publisher/keys` | none, `PublisherKeys`: every key the account's publisher has had, oldest first, each with the machine it was registered from when the server knows it, when it was added and last used, and when it was revoked (since 1.3) | always |
 | `POST /v1/publisher/keys/{key}/revoke` | none; 204, also when it was revoked already; 404 for a key the account's publisher does not have (since 1.3) | always |
 | `POST /v1/parts` | `Submission` (manifest, bundle, visibility; a bundle reply's bound and the manifest's), 202 and its `PartRow` | always |
