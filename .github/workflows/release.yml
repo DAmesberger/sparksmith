@@ -1,5 +1,7 @@
 # A release, made by pushing the tag v<version> (docs/releasing.md):
-# - the version is checked first (`cargo xtask release-version`);
+# - the version and update-signing key are checked first with a fast Python 3
+#   script (no Rust compile; matches `cargo xtask release-version` and
+#   `cargo xtask update-signing`);
 # - each system's package is built for the update check and tried, as
 #   packages.yml does, and kept as an artifact;
 # - a separate job, which runs nothing it downloads, writes SHA256SUMS.txt
@@ -23,8 +25,6 @@ jobs:
       macos: ${{ steps.macos.outputs.configured }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install pinned Rust toolchain
-        run: rustup show active-toolchain
       - name: The tag names the workspace version, newer than every published release
         id: check
         env:
@@ -32,12 +32,114 @@ jobs:
         run: |
           published=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 200 \
             --json tagName --jq '.[].tagName')
-          # Word splitting on purpose: one argument per tag.
-          # shellcheck disable=SC2086
-          cargo xtask release-version "$GITHUB_REF_NAME" $published >> "$GITHUB_OUTPUT"
+          PUBLISHED="$published" python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import re
+          import sys
+
+          SEMVER_RE = re.compile(
+              r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+              r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)"
+              r"(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
+              r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
+          )
+
+          def parse_semver(text: str):
+              m = SEMVER_RE.fullmatch(text)
+              if not m:
+                  return None
+              major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+              pre = tuple(m.group(4).split(".")) if m.group(4) is not None else ()
+              build = m.group(5) or ""
+              return (major, minor, patch, pre, build)
+
+          def compare_semver(a, b) -> int:
+              if a[:3] != b[:3]:
+                  return -1 if a[:3] < b[:3] else 1
+              pre_a, pre_b = a[3], b[3]
+              if not pre_a and not pre_b:
+                  return 0
+              if not pre_a:
+                  return 1
+              if not pre_b:
+                  return -1
+              for x, y in zip(pre_a, pre_b):
+                  x_num, y_num = x.isdigit(), y.isdigit()
+                  if x_num and y_num:
+                      xi, yi = int(x), int(y)
+                      if xi != yi:
+                          return -1 if xi < yi else 1
+                  elif x_num != y_num:
+                      return -1 if x_num else 1
+                  elif x != y:
+                      return -1 if x < y else 1
+              if len(pre_a) != len(pre_b):
+                  return -1 if len(pre_a) < len(pre_b) else 1
+              return 0
+
+          section = None
+          workspace = None
+          with open("Cargo.toml", encoding="utf-8") as fh:
+              for raw in fh:
+                  line = raw.split("#", 1)[0].strip()
+                  if not line:
+                      continue
+                  if line.startswith("[") and line.endswith("]"):
+                      section = line[1:-1].strip()
+                      continue
+                  if section == "workspace.package":
+                      m = re.fullmatch(r'version\s*=\s*"([^"]+)"', line)
+                      if m:
+                          workspace = m.group(1)
+                          break
+          if workspace is None:
+              sys.exit("Cargo.toml has no [workspace.package] version")
+
+          parsed = parse_semver(workspace)
+          if parsed is None:
+              sys.exit(f"the workspace version {workspace} isn't semver")
+          if parsed[4]:
+              sys.exit(f"the workspace version {workspace} has build metadata; a release has none")
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != f"v{workspace}":
+              sys.exit(f"the tag {tag} isn't v{workspace}, the workspace version in Cargo.toml")
+
+          for raw_tag in os.environ.get("PUBLISHED", "").split():
+              trimmed = raw_tag.strip()
+              candidate = trimmed[1:] if trimmed.startswith("v") else trimmed
+              other = parse_semver(candidate)
+              if other is not None and compare_semver(other, parsed) >= 0:
+                  sys.exit(
+                      f"{workspace} isn't newer than the published release {raw_tag}; "
+                      "raise the workspace version"
+                  )
+
+          print(f"version={workspace}")
+          print(f"prerelease={'true' if parsed[3] else 'false'}")
+          PY
       - name: Whether the app expects signed releases
         id: signing
-        run: cargo xtask update-signing >> "$GITHUB_OUTPUT"
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          import sys
+
+          with open("crates/update/src/verify.rs", encoding="utf-8") as fh:
+              src = fh.read()
+          # Strip line and block comments so commented examples cannot match.
+          src = re.sub(r"/\*.*?\*/", "", src, flags=re.DOTALL)
+          src = re.sub(r"//[^\n]*", "", src)
+          m = re.search(
+              r"\bpub\s+const\s+PUBLIC_KEY\s*:\s*Option<\s*&(?:'static\s+)?str\s*>\s*=\s*"
+              r'(None|Some\(\s*"([^"]+)"\s*\))\s*;',
+              src,
+          )
+          if not m:
+              sys.exit("crates/update/src/verify.rs: could not parse `pub const PUBLIC_KEY`")
+          signed = m.group(1) != "None"
+          print(f"signed={'true' if signed else 'false'}")
+          PY
       - name: Whether macOS Developer ID signing secrets are configured
         id: macos
         env:

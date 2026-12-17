@@ -38,9 +38,8 @@ tiny-skia = "0.12"
 # outline imports as a board sketch, as the app and the CLI import it. Off by
 # default: the gates never build Solidcraft.
 sparksmith-solidcraft = { workspace = true, optional = true }
-
-# `package` on Windows, where no tool packs a zip (MIT; already in the tree).
-[target.'cfg(windows)'.dependencies]
+# `package` for Windows (native or cross-compiled from Linux), where deterministic
+# `.zip` archives are written directly without external tools (MIT; already in the tree).
 zip = { version = "9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [features]
