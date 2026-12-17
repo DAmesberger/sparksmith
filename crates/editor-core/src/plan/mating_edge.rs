@@ -366,8 +366,12 @@ pub fn analyze_mating_ports(project: &Project) -> MatingEdgeReport {
                 alignment_cos: cos,
                 edge_distance_mm: dist_mm,
                 detail: format!(
-                    "external port {}.{} misaligned with edge {:?}: cos={:.3}, dist={:.2} mm",
-                    c.designator, c.port_name, edge.name, cos, dist_mm
+                    "external port {}.{} misaligned with edge '{}': cos={:.3}, dist={:.2} mm",
+                    c.designator,
+                    c.port_name,
+                    edge.name.as_deref().unwrap_or("unnamed"),
+                    cos,
+                    dist_mm
                 ),
             });
         }

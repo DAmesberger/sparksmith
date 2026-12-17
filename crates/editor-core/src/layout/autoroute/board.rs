@@ -123,7 +123,7 @@ const MAX_RIPUP_TRIALS: usize = 56;
 /// victim budget escalates and the next round often succeeds); a second in a
 /// row means wider rip-up is not converging, and on dense boards each round
 /// costs tens of seconds.
-const MAX_STALLED_RIPUP_ROUNDS: usize = 2;
+const MAX_STALLED_RIPUP_ROUNDS: usize = 3;
 /// Stage 4d rip-up improvements attempted per board (worst first).
 const MAX_RIPUP_IMPROVEMENTS: usize = 12;
 /// Detour ratio (routed length over pad MST length) above which a net whose
@@ -4188,6 +4188,8 @@ fn choose_ripup_victims_inner(
             }
         }
     }
+    let limit = max_victims.clamp(1, 6);
+    let mut selected: Vec<Id> = Vec::with_capacity(limit);
     if !counts.is_empty() {
         let mut ranked: Vec<(u8, usize, i64, Id)> = counts
             .into_iter()
@@ -4213,20 +4215,21 @@ fn choose_ripup_victims_inner(
                 .then(y.2.cmp(&x.2))
                 .then(x.3.cmp(&y.3))
         });
-        return ranked
-            .into_iter()
-            .take(max_victims.clamp(1, 6))
-            .map(|(_, _, _, n)| n)
-            .collect();
+        selected.extend(ranked.into_iter().take(limit).map(|(_, _, _, n)| n));
+        if selected.len() >= limit {
+            return selected;
+        }
     }
 
-    // Fallback: pick unlocked foreign nets whose tracks or vias lie closest to
+    // Fallback / escalation fill: when cuts named fewer nets than `limit`
+    // (e.g. victim budget escalated from 2 -> 4 -> 6 on a tight pad-escape
+    // cave), fill remaining victim slots with unlocked foreign nets closest to
     // the endpoints `a`, `b` or straight segment `a -> b`, still preferring
     // higher-tier (global) victims over protected Tier 1 intra-block nets.
     let mut scored: BTreeMap<Id, f64> = BTreeMap::new();
     let search_radius = if max_victims >= 4 { 4.0 } else { 2.5 };
     for t in &project.tracks {
-        if t.locked || !victim_eligible(t.net) {
+        if t.locked || selected.contains(&t.net) || !victim_eligible(t.net) {
             continue;
         }
         let t_start = t.start_mm();
@@ -4243,7 +4246,7 @@ fn choose_ripup_victims_inner(
         }
     }
     for v in &project.vias {
-        if v.locked || !victim_eligible(v.net) {
+        if v.locked || selected.contains(&v.net) || !victim_eligible(v.net) {
             continue;
         }
         let v_pos = v.position_mm();
@@ -4280,11 +4283,13 @@ fn choose_ripup_victims_inner(
             .then(y.2.cmp(&x.2))
             .then(x.3.cmp(&y.3))
     });
-    ranked
-        .into_iter()
-        .take(max_victims.clamp(1, 6))
-        .map(|(_, _, _, n)| n)
-        .collect()
+    selected.extend(
+        ranked
+            .into_iter()
+            .take(limit.saturating_sub(selected.len()))
+            .map(|(_, _, _, n)| n),
+    );
+    selected
 }
 
 /// Select unlocked eligible foreign nets whose tracks or vias lie within
@@ -4631,6 +4636,30 @@ fn find_right_angle_bends_filtered(project: &Project, only_net: Option<Id>) -> V
             (pt[1] * 1000.0).round() as i64,
         )
     };
+    // Collect pad and via anchor points per layer: two tracks joining at 90° on
+    // a pad center or via barrel are pad/via connections (copper-land junctions),
+    // not free-trace 90° bends.
+    let mut anchors: BTreeMap<CopperLayer, Vec<Point>> = BTreeMap::new();
+    for pad in crate::layout::pads(project) {
+        if only_net.is_some_and(|n| pad.net != n) {
+            continue;
+        }
+        for l in project.stackup.layers() {
+            if pad.on(l) {
+                anchors.entry(l).or_default().push(pad.position);
+            }
+        }
+    }
+    for v in project.vias.iter() {
+        if only_net.is_some_and(|n| v.net != n) {
+            continue;
+        }
+        let vp = v.position.to_mm_f64();
+        for l in project.stackup.layers() {
+            anchors.entry(l).or_default().push(vp);
+        }
+    }
+
     let mut vertex_dirs: BTreeMap<Key, (Point, Vec<[f64; 2]>)> = BTreeMap::new();
     for t in &project.tracks {
         if only_net.is_some_and(|n| t.net != n) {
@@ -4663,6 +4692,13 @@ fn find_right_angle_bends_filtered(project: &Project, only_net: Option<Id>) -> V
     let mut out = Vec::new();
     for ((net, layer, _, _), (vertex, dirs)) in vertex_dirs {
         if dirs.len() == 2 {
+            let on_anchor = anchors.get(&layer).is_some_and(|pts| {
+                pts.iter()
+                    .any(|&a| (a[0] - vertex[0]).hypot(a[1] - vertex[1]) < 0.05)
+            });
+            if on_anchor {
+                continue;
+            }
             let dot = dirs[0][0] * dirs[1][0] + dirs[0][1] * dirs[1][1];
             if dot.abs() <= RIGHT_ANGLE_DOT_TOL {
                 out.push(RightAngleBend {
@@ -4696,10 +4732,10 @@ pub fn count_foreign_reference_plane_tracks(project: &Project) -> usize {
         .count()
 }
 
-/// Build an Opus B1 [`Sketch`] from `project`'s current copper and evaluate
-/// exact integer Maley cuts + Lagrangian congestion duals ([`CutCongestionDuals`],
-/// `λ_e`) for Track 3's Benders / Lagrangian outer co-optimization loop.
-pub fn extract_sketch_congestion_duals(project: &Project) -> CutCongestionDuals {
+/// Build an Opus B1 [`Sketch`] from `project`'s current copper, threading all
+/// signal tracks as [`HomotopyWord`]s and updating exact integer Maley cut
+/// Lagrangian congestion duals ([`CutCongestionDuals`], `λ_e`).
+pub fn build_routed_sketch(project: &Project) -> Sketch {
     let mut sketch = Sketch::from_project(project);
     let roles = resolve_layer_roles(project);
     let rules = crate::layout::limits::BoardRules::of(project);
@@ -4710,6 +4746,33 @@ pub fn extract_sketch_congestion_duals(project: &Project) -> CutCongestionDuals 
         None,
     ) * 1_000_000.0)
         .round() as i64;
+
+    // Index pad obstacles by net so track endpoints attach cleanly to their pad
+    // obstacles for zero-rip-up `Sketch::transport_words` evaluation.
+    let mut pads_by_net: BTreeMap<
+        Id,
+        Vec<(crate::layout::autoroute::sketch::ObstacleId, PointI64, i64)>,
+    > = BTreeMap::new();
+    for (&oid, obs) in &sketch.cdt.obstacles {
+        if let crate::layout::autoroute::sketch::ObstacleKind::Pad { net, .. } = obs.kind {
+            pads_by_net
+                .entry(net)
+                .or_default()
+                .push((oid, obs.center, obs.radius_nm));
+        }
+    }
+    let find_pad_obstacle = |net: Id, pt: PointI64| {
+        pads_by_net.get(&net).and_then(|pads| {
+            pads.iter()
+                .filter_map(|&(oid, center, radius)| {
+                    let d = pt.dist_nm(center);
+                    let tol = radius.saturating_add(50_000);
+                    (d <= tol).then_some((d, oid))
+                })
+                .min_by_key(|&(d, oid)| (d, oid))
+                .map(|(_, oid)| oid)
+        })
+    };
 
     // Group tracks by (net, layer) and thread their crossings into `sketch`.
     let mut by_net_layer: BTreeMap<(Id, SigLayer), Vec<&crate::model::Track>> = BTreeMap::new();
@@ -4732,13 +4795,15 @@ pub fn extract_sketch_congestion_duals(project: &Project) -> CutCongestionDuals 
         let mut steps = Vec::new();
         let mut first_pt = PointI64::ZERO;
         let mut last_pt = PointI64::ZERO;
+        let mut start_obs = None;
         for (i, t) in tracks.iter().enumerate() {
             let a = PointI64::from_point_nm(t.start);
             let b = PointI64::from_point_nm(t.end);
             if i == 0 {
                 first_pt = a;
+                start_obs = find_pad_obstacle(net, a);
                 steps.push(HomotopyStep::Access {
-                    obstacle: None,
+                    obstacle: start_obs,
                     point_nm: a,
                     layer: sl,
                 });
@@ -4759,9 +4824,10 @@ pub fn extract_sketch_congestion_duals(project: &Project) -> CutCongestionDuals 
                 });
             }
         }
-        if steps.len() > 1 {
+        if steps.len() > 1 || (!tracks.is_empty() && first_pt != last_pt) {
+            let end_obs = find_pad_obstacle(net, last_pt);
             steps.push(HomotopyStep::Access {
-                obstacle: None,
+                obstacle: end_obs,
                 point_nm: last_pt,
                 layer: sl,
             });
@@ -4774,8 +4840,8 @@ pub fn extract_sketch_congestion_duals(project: &Project) -> CutCongestionDuals 
                     width_nm,
                     clearance_nm: default_clr_nm,
                 },
-                start_obstacle: None,
-                end_obstacle: None,
+                start_obstacle: start_obs,
+                end_obstacle: end_obs,
                 start_nm: first_pt,
                 end_nm: last_pt,
                 steps,
@@ -4786,7 +4852,14 @@ pub fn extract_sketch_congestion_duals(project: &Project) -> CutCongestionDuals 
 
     let ref_pitch_nm = 250_000i64;
     sketch.update_congestion_duals(1_000_000, 500_000, ref_pitch_nm);
-    sketch.duals
+    sketch
+}
+
+/// Build an Opus B1 [`Sketch`] from `project`'s current copper and evaluate
+/// exact integer Maley cuts + Lagrangian congestion duals ([`CutCongestionDuals`],
+/// `λ_e`) for Track 3's Benders / Lagrangian outer co-optimization loop.
+pub fn extract_sketch_congestion_duals(project: &Project) -> CutCongestionDuals {
+    build_routed_sketch(project).duals
 }
 
 #[cfg(test)]

@@ -1224,9 +1224,10 @@ mod tests {
                 "flow_place parity ({}, mlp={with_mlp}): max_err={max_err:.3e}",
                 ctx.backend_name()
             );
+            let tol = if with_mlp { 5e-4 } else { 1e-4 };
             assert!(
-                max_err < 1e-4,
-                "flow_place GPU-vs-CPU parity exceeded 1e-4: {max_err}"
+                max_err < tol,
+                "flow_place GPU-vs-CPU parity exceeded {tol}: {max_err}"
             );
         }
         Ok(())

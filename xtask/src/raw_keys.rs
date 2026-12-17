@@ -161,8 +161,8 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "assistant.rs",
-        1,
-        "text field: Enter sends the message being typed in the assistant's composer (Shift+Enter breaks the line)",
+        2,
+        "text field: Enter sends the message in the Design/Quick Ask composers (Shift+Enter breaks the line) and commits the inline thread rename",
     ),
 ];
 

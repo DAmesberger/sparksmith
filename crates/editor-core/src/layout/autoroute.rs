@@ -31,10 +31,10 @@ pub use crate::model::{LayerRole, SignalPolicy};
 pub use blueprint::BlockBlueprintAdherence;
 pub use board::{
     AutorouteHooks, AutoroutePlan, AutorouteProgress, AutorouteReport, AutorouteStage,
-    RIGHT_ANGLE_DOT_TOL, RightAngleBend, StageGradeSummary, count_foreign_reference_plane_tracks,
-    count_right_angle_bends, count_right_angle_bends_on_net, extract_sketch_congestion_duals,
-    find_right_angle_bends, plan_autoroute, plan_autoroute_with_hooks,
-    plan_autoroute_with_strategy_and_hooks,
+    RIGHT_ANGLE_DOT_TOL, RightAngleBend, StageGradeSummary, build_routed_sketch,
+    count_foreign_reference_plane_tracks, count_right_angle_bends, count_right_angle_bends_on_net,
+    extract_sketch_congestion_duals, find_right_angle_bends, plan_autoroute,
+    plan_autoroute_with_hooks, plan_autoroute_with_strategy_and_hooks,
 };
 pub use connect::{
     ConnectReport, DifferentialEndpoint, DifferentialEndpointKind, RouteConnectRequest,
@@ -96,6 +96,7 @@ pub use wavefront::{
 };
 
 #[cfg(test)]
+#[path = "autoroute/tests/pregate.rs"]
 mod pregate_tests;
 
 #[cfg(test)]

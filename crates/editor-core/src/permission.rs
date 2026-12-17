@@ -40,7 +40,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "layout",
-        (2, 0),
+        (2, 1),
         "Layout",
         "Place parts, route copper, vias, fills, keepouts, pairs and the board shape.",
     ),
@@ -76,7 +76,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "model3d",
-        (3, 0),
+        (3, 1),
         "3D model",
         "The exact 3D export, the board interface, the assembly link, multi-board assemblies and part files.",
     ),

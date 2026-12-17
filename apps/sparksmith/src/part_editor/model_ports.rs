@@ -438,7 +438,6 @@ fn port_section_body(
                     ui.label(
                         RichText::new(&port.name)
                             .size(t.font_label)
-                            .strong()
                             .color(t.form_ink),
                     );
                     ui.label(
@@ -574,12 +573,19 @@ fn render_port_inline_editor(
         );
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_4;
-            for (idx, prefix) in [(0, "X "), (1, "Y "), (2, "Z ")] {
-                ui.add_sized(
+            for (idx, id) in [(0, "ox"), (1, "oy"), (2, "oz")] {
+                ui.allocate_ui_with_layout(
                     vec2(triple_w, t.control_height),
-                    egui::DragValue::new(&mut ed.origin_mm[idx])
-                        .speed(0.1)
-                        .prefix(prefix),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let _ = kit::number_field(
+                            ui,
+                            id,
+                            &mut ed.origin_mm[idx],
+                            "mm",
+                            -1000.0..=1000.0,
+                        );
+                    },
                 );
             }
         });
@@ -664,24 +670,33 @@ fn render_port_inline_editor(
                 );
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = t.space_4;
-                    ui.add_sized(
+                    ui.allocate_ui_with_layout(
                         vec2(triple_w, t.control_height),
-                        egui::DragValue::new(&mut ed.pitch_mm)
-                            .speed(0.05)
-                            .range(0.1..=50.0)
-                            .suffix("mm"),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let _ =
+                                kit::number_field(ui, "pitch", &mut ed.pitch_mm, "mm", 0.1..=50.0);
+                        },
                     );
-                    ui.add_sized(
+                    ui.allocate_ui_with_layout(
                         vec2(triple_w, t.control_height),
-                        egui::DragValue::new(&mut ed.positions)
-                            .range(1..=256)
-                            .prefix("P "),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let mut pos_f = f64::from(ed.positions);
+                            if kit::number_field(ui, "positions", &mut pos_f, "", 1.0..=256.0) {
+                                ed.positions = pos_f.round().clamp(1.0, 256.0) as u32;
+                            }
+                        },
                     );
-                    ui.add_sized(
+                    ui.allocate_ui_with_layout(
                         vec2(triple_w, t.control_height),
-                        egui::DragValue::new(&mut ed.rows)
-                            .range(1..=16)
-                            .prefix("R "),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let mut rows_f = f64::from(ed.rows);
+                            if kit::number_field(ui, "rows", &mut rows_f, "", 1.0..=16.0) {
+                                ed.rows = rows_f.round().clamp(1.0, 16.0) as u32;
+                            }
+                        },
                     );
                 });
             }
@@ -695,18 +710,23 @@ fn render_port_inline_editor(
                 );
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = t.space_4;
-                    ui.add_sized(
+                    ui.allocate_ui_with_layout(
                         vec2(pair_w, t.control_height),
-                        egui::DragValue::new(&mut ed.pitch_mm)
-                            .speed(0.05)
-                            .range(0.1..=50.0)
-                            .suffix("mm"),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let _ =
+                                kit::number_field(ui, "pitch", &mut ed.pitch_mm, "mm", 0.1..=50.0);
+                        },
                     );
-                    ui.add_sized(
+                    ui.allocate_ui_with_layout(
                         vec2(pair_w, t.control_height),
-                        egui::DragValue::new(&mut ed.positions)
-                            .range(1..=256)
-                            .prefix("Pos "),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let mut pos_f = f64::from(ed.positions);
+                            if kit::number_field(ui, "positions", &mut pos_f, "", 1.0..=256.0) {
+                                ed.positions = pos_f.round().clamp(1.0, 256.0) as u32;
+                            }
+                        },
                     );
                 });
             }
@@ -719,12 +739,13 @@ fn render_port_inline_editor(
                         .size(t.font_small)
                         .color(t.form_dim),
                 );
-                ui.add_sized(
+                ui.allocate_ui_with_layout(
                     vec2(field_w, t.control_height),
-                    egui::DragValue::new(&mut ed.pitch_mm)
-                        .speed(0.05)
-                        .range(0.2..=50.0)
-                        .suffix(" mm"),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let _ =
+                            kit::number_field(ui, "diameter", &mut ed.pitch_mm, "mm", 0.2..=50.0);
+                    },
                 );
             }
             PortInterface::PanelIo { .. } | PortInterface::Custom { .. } => {}
@@ -736,26 +757,34 @@ fn render_port_inline_editor(
         if ed.has_keepout {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = t.space_4;
-                ui.add_sized(
+                ui.allocate_ui_with_layout(
                     vec2(triple_w, t.control_height),
-                    egui::DragValue::new(&mut ed.keepout_w_mm)
-                        .speed(0.1)
-                        .range(0.5..=200.0)
-                        .prefix("W "),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let _ =
+                            kit::number_field(ui, "kw", &mut ed.keepout_w_mm, "mm", 0.5..=200.0);
+                    },
                 );
-                ui.add_sized(
+                ui.allocate_ui_with_layout(
                     vec2(triple_w, t.control_height),
-                    egui::DragValue::new(&mut ed.keepout_h_mm)
-                        .speed(0.1)
-                        .range(0.5..=200.0)
-                        .prefix("H "),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let _ =
+                            kit::number_field(ui, "kh", &mut ed.keepout_h_mm, "mm", 0.5..=200.0);
+                    },
                 );
-                ui.add_sized(
+                ui.allocate_ui_with_layout(
                     vec2(triple_w, t.control_height),
-                    egui::DragValue::new(&mut ed.keepout_reach_mm)
-                        .speed(0.2)
-                        .range(0.5..=200.0)
-                        .prefix("R "),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let _ = kit::number_field(
+                            ui,
+                            "kr",
+                            &mut ed.keepout_reach_mm,
+                            "mm",
+                            0.5..=200.0,
+                        );
+                    },
                 );
             });
         }

@@ -17,7 +17,9 @@
 //!
 //! Lives in `crate::plan` so `crate::layout` never imports `crate::plan`
 //! (preserving the `core-modules` layering invariant).
-use super::co_opt::{CongestionFeedback, DefaultCongestionFeedback, compute_separation_forces};
+use super::co_opt::{
+    CongestionFeedback, SketchEscapeCongestionFeedback, compute_separation_forces,
+};
 use super::place::PlacedObstacles;
 use super::pose_solver::{PoseSolverConfig, optimize_poses_with_config};
 use super::propose::{
@@ -449,7 +451,7 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
         // duals and open/congested net boosts directly into `pose_solver` (never
         // touching `locked` placements!).
         if options.optimize_placement && round_best.as_ref().is_none_or(|(bs, ..)| bs.clean != 1) {
-            let fb = DefaultCongestionFeedback::new(profile.clone());
+            let fb = SketchEscapeCongestionFeedback::new(profile.clone());
             let snap = fb.extract_congestion(&best_project, &best_report);
             let (sep_forces, boost_nets) = compute_separation_forces(&best_project, &snap);
             if !boost_nets.is_empty() || !sep_forces.is_empty() {

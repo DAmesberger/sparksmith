@@ -1331,6 +1331,14 @@ impl Assistant {
         });
     }
 
+    /// Consume an unmodified Enter press to submit a chat composer (Shift+Enter
+    /// remains available to insert a newline).
+    fn consume_composer_enter(ui: &mut Ui) -> bool {
+        ui.input_mut(|i| {
+            !i.modifiers.any() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+        })
+    }
+
     /// Ephemeral `"Quick Ask / Help"` body (transcript + bottom-anchored
     /// composer). Completely independent of Design chat state & busy lock.
     fn render_quick_ask_body(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -1354,12 +1362,7 @@ impl Assistant {
             let can_send = !self.quick_ask.running
                 && has_text
                 && !matches!(self.conversation.state, State::NotSetUp(_));
-            if focused
-                && ui.input_mut(|i| {
-                    !i.modifiers.any() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                })
-                && can_send
-            {
+            if focused && Self::consume_composer_enter(ui) && can_send {
                 actions.push(Action::SendQuickAsk);
             }
             let box_frame = egui::Frame::NONE
@@ -2790,12 +2793,7 @@ impl Assistant {
         // While the `/` menu shows, Enter is its own (the `@` list took
         // its keys already).
         let slash = self.slash();
-        if focused
-            && !slash
-            && ui.input_mut(|i| {
-                !i.modifiers.any() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-            })
-        {
+        if focused && !slash && Self::consume_composer_enter(ui) {
             if can_steer {
                 actions.push(Action::Steer);
             } else if can_send {

@@ -10,8 +10,9 @@ use egui::accesskit::Role;
 /// popover; that node.
 fn reveal(ax: &mut Ax, role: Role, name: &str) -> Fallible<super::ax_harness::Node> {
     let view = ax.app.scene.viewport.rect().ok_or("no 3D view")?;
-    // The popover's bottom, above the hint line and the navigation bar.
-    let bottom = view.bottom() - crate::kit::navigation_band() - 8.0;
+    // The popover's scrollable bottom, above the sticky Export Studio Render
+    // footer, hint line, and navigation bar.
+    let bottom = view.bottom() - crate::kit::navigation_band() - 72.0;
     let inside = egui::pos2(view.left() + 120.0, bottom - 120.0);
     for _ in 0..60 {
         let node = ax.find(role, name)?;
@@ -55,7 +56,7 @@ fn layers_open(engine: Engine) -> Fallible<Ax> {
 fn the_pdn_dropdowns_in_the_layers_popover_choose_mode_and_rail() -> Fallible {
     let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
     let mut ax = layers_open(Engine::showcase()?)?;
-    let rails = crate::pdn_heatmap::discover_power_rails(ax.app.engine.project());
+    let (rails, _) = crate::pdn_heatmap::filtered_power_rails(ax.app.engine.project(), false);
     let (last_rail, last_name) = rails
         .last()
         .cloned()

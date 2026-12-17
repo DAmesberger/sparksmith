@@ -3483,4 +3483,67 @@ mod tests {
         assert!(POST_SHADER_SOURCE.contains("tone_agx_studio"));
         assert!(POST_SHADER_SOURCE.contains("fs_accum"));
     }
+
+    #[test]
+    fn wgsl_shaders_never_call_entry_points_directly() {
+        for (label, source) in [
+            ("PCB_SHADER_SOURCE", PCB_SHADER_SOURCE),
+            ("POST_SHADER_SOURCE", POST_SHADER_SOURCE),
+        ] {
+            // Strip line comments and collect every @vertex / @fragment / @compute
+            // entry-point function name.
+            let stripped: Vec<&str> = source
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect();
+            let mut entry_points: Vec<(usize, String)> = Vec::new();
+            let mut pending_stage = false;
+            for (idx, line) in stripped.iter().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.contains("@vertex")
+                    || trimmed.contains("@fragment")
+                    || trimmed.contains("@compute")
+                {
+                    pending_stage = true;
+                }
+                if pending_stage && let Some(rest) = trimmed.split("fn ").nth(1) {
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() {
+                        entry_points.push((idx, name));
+                    }
+                    pending_stage = false;
+                }
+            }
+            assert!(
+                !entry_points.is_empty(),
+                "{label} must declare at least one WGSL entry point"
+            );
+            // Verify no entry point is ever invoked as `name(` on any non-declaration line.
+            for (decl_line, ep_name) in &entry_points {
+                let call_pat = format!("{ep_name}(");
+                for (line_idx, line) in stripped.iter().enumerate() {
+                    if line_idx == *decl_line {
+                        continue;
+                    }
+                    let mut search_start = 0usize;
+                    while let Some(rel) = line[search_start..].find(&call_pat) {
+                        let abs = search_start + rel;
+                        let prev_is_ident = abs > 0
+                            && (line.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                                || line.as_bytes()[abs - 1] == b'_');
+                        assert!(
+                            prev_is_ident,
+                            "{label} line {} calls WGSL entry point `{ep_name}` directly (illegal in WGSL/naga; extract a helper fn instead): {}",
+                            line_idx + 1,
+                            line.trim()
+                        );
+                        search_start = abs + call_pat.len();
+                    }
+                }
+            }
+        }
+    }
 }

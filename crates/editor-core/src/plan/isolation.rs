@@ -70,6 +70,16 @@ impl IsolationDomain {
     }
 }
 
+impl std::fmt::Display for IsolationDomain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Primary => f.write_str("primary"),
+            Self::Isolated(k) => write!(f, "isolated-{k}"),
+            Self::Unassigned => f.write_str("unassigned"),
+        }
+    }
+}
+
 /// Terminal & pad geometry belonging to one domain side of a barrier component.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BarrierPadGroup {
@@ -502,10 +512,11 @@ pub fn analyze_isolation(project: &Project) -> IsolationPlan {
                     .take(6)
                     .map(|&nid| project.net_name(nid).to_string())
                     .collect();
+                let dom_list: Vec<String> = seeded.iter().map(ToString::to_string).collect();
                 structural_shorts.push(IsolationViolation::DomainShort {
                     detail: format!(
-                        "mutually isolated domains {:?} are electrically connected via non-barrier nets [{}]",
-                        seeded,
+                        "mutually isolated domains [{}] are electrically connected via non-barrier nets [{}]",
+                        dom_list.join(", "),
                         names.join(", ")
                     ),
                 });
@@ -751,7 +762,7 @@ fn classify_barrier_component(
         return IsolationComponentRole::UnverifiedMixedDomain {
             domains: distinct_doms,
             reason: format!(
-                "pads of domains {dom_a:?} and {dom_b:?} are not linearly separable along bridge axis (gap {sep_gap_mm:.3} mm)"
+                "pads of domains {dom_a} and {dom_b} are not linearly separable along bridge axis (gap {sep_gap_mm:.3} mm)"
             ),
         };
     }

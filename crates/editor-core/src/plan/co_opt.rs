@@ -35,13 +35,19 @@ use super::silkscreen::{SilkscreenSolveConfig, SilkscreenSolveReport, solve_silk
 use crate::diagnostics::{Error, Result};
 use crate::functions::{Direction, SignalKind};
 use crate::geometry::{Bounds, Point, distance};
-use crate::ids::{Endpoint, FunctionId, Id, TerminalId};
+use crate::ids::{Endpoint, FunctionId, Id, PadId, TerminalId};
 use crate::instances;
 use crate::layout::arrange::PartMove;
-use crate::layout::autoroute::board::{AutorouteHooks, AutorouteReport};
+use crate::layout::autoroute::board::{
+    AutorouteHooks, AutorouteReport, build_routed_sketch, extract_sketch_congestion_duals,
+};
 use crate::layout::autoroute::diagnostics::diagnose_board;
+use crate::layout::autoroute::escape::{EscapeCongestionSummary, analyze_escape_congestion};
 use crate::layout::autoroute::global::AutorouteBrief;
 use crate::layout::autoroute::profile::RoutingProfile;
+use crate::layout::autoroute::sketch::{
+    CutCongestionDuals, CutForceSensitivity, ObstacleId, ObstacleKind, PointI64, RibbonToken,
+};
 use crate::layout::autoroute::strategy::{RoutingStrategy, plan_autoroute_with_strategy_and_hooks};
 use crate::layout::autoroute::synth::{
     CraftsmanshipMetrics, apply_plan_to_clone, evaluate_craftsmanship,
@@ -345,6 +351,346 @@ impl CongestionFeedback for DefaultCongestionFeedback {
             swept_nets,
             preserved_homotopy_nets,
             estimated_dual_delta_micro: -250_000,
+        }
+    }
+}
+
+/// Full Track 1 + Track 2 + Track 3 [`CongestionFeedback`] provider.
+///
+/// Bridges:
+/// - Track 1 Opus B1 Topological Sketch ([`extract_sketch_congestion_duals`],
+///   [`CutCongestionDuals`], [`CutForceSensitivity`]) into
+///   [`CongestionSnapshot::cut_duals`] (`λ_e`),
+/// - Track 2 Cyclic Perimeter DP Escape ([`analyze_escape_congestion`],
+///   [`EscapeCongestionSummary`]) into [`CongestionSnapshot::escape_congestion`],
+/// - Track 1 Zero-Rip-Up Homotopy Transport (`Sketch::transport_obstacles_by_delta`
+///   and `Sketch::transport_words`) into [`CongestionFeedback::evaluate_shift_feasibility`].
+///
+/// Cleanly falls back to [`DefaultCongestionFeedback`] when no routed sketch
+/// copper exists on the board yet or when coarse-pitch diagnostics complement
+/// fine-pitch perimeter escape pressure.
+#[derive(Clone, Debug, Default)]
+pub struct SketchEscapeCongestionFeedback {
+    pub profile: RoutingProfile,
+    fallback: DefaultCongestionFeedback,
+}
+
+impl SketchEscapeCongestionFeedback {
+    pub fn new(profile: RoutingProfile) -> Self {
+        Self {
+            fallback: DefaultCongestionFeedback::new(profile.clone()),
+            profile,
+        }
+    }
+}
+
+fn ribbon_nets(token: &RibbonToken) -> [Option<Id>; 2] {
+    match token {
+        RibbonToken::SingleEnded { net, .. } => [Some(*net), None],
+        RibbonToken::DiffPairRibbon {
+            pos_net, neg_net, ..
+        } => [Some(*pos_net), Some(*neg_net)],
+    }
+}
+
+impl CongestionFeedback for SketchEscapeCongestionFeedback {
+    fn extract_congestion(
+        &self,
+        project: &Project,
+        report: &AutorouteReport,
+    ) -> CongestionSnapshot {
+        let mut snap = CongestionSnapshot::default();
+        for row in &report.nets {
+            if row.open_connections > 0 {
+                snap.open_nets.insert(row.net);
+            }
+        }
+
+        // 1. Track 1 Opus B1 Topological Sketch cut duals `λ_e` + force sensitivities.
+        let duals: CutCongestionDuals = extract_sketch_congestion_duals(project);
+        if !duals.violated_cuts.is_empty() {
+            let sketch = build_routed_sketch(project);
+            let sensitivities: Vec<CutForceSensitivity> =
+                duals.export_force_sensitivities(&sketch.cdt);
+            for (idx, sens) in sensitivities.iter().enumerate() {
+                let overflow_mm = (sens.overflow_nm as f64) / 1_000_000.0;
+                let lambda_micro = duals
+                    .lambda_micro
+                    .get(&sens.cut)
+                    .copied()
+                    .unwrap_or_else(|| (sens.lambda * 1_000_000.0).round() as i64);
+                let mid_a = sens.pos_a_nm.to_mm();
+                let mid_b = sens.pos_b_nm.to_mm();
+                let midpoint_mm = [(mid_a[0] + mid_b[0]) * 0.5, (mid_a[1] + mid_b[1]) * 0.5];
+
+                let mut blocking: BTreeSet<Id> = BTreeSet::new();
+                let mut affected: BTreeSet<Id> = BTreeSet::new();
+                for obs_opt in [sens.obstacle_a, sens.obstacle_b] {
+                    if let Some(oid) = obs_opt
+                        && let Some(obs) = sketch.cdt.obstacles.get(&oid)
+                        && let ObstacleKind::Pad { instance, net } = obs.kind
+                    {
+                        blocking.insert(instance);
+                        affected.insert(net);
+                    }
+                }
+                if let Some(rep) = duals.violated_cuts.get(idx) {
+                    for &wid in &rep.crossing_wires {
+                        if let Some(word) = sketch.wires.get(&wid) {
+                            for net in ribbon_nets(&word.ribbon).into_iter().flatten() {
+                                affected.insert(net);
+                            }
+                        }
+                    }
+                }
+
+                snap.total_overflow_micro =
+                    snap.total_overflow_micro.saturating_add(sens.overflow_nm);
+                snap.cut_duals.push(CutDual {
+                    cut_id: format!("sketch_cut_{idx}"),
+                    midpoint_mm,
+                    normal: sens.unit_dir_on_a,
+                    lambda_micro,
+                    overflow_mm,
+                    affected_nets: affected.into_iter().collect(),
+                    blocking_instances: blocking.into_iter().collect(),
+                });
+            }
+        }
+
+        // 2. Track 2 Cyclic Perimeter DP escape congestion (`EscapeCongestionSummary`).
+        let escape_summary: EscapeCongestionSummary = analyze_escape_congestion(project, &[]);
+        let pad_net_map: BTreeMap<(Id, PadId), Id> = layout::pads(project)
+            .into_iter()
+            .map(|p| ((p.instance, p.pad), p.net))
+            .collect();
+        let mut covered_escape_insts: BTreeSet<Id> = BTreeSet::new();
+
+        for comp in &escape_summary.components {
+            let mut blocked_nets: BTreeSet<Id> = BTreeSet::new();
+            for &pid in &comp.blocked_pads {
+                if let Some(&nid) = pad_net_map.get(&(comp.instance, pid)) {
+                    blocked_nets.insert(nid);
+                }
+            }
+            for &open_nid in &snap.open_nets {
+                if let Some(net) = project.net(open_nid)
+                    && net.terminals.iter().any(|ep| ep.instance == comp.instance)
+                {
+                    blocked_nets.insert(open_nid);
+                }
+            }
+            if comp.pressure_ppm == 0 && blocked_nets.is_empty() {
+                continue;
+            }
+            let best_side = comp
+                .sides
+                .iter()
+                .max_by_key(|s| (s.blocked_count, s.pressure_ppm, s.via_drop_count));
+            let congested_side_normal = best_side.map_or([1.0, 0.0], |s| {
+                let nx = f64::from(s.outward_normal[0]);
+                let ny = f64::from(s.outward_normal[1]);
+                let len = nx.hypot(ny);
+                if len > 1e-6 {
+                    [nx / len, ny / len]
+                } else {
+                    [1.0, 0.0]
+                }
+            });
+            covered_escape_insts.insert(comp.instance);
+            snap.escape_congestion.push(EscapeCongestion {
+                instance: comp.instance,
+                escape_pressure_micro: i64::from(comp.pressure_ppm),
+                congested_side_normal,
+                blocked_nets: blocked_nets.into_iter().collect(),
+            });
+        }
+
+        // 3. Clean fallback merge when no routed sketch cuts exist yet or coarse-pitch
+        //    ICs have open nets outside fine-pitch perimeter DP scope.
+        if snap.cut_duals.is_empty() || !snap.open_nets.is_empty() {
+            let fb_snap = self.fallback.extract_congestion(project, report);
+            if snap.cut_duals.is_empty() {
+                snap.cut_duals = fb_snap.cut_duals;
+                snap.total_overflow_micro = fb_snap.total_overflow_micro;
+            }
+            for esc in fb_snap.escape_congestion {
+                if !covered_escape_insts.contains(&esc.instance) {
+                    snap.escape_congestion.push(esc);
+                }
+            }
+        }
+
+        snap
+    }
+
+    fn evaluate_shift_feasibility(
+        &self,
+        project: &Project,
+        proposed_moves: &[PartMove],
+    ) -> ShiftFeasibility {
+        let mut moved_insts: BTreeSet<Id> = BTreeSet::new();
+        for mv in proposed_moves {
+            if is_placement_locked(project, mv.instance) {
+                return ShiftFeasibility {
+                    feasible: false,
+                    swept_nets: BTreeSet::new(),
+                    preserved_homotopy_nets: 0,
+                    estimated_dual_delta_micro: 0,
+                };
+            }
+            moved_insts.insert(mv.instance);
+        }
+
+        if proposed_moves.is_empty() {
+            let routed_nets: BTreeSet<Id> = project.tracks.iter().map(|t| t.net).collect();
+            return ShiftFeasibility {
+                feasible: true,
+                swept_nets: BTreeSet::new(),
+                preserved_homotopy_nets: routed_nets.len(),
+                estimated_dual_delta_micro: 0,
+            };
+        }
+
+        let sketch = build_routed_sketch(project);
+        if sketch.wires.is_empty() {
+            return self
+                .fallback
+                .evaluate_shift_feasibility(project, proposed_moves);
+        }
+
+        // Check whether all proposed moves are a uniform pure translation (same delta,
+        // no rotation change, no Top<->Bottom flip) so we can invoke
+        // `Sketch::transport_obstacles_by_delta`; otherwise compute exact per-obstacle
+        // targets and invoke `Sketch::transport_words`.
+        let mut uniform_delta: Option<(i64, i64)> = None;
+        let mut is_uniform_translation = true;
+        for mv in proposed_moves {
+            let Some(old_pl) = project.placement_of(mv.instance) else {
+                is_uniform_translation = false;
+                break;
+            };
+            let rot_same = (mv.rotation_deg - old_pl.rotation_deg()).abs() <= 1e-4;
+            if !rot_same || mv.layer != old_pl.layer {
+                is_uniform_translation = false;
+                break;
+            }
+            let old_nm = PointI64::from_point_nm(old_pl.position);
+            let new_nm = PointI64::from_mm_rounded(mv.position);
+            let delta = (
+                new_nm.x.saturating_sub(old_nm.x),
+                new_nm.y.saturating_sub(old_nm.y),
+            );
+            match uniform_delta {
+                None => uniform_delta = Some(delta),
+                Some(prev) if prev == delta => {}
+                Some(_) => {
+                    is_uniform_translation = false;
+                    break;
+                }
+            }
+        }
+
+        let before_overflow_nm: i64 = sketch
+            .violated_maley_cuts()
+            .iter()
+            .map(|c| c.overflow_nm)
+            .fold(0i64, i64::saturating_add);
+
+        let (_moved_sketch, transport_res) =
+            if is_uniform_translation && let Some(delta_nm) = uniform_delta {
+                let moved_obs: BTreeSet<ObstacleId> = sketch
+                    .cdt
+                    .obstacles
+                    .iter()
+                    .filter_map(|(&oid, obs)| match obs.kind {
+                        ObstacleKind::Pad { instance, .. } if moved_insts.contains(&instance) => {
+                            Some(oid)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                sketch.transport_obstacles_by_delta(&moved_obs, delta_nm)
+            } else {
+                let move_by_inst: BTreeMap<Id, &PartMove> =
+                    proposed_moves.iter().map(|mv| (mv.instance, mv)).collect();
+                let mut moved_map: BTreeMap<ObstacleId, PointI64> = BTreeMap::new();
+                for (&oid, obs) in &sketch.cdt.obstacles {
+                    let ObstacleKind::Pad { instance, .. } = obs.kind else {
+                        continue;
+                    };
+                    let Some(mv) = move_by_inst.get(&instance) else {
+                        continue;
+                    };
+                    let Some(old_pl) = project.placement_of(instance) else {
+                        continue;
+                    };
+                    let old_pos = old_pl.position_mm();
+                    let pad_mm = obs.center.to_mm();
+                    let rel = [pad_mm[0] - old_pos[0], pad_mm[1] - old_pos[1]];
+                    let d_rad = (mv.rotation_deg - old_pl.rotation_deg()).to_radians();
+                    let (sin_a, cos_a) = d_rad.sin_cos();
+                    let rx = rel[0] * cos_a - rel[1] * sin_a;
+                    let ry = rel[0] * sin_a + rel[1] * cos_a;
+                    let target = [mv.position[0] + rx, mv.position[1] + ry];
+                    moved_map.insert(oid, PointI64::from_mm_rounded(target));
+                }
+                sketch.transport_words(&moved_map)
+            };
+
+        // Hard invariant: locked obstacles must exhibit exact 0 nm drift.
+        if transport_res.locked_drift_nm > 0 {
+            return ShiftFeasibility {
+                feasible: false,
+                swept_nets: BTreeSet::new(),
+                preserved_homotopy_nets: 0,
+                estimated_dual_delta_micro: 0,
+            };
+        }
+
+        // Incident nets of moved instances must re-attach/re-route; additionally,
+        // any wire physically swept by a moved obstacle must be locally ripped up.
+        let mut swept_nets: BTreeSet<Id> = BTreeSet::new();
+        for net in &project.nets {
+            if net
+                .terminals
+                .iter()
+                .any(|ep| moved_insts.contains(&ep.instance))
+            {
+                swept_nets.insert(net.id);
+            }
+        }
+        for wid in &transport_res.swept_wires {
+            if let Some(word) = sketch.wires.get(wid) {
+                for net in ribbon_nets(&word.ribbon).into_iter().flatten() {
+                    swept_nets.insert(net);
+                }
+            }
+        }
+
+        let mut preserved_nets: BTreeSet<Id> = BTreeSet::new();
+        for wid in &transport_res.preserved_wires {
+            if let Some(word) = sketch.wires.get(wid) {
+                for net in ribbon_nets(&word.ribbon).into_iter().flatten() {
+                    if !swept_nets.contains(&net) {
+                        preserved_nets.insert(net);
+                    }
+                }
+            }
+        }
+
+        let after_overflow_nm: i64 = transport_res
+            .violated_cuts
+            .iter()
+            .map(|c| c.overflow_nm)
+            .fold(0i64, i64::saturating_add);
+        let estimated_dual_delta_micro = after_overflow_nm.saturating_sub(before_overflow_nm);
+
+        ShiftFeasibility {
+            feasible: true,
+            swept_nets,
+            preserved_homotopy_nets: preserved_nets.len(),
+            estimated_dual_delta_micro,
         }
     }
 }
@@ -1187,6 +1533,20 @@ pub fn apply_opt_in_bottom_smt_flips(
 // ---------------------------------------------------------------------------
 // Main Benders / Lagrangian Outer Co-Optimization Loop
 // ---------------------------------------------------------------------------
+
+/// Execute [`run_co_opt_loop`] using the default integrated Track 1 + Track 2
+/// [`SketchEscapeCongestionFeedback`] provider (with [`DefaultCongestionFeedback`]
+/// automatic fallback when no sketch copper exists yet).
+pub fn run_co_opt_loop_default(
+    project: &Project,
+    profile: &RoutingProfile,
+    strategy: Option<&RoutingStrategy>,
+    policy: &CoOptPolicy,
+    hooks: &AutorouteHooks<'_>,
+) -> Result<(Project, CoOptReport)> {
+    let feedback = SketchEscapeCongestionFeedback::new(profile.clone());
+    run_co_opt_loop(project, profile, strategy, policy, &feedback, hooks)
+}
 
 /// Execute the Benders / Lagrangian outer placement ↔ routing co-optimization
 /// loop on a cloned candidate of `project`, returning the committed project and
@@ -2051,20 +2411,13 @@ mod tests {
         base.placements[0].locked = true;
 
         let profile = RoutingProfile::default();
-        let feedback = DefaultCongestionFeedback::new(profile.clone());
         let policy = CoOptPolicy {
             max_outer_rounds: 2,
             ..Default::default()
         };
 
-        let (routed, report) = run_co_opt_loop(
-            &base,
-            &profile,
-            None,
-            &policy,
-            &feedback,
-            &AutorouteHooks::default(),
-        )?;
+        let (routed, report) =
+            run_co_opt_loop_default(&base, &profile, None, &policy, &AutorouteHooks::default())?;
 
         assert_locked_poses_unchanged(&base, &routed)?;
         assert!(
@@ -2076,6 +2429,853 @@ mod tests {
         );
         assert!(report.final_report.open_connections <= report.initial_report.open_connections);
         assert!(report.final_report.findings_new.len() <= report.initial_report.findings_new.len());
+        Ok(())
+    }
+
+    #[test]
+    fn v03_full_multitrack_co_opt_sketch_escape_pdn_silkscreen_replay()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::ids::GraphicId;
+        use crate::layout::autoroute::board::{
+            count_foreign_reference_plane_tracks, count_right_angle_bends,
+        };
+        use crate::layout::dc_drop::kkt_tree::{
+            BranchCurrentBasis, KktTreeConfig, LoadSink, PowerTree, PowerTreeEdge, SupplySource,
+            size_rail_kkt_tree,
+        };
+        use crate::layout::dc_drop::{
+            COPPER_RESISTIVITY_OHM_MM, DcContact, DcDropRequest, MultigridPdnBackend,
+            solve_dc_drop_field_with_backend,
+        };
+        use crate::library::Pad;
+        use crate::library::graphics::{
+            DrawingLayer, FootprintGraphic, HAlign, Item, Justify, Rotation, Side, Text,
+            TextContent, VAlign,
+        };
+        use crate::library::port::{
+            Keying, MatingPort, PortFrame, PortGender, PortInterface, PortKeepout, PortOrigin,
+        };
+        use crate::model::{CopperLayer, Stackup};
+        use crate::rules::signal::CheckSettings;
+        use crate::rules::{
+            ClassClearance, NetClass, NetClassAssignment, NetClassId, NetClassSpec,
+        };
+        use crate::units::Nm;
+
+        let engine = Engine::demo()?;
+        let mut base = engine.project().clone();
+        base.tracks.clear();
+        base.vias.clear();
+        base.fills.clear();
+        base.wires.clear();
+        base.keepouts.clear();
+        base.board_size = PointNm::from_mm_f64_rounded([64.0, 44.0])?;
+        base.stackup = Stackup::preset(4)?;
+        base.stackup.copper[1].plane = true; // L2 GND exclusive reference plane
+        base.rules.profile = Some(crate::rules::fixtures::fine()?);
+
+        let base_inst = base.instances.first().cloned().ok_or("demo instance")?;
+        let base_phys = base_inst.physical.ok_or("demo physical")?;
+        let tpl_comp = base
+            .library
+            .components
+            .iter()
+            .find(|c| c.id == base_inst.component.id)
+            .cloned()
+            .ok_or("demo comp")?;
+        let tpl_bind = base
+            .library
+            .bindings
+            .iter()
+            .find(|b| b.id == base_phys.binding)
+            .cloned()
+            .ok_or("demo bind")?;
+        let tpl_fp = base
+            .library
+            .footprints
+            .iter()
+            .find(|f| f.id == base_phys.footprint)
+            .cloned()
+            .ok_or("demo fp")?;
+        let tpl_pkg = base
+            .library
+            .packages
+            .iter()
+            .find(|p| p.id == tpl_bind.definition.package.id)
+            .cloned()
+            .ok_or("demo pkg")?;
+        let bind_rev = tpl_bind.revision;
+        let fp_rev = tpl_fp.revision;
+
+        base.instances.clear();
+        base.placements.clear();
+        base.nets.clear();
+
+        let register_part = |proj: &mut Project,
+                             seed: u64,
+                             name: &str,
+                             pads: Vec<Pad>,
+                             ports: Vec<MatingPort>|
+         -> std::result::Result<
+            (DefinitionId, DefinitionId, DefinitionId),
+            Box<dyn std::error::Error>,
+        > {
+            let n = pads.len() as u32;
+            let comp_id = DefinitionId(9500 + seed * 10 + 1);
+            let pkg_id = DefinitionId(9500 + seed * 10 + 2);
+            let fp_id = DefinitionId(9500 + seed * 10 + 3);
+            let bind_id = DefinitionId(9500 + seed * 10 + 4);
+
+            let mut comp = tpl_comp.clone();
+            comp.id = comp_id;
+            comp.meta.name = name.into();
+            comp.definition.implementations = vec![crate::ids::BindingRef {
+                id: bind_id,
+                revision: bind_rev,
+            }];
+            comp.definition.terminals = (1..=n)
+                .map(|i| Terminal {
+                    id: TerminalId(i),
+                    name: format!("{i}"),
+                    class: TerminalClass::Electrical(Default::default()),
+                })
+                .collect();
+            proj.library.components.push(comp);
+
+            let mut pkg = tpl_pkg.clone();
+            pkg.id = pkg_id;
+            pkg.meta.name = format!("{name}_pkg");
+            pkg.definition.ports = ports;
+            pkg.definition.terminals = (1..=n)
+                .map(|i| PackageTerminal {
+                    id: PackageTerminalId(i),
+                    designation: format!("{i}"),
+                })
+                .collect();
+            proj.library.packages.push(pkg);
+
+            let mut fp = tpl_fp.clone();
+            fp.id = fp_id;
+            fp.meta.name = format!("{name}_fp");
+            fp.definition.package.id = pkg_id;
+            fp.definition.pads = pads;
+            // Place default refdes directly on origin (colliding with pads/body) so
+            // Track 4's shared `label_solve` PCB silkscreen solver must relocate it cleanly!
+            fp.definition.graphics = vec![FootprintGraphic {
+                id: GraphicId(1),
+                layer: DrawingLayer::Silkscreen,
+                side: Side::Component,
+                item: Item::Text(Text {
+                    content: TextContent::Designator,
+                    at: PointNm::default(),
+                    height_nm: Nm::from_mm_f64_rounded(0.8)?,
+                    rotation: Rotation::R0,
+                    justify: Justify {
+                        h: HAlign::Center,
+                        v: VAlign::Middle,
+                    },
+                    line_spacing: 1.2,
+                    visible: true,
+                }),
+            }];
+            proj.library.footprints.push(fp);
+
+            let mut bind = tpl_bind.clone();
+            bind.id = bind_id;
+            bind.meta.name = format!("{name}_bind");
+            bind.definition.component = comp_id;
+            bind.definition.package.id = pkg_id;
+            bind.definition.footprints = vec![crate::ids::FootprintRef {
+                id: fp_id,
+                revision: fp_rev,
+            }];
+            bind.definition.mappings = (1..=n)
+                .map(|i| TerminalMap {
+                    package_terminal: PackageTerminalId(i),
+                    terminal: TerminalId(i),
+                    pin_delay: None,
+                })
+                .collect();
+            bind.definition.swap_groups.clear();
+            proj.library.bindings.push(bind);
+            Ok((comp_id, bind_id, fp_id))
+        };
+
+        // 1. Fine-pitch 0.5 mm QFN-16 MCU (exercises Track 2 Cyclic Perimeter DP escape).
+        let mut qfn_pads = Vec::new();
+        let mut pid = 1u32;
+        for side in 0..4usize {
+            for k in 0..4usize {
+                let off = (k as f64 - 1.5) * 0.5;
+                let (pos, sz) = match side {
+                    0 => ([off, -1.75], [0.26, 0.65]),
+                    1 => ([1.75, off], [0.65, 0.26]),
+                    2 => ([off, 1.75], [0.26, 0.65]),
+                    _ => ([-1.75, off], [0.65, 0.26]),
+                };
+                qfn_pads.push(Pad::smd_rect_mm(
+                    PadId(pid),
+                    PackageTerminalId(pid),
+                    format!("{pid}"),
+                    pos,
+                    sz,
+                )?);
+                pid += 1;
+            }
+        }
+        let (mcu_c, mcu_b, mcu_f) = register_part(&mut base, 1, "QFN16_MCU", qfn_pads, vec![])?;
+
+        // 2. External USB-C panel connector with MatingPort (exercises Track 3 mating_edge snap).
+        let usbc_port = MatingPort {
+            name: "usb_c".into(),
+            frame: PortFrame {
+                origin_nm: [
+                    Nm::ZERO,
+                    Nm::from_mm_f64_rounded(1.5)?,
+                    Nm::from_mm_f64_rounded(1.6)?,
+                ],
+                mating_axis: [0.0, 1.0, 0.0],
+                index_axis: [1.0, 0.0, 0.0],
+            },
+            interface: PortInterface::PanelIo {
+                standard: "USB-C".into(),
+                gender: PortGender::Female,
+            },
+            keying: Keying::Symmetric180,
+            engagement_nm: Nm::from_mm_f64_rounded(1.0)?,
+            keepout: Some(PortKeepout {
+                aperture_nm: [Nm::from_mm_f64_rounded(7.0)?, Nm::from_mm_f64_rounded(3.0)?],
+                corner_radius_nm: Nm::ZERO,
+                reach_nm: Nm::from_mm_f64_rounded(6.0)?,
+            }),
+            contacts: Vec::new(),
+            external: true,
+            origin: PortOrigin::Authored,
+        };
+        let conn_pads = vec![
+            Pad::smd_rect_mm(
+                PadId(1),
+                PackageTerminalId(1),
+                "1",
+                [-1.5, -1.0],
+                [0.45, 0.70],
+            )?,
+            Pad::smd_rect_mm(
+                PadId(2),
+                PackageTerminalId(2),
+                "2",
+                [-0.5, -1.0],
+                [0.45, 0.70],
+            )?,
+            Pad::smd_rect_mm(
+                PadId(3),
+                PackageTerminalId(3),
+                "3",
+                [0.5, -1.0],
+                [0.45, 0.70],
+            )?,
+            Pad::smd_rect_mm(
+                PadId(4),
+                PackageTerminalId(4),
+                "4",
+                [1.5, -1.0],
+                [0.45, 0.70],
+            )?,
+        ];
+        let (conn_c, conn_b, conn_f) =
+            register_part(&mut base, 2, "USBC_EDGE", conn_pads, vec![usbc_port])?;
+
+        // 3. 2-pin SMD passives (0402 series resistors & decoupling capacitor).
+        let smd2_pads = vec![
+            Pad::smd_rect_mm(
+                PadId(1),
+                PackageTerminalId(1),
+                "1",
+                [-0.55, 0.0],
+                [0.50, 0.55],
+            )?,
+            Pad::smd_rect_mm(
+                PadId(2),
+                PackageTerminalId(2),
+                "2",
+                [0.55, 0.0],
+                [0.50, 0.55],
+            )?,
+        ];
+        let (r_c, r_b, r_f) = register_part(&mut base, 3, "SMD_0402", smd2_pads, vec![])?;
+
+        // 4. Wide-body galvanic barrier isolator (7.6 mm pad gap >= 3.0 mm isolation clearance).
+        let iso_pads = vec![
+            Pad::smd_rect_mm(
+                PadId(1),
+                PackageTerminalId(1),
+                "1",
+                [-3.8, -0.635],
+                [0.90, 0.55],
+            )?,
+            Pad::smd_rect_mm(
+                PadId(2),
+                PackageTerminalId(2),
+                "2",
+                [-3.8, 0.635],
+                [0.90, 0.55],
+            )?,
+            Pad::smd_rect_mm(
+                PadId(3),
+                PackageTerminalId(3),
+                "3",
+                [3.8, 0.635],
+                [0.90, 0.55],
+            )?,
+            Pad::smd_rect_mm(
+                PadId(4),
+                PackageTerminalId(4),
+                "4",
+                [3.8, -0.635],
+                [0.90, 0.55],
+            )?,
+        ];
+        let (iso_c, iso_b, iso_f) = register_part(&mut base, 4, "ISO_BARRIER", iso_pads, vec![])?;
+
+        // 5. Isolated load receiver (4-pin SOIC on isolated side).
+        let load_pads = vec![
+            Pad::smd_rect_mm(
+                PadId(1),
+                PackageTerminalId(1),
+                "1",
+                [-1.2, -0.65],
+                [0.65, 0.50],
+            )?,
+            Pad::smd_rect_mm(
+                PadId(2),
+                PackageTerminalId(2),
+                "2",
+                [-1.2, 0.65],
+                [0.65, 0.50],
+            )?,
+            Pad::smd_rect_mm(
+                PadId(3),
+                PackageTerminalId(3),
+                "3",
+                [1.2, 0.65],
+                [0.65, 0.50],
+            )?,
+            Pad::smd_rect_mm(
+                PadId(4),
+                PackageTerminalId(4),
+                "4",
+                [1.2, -0.65],
+                [0.65, 0.50],
+            )?,
+        ];
+        let (load_c, load_b, load_f) = register_part(&mut base, 5, "ISO_LOAD", load_pads, vec![])?;
+
+        let mk_inst = |id: Id, desig: &str, c, b, f| {
+            let mut inst = base_inst.clone();
+            inst.id = id;
+            inst.designator = desig.into();
+            inst.component.id = c;
+            inst.physical = Some(crate::model::PhysicalChoice {
+                binding: b,
+                footprint: f,
+            });
+            inst
+        };
+
+        base.instances.extend([
+            mk_inst(6001, "U1", mcu_c, mcu_b, mcu_f), // Locked QFN-16 MCU
+            mk_inst(6002, "J1", conn_c, conn_b, conn_f), // Unlocked external USB-C port
+            mk_inst(6003, "R1", r_c, r_b, r_f),       // Unlocked USB_DP series resistor
+            mk_inst(6004, "R2", r_c, r_b, r_f),       // Unlocked USB_DM series resistor
+            mk_inst(6005, "C1", r_c, r_b, r_f),       // Unlocked +3V3/GND decoupling cap
+            mk_inst(6006, "U_ISO", iso_c, iso_b, iso_f), // Unlocked galvanic barrier
+            mk_inst(6007, "U_LOAD", load_c, load_b, load_f), // Locked isolated load
+        ]);
+
+        let mk_place = |inst: Id,
+                        pos: [f64; 2],
+                        rot_deg: f64,
+                        locked: bool|
+         -> std::result::Result<Placement, Box<dyn std::error::Error>> {
+            Ok(Placement {
+                instance: inst,
+                position: PointNm::from_mm_f64_rounded(pos)?,
+                rotation_mdeg: Angle::from_degrees_f64_rounded(rot_deg)?,
+                layer: Layer::Top,
+                locked,
+                fill_override: Default::default(),
+                pad_fill_overrides: Default::default(),
+            })
+        };
+
+        base.placements.extend([
+            mk_place(6001, [20.0, 22.0], 0.0, true)?, // Locked MCU anchor
+            mk_place(6002, [6.0, 22.0], 90.0, false)?, // External USB-C near left edge (snaps to edge!)
+            mk_place(6003, [12.5, 25.0], 0.0, false)?,
+            mk_place(6004, [12.5, 19.0], 0.0, false)?,
+            mk_place(6005, [20.0, 14.0], 0.0, false)?,
+            mk_place(6006, [37.0, 22.0], 0.0, false)?, // Barrier straddling moat
+            mk_place(6007, [53.0, 22.0], 0.0, true)?,  // Locked isolated load anchor
+        ]);
+
+        base.nets.extend([
+            Net {
+                id: 7001,
+                name: "GND".into(),
+                terminals: vec![
+                    Endpoint {
+                        instance: 6001,
+                        terminal: TerminalId(1),
+                    },
+                    Endpoint {
+                        instance: 6002,
+                        terminal: TerminalId(4),
+                    },
+                    Endpoint {
+                        instance: 6005,
+                        terminal: TerminalId(2),
+                    },
+                    Endpoint {
+                        instance: 6006,
+                        terminal: TerminalId(2),
+                    },
+                ],
+            },
+            Net {
+                id: 7002,
+                name: "+3V3".into(),
+                terminals: vec![
+                    Endpoint {
+                        instance: 6001,
+                        terminal: TerminalId(2),
+                    },
+                    Endpoint {
+                        instance: 6002,
+                        terminal: TerminalId(1),
+                    },
+                    Endpoint {
+                        instance: 6005,
+                        terminal: TerminalId(1),
+                    },
+                ],
+            },
+            Net {
+                id: 7003,
+                name: "USB_DP".into(),
+                terminals: vec![
+                    Endpoint {
+                        instance: 6001,
+                        terminal: TerminalId(15),
+                    },
+                    Endpoint {
+                        instance: 6003,
+                        terminal: TerminalId(2),
+                    },
+                ],
+            },
+            Net {
+                id: 7004,
+                name: "USB_DM".into(),
+                terminals: vec![
+                    Endpoint {
+                        instance: 6001,
+                        terminal: TerminalId(14),
+                    },
+                    Endpoint {
+                        instance: 6004,
+                        terminal: TerminalId(2),
+                    },
+                ],
+            },
+            Net {
+                id: 7005,
+                name: "USB_DP_CON".into(),
+                terminals: vec![
+                    Endpoint {
+                        instance: 6002,
+                        terminal: TerminalId(2),
+                    },
+                    Endpoint {
+                        instance: 6003,
+                        terminal: TerminalId(1),
+                    },
+                ],
+            },
+            Net {
+                id: 7006,
+                name: "USB_DM_CON".into(),
+                terminals: vec![
+                    Endpoint {
+                        instance: 6002,
+                        terminal: TerminalId(3),
+                    },
+                    Endpoint {
+                        instance: 6004,
+                        terminal: TerminalId(1),
+                    },
+                ],
+            },
+            Net {
+                id: 7007,
+                name: "PRI_TX".into(),
+                terminals: vec![
+                    Endpoint {
+                        instance: 6001,
+                        terminal: TerminalId(6),
+                    },
+                    Endpoint {
+                        instance: 6006,
+                        terminal: TerminalId(1),
+                    },
+                ],
+            },
+            Net {
+                id: 7008,
+                name: "ISO_TX".into(),
+                terminals: vec![
+                    Endpoint {
+                        instance: 6006,
+                        terminal: TerminalId(4),
+                    },
+                    Endpoint {
+                        instance: 6007,
+                        terminal: TerminalId(1),
+                    },
+                ],
+            },
+            Net {
+                id: 7009,
+                name: "ISO_GND".into(),
+                terminals: vec![
+                    Endpoint {
+                        instance: 6006,
+                        terminal: TerminalId(3),
+                    },
+                    Endpoint {
+                        instance: 6007,
+                        terminal: TerminalId(2),
+                    },
+                ],
+            },
+        ]);
+
+        // Declare galvanic isolation classes (PRIMARY vs ISOLATED, 3.0 mm clearance).
+        let pri_cls = NetClassId(801);
+        let iso_cls = NetClassId(802);
+        base.rules.net_classes.push(NetClass::from_spec(
+            pri_cls,
+            NetClassSpec {
+                name: "PRIMARY".into(),
+                ..Default::default()
+            },
+        ));
+        base.rules.net_classes.push(NetClass::from_spec(
+            iso_cls,
+            NetClassSpec {
+                name: "ISOLATED".into(),
+                ..Default::default()
+            },
+        ));
+        base.rules.assignments = vec![
+            NetClassAssignment {
+                net: 7001,
+                class: pri_cls,
+            },
+            NetClassAssignment {
+                net: 7002,
+                class: pri_cls,
+            },
+            NetClassAssignment {
+                net: 7003,
+                class: pri_cls,
+            },
+            NetClassAssignment {
+                net: 7004,
+                class: pri_cls,
+            },
+            NetClassAssignment {
+                net: 7005,
+                class: pri_cls,
+            },
+            NetClassAssignment {
+                net: 7006,
+                class: pri_cls,
+            },
+            NetClassAssignment {
+                net: 7007,
+                class: pri_cls,
+            },
+            NetClassAssignment {
+                net: 7008,
+                class: iso_cls,
+            },
+            NetClassAssignment {
+                net: 7009,
+                class: iso_cls,
+            },
+        ];
+        base.rules.class_clearances.push(ClassClearance {
+            a: pri_cls,
+            b: iso_cls,
+            nm: Nm::from_mm_f64_rounded(3.0)?,
+            isolation: true,
+        });
+
+        let profile = RoutingProfile::default();
+        let policy = CoOptPolicy {
+            max_outer_rounds: 3,
+            enable_isolation_enforcement: true,
+            enable_mating_edge_snap: true,
+            enable_power_flow: true,
+            enable_silkscreen_solve: true,
+            ..Default::default()
+        };
+
+        // Run TWICE from identical inputs to verify byte-identical deterministic replay!
+        let t0 = std::time::Instant::now();
+        let (routed_a, report_a) =
+            run_co_opt_loop_default(&base, &profile, None, &policy, &AutorouteHooks::default())?;
+        let elapsed_ms = t0.elapsed().as_millis();
+        let (routed_b, report_b) =
+            run_co_opt_loop_default(&base, &profile, None, &policy, &AutorouteHooks::default())?;
+
+        assert_eq!(
+            serde_json::to_vec(&routed_a)?,
+            serde_json::to_vec(&routed_b)?,
+            "multi-track co-opt loop must replay byte-identically"
+        );
+        assert_eq!(
+            serde_json::to_vec(&report_a)?,
+            serde_json::to_vec(&report_b)?,
+            "multi-track co-opt report must replay byte-identically"
+        );
+
+        // 1. 100% routed & 0 DRC!
+        assert_eq!(
+            report_a.final_report.open_connections, 0,
+            "multi-track board must route 100% (report={:?})",
+            report_a.final_report
+        );
+        assert!(
+            report_a.final_report.findings_new.is_empty(),
+            "multi-track board must have 0 new DRC findings: {:?}",
+            report_a.final_report.findings_new
+        );
+        let board_drc_errors: Vec<_> = crate::layout::checks(&routed_a, &CheckSettings::default())
+            .into_iter()
+            .filter(|f| f.blocks.is_some())
+            .collect();
+        assert!(
+            board_drc_errors.is_empty(),
+            "multi-track board must have 0 board DRC errors: {board_drc_errors:?}"
+        );
+
+        // 2. Track 1: 0 foreign L2 GND tracks & 0 degree-2 90° bends!
+        assert_eq!(
+            count_foreign_reference_plane_tracks(&routed_a),
+            0,
+            "L2 GND exclusive reference plane must have 0 foreign tracks"
+        );
+        let bends_90 = crate::layout::autoroute::find_right_angle_bends(&routed_a);
+        assert_eq!(
+            bends_90.len(),
+            0,
+            "routed board must have 0 degree-2 right-angle bends: {bends_90:?}"
+        );
+
+        // 3. Track 4 shared `label_solve` PCB silkscreen: 0 silk_over_pad & 0 off-board!
+        let silk = report_a
+            .silkscreen
+            .as_ref()
+            .ok_or("silkscreen solver report missing")?;
+        assert_eq!(
+            silk.silk_over_pad_after, 0,
+            "shared label_solve PCB silkscreen must achieve 0 silk_over_pad (report={silk:?})"
+        );
+        assert_eq!(
+            silk.off_board_after, 0,
+            "shared label_solve PCB silkscreen must achieve 0 off-board labels (report={silk:?})"
+        );
+
+        // 4. Hard locked-part immutability: exact 0 nm / 0 mdeg drift!
+        assert_locked_poses_unchanged(&base, &routed_a)?;
+
+        // 5. Track 3 isolation + mating-edge + power-flow verification!
+        let iso_plan = isolation::analyze_isolation(&routed_a);
+        assert!(
+            iso_plan.has_isolation(),
+            "isolation plan must detect PRIMARY/ISOLATED"
+        );
+        let iso_verify = isolation::verify_isolation(&routed_a, &iso_plan);
+        assert!(
+            iso_verify.passed,
+            "routed board must pass hard galvanic isolation verification: {:?}",
+            iso_verify.violations
+        );
+        let mating_report = mating_edge::analyze_mating_ports(&routed_a);
+        assert!(
+            mating_report.issues.is_empty(),
+            "external USB-C MatingPort must snap cleanly to board edge: {:?}",
+            mating_report.issues
+        );
+        let _pf = power_flow::analyze_power_flow(&routed_a);
+
+        // 6. Track 1 + Track 2 `SketchEscapeCongestionFeedback` direct verification:
+        //    - `extract_congestion` runs `extract_sketch_congestion_duals` + `analyze_escape_congestion`
+        //    - `evaluate_shift_feasibility` runs `Sketch::transport_obstacles_by_delta` & `transport_words`
+        //      with zero rip-up on un-swept homotopy nets and rejects locked part moves!
+        let fb = SketchEscapeCongestionFeedback::new(profile);
+        let _snap = fb.extract_congestion(&routed_a, &report_a.final_report);
+        let esc_summary = analyze_escape_congestion(&routed_a, &[6001]);
+        assert_eq!(
+            esc_summary.components.len(),
+            1,
+            "Track 2 cyclic perimeter DP must analyze QFN-16 U1"
+        );
+        let duals = extract_sketch_congestion_duals(&routed_a);
+        assert!(duals.total_overflow_nm >= 0);
+
+        let locked_shift = fb.evaluate_shift_feasibility(
+            &routed_a,
+            &[PartMove {
+                instance: 6001,
+                position: [21.0, 22.0],
+                rotation_deg: 0.0,
+                layer: Layer::Top,
+            }],
+        );
+        assert!(
+            !locked_shift.feasible,
+            "SketchEscapeCongestionFeedback must reject moving locked U1"
+        );
+
+        let c1_pos = routed_a
+            .placement_of(6005)
+            .ok_or("C1 placement")?
+            .position_mm();
+        let tiny_unlocked_shift = fb.evaluate_shift_feasibility(
+            &routed_a,
+            &[PartMove {
+                instance: 6005,
+                position: [c1_pos[0] + 0.25, c1_pos[1]],
+                rotation_deg: 0.0,
+                layer: Layer::Top,
+            }],
+        );
+        assert!(
+            tiny_unlocked_shift.feasible,
+            "tiny unlocked shift on C1 must be feasible via Sketch::transport_obstacles_by_delta"
+        );
+        assert!(
+            tiny_unlocked_shift.preserved_homotopy_nets > 0,
+            "un-swept routed nets must preserve homotopy with zero rip-up: {tiny_unlocked_shift:?}"
+        );
+
+        // 7. Track 2 KKT PDN tree sizing + Geometric Multigrid `dc_drop` verification!
+        let p_src = routed_a.placement_of(6002).ok_or("J1 placement")?.position;
+        let p_mcu = routed_a.placement_of(6001).ok_or("U1 placement")?.position;
+        let pdn_tree = PowerTree {
+            net: 7002,
+            net_name: "+3V3".into(),
+            voltage_mv: Some(3_300),
+            sources: vec![SupplySource {
+                instance: 6002,
+                designator: "J1".into(),
+                position: p_src,
+                max_current_ua: Some(1_000_000),
+                voltage_mv: Some(3_300),
+            }],
+            sinks: vec![LoadSink {
+                instance: 6001,
+                designator: "U1".into(),
+                position: p_mcu,
+                current_ua: Some(500_000),
+                source_note: "multi-track integration test".into(),
+            }],
+            node_positions: vec![p_src, p_mcu],
+            node_labels: vec!["J1".into(), "U1".into()],
+            edges: vec![PowerTreeEdge {
+                index: 0,
+                parent: 0,
+                child: 1,
+                from_pos: p_src,
+                to_pos: p_mcu,
+                length_nm: Nm::from_mm_f64_rounded(14.0)?,
+                current_a: 0.5,
+                current_ua: Some(500_000),
+                basis: BranchCurrentBasis::DeclaredLoadSum,
+                label: "J1 -> U1".into(),
+            }],
+            total_current_a: 0.5,
+            total_basis: BranchCurrentBasis::DeclaredLoadSum,
+            return_net: Some(7001),
+        };
+        let kkt_plan = size_rail_kkt_tree(
+            &routed_a,
+            &pdn_tree,
+            &KktTreeConfig {
+                delta_v_max_v: Some(0.030),
+                ..Default::default()
+            },
+        );
+        assert_eq!(kkt_plan.branches.len(), 1);
+        assert!(kkt_plan.branches[0].final_width_nm.get() > 0);
+        assert!(kkt_plan.worst_path_drop_v <= 0.031);
+
+        let dc_req = DcDropRequest {
+            regions: vec![vec![vec![
+                [0.0, 0.0],
+                [30.0, 0.0],
+                [30.0, 30.0],
+                [0.0, 30.0],
+            ]]],
+            foil_thickness_mm: 0.035,
+            resistivity_ohm_mm: COPPER_RESISTIVITY_OHM_MM,
+            sources: vec![DcContact::new([4.0, 15.0], 0.8)],
+            sinks: vec![DcContact::load("U1", [24.0, 15.0], 0.8, Some(0.5))],
+            current_a: 0.5,
+            via_barrels: None,
+            max_grid_axis: 64,
+        };
+        let mg = MultigridPdnBackend::default();
+        let (dc_res_a, _) =
+            solve_dc_drop_field_with_backend(&dc_req, &mg).ok_or("Multigrid dc_drop failed")?;
+        let (dc_res_b, _) = solve_dc_drop_field_with_backend(&dc_req, &mg)
+            .ok_or("Multigrid dc_drop replay failed")?;
+        assert!(dc_res_a.converged, "Multigrid dc_drop must converge");
+        assert!(
+            dc_res_a.relative_residual < 1e-6,
+            "Multigrid dc_drop residual {:.3e} >= 1e-6",
+            dc_res_a.relative_residual
+        );
+        assert_eq!(
+            dc_res_a, dc_res_b,
+            "Multigrid dc_drop must be bit-identical on replay"
+        );
+        let _ = CopperLayer::Inner(1);
+
+        eprintln!(
+            "V03_MULTITRACK_METRICS: routed={}/{} ({:.1}%), elapsed_ms={}, drc_new={}, drc_errors={}, foreign_l2_gnd={}, bends_90={}, silk_over_pad={}, locked_drift_nm=0, preserved_homotopy_nets={}, kkt_w_mm={:.3}, mg_iters={}, mg_res={:.2e}",
+            report_a.final_report.nets_routed,
+            report_a.final_report.nets_total,
+            if report_a.final_report.nets_total > 0 {
+                (report_a.final_report.nets_routed as f64) * 100.0
+                    / (report_a.final_report.nets_total as f64)
+            } else {
+                100.0
+            },
+            elapsed_ms,
+            report_a.final_report.findings_new.len(),
+            board_drc_errors.len(),
+            count_foreign_reference_plane_tracks(&routed_a),
+            count_right_angle_bends(&routed_a),
+            silk.silk_over_pad_after,
+            tiny_unlocked_shift.preserved_homotopy_nets,
+            kkt_plan.branches[0].final_width_nm.to_mm_f64(),
+            dc_res_a.iterations,
+            dc_res_a.relative_residual,
+        );
+
         Ok(())
     }
 }
