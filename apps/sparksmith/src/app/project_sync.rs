@@ -47,7 +47,7 @@ use sparksmith_core::format::EditorFile;
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 /// Standardized `sparksmith://` deep-link parser and arrival queue.
@@ -654,10 +654,12 @@ enum JobDone {
         message: String,
         revisions: Vec<SyncOwnerRevision>,
         account_copy: Option<PathBuf>,
+        account_copy_record: Option<LocalSyncRecord>,
     },
     Restored {
         path: PathBuf,
         sha256: SyncHash,
+        record: LocalSyncRecord,
     },
     VisibilityChanged {
         visibility: SyncVisibility,
@@ -686,6 +688,7 @@ enum HubJobDone {
     OpenedProject {
         label: String,
         path: PathBuf,
+        record: Option<LocalSyncRecord>,
     },
     Remixed(DownloadedRemix),
     Failed(String),
@@ -1150,6 +1153,8 @@ pub(super) struct ProjectSyncWindow {
     signed_in_override: Option<bool>,
     #[cfg(test)]
     handle_override: Option<Option<String>>,
+    #[cfg(test)]
+    store_path_override: Option<PathBuf>,
 }
 
 impl ProjectSyncWindow {
@@ -1214,6 +1219,20 @@ impl ProjectSyncWindow {
         self.signed_in_override.is_some() || self.handle_override.is_some()
     }
 
+    fn sync_store_path(&self) -> Result<PathBuf, SyncError> {
+        #[cfg(test)]
+        if let Some(override_path) = &self.store_path_override {
+            return Ok(override_path.clone());
+        }
+        ProjectSyncStore::default_path()
+    }
+
+    fn persist_sync_record(&self, path: &Path, record: &LocalSyncRecord) {
+        if let Ok(store_path) = self.sync_store_path() {
+            persist_local_sync_record(Some(&store_path), path, record);
+        }
+    }
+
     fn visibility_choice(&mut self) -> &mut VisibilityChoice {
         self.visibility.get_or_insert(VisibilityChoice::Unset)
     }
@@ -1255,7 +1274,7 @@ impl ProjectSyncWindow {
         }
 
         if let Some(p) = &path
-            && let Ok(store_path) = ProjectSyncStore::default_path()
+            && let Ok(store_path) = self.sync_store_path()
             && let Ok(store) = ProjectSyncStore::load_from(&store_path)
         {
             if let Some(rec) = store.get(p).cloned() {
@@ -3029,6 +3048,7 @@ impl App {
         sha256: SyncHash,
     ) {
         let registry_url = self.sources.registry_setting().url;
+        let store_path = self.project_sync.sync_store_path().ok();
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         let label = format!(
@@ -3041,23 +3061,13 @@ impl App {
         std::thread::spawn(move || {
             let outcome = match default_hub_downloads_dir() {
                 Ok(dir) => match ProjectSyncClient::from_keychain(&registry_url) {
-                    Ok(client) => {
-                        match resolve_remote_board_for_project(&client, &project, Some(sha256)) {
-                            Ok((board, resolved_sha)) => match client
-                                .download_board_to_dir_decrypted(
-                                    &project,
-                                    &board,
-                                    resolved_sha,
-                                    None,
-                                    &dir,
-                                    "hub",
-                                ) {
-                                Ok(path) => HubJobDone::OpenedProject { label, path },
-                                Err(e) => HubJobDone::Failed(e.to_string()),
-                            },
-                            Err(e) => HubJobDone::Failed(e.to_string()),
-                        }
-                    }
+                    Ok(client) => run_open_account_project_with_client(
+                        &client,
+                        &project,
+                        sha256,
+                        &dir,
+                        store_path.as_deref(),
+                    ),
                     Err(e) => HubJobDone::Failed(e.to_string()),
                 },
                 Err(e) => HubJobDone::Failed(e.to_string()),
@@ -3074,6 +3084,7 @@ impl App {
         revision: Option<SyncHash>,
     ) {
         let registry_url = self.sources.registry_setting().url;
+        let store_path = self.project_sync.sync_store_path().ok();
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         let label = format!(
@@ -3086,20 +3097,29 @@ impl App {
         std::thread::spawn(move || {
             let outcome = match default_hub_downloads_dir() {
                 Ok(dir) => {
-                    // Try authenticated owner download first when signed in; fall back to
+                    // Try authenticated owner/member download first when signed in; fall back to
                     // public share download so public Hub links work with zero account.
                     let owner_try = ProjectSyncClient::from_keychain(&registry_url).and_then(|c| {
-                        let (board, sha) =
-                            resolve_remote_board_for_project(&c, &project, revision)?;
-                        c.download_board_to_dir_decrypted(&project, &board, sha, None, &dir, "hub")
+                        run_deep_link_open_authenticated_with_client(
+                            &c,
+                            &project,
+                            revision,
+                            &dir,
+                            store_path.as_deref(),
+                        )
                     });
                     match owner_try {
-                        Ok(path) => HubJobDone::OpenedProject { label, path },
+                        Ok((path, record)) => HubJobDone::OpenedProject {
+                            label,
+                            path,
+                            record,
+                        },
                         Err(_) => {
                             match download_public_project(&registry_url, &project, revision, &dir) {
                                 Ok(dl) => HubJobDone::OpenedProject {
                                     label,
                                     path: dl.path,
+                                    record: None,
                                 },
                                 Err(e) => HubJobDone::Failed(e.to_string()),
                             }
@@ -3421,6 +3441,14 @@ impl App {
                 return;
             }
         };
+        let existing_record = self.project_sync.record.clone();
+        let uploaded_at = self
+            .project_sync
+            .revisions
+            .iter()
+            .find(|r| r.revision.sha256 == sha256)
+            .map_or(0, |r| r.revision.uploaded_at);
+        let store_path = self.project_sync.sync_store_path().ok();
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         self.project_sync.error = None;
@@ -3428,17 +3456,17 @@ impl App {
         self.project_sync.job = Some(("Downloading verified revision…".into(), rx));
         std::thread::spawn(move || {
             let done = match ProjectSyncClient::from_keychain(&registry_url) {
-                Ok(client) => match client.download_board_as_separate_file_decrypted(
+                Ok(client) => run_restore_job_with_client(
+                    &client,
                     &project,
                     &board_slug,
                     sha256,
                     envelope.as_ref(),
+                    uploaded_at,
                     &beside,
-                    "restored",
-                ) {
-                    Ok(path) => JobDone::Restored { path, sha256 },
-                    Err(e) => JobDone::Failed(e.to_string()),
-                },
+                    existing_record.as_ref(),
+                    store_path.as_deref(),
+                ),
                 Err(e) => JobDone::Failed(e.to_string()),
             };
             let _ = tx.send(done);
@@ -3894,7 +3922,14 @@ impl App {
                     message,
                     revisions,
                     account_copy,
+                    account_copy_record,
                 } => {
+                    if let (Some(copy_path), Some(copy_record)) =
+                        (&account_copy, &account_copy_record)
+                    {
+                        self.project_sync
+                            .persist_sync_record(copy_path, copy_record);
+                    }
                     if self.matches_active_sync_target(
                         &target_project,
                         &target_board,
@@ -3911,7 +3946,12 @@ impl App {
                         }
                     }
                 }
-                JobDone::Restored { path, sha256 } => {
+                JobDone::Restored {
+                    path,
+                    sha256,
+                    record,
+                } => {
+                    self.project_sync.persist_sync_record(&path, &record);
                     let short = &sha256.to_string()[..8];
                     self.project_sync.status =
                         Some(format!("Restored revision {short} to a new file."));
@@ -3996,7 +4036,14 @@ impl App {
                             };
                             self.start_hub_previews(ctx, for_previews);
                         }
-                        HubJobDone::OpenedProject { label, path } => {
+                        HubJobDone::OpenedProject {
+                            label,
+                            path,
+                            record,
+                        } => {
+                            if let Some(rec) = &record {
+                                self.project_sync.persist_sync_record(&path, rec);
+                            }
                             self.project_sync.close();
                             self.files.request(crate::file_ui::Action::OpenPath(path));
                             if let Some(jump) = self.project_sync.pending_spatial_jump.take() {
@@ -5355,14 +5402,68 @@ impl App {
     }
 }
 
-/// Resolve the explicit `(board, revision_sha)` to download from a Hub project
-/// using the authoritative `ProjectDetail.boards` manifest (never implicitly
-/// assuming `"main"`).
+fn build_downloaded_sync_record(
+    project: SyncProjectRef,
+    board: SyncBoardSlug,
+    sha256: SyncHash,
+    uploaded_at: u64,
+    revision_is_e2ee: bool,
+    detail: Option<&ProjectDetail>,
+    prior: Option<&LocalSyncRecord>,
+) -> LocalSyncRecord {
+    let visibility = detail
+        .map(|d| d.visibility)
+        .or_else(|| prior.map(|r| r.visibility))
+        .unwrap_or(SyncVisibility::Private);
+    let licence = detail
+        .and_then(|d| d.licence.as_ref().map(|l| l.as_str().to_owned()))
+        .or_else(|| prior.and_then(|r| r.licence.clone()));
+    let download = prior.is_some_and(|r| r.download);
+    let e2ee_enabled = revision_is_e2ee
+        || detail.is_some_and(|d| d.e2ee_enabled)
+        || prior.is_some_and(|r| r.e2ee_enabled);
+    let synced_at = if uploaded_at > 0 {
+        uploaded_at
+    } else {
+        detail.map_or(0, |d| d.updated_at)
+    };
+    LocalSyncRecord::new_for_board(
+        project,
+        board,
+        sha256,
+        visibility,
+        licence,
+        download,
+        synced_at,
+        e2ee_enabled,
+    )
+}
+
+fn persist_local_sync_record(
+    store_path: Option<&Path>,
+    local_file: &Path,
+    record: &LocalSyncRecord,
+) {
+    if let Some(sp) = store_path
+        && let Ok(mut store) = ProjectSyncStore::load_from(sp)
+    {
+        store.set(local_file, record.clone());
+        let _ = store.save_to(sp);
+    }
+}
+
+fn should_bind_opened_hub_project(detail: &ProjectDetail) -> bool {
+    detail.role.can_review() || detail.visibility == SyncVisibility::Private
+}
+
+/// Resolve the explicit `(detail, board, revision_sha, uploaded_at)` to download
+/// from a Hub project using the authoritative `ProjectDetail.boards` manifest
+/// (never implicitly assuming `"main"`).
 fn resolve_remote_board_for_project(
     client: &ProjectSyncClient,
     project: &SyncProjectRef,
     requested_sha: Option<SyncHash>,
-) -> Result<(SyncBoardSlug, SyncHash), SyncError> {
+) -> Result<(ProjectDetail, SyncBoardSlug, SyncHash, u64), SyncError> {
     let detail = client.get_project_detail(project)?.ok_or_else(|| {
         SyncError::Config(format!(
             "Project {}/{} was not found on Sparksmith Hub.",
@@ -5377,7 +5478,9 @@ fn resolve_remote_board_for_project(
             .filter(|b| b.latest_sha256 == Some(sha))
             .collect();
         if matched.len() == 1 {
-            return Ok((matched[0].board.clone(), sha));
+            let board = matched[0].board.clone();
+            let uploaded_at = matched[0].latest_uploaded_at.unwrap_or(detail.updated_at);
+            return Ok((detail, board, sha, uploaded_at));
         }
         if matched.len() > 1 {
             return Err(SyncError::Config(format!(
@@ -5391,7 +5494,11 @@ fn resolve_remote_board_for_project(
             )));
         }
         if detail.boards.len() == 1 {
-            return Ok((detail.boards[0].board.clone(), sha));
+            let board = detail.boards[0].board.clone();
+            let uploaded_at = detail.boards[0]
+                .latest_uploaded_at
+                .unwrap_or(detail.updated_at);
+            return Ok((detail, board, sha, uploaded_at));
         }
         return Err(SyncError::Config(
             "Cannot determine which board owns the requested revision; select a board explicitly."
@@ -5400,16 +5507,22 @@ fn resolve_remote_board_for_project(
     }
     match detail.boards.as_slice() {
         [only] => {
-            let sha = only
-                .latest_sha256
-                .or_else(|| {
-                    client
-                        .list_board_revisions(project, &only.board, SyncPage::default())
-                        .ok()
-                        .and_then(|l| l.revisions.first().map(|r| r.revision.sha256))
-                })
-                .ok_or_else(|| SyncError::Config("Project has no synced revisions yet.".into()))?;
-            Ok((only.board.clone(), sha))
+            let (sha, uploaded_at) = match only.latest_sha256 {
+                Some(sha) => (sha, only.latest_uploaded_at.unwrap_or(detail.updated_at)),
+                None => client
+                    .list_board_revisions(project, &only.board, SyncPage::default())
+                    .ok()
+                    .and_then(|l| {
+                        l.revisions
+                            .first()
+                            .map(|r| (r.revision.sha256, r.revision.uploaded_at))
+                    })
+                    .ok_or_else(|| {
+                        SyncError::Config("Project has no synced revisions yet.".into())
+                    })?,
+            };
+            let board = only.board.clone();
+            Ok((detail, board, sha, uploaded_at))
         }
         [] => Err(SyncError::Config(
             "Project has no boards on Sparksmith Hub.".into(),
@@ -5422,6 +5535,154 @@ fn resolve_remote_board_for_project(
                 .join(", ")
         ))),
     }
+}
+
+fn run_open_account_project_with_client(
+    client: &ProjectSyncClient,
+    project: &SyncProjectRef,
+    sha256: SyncHash,
+    dir: &Path,
+    store_path: Option<&Path>,
+) -> HubJobDone {
+    let label = format!(
+        "{}/{}",
+        project.publisher.as_str(),
+        project.project.as_str()
+    );
+    match resolve_remote_board_for_project(client, project, Some(sha256)) {
+        Ok((detail, board, resolved_sha, uploaded_at)) => match client
+            .download_board_to_dir_decrypted(project, &board, resolved_sha, None, dir, "hub")
+        {
+            Ok(path) => {
+                let record = build_downloaded_sync_record(
+                    project.clone(),
+                    board,
+                    resolved_sha,
+                    uploaded_at,
+                    detail.e2ee_enabled,
+                    Some(&detail),
+                    None,
+                );
+                persist_local_sync_record(store_path, &path, &record);
+                HubJobDone::OpenedProject {
+                    label,
+                    path,
+                    record: Some(record),
+                }
+            }
+            Err(e) => HubJobDone::Failed(e.to_string()),
+        },
+        Err(e) => HubJobDone::Failed(e.to_string()),
+    }
+}
+
+fn run_deep_link_open_authenticated_with_client(
+    client: &ProjectSyncClient,
+    project: &SyncProjectRef,
+    revision: Option<SyncHash>,
+    dir: &Path,
+    store_path: Option<&Path>,
+) -> Result<(PathBuf, Option<LocalSyncRecord>), SyncError> {
+    let (detail, board, sha, uploaded_at) =
+        resolve_remote_board_for_project(client, project, revision)?;
+    let path = client.download_board_to_dir_decrypted(project, &board, sha, None, dir, "hub")?;
+    let record = if should_bind_opened_hub_project(&detail) {
+        let rec = build_downloaded_sync_record(
+            project.clone(),
+            board,
+            sha,
+            uploaded_at,
+            detail.e2ee_enabled,
+            Some(&detail),
+            None,
+        );
+        persist_local_sync_record(store_path, &path, &rec);
+        Some(rec)
+    } else {
+        None
+    };
+    Ok((path, record))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_restore_job_with_client(
+    client: &ProjectSyncClient,
+    project: &SyncProjectRef,
+    board_slug: &SyncBoardSlug,
+    sha256: SyncHash,
+    envelope: Option<&HubE2eeEnvelope>,
+    uploaded_at: u64,
+    beside: &Path,
+    existing_record: Option<&LocalSyncRecord>,
+    store_path: Option<&Path>,
+) -> JobDone {
+    match client.download_board_as_separate_file_decrypted(
+        project, board_slug, sha256, envelope, beside, "restored",
+    ) {
+        Ok(path) => {
+            let detail = client.get_project_detail(project).ok().flatten();
+            let record = build_downloaded_sync_record(
+                project.clone(),
+                board_slug.clone(),
+                sha256,
+                uploaded_at,
+                envelope.is_some(),
+                detail.as_ref(),
+                existing_record,
+            );
+            persist_local_sync_record(store_path, &path, &record);
+            JobDone::Restored {
+                path,
+                sha256,
+                record,
+            }
+        }
+        Err(e) => JobDone::Failed(e.to_string()),
+    }
+}
+
+fn download_diverged_copy_with_client(
+    client: &ProjectSyncClient,
+    pref: &SyncProjectRef,
+    board_slug: &SyncBoardSlug,
+    local_path: &Path,
+    existing: Option<&LocalSyncRecord>,
+    e2ee_requested: bool,
+    store_path: Option<&Path>,
+) -> (
+    Vec<SyncOwnerRevision>,
+    Option<PathBuf>,
+    Option<LocalSyncRecord>,
+) {
+    let revisions = client
+        .list_board_revisions(pref, board_slug, SyncPage::default())
+        .map(|l| l.revisions)
+        .unwrap_or_default();
+    let Some(latest) = revisions.first() else {
+        return (revisions, None, None);
+    };
+    let Ok(copy_path) = client.download_board_as_separate_file_decrypted(
+        pref,
+        board_slug,
+        latest.revision.sha256,
+        latest.revision.project_e2ee(),
+        local_path,
+        "account",
+    ) else {
+        return (revisions, None, None);
+    };
+    let detail = client.get_project_detail(pref).ok().flatten();
+    let copy_record = build_downloaded_sync_record(
+        pref.clone(),
+        board_slug.clone(),
+        latest.revision.sha256,
+        latest.revision.uploaded_at,
+        latest.revision.project_e2ee().is_some() || e2ee_requested,
+        detail.as_ref(),
+        existing,
+    );
+    persist_local_sync_record(store_path, &copy_path, &copy_record);
+    (revisions, Some(copy_path), Some(copy_record))
 }
 
 fn run_review_action_job(
@@ -6033,22 +6294,16 @@ fn run_upload_job(
             }
         }
         Err(SyncError::Diverged { message }) => {
-            let revisions = client
-                .list_board_revisions(&pref, board_slug, SyncPage::default())
-                .map(|l| l.revisions)
-                .unwrap_or_default();
-            let account_copy = revisions.first().and_then(|latest| {
-                client
-                    .download_board_as_separate_file_decrypted(
-                        &pref,
-                        board_slug,
-                        latest.revision.sha256,
-                        latest.revision.project_e2ee(),
-                        path,
-                        "account",
-                    )
-                    .ok()
-            });
+            let store_path = ProjectSyncStore::default_path().ok();
+            let (revisions, account_copy, account_copy_record) = download_diverged_copy_with_client(
+                &client,
+                &pref,
+                board_slug,
+                path,
+                existing.as_ref(),
+                effective_e2ee_requested,
+                store_path.as_deref(),
+            );
             JobDone::Diverged {
                 target_project: pref,
                 target_board: board_slug.clone(),
@@ -6056,6 +6311,7 @@ fn run_upload_job(
                 message,
                 revisions,
                 account_copy,
+                account_copy_record,
             }
         }
         Err(e) => fail(e.to_string(), &claimed_publisher),
@@ -8316,6 +8572,486 @@ mod tests {
             ax.app.project_sync.selected_workspace_org.as_deref(),
             Some("suessco")
         );
+        Ok(())
+    }
+
+    type MockSyncHub = (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    );
+
+    fn spawn_mock_sync_hub(
+        responses: Vec<(u16, &'static str, Vec<u8>)>,
+    ) -> Result<MockSyncHub, Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen);
+        let handle = std::thread::spawn(move || {
+            for (status, ctype, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut header_end = None;
+                let mut content_length: usize = 0;
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                if let Ok(mut guard) = seen_bg.lock() {
+                    guard.push(String::from_utf8_lossy(&buf).into_owned());
+                }
+                let reason = match status {
+                    200 => "OK",
+                    201 => "Created",
+                    404 => "Not Found",
+                    409 => "Conflict",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        Ok((format!("http://{addr}"), seen, handle))
+    }
+
+    #[test]
+    fn restore_job_binds_local_sync_record_and_opening_and_pushing_sends_parent() -> Fallible {
+        use serde_json::json;
+        use sparksmith_assist::model::keys::Secret;
+
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        let dir = tempfile::tempdir()?;
+        let original_path = dir.path().join("ctrl.sparksmith");
+        let editor_file = ax.app.engine.to_file();
+        let file_bytes = sparksmith_io::encode_board_container_bytes(&editor_file, "main")?;
+        std::fs::write(&original_path, &file_bytes)?;
+
+        let rev1_sha = sparksmith_hub_contract::hash::bytes_hash(&file_bytes);
+        let rev2_sha =
+            SyncHash::parse("2222222222222222222222222222222222222222222222222222222222222222")
+                .ok_or("rev2 sha")?;
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+            project: SyncEntryName::parse("ctrl").ok_or("proj")?,
+        };
+        let main_slug = SyncBoardSlug::main();
+
+        let rev1_meta = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": rev1_sha.to_string(),
+                "bytes": file_bytes.len(),
+                "uploaded_at": 1_765_040_000u64
+            },
+            "machine": "Engineer A"
+        }))?;
+        let detail_json = serde_json::to_vec(&json!({
+            "project": { "publisher": "acme", "project": "ctrl" },
+            "title": "Controller",
+            "description": "",
+            "visibility": "private",
+            "role": "editor",
+            "e2ee_enabled": false,
+            "updated_at": 1_765_040_000u64
+        }))?;
+        let policy_off = serde_json::to_vec(&json!({
+            "enabled": false,
+            "allow_browser_preview": false,
+            "key_epoch": 0
+        }))?;
+        let rev2_reply = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": rev2_sha.to_string(),
+                "bytes": file_bytes.len(),
+                "uploaded_at": 1_765_040_500u64
+            },
+            "machine": "Engineer B"
+        }))?;
+
+        let (url, seen, handle) = spawn_mock_sync_hub(vec![
+            // Restore: get_board_revision, download_board_revision, get_project_detail
+            (200, "application/json", rev1_meta),
+            (200, "application/octet-stream", file_bytes.clone()),
+            (200, "application/json", detail_json.clone()),
+            // Push from restored file: detail, policy, upload
+            (200, "application/json", detail_json),
+            (200, "application/json", policy_off),
+            (200, "application/json", rev2_reply),
+        ])?;
+
+        let client =
+            ProjectSyncClient::new(&url, Secret::new("tok_desktop_restore").ok_or("tok")?)?;
+        let worker_store_path = dir.path().join("worker-store.json");
+        let done = run_restore_job_with_client(
+            &client,
+            &pref,
+            &main_slug,
+            rev1_sha,
+            None,
+            1_765_040_000,
+            &original_path,
+            None,
+            Some(&worker_store_path),
+        );
+        let (restored_path, restored_record) = match done {
+            JobDone::Restored {
+                path,
+                sha256,
+                record,
+            } => {
+                assert_eq!(sha256, rev1_sha);
+                (path, record)
+            }
+            other => {
+                return Err(format!(
+                    "expected JobDone::Restored, got unexpected variant (path check failed: {})",
+                    matches!(other, JobDone::Failed(_))
+                )
+                .into());
+            }
+        };
+
+        // 1. Worker persisted LocalSyncRecord for restored_path.
+        let worker_store = ProjectSyncStore::load_from(&worker_store_path)?;
+        assert_eq!(
+            worker_store
+                .get(&restored_path)
+                .and_then(|r| r.parent_for_board(&main_slug)),
+            Some(rev1_sha)
+        );
+
+        // 2. Poll JobDone::Restored into a fresh App store override to verify poll_project_sync
+        //    also persists LocalSyncRecord and hydrates self.project_sync.record on open!
+        let app_store_path = dir.path().join("app-store.json");
+        ax.app.project_sync.store_path_override = Some(app_store_path.clone());
+        let (tx, rx) = mpsc::channel();
+        tx.send(JobDone::Restored {
+            path: restored_path.clone(),
+            sha256: rev1_sha,
+            record: restored_record,
+        })?;
+        ax.app.project_sync.job = Some(("Downloading verified revision…".into(), rx));
+        ax.app.poll_project_sync(&ax.ctx);
+
+        let persisted = ProjectSyncStore::load_from(&app_store_path)?;
+        assert_eq!(
+            persisted
+                .get(&restored_path)
+                .and_then(|r| r.parent_for_board(&main_slug)),
+            Some(rev1_sha)
+        );
+
+        // 3. Opening the restored file (`reset_for`) loads `self.project_sync.record` with rev1_sha!
+        ax.app.project_sync.reset_for(Some(restored_path.clone()));
+        let loaded = ax
+            .app
+            .project_sync
+            .record
+            .clone()
+            .ok_or("opening restored file must load LocalSyncRecord")?;
+        assert_eq!(loaded.project, pref);
+        assert_eq!(loaded.parent_for_board(&main_slug), Some(rev1_sha));
+
+        // 4. Pushing from that loaded record sends `parent: Some(rev1_sha)` and succeeds as Rev 2!
+        let pushed = client.push_revision(PushRevisionRequest {
+            project_ref: loaded.project.clone(),
+            board: main_slug.clone(),
+            title: "Controller",
+            parent: loaded.parent_for_board(&main_slug),
+            local_record: Some(&loaded),
+            initial_settings: None,
+            request_e2ee: false,
+            allow_browser_preview: false,
+            file_bytes: &file_bytes,
+            model_glb: b"glb",
+            top_png: b"top",
+            bottom_png: b"bot",
+            bom: build_contract_bom(&editor_file.project)?,
+            remix_of: None,
+            eco: None,
+            public_fab: None,
+            keypair: None,
+            recipient_id: None,
+            org_slug: None,
+            org_escrow: None,
+        })?;
+        assert_eq!(pushed.revision.revision.sha256, rev2_sha);
+
+        let _ = handle.join();
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert_eq!(reqs.len(), 6);
+        let body = reqs[5].split_once("\r\n\r\n").map_or("", |(_, b)| b);
+        let upload_json: serde_json::Value = serde_json::from_str(body)?;
+        assert_eq!(
+            upload_json["parent"].as_str(),
+            Some(rev1_sha.to_string().as_str()),
+            "Desktop push after opening restored file MUST send parent=rev1_sha: {upload_json}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn diverged_sibling_and_owned_hub_open_bind_sync_record_while_foreign_viewer_stays_unbound()
+    -> Fallible {
+        use serde_json::json;
+        use sparksmith_assist::model::keys::Secret;
+
+        let _guard = ax_test_lock();
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        let dir = tempfile::tempdir()?;
+        let original_path = dir.path().join("driver.sparksmith");
+        let editor_file = ax.app.engine.to_file();
+        let file_bytes = sparksmith_io::encode_board_container_bytes(&editor_file, "main")?;
+        std::fs::write(&original_path, &file_bytes)?;
+
+        let stale_sha =
+            SyncHash::parse("1111111111111111111111111111111111111111111111111111111111111111")
+                .ok_or("stale sha")?;
+        let remote_head_sha = sparksmith_hub_contract::hash::bytes_hash(&file_bytes);
+        let pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+            project: SyncEntryName::parse("driver").ok_or("proj")?,
+        };
+        let public_pref = SyncProjectRef {
+            publisher: SyncPublisherSlug::parse("stranger").ok_or("pub")?,
+            project: SyncEntryName::parse("demo-board").ok_or("proj")?,
+        };
+        let main_slug = SyncBoardSlug::main();
+
+        let revisions_reply = serde_json::to_vec(&json!({
+            "revisions": [{
+                "revision": {
+                    "sha256": remote_head_sha.to_string(),
+                    "bytes": file_bytes.len(),
+                    "uploaded_at": 1_765_050_000u64
+                },
+                "machine": "Teammate"
+            }],
+            "total": 1
+        }))?;
+        let rev_meta = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": remote_head_sha.to_string(),
+                "bytes": file_bytes.len(),
+                "uploaded_at": 1_765_050_000u64
+            },
+            "machine": "Teammate"
+        }))?;
+        let org_detail_json = serde_json::to_vec(&json!({
+            "project": { "publisher": "acme", "project": "driver" },
+            "title": "Driver",
+            "description": "",
+            "visibility": "private",
+            "org_slug": "acme",
+            "role": "editor",
+            "boards": [{
+                "board": "main",
+                "title": "Main",
+                "latest_sha256": remote_head_sha.to_string(),
+                "latest_uploaded_at": 1_765_050_000u64,
+                "revisions": 1
+            }],
+            "e2ee_enabled": false,
+            "updated_at": 1_765_050_000u64
+        }))?;
+        let foreign_public_detail_json = serde_json::to_vec(&json!({
+            "project": { "publisher": "stranger", "project": "demo-board" },
+            "title": "Demo",
+            "description": "",
+            "visibility": "public",
+            "licence": "MIT",
+            "role": "viewer",
+            "boards": [{
+                "board": "main",
+                "title": "Main",
+                "latest_sha256": remote_head_sha.to_string(),
+                "latest_uploaded_at": 1_765_050_000u64,
+                "revisions": 1
+            }],
+            "e2ee_enabled": false,
+            "updated_at": 1_765_050_000u64
+        }))?;
+
+        let (url, _seen, handle) = spawn_mock_sync_hub(vec![
+            // 1. Diverged sibling download: list_board_revisions, get_board_revision, download_board_revision, get_project_detail
+            (200, "application/json", revisions_reply),
+            (200, "application/json", rev_meta.clone()),
+            (200, "application/octet-stream", file_bytes.clone()),
+            (200, "application/json", org_detail_json.clone()),
+            // 2. Open owned/org Hub project ("My Projects"): get_project_detail, get_board_revision, download_board_revision
+            (200, "application/json", org_detail_json.clone()),
+            (200, "application/json", rev_meta.clone()),
+            (200, "application/octet-stream", file_bytes.clone()),
+            // 3. Deep-link open org collaborator project (`role: editor`): get_project_detail, get_board_revision, download_board_revision
+            (200, "application/json", org_detail_json),
+            (200, "application/json", rev_meta.clone()),
+            (200, "application/octet-stream", file_bytes.clone()),
+            // 4. Deep-link open foreign public project (`role: viewer`): get_project_detail, get_board_revision, download_board_revision
+            (200, "application/json", foreign_public_detail_json),
+            (200, "application/json", rev_meta),
+            (200, "application/octet-stream", file_bytes),
+        ])?;
+
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_hub_open").ok_or("tok")?)?;
+        let store_path = dir.path().join("project-sync.json");
+        ax.app.project_sync.store_path_override = Some(store_path.clone());
+
+        // Seed original file at stale_sha so we prove diverged download leaves it untouched.
+        let orig_rec = LocalSyncRecord::new_for_board(
+            pref.clone(),
+            main_slug.clone(),
+            stale_sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        );
+        persist_local_sync_record(Some(&store_path), &original_path, &orig_rec);
+
+        // 1. Diverged sibling copy binds remote_head_sha while original stays at stale_sha.
+        let (revs, copy_opt, copy_rec_opt) = download_diverged_copy_with_client(
+            &client,
+            &pref,
+            &main_slug,
+            &original_path,
+            Some(&orig_rec),
+            false,
+            Some(&store_path),
+        );
+        assert_eq!(revs.len(), 1);
+        let sibling_path = copy_opt.ok_or("expected diverged sibling path")?;
+        let sibling_rec = copy_rec_opt.ok_or("expected diverged sibling record")?;
+        assert_eq!(
+            sibling_rec.parent_for_board(&main_slug),
+            Some(remote_head_sha)
+        );
+
+        let store_after_div = ProjectSyncStore::load_from(&store_path)?;
+        assert_eq!(
+            store_after_div
+                .get(&original_path)
+                .and_then(|r| r.parent_for_board(&main_slug)),
+            Some(stale_sha)
+        );
+        assert_eq!(
+            store_after_div
+                .get(&sibling_path)
+                .and_then(|r| r.parent_for_board(&main_slug)),
+            Some(remote_head_sha)
+        );
+
+        ax.app.project_sync.reset_for(Some(sibling_path));
+        assert_eq!(
+            ax.app
+                .project_sync
+                .record
+                .as_ref()
+                .and_then(|r| r.parent_for_board(&main_slug)),
+            Some(remote_head_sha)
+        );
+
+        // 2. Opening an owned/org Hub project binds LocalSyncRecord and loads on open.
+        let downloads_dir = dir.path().join("hub-downloads");
+        let opened = run_open_account_project_with_client(
+            &client,
+            &pref,
+            remote_head_sha,
+            &downloads_dir,
+            Some(&store_path),
+        );
+        let opened_path = match opened {
+            HubJobDone::OpenedProject { path, record, .. } => {
+                let rec = record.ok_or("owned Hub open must attach LocalSyncRecord")?;
+                assert_eq!(rec.parent_for_board(&main_slug), Some(remote_head_sha));
+                path
+            }
+            HubJobDone::Failed(err) => return Err(format!("hub open failed: {err}").into()),
+            _ => return Err("unexpected HubJobDone variant".into()),
+        };
+        ax.app.project_sync.reset_for(Some(opened_path));
+        assert_eq!(
+            ax.app
+                .project_sync
+                .record
+                .as_ref()
+                .and_then(|r| r.parent_for_board(&main_slug)),
+            Some(remote_head_sha)
+        );
+
+        // 3. Deep-link open on org/collaborator project (`role: editor`) binds LocalSyncRecord.
+        let (collab_path, collab_rec) = run_deep_link_open_authenticated_with_client(
+            &client,
+            &pref,
+            Some(remote_head_sha),
+            &downloads_dir,
+            Some(&store_path),
+        )?;
+        assert_eq!(
+            collab_rec
+                .as_ref()
+                .and_then(|r| r.parent_for_board(&main_slug)),
+            Some(remote_head_sha)
+        );
+        assert!(
+            ProjectSyncStore::load_from(&store_path)?
+                .get(&collab_path)
+                .is_some()
+        );
+
+        // 4. Deep-link open on foreign public project (`role: viewer`) MUST NOT bind LocalSyncRecord.
+        let (foreign_path, foreign_rec) = run_deep_link_open_authenticated_with_client(
+            &client,
+            &public_pref,
+            Some(remote_head_sha),
+            &downloads_dir,
+            Some(&store_path),
+        )?;
+        assert!(
+            foreign_rec.is_none(),
+            "foreign public viewer open must not bind LocalSyncRecord"
+        );
+        assert!(
+            ProjectSyncStore::load_from(&store_path)?
+                .get(&foreign_path)
+                .is_none(),
+            "foreign public viewer file must not be recorded in ProjectSyncStore"
+        );
+
+        let _ = handle.join();
         Ok(())
     }
 }

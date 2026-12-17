@@ -20,7 +20,7 @@ use sparksmith_assist::project_sync::{
 };
 use sparksmith_core::format::{EditorFile, MultiBoardFile};
 use sparksmith_core::rules::RuleProfile;
-use sparksmith_io::settings::DEFAULT_REGISTRY_URL;
+use sparksmith_io::settings::effective_registry_url;
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
@@ -111,6 +111,47 @@ fn visibility_name(v: SyncVisibility) -> &'static str {
     }
 }
 
+fn default_registry_url() -> String {
+    effective_registry_url("")
+}
+
+fn build_downloaded_sync_record(
+    pref: SyncProjectRef,
+    board: SyncBoardSlug,
+    sha: SyncHash,
+    uploaded_at: u64,
+    revision_is_e2ee: bool,
+    detail: Option<&sparksmith_assist::project_sync::SyncProjectDetail>,
+    prior: Option<&LocalSyncRecord>,
+) -> LocalSyncRecord {
+    let visibility = detail
+        .map(|d| d.visibility)
+        .or_else(|| prior.map(|r| r.visibility))
+        .unwrap_or(SyncVisibility::Private);
+    let licence = detail
+        .and_then(|d| d.licence.as_ref().map(|l| l.as_str().to_owned()))
+        .or_else(|| prior.and_then(|r| r.licence.clone()));
+    let download = prior.is_some_and(|r| r.download);
+    let e2ee_enabled = revision_is_e2ee
+        || detail.is_some_and(|d| d.e2ee_enabled)
+        || prior.is_some_and(|r| r.e2ee_enabled);
+    let synced_at = if uploaded_at > 0 {
+        uploaded_at
+    } else {
+        detail.map_or(0, |d| d.updated_at)
+    };
+    LocalSyncRecord::new_for_board(
+        pref,
+        board,
+        sha,
+        visibility,
+        licence,
+        download,
+        synced_at,
+        e2ee_enabled,
+    )
+}
+
 #[derive(Clone, Debug)]
 struct PushArgs {
     file: PathBuf,
@@ -137,7 +178,7 @@ fn parse_push_args(args: &[String]) -> Result<PushArgs> {
     let mut download: Option<bool> = None;
     let mut e2ee = false;
     let mut allow_browser_preview = false;
-    let mut registry = DEFAULT_REGISTRY_URL.to_owned();
+    let mut registry = default_registry_url();
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -525,22 +566,33 @@ fn push_with_client(
         Err(err) if err.is_diverged() => {
             // Rule 3 of docs/projects.md: never overwrite or merge; fetch history
             // and download (decrypting transparently if E2EE) the account's latest
-            // as a separate file beside `abs`.
+            // as a separate file beside `abs`, binding its own LocalSyncRecord to
+            // the remote head while leaving `abs` and its record untouched.
             let history = client.list_board_revisions(&pref, &board_slug, SyncPage::default())?;
             let account_copy = if let Some(latest) = history.revisions.first() {
                 let bytes = client.download_board_revision_decrypted(
                     &pref,
                     &board_slug,
                     latest.revision.sha256,
-                    None,
+                    latest.revision.project_e2ee(),
                     keypair,
                 )?;
-                Some(write_unique_diverged_copy(
-                    &abs,
-                    "account",
+                let copy_path =
+                    write_unique_diverged_copy(&abs, "account", latest.revision.sha256, &bytes)?;
+                let detail = client.get_project_detail(&pref).ok().flatten();
+                let sibling_record = build_downloaded_sync_record(
+                    pref.clone(),
+                    board_slug.clone(),
                     latest.revision.sha256,
-                    &bytes,
-                )?)
+                    latest.revision.uploaded_at,
+                    latest.revision.project_e2ee().is_some() || opts.e2ee,
+                    detail.as_ref(),
+                    existing.as_ref(),
+                );
+                let abs_copy = crate::normalize_absolute(&copy_path)?;
+                store.set(&abs_copy, sibling_record);
+                store.save_to(store_path)?;
+                Some(copy_path)
             } else {
                 None
             };
@@ -559,10 +611,16 @@ fn push_with_client(
     }
 }
 
-fn list(args: &[String]) -> Result<()> {
+#[derive(Clone, Debug)]
+struct ListArgs {
+    page: SyncPage,
+    registry: String,
+}
+
+fn parse_list_args(args: &[String]) -> Result<ListArgs> {
     let mut limit = None;
     let mut offset = None;
-    let mut registry = DEFAULT_REGISTRY_URL.to_owned();
+    let mut registry = default_registry_url();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut next = |flag: &str| -> Result<String> {
@@ -577,21 +635,36 @@ fn list(args: &[String]) -> Result<()> {
             other => return Err(format!("unexpected argument {other}").into()),
         }
     }
-    let page = SyncPage {
-        limit: limit.unwrap_or(50),
-        offset: offset.unwrap_or(0),
-    };
-    let client = ProjectSyncClient::from_keychain(&registry)?;
-    let projects = client.list_projects(page)?;
+    Ok(ListArgs {
+        page: SyncPage {
+            limit: limit.unwrap_or(50),
+            offset: offset.unwrap_or(0),
+        },
+        registry,
+    })
+}
+
+fn list(args: &[String]) -> Result<()> {
+    let opts = parse_list_args(args)?;
+    let client = ProjectSyncClient::from_keychain(&opts.registry)?;
+    let projects = client.list_projects(opts.page)?;
     crate::print(&serde_json::to_value(&projects)?)
 }
 
-fn history(args: &[String]) -> Result<()> {
+#[derive(Clone, Debug)]
+struct HistoryArgs {
+    target: String,
+    board: Option<String>,
+    page: SyncPage,
+    registry: String,
+}
+
+fn parse_history_args(args: &[String]) -> Result<HistoryArgs> {
     let mut target: Option<String> = None;
     let mut board: Option<String> = None;
     let mut limit = None;
     let mut offset = None;
-    let mut registry = DEFAULT_REGISTRY_URL.to_owned();
+    let mut registry = default_registry_url();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut next = |flag: &str| -> Result<String> {
@@ -611,10 +684,25 @@ fn history(args: &[String]) -> Result<()> {
         }
     }
     let target = target.ok_or("sync history requires FILE.sparksmith or PUBLISHER/PROJECT")?;
-    let (pref, board_slug) = if target.ends_with(".sparksmith") || Path::new(&target).exists() {
-        let abs = crate::normalize_absolute(Path::new(&target))?;
+    Ok(HistoryArgs {
+        target,
+        board,
+        page: SyncPage {
+            limit: limit.unwrap_or(50),
+            offset: offset.unwrap_or(0),
+        },
+        registry,
+    })
+}
+
+fn history(args: &[String]) -> Result<()> {
+    let opts = parse_history_args(args)?;
+    let (pref, board_slug) = if opts.target.ends_with(".sparksmith")
+        || Path::new(&opts.target).exists()
+    {
+        let abs = crate::normalize_absolute(Path::new(&opts.target))?;
         let (multi, _) = sparksmith_io::open_multi_board_project(&abs)?;
-        let (slug, _) = resolve_container_board(&multi, board.as_deref())?;
+        let (slug, _) = resolve_container_board(&multi, opts.board.as_deref())?;
         let store = ProjectSyncStore::load_from(&ProjectSyncStore::default_path()?)?;
         let pref = store
             .get(&abs)
@@ -623,27 +711,32 @@ fn history(args: &[String]) -> Result<()> {
             .clone();
         (pref, slug)
     } else {
-        let raw_board = board.as_deref().ok_or(
-            "sync history on PUBLISHER/PROJECT requires --board <slug> (never implicitly defaults to 'main')",
-        )?;
+        let raw_board = opts.board.as_deref().ok_or(
+                "sync history on PUBLISHER/PROJECT requires --board <slug> (never implicitly defaults to 'main')",
+            )?;
         let slug = parse_board_slug(raw_board)?;
-        (parse_project_ref(&target)?, slug)
+        (parse_project_ref(&opts.target)?, slug)
     };
-    let page = SyncPage {
-        limit: limit.unwrap_or(50),
-        offset: offset.unwrap_or(0),
-    };
-    let client = ProjectSyncClient::from_keychain(&registry)?;
-    let list = client.list_board_revisions(&pref, &board_slug, page)?;
+    let client = ProjectSyncClient::from_keychain(&opts.registry)?;
+    let list = client.list_board_revisions(&pref, &board_slug, opts.page)?;
     crate::print(&serde_json::to_value(&list)?)
 }
 
-fn restore(args: &[String]) -> Result<()> {
+#[derive(Clone, Debug)]
+struct RestoreArgs {
+    project: SyncProjectRef,
+    sha: SyncHash,
+    board: SyncBoardSlug,
+    out: PathBuf,
+    registry: String,
+}
+
+fn parse_restore_args(args: &[String]) -> Result<RestoreArgs> {
     let mut project_spec: Option<String> = None;
     let mut sha_spec: Option<String> = None;
     let mut board: Option<String> = None;
     let mut out: Option<PathBuf> = None;
-    let mut registry = DEFAULT_REGISTRY_URL.to_owned();
+    let mut registry = default_registry_url();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut next = |flag: &str| -> Result<String> {
@@ -663,7 +756,7 @@ fn restore(args: &[String]) -> Result<()> {
             other => return Err(format!("unexpected argument {other}").into()),
         }
     }
-    let pref = parse_project_ref(
+    let project = parse_project_ref(
         project_spec
             .as_deref()
             .ok_or("sync restore requires PUBLISHER/PROJECT")?,
@@ -673,15 +766,40 @@ fn restore(args: &[String]) -> Result<()> {
     let raw_board = board
         .as_deref()
         .ok_or("sync restore requires --board <slug> (never implicitly defaults to 'main')")?;
-    let board_slug = parse_board_slug(raw_board)?;
+    let board = parse_board_slug(raw_board)?;
     let out = out.ok_or("sync restore requires --out NEW_FILE.sparksmith")?;
-    let client = ProjectSyncClient::from_keychain(&registry)?;
-    let reply = restore_with_client(&client, &pref, &board_slug, sha, &out, None)?;
+    Ok(RestoreArgs {
+        project,
+        sha,
+        board,
+        out,
+        registry,
+    })
+}
+
+fn restore(args: &[String]) -> Result<()> {
+    let opts = parse_restore_args(args)?;
+    let client = ProjectSyncClient::from_keychain(&opts.registry)?;
+    let store_path = ProjectSyncStore::default_path()?;
+    let mut store = ProjectSyncStore::load_from(&store_path)?;
+    let reply = restore_with_client(
+        &client,
+        &mut store,
+        &store_path,
+        &opts.project,
+        &opts.board,
+        opts.sha,
+        &opts.out,
+        None,
+    )?;
     crate::print(&reply)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn restore_with_client(
     client: &ProjectSyncClient,
+    store: &mut ProjectSyncStore,
+    store_path: &Path,
     pref: &SyncProjectRef,
     board: &SyncBoardSlug,
     sha: SyncHash,
@@ -689,10 +807,38 @@ fn restore_with_client(
     keypair: Option<&AccountKeypair>,
 ) -> Result<Value> {
     // Rule 4 of docs/projects.md: restore always writes a new file, never overwrites.
-    // `restore_board_revision_to_path` queries `Route::BoardRevision` directly (works
-    // for revision 51+), transparently decrypts E2EE revisions, and publishes atomically
-    // without clobbering existing files.
-    let written = client.restore_board_revision_to_path(pref, board, sha, None, keypair, out)?;
+    // Query `Route::BoardRevision` directly (works for revision 51+), transparently
+    // decrypt E2EE revisions, publish atomically without clobbering existing files,
+    // and bind a `LocalSyncRecord` for the written path so subsequent pushes send
+    // `parent = Some(sha)` cleanly.
+    let meta = client.get_board_revision(pref, board, sha)?;
+    let e2ee_env = meta.revision.project_e2ee();
+    let written = if e2ee_env.is_some() {
+        client.restore_board_revision_to_path(pref, board, sha, e2ee_env, keypair, out)?
+    } else {
+        let bytes = client.download_board_revision(pref, board, sha)?;
+        if let Some(parent) = out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        sparksmith_io::persistence::atomic_create(out, &bytes)?;
+        out.to_path_buf()
+    };
+    let detail = client.get_project_detail(pref).ok().flatten();
+    let prior = store.files.values().find(|r| &r.project == pref).cloned();
+    let record = build_downloaded_sync_record(
+        pref.clone(),
+        board.clone(),
+        sha,
+        meta.revision.uploaded_at,
+        e2ee_env.is_some(),
+        detail.as_ref(),
+        prior.as_ref(),
+    );
+    let abs_written = crate::normalize_absolute(&written)?;
+    store.set(&abs_written, record);
+    store.save_to(store_path)?;
     let bytes = std::fs::metadata(&written)?.len();
     Ok(json!({
         "restored": true,
@@ -704,12 +850,19 @@ fn restore_with_client(
     }))
 }
 
-fn set_visibility(args: &[String]) -> Result<()> {
+#[derive(Clone, Debug)]
+struct VisibilityArgs {
+    project: SyncProjectRef,
+    req: SyncUpdateProjectRequest,
+    registry: String,
+}
+
+fn parse_visibility_args(args: &[String]) -> Result<VisibilityArgs> {
     let mut project_spec: Option<String> = None;
     let mut vis_spec: Option<String> = None;
     let mut licence: Option<String> = None;
     let mut download: Option<bool> = None;
-    let mut registry = DEFAULT_REGISTRY_URL.to_owned();
+    let mut registry = default_registry_url();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut next = |flag: &str| -> Result<String> {
@@ -730,7 +883,7 @@ fn set_visibility(args: &[String]) -> Result<()> {
             other => return Err(format!("unexpected argument {other}").into()),
         }
     }
-    let pref = parse_project_ref(
+    let project = parse_project_ref(
         project_spec
             .as_deref()
             .ok_or("sync visibility requires PUBLISHER/PROJECT")?,
@@ -746,8 +899,17 @@ fn set_visibility(args: &[String]) -> Result<()> {
         download,
         ..Default::default()
     };
-    let client = ProjectSyncClient::from_keychain(&registry)?;
-    let reply = update_visibility_with_client(&client, &pref, &req)?;
+    Ok(VisibilityArgs {
+        project,
+        req,
+        registry,
+    })
+}
+
+fn set_visibility(args: &[String]) -> Result<()> {
+    let opts = parse_visibility_args(args)?;
+    let client = ProjectSyncClient::from_keychain(&opts.registry)?;
+    let reply = update_visibility_with_client(&client, &opts.project, &opts.req)?;
     crate::print(&reply)
 }
 
@@ -1057,10 +1219,15 @@ mod tests {
             (200, "application/json", policy_on),
             (200, "application/json", deks_json.clone()),
             (200, "application/json", rev_meta.clone()),
-            // Restore sequence: direct BoardRevision meta, file download, deks
+            // Restore sequence: direct BoardRevision meta, file download, deks, detail
             (200, "application/json", rev_meta),
             (200, "application/octet-stream", bundle.project_ciphertext),
             (200, "application/json", deks_json),
+            (
+                200,
+                "application/json",
+                sample_detail("alice", "secret-board", "private", true)?,
+            ),
         ])?;
 
         let client = ProjectSyncClient::new(&url, Secret::new("tok_cli_s4").ok_or("tok")?)?;
@@ -1093,10 +1260,12 @@ mod tests {
         assert_eq!(reply["key_epoch"], 1);
         assert!(reply["public_fab_zip_sha256"].is_null());
 
-        // Restore via Route::BoardRevision + E2EE decryption + atomic no-overwrite.
+        // Restore via Route::BoardRevision + E2EE decryption + atomic no-overwrite + store bind.
         let restored_path = dir.path().join("restored-secret.sparksmith");
         let restore_reply = restore_with_client(
             &client,
+            &mut store,
+            &store_path,
             &pref,
             &SyncBoardSlug::main(),
             cipher_sha,
@@ -1105,10 +1274,20 @@ mod tests {
         )?;
         assert_eq!(restore_reply["restored"], true);
         assert_eq!(std::fs::read(&restored_path)?, file_bytes);
+        let reloaded_store = ProjectSyncStore::load_from(&store_path)?;
+        let restored_rec = reloaded_store
+            .get(&restored_path)
+            .ok_or("restored E2EE sync record")?;
+        assert_eq!(restored_rec.project, pref);
+        assert_eq!(
+            restored_rec.parent_for_board(&SyncBoardSlug::main()),
+            Some(cipher_sha)
+        );
+        assert!(restored_rec.e2ee_enabled);
 
         let _ = handle.join();
         let reqs = seen.lock().map_err(|_| "lock")?;
-        assert_eq!(reqs.len(), 7);
+        assert_eq!(reqs.len(), 8);
         let upload_body = http_body(&reqs[3]);
         assert!(upload_body.contains("\"e2ee_assets\""));
         assert!(upload_body.contains("\"encrypted_bom_b64\""));
@@ -1375,9 +1554,14 @@ mod tests {
             ),
             (200, "application/json", policy_off),
             (200, "application/json", main_rev_reply),
-            // Restore (--board sensor): BoardRevision meta, BoardFile bytes
+            // Restore (--board sensor): BoardRevision meta, BoardFile bytes, detail
             (200, "application/json", sensor_rev_reply),
             (200, "application/octet-stream", sensor_bytes.clone()),
+            (
+                200,
+                "application/json",
+                sample_detail("alice", "dual", "public", false)?,
+            ),
         ])?;
 
         let client = ProjectSyncClient::new(&url, Secret::new("tok_multi").ok_or("tok")?)?;
@@ -1444,6 +1628,8 @@ mod tests {
         let restored_path = dir.path().join("restored-sensor.sparksmith");
         let restore_reply = restore_with_client(
             &client,
+            &mut store,
+            &store_path,
             &pref,
             &sensor_slug,
             sensor_sha,
@@ -1453,6 +1639,16 @@ mod tests {
         assert_eq!(restore_reply["restored"], true);
         assert_eq!(restore_reply["board"], "sensor");
         assert_eq!(std::fs::read(&restored_path)?, sensor_bytes);
+        let reloaded_after_restore = ProjectSyncStore::load_from(&store_path)?;
+        let restored_rec = reloaded_after_restore
+            .get(&restored_path)
+            .ok_or("restored sensor sync record")?;
+        assert_eq!(restored_rec.project, pref);
+        assert_eq!(
+            restored_rec.parent_for_board(&sensor_slug),
+            Some(sensor_sha)
+        );
+        assert_eq!(restored_rec.visibility, SyncVisibility::Public);
 
         let _ = handle.join();
         let reqs = seen.lock().map_err(|_| "lock")?;
@@ -1609,6 +1805,416 @@ mod tests {
         assert!(reqs2[2].starts_with("GET /v1/orgs/suessco/policy "));
         assert!(reqs2[3].starts_with("POST /v1/projects "));
         assert!(http_body(&reqs2[3]).contains(r#""org_slug":"suessco""#));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_sync_restore_binds_local_sync_record_and_subsequent_push_sends_parent() -> Result<()> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let dir = tempfile::tempdir()?;
+        let seed_path = dir.path().join("seed.sparksmith");
+        let file_bytes = write_fixture_board(&seed_path)?;
+        let rev1_sha = SyncHash::parse(&sparksmith_io::odb_archive::sha256_hex(&file_bytes))
+            .ok_or("rev1 sha")?;
+        let rev2_sha =
+            SyncHash::parse("2222222222222222222222222222222222222222222222222222222222222222")
+                .ok_or("rev2 sha")?;
+        let pref = parse_project_ref("acme/ctrl-board")?;
+
+        let rev1_meta = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": rev1_sha.to_string(),
+                "bytes": file_bytes.len(),
+                "uploaded_at": 1_765_020_000u64
+            },
+            "machine": "Engineer A"
+        }))?;
+        let rev2_reply = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": rev2_sha.to_string(),
+                "bytes": file_bytes.len(),
+                "uploaded_at": 1_765_020_500u64
+            },
+            "machine": "Engineer B"
+        }))?;
+        let policy_off = serde_json::to_vec(&json!({
+            "enabled": false,
+            "allow_browser_preview": false,
+            "key_epoch": 0
+        }))?;
+
+        let (url, seen, handle) = spawn_mock_hub(vec![
+            // Restore sequence: BoardRevision meta, BoardFile bytes, ProjectDetail
+            (200, "application/json", rev1_meta),
+            (200, "application/octet-stream", file_bytes.clone()),
+            (
+                200,
+                "application/json",
+                sample_detail("acme", "ctrl-board", "private", false)?,
+            ),
+            // Subsequent push on restored file (Rev 2): detail, policy, upload
+            (
+                200,
+                "application/json",
+                sample_detail("acme", "ctrl-board", "private", false)?,
+            ),
+            (200, "application/json", policy_off),
+            (200, "application/json", rev2_reply),
+        ])?;
+
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_eng_b").ok_or("tok")?)?;
+        let store_path = dir.path().join("project-sync.json");
+        let mut store = ProjectSyncStore::default();
+        let restored_path = dir.path().join("eng-b-restored.sparksmith");
+
+        let restore_reply = restore_with_client(
+            &client,
+            &mut store,
+            &store_path,
+            &pref,
+            &SyncBoardSlug::main(),
+            rev1_sha,
+            &restored_path,
+            None,
+        )?;
+        assert_eq!(restore_reply["restored"], true);
+        assert_eq!(std::fs::read(&restored_path)?, file_bytes);
+
+        // Reload fresh store from disk to prove persistence (simulating separate CLI invocation).
+        let mut store_after_restore = ProjectSyncStore::load_from(&store_path)?;
+        let bound = store_after_restore
+            .get(&restored_path)
+            .ok_or("restored file MUST have a persisted LocalSyncRecord")?;
+        assert_eq!(bound.project, pref);
+        assert_eq!(
+            bound.parent_for_board(&SyncBoardSlug::main()),
+            Some(rev1_sha)
+        );
+        assert_eq!(bound.visibility, SyncVisibility::Private);
+        assert!(!bound.e2ee_enabled);
+
+        // Push the restored file without `--visibility` — MUST succeed and send `parent: Some(rev1_sha)`!
+        let push_opts = parse_push_args(&[restored_path.display().to_string()])?;
+        let push_reply = push_with_client(
+            &client,
+            &mut store_after_restore,
+            &store_path,
+            &push_opts,
+            &[],
+            &FabProvidersManifest::builtin_defaults(),
+            None,
+        )?;
+        assert_eq!(push_reply["synced"], true);
+        assert_eq!(push_reply["sha256"], rev2_sha.to_string());
+
+        let reloaded = ProjectSyncStore::load_from(&store_path)?;
+        assert_eq!(
+            reloaded
+                .get(&restored_path)
+                .and_then(|r| r.parent_for_board(&SyncBoardSlug::main())),
+            Some(rev2_sha)
+        );
+
+        let _ = handle.join();
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert_eq!(reqs.len(), 6);
+        assert!(reqs[5].starts_with("POST /v1/projects/acme/ctrl-board/boards/main/revisions "));
+        let upload_json: Value = serde_json::from_str(http_body(&reqs[5]))?;
+        assert_eq!(
+            upload_json["parent"].as_str(),
+            Some(rev1_sha.to_string().as_str()),
+            "push on restored file MUST send parent=rev1_sha, got: {upload_json}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_sync_diverged_sibling_binds_remote_head_and_leaves_original_untouched() -> Result<()> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let dir = tempfile::tempdir()?;
+        let board_path = dir.path().join("power-stage.sparksmith");
+        let local_bytes = write_fixture_board(&board_path)?;
+        let remote_bytes = local_bytes.clone();
+        let stale_sha =
+            SyncHash::parse("1111111111111111111111111111111111111111111111111111111111111111")
+                .ok_or("stale sha")?;
+        let remote_head_sha =
+            SyncHash::parse(&sparksmith_io::odb_archive::sha256_hex(&remote_bytes))
+                .ok_or("remote sha")?;
+        let rev3_sha =
+            SyncHash::parse("3333333333333333333333333333333333333333333333333333333333333333")
+                .ok_or("rev3 sha")?;
+        let pref = parse_project_ref("acme/power-stage")?;
+
+        let policy_off = serde_json::to_vec(&json!({
+            "enabled": false,
+            "allow_browser_preview": false,
+            "key_epoch": 0
+        }))?;
+        let diverged_409 = serde_json::to_vec(&json!({
+            "error": {
+                "code": "project.diverged",
+                "message": "Remote head has advanced; download latest revision before pushing."
+            }
+        }))?;
+        let revisions_reply = serde_json::to_vec(&json!({
+            "revisions": [{
+                "revision": {
+                    "sha256": remote_head_sha.to_string(),
+                    "bytes": remote_bytes.len(),
+                    "uploaded_at": 1_765_030_000u64
+                },
+                "machine": "Teammate"
+            }],
+            "total": 1
+        }))?;
+        let remote_rev_meta = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": remote_head_sha.to_string(),
+                "bytes": remote_bytes.len(),
+                "uploaded_at": 1_765_030_000u64
+            },
+            "machine": "Teammate"
+        }))?;
+        let rev3_reply = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": rev3_sha.to_string(),
+                "bytes": remote_bytes.len(),
+                "uploaded_at": 1_765_030_500u64
+            },
+            "machine": "Engineer B"
+        }))?;
+
+        let (url, seen, handle) = spawn_mock_hub(vec![
+            // Push 1 on stale original file: detail, policy, 409 diverged
+            (
+                200,
+                "application/json",
+                sample_detail("acme", "power-stage", "private", false)?,
+            ),
+            (200, "application/json", policy_off.clone()),
+            (409, "application/json", diverged_409),
+            // Diverged recovery: list_board_revisions, get_board_revision, download_board_revision, get_project_detail
+            (200, "application/json", revisions_reply),
+            (200, "application/json", remote_rev_meta),
+            (200, "application/octet-stream", remote_bytes.clone()),
+            (
+                200,
+                "application/json",
+                sample_detail("acme", "power-stage", "private", false)?,
+            ),
+            // Push 2 on diverged sibling copy: detail, policy, upload succeeds!
+            (
+                200,
+                "application/json",
+                sample_detail("acme", "power-stage", "private", false)?,
+            ),
+            (200, "application/json", policy_off),
+            (200, "application/json", rev3_reply),
+        ])?;
+
+        let client = ProjectSyncClient::new(&url, Secret::new("tok_div").ok_or("tok")?)?;
+        let store_path = dir.path().join("project-sync.json");
+        let mut store = ProjectSyncStore::default();
+        store.set(
+            &board_path,
+            LocalSyncRecord::new_for_board(
+                pref.clone(),
+                SyncBoardSlug::main(),
+                stale_sha,
+                SyncVisibility::Private,
+                None,
+                false,
+                1_765_000_000,
+                false,
+            ),
+        );
+        store.save_to(&store_path)?;
+
+        let opts = parse_push_args(&[board_path.display().to_string()])?;
+        let err = push_with_client(
+            &client,
+            &mut store,
+            &store_path,
+            &opts,
+            &[],
+            &FabProvidersManifest::builtin_defaults(),
+            None,
+        )
+        .err()
+        .ok_or("stale push must return diverged error")?;
+        assert!(err.to_string().contains("Remote head has advanced"));
+
+        let short_sha: String = remote_head_sha.to_string().chars().take(8).collect();
+        let sibling_path = dir
+            .path()
+            .join(format!("power-stage-account-{short_sha}.sparksmith"));
+        assert!(
+            sibling_path.exists(),
+            "expected diverged sibling at {}",
+            sibling_path.display()
+        );
+        assert_eq!(std::fs::read(&board_path)?, local_bytes);
+
+        // Reload store: sibling MUST be bound to remote_head_sha, original MUST remain at stale_sha!
+        let mut reloaded = ProjectSyncStore::load_from(&store_path)?;
+        assert_eq!(
+            reloaded
+                .get(&board_path)
+                .and_then(|r| r.parent_for_board(&SyncBoardSlug::main())),
+            Some(stale_sha),
+            "original file's LocalSyncRecord must remain untouched"
+        );
+        let sibling_rec = reloaded
+            .get(&sibling_path)
+            .ok_or("diverged sibling MUST have a persisted LocalSyncRecord")?;
+        assert_eq!(sibling_rec.project, pref);
+        assert_eq!(
+            sibling_rec.parent_for_board(&SyncBoardSlug::main()),
+            Some(remote_head_sha)
+        );
+
+        // Pushing the diverged sibling sends parent=remote_head_sha and succeeds!
+        let sibling_opts = parse_push_args(&[sibling_path.display().to_string()])?;
+        let reply2 = push_with_client(
+            &client,
+            &mut reloaded,
+            &store_path,
+            &sibling_opts,
+            &[],
+            &FabProvidersManifest::builtin_defaults(),
+            None,
+        )?;
+        assert_eq!(reply2["synced"], true);
+
+        let _ = handle.join();
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert_eq!(reqs.len(), 10);
+        let upload2_json: Value = serde_json::from_str(http_body(&reqs[9]))?;
+        assert_eq!(
+            upload2_json["parent"].as_str(),
+            Some(remote_head_sha.to_string().as_str()),
+            "push on diverged sibling MUST send parent=remote_head_sha, got: {upload2_json}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_sync_respects_sparksmith_hub_url_env_and_registry_override() -> Result<()> {
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        if let Ok(mode) = std::env::var("SPARKSMITH_SYNC_REGISTRY_TEST_MODE") {
+            let expected_default = if mode == "env" {
+                "https://staging.hub.example"
+            } else {
+                sparksmith_io::settings::DEFAULT_REGISTRY_URL
+            };
+            let override_url = "https://override.hub.example";
+
+            // Default from SPARKSMITH_HUB_URL (or DEFAULT_REGISTRY_URL when unset)
+            assert_eq!(
+                parse_push_args(&["board.sparksmith".into()])?.registry,
+                expected_default
+            );
+            assert_eq!(parse_list_args(&[])?.registry, expected_default);
+            assert_eq!(
+                parse_history_args(&["acme/board".into(), "--board".into(), "main".into()])?
+                    .registry,
+                expected_default
+            );
+            assert_eq!(
+                parse_restore_args(&[
+                    "acme/board".into(),
+                    sha.into(),
+                    "--board".into(),
+                    "main".into(),
+                    "--out".into(),
+                    "out.sparksmith".into(),
+                ])?
+                .registry,
+                expected_default
+            );
+            assert_eq!(
+                parse_visibility_args(&["acme/board".into(), "private".into()])?.registry,
+                expected_default
+            );
+
+            // Explicit --registry ALWAYS wins over SPARKSMITH_HUB_URL
+            assert_eq!(
+                parse_push_args(&[
+                    "board.sparksmith".into(),
+                    "--registry".into(),
+                    override_url.into(),
+                ])?
+                .registry,
+                override_url
+            );
+            assert_eq!(
+                parse_list_args(&["--registry".into(), override_url.into()])?.registry,
+                override_url
+            );
+            assert_eq!(
+                parse_history_args(&[
+                    "acme/board".into(),
+                    "--board".into(),
+                    "main".into(),
+                    "--registry".into(),
+                    override_url.into(),
+                ])?
+                .registry,
+                override_url
+            );
+            assert_eq!(
+                parse_restore_args(&[
+                    "acme/board".into(),
+                    sha.into(),
+                    "--board".into(),
+                    "main".into(),
+                    "--out".into(),
+                    "out.sparksmith".into(),
+                    "--registry".into(),
+                    override_url.into(),
+                ])?
+                .registry,
+                override_url
+            );
+            assert_eq!(
+                parse_visibility_args(&[
+                    "acme/board".into(),
+                    "private".into(),
+                    "--registry".into(),
+                    override_url.into(),
+                ])?
+                .registry,
+                override_url
+            );
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe()?;
+        for (mode, hub_url) in [
+            ("env", Some("https://staging.hub.example/")),
+            ("default", None),
+        ] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "sync::tests::cli_sync_respects_sparksmith_hub_url_env_and_registry_override",
+                "--nocapture",
+            ])
+            .env("SPARKSMITH_SYNC_REGISTRY_TEST_MODE", mode);
+            if let Some(url) = hub_url {
+                cmd.env(sparksmith_io::settings::HUB_URL_ENV, url);
+            } else {
+                cmd.env_remove(sparksmith_io::settings::HUB_URL_ENV);
+            }
+            let output = cmd.output()?;
+            assert!(
+                output.status.success(),
+                "child test mode={mode} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         Ok(())
     }
 }
