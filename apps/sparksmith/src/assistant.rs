@@ -1247,6 +1247,7 @@ impl Assistant {
                         .show(|ui| {
                             crate::kit::form(ui, |ui| {
                                 ui.set_min_width(220.0);
+                                ui.set_max_width(260.0);
                                 if let Some((ref rename_id, ref mut draft)) = self.renaming_thread {
                                     ui.horizontal(|ui| {
                                         let edit = egui::TextEdit::singleline(draft)

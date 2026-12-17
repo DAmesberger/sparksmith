@@ -988,8 +988,7 @@ fn fs_solid(i: TOut) -> @location(0) vec4<f32> {
 }
 
 // Translucent, faded, and shadow faces (linear HDR output for fs_post).
-@fragment
-fn fs_trans(i: TOut) -> @location(0) vec4<f32> {
+fn shade_trans(i: TOut) -> vec4<f32> {
     var shading_n = i.n;
     if (length(shading_n) < 0.5) {
         return vec4<f32>(srgb_decode(i.c.rgb), i.c.a);
@@ -1040,6 +1039,11 @@ fn fs_trans(i: TOut) -> @location(0) vec4<f32> {
     return vec4<f32>(out_rgb, i.c.a);
 }
 
+@fragment
+fn fs_trans(i: TOut) -> @location(0) vec4<f32> {
+    return shade_trans(i);
+}
+
 // Highlight & Follow-the-Net HDR self-emissive metallic copper/gold/silver glow.
 // When `u.sel.w > 0.5` and alpha indicates a net/selection highlight (`>= 0.5`),
 // emits physically grounded metallic radiance + Fresnel rim cleanly above
@@ -1069,7 +1073,7 @@ fn fs_hl(i: TOut) -> @location(0) vec4<f32> {
         let hdr_glow = core + rim_tint * (fresnel_rim + spec_sheen);
         return vec4<f32>(max(hdr_glow, vec3<f32>(0.0)), i.c.a);
     }
-    return fs_trans(i);
+    return shade_trans(i);
 }
 
 // --- PCB Material Stream & Instanced Shaded Pass ---
