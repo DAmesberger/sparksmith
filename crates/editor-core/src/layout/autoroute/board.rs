@@ -19,9 +19,10 @@
 //!   All `SlowDigital` nets (`IntraBlock -> IntraArea -> Global` / `L3a`).
 //!   Wave 2 Learned Prior (if enabled) re-rasterizes committed Stages 1+2+3
 //!   copper for Stage 4 nets (optional Wave 3 straggler refresh before Stage 4
-//!   rip-up). Rip-up, window repair, plane fallback, and detour improvement
-//!   strictly enforce `victim_stage >= target_stage`, and Stage 4c plane
-//!   fallback never cuts directly under an adjacent Stage 3 critical trace.
+//!   rip-up). Rip-up, window repair, and detour improvement strictly enforce
+//!   `victim_stage >= target_stage`, and exclusive reference planes
+//!   (`LayerRole::Reference { exclusive: true }`, e.g. L2 GND) never carry
+//!   foreign signal tracks (Stage 4c plane shredding is permanently removed).
 //! - **Stage 5 — Cleanup, Refill & Return-Path Stitching:**
 //!   DRC-gated Gloss polish -> restore stashed 2L stitching vias -> final pour
 //!   refill -> stranded power/GND stitching -> automatic DRC-checked GND
@@ -34,9 +35,9 @@ use super::blueprint::{
 use super::connect::{
     RouteConnectRequest, SingleOutcome, connect_pad_pair, connect_pad_pair_cached,
     diff_route_edits, fanout_smd_pads_to_plane, fanout_specific_pads_to_plane,
-    fanout_specific_pads_to_plane_with_share_radius, inner_reference_planes_for, net_constraints,
-    net_constraints_with_inner_planes, open_pair_instance_edges, own_plane_layers,
-    pads_share_own_plane_fill, plane_layers_for, route_pair_connect_with_context,
+    fanout_specific_pads_to_plane_with_share_radius, net_constraints, open_pair_instance_edges,
+    own_plane_layers, pads_share_own_plane_fill, plane_layers_for, resolve_layer_roles,
+    route_pair_connect_with_context,
 };
 use super::diagnostics::{RouteDiagnostics, build_diagnostics};
 use super::escape;
@@ -45,6 +46,7 @@ use super::funnel::SiblingOrderTable;
 use super::global::{
     AutorouteBrief, GlobalConnKind, GlobalPlan, GlobalPrior, solve_global_with_resource_history,
 };
+use super::journal::{CopperCheckpoint, SpatialDirtyBoxDrc};
 use super::polish;
 use super::prior::{
     PortalPriorBackend, PriorRunState, PriorTuningConfig, prior_enabled, prior_target_nets,
@@ -53,6 +55,9 @@ use super::prior::{
 use super::profile::RoutingProfile;
 use super::repair;
 use super::report::{NetRouteRow, RouteReport, route_report_with_diagnostics};
+use super::sketch::{
+    CutCongestionDuals, HomotopyStep, HomotopyWord, PointI64, RibbonToken, SigLayer, Sketch,
+};
 use super::strategy::{RoutingStrategy, extract_l3a_features};
 use super::topo::{CutReport, PortalPricing, SpaceGraphAux, TopoPath};
 use super::unroute::{self, UnrouteRequest};
@@ -144,12 +149,6 @@ const HOP_BLOCKER_REACH_MM: f64 = 0.2;
 /// Nets with more pads than this (power and ground rails) are never ripped
 /// up to improve another net: they rarely re-route as well as before.
 const MAX_VICTIM_PADS: usize = 6;
-/// Blocking nets Stage 4c may rip up, one at a time, to open one connection
-/// onto a plane.
-const PLANE_FALLBACK_VICTIMS: usize = 2;
-/// Neighbouring nets Stage 4c rips up at once when ripping the reported
-/// blockers one at a time did not close the connection.
-const PLANE_FALLBACK_NEIGHBOURS: usize = 4;
 /// Nets ripped up around one improved net.
 const MAX_IMPROVEMENT_VICTIMS: usize = 3;
 /// Pad-to-pad pitch threshold (mm) below which a component counts as fine-pitch
@@ -1301,6 +1300,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
 
         let mut ripup_trials = 0usize;
         let mut stalled_rounds = 0usize;
+        let mut stage4_spatial_drc: Option<SpatialDirtyBoxDrc> = None;
         for round in 0..profile.max_ripup_rounds {
             if ripup_trials >= MAX_RIPUP_TRIALS || stalled_rounds >= MAX_STALLED_RIPUP_ROUNDS {
                 break;
@@ -1310,6 +1310,9 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             if open_pairs_now.is_empty() && open_single_now.is_empty() {
                 break;
             }
+            let spatial_drc =
+                stage4_spatial_drc.get_or_insert_with(|| SpatialDirtyBoxDrc::build(&work));
+            spatial_drc.sync_from_project(&work);
             let open_before = count_total_open(&work, &scope);
             let findings_before_round = copper_finding_keys(&work);
             hooks.emit(AutorouteProgress {
@@ -1373,21 +1376,21 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     continue;
                 }
                 ripup_trials += 1;
-                let mut trial = work.clone();
+                let cp = CopperCheckpoint::capture(&work);
                 let _ = unroute::apply_preserving_stitching(
-                    &mut trial,
+                    &mut work,
                     &UnrouteRequest {
                         nets: victim_nets.clone(),
                         ..Default::default()
                     },
                 );
                 let pref = brief
-                    .net_pref(&trial, dp.positive)
-                    .or_else(|| brief.net_pref(&trial, dp.negative));
+                    .net_pref(&work, dp.positive)
+                    .or_else(|| brief.net_pref(&work, dp.negative));
                 let (prefer_layers, corridor, fp_pricing) = if use_floorplan || has_blueprints {
-                    let cur_space = RouteSpace::of(&trial);
+                    let cur_space = RouteSpace::of(&work);
                     let mut cur_guidance = if use_floorplan {
-                        FloorplanGuidance::from_project(&trial, &cur_space, profile)
+                        FloorplanGuidance::from_project(&work, &cur_space, profile)
                     } else {
                         FloorplanGuidance::default()
                     };
@@ -1424,7 +1427,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     ..Default::default()
                 };
                 let Ok(rep) = route_pair_connect_with_context(
-                    &mut trial,
+                    &mut work,
                     pair_id,
                     &req,
                     &fp_pricing,
@@ -1432,13 +1435,15 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     profile,
                     use_floorplan,
                 ) else {
+                    cp.restore(&mut work);
                     continue;
                 };
                 if !rep.routed {
+                    cp.restore(&mut work);
                     continue;
                 }
                 let new_blockers = reroute_victims(
-                    &mut trial,
+                    &mut work,
                     &victim_nets,
                     brief,
                     profile,
@@ -1446,11 +1451,17 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     &bp_guides,
                     &bp_plan.barriers,
                 );
+                let (dirty_t, dirty_v) = cp.diff_dirty_ids(&work);
+                spatial_drc.sync_from_project(&work);
+                if !spatial_drc.check_dirty(&work, &dirty_t, &dirty_v).clean {
+                    cp.restore(&mut work);
+                    spatial_drc.sync_from_project(&work);
+                    continue;
+                }
                 if let Some((open_after, _)) =
-                    stage4_trial_non_regressing(open_before, &findings_before_round, &trial, &scope)
+                    stage4_trial_non_regressing(open_before, &findings_before_round, &work, &scope)
                     && open_after < open_before
                 {
-                    work = trial;
                     blockers.remove(&dp.positive);
                     blockers.remove(&dp.negative);
                     for (vn, reason, cuts) in new_blockers {
@@ -1460,6 +1471,8 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     sideways_used = 0;
                     break;
                 }
+                cp.restore(&mut work);
+                spatial_drc.sync_from_project(&work);
             }
             if improved {
                 continue;
@@ -1467,7 +1480,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
 
             // 4b. Single-ended escalating rip-up with controlled sideways moves.
             struct SidewaysCandidate {
-                trial: Project,
+                checkpoint: CopperCheckpoint,
                 net: Id,
                 new_blockers: Vec<(Id, String, Vec<CutReport>)>,
                 next_sig: Vec<Id>,
@@ -1583,9 +1596,9 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     }
                     ripup_trials += 1;
 
-                    let mut trial = work.clone();
+                    let cp = CopperCheckpoint::capture(&work);
                     let _ = unroute::apply_preserving_stitching(
-                        &mut trial,
+                        &mut work,
                         &UnrouteRequest {
                             nets: victim_nets.clone(),
                             ..Default::default()
@@ -1593,24 +1606,25 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     );
 
                     // Route the previously blocked net FIRST (giving it priority!).
-                    let pref = brief.net_pref(&trial, net);
+                    let pref = brief.net_pref(&work, net);
                     let Ok((allowed_layers, via_budget)) = net_constraints(
-                        &trial,
+                        &work,
                         net,
                         pref.and_then(|p| p.max_vias)
                             .or(brief.max_vias)
                             .or(Some(profile.default_max_vias)),
                     ) else {
+                        cp.restore(&mut work);
                         continue;
                     };
-                    let class = layout::net_class(&trial, net);
-                    let width = trial.rules.track_width(class).value;
+                    let class = layout::net_class(&work, net);
+                    let width = work.rules.track_width(class).value;
                     let (prefer_layers, corridor, fp_pricing, eff_width) = if use_floorplan
                         || has_blueprints
                     {
-                        let cur_space = RouteSpace::of(&trial);
+                        let cur_space = RouteSpace::of(&work);
                         let mut cur_guidance = if use_floorplan {
-                            FloorplanGuidance::from_project(&trial, &cur_space, profile)
+                            FloorplanGuidance::from_project(&work, &cur_space, profile)
                         } else {
                             FloorplanGuidance::default()
                         };
@@ -1638,7 +1652,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                         )
                     };
                     let res = connect_pad_pair(
-                        &mut trial,
+                        &mut work,
                         net,
                         eff_width,
                         &pa,
@@ -1667,12 +1681,13 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                             }
                             blockers.insert(net, (Some(reason), cuts));
                         }
+                        cp.restore(&mut work);
                         continue;
                     }
 
                     // Re-route the ripped-up victim net(s), preserving floorplan guidance!
                     let new_blockers = reroute_victims(
-                        &mut trial,
+                        &mut work,
                         &victim_nets,
                         brief,
                         profile,
@@ -1681,16 +1696,26 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                         &bp_plan.barriers,
                     );
 
+                    // Fast O(k) dirty-box clearance pre-filter before running full checks.
+                    let (dirty_t, dirty_v) = cp.diff_dirty_ids(&work);
+                    spatial_drc.sync_from_project(&work);
+                    if !spatial_drc.check_dirty(&work, &dirty_t, &dirty_v).clean {
+                        cp.restore(&mut work);
+                        spatial_drc.sync_from_project(&work);
+                        continue;
+                    }
+
                     let Some((open_after, _)) = stage4_trial_non_regressing(
                         open_before,
                         &findings_before_round,
-                        &trial,
+                        &work,
                         &scope,
                     ) else {
+                        cp.restore(&mut work);
+                        spatial_drc.sync_from_project(&work);
                         continue;
                     };
                     if open_after < open_before {
-                        work = trial;
                         blockers.remove(&net);
                         failed_tasks.retain(|t| t.net != net);
                         for (vn, reason, cuts) in new_blockers {
@@ -1706,18 +1731,23 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                         && best_sideways.is_none()
                     {
                         let next_sig: Vec<Id> =
-                            remaining_open_connections(&trial, &scope, &pair_nets)
+                            remaining_open_connections(&work, &scope, &pair_nets)
                                 .into_iter()
                                 .map(|(n, _, _)| n)
                                 .collect();
                         if !visited_open_states.contains(&next_sig) {
                             best_sideways = Some(SidewaysCandidate {
-                                trial,
+                                checkpoint: CopperCheckpoint::capture(&work),
                                 net,
                                 new_blockers,
                                 next_sig,
                             });
                         }
+                        cp.restore(&mut work);
+                        spatial_drc.sync_from_project(&work);
+                    } else {
+                        cp.restore(&mut work);
+                        spatial_drc.sync_from_project(&work);
                     }
                 }
                 if net_improved {
@@ -1731,13 +1761,14 @@ pub fn plan_autoroute_with_strategy_and_hooks(
             }
             if !improved {
                 if let Some(SidewaysCandidate {
-                    trial,
+                    checkpoint,
                     net,
                     new_blockers,
                     next_sig,
                 }) = best_sideways
                 {
-                    work = trial;
+                    checkpoint.restore(&mut work);
+                    spatial_drc.sync_from_project(&work);
                     blockers.remove(&net);
                     failed_tasks.retain(|t| t.net != net);
                     for (vn, reason, cuts) in new_blockers {
@@ -1816,153 +1847,12 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         };
         check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
 
-        // Stage 4c: Last-resort inner reference-plane fallback. Normal routing
-        // keeps signals off foreign inner GND/power planes (`net_constraints`);
-        // only connections that every outer/signal layer failed to complete may
-        // cut a plane here.
-        let open_after_repair = remaining_open_connections(&work, &scope, &pair_nets);
-        if !open_after_repair.is_empty() {
-            let open_before_4c = count_total_open(&work, &scope);
-            hooks.emit(AutorouteProgress {
-                stage: AutorouteStage::RipupReroute,
-                routed_nets: total_nets_count.saturating_sub(open_before_4c),
-                total_nets: total_nets_count,
-                open_connections: open_before_4c,
-                pass: ripup_rounds + 2,
-            });
-        }
-        for (net, pa, pb) in open_after_repair {
-            check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-            if inner_reference_planes_for(&work, &[net]).is_empty() {
-                continue;
-            }
-            if pads_joined(&CopperGraph::of(&work), &pa, &pb) {
-                continue;
-            }
-            // The plane opens the layer change, but the pad escape on the outer
-            // layer can still be walled by foreign copper. Two trials, first kept
-            // wins: (1) rip up whatever the router reports in the way, one net at
-            // a time; (2) rip up the Stage 4 victim set around the connection.
-            // Either way the open net is routed first and every victim after it,
-            // on the outer layers when they take it back, else on the planes too.
-            let target_stage = effective_net_stages
-                .get(&net)
-                .copied()
-                .unwrap_or(RoutingStage::Slow);
-            let neighbours: Vec<Id> = {
-                let cut_slice: Vec<CutReport> = blockers
-                    .get(&net)
-                    .map(|(_, c)| c.clone())
-                    .unwrap_or_default();
-                let blocker_obj = failed_tasks
-                    .iter()
-                    .find(|t| t.net == net)
-                    .and_then(|t| t.blocker);
-                choose_ripup_victims(
-                    &work,
-                    net,
-                    target_stage,
-                    net_tiers
-                        .get(&net)
-                        .copied()
-                        .unwrap_or(RoutingTier::GlobalSignal),
-                    pa.position,
-                    pb.position,
-                    blocker_obj,
-                    &cut_slice,
-                    &pair_nets,
-                    &bp_commit.protected.nets,
-                    &effective_net_stages,
-                    &net_tiers,
-                    &l3a_victim_rank,
-                    PLANE_FALLBACK_NEIGHBOURS,
-                )
-                .into_iter()
-                .filter(|&v| {
-                    own_plane_layers(&work, v).is_empty()
-                        && layout::pads(&work).iter().filter(|p| p.net == v).count()
-                            <= MAX_VICTIM_PADS
-                })
-                .collect()
-            };
-            let mut seeds: Vec<Vec<Id>> = vec![Vec::new()];
-            if !neighbours.is_empty() {
-                seeds.push(neighbours);
-            }
-            let open_now = count_total_open(&work, &scope);
-            let findings_now_4c = copper_finding_keys(&work);
-            for seed in seeds {
-                check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-                let mut trial = work.clone();
-                if !seed.is_empty() {
-                    let _ = unroute::apply_preserving_stitching(
-                        &mut trial,
-                        &UnrouteRequest {
-                            nets: seed.clone(),
-                            ..Default::default()
-                        },
-                    );
-                }
-                let max_victims = seed.len() + PLANE_FALLBACK_VICTIMS;
-                let mut victims = seed.clone();
-                // A stack: the open net first, then the victims in order.
-                let mut queue: Vec<Id> = seed.iter().rev().copied().collect();
-                queue.push(net);
-                while let Some(cur) = queue.pop() {
-                    check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
-                    if cur != net {
-                        let _ = reroute_victims(
-                            &mut trial,
-                            &[cur],
-                            brief,
-                            profile,
-                            use_floorplan,
-                            &bp_guides,
-                            &bp_plan.barriers,
-                        );
-                    }
-                    let cur_stage = effective_net_stages
-                        .get(&cur)
-                        .copied()
-                        .unwrap_or(RoutingStage::Slow);
-                    if !plane_fallback_route_net(
-                        &mut trial,
-                        cur,
-                        cur_stage,
-                        brief,
-                        profile,
-                        &pair_nets,
-                        &bp_commit.protected.nets,
-                        &effective_net_stages,
-                        max_victims,
-                        &mut victims,
-                        &mut queue,
-                    ) {
-                        // Kept only if it still closes more than it opened.
-                        break;
-                    }
-                }
-                // Stage 4c return-path guard: never cut an inner reference plane
-                // directly under an adjacent Stage 3 critical trace!
-                if plane_fallback_cuts_under_critical(&work, &trial, &effective_net_stages) {
-                    continue;
-                }
-                let Some((open_after, _)) =
-                    stage4_trial_non_regressing(open_now, &findings_now_4c, &trial, &scope)
-                else {
-                    continue;
-                };
-                if open_after >= open_now {
-                    continue;
-                }
-                work = trial;
-                blockers.remove(&net);
-                for v in victims {
-                    blockers.remove(&v);
-                }
-                break;
-            }
-        }
+        // Exclusive Reference Plane Policy (Track 1 / D2):
+        // Stage 4c's silent inner-plane shredding fallback has been deleted.
+        // Dedicated reference planes (`LayerRole::Reference { exclusive: true }`,
+        // e.g. L2 Inner1 GND) are never cut by foreign signals; any remaining
+        // open connections surface honestly to diagnostics and the outer
+        // placement/co-optimization loop via cut congestion duals.
 
         // Stage 4d: Rip-up improvement of finished but ugly nets. Two shapes are
         // targeted, both caused by nets routed earlier walling off a later one:
@@ -2983,49 +2873,6 @@ fn compute_stage_grade(
     }
 }
 
-/// Routes `pa -> pb` with foreign inner reference planes allowed (Stage 4c).
-fn plane_fallback_connect(
-    work: &mut Project,
-    net: Id,
-    pa: &WorldPad,
-    pb: &WorldPad,
-    brief: &AutorouteBrief,
-    profile: &RoutingProfile,
-) -> SingleOutcome {
-    let pref = brief.net_pref(work, net);
-    let Ok((allowed_layers, via_budget)) = net_constraints_with_inner_planes(
-        work,
-        net,
-        pref.and_then(|p| p.max_vias)
-            .or(brief.max_vias)
-            .or(Some(profile.default_max_vias)),
-    ) else {
-        return SingleOutcome::Blocked {
-            reason: "no allowed layers".into(),
-            blocker: None,
-            blocker_net: None,
-            cuts: Vec::new(),
-        };
-    };
-    let class = layout::net_class(work, net);
-    let width = work.rules.track_width(class).value;
-    connect_pad_pair(
-        work,
-        net,
-        width,
-        pa,
-        pb,
-        &allowed_layers,
-        &[],
-        &[],
-        via_budget,
-        brief.max_detour,
-        brief.mode,
-        &PortalPricing::default(),
-        None,
-    )
-}
-
 struct FailedTask {
     net: Id,
     blocker: Option<ObjectRef>,
@@ -3525,65 +3372,6 @@ fn realize_stage_single_ended(
     Ok(extra_rounds)
 }
 
-/// Returns true when any track newly placed on an inner reference plane layer
-/// in `trial` crosses or runs directly underneath (within `<= half_widths + 0.5 mm`
-/// XY gap on an adjacent copper layer) a committed Stage 3 critical trace.
-fn plane_fallback_cuts_under_critical(
-    before: &Project,
-    trial: &Project,
-    net_stages: &BTreeMap<Id, RoutingStage>,
-) -> bool {
-    let stack = before.stackup.layers();
-    let layer_pos = |l: CopperLayer| stack.iter().position(|&x| x == l);
-    let inner_planes: BTreeSet<CopperLayer> = before
-        .fills
-        .iter()
-        .filter(|f| matches!(f.layer, CopperLayer::Inner(_)))
-        .map(|f| f.layer)
-        .collect();
-    if inner_planes.is_empty() {
-        return false;
-    }
-    let critical_tracks: Vec<(&crate::model::Track, usize)> = before
-        .tracks
-        .iter()
-        .filter(|t| {
-            net_stages
-                .get(&t.net)
-                .is_some_and(|&s| s == RoutingStage::Critical)
-        })
-        .filter_map(|t| layer_pos(t.layer).map(|p| (t, p)))
-        .collect();
-    if critical_tracks.is_empty() {
-        return false;
-    }
-    let before_ids: BTreeSet<Id> = before.tracks.iter().map(|t| t.id).collect();
-    for nt in &trial.tracks {
-        if before_ids.contains(&nt.id) || !inner_planes.contains(&nt.layer) {
-            continue;
-        }
-        // Own-plane routing (power/GND on its own plane) is allowed.
-        if !own_plane_layers(before, nt.net).is_empty() {
-            continue;
-        }
-        let Some(np) = layer_pos(nt.layer) else {
-            continue;
-        };
-        for &(ct, cp) in &critical_tracks {
-            if np.abs_diff(cp) != 1 {
-                continue;
-            }
-            let margin = 0.5 * (nt.width_mm() + ct.width_mm()) + 0.5;
-            if crate::geometry::segments_gap(nt.start_mm(), nt.end_mm(), ct.start_mm(), ct.end_mm())
-                <= margin
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Whether `pt` lies inside the flattened mechanical board outline.
 fn board_outline_contains(board_ring: &[Point], pt: Point) -> bool {
     crate::geometry::polygon_contains(board_ring, pt)
@@ -3723,157 +3511,6 @@ pub(crate) fn insert_stage3_return_stitching_vias(
         }
     }
     inserted
-}
-
-/// Closes every open connection of `net` with inner planes allowed (Stage
-/// 4c). A connection blocked by an eligible foreign net rips that net up
-/// (while `victims` is below `max_victims`), records it in `victims` and
-/// queues it for re-routing; returns `false` when a connection stays blocked.
-#[allow(clippy::too_many_arguments)]
-fn plane_fallback_route_net(
-    work: &mut Project,
-    net: Id,
-    target_stage: RoutingStage,
-    brief: &AutorouteBrief,
-    profile: &RoutingProfile,
-    pair_nets: &BTreeSet<Id>,
-    protected: &BTreeSet<Id>,
-    net_stages: &BTreeMap<Id, RoutingStage>,
-    max_victims: usize,
-    victims: &mut Vec<Id>,
-    queue: &mut Vec<Id>,
-) -> bool {
-    if inner_reference_planes_for(work, &[net]).is_empty() {
-        return !CopperGraph::of(work)
-            .airwires()
-            .iter()
-            .any(|(a, _)| a.net == net);
-    }
-    // Each pass closes one connection or rips one victim.
-    for _ in 0..(8 + PLANE_FALLBACK_VICTIMS) {
-        let Some((pa, pb)) = CopperGraph::of(work)
-            .airwires()
-            .into_iter()
-            .find(|(a, _)| a.net == net)
-        else {
-            return true;
-        };
-        match plane_fallback_connect(work, net, &pa, &pb, brief, profile) {
-            SingleOutcome::Routed { .. } => {}
-            SingleOutcome::Blocked {
-                blocker,
-                blocker_net,
-                cuts,
-                ..
-            } => {
-                if victims.len() >= max_victims {
-                    return false;
-                }
-                let Some(victim) = plane_fallback_victim(
-                    work,
-                    net,
-                    target_stage,
-                    &pa,
-                    &pb,
-                    blocker,
-                    blocker_net,
-                    &cuts,
-                    pair_nets,
-                    protected,
-                    net_stages,
-                    victims,
-                ) else {
-                    return false;
-                };
-                victims.push(victim);
-                queue.push(victim);
-                let _ = unroute::apply_preserving_stitching(
-                    work,
-                    &UnrouteRequest {
-                        nets: vec![victim],
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-    }
-    false
-}
-
-/// The net Stage 4c rips up for a connection `pa -> pb` of `net` that the
-/// plane fallback reported blocked: the blocker's net (as the router resolved
-/// it, since shoved copper of its scratch copy has ids `work` lacks), else the
-/// foreign net nearest the connection. Strictly enforces `victim_stage >=
-/// target_stage` and never touches a diff-pair member, a protected blueprint
-/// net, a plane net, a multi-pad rail, a locked net, or an already-ripped net.
-#[allow(clippy::too_many_arguments)]
-fn plane_fallback_victim(
-    work: &Project,
-    net: Id,
-    target_stage: RoutingStage,
-    pa: &WorldPad,
-    pb: &WorldPad,
-    blocker: Option<ObjectRef>,
-    blocker_net: Option<Id>,
-    cuts: &[CutReport],
-    pair_nets: &BTreeSet<Id>,
-    protected: &BTreeSet<Id>,
-    net_stages: &BTreeMap<Id, RoutingStage>,
-    already: &[Id],
-) -> Option<Id> {
-    let eligible = |victim: Id| {
-        let cand_stage = net_stages
-            .get(&victim)
-            .copied()
-            .unwrap_or(RoutingStage::Slow);
-        victim != net
-            && cand_stage >= target_stage
-            && !pair_nets.contains(&victim)
-            && !protected.contains(&victim)
-            && !already.contains(&victim)
-            && own_plane_layers(work, victim).is_empty()
-            && layout::pads(work)
-                .iter()
-                .filter(|p| p.net == victim)
-                .count()
-                <= MAX_VICTIM_PADS
-    };
-    let locked = match blocker {
-        Some(ObjectRef::Track { id }) => work.tracks.iter().any(|t| t.id == id && t.locked),
-        Some(ObjectRef::Via { id }) => work.vias.iter().any(|v| v.id == id && v.locked),
-        _ => false,
-    };
-    if locked {
-        return None;
-    }
-    let resolved = blocker_net.or_else(|| match blocker {
-        Some(ObjectRef::Track { id }) => work.tracks.iter().find(|t| t.id == id).map(|t| t.net),
-        Some(ObjectRef::Via { id }) => work.vias.iter().find(|v| v.id == id).map(|v| v.net),
-        _ => None,
-    });
-    if let Some(victim) = resolved {
-        return eligible(victim).then_some(victim);
-    }
-    let mut excluded = pair_nets.clone();
-    excluded.extend(already.iter().copied());
-    choose_ripup_victims(
-        work,
-        net,
-        target_stage,
-        RoutingTier::GlobalSignal,
-        pa.position,
-        pb.position,
-        None,
-        cuts,
-        &excluded,
-        protected,
-        net_stages,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        6,
-    )
-    .into_iter()
-    .find(|&v| eligible(v))
 }
 
 /// Re-route ripped-up victim nets in Stage 4 while preserving floorplan
@@ -5038,6 +4675,118 @@ fn find_right_angle_bends_filtered(project: &Project, only_net: Option<Id>) -> V
         }
     }
     out
+}
+
+/// Count tracks routed on any exclusive reference plane
+/// (`LayerRole::Reference { exclusive: true }`, e.g. L2 Inner1 GND in a 4-layer
+/// stackup) that belong to a foreign net (not the plane's owner).
+///
+/// Under Track 1's exclusive reference-plane invariant, this must be `0` after
+/// every autoroute run.
+pub fn count_foreign_reference_plane_tracks(project: &Project) -> usize {
+    let roles = resolve_layer_roles(project);
+    project
+        .tracks
+        .iter()
+        .filter(|t| {
+            roles
+                .get(&t.layer)
+                .is_some_and(|role| role.is_exclusive_reference() && !role.allows_signal_for(t.net))
+        })
+        .count()
+}
+
+/// Build an Opus B1 [`Sketch`] from `project`'s current copper and evaluate
+/// exact integer Maley cuts + Lagrangian congestion duals ([`CutCongestionDuals`],
+/// `λ_e`) for Track 3's Benders / Lagrangian outer co-optimization loop.
+pub fn extract_sketch_congestion_duals(project: &Project) -> CutCongestionDuals {
+    let mut sketch = Sketch::from_project(project);
+    let roles = resolve_layer_roles(project);
+    let rules = crate::layout::limits::BoardRules::of(project);
+    let default_clr_nm = (rules.clearance(
+        crate::rules::CopperObject::Track,
+        None,
+        crate::rules::CopperObject::Track,
+        None,
+    ) * 1_000_000.0)
+        .round() as i64;
+
+    // Group tracks by (net, layer) and thread their crossings into `sketch`.
+    let mut by_net_layer: BTreeMap<(Id, SigLayer), Vec<&crate::model::Track>> = BTreeMap::new();
+    for t in project.tracks.iter() {
+        let Some(role) = roles.get(&t.layer) else {
+            continue;
+        };
+        let Some(sl) = SigLayer::from_copper_role(t.layer, role) else {
+            continue;
+        };
+        by_net_layer.entry((t.net, sl)).or_default().push(t);
+    }
+
+    for ((net, sl), tracks) in by_net_layer {
+        let width_nm = tracks
+            .iter()
+            .map(|t| t.width_nm.get())
+            .max()
+            .unwrap_or(150_000);
+        let mut steps = Vec::new();
+        let mut first_pt = PointI64::ZERO;
+        let mut last_pt = PointI64::ZERO;
+        for (i, t) in tracks.iter().enumerate() {
+            let a = PointI64::from_point_nm(t.start);
+            let b = PointI64::from_point_nm(t.end);
+            if i == 0 {
+                first_pt = a;
+                steps.push(HomotopyStep::Access {
+                    obstacle: None,
+                    point_nm: a,
+                    layer: sl,
+                });
+            }
+            last_pt = b;
+            for eid in sketch.cdt.edges_crossed_by_segment(a, b) {
+                let u_on_left = sketch
+                    .cdt
+                    .edges
+                    .get(eid.0 as usize)
+                    .and_then(|e| sketch.cdt.vertices.get(e.u.0 as usize))
+                    .is_none_or(|vu| PointI64::orient2d(a, b, vu.pos) >= 0);
+                steps.push(HomotopyStep::Cross {
+                    edge: eid,
+                    layer: sl,
+                    slot: u16::MAX,
+                    u_on_left,
+                });
+            }
+        }
+        if steps.len() > 1 {
+            steps.push(HomotopyStep::Access {
+                obstacle: None,
+                point_nm: last_pt,
+                layer: sl,
+            });
+            let wid = sketch.alloc_wire_id();
+            let word = HomotopyWord {
+                wire_id: wid,
+                ribbon: RibbonToken::SingleEnded {
+                    wire_id: wid,
+                    net,
+                    width_nm,
+                    clearance_nm: default_clr_nm,
+                },
+                start_obstacle: None,
+                end_obstacle: None,
+                start_nm: first_pt,
+                end_nm: last_pt,
+                steps,
+            };
+            let _ = sketch.commit_word(word);
+        }
+    }
+
+    let ref_pitch_nm = 250_000i64;
+    sketch.update_congestion_duals(1_000_000, 500_000, ref_pitch_nm);
+    sketch.duals
 }
 
 #[cfg(test)]
