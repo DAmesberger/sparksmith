@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "plan-and-route",
-  "version": "1.9",
+  "version": "1.10",
   "harness_profile": "compact",
   "title": "Plan and route",
   "summary": "Plan the board layer by layer — connectors, power, domains, returns and fast lanes — review revisions, place parts and autoroute.",
@@ -36,14 +36,6 @@
       "optional": true,
       "multiline": true,
       "max": 4096
-    },
-    "profile": {
-      "type": "text",
-      "title": "Routing profile",
-      "help": "Routing profile name from library/routing/ (default when omitted)",
-      "optional": true,
-      "default": "default",
-      "max": 64
     }
   },
   "outputs": {
@@ -92,7 +84,7 @@
     }
   },
   "steps": [
-    {"id": "ask", "kind": "input", "title": "Inputs", "inputs": ["constraints", "profile"]},
+    {"id": "ask", "kind": "input", "title": "Inputs", "inputs": ["constraints"]},
     {"id": "read_plan", "kind": "tool", "title": "Read floorplan", "call": "plan.get", "params": {"encoding": "compact"}},
     {"id": "read_profiles", "kind": "tool", "title": "Net profiles", "call": "rules.net_profiles", "params": {}},
     {"id": "read_rules", "kind": "tool", "title": "Read rules", "call": "rules.effective", "params": {}},

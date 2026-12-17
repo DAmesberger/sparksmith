@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "build-board",
-  "version": "1.20",
+  "version": "1.21",
   "harness_profile": "compact",
   "title": "Build board",
   "summary": "Design a complete PCB end to end: requirements and parts, schematic and ERC, floorplan with anchor lock, 3-option placement, autoroute repair, and visual critique to fab.",
@@ -49,13 +49,17 @@
       "multiline": true,
       "max": 8192
     },
-    "profile": {
-      "type": "text",
-      "title": "Routing and fab profile",
-      "help": "Routing profile name from library/routing/ (default when omitted)",
+    "fab_profile": {
+      "type": "enum_from",
+      "title": "Fab profile",
+      "help": "Target PCB manufacturer and layer rules (leave on Auto to match your requirements)",
       "optional": true,
-      "default": "default",
-      "max": 64
+      "from": {
+        "query": "rules.fab_profiles",
+        "list": "/result",
+        "value": "/id",
+        "title": "/name"
+      }
     }
   },
   "outputs": {
@@ -109,7 +113,7 @@
     }
   },
   "steps": [
-    {"id": "ask", "kind": "input", "title": "Board requirements", "inputs": ["brief", "profile"]},
+    {"id": "ask", "kind": "input", "title": "Board requirements", "inputs": ["brief", "fab_profile"]},
     {"id": "inspect_project", "kind": "tool", "title": "Inspect project", "call": "project.inspect", "params": {}},
     {"id": "requirements_and_parts", "kind": "model", "title": "Requirements & parts", "goal": "Clarify requirements in one grouped card if needed, select or draft verified parts, set stackup and design rules, and confirm BOM readiness.", "method": "method.md#stage-1-requirements-and-parts", "output": "requirements_parts"},
     {"id": "schematic_and_erc", "kind": "model", "title": "Schematic & ERC", "goal": "Build the schematic cleanly using schematic.connect_net_label and buses, assign net classes and ties, and resolve all blocking ERC findings.", "method": "method.md#stage-2-schematic-and-erc", "output": "schematic_summary"},

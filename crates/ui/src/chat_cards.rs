@@ -503,10 +503,65 @@ pub struct ChoiceOption<'a> {
 /// The most option rows a choice shows before it scrolls.
 pub const CHOICE_ROWS: usize = 8;
 
+/// Default label shown for an optional single-select dropdown when nothing is chosen.
+pub const AUTO_CHOICE_LABEL: &str = "Auto (choose from requirements)";
+
+/// Minimum number of options for a single-select choice to render as a compact dropdown
+/// instead of inline checkbox rows.
+const DROPDOWN_MIN_OPTIONS: usize = 4;
+
 /// `choice`: single or multiple. A single choice replaces `chosen`; a multiple one toggles.
-/// Answers whether `chosen` changed. More than [`CHOICE_ROWS`] options scroll.
-pub fn choice_input(ui: &mut Ui, id: egui::Id, options: &[ChoiceOption<'_>], chosen: &mut Vec<String>, multiple: bool) -> bool {
+/// Single-select choices with more than 3 options render as a compact Sparksmith dropdown
+/// (offering [`AUTO_CHOICE_LABEL`] when `optional` is true). Multiple-select choices and
+/// small 2–3 option single-select lists keep inline checkboxes; more than [`CHOICE_ROWS`]
+/// checkbox rows scroll. Answers whether `chosen` changed.
+pub fn choice_input(ui: &mut Ui, id: egui::Id, options: &[ChoiceOption<'_>], chosen: &mut Vec<String>, multiple: bool, optional: bool) -> bool {
     let mut changed = false;
+    if !multiple && options.len() >= DROPDOWN_MIN_OPTIONS {
+        let t = Tokens::get();
+        let selected_label: String = match chosen.first() {
+            Some(selected) => options.iter().find(|o| o.value == selected.as_str()).map_or(selected.as_str(), |o| o.title).to_owned(),
+            None if optional => AUTO_CHOICE_LABEL.to_owned(),
+            None => "Select…".to_owned(),
+        };
+        let width = dimension(ui.available_width());
+        let response = egui::ComboBox::from_id_salt(id)
+            .width(width)
+            .height(t.space_24 * 12.0)
+            .selected_text(RichText::new(&selected_label).size(t.font_label).color(t.form_ink))
+            .show_ui(ui, |ui| {
+                if optional {
+                    let is_auto = chosen.is_empty();
+                    if ui.selectable_label(is_auto, RichText::new(AUTO_CHOICE_LABEL).size(t.font_label)).clicked() && !is_auto {
+                        chosen.clear();
+                        changed = true;
+                    }
+                }
+                for option in options {
+                    let is_selected = chosen.first().is_some_and(|c| c == option.value);
+                    if ui.selectable_label(is_selected, RichText::new(option.title).size(t.font_label)).clicked() && !is_selected {
+                        *chosen = vec![option.value.to_owned()];
+                        changed = true;
+                    }
+                }
+            })
+            .response;
+        t.button_bevel(ui, &response, false);
+        let row_title = crate::kit::layout::label(ui).to_owned();
+        if !row_title.is_empty() {
+            let shown_value = match chosen.first() {
+                Some(selected) => options.iter().find(|o| o.value == selected.as_str()).map_or(selected.as_str(), |o| o.title).to_owned(),
+                None if optional => AUTO_CHOICE_LABEL.to_owned(),
+                None => "Select…".to_owned(),
+            };
+            response.widget_info(|| {
+                let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), &row_title);
+                info.current_text_value = Some(shown_value.clone());
+                info
+            });
+        }
+        return changed;
+    }
     let mut rows = |ui: &mut Ui| {
         for option in options {
             let mut on = chosen.iter().any(|c| c == option.value);

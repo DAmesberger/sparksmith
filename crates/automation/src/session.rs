@@ -2897,6 +2897,44 @@ impl Session {
             .collect())
     }
 
+    /// Run a single read-only (`Class::Read`) catalog query against `engine`
+    /// without mutating the document or opening a turn (e.g. to populate
+    /// starter card `enum_from` options from `rules.fab_profiles`).
+    pub fn query_read_only(engine: &Engine, entry: &str, params: Value) -> Result<Value> {
+        let Some(meta) = metadata::find(entry) else {
+            return Err(Error::Document(sparksmith_core::Error::NotFound(format!(
+                "unknown query {entry}"
+            ))));
+        };
+        if meta.class != sparksmith_core::Class::Read {
+            return Err(Error::Document(sparksmith_core::Error::Unsupported(
+                format!("{entry} is {}, not read-only", meta.class.name()),
+            )));
+        }
+        let Some(discovery::Call::Query(query_value)) = discovery::call(entry, params) else {
+            return Err(Error::Document(sparksmith_core::Error::Unsupported(
+                format!("{entry} is not a query"),
+            )));
+        };
+        let query: Query = serde_json::from_value(query_value)?;
+        if let Query::RuleProfiles { id } = query {
+            return Ok(serde_json::to_value(match id {
+                Some(id) => QueryResult::RuleProfile(Box::new(
+                    Self::hosted_profile(engine.project(), ProfileChoice::Id(id))?
+                        .resolve(&engine.project().rules)?,
+                )),
+                None => QueryResult::RuleProfiles(Self::profile_list(engine.project())?),
+            })?);
+        }
+        if let Query::Stackups { .. } = query {
+            return Ok(serde_json::to_value(Self::stackups(
+                engine.project(),
+                query,
+            )?)?);
+        }
+        Ok(serde_json::to_value(engine.query(query)?)?)
+    }
+
     /// Apply one operation and return the document state with its outcome.
     fn apply(&mut self, expected_revision: u64, operation: Operation) -> Result<Value> {
         let outcome = self

@@ -252,9 +252,10 @@ impl WindowHost for Window<'_> {
 
     fn offer(
         &mut self,
+        engine: &Engine,
         offer: &sparksmith_automation::workflow::Offer,
     ) -> Result<String, Box<Error>> {
-        Ok(self.cards.show_offer(offer.clone()))
+        Ok(self.cards.show_offer_with(offer.clone(), Some(engine)))
     }
 
     fn ask(

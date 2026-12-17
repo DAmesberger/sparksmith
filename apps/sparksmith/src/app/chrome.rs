@@ -912,7 +912,12 @@ impl App {
                     if !full_brief.is_empty() {
                         inputs.insert("brief".to_owned(), serde_json::Value::String(full_brief));
                     }
-                    if let Err(why) = self.workflow_cards.offer("build-board", inputs, "") {
+                    if let Err(why) = self.workflow_cards.offer_with(
+                        "build-board",
+                        inputs,
+                        "",
+                        Some(&self.engine),
+                    ) {
                         self.messages
                             .push(crate::kit::severity::Level::Error, &why, self.now);
                     }

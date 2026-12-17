@@ -461,8 +461,8 @@
                 "required": true
               },
               {
-                "description": "Routing and fab profile: Routing profile name from library/routing/ (default when omitted)",
-                "name": "profile",
+                "description": "Fab profile: Target PCB manufacturer and layer rules (leave on Auto to match your requirements)",
+                "name": "fab_profile",
                 "required": false
               }
             ],
@@ -546,11 +546,6 @@
               {
                 "description": "Constraints: Fixed connectors, keepouts, side rules, stackup, thermal or assembly limits",
                 "name": "constraints",
-                "required": false
-              },
-              {
-                "description": "Routing profile: Routing profile name from library/routing/ (default when omitted)",
-                "name": "profile",
                 "required": false
               }
             ],

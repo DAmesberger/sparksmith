@@ -726,11 +726,16 @@ impl Runner<'_, '_> {
                 .iter()
                 .filter_map(|name| {
                     let input = workflow.input(name)?;
+                    let options = input
+                        .from
+                        .as_ref()
+                        .map(|from| self.resolve_options(from))
+                        .unwrap_or_default();
                     Some(ControlCard::for_input(
                         name,
                         input,
                         values.get(name),
-                        Vec::new(),
+                        options,
                     ))
                 })
                 .collect();
@@ -1158,34 +1163,41 @@ impl Runner<'_, '_> {
         }
     }
 
+    /// Resolve an `enum_from` / notify `OptionsFrom` either via its read-only
+    /// query (`from.query`) or from an earlier step's result (`from.list`).
+    fn resolve_options(&mut self, from: &super::OptionsFrom) -> Vec<Choice> {
+        let root = match &from.query {
+            Some(query) => {
+                if HostCatalog
+                    .entry(query)
+                    .is_none_or(|(_, class)| class != sparksmith_core::Class::Read)
+                {
+                    return Vec::new();
+                }
+                match self.call(query, json!({})) {
+                    Ok(reply) => reply,
+                    Err(_) => return Vec::new(),
+                }
+            }
+            None => match self.read(&from.list, None) {
+                Some(value) => value,
+                None => return Vec::new(),
+            },
+        };
+        super::extract_choices(&root, from)
+    }
+
     fn notify(&mut self, step: &Step, person: &mut dyn Person) -> Next {
         let shown = step
             .show
             .as_deref()
             .and_then(|p| self.read(p, None))
             .unwrap_or(Value::Null);
-        let mut options = Vec::new();
-        if let Some(from) = &step.options {
-            for item in self
-                .read(&from.list, None)
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default()
-            {
-                let Some(value) = item.pointer(&from.value).and_then(Value::as_str) else {
-                    continue;
-                };
-                let title = from
-                    .title
-                    .as_deref()
-                    .and_then(|t| item.pointer(t))
-                    .and_then(Value::as_str)
-                    .unwrap_or(value);
-                options.push(Choice {
-                    value: value.to_owned(),
-                    title: title.to_owned(),
-                });
-            }
-        }
+        let options = step
+            .options
+            .as_ref()
+            .map(|from| self.resolve_options(from))
+            .unwrap_or_default();
         // The step a change goes back to says why it chose so.
         let why = step
             .change
@@ -1470,7 +1482,20 @@ mod build_board_tests {
             .map_err(|e| Error::Config(format!("build-board parse: {e}")))?;
         assert_eq!(workflow.format, 1);
         assert_eq!(workflow.id, "build-board");
-        assert_eq!(workflow.version, "1.20");
+        assert_eq!(workflow.version, "1.21");
+        let fab = workflow
+            .input("fab_profile")
+            .ok_or_else(|| Error::Config("missing fab_profile input".into()))?;
+        assert_eq!(fab.ty, InputType::EnumFrom);
+        assert!(fab.optional);
+        assert_eq!(
+            fab.from.as_ref().and_then(|f| f.query.as_deref()),
+            Some("rules.fab_profiles")
+        );
+        assert!(
+            workflow.input("profile").is_none(),
+            "legacy free-text profile input should be removed"
+        );
         assert_eq!(
             workflow.check(),
             Ok(()),

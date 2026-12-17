@@ -74,8 +74,8 @@ After drawing the floorplan, run `query` `plan.notes` and inspect every row (`co
 Run a deterministic, bounded closed loop (**Route -> Inspect `RouteDiagnostics` -> Targeted Revise -> Selective Unroute + Reroute -> Verify**) that monotonically improves the lexicographic A5 board objective:
 `(open_connections, drc_error_findings, si_return_path_breaks, total_vias, total_length_mm)`.
 
-1. **Prepare the brief.** Inspect `layout.route_space` if portal capacities are tight. Keep durable rules in net classes and pass only per-run preferences (target nets, routing profile from inputs, soft layer preferences, via/detour budgets, keeping locked copper).
-2. **Autoroute preferring the floorplan.** Run `layout.autoroute` with `prefer_floorplan: true` and the chosen routing profile.
+1. **Prepare the brief.** Inspect `layout.route_space` if portal capacities are tight. Keep durable rules in net classes and pass only per-run preferences (target nets, soft layer preferences, via/detour budgets, keeping locked copper).
+2. **Autoroute preferring the floorplan.** Run `layout.autoroute` with `prefer_floorplan: true`.
 3. **Inspect `RouteDiagnostics` & verify independently.** Read `layout.route_report` (including its `diagnostics` block: `portal_overflows`, `corridors`, `layer_saturation`, `bottleneck_parts`, `return_path_breaks`, and `repair_options`) alongside `project.issues` (`scope: {"kind": "all"}`). Every net's status, layers, length, vias, detour, corridor adherence, return-path check, and open cut comes from the engine, never from memory.
 4. **Targeted revise -> selective unroute + reroute (up to 3 bounded rounds).** If any net is `open`, violates a DRC/SI/return-path rule, leaves its corridor, or hits a congested cut:
    - Call `plan.suggest` (which consumes `RouteDiagnostics` and emits fork-verified `ReshapeCorridor`, `ChangeLayer`, `RotatePart`, and `MovePart` proposals).

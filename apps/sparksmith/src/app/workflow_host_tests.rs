@@ -92,11 +92,8 @@ fn the_window_shows_an_offer_in_the_chat() -> Fallible {
         serde_json::Map::new(),
         "You asked for a part.",
     )?;
-    let card = ax
-        .app
-        .window()
-        .offer(&offer)
-        .map_err(|e| format!("{e:?}"))?;
+    let (mut window, engine) = ax.app.window_and_engine();
+    let card = window.offer(engine, &offer).map_err(|e| format!("{e:?}"))?;
     assert_eq!(card, "card-1");
     assert_eq!(offers(&ax), 1);
     Ok(())

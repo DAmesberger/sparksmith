@@ -1626,7 +1626,10 @@ impl App {
                     let clipped: String = q.chars().take(64).collect();
                     inputs.insert("part".to_owned(), serde_json::Value::String(clipped));
                 }
-                if let Err(why) = self.workflow_cards.offer("part-design", inputs, "") {
+                if let Err(why) =
+                    self.workflow_cards
+                        .offer_with("part-design", inputs, "", Some(&self.engine))
+                {
                     self.say(Level::Warning, why);
                 } else if let Some(q) = &query {
                     self.say(
