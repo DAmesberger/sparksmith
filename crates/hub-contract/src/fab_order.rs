@@ -7,8 +7,12 @@
 //!   domain allowlist validation so a compromised manifest or dynamic fab callback/redirect URL
 //!   cannot exfiltrate design files or redirect users to non-fab domains.
 //! - Pure URL builders for AISLER new/revision uploads and public-board 1-click order links.
-use crate::limits::MAX_NAME;
+use crate::limits::{
+    MAX_FAB_FAILURE_SUMMARIES, MAX_FAB_PROVIDERS, MAX_FINDING_MESSAGE, MAX_NAME, MAX_TITLE,
+};
+use crate::publish::Text;
 use crate::route::percent_encode;
+use crate::{Error, Result as ContractResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -24,7 +28,6 @@ const MAX_PROVIDER_URL_LEN: usize = 2048;
 const MAX_REF_CODE_LEN: usize = 64;
 const MIN_AISLER_PROJECT_ID_LEN: usize = 4;
 const MAX_AISLER_PROJECT_ID_LEN: usize = 32;
-const MAX_FAB_PROVIDERS: usize = 64;
 
 /// Supported 1-click PCB fabrication providers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -201,6 +204,165 @@ impl PublicFabOrderLink {
         validate_display_field("region", &self.region)?;
         validate_provider_url(self.provider, &self.url)
     }
+}
+
+/// Rich per-fabricator compatibility evaluation for a public, non-E2EE board
+/// revision (contract 1.16).
+///
+/// Carried on [`crate::project::ProjectUpload`] and [`crate::project::RevisionInfo`]
+/// (single source of truth; `SharePage` exposes it via `share.revision.fab_compatibility`).
+/// Strictly forbidden on E2EE and non-public revisions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FabCompatibilityEntry {
+    /// Fabricator slug matching `FabProviderConfig::fabricator_id` /
+    /// `RuleProfile::fabricator` (e.g. `"aisler"`, `"pcbway"`, `"oshpark"`).
+    pub provider: String,
+    /// Matched `RuleProfile::id` (non-empty when `compatible == true`; empty
+    /// permitted only when `!compatible`, e.g. `NoMatchingProfile`).
+    #[serde(default)]
+    pub profile_id: String,
+    /// Human-readable matched `RuleProfile::name` (non-empty when
+    /// `compatible == true`; empty permitted only when `!compatible`).
+    #[serde(default)]
+    pub profile_name: String,
+    /// Whether the board passed all blocking preflight and process checks for
+    /// this fabricator's matching-layer rule profile.
+    pub compatible: bool,
+    /// Whether the board passed both preflight AND 5 µm geometric readback
+    /// verification (`build_public_hub_fab_zip`'s `readback::check`).
+    /// Always implies `compatible == true`.
+    #[serde(default)]
+    pub readback_verified: bool,
+    /// Total count of blocking violations (`0` when `compatible == true`,
+    /// `>= 1` when `compatible == false`).
+    #[serde(default)]
+    pub failure_count: u32,
+    /// Bounded sample of human-readable blocking violation summaries (empty
+    /// when `compatible == true`, `<= failure_count`, and at most
+    /// [`MAX_FAB_FAILURE_SUMMARIES`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_summaries: Vec<Text<MAX_FINDING_MESSAGE>>,
+}
+
+impl FabCompatibilityEntry {
+    /// Validate provider slug, profile metadata, compatibility/readback
+    /// consistency, and bounded failure summaries.
+    pub fn check(&self) -> ContractResult<()> {
+        validate_fabricator_id(&self.provider).map_err(Error::Invalid)?;
+        if self.profile_id.chars().count() > MAX_NAME {
+            return Err(Error::TooLarge(format!(
+                "fab_compatibility profile_id exceeds {MAX_NAME} characters"
+            )));
+        }
+        if self.profile_id.chars().any(char::is_control) {
+            return Err(Error::Invalid(
+                "fab_compatibility profile_id must not contain control characters".into(),
+            ));
+        }
+        if !self.profile_id.is_empty() && self.profile_id.trim().is_empty() {
+            return Err(Error::Invalid(
+                "fab_compatibility profile_id must not be whitespace-only".into(),
+            ));
+        }
+        if self.profile_name.chars().count() > MAX_TITLE {
+            return Err(Error::TooLarge(format!(
+                "fab_compatibility profile_name exceeds {MAX_TITLE} characters"
+            )));
+        }
+        if self.profile_name.chars().any(char::is_control) {
+            return Err(Error::Invalid(
+                "fab_compatibility profile_name must not contain control characters".into(),
+            ));
+        }
+        if !self.profile_name.is_empty() && self.profile_name.trim().is_empty() {
+            return Err(Error::Invalid(
+                "fab_compatibility profile_name must not be whitespace-only".into(),
+            ));
+        }
+
+        if self.compatible {
+            if self.profile_id.trim().is_empty() || self.profile_name.trim().is_empty() {
+                return Err(Error::Invalid(format!(
+                    "compatible fab_compatibility entry for '{}' requires non-empty profile_id and profile_name",
+                    self.provider
+                )));
+            }
+            if self.failure_count != 0 {
+                return Err(Error::Invalid(format!(
+                    "compatible fab_compatibility entry for '{}' must have failure_count == 0",
+                    self.provider
+                )));
+            }
+            if !self.failure_summaries.is_empty() {
+                return Err(Error::Invalid(format!(
+                    "compatible fab_compatibility entry for '{}' must have empty failure_summaries",
+                    self.provider
+                )));
+            }
+        } else {
+            if self.readback_verified {
+                return Err(Error::Invalid(format!(
+                    "incompatible fab_compatibility entry for '{}' cannot have readback_verified == true",
+                    self.provider
+                )));
+            }
+            if self.failure_count == 0 {
+                return Err(Error::Invalid(format!(
+                    "incompatible fab_compatibility entry for '{}' must have failure_count >= 1",
+                    self.provider
+                )));
+            }
+            if self.failure_summaries.len() > MAX_FAB_FAILURE_SUMMARIES {
+                return Err(Error::TooLarge(format!(
+                    "fab_compatibility failure_summaries exceeds {MAX_FAB_FAILURE_SUMMARIES} entries"
+                )));
+            }
+            if self.failure_summaries.len() > self.failure_count as usize {
+                return Err(Error::Invalid(format!(
+                    "fab_compatibility failure_summaries count ({}) exceeds failure_count ({}) for '{}'",
+                    self.failure_summaries.len(),
+                    self.failure_count,
+                    self.provider
+                )));
+            }
+            for summary in &self.failure_summaries {
+                if summary.as_str().trim().is_empty() {
+                    return Err(Error::Invalid(
+                        "fab_compatibility failure_summaries entry must not be empty".into(),
+                    ));
+                }
+                if summary.as_str().chars().any(char::is_control) {
+                    return Err(Error::Invalid(
+                        "fab_compatibility failure_summaries entry must not contain control characters"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validate a slice of [`FabCompatibilityEntry`] rows: bounded length
+/// (`<= MAX_FAB_PROVIDERS`), unique `provider` slugs, and valid per-entry invariants.
+pub fn check_fab_compatibility_list(entries: &[FabCompatibilityEntry]) -> ContractResult<()> {
+    if entries.len() > MAX_FAB_PROVIDERS {
+        return Err(Error::TooLarge(format!(
+            "fab_compatibility lists at most {MAX_FAB_PROVIDERS} providers"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        entry.check()?;
+        if !seen.insert(entry.provider.as_str()) {
+            return Err(Error::Invalid(format!(
+                "duplicate fab provider '{}' in fab_compatibility",
+                entry.provider
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Public fab providers manifest served at `GET /v1/fab-providers.json` and

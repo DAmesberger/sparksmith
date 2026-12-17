@@ -81,3 +81,62 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     // Reject non-canonical encodings (stray bits under the padding).
     (base64_encode(&out) == text).then_some(out)
 }
+
+const URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Unpadded RFC 4648 base64url encoding (`_b64url` fields, `key_id`, `SnapshotId`, contract 1.16).
+pub fn base64url_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk.first().copied().unwrap_or(0),
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..=chunk.len() {
+            let index = usize::try_from((n >> (18 - 6 * i)) & 0x3f).unwrap_or(0);
+            out.push(char::from(URL_ALPHABET[index]));
+        }
+    }
+    out
+}
+
+/// Canonical unpadded RFC 4648 base64url decoding: accepts only the exact
+/// text [`base64url_encode`] produces (no `=` padding, no stray trailing bits).
+pub fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+    fn value(c: u8) -> Option<u32> {
+        URL_ALPHABET
+            .iter()
+            .position(|a| *a == c)
+            .and_then(|p| u32::try_from(p).ok())
+    }
+    let raw = text.as_bytes();
+    let rem = raw.len() % 4;
+    if rem == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((raw.len() / 4) * 3 + rem.saturating_sub(1));
+    let mut chunks = raw.chunks_exact(4);
+    for chunk in &mut chunks {
+        let mut n = 0u32;
+        for c in chunk {
+            n = (n << 6) | value(*c)?;
+        }
+        let bytes = n.to_be_bytes();
+        out.extend_from_slice(&bytes[1..4]);
+    }
+    let tail = chunks.remainder();
+    if !tail.is_empty() {
+        let mut n = 0u32;
+        for c in tail {
+            n = (n << 6) | value(*c)?;
+        }
+        let shift = (4 - tail.len()) * 6;
+        n <<= shift;
+        let bytes = n.to_be_bytes();
+        out.extend_from_slice(&bytes[1..tail.len()]);
+    }
+    // Reject non-canonical encodings (stray bits in final partial quantum).
+    (base64url_encode(&out) == text).then_some(out)
+}

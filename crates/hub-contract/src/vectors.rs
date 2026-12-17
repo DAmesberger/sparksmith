@@ -88,6 +88,11 @@ pub const E2EE_REVISION_ENVELOPES: &[u8] =
     include_bytes!("../vectors/e2ee-revision-envelopes.json");
 pub const E2EE_PROJECT_INIT: &[u8] = include_bytes!("../vectors/e2ee-project-init.json");
 pub const COLLAB_WS_FRAMES: &[u8] = include_bytes!("../vectors/collab-ws-frames.json");
+/// Shared positive & negative cryptographic golden vectors for Browser E2EE
+/// Vault (`account-recovery-v1`) and Scoped Encrypted Snapshot Shares
+/// (`snapshot-v1` + `opaque-v1`), consumed by both Rust and Hub WebCrypto (1.16).
+pub const ACCOUNT_RECOVERY_V1: &[u8] = include_bytes!("../vectors/account-recovery-v1.json");
+pub const SNAPSHOT_V1: &[u8] = include_bytes!("../vectors/snapshot-v1.json");
 
 /// Hashes and request lines both sides must agree on.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

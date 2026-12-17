@@ -30,11 +30,12 @@ pub use sparksmith_hub_contract::issues::{
 pub use sparksmith_hub_contract::publish::{EntryId, EntryRef, Page};
 pub use sparksmith_hub_contract::review::{
     CreateNoteReplyRequest, CreateNoteRequest, CreateReviewRequest, DocAsset, DocAssetReply,
-    DocSlug, NoteReply, NoteReplyEnvelope, NoteStatus, NoteStatusFilter, NoteStatusReply, NoteView,
-    ProjectNote, ProjectNoteReply, ProjectNotesReply, ProjectReview, ProjectReviewReply,
-    ProjectReviewsQuery, ProjectReviewsReply, ResearchDoc, ResearchDocReply, ResearchDocSummary,
-    ResearchDocsReply, ReviewDecision, ReviewDiscipline, UpdateNoteStatusRequest, UpsertDocRequest,
-    WorkspaceReviewCounts, WorkspaceRole, WorkspaceSummary,
+    DocSlug, NoteReply, NoteReplyEnvelope, NoteSeverity, NoteStatus, NoteStatusFilter,
+    NoteStatusReply, NoteView, ProjectNote, ProjectNoteReply, ProjectNotesReply, ProjectReview,
+    ProjectReviewReply, ProjectReviewsQuery, ProjectReviewsReply, ResearchDoc, ResearchDocReply,
+    ResearchDocSummary, ResearchDocsReply, ReviewDecision, ReviewDiscipline,
+    UpdateNoteStatusRequest, UpsertDocRequest, WorkspaceReviewCounts, WorkspaceRole,
+    WorkspaceSummary,
 };
 
 /// Default silence timeout for Hub workspace/review/org HTTP requests.

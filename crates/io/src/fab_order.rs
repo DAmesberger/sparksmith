@@ -3,7 +3,7 @@
 //! Single source of truth shared by Sparksmith Desktop, CLI, and Layer 4 upload
 //! clients (`sparksmith-assist`) for:
 //! - **Fab Profile Compatibility Gate** ([`check_fab_profile_compatibility`],
-//!   [`compute_compatible_fab_providers`]): non-destructively evaluates a board
+//!   [`compute_fab_compatibility`]): non-destructively evaluates a board
 //!   against a target fabricator's matching-layer [`RuleProfile`], surfacing
 //!   blocking violations and surcharge/tier advisories without mutating the
 //!   active document.
@@ -32,8 +32,13 @@ use sparksmith_core::layout::CheckSettings;
 use sparksmith_core::library::{Drafts, PadKind};
 use sparksmith_core::model::{DielectricKind, Layer, Project};
 use sparksmith_core::rules::RuleProfile;
-use sparksmith_hub_contract::fab_order::{FabProviderId, FabProvidersManifest};
-use sparksmith_hub_contract::limits::MAX_FAB_ZIP_BYTES;
+use sparksmith_hub_contract::fab_order::{
+    FabCompatibilityEntry, FabProviderId, FabProvidersManifest,
+};
+use sparksmith_hub_contract::limits::{
+    MAX_FAB_FAILURE_SUMMARIES, MAX_FAB_ZIP_BYTES, MAX_FINDING_MESSAGE,
+};
+use sparksmith_hub_contract::publish::Text;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -305,22 +310,72 @@ pub fn check_fab_profile_compatibility(
 }
 
 /// Evaluate every enabled provider in `manifest` (in canonical order) using
-/// [`check_fab_profile_compatibility`] and return the providers that are
-/// orderable for `project`.
-pub fn compute_compatible_fab_providers(
+/// [`check_fab_profile_compatibility`] and return rich per-provider
+/// [`FabCompatibilityEntry`] rows for public, non-E2EE Hub revisions (contract 1.16).
+///
+/// `fab_zip_readback_verified` MUST be `true` only when
+/// [`build_public_hub_fab_zip`]'s 5 µm geometric `readback::check` passed.
+/// Each entry sets `readback_verified = report.is_orderable() && fab_zip_readback_verified`.
+pub fn compute_fab_compatibility(
     project: &Project,
     manifest: &FabProvidersManifest,
     shipped_profiles: &[RuleProfile],
-) -> Vec<FabProviderId> {
+    fab_zip_readback_verified: bool,
+) -> Vec<FabCompatibilityEntry> {
     manifest
         .providers
         .iter()
         .filter(|provider| provider.enabled)
-        .filter(|provider| {
-            check_fab_profile_compatibility(project, &provider.fabricator_id, shipped_profiles)
-                .is_orderable()
+        .map(|provider| {
+            let report =
+                check_fab_profile_compatibility(project, &provider.fabricator_id, shipped_profiles);
+            let compatible = report.is_orderable();
+            let readback_verified = compatible && fab_zip_readback_verified;
+            let profile_id = report.matched_profile_id.unwrap_or_default();
+            let profile_name = report.matched_profile_name.unwrap_or_default();
+            if compatible {
+                FabCompatibilityEntry {
+                    provider: provider.fabricator_id.clone(),
+                    profile_id,
+                    profile_name,
+                    compatible: true,
+                    readback_verified,
+                    failure_count: 0,
+                    failure_summaries: Vec::new(),
+                }
+            } else {
+                let failure_count = u32::try_from(report.violations.len())
+                    .unwrap_or(u32::MAX)
+                    .max(1);
+                let failure_summaries = report
+                    .violations
+                    .iter()
+                    .take(MAX_FAB_FAILURE_SUMMARIES)
+                    .filter_map(|v| {
+                        let sanitized: String = v
+                            .message
+                            .chars()
+                            .map(|c| if c.is_control() { ' ' } else { c })
+                            .collect();
+                        let trimmed = sanitized.trim();
+                        if trimmed.is_empty() {
+                            return None;
+                        }
+                        let bounded: String = trimmed.chars().take(MAX_FINDING_MESSAGE).collect();
+                        Text::new(bounded)
+                    })
+                    .collect();
+                FabCompatibilityEntry {
+                    provider: provider.fabricator_id.clone(),
+                    profile_id,
+                    profile_name,
+                    compatible: false,
+                    readback_verified: false,
+                    failure_count,
+                    failure_summaries,
+                }
+            }
         })
-        .map(|provider| provider.id)
         .collect()
 }
 
@@ -1197,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_compatible_fab_providers_filters_in_canonical_order() -> Fallible {
+    fn compute_fab_compatibility_emits_rich_entries_and_readback_flag() -> Fallible {
         let project = showcase_project()?;
         let layer_count = project.stackup.copper.len() as u32;
         let aisler = make_fab_profile(
@@ -1212,16 +1267,52 @@ mod tests {
             "oshpark",
             vec![layer_count],
         )?;
-        // PCBWay only has a 6-layer profile -> incompatible for this 4-layer showcase board.
+        // PCBWay only has a 6-layer profile -> NoMatchingProfile for this board.
         let pcbway_6 = make_fab_profile("pcbway-6-layer", "PCBWay 6-layer", "pcbway", vec![6])?;
 
         let manifest = FabProvidersManifest::builtin_defaults();
-        let compatible =
-            compute_compatible_fab_providers(&project, &manifest, &[aisler, pcbway_6, oshpark]);
-        assert_eq!(
-            compatible,
-            vec![FabProviderId::Aisler, FabProviderId::OshPark]
-        );
+        let entries =
+            compute_fab_compatibility(&project, &manifest, &[aisler, pcbway_6, oshpark], true);
+        sparksmith_hub_contract::fab_order::check_fab_compatibility_list(&entries)?;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].provider, "aisler");
+        assert!(entries[0].compatible);
+        assert!(entries[0].readback_verified);
+        assert_eq!(entries[0].profile_id, "aisler-2-layer");
+        assert_eq!(entries[0].profile_name, "AISLER 2-layer");
+        assert_eq!(entries[0].failure_count, 0);
+        assert!(entries[0].failure_summaries.is_empty());
+
+        assert_eq!(entries[1].provider, "pcbway");
+        assert!(!entries[1].compatible);
+        assert!(!entries[1].readback_verified);
+        assert!(entries[1].profile_id.is_empty());
+        assert!(entries[1].profile_name.is_empty());
+        assert!(entries[1].failure_count >= 1);
+        assert!(!entries[1].failure_summaries.is_empty());
+
+        assert_eq!(entries[2].provider, "oshpark");
+        assert!(entries[2].compatible);
+        assert!(entries[2].readback_verified);
+
+        // When 5 µm readback failed/was not verified, compatible entries MUST have readback_verified == false.
+        let aisler_no_rb = make_fab_profile(
+            "aisler-2-layer",
+            "AISLER 2-layer",
+            "aisler",
+            vec![layer_count],
+        )?;
+        let oshpark_no_rb = make_fab_profile(
+            "oshpark-2-layer",
+            "OSH Park 2-layer",
+            "oshpark",
+            vec![layer_count],
+        )?;
+        let entries_no_rb =
+            compute_fab_compatibility(&project, &manifest, &[aisler_no_rb, oshpark_no_rb], false);
+        sparksmith_hub_contract::fab_order::check_fab_compatibility_list(&entries_no_rb)?;
+        assert!(entries_no_rb[0].compatible);
+        assert!(!entries_no_rb[0].readback_verified);
 
         // Disabled provider is excluded even when profile matches.
         let mut disabled_manifest = manifest;
@@ -1244,9 +1335,15 @@ mod tests {
             "oshpark",
             vec![layer_count],
         )?;
-        let compatible2 =
-            compute_compatible_fab_providers(&project, &disabled_manifest, &[aisler2, oshpark2]);
-        assert_eq!(compatible2, vec![FabProviderId::OshPark]);
+        let entries2 =
+            compute_fab_compatibility(&project, &disabled_manifest, &[aisler2, oshpark2], true);
+        sparksmith_hub_contract::fab_order::check_fab_compatibility_list(&entries2)?;
+        assert_eq!(entries2.len(), 2);
+        assert_eq!(entries2[0].provider, "pcbway");
+        assert!(!entries2[0].compatible);
+        assert_eq!(entries2[1].provider, "oshpark");
+        assert!(entries2[1].compatible);
+        assert!(entries2[1].readback_verified);
         Ok(())
     }
 

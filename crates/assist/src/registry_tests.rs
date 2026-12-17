@@ -404,6 +404,7 @@ impl Registry {
                                 eco: None,
                                 e2ee_assets: None,
                                 public_fab_zip_sha256: None,
+                                fab_compatibility: Vec::new(),
                             },
                             licence: sparksmith_hub_contract::publish::Spdx::parse("CC0-1.0"),
                             download: true,
@@ -753,7 +754,33 @@ fn publishing_vectors(
         eco: None,
         e2ee_assets: None,
         public_fab_zip_sha256: None,
+        fab_compatibility: Vec::new(),
     };
+    let sample_fab_compat = vec![
+        sparksmith_hub_contract::fab_order::FabCompatibilityEntry {
+            provider: "aisler".into(),
+            profile_id: "aisler-2-layer".into(),
+            profile_name: "AISLER 2-layer".into(),
+            compatible: true,
+            readback_verified: true,
+            failure_count: 0,
+            failure_summaries: Vec::new(),
+        },
+        sparksmith_hub_contract::fab_order::FabCompatibilityEntry {
+            provider: "oshpark".into(),
+            profile_id: String::new(),
+            profile_name: String::new(),
+            compatible: false,
+            readback_verified: false,
+            failure_count: 1,
+            failure_summaries: vec![
+                sparksmith_hub_contract::publish::Text::new(
+                    "Fabricator 'oshpark' does not have a matching 6-layer profile.",
+                )
+                .ok_or("summary")?,
+            ],
+        },
+    ];
     let latest = RevisionInfo {
         sha256: bytes_hash(&file),
         parent: Some(first.sha256),
@@ -762,6 +789,7 @@ fn publishing_vectors(
         eco: None,
         e2ee_assets: None,
         public_fab_zip_sha256: None,
+        fab_compatibility: sample_fab_compat.clone(),
     };
     let owned = |revision: &RevisionInfo| -> std::result::Result<OwnerRevision, String> {
         Ok(OwnerRevision {
@@ -808,7 +836,7 @@ fn publishing_vectors(
         encrypted_bom_b64: None,
         fab_zip: None,
         public_fab_zip_sha256: None,
-        compatible_fab_providers: Vec::new(),
+        fab_compatibility: sample_fab_compat,
     };
     let history = vec![owned(&latest)?, owned(&first)?];
     let notice = Notice {
@@ -924,7 +952,6 @@ fn publishing_vectors(
                 e2ee: None,
                 fab_zip_bytes: None,
                 fab_order_links: Vec::new(),
-                compatible_fab_providers: Vec::new(),
             }),
         ),
         (
@@ -1137,7 +1164,10 @@ fn publishing_vectors(
                 licence: Some(Spdx::parse("MIT").ok_or("licence")?),
                 role: sparksmith_hub_contract::review::WorkspaceRole::Owner,
                 board: Some(sparksmith_hub_contract::ids::BoardSlug::main()),
-                latest: Some(owned(&latest)?),
+                latest: Some(owned(&RevisionInfo {
+                    fab_compatibility: Vec::new(),
+                    ..latest.clone()
+                })?),
                 revisions: 4,
                 open_notes: 2,
                 total_notes: 5,
@@ -1164,6 +1194,8 @@ fn publishing_vectors(
                 node_key: None,
                 local_pos_mm: None,
                 normal_dir: None,
+                discipline: Some(sparksmith_hub_contract::review::ReviewDiscipline::Ee),
+                severity: Some(sparksmith_hub_contract::review::NoteSeverity::Blocking),
                 status: sparksmith_hub_contract::review::NoteStatus::Open,
                 author_email: "alice@company-b.com".into(),
                 body: "Move U1 decoupling cap C4 closer to pin 3.".into(),
@@ -1397,6 +1429,7 @@ fn publishing_vectors(
         sparksmith_hub_contract::review::DocSlug::parse("power-tree").ok_or("doc slug")?;
     let org_slug = sparksmith_hub_contract::org::OrgSlug::parse("acme-hw").ok_or("org slug")?;
     let main_board = sparksmith_hub_contract::ids::BoardSlug::main();
+    let sample_share_id = sparksmith_hub_contract::snapshot::SnapshotId::from_bytes(&[0x11; 32]);
     let routes = vec![
         Route::AccountAi,
         Route::AccountAiPreferences,
@@ -1515,8 +1548,31 @@ fn publishing_vectors(
         Route::Share(project.clone()),
         Route::ShareFile(project.clone(), ShareFile::Model),
         Route::ShareFile(project.clone(), ShareFile::Project),
-        Route::ShareFile(project, ShareFile::FabZip),
+        Route::ShareFile(project.clone(), ShareFile::FabZip),
         Route::FabProvidersManifest,
+        Route::AccountE2eePasskeyChallenges,
+        Route::AccountE2eePasskeyVerify,
+        Route::ProjectShares(project.clone()),
+        Route::CreateProjectShare(project.clone()),
+        Route::ProjectShare(project.clone(), sample_share_id.clone()),
+        Route::ProjectShareAsset(
+            project.clone(),
+            sample_share_id.clone(),
+            sparksmith_hub_contract::ids::BoardSlug::main(),
+            sparksmith_hub_contract::e2ee::E2eeBlobAsset::Top,
+        ),
+        Route::ProjectShareSeal(project.clone(), sample_share_id.clone()),
+        Route::ProjectSharePinStart(project.clone(), sample_share_id.clone()),
+        Route::ProjectSharePinFinish(project, sample_share_id.clone()),
+        Route::SnapshotInfo(sample_share_id.clone()),
+        Route::SnapshotManifest(sample_share_id.clone()),
+        Route::SnapshotAsset(
+            sample_share_id.clone(),
+            sparksmith_hub_contract::ids::BoardSlug::main(),
+            sparksmith_hub_contract::e2ee::E2eeBlobAsset::Top,
+        ),
+        Route::SnapshotPinStart(sample_share_id.clone()),
+        Route::SnapshotPinFinish(sample_share_id),
         Route::Notice,
         Route::DataReport,
         Route::Export,
@@ -1570,6 +1626,13 @@ fn publishing_vectors(
         line("GET", "/v1/share/m/blinky"),
         line("DELETE", "/v1/share/maker/blinky"),
         line("POST", "/v1/fab-providers.json"),
+        line("GET", "/v1/account/e2ee/passkeys/challenges"),
+        line("GET", "/v1/account/e2ee/passkeys/verify"),
+        line("GET", "/v1/snapshots/not-32-bytes"),
+        line(
+            "POST",
+            "/v1/snapshots/ERERERERERERERERERERERERERERERERERERERERERE",
+        ),
     ];
     Ok(Publishing {
         files,

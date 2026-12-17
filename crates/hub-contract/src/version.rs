@@ -101,7 +101,22 @@ pub const MAJOR: u32 = 1;
 /// unambiguous board-scoped vs project-wide review state
 /// (`WorkspaceSummary::{board, project_reviews}`, `BoardSummary::latest_reviews`,
 /// `codes::BOARD_AMBIGUOUS`).
-pub const MINOR: u32 = 15;
+/// 16: Clean-slate pre-`v0.3.0` Hub alignment:
+/// - Rich per-fab compatibility (`FabCompatibilityEntry`, `fab_compatibility` on
+///   `ProjectUpload` & `RevisionInfo` only — Option A single source of truth;
+///   cleanly removes `compatible_fab_providers` with zero duplicate field or alias;
+///   strictly forbidden on E2EE and non-public revisions).
+/// - Typed review note metadata (`NoteSeverity::{Blocking, Question, Note}`,
+///   optional `discipline` & `severity` on `CreateNoteRequest` and `ProjectNote`).
+/// - Day-1 Browser E2EE Vault Unlock (`account-recovery-v1`: `AccountRecoveryDescriptor`,
+///   `RecoverySlot::{PasskeyPrf, Passphrase}`, WebAuthn passkey challenge/verify
+///   routes & payloads, `AccountE2eeKeys::{recovery, expected_updated_at}`,
+///   `account_recovery_context`, `account_recovery_slot_aad`, `codes::E2EE_RECOVERY_*`).
+/// - Scoped Revocable Encrypted Snapshot Shares (`snapshot` module, `snapshot-v1` +
+///   `opaque-v1` wire types, `SnapshotId`, `snapshot_context`, `snapshot_manifest_aad`,
+///   `snapshot_asset_aad`, 12 snapshot & Share PIN routes, `codes::SNAPSHOT_*`),
+///   plus shared Rust/WebCrypto positive + negative golden vectors.
+pub const MINOR: u32 = 16;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

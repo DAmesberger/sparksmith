@@ -7469,6 +7469,7 @@ mod tests {
                     eco: None,
                     e2ee_assets: None,
                     public_fab_zip_sha256: None,
+                    fab_compatibility: Vec::new(),
                 },
                 machine: sparksmith_hub_contract::publish::Text::new("bench").ok_or("machine")?,
             }],

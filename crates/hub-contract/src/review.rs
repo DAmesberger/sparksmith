@@ -247,6 +247,48 @@ impl NoteStatusFilter {
     }
 }
 
+/// Urgency/blocking classification of a project review note (contract 1.16).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteSeverity {
+    /// Blocks sign-off or release until resolved (`"blocking"`).
+    Blocking,
+    /// Open engineering question requiring clarification (`"question"`).
+    Question,
+    /// Informational observation or suggestion (`"note"`, default).
+    #[default]
+    Note,
+}
+
+impl NoteSeverity {
+    pub const ALL: [Self; 3] = [Self::Blocking, Self::Question, Self::Note];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocking => "blocking",
+            Self::Question => "question",
+            Self::Note => "note",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "blocking" => Some(Self::Blocking),
+            "question" => Some(Self::Question),
+            "note" => Some(Self::Note),
+            _ => None,
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Blocking => "Blocking",
+            Self::Question => "Question",
+            Self::Note => "Note",
+        }
+    }
+}
+
 /// One threaded reply attached to a [`ProjectNote`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteReply {
@@ -289,6 +331,12 @@ pub struct ProjectNote {
     /// Member-local 3D surface normal direction at the pin anchor (1.12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal_dir: Option<[f32; 3]>,
+    /// Optional engineering discipline tag for this review note (contract 1.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discipline: Option<ReviewDiscipline>,
+    /// Optional urgency/blocking severity for this review note (contract 1.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<NoteSeverity>,
     #[serde(default)]
     pub status: NoteStatus,
     pub author_email: String,
@@ -327,6 +375,12 @@ pub struct CreateNoteRequest {
     pub local_pos_mm: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal_dir: Option<[f32; 3]>,
+    /// Optional engineering discipline tag for this review note (contract 1.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discipline: Option<ReviewDiscipline>,
+    /// Optional urgency/blocking severity for this review note (contract 1.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<NoteSeverity>,
     pub body: String,
 }
 
@@ -439,6 +493,10 @@ impl ReviewDiscipline {
             Self::Emc => "emc",
             Self::Firmware => "firmware",
         }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|d| d.as_str() == word)
     }
 
     pub fn display_label(self) -> &'static str {

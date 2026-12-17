@@ -1717,6 +1717,7 @@ mod tests {
                     e2ee_assets: None,
                     eco: None,
                     public_fab_zip_sha256: None,
+                    fab_compatibility: Vec::new(),
                 },
                 licence: None,
                 download: true,

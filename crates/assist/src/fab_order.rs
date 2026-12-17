@@ -16,15 +16,15 @@
 //!   request is sent or any URL is returned to open in the user's browser.
 
 pub use sparksmith_hub_contract::fab_order::{
-    FAB_PROVIDERS_MANIFEST_PATH, FAB_PROVIDERS_SCHEMA_VERSION, FabProviderConfig, FabProviderId,
-    FabProvidersManifest, PublicFabOrderLink, build_aisler_new_url, build_aisler_revision_url,
-    build_public_order_url, validate_provider_url,
+    FAB_PROVIDERS_MANIFEST_PATH, FAB_PROVIDERS_SCHEMA_VERSION, FabCompatibilityEntry,
+    FabProviderConfig, FabProviderId, FabProvidersManifest, PublicFabOrderLink,
+    build_aisler_new_url, build_aisler_revision_url, build_public_order_url, validate_provider_url,
 };
 pub use sparksmith_io::fab_order::{
     AISLER_PROJECT_ID_EXTENSION_KEY, AISLER_PROJECT_ID_METADATA_KEY, FabGateStatus,
     FabGateViolation, FabGateWarning, FabPackageError, FabProfileGateReport, VerifiedFabPackage,
     build_public_hub_fab_zip, build_verified_fab_zip, check_fab_profile_compatibility,
-    clear_aisler_project_id, compute_compatible_fab_providers, get_aisler_project_id,
+    clear_aisler_project_id, compute_fab_compatibility, get_aisler_project_id,
     read_project_aisler_id, set_aisler_project_id, validate_aisler_project_id,
 };
 

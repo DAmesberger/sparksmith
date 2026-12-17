@@ -24,7 +24,7 @@ use sparksmith_hub_contract::e2ee::{
     E2eeBlobAsset, E2eeEnvelope, E2eeProjectInit, E2eeRevisionEnvelopes, ProjectE2eePolicy,
     RecipientKind,
 };
-use sparksmith_hub_contract::fab_order::{FabProviderId, FabProvidersManifest};
+use sparksmith_hub_contract::fab_order::{FabCompatibilityEntry, FabProvidersManifest};
 use sparksmith_hub_contract::hash::{base64_encode, bytes_hash};
 use sparksmith_hub_contract::ids::{BoardSlug, ContentHash};
 use sparksmith_hub_contract::limits::{
@@ -833,7 +833,7 @@ pub struct UploadOptions {
     pub e2ee_assets: Option<E2eeRevisionEnvelopes>,
     pub encrypted_bom: Option<Vec<u8>>,
     pub fab_zip: Option<Vec<u8>>,
-    pub compatible_fab_providers: Vec<FabProviderId>,
+    pub fab_compatibility: Vec<FabCompatibilityEntry>,
 }
 
 /// Assemble and locally validate a [`ProjectUpload`] before transmitting.
@@ -915,7 +915,7 @@ pub fn build_upload_with_options(
         encrypted_bom_b64: options.encrypted_bom.as_deref().map(base64_encode),
         fab_zip,
         public_fab_zip_sha256,
-        compatible_fab_providers: options.compatible_fab_providers,
+        fab_compatibility: options.fab_compatibility,
     };
     upload
         .decode()
@@ -944,7 +944,7 @@ impl Default for InitialProjectSettings<'_> {
 }
 
 /// Optional board model + shipped profiles used to build and attach a verified
-/// public fabrication ZIP (`fab_zip`) and `compatible_fab_providers` on
+/// public fabrication ZIP (`fab_zip`) and `fab_compatibility` on
 /// **confirmed public, non-E2EE** revisions ONLY.
 pub struct PublicFabContext<'a> {
     pub project: &'a Project,
@@ -1023,7 +1023,7 @@ pub struct PushRevisionResult {
     /// non-E2EE push (surfaced to CLI JSON & Desktop logs instead of silently
     /// swallowed).
     pub public_fab_zip_error: Option<String>,
-    pub compatible_fab_providers: Vec<FabProviderId>,
+    pub fab_compatibility: Vec<FabCompatibilityEntry>,
 }
 
 fn build_initial_e2ee_recipients(
@@ -1341,7 +1341,7 @@ impl ProjectSyncClient {
     }
 
     /// Shared policy-aware revision push used by BOTH Desktop and CLI (S1–S5 +
-    /// public-only `fab_zip` & `compatible_fab_providers`).
+    /// public-only `fab_zip` & `fab_compatibility`).
     ///
     /// Guarantees:
     /// - **S1:** Aborts immediately on any transient/5xx lookup failure (never
@@ -1359,7 +1359,7 @@ impl ProjectSyncClient {
     ///   with independent random 96-bit nonces and canonical `revision_aad`,
     ///   populating `e2ee_assets`, `e2ee`, and `encrypted_bom_b64`.
     /// - **Fab privacy boundary:** Attaches `fab_zip` and
-    ///   `compatible_fab_providers` ONLY when `visibility == Public && !e2ee`.
+    ///   `fab_compatibility` ONLY when `visibility == Public && !e2ee`.
     pub fn push_revision(
         &self,
         req: PushRevisionRequest<'_>,
@@ -1616,7 +1616,7 @@ impl ProjectSyncClient {
                     encrypted_bom: Some(bundle.bom_ciphertext),
                     // Strictly forbidden on E2EE revisions.
                     fab_zip: None,
-                    compatible_fab_providers: Vec::new(),
+                    fab_compatibility: Vec::new(),
                 },
             )?
         } else {
@@ -1642,16 +1642,13 @@ impl ProjectSyncClient {
                     (Some(init.visibility), init.licence, Some(init.download))
                 };
 
-            // Layer 4 Public Hub fab_zip & compatible_fab_providers hook:
+            // Layer 4 Public Hub fab_zip & fab_compatibility hook:
             // ONLY when confirmed Public AND non-E2EE!
-            let (fab_zip, compatible_fab_providers) = if effective_visibility == Visibility::Public
+            // Run `build_public_hub_fab_zip` FIRST so `readback_verified` reflects
+            // whether the 5 µm `readback::check` actually passed.
+            let (fab_zip, fab_compatibility) = if effective_visibility == Visibility::Public
                 && let Some(fab) = req.public_fab
             {
-                let compat = sparksmith_io::fab_order::compute_compatible_fab_providers(
-                    fab.project,
-                    fab.manifest,
-                    fab.shipped_profiles,
-                );
                 let zip_bytes = match sparksmith_io::fab_order::build_public_hub_fab_zip(
                     fab.project,
                     fab.board_name,
@@ -1662,6 +1659,12 @@ impl ProjectSyncClient {
                         None
                     }
                 };
+                let compat = sparksmith_io::fab_order::compute_fab_compatibility(
+                    fab.project,
+                    fab.manifest,
+                    fab.shipped_profiles,
+                    zip_bytes.is_some(),
+                );
                 (zip_bytes, compat)
             } else {
                 (None, Vec::new())
@@ -1685,13 +1688,13 @@ impl ProjectSyncClient {
                     e2ee_assets: None,
                     encrypted_bom: None,
                     fab_zip,
-                    compatible_fab_providers,
+                    fab_compatibility,
                 },
             )?
         };
 
         let public_fab_zip_sha256 = upload.public_fab_zip_sha256;
-        let compatible_fab_providers = upload.compatible_fab_providers.clone();
+        let fab_compatibility = upload.fab_compatibility.clone();
         let key_epoch = upload.project_e2ee().map(|e| e.key_epoch);
         let revision = self.upload_board_revision(&req.project_ref, &req.board, &upload)?;
 
@@ -1705,7 +1708,7 @@ impl ProjectSyncClient {
             created_project,
             public_fab_zip_sha256,
             public_fab_zip_error,
-            compatible_fab_providers,
+            fab_compatibility,
         })
     }
 
@@ -2982,7 +2985,7 @@ mod tests {
         assert_eq!(out.visibility, Visibility::Private);
         assert_eq!(out.key_epoch, Some(1));
         assert!(out.public_fab_zip_sha256.is_none());
-        assert!(out.compatible_fab_providers.is_empty());
+        assert!(out.fab_compatibility.is_empty());
 
         let reqs = seen.lock().map_err(|_| "lock")?;
         assert_eq!(reqs.len(), 4);
@@ -3286,7 +3289,7 @@ mod tests {
             "machine": "Sparksmith on workstation"
         }))?;
 
-        // Private project MUST NEVER attach fab_zip or compatible_fab_providers.
+        // Private project MUST NEVER attach fab_zip or fab_compatibility.
         let (url, seen, handle) = spawn_fixture(vec![
             (404, "application/json", not_found.clone()),
             (404, "application/json", not_found),
@@ -3326,12 +3329,12 @@ mod tests {
         })?;
         let _ = handle.join();
         assert!(pushed.public_fab_zip_sha256.is_none());
-        assert!(pushed.compatible_fab_providers.is_empty());
+        assert!(pushed.fab_compatibility.is_empty());
         let reqs = seen.lock().map_err(|_| "lock")?;
         let upload: ProjectUpload = serde_json::from_str(extract_http_body(&reqs[2]))?;
         assert!(upload.fab_zip.is_none());
         assert!(upload.public_fab_zip_sha256.is_none());
-        assert!(upload.compatible_fab_providers.is_empty());
+        assert!(upload.fab_compatibility.is_empty());
         Ok(())
     }
 

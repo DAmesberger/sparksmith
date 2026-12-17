@@ -180,6 +180,25 @@ pub mod codes {
     /// refused fail-closed on end-to-end encrypted or unknown-policy projects
     /// until full E2EE assembly support is implemented.
     pub const E2EE_ASSEMBLY_UNSUPPORTED: &str = "e2ee.assembly_unsupported";
+
+    // Browser E2EE vault recovery & scoped encrypted snapshot shares (contract 1.16).
+
+    /// 409: `expected_updated_at` did not match the account's current E2EE
+    /// key record or a WebAuthn challenge was replayed.
+    pub const E2EE_RECOVERY_CONFLICT: &str = "e2ee.recovery_conflict";
+    /// 403: passkey registration/assertion proof was invalid or not verified
+    /// before attaching a `passkey_prf` recovery slot.
+    pub const E2EE_RECOVERY_UNVERIFIED: &str = "e2ee.recovery_unverified";
+    /// 410: scoped encrypted snapshot share has passed its `expires_at` deadline.
+    pub const SNAPSHOT_EXPIRED: &str = "snapshot.expired";
+    /// 410: scoped encrypted snapshot share was revoked by its owner.
+    pub const SNAPSHOT_REVOKED: &str = "snapshot.revoked";
+    /// 409: snapshot seal conflicted with uploaded assets, upload deadline, or
+    /// required Share PIN enrollment.
+    pub const SNAPSHOT_SEAL_CONFLICT: &str = "snapshot.seal_conflict";
+    /// 403: accessing a `fragment_and_pin` snapshot manifest or asset requires
+    /// a valid scoped Share PIN session.
+    pub const SNAPSHOT_PIN_REQUIRED: &str = "snapshot.pin_required";
 }
 
 impl ErrorBody {

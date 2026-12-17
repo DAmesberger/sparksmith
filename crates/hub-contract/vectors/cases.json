@@ -369,6 +369,62 @@
     ],
     [
       "POST",
+      "/v1/account/e2ee/passkeys/challenges"
+    ],
+    [
+      "POST",
+      "/v1/account/e2ee/passkeys/verify"
+    ],
+    [
+      "GET",
+      "/v1/projects/maker/blinky/shares"
+    ],
+    [
+      "POST",
+      "/v1/projects/maker/blinky/shares"
+    ],
+    [
+      "DELETE",
+      "/v1/projects/maker/blinky/shares/ERERERERERERERERERERERERERERERERERERERERERE"
+    ],
+    [
+      "PUT",
+      "/v1/projects/maker/blinky/shares/ERERERERERERERERERERERERERERERERERERERERERE/assets/main/top"
+    ],
+    [
+      "POST",
+      "/v1/projects/maker/blinky/shares/ERERERERERERERERERERERERERERERERERERERERERE/seal"
+    ],
+    [
+      "POST",
+      "/v1/projects/maker/blinky/shares/ERERERERERERERERERERERERERERERERERERERERERE/pin/start"
+    ],
+    [
+      "POST",
+      "/v1/projects/maker/blinky/shares/ERERERERERERERERERERERERERERERERERERERERERE/pin/finish"
+    ],
+    [
+      "GET",
+      "/v1/snapshots/ERERERERERERERERERERERERERERERERERERERERERE"
+    ],
+    [
+      "GET",
+      "/v1/snapshots/ERERERERERERERERERERERERERERERERERERERERERE/manifest"
+    ],
+    [
+      "GET",
+      "/v1/snapshots/ERERERERERERERERERERERERERERERERERERERERERE/assets/main/top"
+    ],
+    [
+      "POST",
+      "/v1/snapshots/ERERERERERERERERERERERERERERERERERERERERERE/pin/start"
+    ],
+    [
+      "POST",
+      "/v1/snapshots/ERERERERERERERERERERERERERERERERERERERERERE/pin/finish"
+    ],
+    [
+      "POST",
       "/v1/reports"
     ],
     [
@@ -556,6 +612,22 @@
     [
       "POST",
       "/v1/fab-providers.json"
+    ],
+    [
+      "GET",
+      "/v1/account/e2ee/passkeys/challenges"
+    ],
+    [
+      "GET",
+      "/v1/account/e2ee/passkeys/verify"
+    ],
+    [
+      "GET",
+      "/v1/snapshots/not-32-bytes"
+    ],
+    [
+      "POST",
+      "/v1/snapshots/ERERERERERERERERERERERERERERERERERERERERERE"
     ]
   ],
   "manifest": "6e38796ecf300966746dd154e25b19a7df5762605b68fd92ac6fba83980000fd",

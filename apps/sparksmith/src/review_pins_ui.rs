@@ -12,8 +12,9 @@ use egui::{
     pos2, vec2,
 };
 use sparksmith_assist::hub_review::{
-    CreateNoteRequest, DocAsset, NoteStatus, NoteView, ProjectNote, ProjectReview, ResearchDoc,
-    ResearchDocSummary, ReviewDecision, ReviewDiscipline, WorkspaceRole, WorkspaceSummary,
+    CreateNoteRequest, DocAsset, NoteSeverity, NoteStatus, NoteView, ProjectNote, ProjectReview,
+    ResearchDoc, ResearchDocSummary, ReviewDecision, ReviewDiscipline, WorkspaceRole,
+    WorkspaceSummary,
 };
 use sparksmith_core::ContentHash;
 use sparksmith_hub_contract::ids::BoardSlug;
@@ -211,6 +212,8 @@ pub fn build_team_note_request(
         node_key: node_key.filter(|s| !s.trim().is_empty()),
         local_pos_mm,
         normal_dir,
+        discipline: None,
+        severity: None,
         body: body.trim().to_owned(),
     };
     req.check().map_err(|e| e.to_string())?;
@@ -325,6 +328,8 @@ pub struct ReviewWorkspaceState {
     pub selected_note_id: Option<u64>,
     pub show_resolved: bool,
     pub new_note_view: NoteView,
+    pub new_note_discipline: ReviewDiscipline,
+    pub new_note_severity: NoteSeverity,
     pub new_note_refdes: String,
     pub new_note_layer: String,
     pub new_note_body: String,
@@ -661,6 +666,7 @@ fn paint_pins_and_popover(
                         if let Some(meta) = format_note_location(note) {
                             kit::note(ui, &meta);
                         }
+                        render_note_metadata_chips(ui, note);
                         if let Some(outdated) =
                             note_outdated_label(note, snapshot.current_revision_sha.as_ref())
                         {
@@ -746,6 +752,28 @@ fn view_label(view: NoteView) -> &'static str {
         NoteView::Assembly => "3D Assembly",
         NoteView::Bom => "BOM",
     }
+}
+
+fn severity_chip_tone(severity: NoteSeverity) -> ChipTone {
+    match severity {
+        NoteSeverity::Blocking => ChipTone::Danger,
+        NoteSeverity::Question => ChipTone::Warning,
+        NoteSeverity::Note => ChipTone::Neutral,
+    }
+}
+
+fn render_note_metadata_chips(ui: &mut Ui, note: &ProjectNote) {
+    if note.discipline.is_none() && note.severity.is_none() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if let Some(severity) = note.severity {
+            chat_cards::chip(ui, severity.display_label(), severity_chip_tone(severity));
+        }
+        if let Some(discipline) = note.discipline {
+            chat_cards::chip(ui, discipline.display_label(), ChipTone::Accent);
+        }
+    });
 }
 
 /// Format byte sizes cleanly for CAS attachment rows.
@@ -1138,6 +1166,7 @@ pub fn review_workspace_panel_ui(
                             state.selected_note_id = next;
                             actions.push(ReviewAction::SelectNote(next));
                         }
+                        render_note_metadata_chips(ui, note);
                         let current_head = state
                             .summary
                             .as_ref()
@@ -1198,6 +1227,26 @@ pub fn review_workspace_panel_ui(
                     (NoteView::General, "General".to_owned()),
                 ];
                 kit::choice_row(ui, "View", &mut state.new_note_view, &view_opts);
+                let note_discipline_opts: Vec<(ReviewDiscipline, String)> = ReviewDiscipline::ALL
+                    .into_iter()
+                    .map(|d| (d, d.display_label().to_owned()))
+                    .collect();
+                kit::choice_row(
+                    ui,
+                    "Discipline",
+                    &mut state.new_note_discipline,
+                    &note_discipline_opts,
+                );
+                let note_severity_opts: Vec<(NoteSeverity, String)> = NoteSeverity::ALL
+                    .into_iter()
+                    .map(|s| (s, s.display_label().to_owned()))
+                    .collect();
+                kit::choice_row(
+                    ui,
+                    "Severity",
+                    &mut state.new_note_severity,
+                    &note_severity_opts,
+                );
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut state.new_note_refdes)
@@ -1231,6 +1280,8 @@ pub fn review_workspace_panel_ui(
                             node_key: None,
                             local_pos_mm: None,
                             normal_dir: None,
+                            discipline: Some(state.new_note_discipline),
+                            severity: Some(state.new_note_severity),
                             body: state.new_note_body.trim().to_owned(),
                         };
                         actions.push(ReviewAction::CreateNote {
@@ -1274,6 +1325,8 @@ mod tests {
             node_key: None,
             local_pos_mm: None,
             normal_dir: None,
+            discipline: Some(ReviewDiscipline::Ee),
+            severity: Some(NoteSeverity::Blocking),
             status,
             author_email: "alice@company-b.com".into(),
             body: "Move U1 decoupling cap C4 closer to pin 3.".into(),
