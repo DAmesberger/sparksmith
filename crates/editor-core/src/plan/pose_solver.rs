@@ -9,11 +9,16 @@
 //! non-determinism, zero `unsafe` or panics), and strictly preserves
 //! [`PlacedObstacles::is_legal`] and all existing placement intents.
 use super::companion::distance_to_target_pin_or_center;
+use super::isolation::{IsolationPlan, isolation_pose_energy};
+use super::mating_edge::{
+    BoardEdgeSegment, ExternalPortConstraint, PortKeepoutZone, mating_edge_pose_energy,
+};
 use super::place::{
     IntentIndex, LocalPartFootprint, NetWeights, PlacedObstacles, Pose, build_signal_mst_segments,
     candidate_rotations_for, edge_shortfall_mm, existing_poses, inline_corridor_target_for,
     is_placement_locked, placement_airwires_cross, project_onto_polyline, resolve_board_edge,
 };
+use super::power_flow::{PowerFlowPlan, power_flow_pose_energy};
 use crate::geometry::{Bounds, Point, distance, polygon_contains};
 use crate::ids::Id;
 use crate::layout::LayoutCommand;
@@ -39,6 +44,8 @@ const W_CORRIDOR: f64 = 25.0;
 const ALIGN_GRID_MM: f64 = 0.5;
 /// Hard penalty per placement intent violation so moves never break satisfied intents.
 const W_INTENT: f64 = 500.0;
+/// Weight for directional pad outward-escape alignment (`1 - a_p · d_p`).
+const W_PINFLOW: f64 = 3.5;
 
 /// Configuration and optional SparkRoute feedback for the joint pose solver.
 #[derive(Clone, Debug, Default)]
@@ -51,6 +58,21 @@ pub struct PoseSolverConfig {
     /// Maximum annealing iterations (`0` selects an automatic deterministic
     /// budget scaled to the number of unlocked parts, bounded to ~25 ms).
     pub max_sa_iters: usize,
+    /// Optional continuous Lagrangian separation force vectors `[fx, fy]`
+    /// computed from Track 1 cut duals `λ_e` & Track 2 escape congestion
+    /// (applied strictly to unlocked parts!).
+    pub separation_forces: BTreeMap<Id, [f64; 2]>,
+    /// Optional galvanic isolation plan enforcing half-space separation and
+    /// barrier-bridge straddling.
+    pub isolation_plan: Option<IsolationPlan>,
+    /// Optional external `MatingPort` constraints.
+    pub mating_constraints: Vec<ExternalPortConstraint>,
+    /// Board edge segments paired with `mating_constraints`.
+    pub mating_edges: Vec<BoardEdgeSegment>,
+    /// Swept `PortKeepout` plug-insertion zones to avoid.
+    pub port_keepouts: Vec<PortKeepoutZone>,
+    /// Optional causal power-train flow and decoupling affinity plan.
+    pub power_flow: Option<PowerFlowPlan>,
 }
 
 /// Before/after diagnostic breakdown of [`optimize_poses`].
@@ -86,6 +108,23 @@ pub fn optimize_poses(
     project: &Project,
     obstacles: &mut PlacedObstacles,
     congestion_boost_nets: &BTreeSet<Id>,
+) -> PoseOptimizeResult {
+    let cfg = PoseSolverConfig {
+        congestion_boost_nets: congestion_boost_nets.clone(),
+        seed: 0,
+        max_sa_iters: 0,
+        ..Default::default()
+    };
+    optimize_poses_with_config(project, obstacles, &cfg)
+}
+
+/// Full-configuration entry point for [`optimize_poses`] accepting continuous
+/// Lagrangian separation forces, galvanic isolation plans, `MatingPort`
+/// constraints, and causal power-train flow plans.
+pub fn optimize_poses_with_config(
+    project: &Project,
+    obstacles: &mut PlacedObstacles,
+    cfg: &PoseSolverConfig,
 ) -> PoseOptimizeResult {
     let board = project.board();
     let board_edges = BoardEdges::of(project);
@@ -131,11 +170,6 @@ pub fn optimize_poses(
         }
     }
 
-    let cfg = PoseSolverConfig {
-        congestion_boost_nets: congestion_boost_nets.clone(),
-        seed: 0,
-        max_sa_iters: 0,
-    };
     let report = optimize_placed_poses(
         project,
         &board,
@@ -150,7 +184,7 @@ pub fn optimize_poses(
         pad_edge_clearance,
         courtyard_clearance,
         pad_clearance,
-        &cfg,
+        cfg,
     );
 
     let mut operations = Vec::new();
@@ -241,6 +275,10 @@ struct SolverCtx<'a> {
     swap_pairs: Vec<(Id, Id)>,
     /// Unlocked blocks with >= 2 movable members for rigid block moves.
     movable_blocks: Vec<Vec<Id>>,
+    /// Starting positions (mm) of movable instances for separation-force potential.
+    initial_positions: BTreeMap<Id, Point>,
+    /// Multi-constraint placement feedback (separation forces, isolation, mating, power flow).
+    config: &'a PoseSolverConfig,
 }
 
 impl<'a> SolverCtx<'a> {
@@ -497,6 +535,80 @@ impl<'a> SolverCtx<'a> {
             }
         }
 
+        // Pin-flow directional alignment penalty (`1 - a_p · d_p`) for multi-pin ICs
+        // so QFN/BGA/connector pad faces orient toward their signal destinations.
+        let mut pinflow_cost = 0.0_f64;
+        for &(net_id, inst_a, pt_a, inst_b, pt_b) in &mst_segs {
+            let dx = pt_b[0] - pt_a[0];
+            let dy = pt_b[1] - pt_a[1];
+            let seg_len = dx.hypot(dy);
+            if seg_len <= 0.25 {
+                continue;
+            }
+            let dir_ab = [dx / seg_len, dy / seg_len];
+            let w = self.net_weights.weight(net_id).clamp(1.0, 3.0);
+            for (inst, pad_pt, dir) in [
+                (inst_a, pt_a, dir_ab),
+                (inst_b, pt_b, [-dir_ab[0], -dir_ab[1]]),
+            ] {
+                if let Some(fp) = self.footprints.get(&inst)
+                    && fp.pad_count >= 4
+                    && let Some(pose) = poses.get(&inst)
+                {
+                    let c = pose.position.to_mm_f64();
+                    let rx = pad_pt[0] - c[0];
+                    let ry = pad_pt[1] - c[1];
+                    let rlen = rx.hypot(ry);
+                    if rlen > 0.2 {
+                        let out = [rx / rlen, ry / rlen];
+                        let dot = (out[0] * dir[0] + out[1] * dir[1]).clamp(-1.0, 1.0);
+                        pinflow_cost += W_PINFLOW * w * (1.0 - dot);
+                    }
+                }
+            }
+        }
+
+        // Continuous Lagrangian separation-force potential (`-F_u · Δp_u`) for unlocked parts.
+        let mut sep_force_cost = 0.0_f64;
+        for (&inst_id, &force) in &self.config.separation_forces {
+            if !self.movable_set.contains(&inst_id) {
+                continue;
+            }
+            if let (Some(&pose), Some(&p0)) =
+                (poses.get(&inst_id), self.initial_positions.get(&inst_id))
+            {
+                let p = pose.position.to_mm_f64();
+                let dp = [p[0] - p0[0], p[1] - p0[1]];
+                // Cap reward per part so separation forces open congested cuts cleanly
+                // without flinging unlocked components to the far board edge.
+                let work = (force[0] * dp[0] + force[1] * dp[1]).clamp(-30.0, 30.0);
+                sep_force_cost -= work;
+            }
+        }
+
+        let iso_cost = self.config.isolation_plan.as_ref().map_or(0.0, |iso| {
+            isolation_pose_energy(iso, poses, self.footprints)
+        });
+        let mating_cost = if !self.config.mating_constraints.is_empty()
+            || !self.config.port_keepouts.is_empty()
+        {
+            mating_edge_pose_energy(
+                self.project,
+                &self.config.mating_constraints,
+                &self.config.mating_edges,
+                &self.config.port_keepouts,
+                poses,
+                self.footprints,
+            )
+        } else {
+            0.0
+        };
+        let power_cost = self
+            .config
+            .power_flow
+            .as_ref()
+            .map_or(0.0, |pf| power_flow_pose_energy(pf, poses, self.footprints));
+
         let total = (f64::from(intent_violations) * W_INTENT)
             + (intent_shortfall * 50.0)
             + crossing_cost
@@ -505,7 +617,12 @@ impl<'a> SolverCtx<'a> {
             + hpwl_weighted
             + 0.25 * mst_len_weighted
             + corridor_cost
-            + align_cost;
+            + align_cost
+            + pinflow_cost
+            + sep_force_cost
+            + iso_cost
+            + mating_cost
+            + power_cost;
 
         EnergyBreakdown {
             total,
@@ -828,6 +945,11 @@ pub(crate) fn optimize_placed_poses(
         }
     }
 
+    let initial_positions: BTreeMap<Id, Point> = poses
+        .iter()
+        .map(|(&id, p)| (id, p.position.to_mm_f64()))
+        .collect();
+
     let ctx = SolverCtx {
         project,
         board,
@@ -845,6 +967,8 @@ pub(crate) fn optimize_placed_poses(
         connected_pairs,
         swap_pairs,
         movable_blocks,
+        initial_positions,
+        config,
     };
 
     let initial = ctx.evaluate(poses);
@@ -852,6 +976,16 @@ pub(crate) fn optimize_placed_poses(
     let mut best_poses = poses.clone();
     let mut best_energy = initial;
     let mut moves_accepted = 0usize;
+
+    // Phase A0: Deterministic Lagrangian separation-force slides when cut duals are active.
+    if !config.separation_forces.is_empty() {
+        moves_accepted +=
+            greedy_separation_force_slides(&ctx, obstacles, poses, &mut current_energy);
+        if current_energy.total < best_energy.total {
+            best_energy = current_energy;
+            best_poses = poses.clone();
+        }
+    }
 
     // Phase A: Fast deterministic greedy orientation sweep (single-part + coupled pairs).
     moves_accepted += greedy_single_rotations(&ctx, obstacles, poses, &mut current_energy);
@@ -1003,6 +1137,74 @@ pub(crate) fn optimize_placed_poses(
         final_diff_twists: current_energy.diff_twists,
         moves_accepted,
     }
+}
+
+/// Deterministic greedy line-search along continuous Lagrangian separation
+/// force vectors (`config.separation_forces`) for unlocked movable parts.
+fn greedy_separation_force_slides(
+    ctx: &SolverCtx<'_>,
+    obstacles: &mut PlacedObstacles,
+    poses: &mut BTreeMap<Id, Pose>,
+    current_energy: &mut EnergyBreakdown,
+) -> usize {
+    let mut accepted = 0usize;
+    let steps_mm = [0.5_f64, 1.0, 2.0, 3.5];
+
+    for (&id, &force) in &ctx.config.separation_forces {
+        if !ctx.movable_set.contains(&id) || !ctx.can_translate(id) {
+            continue;
+        }
+        let mag = force[0].hypot(force[1]);
+        if mag <= 1e-4 {
+            continue;
+        }
+        let dir = [force[0] / mag, force[1] / mag];
+        let (Some(&base), Some(fp)) = (poses.get(&id), ctx.footprints.get(&id)) else {
+            continue;
+        };
+        let base_mm = base.position.to_mm_f64();
+
+        let mut best_pose = base;
+        let mut best_energy = *current_energy;
+        for &step in &steps_mm {
+            let cand_mm = [base_mm[0] + dir[0] * step, base_mm[1] + dir[1] * step];
+            let Ok(pos_nm) = PointNm::from_mm_f64_rounded(cand_mm) else {
+                continue;
+            };
+            let cand = Pose {
+                position: pos_nm,
+                rotation: base.rotation,
+                side: base.side,
+            };
+            if !ctx.is_pose_legal(obstacles, id, cand, &[id]) {
+                continue;
+            }
+            poses.insert(id, cand);
+            let e = ctx.evaluate(poses);
+            if e.total < best_energy.total - 1e-6
+                && e.intent_violations <= best_energy.intent_violations
+            {
+                best_energy = e;
+                best_pose = cand;
+            }
+        }
+        poses.insert(id, best_pose);
+        if best_pose.position != base.position
+            || best_pose.rotation != base.rotation
+            || best_pose.side != base.side
+        {
+            obstacles.replace_part(
+                id,
+                fp,
+                best_pose.position.to_mm_f64(),
+                best_pose.rotation,
+                best_pose.side,
+            );
+            *current_energy = best_energy;
+            accepted += 1;
+        }
+    }
+    accepted
 }
 
 /// Micro-shift offsets (mm) tried when a rotated rectangular courtyard slightly

@@ -1806,6 +1806,10 @@ struct KeepoutObstacle {
     bounds: Bounds,
     ring: Vec<Point>,
     layers: KeepoutLayers,
+    /// True for synthesized galvanic isolation moats where verified barrier
+    /// bridges may straddle with their insulating courtyard while their pads
+    /// remain strictly forbidden from entering the moat.
+    is_isolation_moat: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1839,6 +1843,10 @@ pub struct PlacedObstacles {
     smd_pads_bottom: Vec<(Id, Bounds, Vec<Point>)>,
     through_pads: Vec<(Id, Bounds, Vec<Point>)>,
     keepouts: Vec<KeepoutObstacle>,
+    /// Verified galvanic isolation barrier bridge instances whose courtyards
+    /// may straddle isolation moats (while their pads remain strictly forbidden
+    /// from entering any moat keepout).
+    barrier_bridge_instances: BTreeSet<Id>,
     mounting_holes: Vec<(Point, f64)>,
     pub(crate) corridors: Vec<CorridorObstacle>,
     pub(crate) keep_clear_zones: Vec<KeepClearObstacle>,
@@ -1860,6 +1868,10 @@ impl PlacedObstacles {
         moving_instances: &BTreeSet<Id>,
     ) -> Self {
         let mut obs = Self::default();
+        if project.rules.class_clearances.iter().any(|c| c.isolation) {
+            obs.barrier_bridge_instances =
+                super::isolation::analyze_isolation(project).barrier_instance_ids();
+        }
 
         // 1. Board-level placement keepouts (`forbid.pads == true`).
         for k in &project.keepouts {
@@ -1874,6 +1886,7 @@ impl PlacedObstacles {
                     bounds,
                     ring,
                     layers: k.layers.clone(),
+                    is_isolation_moat: k.name.starts_with(super::isolation::ISOLATION_MOAT_PREFIX),
                 });
             }
         }
@@ -1891,6 +1904,7 @@ impl PlacedObstacles {
                     bounds,
                     ring,
                     layers: pk.keepout.layers,
+                    is_isolation_moat: false,
                 });
             }
         }
@@ -2164,6 +2178,9 @@ impl PlacedObstacles {
             let copper_layer = CopperLayer::from(board_side);
             for k in &self.keepouts {
                 if !keepout_hits_layer(&k.layers, copper_layer) {
+                    continue;
+                }
+                if k.is_isolation_moat && self.barrier_bridge_instances.contains(&instance) {
                     continue;
                 }
                 if polygon_conflicts(&ring, bounds, &k.ring, k.bounds, 0.0) {
@@ -3242,10 +3259,17 @@ pub(crate) fn plan_legal_placement_with_sa_budget(
             .filter(|&id| !is_placement_locked(project, id))
             .collect();
         if !movable_opt.is_empty() {
+            let isolation_plan = if project.rules.class_clearances.iter().any(|c| c.isolation) {
+                Some(super::isolation::analyze_isolation(project))
+            } else {
+                None
+            };
             let cfg = super::pose_solver::PoseSolverConfig {
                 congestion_boost_nets: BTreeSet::new(),
                 seed: 0,
                 max_sa_iters: sa_iters_override.unwrap_or(0),
+                isolation_plan,
+                ..Default::default()
             };
             let _ = super::pose_solver::optimize_placed_poses(
                 project,
