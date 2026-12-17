@@ -459,8 +459,7 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
 
     let shipped = ShippedLibrary::locate()?;
     let assist_lib = AssistLibrary::load(&shipped)?;
-    let wf_dir =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows/build-board");
+    let wf_dir = shipped.root().join("assist/workflows/build-board");
     let loaded = load_folder(&wf_dir, Source::Shipped)
         .map_err(|e| format!("failed to load build-board workflow: {e}"))?;
 

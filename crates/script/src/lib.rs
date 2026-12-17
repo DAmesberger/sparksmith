@@ -42,9 +42,9 @@ pub const DEFAULT_JS_STACK_BYTES: u32 = 128 * 1024;
 /// Default fuel budget for a single sandbox evaluation.
 pub const DEFAULT_EVAL_FUEL: u64 = 2_000_000;
 /// Wasm linear memory limit for AI dynamic workflow scripts (16 MiB).
-pub const WORKFLOW_WASM_MEMORY_BYTES: usize = 16 * 1024 * 1024;
-/// QuickJS heap memory limit for AI dynamic workflow scripts (4 MiB).
-pub const WORKFLOW_JS_MEMORY_BYTES: u32 = 4 * 1024 * 1024;
+pub const WORKFLOW_WASM_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+/// QuickJS heap memory limit for AI dynamic workflow scripts (16 MiB).
+pub const WORKFLOW_JS_MEMORY_BYTES: u32 = 16 * 1024 * 1024;
 /// QuickJS C stack limit for AI dynamic workflow scripts (128 KiB).
 pub const WORKFLOW_JS_STACK_BYTES: u32 = 128 * 1024;
 
@@ -66,8 +66,8 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// Resource limits tuned for AI dynamic workflow scripts (`16 MiB` Wasm
-    /// memory, `4 MiB` QuickJS heap, `128 KiB` JS stack).
+    /// Resource limits tuned for AI dynamic workflow scripts (`32 MiB` Wasm
+    /// memory, `16 MiB` QuickJS heap, `128 KiB` JS stack).
     #[must_use]
     pub const fn workflow() -> Self {
         Self {

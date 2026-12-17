@@ -439,7 +439,7 @@ impl WorkflowCards {
                         let eng = match engine {
                             Some(e) => e,
                             None => {
-                                fallback = sparksmith_core::Engine::default();
+                                fallback = sparksmith_core::Engine::placeholder();
                                 &fallback
                             }
                         };
