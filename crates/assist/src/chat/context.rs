@@ -27,6 +27,12 @@ use serde_json::{Map, Value};
 pub const STUB: &str = "[Cleared";
 /// Marks the kept record at the head of the history.
 pub const RECORD: &str = "[Kept record";
+/// Threshold (bytes) above which a `describe` (especially `detail: "full"`)
+/// reply is capped/summarized with a warning to use `detail: "input"` or `def`.
+pub const DESCRIBE_FULL_WARN_BYTES: usize = 20_000;
+/// Default message stride (2 tool-call rounds = 4 messages) between KV-cache
+/// prefix-watermark advances in [`clear_settled_with_watermark`].
+pub const DEFAULT_WATERMARK_STRIDE_MESSAGES: usize = 4;
 
 /// How much of the conversation the model is sent.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -136,10 +142,30 @@ pub struct Condensed {
 // Shortening one reply
 
 /// Catalog pages already have server-side pagination. Keep their contracts
-/// and approvals whole when a profile shortens other tool replies.
+/// and approvals whole when a profile shortens other tool replies — EXCEPT
+/// giant `describe(detail: "full")` schema bombs (> [`DESCRIBE_FULL_WARN_BYTES`]),
+/// which are capped with an actionable warning to use `detail: "input"` or `def`.
 pub(crate) fn reply_text(verb: &str, args: &Value, mut value: Value, budget: usize) -> String {
     match verb {
-        crate::verbs::DESCRIBE => complete_permissions(&mut value),
+        crate::verbs::DESCRIBE => {
+            complete_permissions(&mut value);
+            let whole = value.to_string();
+            if whole.len() > DESCRIBE_FULL_WARN_BYTES {
+                let cap = budget.clamp(4_000, DESCRIBE_FULL_WARN_BYTES);
+                if let Value::Object(map) = &mut value {
+                    map.insert(
+                        "_warning".into(),
+                        Value::String(format!(
+                            "describe response exceeded {} bytes ({} bytes); capped to save context. Use detail: \"input\" or request a single \"def\" name instead of detail: \"full\".",
+                            DESCRIBE_FULL_WARN_BYTES,
+                            whole.len()
+                        )),
+                    );
+                }
+                return shrink(&value, cap);
+            }
+            return whole;
+        }
         crate::verbs::FIND => {}
         crate::verbs::QUERY if args["name"] == "project.schema" => {
             if let Some(entries) = value.get_mut("matches").and_then(Value::as_array_mut) {
@@ -151,6 +177,82 @@ pub(crate) fn reply_text(verb: &str, args: &Value, mut value: Value, budget: usi
         _ => return shrink(&value, budget),
     }
     value.to_string()
+}
+
+/// Append actionable recovery hints to common malformed/invalid tool error
+/// payloads so models fix argument errors in 1 turn instead of stalling.
+pub(crate) fn enrich_tool_error(verb: &str, input: &Value, error: &mut Value) {
+    let Some(map) = error.as_object_mut() else {
+        return;
+    };
+    if map.contains_key("hint") {
+        return;
+    }
+    let code = map
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let msg = map
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let mut hint: Option<&'static str> = None;
+
+    if verb == crate::verbs::APPLY
+        && let Some(ops) = input.get("operations").and_then(Value::as_array)
+    {
+        for op in ops {
+            let op_name = op.get("op").and_then(Value::as_str).unwrap_or_default();
+            let params = &op["params"];
+            if op_name == "library.generate_part" {
+                if params.get("scope").and_then(Value::as_str) == Some("project")
+                    || msg.contains("scope")
+                {
+                    hint = Some(
+                        "Invalid GeneratorScope: use \"scope\": \"component\" (full schematic symbol + footprint) or \"scope\": \"package\" (footprint only); \"project\" is not valid.",
+                    );
+                    break;
+                }
+                if params.get("generator").and_then(Value::as_str) == Some("wire-to-board")
+                    || msg.contains("wire-to-board")
+                    || code.contains("invalid_input")
+                {
+                    hint = Some(
+                        "Query library.generators {\"text\": \"wire-to-board\"} (or matching family) and use a shipped \"preset\" instead of hand-guessing pitch/tab/tail dimensions.",
+                    );
+                    break;
+                }
+            } else if op_name == "layout.autoroute"
+                && (params.get("prefer_floorplan").is_some() || params.get("profile").is_some())
+            {
+                hint = Some(
+                    "Pass {\"behavior\": {\"prefer_floorplan\": true}} (never top-level prefer_floorplan or profile) and send layout.autoroute alone.",
+                );
+                break;
+            }
+        }
+    } else if verb == crate::verbs::QUERY
+        && input.get("name").and_then(Value::as_str) == Some("project.issues")
+    {
+        let scope_kind = input["params"]["scope"]["kind"].as_str();
+        if matches!(scope_kind, Some("schematic" | "board")) || msg.contains("scope") {
+            hint = Some(
+                "Use {\"scope\": {\"kind\": \"all\"}} or {\"scope\": {\"kind\": \"area\", \"area\": \"schematic\"|\"board\"}} (not {\"kind\": \"schematic\"}).",
+            );
+        }
+    } else if verb == crate::verbs::QUERY
+        && input.get("name").and_then(Value::as_str) == Some("project.inspect")
+        && input["params"].get("path").is_some()
+    {
+        hint = Some("project.inspect takes {\"at\": \"/project/instances\"} (not \"path\").");
+    }
+
+    if let Some(hint_text) = hint {
+        map.insert("hint".into(), Value::String(hint_text.to_owned()));
+    }
 }
 
 /// Older full contracts omit some gate metadata. Show the catalog's own
@@ -679,6 +781,198 @@ fn clear_settled_documents(history: &mut [Message]) -> usize {
             }
         }
     }
+    cleared
+}
+
+/// Stride-aligned KV-cache prefix watermark for [`clear_settled_with_watermark`].
+///
+/// Guarantees that `history[0..watermark]` stays **100% byte-identical** across
+/// turns between explicit stride checkpoints (and across every turn after a
+/// checkpoint advances), preventing retroactive prefix mutations from collapsing
+/// Anthropic / vLLM prompt-cache hit rates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixWatermark {
+    watermark: usize,
+    stride_messages: usize,
+}
+
+impl Default for PrefixWatermark {
+    fn default() -> Self {
+        Self::new(DEFAULT_WATERMARK_STRIDE_MESSAGES)
+    }
+}
+
+impl PrefixWatermark {
+    pub const fn new(stride_messages: usize) -> Self {
+        Self {
+            watermark: 0,
+            stride_messages: if stride_messages == 0 {
+                1
+            } else {
+                stride_messages
+            },
+        }
+    }
+
+    /// Current frozen prefix length (`history[0..watermark()]` is never mutated).
+    pub const fn watermark(&self) -> usize {
+        self.watermark
+    }
+
+    /// Reset watermark after an explicit mid-step fold or turn-boundary summary
+    /// that rewrote `history` from index `0`.
+    pub fn reset(&mut self) {
+        self.watermark = 0;
+    }
+}
+
+/// Clear older bulky replies strictly inside the newly crossed stride window
+/// `[watermark..aligned_target]`, keeping `history[0..old_watermark]`
+/// byte-identical so upstream KV-cache hit rates remain high (`>= 90%`).
+pub fn clear_settled_with_watermark(
+    history: &mut [Message],
+    policy: &Policy,
+    state: &mut PrefixWatermark,
+) -> usize {
+    if policy.keep_rounds == usize::MAX {
+        return 0;
+    }
+    if state.watermark > history.len() {
+        state.watermark = 0;
+    }
+    let from = kept_from(history, policy.keep_rounds);
+    if from <= state.watermark {
+        return 0;
+    }
+    let span = from - state.watermark;
+    let aligned_span = (span / state.stride_messages) * state.stride_messages;
+    if aligned_span == 0 {
+        return 0;
+    }
+    let target = state.watermark + aligned_span;
+    let start = state.watermark;
+
+    let mut cleared = 0usize;
+    // 1. Deduplicate repeated `describe` replies strictly inside `[start..target]`.
+    let mut describe_keys: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut last_for_key: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for message in &history[start..target] {
+        for part in &message.content {
+            if let Part::ToolCall {
+                id, name, input, ..
+            } = part
+                && name == "describe"
+            {
+                let key = canonical_describe_key(input);
+                describe_keys.insert(id.clone(), key.clone());
+                last_for_key.insert(key, id.clone());
+            }
+        }
+    }
+    if describe_keys.len() > last_for_key.len() {
+        for message in &mut history[start..target] {
+            for part in &mut message.content {
+                if let Part::ToolResult {
+                    call_id,
+                    text,
+                    images,
+                    error,
+                } = part
+                    && !*error
+                    && !text.starts_with(STUB)
+                    && let Some(key) = describe_keys.get(call_id.as_str())
+                    && last_for_key.get(key.as_str()) != Some(call_id)
+                {
+                    let chars = text.len();
+                    *text = format!(
+                        "{STUB}: earlier duplicate describe {} ({chars} characters) superseded by a later identical call.]",
+                        clip(key.clone(), 160)
+                    );
+                    images.clear();
+                    cleared += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Clear settled datasheet page replies strictly inside `[start..target]`.
+    let mut doc_calls: std::collections::HashMap<String, DocumentCall> =
+        std::collections::HashMap::new();
+    for message in &history[start..target] {
+        for part in &message.content {
+            if let Part::ToolCall {
+                id, name, input, ..
+            } = part
+                && let Some(call) = document_call(name, input)
+            {
+                doc_calls.insert(id.clone(), call);
+            }
+        }
+    }
+    if !doc_calls.is_empty() {
+        for message in &mut history[start..target] {
+            for part in &mut message.content {
+                if let Part::ToolResult {
+                    call_id,
+                    text,
+                    images,
+                    error,
+                } = part
+                    && !*error
+                    && !text.starts_with(STUB)
+                    && let Some(call) = doc_calls.get(call_id.as_str())
+                    && (!images.is_empty() || (!call.outline && text.len() > SMALL_REPLY))
+                {
+                    let image_count = images.len();
+                    *text = document_stub(call, text, image_count);
+                    images.clear();
+                    cleared += 1;
+                }
+            }
+        }
+    }
+
+    // 3. Clear bulky replies in `[start..target]` once enough bytes piled up.
+    let mut piled = 0usize;
+    let batch_ready = history[start..target]
+        .iter()
+        .flat_map(|m| &m.content)
+        .any(|part| {
+            let Part::ToolResult { text, .. } = part else {
+                return false;
+            };
+            if text.len() < policy.bulky_chars || text.starts_with(STUB) {
+                return false;
+            }
+            piled = piled.saturating_add(json_string_bytes(text));
+            piled >= policy.batch_chars
+        });
+    if batch_ready {
+        let calls = calls_by_id(&history[..target]);
+        for message in &mut history[start..target] {
+            for part in &mut message.content {
+                if let Part::ToolResult {
+                    call_id,
+                    text,
+                    images,
+                    ..
+                } = part
+                    && !text.starts_with(STUB)
+                    && text.len() >= policy.bulky_chars
+                {
+                    let replaced = stub(calls.get(call_id.as_str()), text);
+                    *text = replaced;
+                    images.clear();
+                    cleared += 1;
+                }
+            }
+        }
+    }
+
+    // Advance the frozen prefix watermark so `[0..target]` is never mutated again.
+    state.watermark = target;
     cleared
 }
 

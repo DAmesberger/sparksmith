@@ -2425,8 +2425,15 @@ impl App {
     /// What every new document resets: the editors' state of the old one,
     /// the last import's report and the conversation.
     fn document_replaced(&mut self) {
-        // One conversation per open project.
-        self.assistant.document_opened();
+        // Project-scoped multi-thread chat: archives the outgoing project's
+        // threads untouched and restores any archived/persisted threads for the
+        // newly opened project (or starts a fresh Main Design thread).
+        let project_key = self
+            .files
+            .path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("untitled-{}", self.engine.opening()));
+        self.assistant.document_opened_for(Some(&project_key));
         self.assistant.session.set_online(
             self.sources
                 .online()

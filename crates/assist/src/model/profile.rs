@@ -15,6 +15,9 @@ pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 /// bounded thinking is enabled (large enough for multi-op tool batches while
 /// preventing multi-thousand-token chain-of-thought runaway).
 pub const DEFAULT_SOVEREIGN_MAX_OUTPUT_TOKENS: u32 = 4_096;
+/// Default per-request reasoning / thinking token cap for sovereign / open
+/// models so `<think>` blocks never consume 73–85% of output tokens.
+pub const DEFAULT_SOVEREIGN_MAX_REASONING_TOKENS: u32 = 1_536;
 /// Environment variable overriding `ThinkingBudget::sovereign_max_output_tokens`.
 pub const SOVEREIGN_MAX_OUTPUT_TOKENS_ENV: &str = "SPARKSMITH_SOVEREIGN_MAX_OUTPUT_TOKENS";
 /// Environment variable overriding `ThinkingBudget::max_reasoning_tokens`.
@@ -123,11 +126,12 @@ pub struct ThinkingBudget {
 }
 
 impl ThinkingBudget {
-    /// Sensible default cap for sovereign / tier-1 models (`4096` output tokens).
+    /// Sensible default cap for sovereign / tier-1 models (`4096` output tokens,
+    /// `1536` max reasoning tokens to prevent `<think>` token runaway).
     pub const fn sovereign_default() -> Self {
         Self {
             sovereign_max_output_tokens: Some(DEFAULT_SOVEREIGN_MAX_OUTPUT_TOKENS),
-            max_reasoning_tokens: None,
+            max_reasoning_tokens: Some(DEFAULT_SOVEREIGN_MAX_REASONING_TOKENS),
         }
     }
 
@@ -459,6 +463,14 @@ mod tests {
         assert_eq!(
             def.sovereign_max_output_tokens,
             Some(DEFAULT_SOVEREIGN_MAX_OUTPUT_TOKENS)
+        );
+        assert_eq!(
+            def.max_reasoning_tokens,
+            Some(DEFAULT_SOVEREIGN_MAX_REASONING_TOKENS)
+        );
+        assert!(
+            (1_024..=2_048).contains(&DEFAULT_SOVEREIGN_MAX_REASONING_TOKENS),
+            "sovereign reasoning cap must sit in 1024..=2048"
         );
         assert_eq!(def.check(), Ok(()));
         assert_eq!(

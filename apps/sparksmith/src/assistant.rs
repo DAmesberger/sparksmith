@@ -24,6 +24,7 @@ mod markdown;
 pub mod mentions;
 pub mod plugin_worker;
 pub mod questions;
+pub mod threads;
 pub mod worker;
 
 pub use conversation::{
@@ -32,6 +33,7 @@ pub use conversation::{
     PlacementOption, PlacementPickerCard, RowState, State, TurnSummary, VisualCritiqueFabCard,
     context_line,
 };
+pub use threads::{ChatView, ProjectThreadWorkspace, QuickAskState};
 
 use crate::kit;
 use egui::{Ui, vec2};
@@ -110,6 +112,27 @@ pub enum Action {
     Continue(u64),
     /// Start a fresh conversation on the open project (stops any running turn).
     NewChat,
+    /// Switch between main `Design` chat and zero-pollution read-only `Quick Ask`.
+    SetChatView(ChatView),
+    /// Switch active Design thread within the open project (preserves exact KV-cache history).
+    SelectThread(String),
+    /// Create and switch to a fresh Design thread while keeping existing threads parked.
+    NewThread,
+    /// Rename an existing Design thread.
+    RenameThread {
+        id: String,
+        title: String,
+    },
+    /// Delete a Design thread from the open project.
+    DeleteThread(String),
+    /// Send a read-only ephemeral question in `Quick Ask / Help` mode.
+    SendQuickAsk,
+    /// Stop an in-flight `Quick Ask` turn without touching Design work.
+    StopQuickAsk,
+    /// Clear the ephemeral `Quick Ask` transcript.
+    ClearQuickAsk,
+    /// Hand off a Quick Ask answer into the active Design chat composer (`Continue in Design Chat →`).
+    ContinueQuickAskInDesign(u64),
     /// Open Settings › AI focused on the canonical AI privacy mode preference.
     OpenAiModeSettings,
     /// Open the unified in-app feedback modal pre-populated from an AI turn
@@ -427,6 +450,17 @@ pub struct Assistant {
     pub mission_stages_open: bool,
     /// Bounded in-memory store of `board_clone` subagent candidate ChangeSets.
     pub candidates: std::sync::Arc<sparksmith_assist::subagent::CandidateStore>,
+    /// Active panel view: main `Design` build chat vs ephemeral read-only `Quick Ask / Help`.
+    pub chat_view: ChatView,
+    /// Per-project multi-thread workspace (preserves exact `history: Vec<Message>` across
+    /// thread switches and project switches for 100% KV-cache preservation).
+    pub threads: ProjectThreadWorkspace,
+    /// Isolated ephemeral state for `"Quick Ask / Help"` mode (never touches Design `history`).
+    pub quick_ask: QuickAskState,
+    /// Active background read-only Quick Ask job (independent of Design `job`/`run`).
+    pub quick_ask_job: Option<worker::QuickAskJob>,
+    /// Active inline thread rename editor: `(thread_id, draft_title)`.
+    pub renaming_thread: Option<(String, String)>,
 }
 
 impl Default for Assistant {
@@ -506,6 +540,11 @@ impl Default for Assistant {
             balance_popover_open: false,
             mission_stages_open: false,
             candidates: std::sync::Arc::new(sparksmith_assist::subagent::CandidateStore::new()),
+            chat_view: ChatView::Design,
+            threads: ProjectThreadWorkspace::default(),
+            quick_ask: QuickAskState::default(),
+            quick_ask_job: None,
+            renaming_thread: None,
         }
     }
 }
@@ -540,6 +579,111 @@ impl Assistant {
         egui::Id::unique("assistant-composer")
     }
 
+    /// The Quick Ask composer's id.
+    pub fn quick_ask_composer_id() -> egui::Id {
+        egui::Id::unique("assistant-quick-ask-composer")
+    }
+
+    /// Create and activate a fresh Design thread on the current project, parking
+    /// the current thread's exact `history: Vec<Message>` untouched.
+    pub fn new_thread(&mut self, custom_title: Option<&str>) -> String {
+        self.stop();
+        crate::spot_tool::clear_overlay();
+        self.renaming_thread = None;
+        self.chat_view = ChatView::Design;
+        self.follow = true;
+        let slot = threads::ActiveThreadSlot {
+            conversation: &mut self.conversation,
+            history: &mut self.history,
+            notes: &mut self.notes,
+            runs: &mut self.runs,
+            expanded: &mut self.expanded,
+            expanded_groups: &mut self.expanded_groups,
+        };
+        let id = self.threads.create_and_switch(slot, custom_title);
+        self.persist_threads_if_configured();
+        id
+    }
+
+    /// Switch to an existing parked Design thread on the current project,
+    /// preserving the outgoing thread's exact `history: Vec<Message>`.
+    pub fn switch_thread(&mut self, target_id: &str) -> bool {
+        if target_id == self.threads.active_thread_id() {
+            self.chat_view = ChatView::Design;
+            return true;
+        }
+        self.stop();
+        crate::spot_tool::clear_overlay();
+        self.renaming_thread = None;
+        self.chat_view = ChatView::Design;
+        self.follow = true;
+        let slot = threads::ActiveThreadSlot {
+            conversation: &mut self.conversation,
+            history: &mut self.history,
+            notes: &mut self.notes,
+            runs: &mut self.runs,
+            expanded: &mut self.expanded,
+            expanded_groups: &mut self.expanded_groups,
+        };
+        let ok = self.threads.switch_to(target_id, slot);
+        if ok {
+            self.persist_threads_if_configured();
+        }
+        ok
+    }
+
+    /// Rename an existing Design thread.
+    pub fn rename_thread(&mut self, thread_id: &str, title: &str) -> bool {
+        let ok = self.threads.rename(thread_id, title);
+        if ok {
+            self.persist_threads_if_configured();
+        }
+        ok
+    }
+
+    /// Delete a Design thread from the current project.
+    pub fn delete_thread(&mut self, thread_id: &str) -> bool {
+        let deleting_active = thread_id == self.threads.active_thread_id();
+        if deleting_active {
+            self.stop();
+            crate::spot_tool::clear_overlay();
+        }
+        let slot = threads::ActiveThreadSlot {
+            conversation: &mut self.conversation,
+            history: &mut self.history,
+            notes: &mut self.notes,
+            runs: &mut self.runs,
+            expanded: &mut self.expanded,
+            expanded_groups: &mut self.expanded_groups,
+        };
+        let ok = self.threads.delete(thread_id, slot);
+        if ok {
+            self.persist_threads_if_configured();
+        }
+        ok
+    }
+
+    /// Persist the active project's threads to disk when a data dir is available
+    /// (skipped in tests unless `data_dir` is explicitly set).
+    pub fn persist_threads_if_configured(&self) {
+        let dir = self.threads_persist_dir();
+        if let Some(dir) = dir.as_deref() {
+            let _ = self
+                .threads
+                .save_current_project(dir, &self.conversation, &self.history);
+        }
+    }
+
+    pub fn threads_persist_dir(&self) -> Option<std::path::PathBuf> {
+        if let Some(dir) = &self.data_dir {
+            return Some(dir.clone());
+        }
+        if cfg!(test) {
+            return None;
+        }
+        sparksmith_io::settings::UserDirs::data_from_env().ok()
+    }
+
     /// Stop the turn or run going on: the model stops between chunks or
     /// calls, a run at its next step boundary, and a call waiting for the
     /// person is given up.
@@ -566,14 +710,39 @@ impl Assistant {
         let _ = self.save_held.take();
     }
 
-    /// Another project opened: its conversation starts empty, and a turn
-    /// of the last one ends without touching the new project. Only what is
-    /// named here is kept (the column, what the person is typing, the model
-    /// and what they allowed); everything else, a field added later too, is
-    /// the old conversation's, its session and calls still waiting included.
-    pub fn document_opened(&mut self) {
+    /// Switch project thread workspace to `project_key` (canonical path or
+    /// stable untitled key), archiving the outgoing project's threads untouched.
+    pub fn document_opened_for(&mut self, project_key: Option<&str>) {
         self.stop();
+        if let Some(qa) = self.quick_ask_job.take() {
+            qa.stop();
+        }
+        self.quick_ask.clear();
         crate::spot_tool::clear_overlay();
+
+        let persist_dir = self.threads_persist_dir();
+        let next_key = project_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "untitled-{}",
+                    sparksmith_assist::model::new_harness_run_id()
+                )
+            });
+
+        let slot = threads::ActiveThreadSlot {
+            conversation: &mut self.conversation,
+            history: &mut self.history,
+            notes: &mut self.notes,
+            runs: &mut self.runs,
+            expanded: &mut self.expanded,
+            expanded_groups: &mut self.expanded_groups,
+        };
+        self.threads
+            .switch_project(next_key, slot, persist_dir.as_deref());
+
         let old = std::mem::take(self);
         *self = Self {
             open: old.open,
@@ -583,21 +752,41 @@ impl Assistant {
             model: old.model,
             model_limits: old.model_limits,
             library: old.library,
+            data_dir: old.data_dir,
             allowed_session: old.allowed_session,
             permissions: old.permissions,
             signed_in: old.signed_in,
             active_provider_label: old.active_provider_label,
             active_is_sparksmith: old.active_is_sparksmith,
             account_ai: old.account_ai,
+            chat_view: ChatView::Design,
+            threads: old.threads,
+            conversation: old.conversation,
+            history: old.history,
+            notes: old.notes,
+            runs: old.runs,
+            expanded: old.expanded,
+            expanded_groups: old.expanded_groups,
             ..Self::default()
         };
     }
 
-    /// Start a fresh conversation on the open project, preserving panel chrome,
-    /// provider/balance state, privacy policy, and Guided/Full auto preference.
+    /// Start a fresh conversation thread on the open project (preserving earlier
+    /// threads parked in the switcher, plus panel chrome, provider/balance
+    /// state, privacy policy, and Guided/Full auto preference).
     pub fn new_chat(&mut self) {
         self.stop();
         crate::spot_tool::clear_overlay();
+        let had_content = !self.history.is_empty() || !self.conversation.items.is_empty();
+        if had_content {
+            let _ = self.new_thread(None);
+            self.composer.clear();
+            self.files.clear();
+            self.snapshots.clear();
+            self.attached_docs.clear();
+            self.candidates.clear();
+            return;
+        }
         let old = std::mem::take(self);
         let mut next = Self {
             open: old.open,
@@ -606,12 +795,15 @@ impl Assistant {
             model: old.model,
             model_limits: old.model_limits,
             library: old.library,
+            data_dir: old.data_dir,
             allowed_session: old.allowed_session,
             permissions: old.permissions,
             signed_in: old.signed_in,
             active_provider_label: old.active_provider_label,
             active_is_sparksmith: old.active_is_sparksmith,
             account_ai: old.account_ai,
+            threads: old.threads,
+            chat_view: ChatView::Design,
             ..Self::default()
         };
         next.conversation.mode = old.conversation.mode;
@@ -655,8 +847,23 @@ impl Assistant {
         let mut actions = Vec::new();
         self.proposal_hovered = None;
         self.placement_option_hovered = None;
+        // `?` shortcut opens Quick Ask when the assistant column is shown and no text input has focus.
+        if !ui.ctx().text_edit_focused()
+            && ui.input_mut(|i| {
+                i.events
+                    .iter()
+                    .any(|ev| matches!(ev, egui::Event::Text(s) if s == "?"))
+            })
+        {
+            actions.push(Action::SetChatView(ChatView::QuickAsk));
+        }
         self.header(ui, &mut actions);
+        self.render_thread_and_mode_bar(ui, &mut actions);
         kit::rule(ui);
+        if self.chat_view == ChatView::QuickAsk {
+            self.render_quick_ask_body(ui, &mut actions);
+            return actions;
+        }
         self.refresh_mentions(ui.ctx(), now, cards.attached());
         let edit_rows = self.composer_rows(ui);
 
@@ -957,6 +1164,321 @@ impl Assistant {
             _ => {}
         }
         self.render_mission_stage_rail(ui);
+    }
+
+    /// Compact `[Design | Quick Ask]` mode pill + project thread switcher row
+    /// directly under the Assistant header. Switching threads parks the exact
+    /// untouched `history: Vec<Message>` (100% KV-cache preservation); Quick Ask
+    /// runs in an isolated read-only mode even while Design is busy.
+    fn render_thread_and_mode_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let t = Tokens::get();
+        ui.add_space(t.space_4);
+        ui.horizontal(|ui| {
+            ui.set_min_height(t.control_height);
+            ui.spacing_mut().item_spacing.x = t.space_4;
+
+            // Left: `[Design | Quick Ask]` compact pill toggle.
+            let design_active = self.chat_view == ChatView::Design;
+            let qa_active = self.chat_view == ChatView::QuickAsk;
+            let pill_frame = egui::Frame::NONE
+                .fill(t.pref_well)
+                .stroke(egui::Stroke::new(1.0, t.control_border))
+                .corner_radius(t.radius_sm)
+                .inner_margin(egui::Margin::symmetric(2, 2));
+            ui_kit::Container::show_backing(ui, pill_frame, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if mode_tab_chip(ui, "Design", design_active)
+                        .on_hover_text("Main board design chat (edits, placement, routing, workflows)")
+                        .clicked()
+                    {
+                        actions.push(Action::SetChatView(ChatView::Design));
+                    }
+                    let qa_label = if self.quick_ask.running {
+                        "Quick Ask…"
+                    } else {
+                        "Quick Ask"
+                    };
+                    if mode_tab_chip(ui, qa_label, qa_active)
+                        .on_hover_text(
+                            "Zero-pollution read-only Help & board Q&A (? shortcut) — never mutates the board or Design history",
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::SetChatView(ChatView::QuickAsk));
+                    }
+                });
+            });
+
+            // Right: thread switcher in Design mode, or read-only indicator + Clear in Quick Ask.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = t.space_4;
+                if self.chat_view == ChatView::QuickAsk {
+                    if !self.quick_ask.entries.is_empty()
+                        && ui_kit::button(ui, "Clear", Button::Small).clicked()
+                    {
+                        actions.push(Action::ClearQuickAsk);
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("Read-only")
+                                .size(t.font_small)
+                                .color(t.form_dim),
+                        )
+                        .selectable(false),
+                    );
+                } else {
+                    let count = self.threads.thread_count();
+                    let active_title = self.threads.active_thread_title().to_owned();
+                    let label = if count > 1 {
+                        format!("{active_title} ({count}) ▾")
+                    } else {
+                        format!("{active_title} ▾")
+                    };
+                    let switcher_resp = ui_kit::button(ui, &label, Button::Small)
+                        .on_hover_text("Switch, rename, delete, or create project chat threads");
+                    let summaries = self.threads.summaries(&self.history);
+                    let mut start_rename: Option<(String, String)> = None;
+                    let mut finish_rename: Option<(String, String)> = None;
+                    let mut cancel_rename = false;
+                    ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Popup)
+                        .menu(&switcher_resp)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            crate::kit::form(ui, |ui| {
+                                ui.set_min_width(220.0);
+                                if let Some((ref rename_id, ref mut draft)) = self.renaming_thread {
+                                    ui.horizontal(|ui| {
+                                        let edit = egui::TextEdit::singleline(draft)
+                                            .desired_width(140.0)
+                                            .char_limit(threads::MAX_THREAD_TITLE_CHARS);
+                                        let r = ui.add(edit);
+                                        if r.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        {
+                                            finish_rename = Some((rename_id.clone(), draft.clone()));
+                                        }
+                                        if ui_kit::button(ui, "Save", Button::Primary).clicked() {
+                                            finish_rename = Some((rename_id.clone(), draft.clone()));
+                                        }
+                                        if ui_kit::button(ui, "×", Button::Small).clicked() {
+                                            cancel_rename = true;
+                                        }
+                                    });
+                                    kit::rule(ui);
+                                }
+                                for row in &summaries {
+                                    ui.horizontal(|ui| {
+                                        let prefix = if row.is_active { "✓ " } else { "   " };
+                                        let row_label = format!("{prefix}{}", row.title);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(row_label)
+                                                        .size(t.font_small)
+                                                        .color(if row.is_active {
+                                                            t.text
+                                                        } else {
+                                                            t.form_ink
+                                                        }),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(Action::SelectThread(row.id.clone()));
+                                            ui.close();
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui_kit::button(ui, "×", Button::Small)
+                                                    .on_hover_text("Delete thread")
+                                                    .clicked()
+                                                {
+                                                    actions.push(Action::DeleteThread(row.id.clone()));
+                                                    ui.close();
+                                                }
+                                                if ui_kit::button(ui, "Rename", Button::Small)
+                                                    .clicked()
+                                                {
+                                                    start_rename =
+                                                        Some((row.id.clone(), row.title.clone()));
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                                kit::rule(ui);
+                                if menu_row(ui, "+ New thread").clicked() {
+                                    actions.push(Action::NewThread);
+                                    ui.close();
+                                }
+                            });
+                        });
+                    if let Some(pair) = start_rename {
+                        self.renaming_thread = Some(pair);
+                    }
+                    if let Some((id, title)) = finish_rename {
+                        actions.push(Action::RenameThread { id, title });
+                        self.renaming_thread = None;
+                    } else if cancel_rename {
+                        self.renaming_thread = None;
+                    }
+                }
+            });
+        });
+    }
+
+    /// Ephemeral `"Quick Ask / Help"` body (transcript + bottom-anchored
+    /// composer). Completely independent of Design chat state & busy lock.
+    fn render_quick_ask_body(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let t = Tokens::get();
+        let ctx = ui.ctx().clone();
+        let host = ui_kit::Container::new(&ctx, ui_kit::Surface::Panel);
+        let composer_panel = host
+            .edge("assistant-quick-ask-composer-panel", ui_kit::Edge::Bottom)
+            .resizable(false);
+        let composer_frame = egui::Frame::NONE.fill(t.panel).inner_margin(egui::Margin {
+            left: 0,
+            right: 0,
+            top: t.space_4 as i8,
+            bottom: t.space_2 as i8,
+        });
+        host.show_edge(ui, composer_panel, composer_frame, |ui| {
+            kit::rule(ui);
+            let id = Self::quick_ask_composer_id();
+            let focused = ui.memory(|m| m.has_focus(id));
+            let has_text = !self.quick_ask.composer.trim().is_empty();
+            let can_send = !self.quick_ask.running
+                && has_text
+                && !matches!(self.conversation.state, State::NotSetUp(_));
+            if focused
+                && ui.input_mut(|i| {
+                    !i.modifiers.any() && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                })
+                && can_send
+            {
+                actions.push(Action::SendQuickAsk);
+            }
+            let box_frame = egui::Frame::NONE
+                .fill(t.input_fill())
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if focused {
+                        t.form_primary
+                    } else {
+                        t.control_border
+                    },
+                ))
+                .corner_radius(t.radius_md)
+                .inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_4 as i8));
+            ui_kit::Container::show_backing(ui, box_frame, |ui| {
+                ui.set_width(ui.available_width().max(80.0));
+                let edit = egui::TextEdit::multiline(&mut self.quick_ask.composer)
+                    .id(id)
+                    .frame(egui::Frame::NONE)
+                    .hint_text("Ask a quick Sparksmith help, shortcut, DRC, or board question…")
+                    .desired_rows(2)
+                    .desired_width(ui.available_width())
+                    .char_limit(MAX_MESSAGE_BYTES);
+                let _ = ui.add(edit);
+                ui.add_space(t.space_4);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(t.control_height);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.quick_ask.running {
+                            if ui_kit::button(ui, "Stop", Button::Small).clicked() {
+                                actions.push(Action::StopQuickAsk);
+                            }
+                        } else if kit::primary(ui, "Ask", can_send).clicked() {
+                            actions.push(Action::SendQuickAsk);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let hint = if self.conversation.state.busy() {
+                                "Design build running in background · isolated Q&A"
+                            } else {
+                                "Ephemeral · never edits board or Design history"
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(hint)
+                                        .size(t.font_small)
+                                        .color(t.form_dim),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        });
+                    });
+                });
+            });
+        });
+
+        let transcript_h = ui.available_height().max(t.control_height * 2.0);
+        let scrollbar_gutter =
+            ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + t.space_8;
+        let content_w = (ui.available_width() - scrollbar_gutter).max(120.0);
+        egui::ScrollArea::vertical()
+            .id_salt("assistant-quick-ask-transcript")
+            .max_height(transcript_h)
+            .min_scrolled_height(transcript_h)
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(t.space_4 as i8, t.space_4 as i8))
+                    .show(ui, |ui| {
+                        let inner_w = (content_w - t.space_8).max(112.0);
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        if self.quick_ask.entries.is_empty() {
+                            chat_cards::card(ui, "Quick Ask / Help", "Read-only", |ui| {
+                                chat_cards::line(
+                                    ui,
+                                    "Ask about Sparksmith shortcuts, features, DRC/ERC findings, or your current board without polluting your Design thread or KV cache.",
+                                );
+                                chat_cards::note(
+                                    ui,
+                                    "Grounded automatically in offline help guides + a read-only board snapshot. Works even while a Design build is running.",
+                                );
+                            });
+                        } else {
+                            for entry in &self.quick_ask.entries {
+                                ui.add_space(t.space_6);
+                                you(ui, &entry.question, "Quick Ask · Read-only", &[], &[], actions);
+                                ui.add_space(t.space_4);
+                                if !entry.help_topics.is_empty() {
+                                    let titles: Vec<&str> = entry
+                                        .help_topics
+                                        .iter()
+                                        .map(|(_, title)| title.as_str())
+                                        .collect();
+                                    kit::note_line(ui, &format!("Help refs: {}", titles.join(" · ")));
+                                }
+                                if let Some(err) = &entry.error {
+                                    kit::refusal_wrapped(ui, err);
+                                } else if entry.answer.trim().is_empty() && entry.pending {
+                                    kit::note_line(ui, "Thinking…");
+                                } else {
+                                    markdown(ui, &entry.answer);
+                                }
+                                if !entry.pending && entry.error.is_none() {
+                                    ui.add_space(t.space_4);
+                                    if ui_kit::button(
+                                        ui,
+                                        "Continue in Design Chat →",
+                                        Button::Small,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(Action::ContinueQuickAskInDesign(entry.id));
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
     }
 
     /// Quiet privacy mode indicator in the header: links straight to `Settings › AI`
@@ -1839,7 +2361,8 @@ impl Assistant {
                                 sparksmith_assist::model::AgentRole::LayoutSandbox => {
                                     subagent_cards::SubagentRoleTag::LayoutSandbox
                                 }
-                                sparksmith_assist::model::AgentRole::Summarize => {
+                                sparksmith_assist::model::AgentRole::Summarize
+                                | sparksmith_assist::model::AgentRole::QuickAsk => {
                                     subagent_cards::SubagentRoleTag::Summarize
                                 }
                             },
@@ -2497,6 +3020,52 @@ pub const TRY_AGAIN_MESSAGE: &str =
 ///
 /// Uses a subtle filled track with a single outer stroke and a borderless
 /// filled active pill so there is never a cramped double-border effect, while
+/// Compact segmented chip for `[Design | Quick Ask]` in the assistant bar.
+fn mode_tab_chip(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
+    let t = Tokens::get();
+    let dark = sparksmith_ui::theme::is_dark();
+    let font = if active {
+        type_face::semibold(t.font_small)
+    } else {
+        egui::FontId::proportional(t.font_small)
+    };
+    let ink = if active { t.form_ink } else { t.form_dim };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), ink);
+    let size = vec2(
+        galley.size().x + t.space_8 * 1.5,
+        (t.control_height - 4.0).max(20.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if active {
+        let fill = if dark {
+            t.control_fill
+        } else {
+            egui::Color32::WHITE
+        };
+        ui.painter().rect_filled(rect, t.radius_sm, fill);
+    } else if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+    }
+    let ink = if active || resp.hovered() {
+        t.form_ink
+    } else {
+        t.form_dim
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
+    ui.painter().galley(
+        egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        ink,
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// keeping full WCAG-AA contrast and `Role::RadioButton` accessibility across
 /// both Dark and Light themes. Returns `true` when `guided` changed.
 pub(crate) fn mode_pill(

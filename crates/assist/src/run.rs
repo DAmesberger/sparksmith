@@ -361,7 +361,9 @@ fn dispatch_tool_call(
         Some(after),
     );
     if !ok {
-        return (label, reply(answer["error"].clone(), true, None));
+        let mut err = answer["error"].clone();
+        crate::chat::context::enrich_tool_error(verb, &arguments, &mut err);
+        return (label, reply(err, true, None));
     }
     let mut result = answer["result"].clone();
     let entry = arguments["name"].as_str().unwrap_or_default();

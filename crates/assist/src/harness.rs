@@ -123,7 +123,12 @@ pub(crate) trait CondenseHistory {
         context_tokens: u64,
         estimate: &dyn Fn(&[Message]) -> u64,
     ) -> Option<Condensed>;
-    fn clear_settled(self, history: &mut [Message], policy: &Policy) -> usize;
+    fn clear_settled_with_watermark(
+        self,
+        history: &mut [Message],
+        policy: &Policy,
+        watermark: &mut context::PrefixWatermark,
+    ) -> usize;
 }
 impl CondenseHistory for HistoryStrategy {
     fn condense(
@@ -137,9 +142,16 @@ impl CondenseHistory for HistoryStrategy {
             Self::StubsThenSummary => context::condense(history, policy, context_tokens, estimate),
         }
     }
-    fn clear_settled(self, history: &mut [Message], policy: &Policy) -> usize {
+    fn clear_settled_with_watermark(
+        self,
+        history: &mut [Message],
+        policy: &Policy,
+        watermark: &mut context::PrefixWatermark,
+    ) -> usize {
         match self {
-            Self::StubsThenSummary => context::clear_settled(history, policy),
+            Self::StubsThenSummary => {
+                context::clear_settled_with_watermark(history, policy, watermark)
+            }
         }
     }
 }

@@ -653,6 +653,256 @@ pub fn start_run(
     })
 }
 
+/// What an isolated ephemeral `"Quick Ask / Help"` turn sends back to the UI.
+pub enum FromQuickAsk {
+    TextDelta(String),
+    Done {
+        answer: String,
+        error: Option<String>,
+    },
+}
+
+/// Running ephemeral Quick Ask worker (completely independent of Design `Job`
+/// and `RunJob`; works even while a Design build turn is actively running).
+pub struct QuickAskJob {
+    pub rx: Receiver<FromQuickAsk>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl QuickAskJob {
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Inputs for starting a zero-pollution read-only Quick Ask turn.
+pub struct QuickAskStart {
+    pub profile: sparksmith_assist::model::ModelProfile,
+    pub ai_mode: Option<sparksmith_assist::model::AiPrivacyMode>,
+    pub hub_project: Option<String>,
+    pub engine_snapshot: sparksmith_core::Engine,
+    pub grant: Grant,
+    pub prompt: String,
+}
+
+/// Maximum tool rounds allowed inside one Quick Ask Q&A turn (80%+ answer on turn 1).
+const MAX_QUICK_ASK_TOOL_ROUNDS: u32 = 3;
+
+/// Run a zero-pollution read-only `"Quick Ask / Help"` turn on an isolated
+/// forked `Engine` snapshot (`AgentRole::QuickAsk`, `Isolation::ReadOnly`).
+/// Never touches the active Design thread's `history`, never opens a
+/// `project.turn_begin` undo step, and never mutates the live `Engine`.
+pub fn start_quick_ask(
+    start: QuickAskStart,
+    connect: Connect,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> Result<QuickAskJob, String> {
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    std::thread::Builder::new()
+        .name("assistant-quick-ask".into())
+        .spawn(sparksmith_core::library::standards::carried(move || {
+            let stop = Cancel::from(Arc::clone(&flag));
+            let (answer, error) = stop.scope(|| {
+                let mut backend = match connect() {
+                    Ok(b) => b,
+                    Err(why) => return (String::new(), Some(why)),
+                };
+                let mut session = sparksmith_automation::Session::new(start.engine_snapshot);
+                let ro_grant = sparksmith_assist::subagent::read_only_grant(&start.grant);
+                let ro_tools: Vec<sparksmith_assist::model::ToolSpec> =
+                    sparksmith_assist::verbs::tools()
+                        .into_iter()
+                        .filter(|t| {
+                            matches!(
+                                t.name.as_str(),
+                                sparksmith_assist::verbs::FIND
+                                    | sparksmith_assist::verbs::DESCRIBE
+                                    | sparksmith_assist::verbs::QUERY
+                            )
+                        })
+                        .collect();
+                let run_id = sparksmith_assist::model::new_harness_run_id();
+                let apply_sov = start.profile.provider
+                    == sparksmith_assist::model::Provider::OpenAiCompatible
+                    || start.ai_mode == Some(sparksmith_assist::model::AiPrivacyMode::EuSovereign);
+                let budget = if start.profile.thinking_budget.is_empty() && apply_sov {
+                    sparksmith_assist::model::ThinkingBudget::sovereign_default()
+                } else {
+                    start.profile.thinking_budget
+                };
+                let max_output = budget
+                    .effective_max_output(start.profile.output.per_request, apply_sov)
+                    .min(2_048);
+
+                let mut messages = vec![Message {
+                    role: sparksmith_assist::model::Role::User,
+                    content: vec![Part::text(start.prompt)],
+                }];
+                let mut final_text = String::new();
+
+                for round in 1..=MAX_QUICK_ASK_TOOL_ROUNDS {
+                    if flag.load(Ordering::Relaxed) {
+                        return (final_text, Some("Stopped.".into()));
+                    }
+                    backend.set_harness_headers(sparksmith_assist::model::HarnessHeaders {
+                        run_id: Some(run_id.clone()),
+                        parent_run_id: None,
+                        agent_role: Some(sparksmith_assist::model::AgentRole::QuickAsk),
+                        turn: Some(round),
+                        app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                        ..sparksmith_assist::model::HarnessHeaders::default()
+                    });
+                    let tools_slice = if round == MAX_QUICK_ASK_TOOL_ROUNDS {
+                        &[]
+                    } else {
+                        ro_tools.as_slice()
+                    };
+                    let request = sparksmith_assist::model::ModelRequest {
+                        system: super::threads::QUICK_ASK_SYSTEM_PROMPT,
+                        tools: tools_slice,
+                        messages: &messages,
+                        max_output_tokens: max_output,
+                        timeout: Some(Duration::from_secs(60)),
+                        reasoning: Some(sparksmith_assist::model::reasoning::Reasoning::Low),
+                        phase: Some(sparksmith_assist::model::DesignPhase::Qa.as_header()),
+                        ai_mode: start
+                            .ai_mode
+                            .map(sparksmith_assist::model::AiPrivacyMode::as_header),
+                        hub_project: start.hub_project.as_deref(),
+                    };
+                    let tx_delta = tx.clone();
+                    let wake_delta = Arc::clone(&wake);
+                    let reply = match backend.stream(
+                        &request,
+                        &mut |delta| {
+                            if let sparksmith_assist::model::Delta::Text(chunk) = delta {
+                                let _ = tx_delta.send(FromQuickAsk::TextDelta(chunk));
+                                wake_delta();
+                            }
+                        },
+                        &flag,
+                    ) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            if flag.load(Ordering::Relaxed) {
+                                return (final_text, Some("Stopped.".into()));
+                            }
+                            return (final_text, Some(err.to_string()));
+                        }
+                    };
+                    if reply.stop == sparksmith_assist::model::StopReason::Stopped
+                        || flag.load(Ordering::Relaxed)
+                    {
+                        return (final_text, Some("Stopped.".into()));
+                    }
+                    let text_parts: Vec<&str> = reply
+                        .content
+                        .iter()
+                        .filter_map(|p| match p {
+                            Part::Text { text, .. } if !text.trim().is_empty() => {
+                                Some(text.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !text_parts.is_empty() {
+                        final_text = text_parts.join("\n\n");
+                    }
+                    let calls: Vec<(String, String, Value, Option<String>)> = reply
+                        .content
+                        .iter()
+                        .filter_map(|p| match p {
+                            Part::ToolCall {
+                                id,
+                                name,
+                                input,
+                                malformed,
+                                ..
+                            } => Some((id.clone(), name.clone(), input.clone(), malformed.clone())),
+                            _ => None,
+                        })
+                        .collect();
+                    messages.push(Message {
+                        role: sparksmith_assist::model::Role::Assistant,
+                        content: reply.content,
+                    });
+                    if calls.is_empty() {
+                        break;
+                    }
+                    let mut results = Vec::with_capacity(calls.len());
+                    for (call_id, name, mut input, malformed) in calls {
+                        if let Some(why) = malformed {
+                            results.push(Part::ToolResult {
+                                call_id,
+                                text: format!("Invalid arguments: {why}"),
+                                error: true,
+                                images: Vec::new(),
+                            });
+                            continue;
+                        }
+                        if !matches!(
+                            name.as_str(),
+                            sparksmith_assist::verbs::FIND
+                                | sparksmith_assist::verbs::DESCRIBE
+                                | sparksmith_assist::verbs::QUERY
+                        ) {
+                            results.push(Part::ToolResult {
+                                call_id,
+                                text: format!(
+                                    "Refused: {name:?} is not allowed in Quick Ask read-only mode."
+                                ),
+                                error: true,
+                                images: Vec::new(),
+                            });
+                            continue;
+                        }
+                        if name == sparksmith_assist::verbs::DESCRIBE
+                            && let Some(obj) = input.as_object_mut()
+                            && obj.get("detail").and_then(Value::as_str) == Some("full")
+                        {
+                            obj.insert("detail".into(), Value::String("input".into()));
+                        }
+                        let envelope = sparksmith_assist::verbs::Agent {
+                            session: &mut session,
+                            grant: &ro_grant,
+                            turn: None,
+                            window: None,
+                            asker: &mut sparksmith_automation::front::NoOne,
+                        }
+                        .verb(&name, input);
+                        let ok = envelope["ok"] == true;
+                        let body = if ok {
+                            envelope["result"].clone()
+                        } else {
+                            envelope["error"].clone()
+                        };
+                        let text = sparksmith_assist::chat::context::shrink(
+                            &body,
+                            sparksmith_assist::subagent::SUBAGENT_REPLY_LIMIT_CHARS,
+                        );
+                        results.push(Part::ToolResult {
+                            call_id,
+                            text,
+                            error: !ok,
+                            images: Vec::new(),
+                        });
+                    }
+                    messages.push(Message {
+                        role: sparksmith_assist::model::Role::User,
+                        content: results,
+                    });
+                }
+                (final_text, None)
+            });
+            let _ = tx.send(FromQuickAsk::Done { answer, error });
+            wake();
+        }))
+        .map_err(|e| format!("could not start Quick Ask: {e}"))?;
+    Ok(QuickAskJob { rx, cancel })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

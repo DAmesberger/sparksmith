@@ -1276,3 +1276,131 @@ fn wave3_assistant_header_balance_six_stage_rail_and_privacy_badge() -> Fallible
     assert!(ax.app.assistant.conversation.items.is_empty());
     Ok(())
 }
+
+#[test]
+fn quick_ask_answers_grounded_with_zero_design_history_or_engine_pollution_even_while_busy()
+-> Fallible {
+    // Capture the prompt sent to Quick Ask so we prove offline help + project digest were injected.
+    struct CapturingQuickAsk {
+        replies: Arc<Mutex<VecDeque<ModelReply>>>,
+        captured_prompts: Arc<Mutex<Vec<String>>>,
+        captured_roles: Arc<Mutex<Vec<Option<sparksmith_assist::model::AgentRole>>>>,
+        current_role: Option<sparksmith_assist::model::AgentRole>,
+    }
+
+    impl ModelBackend for CapturingQuickAsk {
+        fn label(&self) -> String {
+            "capturing-quick-ask".into()
+        }
+        fn set_harness_headers(&mut self, headers: sparksmith_assist::model::HarnessHeaders) {
+            self.current_role = headers.agent_role;
+        }
+        fn send(&mut self, req: &ModelRequest<'_>) -> sparksmith_assist::Result<ModelReply> {
+            if let Ok(mut guard) = self.captured_roles.lock() {
+                guard.push(self.current_role);
+            }
+            if let Some(first_user) = req.messages.first()
+                && let Some(Part::Text { text, .. }) = first_user.content.first()
+                && let Ok(mut guard) = self.captured_prompts.lock()
+            {
+                guard.push(text.clone());
+            }
+            self.replies
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .ok_or_else(|| sparksmith_assist::Error::Protocol("script ended".into()))
+        }
+        fn count_prompt_tokens(
+            &mut self,
+            _: &ModelRequest<'_>,
+        ) -> sparksmith_assist::Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    let replies = Arc::new(Mutex::new(VecDeque::from([
+        text("Design turn 1 completed."),
+        text("Use `layout.autoroute` after setting the fab profile."),
+    ])));
+    let captured_prompts = Arc::new(Mutex::new(Vec::new()));
+    let captured_roles = Arc::new(Mutex::new(Vec::new()));
+
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    ax.window = LARGE;
+    let r_c = Arc::clone(&replies);
+    let p_c = Arc::clone(&captured_prompts);
+    let role_c = Arc::clone(&captured_roles);
+    ax.app.assistant.model = Some(ChatModel {
+        profile: ModelProfile::openai_compatible("scripted", 32_768),
+        connect: Arc::new(move || {
+            Ok(Box::new(CapturingQuickAsk {
+                replies: Arc::clone(&r_c),
+                captured_prompts: Arc::clone(&p_c),
+                captured_roles: Arc::clone(&role_c),
+                current_role: None,
+            }) as Box<dyn ModelBackend>)
+        }),
+    });
+    ax.settle();
+
+    // 1. Complete one Design turn so Main Design has a real history.
+    send(&mut ax, "Inspect the demo board.")?;
+    ax.until("design turn finishes", idle)?;
+    assert!(!ax.app.assistant.history.is_empty());
+    let design_history_before = ax.app.assistant.history.clone();
+    let rev_before = ax.app.engine.revision();
+
+    // 2. Even while Design is simulated as Running, Quick Ask must execute cleanly
+    //    with zero mutation to Design history or engine.revision().
+    ax.app.assistant.conversation.state = State::Running;
+    ax.app.assistant.chat_view = crate::assistant::ChatView::QuickAsk;
+    ax.app.assistant.quick_ask.composer = "How does autoroute clearance work?".into();
+    ax.app.assistant_send_quick_ask(&ax.ctx);
+    ax.until("quick ask finishes", |a| {
+        !a.app.assistant.quick_ask.running && a.app.assistant.quick_ask_job.is_none()
+    })?;
+
+    assert_eq!(ax.app.assistant.quick_ask.entries.len(), 1);
+    let entry = &ax.app.assistant.quick_ask.entries[0];
+    assert_eq!(entry.error, None);
+    assert!(
+        entry.answer.contains("layout.autoroute"),
+        "unexpected Quick Ask answer: {:?}",
+        entry
+    );
+    assert!(
+        !entry.help_topics.is_empty(),
+        "Quick Ask must pre-inject offline help hits"
+    );
+
+    // Zero pollution invariants!
+    assert_eq!(
+        ax.app.assistant.history, design_history_before,
+        "Quick Ask MUST NEVER mutate active Design thread history"
+    );
+    assert_eq!(
+        ax.app.engine.revision(),
+        rev_before,
+        "Quick Ask MUST NEVER mutate engine revision"
+    );
+    let roles = captured_roles.lock().map_err(|_| "lock poisoned")?;
+    assert_eq!(
+        roles.last().copied().flatten(),
+        Some(sparksmith_assist::model::AgentRole::QuickAsk)
+    );
+    let prompts = captured_prompts.lock().map_err(|_| "lock poisoned")?;
+    let last_prompt = prompts.last().map(String::as_str).unwrap_or_default();
+    assert!(last_prompt.contains("<offline_help_hits>"));
+    assert!(last_prompt.contains("<project_digest read_only=\"true\">"));
+
+    // 3. Multi-thread switching preserves exact history across threads and project switches.
+    ax.app.assistant.conversation.state = State::Idle;
+    let main_id = ax.app.assistant.threads.active_thread_id().to_owned();
+    let t2 = ax.app.assistant.new_thread(Some("Power Supply"));
+    assert!(ax.app.assistant.history.is_empty());
+    assert!(ax.app.assistant.switch_thread(&main_id));
+    assert_eq!(ax.app.assistant.history, design_history_before);
+    assert!(ax.app.assistant.delete_thread(&t2));
+    Ok(())
+}
