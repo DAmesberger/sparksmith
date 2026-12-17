@@ -1,7 +1,10 @@
-//! `cargo xtask package [--out DIR] [--release]`: the download for the system
-//! it runs on, named `sparksmith-<version>-<system>`. `--release` (the release
-//! workflow) makes the programs check for updates (`SPARKSMITH_RELEASE`); a
-//! package made without it never checks.
+//! `cargo xtask package [--out DIR] [--release] [--target TRIPLE]`: the download
+//! for the host system or an explicit `--target` (for example
+//! `x86_64-pc-windows-msvc` cross-compiled on Linux via `cargo-xwin`, or
+//! `x86_64-unknown-linux-gnu.2.35` via `cargo-zigbuild`), named
+//! `sparksmith-<version>-<system>`. `--release` (the release workflow) makes
+//! the programs check for updates (`SPARKSMITH_RELEASE`); a package made
+//! without it never checks.
 //!
 //! One archive with the app, the command line, the shipped library and every
 //! notice: a tar.xz with a menu entry and a file type on Linux, a zip on
@@ -43,26 +46,149 @@ const OWN_NOTICES: [&str; 7] = [
 /// The file of the crates' licences and notices.
 const THIRD_PARTY: &str = "THIRD-PARTY-NOTICES.txt";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetOs {
+    Linux,
+    Windows,
+    Macos,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildDriver {
+    Cargo,
+    CargoXwin,
+    CargoZigbuild,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TargetSpec {
+    /// Target passed to the build driver (may include a zigbuild glibc suffix).
+    build_triple: String,
+    /// Canonical rustc / `cargo metadata` target triple (no glibc suffix).
+    rustc_triple: String,
+    os: TargetOs,
+    platform: &'static str,
+    driver: BuildDriver,
+    max_glibc: Option<(u32, u32)>,
+}
+
+impl TargetSpec {
+    fn resolve(requested: Option<&str>, host_triple: &str, host_os: &str) -> Result<Self> {
+        let raw = requested.unwrap_or(host_triple);
+        if raw == "x86_64-pc-windows-msvc" {
+            let driver = if host_os == "windows" {
+                BuildDriver::Cargo
+            } else {
+                BuildDriver::CargoXwin
+            };
+            return Ok(Self {
+                build_triple: raw.to_owned(),
+                rustc_triple: raw.to_owned(),
+                os: TargetOs::Windows,
+                platform: "windows-x86_64",
+                driver,
+                max_glibc: None,
+            });
+        }
+        if raw == "x86_64-unknown-linux-gnu" {
+            if host_os != "linux" {
+                return Err("Linux packages require a Linux host".into());
+            }
+            return Ok(Self {
+                build_triple: raw.to_owned(),
+                rustc_triple: raw.to_owned(),
+                os: TargetOs::Linux,
+                platform: "linux-x86_64",
+                driver: BuildDriver::Cargo,
+                max_glibc: None,
+            });
+        }
+        if let Some(glibc_suffix) = raw.strip_prefix("x86_64-unknown-linux-gnu.") {
+            if host_os != "linux" {
+                return Err("Linux packages require a Linux host".into());
+            }
+            let max_glibc = parse_glibc_suffix(glibc_suffix).ok_or_else(|| {
+                format!("invalid glibc version suffix in target `{raw}`; expected e.g. x86_64-unknown-linux-gnu.2.35")
+            })?;
+            return Ok(Self {
+                build_triple: raw.to_owned(),
+                rustc_triple: "x86_64-unknown-linux-gnu".to_owned(),
+                os: TargetOs::Linux,
+                platform: "linux-x86_64",
+                driver: BuildDriver::CargoZigbuild,
+                max_glibc: Some(max_glibc),
+            });
+        }
+        if raw == "aarch64-apple-darwin" {
+            if host_os != "macos" {
+                return Err("macOS packages require a macOS host".into());
+            }
+            return Ok(Self {
+                build_triple: raw.to_owned(),
+                rustc_triple: raw.to_owned(),
+                os: TargetOs::Macos,
+                platform: "macos-arm64",
+                driver: BuildDriver::Cargo,
+                max_glibc: None,
+            });
+        }
+        Err(format!(
+            "unsupported package target `{raw}`; supported: \
+             x86_64-unknown-linux-gnu, x86_64-unknown-linux-gnu.2.35, \
+             x86_64-pc-windows-msvc, aarch64-apple-darwin"
+        )
+        .into())
+    }
+
+    fn exe(&self, name: &str) -> String {
+        match self.os {
+            TargetOs::Windows => format!("{name}.exe"),
+            TargetOs::Linux | TargetOs::Macos => name.to_owned(),
+        }
+    }
+}
+
+fn parse_glibc_suffix(suffix: &str) -> Option<(u32, u32)> {
+    let mut parts = suffix.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor))
+}
+
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    let usage = "usage: cargo xtask package [--out DIR] [--release]";
+    let usage = "usage: cargo xtask package [--out DIR] [--release] [--target TRIPLE]";
     let mut out = None;
     let mut release = false;
+    let mut requested_target = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--out" => out = Some(PathBuf::from(rest.next().ok_or(usage)?)),
             "--release" => release = true,
+            "--target" => requested_target = Some(rest.next().ok_or(usage)?.clone()),
             _ => return Err(usage.into()),
         }
     }
+    let host_triple = host()?;
+    let target = TargetSpec::resolve(
+        requested_target.as_deref(),
+        &host_triple,
+        std::env::consts::OS,
+    )?;
     licences::check()?;
     brand_crates::check()?;
     // Read before the long build: a release that asks for Developer ID and
     // lacks it stops here.
     #[cfg(target_os = "macos")]
-    let signing = signing::Signing::from(|name| std::env::var(name).ok())?;
+    let signing = if target.os == TargetOs::Macos {
+        signing::Signing::from(|name| std::env::var(name).ok())?
+    } else {
+        signing::Signing::from(|_| None)?
+    };
     let root = root()?;
-    let target = host()?;
     let commit = commit(&root)?;
     let built = build(&root, &target, &commit, release)?;
     let out = match out {
@@ -74,7 +200,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let package = Package {
         root: &root,
         built: &built,
-        notices: notices::text(&target)?,
+        target: &target,
+        notices: notices::text(&target.rustc_triple)?,
         version: format!("{VERSION} ({commit})"),
         commit: &commit,
         #[cfg(target_os = "macos")]
@@ -83,8 +210,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     // A fixed name for each version and system: the updater looks for it
     // (`sparksmith_update::install::asset_name`). The commit is in the README
     // and in the programs' version.
-    let name = format!("{}-{VERSION}-{}", product::SHORT_NAME, platform()?);
-    let archives = package.make(&work.path().join(&name), &out, &name)?;
+    let name = format!("{}-{VERSION}-{}", product::SHORT_NAME, target.platform);
+    let archives = package.make_for_target(&work.path().join(&name), &out, &name)?;
     for archive in &archives {
         println!(
             "{}: {} bytes",
@@ -93,24 +220,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         );
     }
     for (_, binary) in PROGRAMS {
-        let file = built.join(exe(binary));
+        let file = built.join(target.exe(binary));
         println!("{binary}: {} bytes", fs::metadata(&file)?.len());
     }
     Ok(())
-}
-
-/// The system a package is for, as its file name says it.
-fn platform() -> Result<&'static str> {
-    Ok(match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => "linux-x86_64",
-        ("windows", "x86_64") => "windows-x86_64",
-        ("macos", "aarch64") => "macos-arm64",
-        (os, arch) => return Err(format!("no package for {os} on {arch}").into()),
-    })
-}
-
-fn exe(name: &str) -> String {
-    format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
 fn output(command: &mut Command) -> Result<String> {
@@ -132,7 +245,15 @@ fn host() -> Result<String> {
 }
 
 /// The commit packaged, with `-dirty` when the tree differs from it.
+/// Honours a pre-set `SPARKSMITH_COMMIT` (for example on remote build-runner
+/// snapshots that omit `.git`).
 fn commit(root: &Path) -> Result<String> {
+    if let Ok(explicit) = std::env::var("SPARKSMITH_COMMIT") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
     let git = |args: &[&str]| output(Command::new("git").args(args).current_dir(root));
     let commit = git(&["rev-parse", "--short=10", "HEAD"])?;
     let changed = !git(&["status", "--porcelain"])?.is_empty();
@@ -144,7 +265,7 @@ fn commit(root: &Path) -> Result<String> {
 }
 
 /// Build the programs for `target`; the folder they are in.
-fn build(root: &Path, target: &str, commit: &str, release: bool) -> Result<PathBuf> {
+fn build(root: &Path, target: &TargetSpec, commit: &str, release: bool) -> Result<PathBuf> {
     // No path of the machine that built it: panic messages would name them.
     let mut flags = vec![remap(root, ".")];
     for (variable, folder) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
@@ -156,23 +277,47 @@ fn build(root: &Path, target: &str, commit: &str, release: bool) -> Result<PathB
             flags.push(remap(&home, folder));
         }
     }
-    if cfg!(windows) {
-        // No Visual C++ runtime to install first.
-        flags.push("-Ctarget-feature=+crt-static".to_owned());
-    }
-    if cfg!(target_os = "linux") {
-        // The loader of every distribution; a Nix compiler names its own.
-        flags.push("-Clink-arg=-Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2".to_owned());
+    match target.os {
+        TargetOs::Windows => {
+            // No Visual C++ runtime to install first.
+            flags.push("-Ctarget-feature=+crt-static".to_owned());
+        }
+        TargetOs::Linux => {
+            // The loader of every distribution; a Nix compiler names its own.
+            flags.push("-Clink-arg=-Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2".to_owned());
+        }
+        TargetOs::Macos => {}
     }
     let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    match target.driver {
+        BuildDriver::Cargo => {
+            command.arg("build");
+        }
+        BuildDriver::CargoXwin => {
+            command.args(["xwin", "build"]);
+            command.env_remove("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER");
+            if std::env::var_os("XWIN_ACCEPT_LICENSE").is_none() {
+                command.env("XWIN_ACCEPT_LICENSE", "yes");
+            }
+        }
+        BuildDriver::CargoZigbuild => {
+            command.arg("zigbuild");
+            // `cargo-zigbuild` only installs its glibc-versioned `zig cc`
+            // wrapper when the target's linker env var is unset; clear any
+            // host linker override (such as build-runner's default linker).
+            command.env_remove("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER");
+            command.env_remove("CC_x86_64_unknown_linux_gnu");
+            command.env_remove("CXX_x86_64_unknown_linux_gnu");
+            command.env_remove("AR_x86_64_unknown_linux_gnu");
+        }
+    }
     command
         .args([
-            "build",
             "--locked",
             "--profile",
             PROFILE,
             "--target",
-            target,
+            &target.build_triple,
         ])
         .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"))
         .env("NIX_DONT_SET_RPATH", "1")
@@ -187,9 +332,11 @@ fn build(root: &Path, target: &str, commit: &str, release: bool) -> Result<PathB
     if !command.status()?.success() {
         return Err("the programs do not build".into());
     }
-    let built = cargo_metadata_target()?.join(target).join(PROFILE);
+    let built = cargo_metadata_target()?
+        .join(&target.rustc_triple)
+        .join(PROFILE);
     for (_, binary) in PROGRAMS {
-        let program = fs::read(built.join(exe(binary)))?;
+        let program = fs::read(built.join(target.exe(binary)))?;
         let place = root.to_string_lossy();
         if program.windows(place.len()).any(|w| w == place.as_bytes()) {
             return Err(format!("{binary} names the folder it was built in, {place}").into());
@@ -221,6 +368,7 @@ fn remap(from: &Path, to: &str) -> String {
 struct Package<'a> {
     root: &'a Path,
     built: &'a Path,
+    target: &'a TargetSpec,
     notices: String,
     version: String,
     commit: &'a str,
@@ -230,8 +378,25 @@ struct Package<'a> {
 }
 
 impl Package<'_> {
-    #[cfg(target_os = "linux")]
-    fn make(&self, dir: &Path, out: &Path, name: &str) -> Result<Vec<PathBuf>> {
+    fn make_for_target(&self, dir: &Path, out: &Path, name: &str) -> Result<Vec<PathBuf>> {
+        match self.target.os {
+            TargetOs::Linux => self.make_linux(dir, out, name),
+            TargetOs::Windows => self.make_windows(dir, out, name),
+            TargetOs::Macos => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.make(dir, out, name)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (dir, out, name);
+                    Err("macOS packages require a macOS host".into())
+                }
+            }
+        }
+    }
+
+    fn make_linux(&self, dir: &Path, out: &Path, name: &str) -> Result<Vec<PathBuf>> {
         let from = self.root.join("packaging/linux");
         let id = product::BUNDLE_ID;
         self.programs(&dir.join("bin"))?;
@@ -257,6 +422,15 @@ impl Package<'_> {
             .filter_map(|(_, binary)| glibc(&fs::read(dir.join("bin").join(binary)).ok()?))
             .max()
             .ok_or("the programs name no glibc version")?;
+        if let Some(max) = self.target.max_glibc
+            && glibc > max
+        {
+            return Err(format!(
+                "the programs require glibc {}.{}, exceeding the target cap {}.{}",
+                glibc.0, glibc.1, max.0, max.1
+            )
+            .into());
+        }
         fs::write(
             dir.join("README.txt"),
             self.readme(
@@ -300,8 +474,7 @@ impl Package<'_> {
         Ok(vec![archive])
     }
 
-    #[cfg(windows)]
-    fn make(&self, dir: &Path, out: &Path, name: &str) -> Result<Vec<PathBuf>> {
+    fn make_windows(&self, dir: &Path, out: &Path, name: &str) -> Result<Vec<PathBuf>> {
         self.programs(dir)?;
         self.library(&dir.join("library"))?;
         self.licences(&dir.join("licences"))?;
@@ -331,24 +504,41 @@ impl Package<'_> {
 
     fn programs(&self, dir: &Path) -> Result<()> {
         for (_, binary) in PROGRAMS {
-            copy(&self.built.join(exe(binary)), &dir.join(exe(binary)))?;
+            let file = self.target.exe(binary);
+            copy(&self.built.join(&file), &dir.join(&file))?;
         }
         Ok(())
     }
 
     /// The shipped library as it is committed, without what else lies there.
+    /// When `.git` is absent (for example on a remote build-runner snapshot),
+    /// walks `library/` directly in sorted order.
     fn library(&self, dir: &Path) -> Result<()> {
-        let files = output(
-            Command::new("git")
-                .args(["-c", "core.quotepath=off", "ls-files", "library"])
-                .current_dir(self.root),
-        )?;
-        if files.is_empty() {
-            return Err("git lists no library files".into());
+        if self.root.join(".git").exists() {
+            let files = output(
+                Command::new("git")
+                    .args(["-c", "core.quotepath=off", "ls-files", "library"])
+                    .current_dir(self.root),
+            )?;
+            if files.is_empty() {
+                return Err("git lists no library files".into());
+            }
+            for file in files.lines() {
+                let inside = Path::new(file).strip_prefix("library")?;
+                copy(&self.root.join(file), &dir.join(inside))?;
+            }
+            return Ok(());
         }
-        for file in files.lines() {
-            let inside = Path::new(file).strip_prefix("library")?;
-            copy(&self.root.join(file), &dir.join(inside))?;
+        let lib_root = self.root.join("library");
+        let mut files = Vec::new();
+        collect_files(&lib_root, &mut files)?;
+        if files.is_empty() {
+            return Err("library folder contains no files".into());
+        }
+        files.sort();
+        for file in files {
+            let inside = file.strip_prefix(&lib_root)?;
+            copy(&file, &dir.join(inside))?;
         }
         Ok(())
     }
@@ -411,8 +601,26 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Collect regular files under `folder`, skipping hidden entries.
+fn collect_files(folder: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            collect_files(&path, out)?;
+        } else if kind.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 /// The newest glibc a program asks for: the highest `GLIBC_2.x` it names.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn glibc(program: &[u8]) -> Option<(u32, u32)> {
     const NAME: &[u8] = b"GLIBC_";
     program
@@ -450,15 +658,13 @@ fn versioned(plist: &str, version: &str, build: &str) -> Result<String> {
     Ok(out)
 }
 
-/// `dir` and what is in it as one zip.
-#[cfg(windows)]
+/// `dir` and what is in it as one deterministic zip (sorted entry order,
+/// forward slashes, fixed timestamp and permissions).
 fn zip(dir: &Path, archive: &Path) -> Result<PathBuf> {
     use std::io::Write;
     let mut zip = zip::ZipWriter::new(fs::File::create(archive)?);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .last_modified_time(zip::DateTime::default());
     let parent = dir.parent().ok_or("no folder to pack")?;
+    let mut files = Vec::new();
     let mut folders = vec![dir.to_path_buf()];
     while let Some(folder) = folders.pop() {
         for entry in fs::read_dir(&folder)? {
@@ -471,9 +677,18 @@ fn zip(dir: &Path, archive: &Path) -> Result<PathBuf> {
                 .strip_prefix(parent)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            zip.start_file(name, options)?;
-            zip.write_all(&fs::read(&path)?)?;
+            files.push((name, path));
         }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in files {
+        let mode = if name.ends_with(".exe") { 0o755 } else { 0o644 };
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default())
+            .unix_permissions(mode);
+        zip.start_file(name, options)?;
+        zip.write_all(&fs::read(&path)?)?;
     }
     zip.finish()?;
     Ok(archive.to_path_buf())
@@ -482,6 +697,93 @@ fn zip(dir: &Path, archive: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_spec_resolves_host_and_cross_targets() -> Result<()> {
+        let win_cross = TargetSpec::resolve(
+            Some("x86_64-pc-windows-msvc"),
+            "x86_64-unknown-linux-gnu",
+            "linux",
+        )?;
+        assert_eq!(win_cross.os, TargetOs::Windows);
+        assert_eq!(win_cross.platform, "windows-x86_64");
+        assert_eq!(win_cross.driver, BuildDriver::CargoXwin);
+        assert_eq!(win_cross.rustc_triple, "x86_64-pc-windows-msvc");
+        assert_eq!(win_cross.exe("sparksmith"), "sparksmith.exe");
+
+        let win_native = TargetSpec::resolve(None, "x86_64-pc-windows-msvc", "windows")?;
+        assert_eq!(win_native.driver, BuildDriver::Cargo);
+
+        let linux_zig = TargetSpec::resolve(
+            Some("x86_64-unknown-linux-gnu.2.35"),
+            "x86_64-unknown-linux-gnu",
+            "linux",
+        )?;
+        assert_eq!(linux_zig.os, TargetOs::Linux);
+        assert_eq!(linux_zig.platform, "linux-x86_64");
+        assert_eq!(linux_zig.driver, BuildDriver::CargoZigbuild);
+        assert_eq!(linux_zig.build_triple, "x86_64-unknown-linux-gnu.2.35");
+        assert_eq!(linux_zig.rustc_triple, "x86_64-unknown-linux-gnu");
+        assert_eq!(linux_zig.max_glibc, Some((2, 35)));
+        assert_eq!(linux_zig.exe("sparksmith"), "sparksmith");
+
+        let linux_native = TargetSpec::resolve(None, "x86_64-unknown-linux-gnu", "linux")?;
+        assert_eq!(linux_native.driver, BuildDriver::Cargo);
+        assert_eq!(linux_native.max_glibc, None);
+
+        assert!(
+            TargetSpec::resolve(
+                Some("aarch64-apple-darwin"),
+                "x86_64-unknown-linux-gnu",
+                "linux"
+            )
+            .is_err()
+        );
+        assert!(
+            TargetSpec::resolve(
+                Some("x86_64-unknown-linux-gnu.bad"),
+                "x86_64-unknown-linux-gnu",
+                "linux"
+            )
+            .is_err()
+        );
+        assert!(
+            TargetSpec::resolve(
+                Some("riscv64gc-unknown-linux-gnu"),
+                "x86_64-unknown-linux-gnu",
+                "linux"
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zip_packs_deterministically_with_sorted_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pkg = dir.path().join("sparksmith-test-windows-x86_64");
+        fs::create_dir_all(pkg.join("licences"))?;
+        fs::write(pkg.join("README.txt"), b"hello\r\n")?;
+        fs::write(pkg.join("sparksmith.exe"), b"MZ")?;
+        fs::write(pkg.join("licences/LICENSE"), b"AGPL")?;
+        let a = zip(&pkg, &dir.path().join("a.zip"))?;
+        let b = zip(&pkg, &dir.path().join("b.zip"))?;
+        assert_eq!(fs::read(&a)?, fs::read(&b)?);
+        let mut reader = zip::ZipArchive::new(fs::File::open(&a)?)?;
+        let mut names = Vec::new();
+        for i in 0..reader.len() {
+            names.push(reader.by_index(i)?.name()?.into_owned());
+        }
+        assert_eq!(
+            names,
+            [
+                "sparksmith-test-windows-x86_64/README.txt",
+                "sparksmith-test-windows-x86_64/licences/LICENSE",
+                "sparksmith-test-windows-x86_64/sparksmith.exe",
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn the_newest_glibc_is_read() {

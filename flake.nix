@@ -35,6 +35,9 @@
       # `cfg(windows)` code.
       windowsTarget = "x86_64-pc-windows-gnu";
 
+      # Native Windows MSVC target cross-compiled and linked on Linux via `cargo-xwin`.
+      windowsMsvcTarget = "x86_64-pc-windows-msvc";
+
       # The Apple target `cargo check` uses on Linux for the macOS-only code.
       macosTarget = "aarch64-apple-darwin";
 
@@ -135,6 +138,78 @@
             # cargo stand-in in ~/.local/share/build-slot/bin; it then comes before the toolchain.
             if [ -d "$HOME/.local/share/build-slot/bin" ]; then export PATH="$HOME/.local/share/build-slot/bin:$PATH"; fi
             echo "sparksmith: $(rustc --version) for ${windowsTarget}; run cargo xtask windows-check"
+          '';
+        };
+        # Cross-compile and link native Windows MSVC packages (`x86_64-pc-windows-msvc`)
+        # on Linux via `cargo-xwin` + `clang-cl` + `lld-link` (`-Ctarget-feature=+crt-static`).
+        windows-msvc = pkgs.mkShell {
+          name = "sparksmith-windows-msvc";
+          packages = [
+            ((pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
+              targets = [ windowsMsvcTarget ];
+            })
+            pkgs.cargo-xwin
+            pkgs.llvmPackages.clang-unwrapped
+            pkgs.lld
+            pkgs.llvmPackages.llvm
+            pkgs.git
+            pkgs.sccache
+          ];
+          shellHook = ''
+            export XWIN_CACHE_DIR="''${XWIN_CACHE_DIR:-''${CARGO_TARGET_DIR:-$HOME/.cache}/xwin-cache}"
+            export XWIN_ACCEPT_LICENSE="''${XWIN_ACCEPT_LICENSE:-yes}"
+            export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-target/nix-windows-msvc}"
+            export RUSTC_WRAPPER="''${RUSTC_WRAPPER-sccache}"
+            export SCCACHE_SERVER_PORT="''${SCCACHE_SERVER_PORT:-4256}"
+            export SCCACHE_DIR="''${SCCACHE_DIR:-$HOME/.cache/sparksmith-sccache}"
+            export SCCACHE_CACHE_SIZE="''${SCCACHE_CACHE_SIZE:-60G}"
+            if [ -z "''${SCCACHE_BASEDIRS:-}" ]; then
+              dirs=$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | tr '\n' ':')
+              case "$CARGO_TARGET_DIR" in /*) dirs="$dirs$CARGO_TARGET_DIR:" ;; esac
+              export SCCACHE_BASEDIRS="''${dirs%:}"
+            fi
+            # A machine can force every build through its shared build slots by putting a
+            # cargo stand-in in ~/.local/share/build-slot/bin; it then comes before the toolchain.
+            if [ -d "$HOME/.local/share/build-slot/bin" ]; then export PATH="$HOME/.local/share/build-slot/bin:$PATH"; fi
+            echo "sparksmith: $(rustc --version) for ${windowsMsvcTarget} (cargo-xwin)"
+          '';
+        };
+        # Portable Linux x86_64 release builds targeting glibc 2.35 (`x86_64-unknown-linux-gnu.2.35`)
+        # via `cargo-zigbuild` + `zig`.
+        linux-release = pkgs.mkShell {
+          name = "sparksmith-linux-release";
+          packages = [
+            (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
+            pkgs.cargo-zigbuild
+            pkgs.zig
+            pkgs.git
+            pkgs.sccache
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.pkg-config
+            pkgs.gnutar
+            pkgs.xz
+          ];
+          shellHook = ''
+            _zig_base="''${CARGO_TARGET_DIR:-$HOME/.cache}"
+            export ZIG_GLOBAL_CACHE_DIR="''${ZIG_GLOBAL_CACHE_DIR:-$_zig_base/zig-global-cache}"
+            export ZIG_LOCAL_CACHE_DIR="''${ZIG_LOCAL_CACHE_DIR:-$_zig_base/zig-local-cache}"
+            export CARGO_ZIGBUILD_CACHE_DIR="''${CARGO_ZIGBUILD_CACHE_DIR:-$_zig_base/cargo-zigbuild-cache}"
+            unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER
+            export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-target/nix-linux-release}"
+            export RUSTC_WRAPPER="''${RUSTC_WRAPPER-sccache}"
+            export SCCACHE_SERVER_PORT="''${SCCACHE_SERVER_PORT:-4256}"
+            export SCCACHE_DIR="''${SCCACHE_DIR:-$HOME/.cache/sparksmith-sccache}"
+            export SCCACHE_CACHE_SIZE="''${SCCACHE_CACHE_SIZE:-60G}"
+            if [ -z "''${SCCACHE_BASEDIRS:-}" ]; then
+              dirs=$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | tr '\n' ':')
+              case "$CARGO_TARGET_DIR" in /*) dirs="$dirs$CARGO_TARGET_DIR:" ;; esac
+              export SCCACHE_BASEDIRS="''${dirs%:}"
+            fi
+            # A machine can force every build through its shared build slots by putting a
+            # cargo stand-in in ~/.local/share/build-slot/bin; it then comes before the toolchain.
+            if [ -d "$HOME/.local/share/build-slot/bin" ]; then export PATH="$HOME/.local/share/build-slot/bin:$PATH"; fi
+            echo "sparksmith: $(rustc --version) for linux-release (cargo-zigbuild + zig $(zig version))"
           '';
         };
         # A type check of the macOS code (`cfg(target_os = "macos")`) on Linux: the same
