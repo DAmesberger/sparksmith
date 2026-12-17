@@ -456,7 +456,7 @@ fn merged_field_id(
     Some(DefinitionId(id))
 }
 
-/// Separate completeness badges. There is no single "complete" flag.
+/// Separate completeness and smart-part capability badges. There is no single "complete" flag.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct Badges {
     /// A listed symbol revision resolves.
@@ -468,6 +468,33 @@ pub struct Badges {
     /// A manufacturer part number: the entry is a Part, or a component that
     /// a published Part implements.
     pub mpn: bool,
+    /// The component defines electrical or mechanical terminals (pinout metadata).
+    #[serde(default)]
+    pub pinout: bool,
+    /// The entry links datasheet reference layout blocks / blueprints.
+    #[serde(default)]
+    pub blueprint: bool,
+    /// The component attaches sandboxed pin rules.
+    #[serde(default)]
+    pub pin_rules: bool,
+    /// A linked package declares first-class mating ports.
+    #[serde(default)]
+    pub mating_ports: bool,
+    /// The component attaches a SPICE simulation model.
+    #[serde(default)]
+    pub spice: bool,
+    /// The component attaches a digital or HDL simulation model (`digital`, `verilog_ams`, `verilog`, `vhdl`).
+    #[serde(default)]
+    pub digital_sim: bool,
+    /// The component attaches an IBIS simulation model.
+    #[serde(default)]
+    pub ibis: bool,
+    /// The component attaches a Touchstone S-parameter simulation model.
+    #[serde(default)]
+    pub touchstone: bool,
+    /// The component defines thermal ratings.
+    #[serde(default)]
+    pub thermal: bool,
 }
 
 impl Badges {
@@ -477,8 +504,36 @@ impl Badges {
             Badge::Footprint => self.footprint,
             Badge::Model => self.model,
             Badge::Mpn => self.mpn,
+            Badge::Pinout => self.pinout,
+            Badge::Blueprint => self.blueprint,
+            Badge::PinRules => self.pin_rules,
+            Badge::MatingPorts => self.mating_ports,
+            Badge::Spice => self.spice,
+            Badge::DigitalSim => self.digital_sim,
+            Badge::Ibis => self.ibis,
+            Badge::Touchstone => self.touchstone,
+            Badge::Thermal => self.thermal,
         }
     }
+}
+
+fn populate_component_badges(badges: &mut Badges, component: &ComponentDefinition) {
+    badges.pinout = !component.terminals.is_empty();
+    badges.pin_rules = !component.pin_rules.is_empty();
+    badges.spice = component
+        .sim_models
+        .iter()
+        .any(|m| m.kind == crate::library::SimModelKind::Spice);
+    badges.digital_sim = component.sim_models.iter().any(|m| m.kind.is_digital());
+    badges.ibis = component
+        .sim_models
+        .iter()
+        .any(|m| m.kind == crate::library::SimModelKind::Ibis);
+    badges.touchstone = component
+        .sim_models
+        .iter()
+        .any(|m| m.kind == crate::library::SimModelKind::Touchstone);
+    badges.thermal = component.thermal.is_some();
 }
 
 /// One effective field value of an entry: the component default, else the
@@ -703,6 +758,7 @@ fn entry_of(
             .any(|s| library.symbol(*s).is_some()),
         ..Badges::default()
     };
+    populate_component_badges(&mut badges, component);
     for binding in component
         .implementations
         .iter()
@@ -718,6 +774,7 @@ fn entry_of(
         }
         if let Some(package) = library.package(binding.definition.package) {
             badges.model |= package.definition.envelope_valid();
+            badges.mating_ports |= !package.definition.ports.is_empty();
             if !packages.contains(&package.meta.name) {
                 packages.push(package.meta.name.clone());
             }
@@ -822,6 +879,9 @@ fn part_entry(
         mpn: true,
         ..Badges::default()
     };
+    if let Some(component) = component {
+        populate_component_badges(&mut badges, component);
+    }
     let mut packages = Vec::new();
     let mut shapes = Vec::new();
     if let Some(binding) = library.binding(part.binding) {
@@ -832,6 +892,7 @@ fn part_entry(
             .any(|f| library.footprint(*f).is_some());
         if let Some(package) = library.package(binding.definition.package) {
             badges.model = package.definition.envelope_valid();
+            badges.mating_ports = !package.definition.ports.is_empty();
             packages.push(package.meta.name.clone());
             shapes.extend(PackageShape::of(&package.definition));
         }
@@ -1670,11 +1731,16 @@ pub struct Index {
 }
 
 impl Index {
-    pub fn new(entries: Vec<CatalogEntry>, vocabulary: Vocabulary) -> Result<Self> {
+    pub fn new(mut entries: Vec<CatalogEntry>, vocabulary: Vocabulary) -> Result<Self> {
         if entries.len() > MAX_INDEX_ENTRIES {
             return Err(Error::Limit(format!(
                 "a catalog index holds at most {MAX_INDEX_ENTRIES} entries"
             )));
+        }
+        for entry in &mut entries {
+            if !entry.reference_blocks.is_empty() {
+                entry.badges.blueprint = true;
+            }
         }
         let folded = entries.iter().map(Folded::of).collect();
         let rank = rank::RankIndex::build(&entries);
@@ -2194,6 +2260,24 @@ pub struct BadgeCounts {
     pub footprint: usize,
     pub model: usize,
     pub mpn: usize,
+    #[serde(default)]
+    pub pinout: usize,
+    #[serde(default)]
+    pub blueprint: usize,
+    #[serde(default)]
+    pub pin_rules: usize,
+    #[serde(default)]
+    pub mating_ports: usize,
+    #[serde(default)]
+    pub spice: usize,
+    #[serde(default)]
+    pub digital_sim: usize,
+    #[serde(default)]
+    pub ibis: usize,
+    #[serde(default)]
+    pub touchstone: usize,
+    #[serde(default)]
+    pub thermal: usize,
 }
 
 impl BadgeCounts {
@@ -2203,6 +2287,15 @@ impl BadgeCounts {
             Badge::Footprint => &mut self.footprint,
             Badge::Model => &mut self.model,
             Badge::Mpn => &mut self.mpn,
+            Badge::Pinout => &mut self.pinout,
+            Badge::Blueprint => &mut self.blueprint,
+            Badge::PinRules => &mut self.pin_rules,
+            Badge::MatingPorts => &mut self.mating_ports,
+            Badge::Spice => &mut self.spice,
+            Badge::DigitalSim => &mut self.digital_sim,
+            Badge::Ibis => &mut self.ibis,
+            Badge::Touchstone => &mut self.touchstone,
+            Badge::Thermal => &mut self.thermal,
         }
     }
 }

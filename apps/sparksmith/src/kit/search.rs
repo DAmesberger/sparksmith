@@ -487,10 +487,12 @@ pub fn search_chips(ui: &mut Ui, chips: &[String], trailing: &str) {
     }
 }
 
-/// One completeness badge: present, or absent and dimmed with a dash.
+/// One completeness or capability badge: present, or absent and dimmed with a dash.
 pub struct SearchBadge<'a> {
     pub label: &'a str,
     pub present: bool,
+    /// Render as a subtle accent/info pill (used for smart-part capability badges).
+    pub accent: bool,
     /// What the badge means, in the row's hover; empty for none.
     pub tip: &'a str,
 }
@@ -569,13 +571,23 @@ pub fn search_row_marked(
         1.0,
     );
     // Badges right to left.
+    let min_label_space = tile.right() + t.space_10 + 96.0;
     let mut right = r.right() - t.space_8;
     for badge in row.badges.iter().rev() {
-        let (text, ink, fill, font) = if badge.present {
+        let (text, ink, fill, stroke, font) = if badge.present && badge.accent {
+            (
+                badge.label.to_owned(),
+                t.accent,
+                t.accent_soft,
+                Some(Stroke::new(1.0, t.accent.gamma_multiply(0.35))),
+                egui::FontId::proportional(t.font_small),
+            )
+        } else if badge.present {
             (
                 badge.label.to_owned(),
                 t.selected_ink,
                 t.selected_bg,
+                None,
                 type_face::semibold(t.font_small),
             )
         } else {
@@ -583,21 +595,21 @@ pub fn search_row_marked(
                 format!("—{}", badge.label),
                 t.text_dim.gamma_multiply(0.55),
                 egui::Color32::TRANSPARENT,
+                Some(t.container_border(t.dialog_rule.gamma_multiply(0.55))),
                 egui::FontId::proportional(t.font_small),
             )
         };
         let galley = painter.layout_no_wrap(text, font, ink);
         let size = galley.size() + vec2(t.space_10, t.space_4);
+        if badge.accent && right - size.x < min_label_space {
+            continue;
+        }
         let rect = Rect::from_min_size(pos2(right - size.x, r.center().y - size.y / 2.0), size);
-        if badge.present {
+        if fill != egui::Color32::TRANSPARENT {
             painter.rect_filled(rect, inner_radius(), fill);
-        } else {
-            painter.rect_stroke(
-                rect,
-                inner_radius(),
-                t.container_border(t.dialog_rule.gamma_multiply(0.55)),
-                egui::StrokeKind::Inside,
-            );
+        }
+        if let Some(stroke) = stroke {
+            painter.rect_stroke(rect, inner_radius(), stroke, egui::StrokeKind::Inside);
         }
         painter.galley(rect.min + vec2(t.space_10 / 2.0, t.space_2), galley, ink);
         right = rect.left() - t.space_4;

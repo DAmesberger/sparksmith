@@ -216,6 +216,9 @@ fn online(mut shard: Shard) -> Shard {
             if entry.reference_blocks.is_empty() && !blocks.is_empty() {
                 entry.reference_blocks = blocks.clone();
             }
+            if !entry.reference_blocks.is_empty() {
+                entry.badges.blueprint = true;
+            }
             if entry.advisory.is_none() && advisory.is_some() {
                 entry.advisory = advisory.clone();
             }

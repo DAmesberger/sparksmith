@@ -58,7 +58,7 @@ pub struct ComponentDefinition {
     /// C3/C5: import review state (F8); `None` when nothing is pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<Box<super::pinout::ImportReview>>,
-    /// Simulation models (SPICE, IBIS, Touchstone S-parameters) attached to this component.
+    /// Simulation models (SPICE, IBIS, Touchstone S-parameters, digital / HDL) attached to this component.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sim_models: Vec<SimModelRef>,
     /// Thermal ratings and junction-to-ambient/board/case resistances.
@@ -73,6 +73,20 @@ pub enum SimModelKind {
     Spice,
     Ibis,
     Touchstone,
+    Digital,
+    VerilogAms,
+    Verilog,
+    Vhdl,
+}
+
+impl SimModelKind {
+    /// Whether this simulation model is a digital or mixed-signal HDL format.
+    pub fn is_digital(self) -> bool {
+        matches!(
+            self,
+            Self::Digital | Self::VerilogAms | Self::Verilog | Self::Vhdl
+        )
+    }
 }
 
 /// A simulation model attached to a component definition.
@@ -681,5 +695,27 @@ mod tests {
         );
         let unique: BTreeSet<&str> = labels.iter().map(|(_, l)| l.as_str()).collect();
         assert_eq!(unique.len(), labels.len());
+    }
+
+    #[test]
+    fn sim_model_kind_serde_roundtrip_and_digital_classification()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let cases = [
+            (SimModelKind::Spice, "\"spice\"", false),
+            (SimModelKind::Ibis, "\"ibis\"", false),
+            (SimModelKind::Touchstone, "\"touchstone\"", false),
+            (SimModelKind::Digital, "\"digital\"", true),
+            (SimModelKind::VerilogAms, "\"verilog_ams\"", true),
+            (SimModelKind::Verilog, "\"verilog\"", true),
+            (SimModelKind::Vhdl, "\"vhdl\"", true),
+        ];
+        for (kind, expected_json, expected_digital) in cases {
+            let encoded = serde_json::to_string(&kind)?;
+            assert_eq!(encoded, expected_json);
+            let decoded: SimModelKind = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded, kind);
+            assert_eq!(kind.is_digital(), expected_digital);
+        }
+        Ok(())
     }
 }

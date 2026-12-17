@@ -1440,6 +1440,7 @@ pub fn generic_row(
         .map(|b| kit::SearchBadge {
             label: &b.label,
             present: true,
+            accent: false,
             tip: &b.tip,
         })
         .collect();

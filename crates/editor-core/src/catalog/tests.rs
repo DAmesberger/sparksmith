@@ -1037,6 +1037,7 @@ fn golden_catalog() -> Result<Index> {
         footprint: true,
         model: true,
         mpn: true,
+        ..Badges::default()
     };
 
     let mut next_id = 100u64;
@@ -1549,5 +1550,240 @@ fn cached_catalog_index_reuses_same_arc_across_queries() -> TestResult {
     let a = eng.catalog_index(&ctx.sources)?;
     let b = eng.catalog_index(&ctx.sources)?;
     assert!(Arc::ptr_eq(&a, &b), "expected cached Arc<Index> reuse");
+    Ok(())
+}
+
+#[test]
+fn smart_part_capability_badges_parse_compute_filter_and_count() -> TestResult {
+    use crate::NewBoard;
+    use crate::functions::rules::{PinRule, PinRuleScript};
+    use crate::ids::{ContentHash, RuleId};
+    use crate::library::port::{
+        Keying, MatingPort, PortFrame, PortGender, PortInterface, PortOrigin,
+    };
+    use crate::library::{SimModelKind, SimModelRef, ThermalSpec};
+    use crate::units::Nm;
+
+    // 1. All 13 badges parse from canonical keys and aliases, and round-trip through serde.
+    let alias_cases: &[(Badge, &[&str])] = &[
+        (Badge::Symbol, &["symbol", "sym"]),
+        (Badge::Footprint, &["footprint", "fp"]),
+        (Badge::Model, &["3d", "model"]),
+        (Badge::Mpn, &["mpn"]),
+        (Badge::Pinout, &["pinout", "pins", "pin"]),
+        (
+            Badge::Blueprint,
+            &["blueprint", "blueprints", "bp", "block"],
+        ),
+        (
+            Badge::PinRules,
+            &["pin_rules", "pin-rules", "pinrules", "rules"],
+        ),
+        (
+            Badge::MatingPorts,
+            &[
+                "mating_ports",
+                "mating-ports",
+                "matingports",
+                "ports",
+                "port",
+            ],
+        ),
+        (Badge::Spice, &["spice"]),
+        (
+            Badge::DigitalSim,
+            &[
+                "digital_sim",
+                "digital-sim",
+                "digitalsim",
+                "digital",
+                "verilog",
+                "vhdl",
+                "verilog_ams",
+                "verilog-ams",
+            ],
+        ),
+        (Badge::Ibis, &["ibis"]),
+        (
+            Badge::Touchstone,
+            &["touchstone", "sparam", "s-param", "s_param"],
+        ),
+        (Badge::Thermal, &["thermal"]),
+    ];
+    assert_eq!(Badge::ALL.len(), 13);
+    assert_eq!(Badge::CORE.len(), 4);
+    assert_eq!(Badge::CAPABILITIES.len(), 9);
+    for (badge, aliases) in alias_cases {
+        assert_eq!(Badge::parse(badge.key()), Some(*badge));
+        for alias in *aliases {
+            assert_eq!(Badge::parse(alias), Some(*badge), "alias {alias}");
+        }
+    }
+
+    // 2. Backwards-compatible serde: JSON carrying only the 4 legacy keys defaults the 9 new badges.
+    let legacy_badges: Badges =
+        serde_json::from_str(r#"{"symbol":true,"footprint":true,"model":false,"mpn":true}"#)?;
+    assert!(
+        legacy_badges.symbol
+            && legacy_badges.footprint
+            && !legacy_badges.model
+            && legacy_badges.mpn
+    );
+    assert!(!legacy_badges.pinout && !legacy_badges.spice && !legacy_badges.thermal);
+    let legacy_counts: BadgeCounts =
+        serde_json::from_str(r#"{"symbol":2,"footprint":2,"model":1,"mpn":0}"#)?;
+    assert_eq!(legacy_counts.symbol, 2);
+    assert_eq!(legacy_counts.digital_sim, 0);
+
+    // 3. Authoritative derivation from ComponentDefinition + PackageDefinition.ports + reference_blocks.
+    let mut project = synthetic::project(3, &NewBoard::fixture())?;
+    let comp = project
+        .library
+        .components
+        .get_mut(0)
+        .ok_or("missing component 0")?;
+    let binding_ref = *comp
+        .definition
+        .implementations
+        .first()
+        .ok_or("missing binding")?;
+    comp.definition.pin_rules.push(PinRule {
+        id: RuleId(900),
+        label: "uart_rule".into(),
+        script: PinRuleScript {
+            source: "true".into(),
+        },
+        source: None,
+    });
+    comp.definition.sim_models.push(SimModelRef {
+        kind: SimModelKind::Spice,
+        asset: ContentHash([1; 32]),
+        model_name: "R_MODEL".into(),
+        pin_map: Vec::new(),
+    });
+    comp.definition.sim_models.push(SimModelRef {
+        kind: SimModelKind::VerilogAms,
+        asset: ContentHash([2; 32]),
+        model_name: "R_DIG".into(),
+        pin_map: Vec::new(),
+    });
+    comp.definition.sim_models.push(SimModelRef {
+        kind: SimModelKind::Ibis,
+        asset: ContentHash([3; 32]),
+        model_name: "R_IBIS".into(),
+        pin_map: Vec::new(),
+    });
+    comp.definition.sim_models.push(SimModelRef {
+        kind: SimModelKind::Touchstone,
+        asset: ContentHash([4; 32]),
+        model_name: "R_S2P".into(),
+        pin_map: Vec::new(),
+    });
+    comp.definition.thermal = Some(ThermalSpec {
+        tj_max_c: Some(150.0),
+        r_theta_ja_c_per_w: Some(45.0),
+        ..ThermalSpec::default()
+    });
+    let rich_name = comp.meta.name.clone();
+
+    let pkg_ref = project
+        .library
+        .binding(binding_ref)
+        .ok_or("missing binding")?
+        .definition
+        .package;
+    let pkg = project
+        .library
+        .packages
+        .iter_mut()
+        .find(|p| p.id == pkg_ref.id && p.revision == pkg_ref.revision)
+        .ok_or("missing package")?;
+    pkg.definition.ports.push(MatingPort {
+        name: "io_port".into(),
+        frame: PortFrame {
+            origin_nm: [Nm::ZERO; 3],
+            mating_axis: [0.0, 0.0, 1.0],
+            index_axis: [1.0, 0.0, 0.0],
+        },
+        interface: PortInterface::Custom {
+            family: "test_conn".into(),
+            gender: PortGender::Female,
+            params: BTreeMap::new(),
+        },
+        keying: Keying::Polarized,
+        engagement_nm: Nm::ZERO,
+        keepout: None,
+        contacts: Vec::new(),
+        external: false,
+        origin: PortOrigin::Authored,
+    });
+
+    // Clear terminals on the 2nd component so `has:pinout` / `missing:pinout` distinguish entries.
+    if let Some(second) = project.library.components.get_mut(1) {
+        second.definition.terminals.clear();
+    }
+
+    let mut derived = entries(&project, &Drafts::default());
+    let rich_entry = derived
+        .iter_mut()
+        .find(|e| e.name == rich_name)
+        .ok_or("rich entry missing")?;
+    rich_entry
+        .reference_blocks
+        .push(sparksmith_hub_contract::publish::EntryRef {
+            id: sparksmith_hub_contract::publish::EntryId::parse("acme/ref-layout")
+                .ok_or("entry id")?,
+            version: sparksmith_hub_contract::publish::EntryVersion {
+                major: 1,
+                minor: 0,
+                patch: 0,
+            },
+        });
+
+    let idx = Index::new(derived, Vocabulary::of(&project.library))?;
+
+    for query in [
+        "has:pinout",
+        "has:blueprint",
+        "has:bp",
+        "has:pin-rules",
+        "has:rules",
+        "has:ports",
+        "has:mating_ports",
+        "has:spice",
+        "has:digital",
+        "has:verilog",
+        "has:vhdl",
+        "has:ibis",
+        "has:sparam",
+        "has:touchstone",
+        "has:thermal",
+    ] {
+        let hit = search(&idx, query)?;
+        assert!(
+            hit.results.iter().any(|h| h.entry.name == rich_name),
+            "expected rich component to match `{query}`"
+        );
+    }
+
+    assert_eq!(search(&idx, "missing:pinout")?.total, 1);
+    assert_eq!(search(&idx, "has:pin_rules")?.total, 1);
+    assert_eq!(search(&idx, "has:blueprint")?.total, 1);
+    assert_eq!(search(&idx, "has:spice")?.total, 1);
+    assert_eq!(search(&idx, "has:digital_sim")?.total, 1);
+    assert_eq!(search(&idx, "has:ibis")?.total, 1);
+    assert_eq!(search(&idx, "has:touchstone")?.total, 1);
+    assert_eq!(search(&idx, "has:thermal")?.total, 1);
+
+    let facets = idx.facets(&idx.parse("")?, false);
+    assert_eq!(facets.badges.pinout, 2);
+    assert_eq!(facets.badges.blueprint, 1);
+    assert_eq!(facets.badges.pin_rules, 1);
+    assert_eq!(facets.badges.spice, 1);
+    assert_eq!(facets.badges.digital_sim, 1);
+    assert_eq!(facets.badges.ibis, 1);
+    assert_eq!(facets.badges.touchstone, 1);
+    assert_eq!(facets.badges.thermal, 1);
+    assert!(facets.badges.mating_ports >= 1);
     Ok(())
 }
