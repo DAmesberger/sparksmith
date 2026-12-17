@@ -1,6 +1,6 @@
 //! Cross-board electrical continuity ([`CrossBoardNetGraph`]), intra-board Net
 //! Ties, cross-board Net Bridges, ERC, 3D interconnect & port keepout collision
-//! verification, and kinematic solver diagnostics for v2 multi-board assemblies.
+//! verification, and kinematic solver diagnostics for multi-board assemblies.
 use crate::ffc::ResolvedFfc;
 use crate::flex::validate_flex_board_with_stackup;
 use crate::harness::ResolvedHarness;

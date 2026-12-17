@@ -1,4 +1,4 @@
-//! Port-centric 3D mate & assembly resolution for v2 multi-board assemblies.
+//! Port-centric 3D mate & assembly resolution for multi-board assemblies.
 //!
 //! Resolves every [`PortRef`] (component [`MatingPort`], synthesized board
 //! mounting-hole [`ClearanceHole`] port, or linked mechanical port), applies

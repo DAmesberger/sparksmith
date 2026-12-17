@@ -1,5 +1,5 @@
 //! Pure, zero-SolidCraft-dependency 3D geometry primitives and parametric mesh
-//! generators for v2 multi-board assemblies (port-anchored per-conductor
+//! generators for multi-board assemblies (port-anchored per-conductor
 //! FFC/FPC ribbons, per-pin cable harnesses, DirectMate per-pin contact proxies,
 //! and flex board stiffeners).
 //!

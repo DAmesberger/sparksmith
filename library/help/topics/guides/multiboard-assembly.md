@@ -65,7 +65,7 @@
 }
 ---
 
-A `.sparksmith` project can hold multiple boards, v2 port-centric assemblies (`AssemblySpec` format `sparksmith/assembly` v2), and linked mechanical designs together so schematics, PCB layouts, interconnects, and 3D checks stay in lockstep.
+A `.sparksmith` project can hold multiple boards, port-centric assemblies (`AssemblySpec` format `sparksmith/assembly` v1), and linked mechanical designs together so schematics, PCB layouts, interconnects, and 3D checks stay in lockstep.
 
 Open the Browser with {key:view.browser} to navigate the three project sections: Boards, Assemblies, and Mechanical.
 

@@ -1,4 +1,4 @@
-//! Multi-board parametric assembly document schema v2 (`.sparksmith-asm.json`).
+//! Multi-board parametric assembly document schema v1 (`.sparksmith-asm.json`).
 //!
 //! Every stored length is an integer nanometre ([`Nm`]) and every stored angle
 //! is an integer millidegree ([`Angle`] or [`SignedAngle`]).
@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Layout B format identifier for Sparksmith multi-board assembly documents.
 pub const ASSEMBLY_FORMAT: &str = "sparksmith/assembly";
-/// Current `.sparksmith-asm.json` / `assemblies/*.json` format version (v2 — port-centric).
-pub const ASSEMBLY_FORMAT_VERSION: u32 = 2;
+/// Current `.sparksmith-asm.json` / `assemblies/*.json` format version (v1 — port-centric).
+pub const ASSEMBLY_FORMAT_VERSION: u32 = 1;
 /// Maximum child boards in one assembly.
 pub const MAX_ASSEMBLY_BOARDS: usize = 64;
 /// Maximum linked mechanical designs in one assembly.
@@ -35,14 +35,14 @@ pub const MAX_FLEX_ZONES: usize = 64;
 /// Maximum string field length.
 pub const MAX_TEXT_BYTES: usize = 1024;
 
-/// Top-level multi-board parametric assembly manifest (v2 port-centric JSON document).
+/// Top-level multi-board parametric assembly manifest (v1 port-centric JSON document).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AssemblySpec {
     /// Format tag (always [`ASSEMBLY_FORMAT`] = `"sparksmith/assembly"`).
     #[serde(default = "default_assembly_format")]
     pub format: String,
-    /// Format version (always [`ASSEMBLY_FORMAT_VERSION`] = `2`).
+    /// Format version (always [`ASSEMBLY_FORMAT_VERSION`] = `1`).
     #[serde(default = "default_assembly_version")]
     pub version: u32,
     pub name: String,
@@ -84,7 +84,7 @@ fn default_assembly_version() -> u32 {
 }
 
 impl AssemblySpec {
-    /// Create a new v2 assembly manifest with canonical envelope headers.
+    /// Create a new v1 assembly manifest with canonical envelope headers.
     pub fn new(name: impl Into<String>, boards: Vec<BoardEntry>) -> Self {
         Self {
             format: ASSEMBLY_FORMAT.to_owned(),

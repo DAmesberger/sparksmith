@@ -1,4 +1,4 @@
-//! Multi-board parametric assembly v2: port-centric [`AssemblySpec`], semantic
+//! Multi-board parametric assembly v1: port-centric [`AssemblySpec`], semantic
 //! port compatibility engine, pluggable kinematic [`AssemblySolver`] boundary,
 //! obstacle-aware per-conductor FFC/harness 3D mesh generation, unified
 //! [`CrossBoardNetGraph`] (including intra-board Net Ties & cross-board

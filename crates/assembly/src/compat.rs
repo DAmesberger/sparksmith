@@ -1,5 +1,5 @@
 //! Semantic port compatibility validator, clocking/keying checks, and
-//! automatic 3D geometric contact pairing for v2 multi-board assemblies.
+//! automatic 3D geometric contact pairing for multi-board assemblies.
 use crate::erc::FindingSeverity;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

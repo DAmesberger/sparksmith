@@ -1,5 +1,5 @@
 //! Unified [`InterconnectModel`] abstraction and [`ResolvedInterconnect`] payload
-//! for v2 [`AssemblyConnection`]s (`DirectMate`, `FlexInterconnect`, `CableHarness`).
+//! for [`AssemblyConnection`]s (`DirectMate`, `FlexInterconnect`, `CableHarness`).
 use crate::bom::{BomItemKind, UnifiedBomRow};
 use crate::compat::{
     CompatibilityMode, DEFAULT_CONTACT_MATCH_TOLERANCE_MM, check_placed_port_compatibility,
@@ -115,7 +115,7 @@ impl ResolvedInterconnect {
     }
 }
 
-/// Uniform resolution trait implemented by every v2 connection model.
+/// Uniform resolution trait implemented by every connection model.
 pub trait InterconnectModel {
     fn resolve(&self, ctx: &InterconnectContext<'_>) -> Result<ResolvedInterconnect, String>;
 }

@@ -2211,10 +2211,10 @@ fn flex_board_folding_validation_stiffeners_and_canonical_bend_lines() -> Fallib
 }
 
 #[test]
-fn v2_envelope_json_schema_lock_and_rejects_v1_fields() -> Fallible {
-    assert_eq!(ASSEMBLY_FORMAT_VERSION, 2);
+fn v1_envelope_json_schema_lock_and_rejects_legacy_fields() -> Fallible {
+    assert_eq!(ASSEMBLY_FORMAT_VERSION, 1);
     let spec = AssemblySpec::new(
-        "v2-envelope",
+        "v1-envelope",
         vec![BoardEntry {
             id: "main".into(),
             title: None,
@@ -2232,31 +2232,31 @@ fn v2_envelope_json_schema_lock_and_rejects_v1_fields() -> Fallible {
 
     let val = serde_json::to_value(&spec)?;
     assert_eq!(val["format"], ASSEMBLY_FORMAT);
-    assert_eq!(val["version"], 2);
+    assert_eq!(val["version"], 1);
 
-    // Legacy v1 fields (`placement`, `interconnects`) MUST be rejected (`deny_unknown_fields`).
-    let legacy_v1 = r#"{
+    // Retired pre-beta.3 draft fields (`placement`, `interconnects`) MUST be rejected (`deny_unknown_fields`).
+    let retired_draft = r#"{
         "format": "sparksmith/assembly",
         "version": 1,
-        "name": "legacy-v1",
+        "name": "retired-draft",
         "boards": [{
             "id": "main",
             "project_path": "main.sparksmith",
             "placement": { "kind": "explicit", "origin_nm": [0, 0, 0] }
         }]
     }"#;
-    assert!(serde_json::from_str::<AssemblySpec>(legacy_v1).is_err());
+    assert!(serde_json::from_str::<AssemblySpec>(retired_draft).is_err());
 
-    // Version 1 with v2 fields must still be rejected by `validate()`.
+    // Unsupported format versions (e.g. 0 or 2) must be rejected by `validate()`.
     let mut bad_ver = spec.clone();
-    bad_ver.version = 1;
+    bad_ver.version = 2;
     let err = bad_ver
         .validate()
         .err()
         .ok_or("expected bad version error")?;
     assert!(err.contains("unsupported format version"), "{err}");
 
-    // JSON schema generation succeeds and exposes v2 fields.
+    // JSON schema generation succeeds and exposes canonical v1 port-centric fields.
     let schema = schemars::schema_for!(AssemblySpec);
     let schema_json = serde_json::to_string(&schema)?;
     assert!(schema_json.contains("net_bridges"));
@@ -2293,7 +2293,7 @@ fn in_container_board_id_and_mechanical_id_refs_roundtrip_and_validate() -> Fall
 
     let raw_json = r#"{
         "format": "sparksmith/assembly",
-        "version": 2,
+        "version": 1,
         "name": "unified-container-asm",
         "boards": [
             {

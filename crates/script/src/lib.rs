@@ -24,7 +24,7 @@ use wasmi::{
 
 /// Authoritative script engine identifier for format/manifest/contract locking.
 pub const SCRIPT_ENGINE: &str = "quickjs";
-/// Authoritative script API contract version under `FILE_VERSION = 2`.
+/// Authoritative script API contract version under `FILE_VERSION = 1`.
 pub const SCRIPT_API_VERSION: u32 = 1;
 
 /// Maximum compiled function slots inside one [`Sandbox`] instance.
