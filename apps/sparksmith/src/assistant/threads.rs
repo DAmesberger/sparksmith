@@ -18,7 +18,7 @@
 use super::RunDone;
 use super::conversation::{Conversation, Item};
 use serde_json::{Value, json};
-use sparksmith_assist::model::Message;
+use sparksmith_assist::model::{Message, Part, Role};
 use sparksmith_core::Engine;
 use sparksmith_core::help::{Block, HelpEntry, Inline};
 use sparksmith_help_search::{Audience, Search};
@@ -31,6 +31,13 @@ pub const MAX_THREADS_PER_PROJECT: usize = 16;
 pub const MAX_ARCHIVED_PROJECTS: usize = 8;
 /// Maximum ephemeral Q&A entries kept in Quick Ask mode.
 pub const MAX_QUICK_ASK_TURNS: usize = 32;
+/// Maximum completed prior Q&A turns carried into a Quick Ask follow-up request.
+pub const MAX_QUICK_ASK_PRIOR_TURNS: usize = 12;
+/// Approximate UTF-8 byte budget for prior Q&A turns carried into Quick Ask follow-ups.
+pub const MAX_QUICK_ASK_PRIOR_BYTES: usize = 12 * 1024;
+/// Maximum answer length (in characters) for a single completed Quick Ask entry to
+/// transfer directly into Design Chat without running a 1-shot LLM distillation pass.
+pub const QUICK_ASK_DIRECT_HANDOFF_MAX_CHARS: usize = 360;
 /// Top offline help articles pre-injected into every Quick Ask prompt.
 pub const QUICK_ASK_HELP_HITS: usize = 4;
 /// Top live project issues included in the read-only [`ProjectDigest`].
@@ -44,14 +51,27 @@ const MAX_PERSIST_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum length of a user-edited thread title.
 pub const MAX_THREAD_TITLE_CHARS: usize = 48;
 
-/// Static concise read-only system prompt for `"Quick Ask / Help"` mode.
+/// Static concise read-only system prompt for multi-turn `"Quick Ask / Help"` mode.
 pub const QUICK_ASK_SYSTEM_PROMPT: &str = "\
-You are Sparksmith Quick Ask, a fast read-only Help & board Q&A assistant.\n\
+You are Sparksmith Quick Ask, a fast multi-turn read-only Help, brainstorming, and board Q&A assistant.\n\
+Use earlier Quick Ask turns for conversational continuity when the engineer follows up on part trade-offs, architecture ideas, DRC/ERC questions, or Sparksmith usage.\n\
 Answer the person's question directly in 1–5 concise bullets or a short paragraph.\n\
-Ground your answer in the pre-injected Sparksmith help articles and the read-only <project_digest> first.\n\
+Ground your answer in the current turn's pre-injected Sparksmith help articles and read-only <project_digest> first.\n\
 Only call read-only tools (`find`, `describe` with `detail: \"input\"`, `query`) when a specific board fact is missing from the digest.\n\
 NEVER attempt edits, file writes, or window mutations (`apply`, `act`, `show`), and NEVER claim you changed the board.\n\
-If the question implies an edit the person might want applied, end with a short suggestion that they can click \"Continue in Design Chat\".";
+If the discussion implies an edit the person might want applied, end with a short suggestion that they can click \"Summarize & Transfer →\" (or \"Continue in Design Chat →\" on a single answer).";
+
+/// Static 1-shot no-tools system prompt that distills a completed multi-turn
+/// Quick Ask side-quest into a concise (<= 120 words) engineering handoff brief
+/// for the main Design Chat composer.
+pub const QUICK_ASK_SUMMARIZE_SYSTEM_PROMPT: &str = "\
+You are distilling a read-only Sparksmith Quick Ask conversation into a concise engineering handoff prompt for the main Design Chat.\n\
+Write at most 120 words in clean Markdown covering only:\n\
+- **Decision / Result**: the conclusion settled on.\n\
+- **Chosen parts / specs**: concrete part numbers, values, constraints, or pin/rail specs.\n\
+- **Requested Design action**: the exact edit or next step to apply to the board.\n\
+Strictly omit exploratory dead ends, rejected ideas, greetings, and Sparksmith app-help chatter.\n\
+Output only the ready-to-send prompt for the Design assistant, with no preamble or meta commentary.";
 
 /// Active view inside the Assistant column header (`[Design | Quick Ask]`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -932,7 +952,24 @@ pub struct QuickAskState {
     pub composer: String,
     pub entries: Vec<QuickAskEntry>,
     pub running: bool,
+    pub summarizing: bool,
     next_id: u64,
+}
+
+/// Return the longest valid UTF-8 prefix of `s` whose byte length is at most `max_bytes`.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx.saturating_add(ch.len_utf8());
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
 }
 
 impl QuickAskState {
@@ -983,6 +1020,153 @@ impl QuickAskState {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.running = false;
+        self.summarizing = false;
+    }
+
+    /// Completed, error-free entries with non-empty question and answer text.
+    pub fn completed_entries(&self) -> impl DoubleEndedIterator<Item = &QuickAskEntry> {
+        self.entries.iter().filter(|e| {
+            !e.pending
+                && e.error.is_none()
+                && !e.question.trim().is_empty()
+                && !e.answer.trim().is_empty()
+        })
+    }
+
+    /// Whether at least one completed, error-free Quick Ask turn exists.
+    pub fn has_completed_entries(&self) -> bool {
+        self.completed_entries().next().is_some()
+    }
+
+    /// Select the most recent completed `(question, answer)` pairs capped by
+    /// [`MAX_QUICK_ASK_PRIOR_TURNS`] and [`MAX_QUICK_ASK_PRIOR_BYTES`], in
+    /// chronological order (oldest → newest).
+    fn recent_completed_pairs(&self) -> Vec<(String, String)> {
+        let mut selected: Vec<(String, String)> = Vec::new();
+        let mut used_bytes = 0usize;
+
+        for entry in self
+            .completed_entries()
+            .rev()
+            .take(MAX_QUICK_ASK_PRIOR_TURNS)
+        {
+            let q = entry.question.trim();
+            let a = entry.answer.trim();
+            let pair_bytes = q.len().saturating_add(a.len());
+            if used_bytes.saturating_add(pair_bytes) <= MAX_QUICK_ASK_PRIOR_BYTES {
+                selected.push((q.to_owned(), a.to_owned()));
+                used_bytes = used_bytes.saturating_add(pair_bytes);
+            } else if selected.is_empty() {
+                // Single latest turn alone exceeds budget: include a safely truncated slice
+                // within the byte cap so multi-turn continuity still works.
+                let q_cap = (MAX_QUICK_ASK_PRIOR_BYTES / 4).min(q.len());
+                let q_slice = truncate_utf8_bytes(q, q_cap);
+                let a_cap = MAX_QUICK_ASK_PRIOR_BYTES.saturating_sub(q_slice.len());
+                let a_slice = truncate_utf8_bytes(a, a_cap);
+                if !q_slice.is_empty() && !a_slice.is_empty() {
+                    selected.push((q_slice.to_owned(), a_slice.to_owned()));
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+
+        selected.reverse();
+        selected
+    }
+
+    /// Clean `(Role::User, Role::Assistant)` message pairs from completed,
+    /// error-free Quick Ask turns for multi-turn continuity.
+    ///
+    /// Capped at [`MAX_QUICK_ASK_PRIOR_TURNS`] (`12`) turns and
+    /// [`MAX_QUICK_ASK_PRIOR_BYTES`] (`12 KiB`), and never re-sends old
+    /// `<offline_help_hits>` or stale `<project_digest>` XML blocks.
+    pub fn prior_messages(&self) -> Vec<Message> {
+        let pairs = self.recent_completed_pairs();
+        let mut messages = Vec::with_capacity(pairs.len().saturating_mul(2));
+        for (question, answer) in pairs {
+            messages.push(Message {
+                role: Role::User,
+                content: vec![Part::text(question)],
+            });
+            messages.push(Message {
+                role: Role::Assistant,
+                content: vec![Part::text(answer)],
+            });
+        }
+        messages
+    }
+
+    /// If there is exactly one completed, error-free entry and its answer is
+    /// short (`<= QUICK_ASK_DIRECT_HANDOFF_MAX_CHARS`), return its direct
+    /// handoff prompt so `"Summarize & Transfer →"` completes with zero wait.
+    pub fn single_short_handoff(&self) -> Option<String> {
+        let mut completed = self.completed_entries();
+        let first = completed.next()?;
+        if completed.next().is_some() {
+            return None;
+        }
+        if first.answer.chars().count() <= QUICK_ASK_DIRECT_HANDOFF_MAX_CHARS {
+            Some(Self::handoff_prompt(first))
+        } else {
+            None
+        }
+    }
+
+    /// Format completed Quick Ask turns into a clean transcript prompt for the
+    /// 1-shot distillation call (`QUICK_ASK_SUMMARIZE_SYSTEM_PROMPT`).
+    pub fn build_summarize_prompt(&self) -> Option<String> {
+        let pairs = self.recent_completed_pairs();
+        if pairs.is_empty() {
+            return None;
+        }
+        let mut out = String::from(
+            "Distill this Quick Ask conversation into a concise engineering handoff prompt (<= 120 words) for Design Chat:\n",
+        );
+        for (idx, (question, answer)) in pairs.iter().enumerate() {
+            out.push_str(&format!(
+                "\nTurn {}:\nEngineer: {}\nAssistant: {}\n",
+                idx + 1,
+                question,
+                answer
+            ));
+        }
+        Some(out)
+    }
+
+    /// Deterministic offline/fallback handoff summary combining prior topic
+    /// anchors with the latest completed conclusion if LLM distillation fails.
+    pub fn deterministic_handoff_summary(&self) -> String {
+        let completed: Vec<&QuickAskEntry> = self.completed_entries().collect();
+        let Some((&latest, earlier)) = completed.split_last() else {
+            return String::new();
+        };
+        if earlier.is_empty() {
+            return Self::handoff_prompt(latest);
+        }
+        let mut out = String::from("Summary from Quick Ask:\nPrior topics:\n");
+        let topic_start = earlier.len().saturating_sub(4);
+        for entry in &earlier[topic_start..] {
+            let line = entry.question.lines().next().unwrap_or_default().trim();
+            let mut anchor: String = line.chars().take(80).collect();
+            if line.chars().count() > 80 {
+                anchor.push('…');
+            }
+            if !anchor.is_empty() {
+                out.push_str(&format!("- {anchor}\n"));
+            }
+        }
+        let latest_q = latest.question.trim();
+        let answer_trimmed = latest.answer.trim();
+        let mut excerpt: String = answer_trimmed.chars().take(480).collect();
+        if answer_trimmed.chars().count() > 480 {
+            excerpt.push('…');
+        }
+        out.push_str(&format!(
+            "Latest question: {latest_q}\nConclusion: {excerpt}\nPlease help apply this to the current design."
+        ));
+        out
     }
 
     /// Build a clean, grounded handoff prompt when the user clicks
@@ -1143,7 +1327,6 @@ pub fn build_quick_ask_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sparksmith_assist::model::{Part, Role};
 
     fn msg(role: Role, text: &str) -> Message {
         Message {
@@ -1372,5 +1555,154 @@ mod tests {
             "Quick Ask grounding must never mutate the live engine"
         );
         Ok(())
+    }
+
+    fn text_of(message: &Message) -> String {
+        message
+            .content
+            .iter()
+            .filter_map(|p| match p {
+                Part::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    #[test]
+    fn quick_ask_prior_messages_preserves_multi_turn_order_and_skips_errors_and_pending() {
+        let mut qa = QuickAskState::default();
+        assert!(qa.prior_messages().is_empty());
+        assert!(!qa.has_completed_entries());
+
+        qa.push_question("Which 24V->3.3V buck is smallest?".into(), Vec::new());
+        qa.finish("LMR33620 and TPS562201 are good options.".into(), None);
+
+        // Errored turn must be excluded from prior_messages.
+        qa.push_question("Bad network turn".into(), Vec::new());
+        qa.finish("partial text".into(), Some("timeout".into()));
+
+        qa.push_question("Compare quiescent current".into(), Vec::new());
+        qa.finish(
+            "LMR33620 is 24 uA typical; TPS562201 is ~150 uA.".into(),
+            None,
+        );
+
+        // In-flight pending turn must be excluded from prior_messages.
+        qa.push_question("Can I lock just its rotation?".into(), Vec::new());
+        qa.append_delta("Yes, partial streaming...");
+
+        let prior = qa.prior_messages();
+        assert_eq!(prior.len(), 4);
+        assert_eq!(prior[0].role, Role::User);
+        assert_eq!(text_of(&prior[0]), "Which 24V->3.3V buck is smallest?");
+        assert_eq!(prior[1].role, Role::Assistant);
+        assert_eq!(
+            text_of(&prior[1]),
+            "LMR33620 and TPS562201 are good options."
+        );
+        assert_eq!(prior[2].role, Role::User);
+        assert_eq!(text_of(&prior[2]), "Compare quiescent current");
+        assert_eq!(prior[3].role, Role::Assistant);
+        assert_eq!(
+            text_of(&prior[3]),
+            "LMR33620 is 24 uA typical; TPS562201 is ~150 uA."
+        );
+        for message in &prior {
+            let body = text_of(message);
+            assert!(!body.contains("<offline_help_hits>"));
+            assert!(!body.contains("<project_digest"));
+        }
+    }
+
+    #[test]
+    fn quick_ask_prior_messages_respects_turn_and_byte_budget() {
+        // 1. Turn cap: 16 short completed turns -> keeps only the most recent 12 turns (24 messages).
+        let mut qa = QuickAskState::default();
+        for i in 1..=16 {
+            qa.push_question(format!("Question {i}"), Vec::new());
+            qa.finish(format!("Answer {i}"), None);
+        }
+        let prior = qa.prior_messages();
+        assert_eq!(prior.len(), MAX_QUICK_ASK_PRIOR_TURNS * 2);
+        assert_eq!(text_of(&prior[0]), "Question 5");
+        assert_eq!(text_of(&prior[prior.len() - 1]), "Answer 16");
+
+        // 2. Byte budget: 5 large turns of ~4 KiB each -> only most recent fitting turns kept within 12 KiB.
+        let mut qa_bytes = QuickAskState::default();
+        let big_answer = "A".repeat(4_000);
+        for i in 1..=5 {
+            qa_bytes.push_question(format!("Big question {i}"), Vec::new());
+            qa_bytes.finish(format!("{i}:{big_answer}"), None);
+        }
+        let prior_bytes = qa_bytes.prior_messages();
+        let total_bytes: usize = prior_bytes.iter().map(|m| text_of(m).len()).sum();
+        assert!(
+            total_bytes <= MAX_QUICK_ASK_PRIOR_BYTES,
+            "total prior bytes {total_bytes} exceeded budget {MAX_QUICK_ASK_PRIOR_BYTES}"
+        );
+        assert_eq!(prior_bytes.len(), 6, "expected 3 most recent ~4KB turns");
+        assert_eq!(text_of(&prior_bytes[0]), "Big question 3");
+        assert_eq!(text_of(&prior_bytes[4]), "Big question 5");
+
+        // 3. Single oversized UTF-8 turn (> 12 KiB) truncates safely on char boundary within budget.
+        let mut qa_single = QuickAskState::default();
+        qa_single.push_question("Ω".repeat(2_000), Vec::new());
+        qa_single.finish("µ".repeat(8_000), None);
+        let prior_single = qa_single.prior_messages();
+        assert_eq!(prior_single.len(), 2);
+        let single_bytes: usize = prior_single.iter().map(|m| text_of(m).len()).sum();
+        assert!(single_bytes <= MAX_QUICK_ASK_PRIOR_BYTES);
+    }
+
+    #[test]
+    fn quick_ask_build_summarize_prompt_and_deterministic_fallback() {
+        let mut qa = QuickAskState::default();
+        assert!(qa.build_summarize_prompt().is_none());
+        assert!(qa.single_short_handoff().is_none());
+        assert!(qa.deterministic_handoff_summary().is_empty());
+
+        // Single short completed turn -> eligible for direct zero-wait handoff.
+        qa.push_question("Pick a 3.3V LDO".into(), Vec::new());
+        qa.finish("Use AP2112K-3.3 in SOT-23-5 for 600 mA.".into(), None);
+        let direct = qa.single_short_handoff();
+        assert!(direct.is_some());
+        assert!(
+            direct
+                .as_deref()
+                .unwrap_or_default()
+                .contains("AP2112K-3.3")
+        );
+
+        // Single long completed turn (> 360 chars) -> not eligible for direct shortcut.
+        let mut qa_long = QuickAskState::default();
+        qa_long.push_question("Explain power sequencing".into(), Vec::new());
+        qa_long.finish("X".repeat(QUICK_ASK_DIRECT_HANDOFF_MAX_CHARS + 1), None);
+        assert!(qa_long.single_short_handoff().is_none());
+
+        // Multi-turn -> not eligible for direct shortcut; build_summarize_prompt & fallback both include turns.
+        qa.push_question("Need 24V input instead".into(), Vec::new());
+        qa.finish(
+            "Switch to LMR33620ADDAR (24V->3.3V, 2A) with 4.7 uH inductor.".into(),
+            None,
+        );
+        assert!(qa.single_short_handoff().is_none());
+        let prompt = qa.build_summarize_prompt().unwrap_or_default();
+        assert!(prompt.contains("Turn 1:"));
+        assert!(prompt.contains("Pick a 3.3V LDO"));
+        assert!(prompt.contains("Turn 2:"));
+        assert!(prompt.contains("LMR33620ADDAR"));
+
+        let fallback = qa.deterministic_handoff_summary();
+        assert!(fallback.contains("Prior topics:"));
+        assert!(fallback.contains("Pick a 3.3V LDO"));
+        assert!(fallback.contains("Need 24V input instead"));
+        assert!(fallback.contains("LMR33620ADDAR"));
+
+        qa.summarizing = true;
+        qa.clear();
+        assert!(!qa.summarizing);
+        assert!(!qa.running);
+        assert!(qa.entries.is_empty());
     }
 }

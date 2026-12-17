@@ -133,6 +133,9 @@ pub enum Action {
     ClearQuickAsk,
     /// Hand off a Quick Ask answer into the active Design chat composer (`Continue in Design Chat →`).
     ContinueQuickAskInDesign(u64),
+    /// Distill the completed Quick Ask side-quest into a concise Design Chat prompt
+    /// and pre-fill the Design composer (`Summarize & Transfer →`).
+    SummarizeQuickAskToDesign,
     /// Open Settings › AI focused on the canonical AI privacy mode preference.
     OpenAiModeSettings,
     /// Open the unified in-app feedback modal pre-populated from an AI turn
@@ -459,6 +462,8 @@ pub struct Assistant {
     pub quick_ask: QuickAskState,
     /// Active background read-only Quick Ask job (independent of Design `job`/`run`).
     pub quick_ask_job: Option<worker::QuickAskJob>,
+    /// Active 1-shot Quick Ask summary distillation job (`Summarize & Transfer →`).
+    pub quick_ask_summary_job: Option<worker::QuickAskJob>,
     /// Active inline thread rename editor: `(thread_id, draft_title)`.
     pub renaming_thread: Option<(String, String)>,
 }
@@ -544,6 +549,7 @@ impl Default for Assistant {
             threads: ProjectThreadWorkspace::default(),
             quick_ask: QuickAskState::default(),
             quick_ask_job: None,
+            quick_ask_summary_job: None,
             renaming_thread: None,
         }
     }
@@ -716,6 +722,9 @@ impl Assistant {
         self.stop();
         if let Some(qa) = self.quick_ask_job.take() {
             qa.stop();
+        }
+        if let Some(summary) = self.quick_ask_summary_job.take() {
+            summary.stop();
         }
         self.quick_ask.clear();
         crate::spot_tool::clear_overlay();
@@ -1194,14 +1203,14 @@ impl Assistant {
                     {
                         actions.push(Action::SetChatView(ChatView::Design));
                     }
-                    let qa_label = if self.quick_ask.running {
+                    let qa_label = if self.quick_ask.running || self.quick_ask.summarizing {
                         "Quick Ask…"
                     } else {
                         "Quick Ask"
                     };
                     if mode_tab_chip(ui, qa_label, qa_active)
                         .on_hover_text(
-                            "Zero-pollution read-only Help & board Q&A (? shortcut) — never mutates the board or Design history",
+                            "Zero-pollution multi-turn read-only Help, brainstorming & board Q&A (? shortcut) — never mutates the board or Design history",
                         )
                         .clicked()
                     {
@@ -1210,7 +1219,7 @@ impl Assistant {
                 });
             });
 
-            // Right: thread switcher in Design mode, or read-only indicator + Clear in Quick Ask.
+            // Right: thread switcher in Design mode, or Summarize & Transfer / Clear in Quick Ask.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = t.space_4;
                 if self.chat_view == ChatView::QuickAsk {
@@ -1219,14 +1228,36 @@ impl Assistant {
                     {
                         actions.push(Action::ClearQuickAsk);
                     }
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new("Read-only")
-                                .size(t.font_small)
-                                .color(t.form_dim),
-                        )
-                        .selectable(false),
-                    );
+                    if self.quick_ask.has_completed_entries() {
+                        let can_summarize =
+                            !self.quick_ask.running && !self.quick_ask.summarizing;
+                        let summary_label = if self.quick_ask.summarizing {
+                            "Summarizing…"
+                        } else {
+                            "Summarize & Transfer →"
+                        };
+                        let clicked = ui
+                            .add_enabled_ui(can_summarize, |ui| {
+                                ui_kit::button(ui, summary_label, Button::Small)
+                                    .on_hover_text(
+                                        "Distill this Quick Ask side-quest into a concise Design Chat prompt without dumping raw chatter",
+                                    )
+                                    .clicked()
+                            })
+                            .inner;
+                        if clicked {
+                            actions.push(Action::SummarizeQuickAskToDesign);
+                        }
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("Read-only")
+                                    .size(t.font_small)
+                                    .color(t.form_dim),
+                            )
+                            .selectable(false),
+                        );
+                    }
                 } else {
                     let count = self.threads.thread_count();
                     let active_title = self.threads.active_thread_title().to_owned();
@@ -1360,6 +1391,7 @@ impl Assistant {
             let focused = ui.memory(|m| m.has_focus(id));
             let has_text = !self.quick_ask.composer.trim().is_empty();
             let can_send = !self.quick_ask.running
+                && !self.quick_ask.summarizing
                 && has_text
                 && !matches!(self.conversation.state, State::NotSetUp(_));
             if focused && Self::consume_composer_enter(ui) && can_send {
@@ -1379,10 +1411,15 @@ impl Assistant {
                 .inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_4 as i8));
             ui_kit::Container::show_backing(ui, box_frame, |ui| {
                 ui.set_width(ui.available_width().max(80.0));
+                let composer_hint = if self.quick_ask.entries.is_empty() {
+                    "Ask about Sparksmith, brainstorm, or compare parts (read-only)…"
+                } else {
+                    "Ask a follow-up…"
+                };
                 let edit = egui::TextEdit::multiline(&mut self.quick_ask.composer)
                     .id(id)
                     .frame(egui::Frame::NONE)
-                    .hint_text("Ask a quick Sparksmith help, shortcut, DRC, or board question…")
+                    .hint_text(composer_hint)
                     .desired_rows(2)
                     .desired_width(ui.available_width())
                     .char_limit(MAX_MESSAGE_BYTES);
@@ -1440,11 +1477,11 @@ impl Assistant {
                             chat_cards::card(ui, "Quick Ask / Help", "Read-only", |ui| {
                                 chat_cards::line(
                                     ui,
-                                    "Ask about Sparksmith shortcuts, features, DRC/ERC findings, or your current board without polluting your Design thread or KV cache.",
+                                    "Brainstorm, compare parts, or ask how Sparksmith works across multiple turns — without polluting your Design thread or KV cache.",
                                 );
                                 chat_cards::note(
                                     ui,
-                                    "Grounded automatically in offline help guides + a read-only board snapshot. Works even while a Design build is running.",
+                                    "Grounded automatically in offline help guides + a read-only board snapshot. Works even while a Design build is running — click Summarize & Transfer → anytime to bring conclusions into Design Chat.",
                                 );
                             });
                         } else {
@@ -4674,5 +4711,36 @@ mod tests {
         assert_eq!(mapped[3].state, StepState::Pending);
         assert_eq!(mapped[4].state, StepState::Pending);
         assert_eq!(mapped[5].state, StepState::Pending);
+    }
+
+    #[test]
+    fn quick_ask_document_opened_cancels_summary_job_and_resets_state() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        let mut a = Assistant::default();
+        let (_tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        a.quick_ask_summary_job = Some(worker::QuickAskJob {
+            rx,
+            cancel: Arc::clone(&cancel),
+        });
+        a.quick_ask.summarizing = true;
+        a.quick_ask
+            .push_question("Compare buck regulators".into(), Vec::new());
+        a.quick_ask.finish("Use LMR33620.".into(), None);
+        a.chat_view = ChatView::QuickAsk;
+
+        a.document_opened_for(Some("/projects/next.sparksmith"));
+
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "opening another document must cancel an in-flight Quick Ask summary job"
+        );
+        assert!(a.quick_ask_summary_job.is_none());
+        assert!(!a.quick_ask.summarizing);
+        assert!(a.quick_ask.entries.is_empty());
+        assert_eq!(a.chat_view, ChatView::Design);
     }
 }

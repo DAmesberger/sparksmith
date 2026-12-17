@@ -675,21 +675,28 @@ impl QuickAskJob {
     }
 }
 
-/// Inputs for starting a zero-pollution read-only Quick Ask turn.
+/// Inputs for starting a zero-pollution read-only Quick Ask turn or 1-shot
+/// Quick Ask summary distillation pass.
 pub struct QuickAskStart {
     pub profile: sparksmith_assist::model::ModelProfile,
     pub ai_mode: Option<sparksmith_assist::model::AiPrivacyMode>,
     pub hub_project: Option<String>,
     pub engine_snapshot: sparksmith_core::Engine,
     pub grant: Grant,
+    pub prior_messages: Vec<sparksmith_assist::model::Message>,
     pub prompt: String,
+    pub system_prompt: &'static str,
+    pub allow_tools: bool,
 }
 
 /// Maximum tool rounds allowed inside one Quick Ask Q&A turn (80%+ answer on turn 1).
 const MAX_QUICK_ASK_TOOL_ROUNDS: u32 = 3;
+/// Output token cap for 1-shot no-tools Quick Ask summary distillation.
+const QUICK_ASK_SUMMARY_MAX_OUTPUT_TOKENS: u32 = 512;
 
-/// Run a zero-pollution read-only `"Quick Ask / Help"` turn on an isolated
-/// forked `Engine` snapshot (`AgentRole::QuickAsk`, `Isolation::ReadOnly`).
+/// Run a zero-pollution read-only `"Quick Ask / Help"` turn (or 1-shot no-tools
+/// distillation pass when `start.allow_tools == false`) on an isolated forked
+/// `Engine` snapshot (`AgentRole::QuickAsk`, `Isolation::ReadOnly`).
 /// Never touches the active Design thread's `history`, never opens a
 /// `project.turn_begin` undo step, and never mutates the live `Engine`.
 pub fn start_quick_ask(
@@ -711,7 +718,7 @@ pub fn start_quick_ask(
                 };
                 let mut session = sparksmith_automation::Session::new(start.engine_snapshot);
                 let ro_grant = sparksmith_assist::subagent::read_only_grant(&start.grant);
-                let ro_tools: Vec<sparksmith_assist::model::ToolSpec> =
+                let ro_tools: Vec<sparksmith_assist::model::ToolSpec> = if start.allow_tools {
                     sparksmith_assist::verbs::tools()
                         .into_iter()
                         .filter(|t| {
@@ -722,7 +729,10 @@ pub fn start_quick_ask(
                                     | sparksmith_assist::verbs::QUERY
                             )
                         })
-                        .collect();
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let run_id = sparksmith_assist::model::new_harness_run_id();
                 let apply_sov = start.profile.provider
                     == sparksmith_assist::model::Provider::OpenAiCompatible
@@ -732,17 +742,28 @@ pub fn start_quick_ask(
                 } else {
                     start.profile.thinking_budget
                 };
+                let output_cap = if start.allow_tools {
+                    2_048
+                } else {
+                    QUICK_ASK_SUMMARY_MAX_OUTPUT_TOKENS
+                };
                 let max_output = budget
                     .effective_max_output(start.profile.output.per_request, apply_sov)
-                    .min(2_048);
+                    .min(output_cap);
 
-                let mut messages = vec![Message {
+                let mut messages = start.prior_messages;
+                messages.push(Message {
                     role: sparksmith_assist::model::Role::User,
                     content: vec![Part::text(start.prompt)],
-                }];
+                });
                 let mut final_text = String::new();
+                let max_rounds = if start.allow_tools {
+                    MAX_QUICK_ASK_TOOL_ROUNDS
+                } else {
+                    1
+                };
 
-                for round in 1..=MAX_QUICK_ASK_TOOL_ROUNDS {
+                for round in 1..=max_rounds {
                     if flag.load(Ordering::Relaxed) {
                         return (final_text, Some("Stopped.".into()));
                     }
@@ -754,13 +775,13 @@ pub fn start_quick_ask(
                         app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                         ..sparksmith_assist::model::HarnessHeaders::default()
                     });
-                    let tools_slice = if round == MAX_QUICK_ASK_TOOL_ROUNDS {
+                    let tools_slice = if !start.allow_tools || round == max_rounds {
                         &[]
                     } else {
                         ro_tools.as_slice()
                     };
                     let request = sparksmith_assist::model::ModelRequest {
-                        system: super::threads::QUICK_ASK_SYSTEM_PROMPT,
+                        system: start.system_prompt,
                         tools: tools_slice,
                         messages: &messages,
                         max_output_tokens: max_output,
@@ -828,7 +849,7 @@ pub fn start_quick_ask(
                         role: sparksmith_assist::model::Role::Assistant,
                         content: reply.content,
                     });
-                    if calls.is_empty() {
+                    if !start.allow_tools || calls.is_empty() {
                         break;
                     }
                     let mut results = Vec::with_capacity(calls.len());

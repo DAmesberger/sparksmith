@@ -1108,15 +1108,23 @@ impl App {
                 if let Some(job) = self.assistant.quick_ask_job.take() {
                     job.stop();
                 }
+                if let Some(summary) = self.assistant.quick_ask_summary_job.take() {
+                    summary.stop();
+                }
                 self.assistant.quick_ask.clear();
             }
             Action::ContinueQuickAskInDesign(entry_id) => {
+                if let Some(summary) = self.assistant.quick_ask_summary_job.take() {
+                    summary.stop();
+                }
+                self.assistant.quick_ask.summarizing = false;
                 if let Some(entry) = self.assistant.quick_ask.entry(entry_id) {
                     self.assistant.composer = assistant::QuickAskState::handoff_prompt(entry);
                 }
                 self.assistant.chat_view = assistant::ChatView::Design;
                 ctx.memory_mut(|m| m.request_focus(assistant::Assistant::composer_id()));
             }
+            Action::SummarizeQuickAskToDesign => self.assistant_summarize_quick_ask(ctx),
             Action::OpenAiModeSettings => {
                 self.settings_window.ai.focus_ai_mode();
                 if !self.settings_window.is_open() {
@@ -2405,7 +2413,11 @@ impl App {
     /// modifies `self.assistant.history`, never opens `project.turn_begin`, and
     /// never mutates `self.engine`.
     pub(super) fn assistant_send_quick_ask(&mut self, ctx: &egui::Context) {
-        if self.assistant.quick_ask.running || self.assistant.quick_ask_job.is_some() {
+        if self.assistant.quick_ask.running
+            || self.assistant.quick_ask_job.is_some()
+            || self.assistant.quick_ask.summarizing
+            || self.assistant.quick_ask_summary_job.is_some()
+        {
             return;
         }
         let question = self.assistant.quick_ask.composer.trim().to_owned();
@@ -2442,6 +2454,8 @@ impl App {
             .map(|h| (h.id.clone(), h.title.clone()))
             .collect();
         let prompt = assistant::threads::build_quick_ask_prompt(&question, &digest, &help_hits);
+        // Capture clean multi-turn prior Q/A messages BEFORE pushing the new pending question.
+        let prior_messages = self.assistant.quick_ask.prior_messages();
 
         self.assistant
             .quick_ask
@@ -2456,12 +2470,90 @@ impl App {
             hub_project: self.assistant.conversation.hub_project.clone(),
             engine_snapshot: self.engine.fork(),
             grant,
+            prior_messages,
             prompt,
+            system_prompt: assistant::threads::QUICK_ASK_SYSTEM_PROMPT,
+            allow_tools: true,
         };
         match worker::start_quick_ask(start, choice.model.connect, wake) {
             Ok(job) => self.assistant.quick_ask_job = Some(job),
             Err(why) => self.assistant.quick_ask.finish(String::new(), Some(why)),
         }
+    }
+
+    /// Distill the completed Quick Ask transcript into a concise Design Chat
+    /// composer prompt (`Summarize & Transfer →`) without auto-sending or
+    /// mutating the active Design thread's `history`.
+    pub(super) fn assistant_summarize_quick_ask(&mut self, ctx: &egui::Context) {
+        if self.assistant.quick_ask.running
+            || self.assistant.quick_ask_job.is_some()
+            || self.assistant.quick_ask.summarizing
+            || self.assistant.quick_ask_summary_job.is_some()
+        {
+            return;
+        }
+        if !self.assistant.quick_ask.has_completed_entries() {
+            return;
+        }
+        if let Some(direct) = self.assistant.quick_ask.single_short_handoff() {
+            self.finish_quick_ask_handoff(ctx, direct);
+            return;
+        }
+        let Some(prompt) = self.assistant.quick_ask.build_summarize_prompt() else {
+            return;
+        };
+        let choice = match self.chat_model() {
+            Ok(chosen) => chosen,
+            Err(_) => {
+                let fallback = self.assistant.quick_ask.deterministic_handoff_summary();
+                self.finish_quick_ask_handoff(ctx, fallback);
+                return;
+            }
+        };
+        let (grant, _) = match self.chat_grant() {
+            Ok(both) => both,
+            Err(_) => {
+                let fallback = self.assistant.quick_ask.deterministic_handoff_summary();
+                self.finish_quick_ask_handoff(ctx, fallback);
+                return;
+            }
+        };
+
+        let wake_ctx = ctx.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
+        let start = worker::QuickAskStart {
+            profile: choice.model.profile,
+            ai_mode: Some(self.assistant.conversation.ai_privacy_mode),
+            hub_project: self.assistant.conversation.hub_project.clone(),
+            engine_snapshot: self.engine.fork(),
+            grant,
+            prior_messages: Vec::new(),
+            prompt,
+            system_prompt: assistant::threads::QUICK_ASK_SUMMARIZE_SYSTEM_PROMPT,
+            allow_tools: false,
+        };
+        match worker::start_quick_ask(start, choice.model.connect, wake) {
+            Ok(job) => {
+                self.assistant.quick_ask.summarizing = true;
+                self.assistant.quick_ask_summary_job = Some(job);
+            }
+            Err(_) => {
+                let fallback = self.assistant.quick_ask.deterministic_handoff_summary();
+                self.finish_quick_ask_handoff(ctx, fallback);
+            }
+        }
+    }
+
+    fn finish_quick_ask_handoff(&mut self, ctx: &egui::Context, text: String) {
+        self.assistant.quick_ask.summarizing = false;
+        self.assistant.quick_ask_summary_job = None;
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.assistant.composer = trimmed.to_owned();
+        }
+        self.assistant.chat_view = assistant::ChatView::Design;
+        ctx.memory_mut(|m| m.request_focus(assistant::Assistant::composer_id()));
+        ctx.request_repaint();
     }
 
     fn serve_quick_ask(&mut self, ctx: &egui::Context) {
@@ -2491,6 +2583,35 @@ impl App {
             self.assistant.quick_ask_job = None;
             self.assistant.quick_ask.finish(answer, error);
             ctx.request_repaint();
+        }
+
+        let mut summary_finished = None;
+        if let Some(job) = &self.assistant.quick_ask_summary_job {
+            for _ in 0..PER_FRAME {
+                match job.rx.try_recv() {
+                    Ok(worker::FromQuickAsk::TextDelta(_)) => {}
+                    Ok(worker::FromQuickAsk::Done { answer, error }) => {
+                        summary_finished = Some((answer, error));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        summary_finished = Some((
+                            String::new(),
+                            Some("Quick Ask summary stopped without an answer.".into()),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((answer, error)) = summary_finished {
+            let handoff = if error.is_none() && !answer.trim().is_empty() {
+                answer
+            } else {
+                self.assistant.quick_ask.deterministic_handoff_summary()
+            };
+            self.finish_quick_ask_handoff(ctx, handoff);
         }
     }
 
@@ -5164,6 +5285,343 @@ mod tests {
             );
             ax.app.assistant.run = None;
         }
+        Ok(())
+    }
+
+    struct CapturedQuickAskCall {
+        system: String,
+        messages: Vec<(sparksmith_assist::model::Role, String)>,
+        tool_count: usize,
+        max_output_tokens: u32,
+        reasoning: Option<sparksmith_assist::model::reasoning::Reasoning>,
+    }
+
+    struct QuickAskMockBackend {
+        replies: Arc<std::sync::Mutex<std::collections::VecDeque<Result<String, String>>>>,
+        captured: Arc<std::sync::Mutex<Vec<CapturedQuickAskCall>>>,
+    }
+
+    impl sparksmith_assist::model::ModelBackend for QuickAskMockBackend {
+        fn label(&self) -> String {
+            "quick-ask-mock".into()
+        }
+
+        fn send(
+            &mut self,
+            req: &sparksmith_assist::model::ModelRequest<'_>,
+        ) -> sparksmith_assist::Result<sparksmith_assist::model::ModelReply> {
+            let messages = req
+                .messages
+                .iter()
+                .map(|m| {
+                    let text = m
+                        .content
+                        .iter()
+                        .filter_map(|p| match p {
+                            Part::Text { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("");
+                    (m.role, text)
+                })
+                .collect();
+            if let Ok(mut guard) = self.captured.lock() {
+                guard.push(CapturedQuickAskCall {
+                    system: req.system.to_owned(),
+                    messages,
+                    tool_count: req.tools.len(),
+                    max_output_tokens: req.max_output_tokens,
+                    reasoning: req.reasoning,
+                });
+            }
+            let next = self
+                .replies
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or_else(|| Err("no scripted quick ask reply".into()));
+            match next {
+                Ok(text) => Ok(sparksmith_assist::model::ModelReply {
+                    model: "mock-qa".into(),
+                    content: vec![Part::text(text)],
+                    stop: sparksmith_assist::model::StopReason::EndTurn,
+                    usage: sparksmith_assist::usage::Usage::default(),
+                    usage_estimated: false,
+                    relay_meta: None,
+                }),
+                Err(why) => Err(sparksmith_assist::Error::Protocol(why)),
+            }
+        }
+
+        fn count_prompt_tokens(
+            &mut self,
+            _: &sparksmith_assist::model::ModelRequest<'_>,
+        ) -> sparksmith_assist::Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    fn install_quick_ask_mock(
+        ax: &mut super::super::ax_harness::Ax,
+        replies: Vec<Result<String, String>>,
+    ) -> Arc<std::sync::Mutex<Vec<CapturedQuickAskCall>>> {
+        let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            replies,
+        )));
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let q_c = Arc::clone(&queue);
+        let c_c = Arc::clone(&captured);
+        ax.app.assistant.model = Some(ChatModel {
+            profile: sparksmith_assist::model::ModelProfile::openai_compatible("mock-qa", 32_768),
+            connect: Arc::new(move || {
+                Ok(Box::new(QuickAskMockBackend {
+                    replies: Arc::clone(&q_c),
+                    captured: Arc::clone(&c_c),
+                })
+                    as Box<dyn sparksmith_assist::model::ModelBackend>)
+            }),
+        });
+        captured
+    }
+
+    #[test]
+    fn quick_ask_multiturn_passes_clean_prior_messages_and_clear_resets_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut ax = super::super::ax_harness::Ax::new(super::super::Workspace::Pcb)?;
+        let captured = install_quick_ask_mock(
+            &mut ax,
+            vec![
+                Ok("LMR33620 and TPS562201 both fit 24V->3.3V.".into()),
+                Ok("LMR33620 has lower quiescent current (24 uA vs 150 uA).".into()),
+                Ok("Fresh side-quest answer.".into()),
+            ],
+        );
+
+        // Seed Design thread history and record engine revision to assert strict isolation.
+        ax.app.assistant.history.push(Message {
+            role: sparksmith_assist::model::Role::User,
+            content: vec![Part::text("Keep Design history untouched.")],
+        });
+        let design_history_before = ax.app.assistant.history.clone();
+        let rev_before = ax.app.engine.revision();
+
+        // Turn 1
+        ax.app.assistant.chat_view = assistant::ChatView::QuickAsk;
+        ax.app.assistant.quick_ask.composer = "Which 24V->3.3V buck is smallest?".into();
+        ax.app.assistant_action(&ax.ctx, Action::SendQuickAsk);
+        ax.until("quick ask turn 1 finishes", |a| {
+            !a.app.assistant.quick_ask.running && a.app.assistant.quick_ask_job.is_none()
+        })?;
+
+        // Turn 2 follow-up: must pass clean Turn 1 (User, Assistant) + fresh Turn 2 digest/help.
+        ax.app.assistant.quick_ask.composer = "Compare their quiescent current".into();
+        ax.app.assistant_action(&ax.ctx, Action::SendQuickAsk);
+        ax.until("quick ask turn 2 finishes", |a| {
+            !a.app.assistant.quick_ask.running && a.app.assistant.quick_ask_job.is_none()
+        })?;
+
+        // ClearQuickAsk resets multi-turn history so Turn 3 starts fresh.
+        ax.app.assistant_action(&ax.ctx, Action::ClearQuickAsk);
+        assert!(ax.app.assistant.quick_ask.entries.is_empty());
+        assert!(!ax.app.assistant.quick_ask.summarizing);
+
+        ax.app.assistant.quick_ask.composer = "How do I lock a footprint?".into();
+        ax.app.assistant_action(&ax.ctx, Action::SendQuickAsk);
+        ax.until("quick ask turn 3 finishes", |a| {
+            !a.app.assistant.quick_ask.running && a.app.assistant.quick_ask_job.is_none()
+        })?;
+
+        assert_eq!(ax.app.assistant.history, design_history_before);
+        assert_eq!(ax.app.engine.revision(), rev_before);
+
+        let calls = captured.lock().map_err(|_| "captured lock poisoned")?;
+        assert_eq!(calls.len(), 3);
+
+        // Turn 1: 1 message with fresh digest.
+        assert_eq!(calls[0].system, assistant::threads::QUICK_ASK_SYSTEM_PROMPT);
+        assert!(calls[0].tool_count > 0);
+        assert_eq!(calls[0].messages.len(), 1);
+        assert!(
+            calls[0].messages[0]
+                .1
+                .contains("<project_digest read_only=\"true\">")
+        );
+
+        // Turn 2: [User(clean q1), Assistant(clean a1), User(fresh digest + q2)].
+        assert_eq!(calls[1].system, assistant::threads::QUICK_ASK_SYSTEM_PROMPT);
+        assert_eq!(calls[1].messages.len(), 3);
+        assert_eq!(calls[1].messages[0].0, sparksmith_assist::model::Role::User);
+        assert_eq!(calls[1].messages[0].1, "Which 24V->3.3V buck is smallest?");
+        assert!(!calls[1].messages[0].1.contains("<project_digest"));
+        assert!(!calls[1].messages[0].1.contains("<offline_help_hits>"));
+        assert_eq!(
+            calls[1].messages[1].0,
+            sparksmith_assist::model::Role::Assistant
+        );
+        assert_eq!(
+            calls[1].messages[1].1,
+            "LMR33620 and TPS562201 both fit 24V->3.3V."
+        );
+        assert_eq!(calls[1].messages[2].0, sparksmith_assist::model::Role::User);
+        assert!(
+            calls[1].messages[2]
+                .1
+                .contains("<project_digest read_only=\"true\">")
+        );
+        assert!(
+            calls[1].messages[2]
+                .1
+                .contains("Compare their quiescent current")
+        );
+
+        // Turn 3 after ClearQuickAsk: fresh 1-message request (no prior turns).
+        assert_eq!(calls[2].messages.len(), 1);
+        assert!(
+            calls[2].messages[0]
+                .1
+                .contains("How do I lock a footprint?")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quick_ask_summarize_to_design_prefills_composer_distills_and_falls_back_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut ax = super::super::ax_harness::Ax::new(super::super::Workspace::Pcb)?;
+        let captured = install_quick_ask_mock(
+            &mut ax,
+            vec![
+                Ok(
+                    "- **Decision**: Use LMR33620ADDAR for 24V->3.3V (24 uA Iq).\n- **Action**: Replace U2 with LMR33620ADDAR and add 4.7 uH inductor."
+                        .into(),
+                ),
+                Err("network unavailable".into()),
+            ],
+        );
+
+        ax.app.assistant.history.push(Message {
+            role: sparksmith_assist::model::Role::User,
+            content: vec![Part::text("Existing Design turn.")],
+        });
+        let design_history_before = ax.app.assistant.history.clone();
+
+        // 1. Single short completed entry (<= 360 chars) -> instant handoff with ZERO model calls.
+        ax.app.assistant.chat_view = assistant::ChatView::QuickAsk;
+        ax.app
+            .assistant
+            .quick_ask
+            .push_question("Best 3.3V LDO?".into(), Vec::new());
+        ax.app
+            .assistant
+            .quick_ask
+            .finish("Use AP2112K-3.3 in SOT-23-5.".into(), None);
+
+        ax.app
+            .assistant_action(&ax.ctx, Action::SummarizeQuickAskToDesign);
+        assert_eq!(ax.app.assistant.chat_view, assistant::ChatView::Design);
+        assert!(!ax.app.assistant.quick_ask.summarizing);
+        assert!(ax.app.assistant.quick_ask_summary_job.is_none());
+        assert!(
+            ax.app.assistant.job.is_none(),
+            "must NOT auto-send into Design"
+        );
+        assert!(ax.app.assistant.composer.contains("AP2112K-3.3"));
+        assert_eq!(
+            captured.lock().map_err(|_| "lock poisoned")?.len(),
+            0,
+            "single short turn must transfer directly with zero network wait"
+        );
+
+        // 2. Multi-turn Quick Ask -> runs 1-shot allow_tools=false distillation job into composer.
+        ax.app.assistant.chat_view = assistant::ChatView::QuickAsk;
+        ax.app.assistant.composer.clear();
+        ax.app
+            .assistant
+            .quick_ask
+            .push_question("Need 24V input buck instead".into(), Vec::new());
+        ax.app.assistant.quick_ask.finish(
+            "Use LMR33620ADDAR (24V->3.3V, 24 uA Iq) with 4.7 uH inductor.".into(),
+            None,
+        );
+
+        ax.app
+            .assistant_action(&ax.ctx, Action::SummarizeQuickAskToDesign);
+        assert!(ax.app.assistant.quick_ask.summarizing);
+        assert!(ax.app.assistant.quick_ask_summary_job.is_some());
+        ax.until("quick ask distillation finishes", |a| {
+            !a.app.assistant.quick_ask.summarizing
+                && a.app.assistant.quick_ask_summary_job.is_none()
+        })?;
+
+        assert_eq!(ax.app.assistant.chat_view, assistant::ChatView::Design);
+        assert!(
+            ax.app.assistant.job.is_none(),
+            "must NOT auto-send into Design"
+        );
+        assert!(ax.app.assistant.composer.contains("LMR33620ADDAR"));
+        assert_eq!(ax.app.assistant.history, design_history_before);
+
+        // 3. Model error during summarization -> graceful deterministic fallback into composer.
+        ax.app.assistant.chat_view = assistant::ChatView::QuickAsk;
+        ax.app.assistant.composer.clear();
+        ax.app
+            .assistant_action(&ax.ctx, Action::SummarizeQuickAskToDesign);
+        ax.until("quick ask fallback finishes", |a| {
+            !a.app.assistant.quick_ask.summarizing
+                && a.app.assistant.quick_ask_summary_job.is_none()
+        })?;
+
+        assert_eq!(ax.app.assistant.chat_view, assistant::ChatView::Design);
+        assert!(
+            ax.app.assistant.job.is_none(),
+            "must NOT auto-send into Design"
+        );
+        assert!(
+            ax.app
+                .assistant
+                .composer
+                .contains("Summary from Quick Ask:")
+        );
+        assert!(ax.app.assistant.composer.contains("LMR33620ADDAR"));
+        assert_eq!(ax.app.assistant.history, design_history_before);
+
+        // Verify the distillation worker request invariants (no tools, <= 512 tokens, Reasoning::Low).
+        let calls = captured.lock().map_err(|_| "lock poisoned")?;
+        assert_eq!(calls.len(), 2);
+        for call in calls.iter() {
+            assert_eq!(
+                call.system,
+                assistant::threads::QUICK_ASK_SUMMARIZE_SYSTEM_PROMPT
+            );
+            assert_eq!(call.tool_count, 0, "summarization must run with tools: &[]");
+            assert!(
+                call.max_output_tokens <= 512,
+                "summarization max_output_tokens {} must be <= 512",
+                call.max_output_tokens
+            );
+            assert_eq!(
+                call.reasoning,
+                Some(sparksmith_assist::model::reasoning::Reasoning::Low)
+            );
+            assert_eq!(call.messages.len(), 1);
+            assert!(call.messages[0].1.contains("Turn 1:"));
+            assert!(call.messages[0].1.contains("Turn 2:"));
+        }
+
+        // 4. ClearQuickAsk cancels an in-flight summary job and resets `summarizing = false`.
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        ax.app.assistant.quick_ask_summary_job = Some(worker::QuickAskJob {
+            rx,
+            cancel: Arc::clone(&cancel),
+        });
+        ax.app.assistant.quick_ask.summarizing = true;
+        ax.app.assistant_action(&ax.ctx, Action::ClearQuickAsk);
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(ax.app.assistant.quick_ask_summary_job.is_none());
+        assert!(!ax.app.assistant.quick_ask.summarizing);
+        assert!(ax.app.assistant.quick_ask.entries.is_empty());
         Ok(())
     }
 }
