@@ -16,6 +16,7 @@ const MAP: &[(&str, &[&str])] = &[
     ("permission", &[]),
     ("product", &[]),
     ("geometry", &[]),
+    ("label_solve", &["geometry"]),
     ("ids", &[]),
     ("shared", &[]),
     ("diagnostics", &["ids"]),
@@ -80,8 +81,10 @@ const MAP: &[(&str, &[&str])] = &[
         "schematic",
         &[
             "geometry",
+            "label_solve",
             "ids",
             "diagnostics",
+            "functions",
             "library",
             "model",
             "instances",
@@ -94,6 +97,7 @@ const MAP: &[(&str, &[&str])] = &[
         &[
             "rules",
             "geometry",
+            "label_solve",
             "ids",
             "diagnostics",
             "library",
@@ -121,6 +125,7 @@ const MAP: &[(&str, &[&str])] = &[
         &[
             "permission",
             "geometry",
+            "label_solve",
             "ids",
             "diagnostics",
             "units",
