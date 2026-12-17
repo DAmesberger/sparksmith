@@ -335,7 +335,7 @@
               "openWorldHint": false,
               "readOnlyHint": false
             },
-            "description": "Run JS (api, input): query, apply, act, find, describe, show, log, revision.",
+            "description": "Run sync ES2023 JS (no await) with (api, input): api.query(name, params?), api.apply(ops, opts?), api.act(name, params?), api.find(text, opts?), api.describe(name, opts?), api.show(name, params?), api.log(...), api.revision(). Combine read/math/apply/check loops in one call; return compact JSON.",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {
@@ -1084,7 +1084,7 @@
               "openWorldHint": false,
               "readOnlyHint": false
             },
-            "description": "Run JS (api, input): query, apply, act, find, describe, show, log, revision.",
+            "description": "Run sync ES2023 JS (no await) with (api, input): api.query(name, params?), api.apply(ops, opts?), api.act(name, params?), api.find(text, opts?), api.describe(name, opts?), api.show(name, params?), api.log(...), api.revision(). Combine read/math/apply/check loops in one call; return compact JSON.",
             "inputSchema": {
               "additionalProperties": false,
               "properties": {

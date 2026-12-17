@@ -35,6 +35,10 @@
     {
       "change": 26,
       "paid_by": "v0.2.0-beta.2: schematic.auto_layout catalog entry in find reply (measured 423403 bytes, artifact verified)"
+    },
+    {
+      "change": 9656,
+      "paid_by": "v0.2.0-beta.3: 7th QuickJS script verb schema with sync ES2023 api.* signatures and method.md script guidance carried across 14 model requests, plus beta.3 catalog/generator reply fields (measured 433059 bytes, artifact verified)"
     }
   ],
   "estimated_prompt_tokens": [
@@ -69,6 +73,10 @@
     {
       "change": 445,
       "paid_by": "v0.2.0-beta.1: assist.workflow_{start,submit,status} catalog entries and integer-nm schema fields (measured 122946 tokens, artifact verified)"
+    },
+    {
+      "change": 3212,
+      "paid_by": "v0.2.0-beta.3: 7th QuickJS script verb schema with sync ES2023 api.* signatures and method.md script guidance carried across 14 model requests, plus beta.3 catalog/generator reply fields (measured 126158 tokens, artifact verified)"
     }
   ],
   "visible_reply_bytes": [
@@ -119,6 +127,10 @@
     {
       "change": 1192,
       "paid_by": "v0.2.0-beta.1: AISLER & OSH Park fab profiles in rules.fab_profiles, assist.workflow_{start,submit,status}, and integer-nm schema fields in find/describe/apply replies (measured 31658 bytes, artifact verified)"
+    },
+    {
+      "change": 162,
+      "paid_by": "v0.2.0-beta.3: new multi-PCB assembly and mating-port catalog/generator entries in find/describe/library replies (measured 31820 bytes, artifact verified)"
     }
   ]
 }

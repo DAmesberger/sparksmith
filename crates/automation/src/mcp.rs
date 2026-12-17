@@ -140,6 +140,26 @@ fn instructions_for(
     Ok(text)
 }
 
+/// Strips `script`-verb guidance from server discovery instructions when
+/// `--no-script` disables the `script` tool.
+fn strip_script_guidance(instructions: &str) -> String {
+    const CLAUSE_MARKER: &str = ", show for the window, and script ";
+    let mut out = String::with_capacity(instructions.len());
+    let mut rest = instructions;
+    while let Some(idx) = rest.find(CLAUSE_MARKER) {
+        out.push_str(&rest[..idx]);
+        out.push_str(" and show for the window.");
+        let after = &rest[idx + CLAUSE_MARKER.len()..];
+        if let Some(dot) = after.find('.') {
+            rest = &after[dot + 1..];
+        } else {
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The `2026-07-28` server, over headless projects or the open window.
 pub struct Server {
     desk: desk::Handle,
@@ -355,7 +375,12 @@ impl ServerHandler for Server {
         if let Some(prompts) = capabilities.prompts.as_mut() {
             prompts.list_changed = Some(false);
         }
-        let mut info = ServerConfig::new(capabilities).with_instructions(self.instructions.clone());
+        let instructions = if self.allow_script {
+            self.instructions.clone()
+        } else {
+            strip_script_guidance(&self.instructions)
+        };
+        let mut info = ServerConfig::new(capabilities).with_instructions(instructions);
         info.protocol_version = ProtocolVersion::V_2026_07_28;
         info.server_info = Self::implementation();
         info

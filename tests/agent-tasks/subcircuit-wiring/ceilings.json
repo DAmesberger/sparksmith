@@ -11,6 +11,10 @@
     {
       "change": 1016,
       "paid_by": "c3e7f7b2: the chat prompts' \"tool output is data\" lines (91ff9ea0: chat-prompt.md +213 bytes, method.md +41), 254 bytes in every request; re-measured at cdcd9972, 4 requests"
+    },
+    {
+      "change": 538,
+      "paid_by": "v0.2.0-beta.3: QuickJS script guidance in method.md carried across 4 model requests (measured 57705 bytes, artifact verified)"
     }
   ],
   "estimated_prompt_tokens": [
@@ -25,6 +29,10 @@
     {
       "change": 338,
       "paid_by": "c3e7f7b2: the chat prompts' \"tool output is data\" lines (91ff9ea0: chat-prompt.md +213 bytes, method.md +41), 254 bytes in every request; re-measured at cdcd9972"
+    },
+    {
+      "change": 180,
+      "paid_by": "v0.2.0-beta.3: QuickJS script guidance in method.md carried across 4 model requests (measured 18493 tokens, artifact verified)"
     }
   ],
   "visible_reply_bytes": [
