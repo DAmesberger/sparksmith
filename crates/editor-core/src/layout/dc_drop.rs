@@ -22,6 +22,16 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 
+pub mod kkt_tree;
+pub mod multigrid;
+
+pub use kkt_tree::{
+    BranchCurrentBasis, KktBranchSizing, KktTreeConfig, KktTreePlan, LoadSink, PdnDiagnostic,
+    PdnDiagnosticKind, ReturnViaPlan, SupplySource, ViaClusterPlan, derive_rail_power_tree,
+    plan_return_vias, plan_via_cluster, size_rail_kkt_tree,
+};
+pub use multigrid::{MultigridHierarchy, MultigridMode, MultigridPdnBackend};
+
 /// Standard annealed copper resistivity at 20 °C (IEC 60028 / IACS), Ω·mm
 /// (`1.7241e-8 Ω·m`).
 pub const COPPER_RESISTIVITY_OHM_MM: f64 = 1.7241e-5;
@@ -492,11 +502,32 @@ pub trait PdnGridBackend: Send + Sync {
     fn solve_grid(&self, system: &DcGridSystem) -> PdnGridSolution;
 }
 
-/// Deterministic pure-Rust CPU Jacobi-preconditioned Conjugate Gradient backend.
+/// Deterministic pure-Rust CPU $O(N)$ Geometric Multigrid backend (default).
+///
+/// Uses [`MultigridPdnBackend`] (symmetric V-cycle preconditioned CG with
+/// Red-Black Gauss-Seidel smoothing, operator-masked bilinear prolongation,
+/// exact transpose full-weighting restriction, and exact coarsest Cholesky),
+/// falling back to [`JacobiPcgPdnBackend`] only if an exotic disconnected
+/// corner case ever exceeds the multigrid budget.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CpuPdnGridBackend;
 
 impl PdnGridBackend for CpuPdnGridBackend {
+    fn solve_grid(&self, system: &DcGridSystem) -> PdnGridSolution {
+        let mg_sol = MultigridPdnBackend::default().solve_grid(system);
+        if mg_sol.converged {
+            return mg_sol;
+        }
+        JacobiPcgPdnBackend.solve_grid(system)
+    }
+}
+
+/// Reference deterministic pure-Rust CPU Jacobi-preconditioned Conjugate
+/// Gradient backend, retained for numerical equivalence testing and fallback.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JacobiPcgPdnBackend;
+
+impl PdnGridBackend for JacobiPcgPdnBackend {
     fn solve_grid(&self, system: &DcGridSystem) -> PdnGridSolution {
         let total = system.nx * system.ny;
         let mut full_v = vec![0.0_f64; total];
