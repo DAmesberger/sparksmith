@@ -32,8 +32,7 @@ use sparksmith_assembly::{
     NetBridgePurpose, NetDomain, PinMapMode, PortRef, ResolvedAssembly, ResolvedFfc,
     ResolvedHarness, ResolvedInterconnect, ResolvedPort, TransformSpec, UnifiedAssemblyBom, bom,
     build_unified_bom_with_resolved, check_placed_port_compatibility,
-    check_resolved_assembly_with_mechanical_meshes, classify_net_name,
-    collect_assembly_mesh_parts,
+    check_resolved_assembly_with_mechanical_meshes, classify_net_name, collect_assembly_mesh_parts,
 };
 use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
 use sparksmith_core::fabrication::panel_suggest::DepanelPreference;

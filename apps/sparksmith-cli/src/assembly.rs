@@ -141,9 +141,13 @@ struct LoadedCliAssembly {
 
 fn load_assembly_check_context(asm_path: &Path) -> Result<LoadedCliAssembly> {
     if is_container_path(asm_path) {
-        let multi = sparksmith_io::persistence::read_multi_board_project(asm_path).map_err(
-            |e| format!("cannot open multi-board project '{}': {e}", asm_path.display()),
-        )?;
+        let multi =
+            sparksmith_io::persistence::read_multi_board_project(asm_path).map_err(|e| {
+                format!(
+                    "cannot open multi-board project '{}': {e}",
+                    asm_path.display()
+                )
+            })?;
         let asm_entry_path = multi
             .assemblies
             .first()

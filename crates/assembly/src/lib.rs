@@ -37,10 +37,6 @@ pub use erc::{
     check_assembly_with_mechanical_meshes, check_assembly_with_solver, check_resolved_assembly,
     check_resolved_assembly_with_mechanical_meshes, classify_net_name,
 };
-pub use interference::{
-    FLUSH_TOL_MM, InterferenceHit, MechanicalSolidMesh, PreparedSolidMesh, shrink_aabb,
-    triangle_intersects_aabb,
-};
 pub use ffc::{FfcFoldTopology, FfcPinOrder, FlexInterconnectInput, ResolvedFfc};
 pub use flex::{
     bend_region_from_bend_line, build_flex_stiffener_meshes, effective_bend_regions,
@@ -52,6 +48,10 @@ pub use interconnect::{
     ElectricalPinEdge, InterconnectContext, InterconnectModel, InterconnectSweepSegment,
     ResolvedInterconnect, ResolvedInterconnectDetail, collect_assembly_mesh_parts,
     resolve_all_interconnects,
+};
+pub use interference::{
+    FLUSH_TOL_MM, InterferenceHit, MechanicalSolidMesh, PreparedSolidMesh, shrink_aabb,
+    triangle_intersects_aabb,
 };
 pub use mates::{Aabb3, ResolvedAssembly, ResolvedBoard, ResolvedMechanical, ResolvedPort};
 pub use mesh::{

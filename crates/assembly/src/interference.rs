@@ -80,12 +80,7 @@ fn finite3(p: [f64; 3]) -> bool {
 /// - 3 AABB face normal axes (`X`, `Y`, `Z`),
 /// - 9 edge cross-product axes (`u_i × f_j`),
 /// - 1 triangle plane normal axis (`f_0 × f_1`).
-pub fn triangle_intersects_aabb(
-    v0: [f64; 3],
-    v1: [f64; 3],
-    v2: [f64; 3],
-    aabb: &Aabb3,
-) -> bool {
+pub fn triangle_intersects_aabb(v0: [f64; 3], v1: [f64; 3], v2: [f64; 3], aabb: &Aabb3) -> bool {
     let c = aabb.center();
     let e = [
         (aabb.max[0] - aabb.min[0]) * 0.5,
@@ -278,7 +273,9 @@ impl PreparedSolidMesh {
             }
             if node.count > 0 {
                 let start = node.first_or_left as usize;
-                let end = start.saturating_add(node.count as usize).min(self.tris.len());
+                let end = start
+                    .saturating_add(node.count as usize)
+                    .min(self.tris.len());
                 if let Some(slice) = self.tris.get(start..end) {
                     for tri in slice {
                         if !aabbs_overlap(&tri.aabb, &shrunk) {
@@ -333,7 +330,10 @@ impl PreparedSolidMesh {
         let to_world = |q: [f64; 3]| -> [f64; 3] {
             add3(
                 origin,
-                add3(scale3(x_ax, q[0]), add3(scale3(y_ax, q[1]), scale3(z_ax, q[2]))),
+                add3(
+                    scale3(x_ax, q[0]),
+                    add3(scale3(y_ax, q[1]), scale3(z_ax, q[2])),
+                ),
             )
         };
         let to_local = |p: [f64; 3]| -> [f64; 3] {
@@ -342,14 +342,46 @@ impl PreparedSolidMesh {
         };
 
         let corners = [
-            [shrunk_local.min[0], shrunk_local.min[1], shrunk_local.min[2]],
-            [shrunk_local.max[0], shrunk_local.min[1], shrunk_local.min[2]],
-            [shrunk_local.min[0], shrunk_local.max[1], shrunk_local.min[2]],
-            [shrunk_local.max[0], shrunk_local.max[1], shrunk_local.min[2]],
-            [shrunk_local.min[0], shrunk_local.min[1], shrunk_local.max[2]],
-            [shrunk_local.max[0], shrunk_local.min[1], shrunk_local.max[2]],
-            [shrunk_local.min[0], shrunk_local.max[1], shrunk_local.max[2]],
-            [shrunk_local.max[0], shrunk_local.max[1], shrunk_local.max[2]],
+            [
+                shrunk_local.min[0],
+                shrunk_local.min[1],
+                shrunk_local.min[2],
+            ],
+            [
+                shrunk_local.max[0],
+                shrunk_local.min[1],
+                shrunk_local.min[2],
+            ],
+            [
+                shrunk_local.min[0],
+                shrunk_local.max[1],
+                shrunk_local.min[2],
+            ],
+            [
+                shrunk_local.max[0],
+                shrunk_local.max[1],
+                shrunk_local.min[2],
+            ],
+            [
+                shrunk_local.min[0],
+                shrunk_local.min[1],
+                shrunk_local.max[2],
+            ],
+            [
+                shrunk_local.max[0],
+                shrunk_local.min[1],
+                shrunk_local.max[2],
+            ],
+            [
+                shrunk_local.min[0],
+                shrunk_local.max[1],
+                shrunk_local.max[2],
+            ],
+            [
+                shrunk_local.max[0],
+                shrunk_local.max[1],
+                shrunk_local.max[2],
+            ],
         ]
         .map(to_world);
         let world_aabb = Aabb3::from_points(corners)?;
@@ -368,7 +400,9 @@ impl PreparedSolidMesh {
             }
             if node.count > 0 {
                 let start = node.first_or_left as usize;
-                let end = start.saturating_add(node.count as usize).min(self.tris.len());
+                let end = start
+                    .saturating_add(node.count as usize)
+                    .min(self.tris.len());
                 if let Some(slice) = self.tris.get(start..end) {
                     for tri in slice {
                         if !aabbs_overlap(&tri.aabb, &world_aabb) {
@@ -466,7 +500,9 @@ impl PreparedSolidMesh {
             }
             if node.count > 0 {
                 let start = node.first_or_left as usize;
-                let end = start.saturating_add(node.count as usize).min(self.tris.len());
+                let end = start
+                    .saturating_add(node.count as usize)
+                    .min(self.tris.len());
                 if let Some(slice) = self.tris.get(start..end) {
                     for tri in slice {
                         if !ray_hits_aabb(origin, inv_dir, &tri.aabb) {
@@ -630,7 +666,8 @@ fn build_bvh_node(
         split = start + i;
         if split == start || split == end {
             let half = slice.len() / 2;
-            slice.select_nth_unstable_by(half, |a, b| a.centroid[axis].total_cmp(&b.centroid[axis]));
+            slice
+                .select_nth_unstable_by(half, |a, b| a.centroid[axis].total_cmp(&b.centroid[axis]));
             split = start + half;
         }
     }

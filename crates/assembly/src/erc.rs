@@ -1281,7 +1281,14 @@ fn check_3d_collisions_and_clearance(
     //        board substrate, populated 3D component body, and connector opening/port
     //        keepout envelope.
     if !mechanical_meshes.is_empty() {
-        check_solid_mechanical_interference(spec, resolved, projects, &volumes, mechanical_meshes, findings);
+        check_solid_mechanical_interference(
+            spec,
+            resolved,
+            projects,
+            &volumes,
+            mechanical_meshes,
+            findings,
+        );
     }
 }
 
@@ -1493,14 +1500,9 @@ fn check_solid_mechanical_interference(
                     continue;
                 }
 
-                if let Some(hit) = mesh.intersect_oriented_box(
-                    origin,
-                    x_ax,
-                    y_ax,
-                    z_ax,
-                    &local_box,
-                    FLUSH_TOL_MM,
-                ) {
+                if let Some(hit) =
+                    mesh.intersect_oriented_box(origin, x_ax, y_ax, z_ax, &local_box, FLUSH_TOL_MM)
+                {
                     let body_label = format_body_label(mesh);
                     findings.push(AssemblyFinding {
                         code: "assembly.enclosure_opening_blocked".into(),

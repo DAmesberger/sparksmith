@@ -2487,7 +2487,11 @@ fn make_clean_board_with_component(
         .ok_or("demo package missing")?;
     pkg.definition.model = sparksmith_core::library::PackageModel::default();
     pkg.definition.placement = sparksmith_core::library::ModelPlacement::default();
-    pkg.definition.envelope_nm = [nm(envelope_mm[0])?, nm(envelope_mm[1])?, nm(envelope_mm[2])?];
+    pkg.definition.envelope_nm = [
+        nm(envelope_mm[0])?,
+        nm(envelope_mm[1])?,
+        nm(envelope_mm[2])?,
+    ];
     pkg.definition.terminals = vec![PackageTerminal {
         id: PackageTerminalId(1),
         designation: "1".into(),
@@ -2604,7 +2608,12 @@ fn solid_enclosure_misaligned_top_lid_slices_tall_2x3_pin_header() -> Fallible {
     )?;
     let mut spec = AssemblySpec::new(
         "sparkbench-lid-repro",
-        vec![rigid_board("main", Some("A"), true, TransformSpec::IDENTITY)],
+        vec![rigid_board(
+            "main",
+            Some("A"),
+            true,
+            TransformSpec::IDENTITY,
+        )],
     );
     spec.linked_mechanicals
         .push(LinkedMechanicalRef::new("enclosure", "enclosure.sc"));
@@ -2664,13 +2673,14 @@ fn solid_enclosure_ray_cast_catches_component_buried_inside_thick_wall() -> Fall
     projects.insert("main".to_owned(), &proj);
 
     // Solid block strictly enclosing R1 ([29..31, 19.4..20.6, 1.6..2.4]) with margin on all 6 sides.
-    let thick_wall = solid_box_mesh("enclosure", "ThickBlock", [20.0, 10.0, 1.55], [40.0, 30.0, 20.0]);
-    let report = check_assembly_with_mechanical_meshes(
-        &spec,
-        &projects,
-        &AcyclicTreeSolver,
-        &[thick_wall],
-    )?;
+    let thick_wall = solid_box_mesh(
+        "enclosure",
+        "ThickBlock",
+        [20.0, 10.0, 1.55],
+        [40.0, 30.0, 20.0],
+    );
+    let report =
+        check_assembly_with_mechanical_meshes(&spec, &projects, &AcyclicTreeSolver, &[thick_wall])?;
     assert!(!report.passed());
     let hit = report
         .findings
@@ -2706,7 +2716,12 @@ fn solid_enclosure_flush_seated_board_and_standoff_zero_false_positives() -> Fal
     let mut projects = BTreeMap::new();
     projects.insert("main".to_owned(), &proj);
 
-    let shelf = solid_box_mesh("enclosure", "BottomShelf", [0.0, 0.0, -2.0], [50.0, 40.0, 0.0]);
+    let shelf = solid_box_mesh(
+        "enclosure",
+        "BottomShelf",
+        [0.0, 0.0, -2.0],
+        [50.0, 40.0, 0.0],
+    );
     let lid_boss = solid_box_mesh(
         "enclosure",
         "LidBoss",
@@ -2778,13 +2793,14 @@ fn solid_enclosure_solid_wall_blocks_usbc_opening_keepout() -> Fallible {
 
     // Solid front wall at y = -4.0..-2.0 mm (J1 body stops at y = +0.5 mm so ZERO body collision,
     // but J1's opening keepout shoots from y = +0.25 to -11.5 mm straight through the solid wall!).
-    let front_wall = solid_box_mesh("enclosure", "FrontWall", [-2.0, -4.0, -2.0], [62.0, -2.0, 15.0]);
-    let report = check_assembly_with_mechanical_meshes(
-        &spec,
-        &projects,
-        &AcyclicTreeSolver,
-        &[front_wall],
-    )?;
+    let front_wall = solid_box_mesh(
+        "enclosure",
+        "FrontWall",
+        [-2.0, -4.0, -2.0],
+        [62.0, -2.0, 15.0],
+    );
+    let report =
+        check_assembly_with_mechanical_meshes(&spec, &projects, &AcyclicTreeSolver, &[front_wall])?;
     assert!(!report.passed());
     assert!(
         !report.has_code("assembly.enclosure_collision_3d"),
@@ -2862,7 +2878,12 @@ fn solid_enclosure_aligned_cutouts_pass_with_zero_errors() -> Fallible {
     projects.insert("main".to_owned(), &proj);
 
     let bottom = solid_box_mesh("enclosure", "Bottom", [-2.0, -4.0, -2.0], [62.0, 44.0, 0.0]);
-    let top = solid_box_mesh("enclosure", "TopLid", [-2.0, -4.0, 12.0], [62.0, 44.0, 14.0]);
+    let top = solid_box_mesh(
+        "enclosure",
+        "TopLid",
+        [-2.0, -4.0, 12.0],
+        [62.0, 44.0, 14.0],
+    );
     let front_with_cutout = merge_solid_boxes(
         "enclosure",
         "FrontWall",
@@ -2873,7 +2894,12 @@ fn solid_enclosure_aligned_cutouts_pass_with_zero_errors() -> Fallible {
             ([25.0, -4.0, port_z + 2.5], [35.0, -2.0, 12.0]),
         ],
     );
-    let back = solid_box_mesh("enclosure", "BackWall", [-2.0, 42.0, 0.0], [62.0, 44.0, 12.0]);
+    let back = solid_box_mesh(
+        "enclosure",
+        "BackWall",
+        [-2.0, 42.0, 0.0],
+        [62.0, 44.0, 12.0],
+    );
 
     let report = check_assembly_with_mechanical_meshes(
         &spec,

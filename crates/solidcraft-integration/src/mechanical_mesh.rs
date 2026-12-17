@@ -17,7 +17,9 @@ use crate::native::Native;
 use solidcraft_engine::doc::joints::{occurrence_world, resolve_origin};
 use solidcraft_engine::doc::{Mat, mat_mul, naming};
 use solidcraft_engine::kernel::{FaceSurface, face_surface};
-use sparksmith_assembly::{AssemblySpec, LinkedMechanicalRef, MechanicalSolidMesh, ResolvedAssembly};
+use sparksmith_assembly::{
+    AssemblySpec, LinkedMechanicalRef, MechanicalSolidMesh, ResolvedAssembly,
+};
 use sparksmith_core::geometry::Transform3;
 use sparksmith_core::interface::package::{PlacedPort, PlacedPortOwner};
 use sparksmith_core::library::port::{Keying, PortGender, PortInterface};
@@ -263,7 +265,12 @@ fn load_one_linked_mechanical(
 ) -> Option<LoadedMechanicalDesign> {
     // 1. Prefer an external `.sc` / `.solidcraft` file on disk when `design_path` resolves.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(raw) = lm.design_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = lm
+        .design_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let p = Path::new(raw);
         if is_solidcraft_path(p) {
             let resolved_path: PathBuf = if p.is_absolute() {
