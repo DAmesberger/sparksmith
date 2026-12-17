@@ -1460,23 +1460,23 @@ pub fn resolve_mixed_panel_stackup<'a>(
         )));
     }
     if mask_top || mask_bottom {
-        let mask_colours: BTreeSet<String> = participating
+        let mask_colours: BTreeSet<&str> = participating
             .iter()
-            .map(|p| format!("{:?}", p.fabrication.mask_colour))
+            .map(|p| p.fabrication.mask_colour.label())
             .collect();
         if mask_colours.len() > 1 {
-            let joined: Vec<String> = mask_colours.into_iter().collect();
+            let joined: Vec<&str> = mask_colours.into_iter().collect();
             return Err(Error::Invalid(format!(
                 "fabrication.mixed_panel.stackup_mismatch: participating boards disagree on solder mask colour ({})",
                 joined.join(" vs "),
             )));
         }
-        let mask_finishes: BTreeSet<String> = participating
+        let mask_finishes: BTreeSet<&str> = participating
             .iter()
-            .map(|p| format!("{:?}", p.fabrication.mask_finish))
+            .map(|p| p.fabrication.mask_finish.label())
             .collect();
         if mask_finishes.len() > 1 {
-            let joined: Vec<String> = mask_finishes.into_iter().collect();
+            let joined: Vec<&str> = mask_finishes.into_iter().collect();
             return Err(Error::Invalid(format!(
                 "fabrication.mixed_panel.stackup_mismatch: participating boards disagree on solder mask finish ({})",
                 joined.join(" vs "),
@@ -1484,12 +1484,12 @@ pub fn resolve_mixed_panel_stackup<'a>(
         }
     }
     if silkscreen_top || silkscreen_bottom {
-        let silk_colours: BTreeSet<String> = participating
+        let silk_colours: BTreeSet<&str> = participating
             .iter()
-            .map(|p| format!("{:?}", p.fabrication.silkscreen_colour))
+            .map(|p| p.fabrication.silkscreen_colour.label())
             .collect();
         if silk_colours.len() > 1 {
-            let joined: Vec<String> = silk_colours.into_iter().collect();
+            let joined: Vec<&str> = silk_colours.into_iter().collect();
             return Err(Error::Invalid(format!(
                 "fabrication.mixed_panel.stackup_mismatch: participating boards disagree on silkscreen colour ({})",
                 joined.join(" vs "),

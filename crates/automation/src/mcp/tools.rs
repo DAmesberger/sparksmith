@@ -41,8 +41,8 @@ pub const MAX_NAME: usize = 128;
 pub const FIND_LIMIT: usize = 10;
 pub const MAX_FIND_LIMIT: usize = 50;
 /// The most bytes `tools/list`'s tools may take: seven verbs, held within
-/// 4 KB.
-pub const TOOLS_BUDGET: usize = 4_096;
+/// 4.5 KB.
+pub const TOOLS_BUDGET: usize = 4_608;
 
 pub const FIND: &str = "find";
 pub const DESCRIBE: &str = "describe";
@@ -220,7 +220,7 @@ fn build() -> Vec<Tool> {
         tool(
             SCRIPT,
             "Run JS workflow",
-            "Run JS (api, input): query, apply, act, find, describe, show, log, revision.",
+            "Run sync ES2023 JS (no await) with (api, input): api.query(name, params?), api.apply(ops, opts?), api.act(name, params?), api.find(text, opts?), api.describe(name, opts?), api.show(name, params?), api.log(...), api.revision(). Combine read/math/apply/check loops in one call; return compact JSON.",
             schema::<super::script::ScriptArgs>(),
             metadata::annotations(Class::Edit, false),
         ),

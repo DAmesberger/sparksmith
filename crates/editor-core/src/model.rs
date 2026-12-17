@@ -630,6 +630,11 @@ impl MaskColour {
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|c| c.id() == id)
     }
+
+    /// The colour in the user's words ("green", "matte black", …).
+    pub fn label(self) -> &'static str {
+        self.id()
+    }
 }
 
 /// Soldermask surface texture.
@@ -640,6 +645,17 @@ pub enum MaskFinish {
     Gloss,
     Satin,
     Matte,
+}
+
+impl MaskFinish {
+    /// The finish in the user's words ("gloss", "satin", "matte").
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gloss => "gloss",
+            Self::Satin => "satin",
+            Self::Matte => "matte",
+        }
+    }
 }
 
 /// Surface finish plated over copper that the mask leaves exposed.
@@ -704,6 +720,17 @@ pub enum SilkscreenColour {
     White,
     Black,
     Yellow,
+}
+
+impl SilkscreenColour {
+    /// The colour in the user's words ("white", "black", "yellow").
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::White => "white",
+            Self::Black => "black",
+            Self::Yellow => "yellow",
+        }
+    }
 }
 
 /// Board fabrication attributes: the finish choices a fabricator builds.

@@ -92,7 +92,7 @@ fn apertures(text: &str) -> BTreeMap<String, (String, Vec<f64>)> {
 #[test]
 fn every_file_of_an_export_follows_the_chosen_profile() -> Fallible<()> {
     let mut project = Engine::showcase()?.project().clone();
-    project.production.project_id = Some(ID.into());
+    project.production.board_id = Some(ID.into());
     assert_eq!(project.rules.profile.as_ref(), Some(&own()?));
     let other = other()?;
     let checks = Default::default();

@@ -456,6 +456,96 @@ fn no_script_toggle_omits_script_tool_and_refuses_calls() -> Fallible<()> {
         // Core verbs continue working normally.
         let inspected = c.ok(QUERY, json!({"name": "project.inspect"})).await?;
         assert!(inspected["revision"].is_u64());
+
+        // Discovery instructions omit the disabled `script` tool.
+        let instructions = c
+            .client
+            .peer_info()
+            .and_then(|info| info.instructions.clone())
+            .ok_or("missing discovery instructions")?;
+        assert!(
+            !instructions.to_ascii_lowercase().contains("script"),
+            "expected --no-script instructions to omit script: {instructions}"
+        );
+        assert!(
+            instructions.contains("show for the window."),
+            "expected core verb sentence preserved: {instructions}"
+        );
+        c.close().await
+    })?
+}
+
+#[test]
+fn partial_commit_error_payload_reports_revision_calls_and_logs() -> Fallible<()> {
+    let dir = tempfile::tempdir()?;
+    block_on(async move {
+        let c = Connection::open(Mode::AutoAllowEdits, dir.path()).await?;
+        let before = c
+            .ok(
+                QUERY,
+                json!({"name": "project.inspect", "params": {"at": "/project/board_size"}}),
+            )
+            .await?;
+        let start_rev = before["revision"].as_u64().ok_or("start rev")?;
+
+        // 1. Script commits an api.apply, logs progress, then throws a runtime error.
+        let (err_val, failed) = c
+            .call(
+                SCRIPT,
+                json!({
+                    "code": r#"
+                        api.apply([{ op: "board.set_rectangle", params: { size: [42, 31] } }]);
+                        api.log("committed step 1");
+                        throw new Error("boom after commit");
+                    "#,
+                }),
+            )
+            .await?;
+        assert!(failed, "expected runtime failure: {err_val}");
+        assert_eq!(err_val["code"], "script.runtime", "{err_val}");
+        assert_eq!(err_val["revision"], start_rev + 1, "{err_val}");
+        assert!(
+            err_val["calls"].as_u64().is_some_and(|n| n >= 1),
+            "{err_val}"
+        );
+        assert!(
+            err_val["project"].as_str().is_some_and(|p| !p.is_empty()),
+            "{err_val}"
+        );
+        assert_eq!(err_val["logs"], json!(["committed step 1"]), "{err_val}");
+
+        // 2. Script commits another api.apply, logs progress, then exhausts fuel budget.
+        let (budget_val, failed) = c
+            .call(
+                SCRIPT,
+                json!({
+                    "code": r#"
+                        api.apply([{ op: "board.set_rectangle", params: { size: [48, 36] } }]);
+                        api.log("committed step 2");
+                        while (true) {}
+                    "#,
+                }),
+            )
+            .await?;
+        assert!(failed, "expected budget failure: {budget_val}");
+        assert_eq!(budget_val["code"], "script.budget", "{budget_val}");
+        assert_eq!(budget_val["revision"], start_rev + 2, "{budget_val}");
+        assert!(
+            budget_val["calls"].as_u64().is_some_and(|n| n >= 1),
+            "{budget_val}"
+        );
+        assert!(
+            budget_val["project"]
+                .as_str()
+                .is_some_and(|p| !p.is_empty()),
+            "{budget_val}"
+        );
+        assert_eq!(
+            budget_val["logs"],
+            json!(["committed step 2"]),
+            "{budget_val}"
+        );
+
         c.close().await
     })?
 }

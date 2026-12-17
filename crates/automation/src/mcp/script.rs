@@ -24,7 +24,7 @@ pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 /// Fuel budget for syntax checking / compiling one workflow script.
 pub const SCRIPT_COMPILE_FUEL: u64 = 10_000_000;
 /// Fuel budget for executing one workflow script.
-pub const SCRIPT_EVAL_FUEL: u64 = 50_000_000;
+pub const SCRIPT_EVAL_FUEL: u64 = 250_000_000;
 /// Maximum engine/catalog host calls (`query`, `apply`, `act`, `find`,
 /// `describe`, `show`) a single script invocation may issue.
 pub const MAX_HOST_CALLS: usize = 128;
@@ -553,6 +553,26 @@ pub fn run(calls: &mut dyn Calls, args: ScriptArgs) -> Value {
     run_with_limits(calls, args, SCRIPT_EVAL_FUEL, MAX_OUTPUT_BYTES)
 }
 
+fn failure_with_state(
+    code: &str,
+    message: String,
+    project: Option<&str>,
+    revision: Option<u64>,
+    calls: usize,
+    logs: &[String],
+) -> Value {
+    let mut err = desk::failure(code, message);
+    if let Some(obj) = err.get_mut("error").and_then(Value::as_object_mut) {
+        if let Some(p) = project {
+            obj.insert("project".into(), json!(p));
+        }
+        obj.insert("revision".into(), revision.map_or(Value::Null, Value::from));
+        obj.insert("calls".into(), json!(calls));
+        obj.insert("logs".into(), json!(logs));
+    }
+    err
+}
+
 fn run_with_limits(
     calls: &mut dyn Calls,
     args: ScriptArgs,
@@ -560,12 +580,16 @@ fn run_with_limits(
     max_output_bytes: usize,
 ) -> Value {
     if args.code.len() > MAX_SCRIPT_BYTES {
-        return desk::failure(
+        return failure_with_state(
             "script.budget",
             format!(
                 "script is {} bytes; at most {MAX_SCRIPT_BYTES}",
                 args.code.len()
             ),
+            args.project.as_deref(),
+            None,
+            0,
+            &[],
         );
     }
 
@@ -601,17 +625,28 @@ fn run_with_limits(
     // Always close any synthetic undo turn opened for this script.
     bridge.close_turn();
 
+    let err_with_state = |code: &str, message: String, b: &Bridge<'_>| -> Value {
+        failure_with_state(
+            code,
+            message,
+            b.project.as_deref(),
+            b.revision,
+            b.calls_used,
+            &b.logs,
+        )
+    };
+
     let outcome = match eval_result {
         Ok(outcome) => outcome,
-        Err(ScriptError::Compile(msg)) => return desk::failure("script.syntax", msg),
+        Err(ScriptError::Compile(msg)) => return err_with_state("script.syntax", msg, &bridge),
         Err(ScriptError::Budget(msg)) => {
             if let Some((code, last_msg)) = &bridge.last_host_err
                 && code == "script.call_limit"
                 && last_msg == &msg
             {
-                return desk::failure("script.call_limit", msg);
+                return err_with_state("script.call_limit", msg, &bridge);
             }
-            return desk::failure("script.budget", msg);
+            return err_with_state("script.budget", msg, &bridge);
         }
         Err(ScriptError::Runtime(msg) | ScriptError::Reference(msg)) => {
             if let Some((code, last_msg)) = &bridge.last_host_err
@@ -620,9 +655,9 @@ fn run_with_limits(
                     || code == "script.call_limit"
                     || code.starts_with("gate."))
             {
-                return desk::failure(code, msg);
+                return err_with_state(code, msg, &bridge);
             }
-            return desk::failure("script.runtime", msg);
+            return err_with_state("script.runtime", msg, &bridge);
         }
     };
 
@@ -631,9 +666,10 @@ fn run_with_limits(
         .map(|bytes| bytes.len())
         .unwrap_or(usize::MAX);
     if serialized_len > max_output_bytes {
-        return desk::failure(
+        return err_with_state(
             "script.output_too_large",
             format!("script return value is {serialized_len} bytes; at most {max_output_bytes}"),
+            &bridge,
         );
     }
 

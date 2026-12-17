@@ -56,15 +56,15 @@ pub const DEFAULT_WIRE_MAX_CROSSINGS: u8 = 1;
 /// Default maximum Manhattan distance (mm) for direct orthogonal signal wires.
 pub const DEFAULT_WIRE_MAX_DISTANCE_MM: f64 = 80.0;
 /// Minimum clearance kept between symbol bounding boxes within a cluster (mm).
-/// Sized to keep refdes, value, and MPN annotations from colliding across adjacent symbols.
-const SYMBOL_MARGIN_MM: f64 = 8.89;
+/// Added on top of `unit_full_bounds` (which already reserves visual label/port clearance).
+const SYMBOL_MARGIN_MM: f64 = 3.81;
 /// Preferred wire gap between a parent IC/connector pin and its glued companion (mm).
-/// Reserves horizontal clearance for protruding net-label flags on multi-pin connectors.
-const COMPANION_GAP_MM: f64 = 12.7;
+/// Added on top of `unit_full_bounds` horizontal label clearance.
+const COMPANION_GAP_MM: f64 = 5.08;
 /// Horizontal channel gap between functional columns (mm).
-const COL_GAP_MM: f64 = 35.56;
+const COL_GAP_MM: f64 = 25.4;
 /// Vertical gap between stacked groups/blocks in a column (mm).
-const ROW_GAP_MM: f64 = 22.86;
+const ROW_GAP_MM: f64 = 17.78;
 /// Margin inside the sheet page frame from top-left (mm).
 const PAGE_MARGIN_MM: f64 = 20.32;
 /// Padding around a block's members for its dashed `SheetBlockRegion` (mm).
@@ -607,8 +607,21 @@ fn unit_full_bounds(unit: &PlacedUnit, fallback: Point) -> Bounds {
         .unwrap_or_else(|| Bounds::point(fallback));
     // Reserve horizontal clearance for attached net-label flags and long MPN text,
     // plus vertical clearance for power/GND port symbols attached to pins.
-    let label_x_pad = if unit.pins.len() >= 6 { 10.16 } else { 5.08 };
-    let label_y_pad = 3.81;
+    // Keep 2-pin passives compact so crystal load caps and decoupling pairs stay tight.
+    let label_x_pad = if unit.pins.len() >= 6 {
+        10.16
+    } else if unit.pins.len() >= 3 {
+        5.08
+    } else {
+        1.27
+    };
+    let label_y_pad = if unit.pins.len() >= 6 {
+        3.81
+    } else if unit.pins.len() >= 3 {
+        2.54
+    } else {
+        1.27
+    };
     Bounds {
         min: [base.min[0] - label_x_pad, base.min[1] - label_y_pad],
         max: [base.max[0] + label_x_pad, base.max[1] + label_y_pad],
@@ -1778,7 +1791,7 @@ fn find_best_signal_parent(
     child_nets: &[(usize, TerminalId)],
     is_anchor: &impl Fn(Id) -> bool,
 ) -> Option<(Id, Id)> {
-    let mut best: Option<(u8, usize, Id, Id)> = None;
+    let mut best: Option<(u8, u8, usize, Id, Id)> = None;
     for &(ni, _) in child_nets {
         let net = &net_infos[ni];
         if net.is_power || net.sheet_terminals.len() > 6 {
@@ -1794,16 +1807,35 @@ fn find_best_signal_parent(
             let p_block = instances::blocks::block_of(project, ep.instance).map(|b| b.id);
             let block_rank: u8 = match (child_block, p_block) {
                 (Some(a), Some(b)) if a == b => 0,
-                (None, _) => 1,
+                (None, Some(_)) => 1,
+                (None, None) => 2,
                 _ => continue,
             };
-            let cand = (block_rank, net.sheet_terminals.len(), ep.instance, net.id);
+            // Prefer active/IC anchors over passive connectors for inline series parts.
+            let is_connector: u8 = project.drawing_instance(ep.instance).map_or(1, |inst| {
+                let (prefix, _, _) = component_text_haystack(project, inst);
+                let des_prefix: String = inst
+                    .designator
+                    .chars()
+                    .take_while(char::is_ascii_alphabetic)
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                let is_conn = |p: &str| matches!(p, "J" | "P" | "CN" | "CON" | "HDR");
+                u8::from(is_conn(prefix.as_str()) || is_conn(des_prefix.as_str()))
+            });
+            let cand = (
+                block_rank,
+                is_connector,
+                net.sheet_terminals.len(),
+                ep.instance,
+                net.id,
+            );
             if best.is_none_or(|b| cand < b) {
                 best = Some(cand);
             }
         }
     }
-    best.map(|(_, _, parent, net_id)| (parent, net_id))
+    best.map(|(_, _, _, parent, net_id)| (parent, net_id))
 }
 
 fn find_shared_signal_net(
