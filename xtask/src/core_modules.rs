@@ -95,6 +95,7 @@ const MAP: &[(&str, &[&str])] = &[
     (
         "layout",
         &[
+            "shared",
             "rules",
             "geometry",
             "label_solve",

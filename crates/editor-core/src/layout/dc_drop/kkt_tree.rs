@@ -385,8 +385,7 @@ pub fn derive_rail_power_tree(project: &Project, rail_net: Id) -> Option<PowerTr
             };
             let func_def = term.functions().and_then(|tf| tf.function(active.function));
             let elec = func_def.and_then(|f| f.electrical.as_ref());
-            let dir_name = format!("{:?}", active.direction);
-            if dir_name == "PowerOutput" {
+            if active.direction.wire() == "power_output" {
                 is_power_out = true;
                 if let Some(ua) = elec.and_then(|e| e.current_max_ua) {
                     out_current_ua = Some(out_current_ua.map_or(ua, |cur| cur.max(ua)));
@@ -394,7 +393,7 @@ pub fn derive_rail_power_tree(project: &Project, rail_net: Id) -> Option<PowerTr
                 if let Some(v) = elec.and_then(|e| e.voltage_max_mv.or(e.voltage_min_mv)) {
                     pin_v_mv = Some(pin_v_mv.map_or(v, |cur| cur.max(v)));
                 }
-            } else if dir_name == "PowerInput" {
+            } else if active.direction.wire() == "power_input" {
                 is_power_in = true;
                 if let Some(ua) = elec.and_then(|e| e.current_max_ua) {
                     in_current_ua = Some(in_current_ua.map_or(ua, |cur| cur.saturating_add(ua)));

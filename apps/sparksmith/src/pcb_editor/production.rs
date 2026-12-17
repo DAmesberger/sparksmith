@@ -235,21 +235,12 @@ impl MixedPanelDraft {
     pub(super) fn add_board_from_path(&mut self, path: PathBuf) -> Result<(), String> {
         let mut editor_file = sparksmith_io::persistence::read_project(&path)
             .map_err(|e| format!("Could not open '{}': {e}", path.display()))?;
-        let mut fill_cache = sparksmith_core::layout::fill::FillCache::default();
-        if let Ok(computed) =
-            sparksmith_core::layout::fill::compute_stale(&editor_file.project, &mut fill_cache)
-        {
-            for (fill_id, copper) in computed {
-                if let Some(fill) = editor_file
-                    .project
-                    .fills
-                    .iter_mut()
-                    .find(|f| f.id == fill_id)
-                {
-                    fill.computed = Some(copper);
-                }
-            }
-        }
+        let _ = sparksmith_core::layout::fill::apply(
+            &mut editor_file.project,
+            sparksmith_core::layout::fill::FillCommand::Refill {
+                target: sparksmith_core::layout::fill::RefillTarget::Stale,
+            },
+        );
         let next_n = self.extra_boards.len() + 2;
         let id = format!("B{next_n}");
         let title = if !editor_file.project.name.trim().is_empty()

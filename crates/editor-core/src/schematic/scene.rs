@@ -429,10 +429,11 @@ fn build_label_candidates(
     d: Point,
     start_offset: f64,
     crowded: bool,
+    prefer_ujog: bool,
     m: TextMetric,
 ) -> Vec<LabelCandidate> {
     let mut cands = Vec::new();
-    let step_mm = 2.54;
+    let step_mm = SYMBOL_MODULE_MM;
 
     match l.kind {
         LabelKind::Power { style } => {
@@ -441,7 +442,7 @@ fn build_label_candidates(
             } else {
                 1.0
             };
-            let names: &[bool] = if crowded && d[1] != 0.0 {
+            let names: &[bool] = if crowded {
                 &[true, false]
             } else {
                 &[false, true]
@@ -494,32 +495,91 @@ fn build_label_candidates(
                 }
             } else if d[0].abs() > 0.5 {
                 // Horizontal pin (LEFT or RIGHT):
-                // 1. Direct upright R0 at pin end when clear (cost 0).
+                // When another pin of opposite polarity or a non-power label sits
+                // immediately in our `up` direction (e.g. VBUS/+3V3 or a local
+                // label directly below a Ground pin), bias straight-down/up stubs
+                // higher so the solver tries crisp U-jogs away from the neighbor
+                // first and avoids 3-label deadlock traps.
+                let straight_bias: i64 = if prefer_ujog { 120 } else { 0 };
+                let ujog_base: i64 = if prefer_ujog { 10 } else { 90 };
+
+                // 1. Direct upright R0 at pin end when clear.
                 if start_offset <= 0.0 {
                     for (ni, &upright) in names.iter().enumerate() {
                         let dr = label_at(l, end, Rotation::R0, 0.0, upright);
-                        push_power(&mut cands, dr, 0, (ni as i64) * 5);
+                        push_power(&mut cands, dr, 0, straight_bias + (ni as i64) * 5);
                     }
                 }
-                // 2. Crisp orthogonal horizontal stub along `d` (including
-                //    fractional turns for narrow 4 mm gaps and extended runs up
-                //    to 10 grids for dense stacked rows) then turn UP/DOWN with R0!
+                // 2. Crisp orthogonal horizontal stub along `d` (1.5-grid pitch
+                //    matches the 3.0 mm GND bar width so long vertical rows of
+                //    horizontal GND pins form compact non-overlapping staircases)
+                //    then turn UP/DOWN with R0!
                 let h_stubs: &[f64] = &[
-                    1.0, 0.5, 0.8, 0.25, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0,
+                    0.5, 0.8, 1.0, 1.4, 2.0, 2.8, 3.5, 4.2, 5.6, 7.0, 8.4, 9.8, 11.2, 12.6, 14.0,
+                    15.4, 16.8, 18.2, 19.6, 21.0, 22.4, 23.8, 25.2,
                 ];
                 for (hi, &h_mult) in h_stubs.iter().enumerate() {
                     let h_len = start_offset + h_mult * step_mm;
                     let bend = [end[0] + d[0] * h_len, end[1]];
-                    for v_step in 0..=6usize {
-                        let v_leader = v_step as f64 * step_mm;
+                    for (ni, &upright) in names.iter().enumerate() {
+                        let mut dr = Drawing::default();
+                        dr.line(end, bend, WIRE_MM);
+                        dr.extend(label_at(l, bend, Rotation::R0, 0.0, upright));
+                        let cost = straight_bias + 15 + (hi as i64) * 5 + (ni as i64) * 2;
+                        push_power(&mut cands, dr, 1, cost);
+                    }
+                }
+                // 3. Opposite-vertical U-jog (still strictly upright R0!): when a
+                //    Ground pin sits immediately ABOVE a Supply pin on the same
+                //    horizontal edge, or in the upper half of a tall stacked GND
+                //    row, step outward at 1.7-grid pitch (4.25 mm > 3.675 mm
+                //    bar + wire + clearance), jog away in `-up`, and step out
+                //    1.95 mm so the symbol clears its own vertical leg cleanly.
+                let ujog_hs: &[f64] = &[
+                    0.5, 1.0, 2.1, 3.0, 3.7, 5.3, 6.9, 8.5, 10.1, 11.7, 13.3, 14.9, 16.5, 18.1,
+                    19.7, 21.3, 22.9, 24.5, 26.1,
+                ];
+                for (hi, &h_mult) in ujog_hs.iter().enumerate() {
+                    let h_len = start_offset + h_mult * step_mm;
+                    let bend = [end[0] + d[0] * h_len, end[1]];
+                    for (vi, &(v_jog, tip_mm, upright)) in [
+                        (4.0_f64, 1.95_f64, true),
+                        (4.5, 1.95, true),
+                        (3.0, 2.5, false),
+                        (3.5, 2.5, false),
+                        (5.0, 2.5, false),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let corner = [bend[0], bend[1] - up * v_jog * step_mm];
+                        let tip = [corner[0] + d[0] * tip_mm, corner[1]];
+                        let mut dr = Drawing::default();
+                        dr.line(end, bend, WIRE_MM);
+                        dr.line(bend, corner, WIRE_MM);
+                        dr.line(corner, tip, WIRE_MM);
+                        dr.extend(label_at(l, tip, Rotation::R0, 0.0, upright));
+                        let cost = ujog_base + (hi as i64) * 5 + (vi as i64) * 4;
+                        push_power(&mut cands, dr, 3, cost);
+                    }
+                }
+                // 4. Compact horizontal stub + vertical leader extension (`v_step = 1..=5`)
+                //    for narrow vertical channels between nearby symbols.
+                for v_step in 1..=5usize {
+                    let v_leader = v_step as f64 * step_mm;
+                    for (hi, &h_mult) in [0.5_f64, 1.0, 1.5, 2.0, 3.0, 4.0].iter().enumerate() {
+                        let h_len = start_offset + h_mult * step_mm;
+                        let bend = [end[0] + d[0] * h_len, end[1]];
                         for (ni, &upright) in names.iter().enumerate() {
                             let mut dr = Drawing::default();
                             dr.line(end, bend, WIRE_MM);
                             dr.extend(label_at(l, bend, Rotation::R0, v_leader, upright));
-                            let leader_strokes = 1 + usize::from(v_leader > 0.0);
-                            let cost =
-                                15 + (hi as i64) * 18 + (v_step as i64) * 24 + (ni as i64) * 5;
-                            push_power(&mut cands, dr, leader_strokes, cost);
+                            let cost = straight_bias
+                                + 155
+                                + (v_step as i64) * 14
+                                + (hi as i64) * 6
+                                + (ni as i64) * 2;
+                            push_power(&mut cands, dr, 2, cost);
                         }
                     }
                 }
@@ -670,6 +730,19 @@ fn placed_labels(
     let mut turns = BTreeMap::new();
     let m = LABEL_METRIC;
     let (mut taken, stubs) = unit_obstacles(units, m);
+    // Keep labels clear of no-connect crosses drawn at unconnected pins.
+    for o in project.occurrences.iter().filter(|o| o.sheet == sheet) {
+        let Some(instance) = project.drawing_instance(o.instance) else {
+            continue;
+        };
+        if let Some(unit) = units.iter().find(|u| u.occurrence == Some(o.id)) {
+            for pin in &unit.pins {
+                if instance.no_connect.contains(&pin.terminal) {
+                    taken.push(Bounds::point(pin.end).inflated(super::NO_CONNECT_MM + 0.5));
+                }
+            }
+        }
+    }
     // Add sheet symbols and title block as static obstacles for self-placing labels.
     for sym in project.sheet_symbols.iter().filter(|s| s.sheet == sheet) {
         let [x, y] = sym.position_mm();
@@ -781,7 +854,75 @@ fn placed_labels(
                 gap > 1e-9 && gap < (width + text_width(&l.name, LABEL_TEXT_MM)) / 2.0 + 0.5
             }
         });
-        let cands = build_label_candidates(l, end, d, start[i], crowded, m);
+        // Prefer opposite-vertical U-jog on a horizontal Ground pin when:
+        // (a) an opposite-polarity Supply pin sits within 6.5 mm below it on
+        //     the same pin edge (avoids facing-polarity deadlocks like GND
+        //     above VBUS/+3V3), OR
+        // (b) it sits in the upper half of a tall (`>= 12`-pin) vertical stack
+        //     of horizontal Ground pins (splits the staircase cleanly into a
+        //     lower downward half and an upper upward half so it stays compact).
+        let prefer_ujog = if d[0].abs() > 0.5
+            && matches!(
+                l.kind,
+                LabelKind::Power {
+                    style: PowerStyle::Ground
+                }
+            ) {
+            let supply_below = auto.iter().any(|&(oj, op, od)| {
+                if oj == i || od != d || (op[0] - end[0]).abs() > 0.1 {
+                    return false;
+                }
+                let dy = end[1] - op[1];
+                if !(0.1..=6.5).contains(&dy) {
+                    return false;
+                }
+                on_sheet.get(oj).is_some_and(|ol| {
+                    matches!(
+                        ol.kind,
+                        LabelKind::Power {
+                            style: PowerStyle::Bar | PowerStyle::Arrow
+                        }
+                    )
+                })
+            });
+            let mut gnd_ys: Vec<f64> = auto
+                .iter()
+                .filter_map(|&(oj, op, od)| {
+                    if od != d || (op[0] - end[0]).abs() > 0.1 {
+                        return None;
+                    }
+                    let is_gnd = on_sheet.get(oj).is_some_and(|ol| {
+                        matches!(
+                            ol.kind,
+                            LabelKind::Power {
+                                style: PowerStyle::Ground
+                            }
+                        )
+                    });
+                    is_gnd.then_some(op[1])
+                })
+                .collect();
+            gnd_ys.sort_by(f64::total_cmp);
+            // Count contiguous ground pins in the same vertical run (gaps <= 6.0 mm).
+            let pos = gnd_ys.iter().position(|&y| (y - end[1]).abs() < 0.05);
+            let upper_half_of_tall_stack = pos.is_some_and(|idx| {
+                let mut lo = idx;
+                while lo > 0 && (gnd_ys[lo] - gnd_ys[lo - 1]) <= 6.0 {
+                    lo -= 1;
+                }
+                let mut hi = idx;
+                while hi + 1 < gnd_ys.len() && (gnd_ys[hi + 1] - gnd_ys[hi]) <= 6.0 {
+                    hi += 1;
+                }
+                let run_len = hi - lo + 1;
+                let rank_from_bottom = idx - lo;
+                run_len >= 12 && rank_from_bottom >= run_len / 2
+            });
+            supply_below || upper_half_of_tall_stack
+        } else {
+            false
+        };
+        let cands = build_label_candidates(l, end, d, start[i], crowded, prefer_ujog, m);
         let slots: Vec<LabelSlot> = cands
             .iter()
             .enumerate()

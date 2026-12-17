@@ -15,6 +15,10 @@
     {
       "change": 626,
       "paid_by": "v0.2.0-beta.3: QuickJS script guidance in method.md carried across 4 model requests (measured 57165 bytes at baseline saved_path, artifact verified)"
+    },
+    {
+      "change": 3632,
+      "paid_by": "v0.3.0 Track 6: parallel exploration (spawn_agents, apply_candidate) and detail=\"input\" tool guidance carried across 4 model requests (measured 60797 bytes at baseline saved_path, artifact verified)"
     }
   ],
   "estimated_prompt_tokens": [
@@ -33,6 +37,10 @@
     {
       "change": 210,
       "paid_by": "v0.2.0-beta.3: QuickJS script guidance in method.md carried across 4 model requests (measured 18269 tokens normalized to baseline saved_path, artifact verified)"
+    },
+    {
+      "change": 1210,
+      "paid_by": "v0.3.0 Track 6: parallel exploration (spawn_agents, apply_candidate) and detail=\"input\" tool guidance carried across 4 model requests (measured 19479 tokens normalized to baseline saved_path, artifact verified)"
     }
   ],
   "visible_reply_bytes": [

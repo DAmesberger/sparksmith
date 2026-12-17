@@ -117,6 +117,8 @@ pub fn box_contained(inner: &Bounds, outer: &Bounds) -> bool {
 /// Precomputed static evaluation of one candidate slot.
 #[derive(Clone, Debug)]
 struct SlotInfo {
+    /// Inflated by `clearance_mm / 2` so two slots overlap iff their raw boxes
+    /// are closer than `clearance_mm` (rather than `2 * clearance_mm`).
     inflated: Bounds,
     detail_inflated: Vec<Bounds>,
     out_of_bounds: bool,
@@ -164,6 +166,7 @@ pub fn solve(items: &[LabelItem], config: &SolveConfig) -> SolveOutput {
 
     let n = order.len();
     let pad = config.clearance_mm.max(0.0);
+    let half_pad = 0.5 * pad;
 
     // Precompute inflated bounds and static obstacle/OOB counts per (item, slot).
     let mut slot_infos: Vec<Vec<SlotInfo>> = Vec::with_capacity(n);
@@ -171,16 +174,37 @@ pub fn solve(items: &[LabelItem], config: &SolveConfig) -> SolveOutput {
         let item = &items[orig_idx];
         let mut infos = Vec::with_capacity(item.slots.len());
         for slot in &item.slots {
-            let inflated = if pad > 0.0 {
-                slot.bounds.inflated(pad)
+            // Pairwise label↔label overlap checks inflate each side by `half_pad`
+            // so two labels conflict iff their separation is `< clearance_mm`.
+            let inflated = if half_pad > 0.0 {
+                slot.bounds.inflated(half_pad)
             } else {
                 slot.bounds
             };
             let detail_inflated: Vec<Bounds> = slot
                 .detail_boxes
                 .iter()
-                .map(|b| if pad > 0.0 { b.inflated(pad) } else { *b })
+                .map(|b| {
+                    if half_pad > 0.0 {
+                        b.inflated(half_pad)
+                    } else {
+                        *b
+                    }
+                })
                 .collect();
+            let obs_inflated = if pad > 0.0 {
+                slot.bounds.inflated(pad)
+            } else {
+                slot.bounds
+            };
+            let obs_detail: Vec<Bounds> = if config.forbidden_rects.is_empty() {
+                Vec::new()
+            } else {
+                slot.detail_boxes
+                    .iter()
+                    .map(|b| if pad > 0.0 { b.inflated(pad) } else { *b })
+                    .collect()
+            };
             let out_of_bounds = config
                 .safe_rect
                 .as_ref()
@@ -190,10 +214,10 @@ pub fn solve(items: &[LabelItem], config: &SolveConfig) -> SolveOutput {
                     .forbidden_rects
                     .iter()
                     .filter(|obs| {
-                        if detail_inflated.is_empty() {
-                            boxes_overlap(&inflated, obs)
+                        if obs_detail.is_empty() {
+                            boxes_overlap(&obs_inflated, obs)
                         } else {
-                            detail_inflated.iter().any(|db| boxes_overlap(db, obs))
+                            obs_detail.iter().any(|db| boxes_overlap(db, obs))
                         }
                     })
                     .count();
@@ -359,7 +383,268 @@ pub fn solve(items: &[LabelItem], config: &SolveConfig) -> SolveOutput {
         }
     }
 
+    // 3. Conflict-cluster multi-order re-solve: stacked rows (e.g. horizontal
+    //    power pins whose upright R0 symbols hang downward) can lock into a
+    //    local minimum when greedily placed top-to-bottom. Re-solve any
+    //    remaining conflicting component under reversed and conflict-first
+    //    orderings, keeping the strictly best collision-free solution.
+    if count_total_overlaps(&choice, &slot_infos, &neighbors) > 0 {
+        repair_conflicting_clusters(&mut choice, &slot_infos, &neighbors, max_passes);
+    }
+
     build_output(&order, items, &choice, &slot_infos, &neighbors, false)
+}
+
+fn count_total_overlaps(
+    choice: &[usize],
+    slot_infos: &[Vec<SlotInfo>],
+    neighbors: &[Vec<usize>],
+) -> usize {
+    let mut overlaps = 0usize;
+    for i in 0..choice.len() {
+        for &j in &neighbors[i] {
+            if j > i && slots_overlap(&slot_infos[i][choice[i]], &slot_infos[j][choice[j]]) {
+                overlaps += 1;
+            }
+        }
+    }
+    overlaps
+}
+
+fn eval_global(
+    choice: &[usize],
+    slot_infos: &[Vec<SlotInfo>],
+    neighbors: &[Vec<usize>],
+) -> (usize, usize, usize, i64) {
+    let mut oob = 0usize;
+    let mut obs = 0usize;
+    let mut cost = 0i64;
+    for (i, &si) in choice.iter().enumerate() {
+        let s = &slot_infos[i][si];
+        oob += usize::from(s.out_of_bounds);
+        obs += s.obstacle_hits;
+        cost = cost.saturating_add(s.cost);
+    }
+    let overlaps = count_total_overlaps(choice, slot_infos, neighbors);
+    (oob, obs, overlaps, cost)
+}
+
+fn repair_conflicting_clusters(
+    choice: &mut [usize],
+    slot_infos: &[Vec<SlotInfo>],
+    neighbors: &[Vec<usize>],
+    max_passes: usize,
+) {
+    let n = choice.len();
+    // Mark all items directly participating in a conflict, plus their 1-hop
+    // conflict-graph neighbors (which may be blocking escape slots).
+    let mut in_conflict = vec![false; n];
+    for i in 0..n {
+        for &j in &neighbors[i] {
+            if j > i && slots_overlap(&slot_infos[i][choice[i]], &slot_infos[j][choice[j]]) {
+                in_conflict[i] = true;
+                in_conflict[j] = true;
+            }
+        }
+    }
+    // Extract full connected components in `neighbors` that contain at least
+    // one conflicting item (up to 64 items per component), so stacked rows
+    // whose earlier items locked in an upside-down order can re-solve together.
+    let mut visited = vec![false; n];
+    for start in 0..n {
+        if !in_conflict[start] || visited[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        visited[start] = true;
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            if comp.len() >= 64 {
+                break;
+            }
+            for &v in &neighbors[u] {
+                if !visited[v] && comp.len() + queue.len() < 64 {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        comp.sort_unstable();
+        if comp.len() < 2 {
+            continue;
+        }
+
+        // Try deterministic alternative placement orders on this component:
+        // (1) reverse canonical order (bottom-to-top for stacked GND rows),
+        // (2) forward canonical order,
+        // (3) currently-conflicting items placed last (free to step around).
+        let mut rev_order = comp.clone();
+        rev_order.reverse();
+        let mut y_asc = comp.clone();
+        y_asc.sort_by(|&a, &b| {
+            let ya = slot_infos[a][0].inflated.min[1];
+            let yb = slot_infos[b][0].inflated.min[1];
+            ya.total_cmp(&yb).then_with(|| a.cmp(&b))
+        });
+        let mut y_desc = y_asc.clone();
+        y_desc.reverse();
+        // Outside-in ordering places extreme top & bottom pins first and meets
+        // in the middle — essential for tall stacked pin rows whose lower half
+        // staircases downward and upper half staircases upward.
+        let y_min = slot_infos[y_asc[0]][0].inflated.min[1];
+        let y_max = slot_infos[*y_asc.last().unwrap_or(&y_asc[0])][0]
+            .inflated
+            .min[1];
+        let y_mid = 0.5 * (y_min + y_max);
+        let mut outside_in = comp.clone();
+        outside_in.sort_by(|&a, &b| {
+            let da = (slot_infos[a][0].inflated.min[1] - y_mid).abs();
+            let db = (slot_infos[b][0].inflated.min[1] - y_mid).abs();
+            db.total_cmp(&da).then_with(|| a.cmp(&b))
+        });
+        let mut conflict_first = comp.clone();
+        conflict_first.sort_by_key(|&u| (!in_conflict[u], std::cmp::Reverse(u)));
+        let mut conflict_last = comp.clone();
+        conflict_last.sort_by_key(|&u| (in_conflict[u], std::cmp::Reverse(u)));
+
+        // Polarity-aware ordering: items whose preferred clean slot shifts UP
+        // (relative to slot 0) are placed top-to-bottom (`y_desc`) so their
+        // upward legs staircase cleanly; items whose preferred slot stays flat
+        // or shifts DOWN are placed bottom-to-top (`y_asc`) so downward legs
+        // staircase cleanly.
+        let mut polarity_order = comp.clone();
+        polarity_order.sort_by(|&a, &b| {
+            let dir_key = |u: usize| -> (u8, i64, usize) {
+                let s0 = &slot_infos[u][0];
+                let best_s = slot_infos[u]
+                    .iter()
+                    .filter(|s| !s.out_of_bounds && s.obstacle_hits == 0)
+                    .min_by_key(|s| s.cost)
+                    .unwrap_or(s0);
+                let goes_up = best_s.inflated.max[1] > s0.inflated.max[1] + 1.0;
+                // Use `max[1]` (the pin-attachment top for downward labels and
+                // local tags) so a downward power port just above a local label
+                // sorts *after* the local label and steps cleanly past it.
+                let y_mm = (s0.inflated.max[1] * 100.0).round() as i64;
+                if goes_up { (1, -y_mm, u) } else { (0, y_mm, u) }
+            };
+            dir_key(a).cmp(&dir_key(b))
+        });
+
+        let mut best_choice = choice.to_vec();
+        let mut best_score = eval_global(&best_choice, slot_infos, neighbors);
+
+        for ord in [
+            &polarity_order,
+            &outside_in,
+            &y_asc,
+            &y_desc,
+            &rev_order,
+            &comp,
+            &conflict_first,
+            &conflict_last,
+        ] {
+            let mut trial = choice.to_vec();
+            let mut placed = vec![true; n];
+            for &u in &comp {
+                placed[u] = false;
+            }
+            for &u in ord {
+                let mut best_s = 0usize;
+                let mut best_s_score = (usize::MAX, usize::MAX, usize::MAX, i64::MAX, usize::MAX);
+                for (si, info) in slot_infos[u].iter().enumerate() {
+                    let pair_hits = neighbors[u]
+                        .iter()
+                        .filter(|&&v| placed[v] && slots_overlap(info, &slot_infos[v][trial[v]]))
+                        .count();
+                    let sc = (
+                        usize::from(info.out_of_bounds),
+                        info.obstacle_hits,
+                        pair_hits,
+                        info.cost,
+                        si,
+                    );
+                    if sc < best_s_score {
+                        best_s_score = sc;
+                        best_s = si;
+                    }
+                }
+                trial[u] = best_s;
+                placed[u] = true;
+            }
+
+            // Local 1-opt + 2-opt polish restricted to `comp`.
+            for _ in 0..max_passes {
+                let mut moved = false;
+                for &u in ord {
+                    let cur_s = trial[u];
+                    let mut best_s = cur_s;
+                    let mut best_sc = eval_single(u, cur_s, &trial, slot_infos, neighbors);
+                    for si in 0..slot_infos[u].len() {
+                        if si == cur_s {
+                            continue;
+                        }
+                        let sc = eval_single(u, si, &trial, slot_infos, neighbors);
+                        if sc < best_sc {
+                            best_sc = sc;
+                            best_s = si;
+                        }
+                    }
+                    if best_s != cur_s {
+                        trial[u] = best_s;
+                        moved = true;
+                    }
+                }
+                for (ai, &u) in comp.iter().enumerate() {
+                    for &v in comp.iter().skip(ai + 1) {
+                        if !slots_overlap(&slot_infos[u][trial[u]], &slot_infos[v][trial[v]]) {
+                            continue;
+                        }
+                        let su0 = trial[u];
+                        let sv0 = trial[v];
+                        let mut best_pair =
+                            eval_pair(u, su0, v, sv0, &trial, slot_infos, neighbors);
+                        let mut best_slots = (su0, sv0);
+                        let limit = 160usize;
+                        let cands_u = top_clean_slot_indices(&slot_infos[u], limit);
+                        let cands_v = top_clean_slot_indices(&slot_infos[v], limit);
+                        for &su in &cands_u {
+                            for &sv in &cands_v {
+                                if su == su0 && sv == sv0 {
+                                    continue;
+                                }
+                                let cand = eval_pair(u, su, v, sv, &trial, slot_infos, neighbors);
+                                if cand < best_pair {
+                                    best_pair = cand;
+                                    best_slots = (su, sv);
+                                }
+                            }
+                        }
+                        if best_slots != (su0, sv0) {
+                            trial[u] = best_slots.0;
+                            trial[v] = best_slots.1;
+                            moved = true;
+                        }
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+
+            let trial_score = eval_global(&trial, slot_infos, neighbors);
+            if trial_score < best_score {
+                best_score = trial_score;
+                best_choice = trial;
+                if best_score.2 == 0 {
+                    break;
+                }
+            }
+        }
+        choice.copy_from_slice(&best_choice);
+    }
 }
 
 fn top_clean_slot_indices(infos: &[SlotInfo], limit: usize) -> Vec<usize> {

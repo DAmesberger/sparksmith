@@ -43,6 +43,10 @@
     {
       "change": 4608,
       "paid_by": "v0.2.0-beta.3 P3: 9 additive smart-part capability badge fields on CatalogEntry.badges in library.search replies carried across model requests (measured 437667 bytes, artifact verified)"
+    },
+    {
+      "change": 28724,
+      "paid_by": "v0.3.0 Track 6: parallel exploration (spawn_agents, apply_candidate) and detail=\"input\" tool guidance in system prompt and build-board workflow method carried across 14 model requests, plus additive layout 2.1 / model3d 3.1 contract schema fields (measured 466391 bytes, artifact verified)"
     }
   ],
   "estimated_prompt_tokens": [
@@ -85,6 +89,10 @@
     {
       "change": 1373,
       "paid_by": "v0.2.0-beta.3 P3: 9 additive smart-part capability badge fields on CatalogEntry.badges in library.search replies (measured 127531 tokens, artifact verified)"
+    },
+    {
+      "change": 8919,
+      "paid_by": "v0.3.0 Track 6: parallel exploration (spawn_agents, apply_candidate) and detail=\"input\" tool guidance in system prompt and build-board workflow method carried across 14 model requests, plus additive layout 2.1 / model3d 3.1 contract schema fields (measured 136450 tokens, artifact verified)"
     }
   ],
   "visible_reply_bytes": [
