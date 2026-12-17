@@ -501,7 +501,13 @@ impl Runner<'_, '_> {
                     // the engineer can inspect, drag parts on canvas, lock anchors,
                     // pick placement options, or steer before the next stage runs.
                     if is_guided_checkpoint_step(&step.id) && person.guided_checkpoints() {
-                        match person.wait_checkpoint(&step.id, &summary) {
+                        let brief = self
+                            .results
+                            .get(&step.id)
+                            .map(super::control::checkpoint_brief)
+                            .filter(|b| !b.is_empty())
+                            .unwrap_or_else(|| summary.clone());
+                        match person.wait_checkpoint(&step.id, &brief) {
                             Some(ControlAnswer::Stop) => return RunEnd::Stopped,
                             Some(ControlAnswer::Decline) => {
                                 return RunEnd::Declined {

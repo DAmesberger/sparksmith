@@ -82,10 +82,15 @@ pub fn command_label(entry: &str, running: bool) -> String {
     }
     let mapped = match trimmed {
         // Layout & placement
-        "layout.place_part" | "component.place" => Some(("Placing", "Placed")),
+        "layout.place_part" | "layout.place" | "component.place" | "component.place_board_only" => {
+            Some(("Placing", "Placed"))
+        }
         "layout.move_part" | "layout.move" => Some(("Moving", "Moved")),
         "layout.rotate_part" => Some(("Rotating", "Rotated")),
-        "layout.placement_lock" => Some(("Locking anchors", "Locked anchors")),
+        "layout.placement_lock" | "layout.lock_objects" => {
+            Some(("Locking anchors", "Locked anchors"))
+        }
+        "board.edit" => Some(("Updating board outline", "Updated board outline")),
         "layout.set_keepout" | "layout.add_keepout" => Some(("Setting keepout", "Set keepout")),
         "layout.add_via" => Some(("Adding via", "Added via")),
         "layout.add_track" | "layout.route_connect" => Some(("Routing trace", "Routed trace")),
@@ -96,8 +101,8 @@ pub fn command_label(entry: &str, running: bool) -> String {
         "layout.route_report" => Some(("Checking routing report", "Checked routing report")),
         "layout.stackups" => Some(("Checking stackups", "Checked stackups")),
         "layout.use_stackup" => Some(("Applying stackup", "Applied stackup")),
-        "layout.fill_zones" | "layout.refill" => {
-            Some(("Refilling copper zones", "Refilled copper zones"))
+        "layout.fill_zones" | "layout.refill" | "fill.add" | "fill.refill" => {
+            Some(("Pouring copper planes", "Poured copper planes"))
         }
         // Floorplan
         "plan.area_add" => Some(("Adding floorplan area", "Added floorplan area")),
@@ -117,7 +122,13 @@ pub fn command_label(entry: &str, running: bool) -> String {
         "schematic.place_symbol" => Some(("Placing symbol", "Placed symbol")),
         "schematic.connect_net_label" => Some(("Connecting net label", "Connected net label")),
         "schematic.add_wire" => Some(("Wiring schematic", "Wired schematic")),
+        "schematic.auto_layout" => Some(("Laying out schematic", "Laid out schematic")),
         "schematic.erc" => Some(("Running electrical checks", "Ran electrical checks")),
+        "instance.set_properties" | "library.set_part_values" => {
+            Some(("Setting part values", "Set part values"))
+        }
+        "script" => Some(("Running design script", "Ran design script")),
+        "apply_candidate" => Some(("Applying specialist layout", "Applied specialist layout")),
         // Library & part design
         "library.draft_part" => Some(("Drafting part", "Drafted part")),
         "library.generate_part" => Some(("Generating part", "Generated part")),
@@ -311,7 +322,10 @@ pub fn call_row_label(line: &str, input_json: &str, running: bool) -> CommandLab
     // returns "Placed" for `layout.place_part` so we can attach "J1, U1" cleanly,
     // or fall back to "Placed part" when no refdes detail is present.
     let (verb, detail) = match (first, detail) {
-        ("layout.place_part" | "component.place", None) => (
+        (
+            "layout.place_part" | "layout.place" | "component.place" | "component.place_board_only",
+            None,
+        ) => (
             if running {
                 "Placing part"
             } else {
@@ -447,6 +461,264 @@ fn clip_detail(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// True when a call row is internal schema/context plumbing rather than a
+/// substantive engineering step, so live headers prefer a reasoning heading.
+pub fn is_plumbing_only_call(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("describe ")
+        || trimmed == "describe"
+        || trimmed == "query view.context"
+        || trimmed == "view.context"
+}
+
+/// Synthesize a calm, engineering-outcome headline from the succeeded tool-call
+/// lines (`RowState::Done`) inside a collapsed Work-Trace span (e.g.,
+/// `"Placed 20 parts · Wired 14 nets"`, `"Set fab profile & stackup"`,
+/// `"Inspected design"`). Returns `None` when `lines` is empty.
+pub fn summarize_succeeded_outcomes(lines: &[&str]) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut placed_parts = 0usize;
+    let mut generated_parts = 0usize;
+    let mut wired_nets = 0usize;
+    let mut added_blocks = 0usize;
+    let mut added_vias = 0usize;
+    let mut routed_traces = 0usize;
+    let mut moved_parts = 0usize;
+
+    let mut set_fab_profile = false;
+    let mut set_stackup = false;
+    let mut updated_rules = false;
+    let mut updated_board = false;
+    let mut locked_anchors = false;
+    let mut updated_floorplan = false;
+    let mut applied_placement = false;
+    let mut autorouted = false;
+    let mut poured_planes = false;
+    let mut tuned_pairs = false;
+    let mut exported_fab = false;
+    let mut published_part = false;
+    let mut schematic_laid_out = false;
+    let mut updated_properties = false;
+    let mut saved_project = false;
+    let mut created_project = false;
+    let mut applied_candidate = false;
+    let mut ran_specialists = false;
+    let mut ran_script = false;
+
+    let mut checked_rules = false;
+    let mut searched_library = false;
+    let mut captured_view = false;
+    let mut read_datasheet = false;
+    let mut recorded_stage = false;
+
+    for raw in lines {
+        let trimmed = raw.trim();
+        let (prefix, rest) = match trimmed.split_once(' ') {
+            Some((
+                v @ ("apply" | "act" | "query" | "show" | "describe" | "search" | "find"
+                | "workflow"),
+                r,
+            )) => (Some(v), r.trim()),
+            _ => (None, trimmed),
+        };
+        if matches!(prefix, Some("search" | "find")) {
+            searched_library = true;
+            continue;
+        }
+        if prefix == Some("describe") {
+            continue;
+        }
+        if trimmed == "script" || trimmed.starts_with("script ") {
+            ran_script = true;
+            continue;
+        }
+        if trimmed == "spawn_agents" || trimmed.starts_with("spawn_agents ") {
+            ran_specialists = true;
+            continue;
+        }
+        if trimmed == "apply_candidate" || trimmed.starts_with("apply_candidate ") {
+            applied_candidate = true;
+            continue;
+        }
+        for op in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match op {
+                "component.place"
+                | "component.place_board_only"
+                | "layout.place"
+                | "layout.place_part"
+                | "schematic.place_symbol" => placed_parts += 1,
+                "library.generate_part" | "library.draft_part" | "component.draft" => {
+                    generated_parts += 1;
+                }
+                "schematic.connect_net_label" | "schematic.add_wire" => wired_nets += 1,
+                "schematic.auto_layout" => schematic_laid_out = true,
+                "block.instantiate_from_library" | "block.instance_schematic" | "block.add" => {
+                    added_blocks += 1;
+                }
+                "rules.set_fab_profile" => set_fab_profile = true,
+                "layout.use_stackup" => set_stackup = true,
+                "rules.edit" | "net_class.edit" | "diff_pair.add" => updated_rules = true,
+                "board.edit" => updated_board = true,
+                "layout.lock_objects" | "layout.placement_lock" | "plan.edge_lock" => {
+                    locked_anchors = true;
+                }
+                "plan.area_add" | "plan.area_edit" | "plan.corridor_add" | "plan.corridor_edit"
+                | "plan.power_set" | "plan.intent_set" | "plan.propose" | "plan.decide" => {
+                    updated_floorplan = true
+                }
+                "plan.apply_option" | "plan.place" => applied_placement = true,
+                "layout.autoroute" => autorouted = true,
+                "fill.add" | "fill.refill" | "layout.fill_zones" | "layout.refill" => {
+                    poured_planes = true;
+                }
+                "layout.add_via" => added_vias += 1,
+                "layout.add_track" | "layout.route_connect" => routed_traces += 1,
+                "layout.move" | "layout.move_part" | "layout.rotate_part" => moved_parts += 1,
+                "layout.tune_pairs" => tuned_pairs = true,
+                "project.export_fabrication" | "fabrication.generate" => exported_fab = true,
+                "library.publish" => published_part = true,
+                "instance.set_properties"
+                | "library.set_part_values"
+                | "instance.set_companion"
+                | "instance.set_text_placement"
+                | "layout.text_add" => updated_properties = true,
+                "project.save" => saved_project = true,
+                "project.new" => created_project = true,
+                "project.issues"
+                | "schematic.erc"
+                | "layout.route_report"
+                | "plan.notes"
+                | "fabrication.preflight"
+                | "library.review_check"
+                | "component.check"
+                | "library.body_fit" => checked_rules = true,
+                "library.search"
+                | "library.generators"
+                | "library.match_generators"
+                | "library.sources" => searched_library = true,
+                "view.render_snapshot" => captured_view = true,
+                "assist.document_page" | "assist.document_text" => read_datasheet = true,
+                "assist.step_result" => recorded_stage = true,
+                _ => {}
+            }
+        }
+    }
+
+    let mut outcomes: Vec<String> = Vec::new();
+    let noun = |n: usize, singular: &str, plural: &str| {
+        if n == 1 {
+            format!("{n} {singular}")
+        } else {
+            format!("{n} {plural}")
+        }
+    };
+    if placed_parts > 0 {
+        outcomes.push(format!("Placed {}", noun(placed_parts, "part", "parts")));
+    }
+    if wired_nets > 0 {
+        outcomes.push(format!("Wired {}", noun(wired_nets, "net", "nets")));
+    }
+    if generated_parts > 0 {
+        outcomes.push(format!(
+            "Generated {}",
+            noun(generated_parts, "part", "parts")
+        ));
+    }
+    if set_fab_profile && set_stackup {
+        outcomes.push("Set fab profile & stackup".to_owned());
+    } else if set_fab_profile {
+        outcomes.push("Set fab profile".to_owned());
+    } else if set_stackup {
+        outcomes.push("Applied stackup".to_owned());
+    }
+    if updated_board {
+        outcomes.push("Updated board outline".to_owned());
+    }
+    if locked_anchors && updated_floorplan {
+        outcomes.push("Locked anchors & planned floorplan".to_owned());
+    } else if updated_floorplan {
+        outcomes.push("Planned floorplan".to_owned());
+    } else if locked_anchors {
+        outcomes.push("Locked anchors".to_owned());
+    }
+    if applied_placement {
+        outcomes.push("Applied placement".to_owned());
+    }
+    if autorouted {
+        outcomes.push("Autorouted board".to_owned());
+    }
+    if poured_planes {
+        outcomes.push("Poured copper planes".to_owned());
+    }
+    if added_vias > 0 {
+        outcomes.push(format!("Added {}", noun(added_vias, "via", "vias")));
+    }
+    if routed_traces > 0 {
+        outcomes.push(format!("Routed {}", noun(routed_traces, "trace", "traces")));
+    }
+    if moved_parts > 0 && placed_parts == 0 {
+        outcomes.push(format!("Moved {}", noun(moved_parts, "part", "parts")));
+    }
+    if tuned_pairs {
+        outcomes.push("Tuned differential pairs".to_owned());
+    }
+    if exported_fab {
+        outcomes.push("Generated fabrication files".to_owned());
+    }
+    if published_part {
+        outcomes.push("Published part".to_owned());
+    }
+    if applied_candidate {
+        outcomes.push("Applied specialist layout".to_owned());
+    }
+    if added_blocks > 0 && placed_parts == 0 {
+        outcomes.push(format!("Added {}", noun(added_blocks, "block", "blocks")));
+    }
+    if schematic_laid_out && wired_nets == 0 && placed_parts == 0 {
+        outcomes.push("Laid out schematic".to_owned());
+    }
+    if updated_rules && !set_fab_profile && !set_stackup {
+        outcomes.push("Updated design rules".to_owned());
+    }
+    if outcomes.is_empty() {
+        if updated_properties {
+            outcomes.push("Updated part properties".to_owned());
+        } else if saved_project {
+            outcomes.push("Saved project".to_owned());
+        } else if created_project {
+            outcomes.push("Created project".to_owned());
+        } else if ran_specialists {
+            outcomes.push("Ran parallel specialists".to_owned());
+        } else if ran_script {
+            outcomes.push("Ran design script".to_owned());
+        }
+    }
+
+    if !outcomes.is_empty() {
+        outcomes.truncate(3);
+        return Some(outcomes.join(" · "));
+    }
+
+    let read_only = if captured_view {
+        "Captured board view"
+    } else if read_datasheet {
+        "Read datasheet"
+    } else if checked_rules && searched_library {
+        "Checked library & rules"
+    } else if checked_rules {
+        "Checked design & rules"
+    } else if searched_library {
+        "Searched library"
+    } else if recorded_stage {
+        "Recorded stage summary"
+    } else {
+        "Inspected design"
+    };
+    Some(read_only.to_owned())
+}
+
 /// Convert a raw part-design publish check note (`"publishable: 6 new revisions: package 25 at revision 2; ..."`)
 /// into `(concise_summary, revision_details)` so the card stays human-readable while
 /// keeping full revision details accessible behind `Details`.
@@ -538,5 +810,39 @@ mod tests {
         assert_eq!(format_duration(0.42), "0.4 s");
         assert_eq!(format_duration(12.4), "12 s");
         assert_eq!(format_duration(125.0), "2m 5s");
+    }
+
+    #[test]
+    fn synthesizes_engineering_outcomes_from_succeeded_calls() {
+        assert_eq!(
+            summarize_succeeded_outcomes(&[
+                "describe component.place",
+                "apply component.place, component.place, component.place",
+                "apply schematic.connect_net_label, schematic.connect_net_label",
+            ])
+            .as_deref(),
+            Some("Placed 3 parts · Wired 2 nets")
+        );
+        assert_eq!(
+            summarize_succeeded_outcomes(&[
+                "query rules.fab_profiles",
+                "apply rules.set_fab_profile, layout.use_stackup",
+            ])
+            .as_deref(),
+            Some("Set fab profile & stackup")
+        );
+        assert_eq!(
+            summarize_succeeded_outcomes(&["query project.inspect", "describe board.edit"])
+                .as_deref(),
+            Some("Inspected design")
+        );
+        assert_eq!(
+            summarize_succeeded_outcomes(&["query library.search", "query project.issues"])
+                .as_deref(),
+            Some("Checked library & rules")
+        );
+        assert!(is_plumbing_only_call("describe component.place"));
+        assert!(is_plumbing_only_call("query view.context"));
+        assert!(!is_plumbing_only_call("apply component.place"));
     }
 }

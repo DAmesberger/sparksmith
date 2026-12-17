@@ -760,9 +760,27 @@ impl App {
             .is_ok()
         {
             self.ai_balance_rx = Some(rx);
+            self.last_ai_balance_refresh = Some(std::time::Instant::now());
             self.assistant.balance_loading = true;
             self.assistant.balance_error = None;
         }
+    }
+
+    /// Trigger [`Self::refresh_ai_balance`] only when at least `min_interval`
+    /// has elapsed since the previous refresh (or immediately when
+    /// `min_interval` is `Duration::ZERO`).
+    pub(super) fn refresh_ai_balance_throttled(
+        &mut self,
+        ctx: &egui::Context,
+        min_interval: std::time::Duration,
+    ) {
+        if !min_interval.is_zero()
+            && let Some(last) = self.last_ai_balance_refresh
+            && last.elapsed() < min_interval
+        {
+            return;
+        }
+        self.refresh_ai_balance(ctx);
     }
 
     /// Poll background `GET /v1/account/ai` refreshes and keep the assistant's
@@ -778,6 +796,7 @@ impl App {
             if !signed_in {
                 self.ai_balance_rx = None;
                 self.ai_balance_loaded_for = None;
+                self.last_ai_balance_refresh = None;
                 self.assistant.account_ai = None;
                 self.assistant.balance_loading = false;
                 self.assistant.balance_error = None;
@@ -2582,6 +2601,7 @@ impl App {
         if let Some((answer, error)) = finished {
             self.assistant.quick_ask_job = None;
             self.assistant.quick_ask.finish(answer, error);
+            self.refresh_ai_balance_throttled(ctx, std::time::Duration::ZERO);
             ctx.request_repaint();
         }
 
@@ -2612,6 +2632,7 @@ impl App {
                 self.assistant.quick_ask.deterministic_handoff_summary()
             };
             self.finish_quick_ask_handoff(ctx, handoff);
+            self.refresh_ai_balance_throttled(ctx, std::time::Duration::ZERO);
         }
     }
 
@@ -2649,6 +2670,7 @@ impl App {
             match message {
                 FromTurn::Event(event) => {
                     if !cancelled {
+                        let is_usage = matches!(event, sparksmith_assist::Event::Usage(_));
                         if let sparksmith_assist::Event::SubagentGroupFinished {
                             ref decisions, ..
                         } = event
@@ -2657,6 +2679,12 @@ impl App {
                             turn.metrics.record_subagent_group_finished(decisions);
                         }
                         self.assistant.conversation.apply(event);
+                        if is_usage {
+                            self.refresh_ai_balance_throttled(
+                                ctx,
+                                std::time::Duration::from_secs(8),
+                            );
+                        }
                     }
                 }
                 FromTurn::Tool(request) => {

@@ -418,6 +418,7 @@ impl App {
             FromPlugin::Rows(rows) => {
                 self.assistant.blocks.apply(key, &rows);
                 self.plugin_usage(key);
+                self.refresh_ai_balance_throttled(ctx, std::time::Duration::from_secs(8));
                 self.assistant.conversation.state = State::Running;
             }
             FromPlugin::ItemData { id, data } => {
@@ -435,6 +436,7 @@ impl App {
                     block.apply_child(n, &rows);
                 }
                 self.plugin_usage(key);
+                self.refresh_ai_balance_throttled(ctx, std::time::Duration::from_secs(8));
             }
             FromPlugin::Waiting(ids) => {
                 let publish_gate = if let Some(block) = self.assistant.blocks.get_mut(key) {
@@ -713,10 +715,17 @@ impl App {
                 }
             };
             match message {
-                FromRun::Workflow(event) => self.run_event(&event),
+                FromRun::Workflow(event) => self.run_event(ctx, &event),
                 FromRun::ModelEvent(event) => {
                     if !cancelled {
+                        let is_usage = matches!(event, sparksmith_assist::Event::Usage(_));
                         self.assistant.conversation.apply(event);
+                        if is_usage {
+                            self.refresh_ai_balance_throttled(
+                                ctx,
+                                std::time::Duration::from_secs(8),
+                            );
+                        }
                     }
                 }
                 FromRun::Tool(request) => {
@@ -791,6 +800,7 @@ impl App {
                     self.assistant.conversation.active_checkpoint = Some((step, summary));
                     self.assistant.conversation.state = State::Waiting;
                     self.assistant.follow = true;
+                    self.refresh_ai_balance_throttled(ctx, std::time::Duration::ZERO);
                 }
                 FromRun::Done(result) => self.finish_run(ctx, *result),
                 FromRun::Plugin(news) => self.plugin_news(ctx, news),
@@ -804,7 +814,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn run_event(&mut self, event: &WorkflowEvent) {
+    fn run_event(&mut self, ctx: &egui::Context, event: &WorkflowEvent) {
         match event {
             WorkflowEvent::Started {
                 run,
@@ -828,6 +838,7 @@ impl App {
             }
             WorkflowEvent::StepDone { step, .. } => {
                 self.assistant.conversation.set_mission_step_done(step);
+                self.refresh_ai_balance_throttled(ctx, std::time::Duration::ZERO);
             }
             WorkflowEvent::Card { card, .. }
                 if !matches!(

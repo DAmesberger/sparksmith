@@ -37,6 +37,8 @@ pub enum Block {
         headers: Vec<Vec<Span>>,
         rows: Vec<Vec<Vec<Span>>>,
     },
+    /// A lightweight blockquote (`> ...`).
+    Quote(Vec<Span>),
     Rule,
 }
 
@@ -89,6 +91,33 @@ pub fn parse(text: &str) -> (Vec<Block>, bool) {
         if let Some((level, rest)) = heading(trimmed) {
             flush(&mut paragraph, &mut blocks);
             blocks.push(Block::Heading(level, spans(rest)));
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            flush(&mut paragraph, &mut blocks);
+            let mut quoted = Vec::new();
+            let first = rest.trim_start();
+            if !first.is_empty() {
+                quoted.push(first);
+            }
+            while let Some(&next) = lines.get(i) {
+                let next_trimmed = next.trim();
+                let Some(next_rest) = next_trimmed.strip_prefix('>') else {
+                    break;
+                };
+                i += 1;
+                let next_clean = next_rest.trim_start();
+                if next_clean.is_empty() {
+                    break;
+                }
+                quoted.push(next_clean);
+            }
+            if !quoted.is_empty() {
+                blocks.push(Block::Quote(spans(&quoted.join(" "))));
+            }
+            if blocks.len() >= MAX_BLOCKS {
+                break;
+            }
             continue;
         }
         if trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-' || c == '*' || c == '_') {
@@ -231,6 +260,63 @@ fn is_table_separator(line: &str, expected_cols: usize) -> bool {
         let dashes = s.chars().filter(|&c| c == '-').count();
         dashes >= 1 && s.chars().all(|c| c == '-' || c == ':')
     })
+}
+
+/// First non-empty line of `text` stripped of Markdown block prefixes (`#`,
+/// `>`, bullets, numbered markers) and inline emphasis/code marks (`**`, `*`,
+/// `_`, `` ` ``), suitable for collapsed disclosure headers.
+pub fn preview_line(text: &str) -> String {
+    let Some(first) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return String::new();
+    };
+    let mut cleaned = first;
+    loop {
+        let before = cleaned;
+        if let Some((_, rest)) = heading(cleaned) {
+            cleaned = rest;
+        } else if let Some(rest) = cleaned.strip_prefix('#') {
+            cleaned = rest.trim_start_matches('#').trim_start();
+        }
+        if let Some(rest) = cleaned.strip_prefix('>') {
+            cleaned = rest.trim_start();
+        }
+        if let Some(rest) = ["- ", "* ", "+ ", "• "]
+            .iter()
+            .find_map(|m| cleaned.strip_prefix(m))
+        {
+            cleaned = rest.trim_start();
+        }
+        if let Some((_, rest)) = numbered(cleaned) {
+            cleaned = rest.trim_start();
+        }
+        if cleaned == before {
+            break;
+        }
+    }
+    // Trim optional ATX closing hashes (e.g. "## Title ##").
+    cleaned = cleaned.trim_end_matches('#').trim();
+    let plain: String = spans(cleaned).into_iter().map(|s| s.text).collect();
+    // Strip stray unclosed leading/trailing emphasis or code ticks (e.g. while streaming).
+    let mut out = plain.trim();
+    loop {
+        let prev = out;
+        out = out
+            .trim_start_matches("**")
+            .trim_end_matches("**")
+            .trim_start_matches('`')
+            .trim_end_matches('`')
+            .trim();
+        if let Some(rest) = out.strip_prefix('*').filter(|r| !r.starts_with(' ')) {
+            out = rest.trim();
+        }
+        if let Some(rest) = out.strip_suffix('*').filter(|r| !r.ends_with(' ')) {
+            out = rest.trim();
+        }
+        if out == prev {
+            break;
+        }
+    }
+    out.to_owned()
 }
 
 /// Inline spans: `code`, **bold**, *italic* and _italic_. An unclosed
@@ -413,5 +499,62 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert!(matches!(blocks[0], Block::Item { .. }));
         assert!(matches!(blocks[1], Block::Item { .. }));
+    }
+
+    #[test]
+    fn blockquotes_parse_as_quote_blocks() {
+        let (blocks, cut) = parse("> **Note:** keep `GND` unbroken\n> under `USB_DP`.\n\nDone.");
+        assert!(!cut);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[0],
+            Block::Quote(vec![
+                Span {
+                    text: "Note:".into(),
+                    bold: true,
+                    ..Span::default()
+                },
+                plain(" keep "),
+                Span {
+                    text: "GND".into(),
+                    code: true,
+                    ..Span::default()
+                },
+                plain(" unbroken under "),
+                Span {
+                    text: "USB_DP".into(),
+                    code: true,
+                    ..Span::default()
+                },
+                plain("."),
+            ])
+        );
+        assert_eq!(blocks[1], Block::Paragraph(vec![plain("Done.")]));
+    }
+
+    #[test]
+    fn preview_line_strips_markdown_markers_and_prefixes() {
+        assert_eq!(
+            preview_line("\n\n**Gathering Initial Requirements**\nMore details below."),
+            "Gathering Initial Requirements"
+        );
+        assert_eq!(
+            preview_line("### **Stage 1:** Check `USB_DP` *impedance*"),
+            "Stage 1: Check USB_DP impedance"
+        );
+        assert_eq!(
+            preview_line("> - **Selected** `AP2112K-3.3` for 3V3 rail"),
+            "Selected AP2112K-3.3 for 3V3 rail"
+        );
+        assert_eq!(
+            preview_line("1. **Verify** `snake_case` and 2 * 3 = 6"),
+            "Verify snake_case and 2 * 3 = 6"
+        );
+        // Unclosed streaming bold marker.
+        assert_eq!(
+            preview_line("**Placing decoupling capacitors"),
+            "Placing decoupling capacitors"
+        );
+        assert_eq!(preview_line("   \n\t\n"), "");
     }
 }

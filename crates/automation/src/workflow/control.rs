@@ -508,6 +508,14 @@ fn readable_object(map: &serde_json::Map<String, Value>) -> String {
     if let Some(why) = map.get("why").and_then(Value::as_str) {
         return why.to_owned();
     }
+    if let Some(summary) = map
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return summary.to_owned();
+    }
     if let Some(findings) = map.get("findings").and_then(Value::as_array) {
         return findings_line(findings);
     }
@@ -554,6 +562,123 @@ fn readable_object(map: &serde_json::Map<String, Value>) -> String {
         return format!("{} {}", list.len(), key.replace('_', " "));
     }
     "Done".into()
+}
+
+/// Maximum bulleted items rendered per section in [`checkpoint_brief`].
+const MAX_CHECKPOINT_LIST_ITEMS: usize = 6;
+
+/// Unclipped multi-line Markdown brief for an interactive Guided checkpoint
+/// card: surfaces the full stage `summary`, actual bulleted `open_questions`
+/// (up to 6), and concise `selected_parts` / `locked_anchors` / `erc_issues` /
+/// `open_nets` / `short_notes` facts when present.
+pub fn checkpoint_brief(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut sections: Vec<String> = Vec::new();
+            if let Some(summary) = map
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sections.push(summary.to_owned());
+            } else {
+                let fallback = readable_object(map);
+                if !fallback.is_empty() && fallback != "Done" {
+                    sections.push(fallback);
+                }
+            }
+
+            for (key, heading) in [
+                ("selected_parts", "Selected parts"),
+                ("locked_anchors", "Locked anchors"),
+            ] {
+                let items = checkpoint_list_items(map, key);
+                if !items.is_empty() {
+                    let preview = if items.len() <= MAX_CHECKPOINT_LIST_ITEMS {
+                        items.join(", ")
+                    } else {
+                        format!(
+                            "{}, +{} more",
+                            items[..MAX_CHECKPOINT_LIST_ITEMS].join(", "),
+                            items.len() - MAX_CHECKPOINT_LIST_ITEMS
+                        )
+                    };
+                    sections.push(format!("**{heading} ({}):** {preview}", items.len()));
+                }
+            }
+
+            for (key, heading) in [
+                ("open_questions", "Open questions"),
+                ("erc_issues", "ERC issues"),
+                ("open_nets", "Open nets"),
+                ("short_notes", "Floorplan notes"),
+            ] {
+                let items = checkpoint_list_items(map, key);
+                if !items.is_empty() {
+                    let mut block = format!("**{heading}:**");
+                    for item in items.iter().take(MAX_CHECKPOINT_LIST_ITEMS) {
+                        block.push_str("\n- ");
+                        block.push_str(item);
+                    }
+                    if items.len() > MAX_CHECKPOINT_LIST_ITEMS {
+                        block.push_str(&format!(
+                            "\n- … and {} more",
+                            items.len() - MAX_CHECKPOINT_LIST_ITEMS
+                        ));
+                    }
+                    sections.push(block);
+                }
+            }
+
+            if sections.is_empty() {
+                readable(value)
+            } else {
+                sections.join("\n\n")
+            }
+        }
+        Value::String(text) => text.trim().to_owned(),
+        other => readable(other),
+    }
+}
+
+fn checkpoint_list_items(map: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    map.get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| match item {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            Value::Object(obj) => {
+                for field in [
+                    "question",
+                    "message",
+                    "summary",
+                    "name",
+                    "designator",
+                    "net",
+                ] {
+                    if let Some(s) = obj
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(s.to_owned());
+                    }
+                }
+                let r = readable(item);
+                (!r.is_empty() && r != "Done").then_some(r)
+            }
+            other => {
+                let r = readable(other);
+                (!r.is_empty()).then_some(r)
+            }
+        })
+        .collect()
 }
 
 /// What a reply made, by name and kind: "TLV75733PDBVR: component, symbol,
@@ -694,4 +819,74 @@ pub enum ControlAnswer {
     Steer { message: String },
     /// Structured decision from an interactive guided checkpoint card.
     CheckpointDecision { decision: Value },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn readable_prefers_summary_over_generic_array_counts() {
+        let stage1 = json!({
+            "open_questions": [
+                "USB-C connector edge?",
+                "Include boot/reset buttons?",
+                "Confirm 4x M3 hole inset?"
+            ],
+            "selected_parts": ["U1 ESP32-S3", "U2 AP2112K-3.3", "J1 USB-C"],
+            "summary": "4-layer 50x35mm ESP32-S3 sensor board with 3.3V LDO and Qwiic connector."
+        });
+        assert_eq!(
+            readable(&stage1),
+            "4-layer 50x35mm ESP32-S3 sensor board with 3.3V LDO and Qwiic connector."
+        );
+    }
+
+    #[test]
+    fn checkpoint_brief_renders_unclipped_summary_parts_and_bulleted_questions() {
+        let long_summary = "4-layer 50x35mm ESP32-S3 USB-C environmental sensor board on JLCPCB 4L stackup with 5V-to-3.3V AP2112K LDO, SHT40 I2C sensor, Qwiic JST-SH connector, and 4x M3 mounting holes.";
+        let stage1 = json!({
+            "summary": long_summary,
+            "selected_parts": ["U1 ESP32-S3", "U2 AP2112K-3.3", "U3 SHT40", "J1 USB-C"],
+            "open_questions": [
+                "Should J1 USB-C sit on the left short edge or bottom long edge?",
+                "Do you want onboard BOOT/EN tactile buttons?",
+                "Confirm 3.5 mm corner inset for the 4x M3 holes."
+            ]
+        });
+        let brief = checkpoint_brief(&stage1);
+        assert!(brief.contains(long_summary), "summary must not be clipped");
+        assert!(
+            brief.contains(
+                "**Selected parts (4):** U1 ESP32-S3, U2 AP2112K-3.3, U3 SHT40, J1 USB-C"
+            )
+        );
+        assert!(brief.contains("**Open questions:**"));
+        assert!(
+            brief.contains("- Should J1 USB-C sit on the left short edge or bottom long edge?")
+        );
+        assert!(brief.contains("- Do you want onboard BOOT/EN tactile buttons?"));
+        assert!(brief.contains("- Confirm 3.5 mm corner inset for the 4x M3 holes."));
+        assert!(
+            !brief.starts_with("3 open questions"),
+            "must never collapse to raw array count"
+        );
+    }
+
+    #[test]
+    fn checkpoint_brief_caps_open_questions_at_six_and_includes_erc_and_open_nets() {
+        let value = json!({
+            "summary": "Stage check complete.",
+            "open_questions": ["Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8"],
+            "erc_issues": ["Pin U1.4 unconnected"],
+            "open_nets": ["SDA (2 pads open)"]
+        });
+        let brief = checkpoint_brief(&value);
+        assert!(brief.contains("- Q6"));
+        assert!(!brief.contains("- Q7"));
+        assert!(brief.contains("- … and 2 more"));
+        assert!(brief.contains("**ERC issues:**\n- Pin U1.4 unconnected"));
+        assert!(brief.contains("**Open nets:**\n- SDA (2 pads open)"));
+    }
 }
