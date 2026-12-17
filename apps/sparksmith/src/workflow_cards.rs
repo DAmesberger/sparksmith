@@ -302,13 +302,19 @@ impl WorkflowCards {
 
     /// Put a checked workflow card in the conversation (`assist.offer` from
     /// the window, a signal, the `/` menu, the palette), its files inputs
-    /// filled from the latest attached files; answers its id. While a card
-    /// of the same workflow waits, the offer fills that one instead: each
-    /// value it gives replaces one the person has not changed.
-    pub(crate) fn show_offer(&mut self, offer: Offer) -> String {
+    /// filled from the latest attached files; answers its id. Evaluates any
+    /// read-only `enum_from` starter queries (such as `rules.fab_profiles`)
+    /// against `engine` when given. While a card of the same workflow waits,
+    /// the offer fills that one instead: each value it gives replaces one the
+    /// person has not changed.
+    pub(crate) fn show_offer_with(
+        &mut self,
+        offer: Offer,
+        engine: Option<&sparksmith_core::Engine>,
+    ) -> String {
         self.attach_from_inputs(&offer.inputs);
         let offer = self.filled(offer);
-        let fields = self.offer_fields(&offer);
+        let fields = self.offer_fields(&offer, engine);
         let waiting = self
             .items
             .iter_mut()
@@ -362,14 +368,27 @@ impl WorkflowCards {
 
     /// Offer workflow `id` with `inputs`, checked against the host's
     /// workflows; the reason when it cannot be offered.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn offer(
         &mut self,
         id: &str,
         inputs: Map<String, Value>,
         why: &str,
     ) -> Result<String, String> {
+        self.offer_with(id, inputs, why, None)
+    }
+
+    /// Like [`Self::offer`], resolving any read-only `enum_from` starter
+    /// queries against `engine` when given.
+    pub(crate) fn offer_with(
+        &mut self,
+        id: &str,
+        inputs: Map<String, Value>,
+        why: &str,
+        engine: Option<&sparksmith_core::Engine>,
+    ) -> Result<String, String> {
         let offer = Offer::check(self.listed(), id, inputs, why)?;
-        Ok(self.show_offer(offer))
+        Ok(self.show_offer_with(offer, engine))
     }
 
     /// The workflow `id` as the host lists it.
@@ -396,8 +415,13 @@ impl WorkflowCards {
     }
 
     /// The confirmation's fields: the workflow's start inputs with what the
-    /// offer gives.
-    fn offer_fields(&mut self, offer: &Offer) -> Vec<FieldEdit> {
+    /// offer gives. Any `enum_from` starter input declaring a read-only `query`
+    /// populates its live options via [`sparksmith_automation::Session::query_read_only`].
+    fn offer_fields(
+        &mut self,
+        offer: &Offer,
+        engine: Option<&sparksmith_core::Engine>,
+    ) -> Vec<FieldEdit> {
         let Some(workflow) = self.workflow(&offer.workflow) else {
             return Vec::new();
         };
@@ -406,11 +430,33 @@ impl WorkflowCards {
             .into_iter()
             .filter_map(|name| {
                 let input = workflow.input(name)?;
+                let options = input
+                    .from
+                    .as_ref()
+                    .and_then(|from| {
+                        let query = from.query.as_deref()?;
+                        let fallback;
+                        let eng = match engine {
+                            Some(e) => e,
+                            None => {
+                                fallback = sparksmith_core::Engine::default();
+                                &fallback
+                            }
+                        };
+                        let reply = sparksmith_automation::Session::query_read_only(
+                            eng,
+                            query,
+                            serde_json::json!({}),
+                        )
+                        .ok()?;
+                        Some(workflow::extract_choices(&reply, from))
+                    })
+                    .unwrap_or_default();
                 Some(ControlCard::for_input(
                     name,
                     input,
                     offer.inputs.get(name),
-                    Vec::new(),
+                    options,
                 ))
             })
             .collect();
@@ -1159,11 +1205,24 @@ impl WorkflowCards {
     /// The `/` menu over the composer's text after `/`: the workflows whose
     /// title or summary hold every word, those that cannot run here dimmed.
     /// Answers the workflow chosen; its card is shown.
+    #[cfg(test)]
     pub(crate) fn slash_menu(
         &mut self,
         ui: &mut egui::Ui,
         query: &str,
         active: bool,
+    ) -> Option<String> {
+        self.slash_menu_with(ui, query, active, None)
+    }
+
+    /// Like [`Self::slash_menu`], resolving any read-only `enum_from` starter
+    /// queries against `engine` when a workflow is chosen.
+    pub(crate) fn slash_menu_with(
+        &mut self,
+        ui: &mut egui::Ui,
+        query: &str,
+        active: bool,
+        engine: Option<&sparksmith_core::Engine>,
     ) -> Option<String> {
         let rows = menu_rows(self.listed(), query);
         let shown: Vec<cards::MenuRow<'_>> = rows
@@ -1176,7 +1235,7 @@ impl WorkflowCards {
             .collect();
         let chosen = cards::workflow_menu(ui, &shown, &mut self.menu, active)?;
         let id = rows.get(chosen)?.id.clone();
-        self.offer(&id, Map::new(), "").ok()?;
+        self.offer_with(&id, Map::new(), "", engine).ok()?;
         Some(id)
     }
 
@@ -1501,6 +1560,7 @@ impl WorkflowCards {
                                 &options,
                                 &mut field.chosen,
                                 false,
+                                false,
                             );
                         }
                         if !waiting {
@@ -1681,7 +1741,17 @@ impl FieldEdit {
             shown: true,
             edited: false,
         };
-        field.shown = !field.optional() || !field.empty();
+        field.shown = match &field.card {
+            // Optional single-select choices with live options (e.g. Fab profile
+            // dropdown defaulting to Auto) show on the starter card; hide cleanly
+            // if no options were loaded.
+            ControlCard::Choice {
+                multiple: false,
+                options,
+                ..
+            } if field.optional() => !options.is_empty(),
+            _ => !field.optional() || !field.empty(),
+        };
         field
     }
 
@@ -1938,7 +2008,10 @@ fn show_compact(
                     invalid,
                 )),
                 ControlCard::Choice {
-                    options, multiple, ..
+                    field: meta,
+                    options,
+                    multiple,
+                    ..
                 } => {
                     let options: Vec<cards::ChoiceOption<'_>> = options
                         .iter()
@@ -1947,7 +2020,8 @@ fn show_compact(
                             title: &o.title,
                         })
                         .collect();
-                    *edited |= cards::choice_input(ui, id, &options, chosen, *multiple);
+                    *edited |=
+                        cards::choice_input(ui, id, &options, chosen, *multiple, meta.optional);
                     None
                 }
                 ControlCard::Datasheet { .. } => {
@@ -2101,6 +2175,11 @@ fn answered(ui: &mut egui::Ui, title: &str, how: &str, fields: &[FieldEdit]) {
                 let heading = heading(&field.card)?;
                 let shown = match &field.card {
                     ControlCard::Datasheet { .. } => documents_line(&field.documents),
+                    ControlCard::Choice { options, .. } => field
+                        .value()
+                        .ok()
+                        .flatten()
+                        .map(|v| choice_value_text(&v, options))?,
                     _ => field.value().ok().flatten().map(|v| value_text(&v))?,
                 };
                 (!shown.is_empty()).then(|| format!("{}: {shown}", heading.title))
@@ -2294,6 +2373,31 @@ fn document_detail(pages: Option<u64>, bytes: u64) -> String {
         Some(1) => format!("1 page · {size}"),
         Some(n) => format!("{n} pages · {size}"),
         None => size,
+    }
+}
+
+/// A choice value as its human-readable option title(s) when known.
+fn choice_value_text(
+    value: &Value,
+    options: &[sparksmith_assist::workflow::control::Choice],
+) -> String {
+    let label = |v: &str| {
+        options
+            .iter()
+            .find(|o| o.value == v)
+            .map_or_else(|| v.to_owned(), |o| o.title.clone())
+    };
+    match value {
+        Value::String(text) => label(text),
+        Value::Array(list) => list
+            .iter()
+            .map(|item| match item {
+                Value::String(text) => label(text),
+                other => value_text(other),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => value_text(other),
     }
 }
 

@@ -426,6 +426,46 @@ impl Workflow {
                 Some(_) => {}
             }
         }
+        let mut queries: Vec<&str> = Vec::new();
+        for input in self.inputs.values() {
+            if let Some(query) = input.from.as_ref().and_then(|f| f.query.as_deref()) {
+                queries.push(query);
+            }
+        }
+        for step in &self.steps {
+            if let Some(query) = step.options.as_ref().and_then(|o| o.query.as_deref()) {
+                queries.push(query);
+            }
+        }
+        queries.dedup();
+        for query in queries {
+            let Some((module, class)) = catalog.entry(query) else {
+                why.push(format!("{query} is not an entry of this host"));
+                continue;
+            };
+            if class != Class::Read {
+                why.push(format!(
+                    "{query} is {}, not read; enum_from query must be read-only",
+                    class.name()
+                ));
+            }
+            if !self.needs.iter().any(|n| n.module == module) {
+                why.push(format!(
+                    "{query} is in the {module} module, which needs does not name"
+                ));
+            }
+            match self.reach.get(&module) {
+                None => why.push(format!(
+                    "{query} is in the {module} module, which reach leaves out"
+                )),
+                Some(ceiling) if class > *ceiling => why.push(format!(
+                    "{query} is {}; reach allows {module} up to {}",
+                    class.name(),
+                    ceiling.name()
+                )),
+                Some(_) => {}
+            }
+        }
         why
     }
 }

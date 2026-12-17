@@ -345,8 +345,12 @@ pub trait WindowHost {
     /// Show a workflow's card in the chat (`assist.offer`), already checked
     /// against the workflows lent to the session; answer the card's id. A
     /// window without a chat answers `host.unavailable`.
-    fn offer(&mut self, offer: &crate::workflow::Offer) -> Result<String, Box<Error>> {
-        let _ = offer;
+    fn offer(
+        &mut self,
+        engine: &Engine,
+        offer: &crate::workflow::Offer,
+    ) -> Result<String, Box<Error>> {
+        let _ = (engine, offer);
         Err(unavailable("assist.offer"))
     }
     /// Show a question card in the chat (`assist.ask`), already checked;
@@ -448,7 +452,7 @@ pub fn run(
         }
         Request::Offer(params) => {
             let offer = check_offer(workflows, &params)?;
-            let card = window.offer(&offer)?;
+            let card = window.offer(engine, &offer)?;
             serde_json::to_value(crate::workflow::entries::OfferReply {
                 card,
                 missing: offer.missing,
@@ -759,7 +763,7 @@ impl WindowHost for Fake {
         self.selection = objects.to_vec();
         Ok(())
     }
-    fn offer(&mut self, offer: &crate::workflow::Offer) -> Result<String, Box<Error>> {
+    fn offer(&mut self, _: &Engine, offer: &crate::workflow::Offer) -> Result<String, Box<Error>> {
         self.offers.push(offer.clone());
         Ok(format!("card-{}", self.offers.len()))
     }

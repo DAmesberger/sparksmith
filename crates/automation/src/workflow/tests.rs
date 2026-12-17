@@ -1062,3 +1062,95 @@ fn a_persons_copy_of_a_retired_workflow_does_not_run_and_says_why() -> Fallible 
     assert!(mine.available(), "{:?}", mine.why_not);
     Ok(())
 }
+
+#[test]
+fn enum_from_query_parses_validates_needs_reach_and_extracts_fab_profiles() -> Fallible {
+    let mut value: Value = serde_json::from_str(&shipped_text()?)?;
+    value["needs"]
+        .as_array_mut()
+        .ok_or("needs array")?
+        .push(json!({"module": "rules", "major": 2, "minor": 0}));
+    value["reach"]["rules"] = json!("read");
+    value["inputs"]["fab_profile"] = json!({
+        "type": "enum_from",
+        "title": "Fab profile",
+        "help": "Target PCB manufacturer and layer rules",
+        "optional": true,
+        "from": {
+            "query": "rules.fab_profiles",
+            "list": "/result",
+            "value": "/id",
+            "title": "/name"
+        }
+    });
+    value["steps"][0]["inputs"]
+        .as_array_mut()
+        .ok_or("step 0 inputs")?
+        .push(json!("fab_profile"));
+    let workflow = Workflow::parse(&value.to_string(), "query-enum")?;
+    assert_eq!(workflow.availability(&Fake), Vec::<String>::new());
+
+    // Removing rules from reach refuses the query-backed enum_from.
+    let mut no_reach = workflow.clone();
+    no_reach.reach.remove("rules");
+    let why = no_reach.availability(&Fake);
+    assert!(
+        why.iter()
+            .any(|w| w.contains("rules.fab_profiles") && w.contains("reach leaves out")),
+        "{why:?}"
+    );
+
+    // Removing rules from needs refuses the query-backed enum_from.
+    let mut no_needs = workflow.clone();
+    no_needs.needs.retain(|n| n.module != "rules");
+    let why = no_needs.availability(&Fake);
+    assert!(
+        why.iter()
+            .any(|w| w.contains("rules.fab_profiles") && w.contains("needs does not name")),
+        "{why:?}"
+    );
+
+    // A non-read entry is refused as an enum_from query.
+    let mut edit_query = workflow.clone();
+    edit_query.reach.insert("rules".into(), Class::Edit);
+    if let Some(input) = edit_query.inputs.get_mut("fab_profile")
+        && let Some(from) = input.from.as_mut()
+    {
+        from.query = Some("rules.set_fab_profile".into());
+    }
+    let why = edit_query.availability(&Fake);
+    assert!(
+        why.iter()
+            .any(|w| w.contains("rules.set_fab_profile") && w.contains("read-only")),
+        "{why:?}"
+    );
+
+    // Extract real choices from Session::query_read_only("rules.fab_profiles").
+    let from = workflow
+        .input("fab_profile")
+        .and_then(|i| i.from.as_ref())
+        .ok_or("fab_profile from")?;
+    let reply = crate::Session::query_read_only(
+        &sparksmith_core::Engine::default(),
+        "rules.fab_profiles",
+        json!({}),
+    )?;
+    let choices = extract_choices(&reply, from);
+    assert!(
+        choices.len() >= 5,
+        "expected shipped fab profiles, got {choices:?}"
+    );
+    assert!(
+        choices
+            .iter()
+            .any(|c| c.value == "jlcpcb-4-layer" && c.title == "JLCPCB 4-layer"),
+        "expected jlcpcb-4-layer in {choices:?}"
+    );
+    assert!(
+        choices
+            .iter()
+            .any(|c| c.value == "standard" && c.title == "Standard"),
+        "expected standard in {choices:?}"
+    );
+    Ok(())
+}

@@ -897,7 +897,7 @@ impl Assistant {
                 ui.add_space(t.space_4);
             }
             self.render_checkpoint_banner(ui, &mut actions);
-            self.slash_menu(ui, cards, &mut actions);
+            self.slash_menu(ui, cards, engine, &mut actions);
             self.mention_menu(ui);
             self.composer(ui, now, edit_rows, &mut actions);
         });
@@ -925,7 +925,7 @@ impl Assistant {
                                 p.status == sparksmith_core::model::floorplan::ProposalStatus::Open
                             });
                         if self.conversation.items.is_empty() && !has_open_proposals {
-                            render_guided_starters(ui, cards, &mut actions);
+                            render_guided_starters(ui, cards, engine, &mut actions);
                         }
                         self.transcript(ui, now, cards, engine, &mut actions);
                     });
@@ -2598,6 +2598,7 @@ impl Assistant {
         &mut self,
         ui: &mut Ui,
         cards: &mut crate::workflow_cards::WorkflowCards,
+        engine: &sparksmith_core::Engine,
         actions: &mut Vec<Action>,
     ) {
         if !self.slash() {
@@ -2613,7 +2614,9 @@ impl Assistant {
         let chosen = egui::ScrollArea::vertical()
             .id_salt("assistant-slash-menu")
             .max_height(Self::menu_list_height())
-            .show(ui, |ui| cards.slash_menu(ui, &query, focused))
+            .show(ui, |ui| {
+                cards.slash_menu_with(ui, &query, focused, Some(engine))
+            })
             .inner;
         if let Some(id) = chosen {
             self.composer.clear();
@@ -4299,6 +4302,7 @@ fn scroll_target(
 fn render_guided_starters(
     ui: &mut Ui,
     cards: &mut crate::workflow_cards::WorkflowCards,
+    engine: &sparksmith_core::Engine,
     actions: &mut Vec<Action>,
 ) {
     let t = Tokens::get();
@@ -4345,7 +4349,9 @@ fn render_guided_starters(
 
     for (id, icon, title, subtitle) in STARTERS {
         if starter_list_row(ui, icon, title, subtitle).clicked()
-            && cards.offer(id, serde_json::Map::new(), "").is_ok()
+            && cards
+                .offer_with(id, serde_json::Map::new(), "", Some(engine))
+                .is_ok()
         {
             actions.push(Action::Offered((*id).to_owned()));
         }
@@ -4382,7 +4388,10 @@ fn render_guided_starters(
                         "brief".to_owned(),
                         serde_json::Value::String((*brief).to_owned()),
                     );
-                    if cards.offer("build-board", inputs, "").is_ok() {
+                    if cards
+                        .offer_with("build-board", inputs, "", Some(engine))
+                        .is_ok()
+                    {
                         actions.push(Action::Offered("build-board".to_owned()));
                     }
                 }

@@ -337,18 +337,57 @@ pub struct ChoiceOption {
     pub title: String,
 }
 
-/// The options of an `enum_from` input: a list in an earlier step's result
-/// and, inside each item, the value and the title.
+/// The options of an `enum_from` input: either a list in an earlier step's
+/// result or a read-only Engine query (`query`), plus inside each item the
+/// value and the title.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OptionsFrom {
-    /// A pointer to the list: `/steps/<id>/…`.
+    /// Optional read-only Engine query (`"rules.fab_profiles"`) evaluated
+    /// when offering the workflow starter card. When omitted, `list` reads
+    /// from an earlier step's output (`/steps/<id>/…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// A pointer to the list: `/steps/<id>/…`, or `/result` when `query` is set.
     pub list: String,
     /// A pointer inside one item to its value (`/name`).
     pub value: String,
     /// A pointer inside one item to its title; the value when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+}
+
+/// Extract `(value, title)` choices from `root` according to `from`.
+///
+/// When `from.query` is set, `root` is the query reply and `from.list` is a
+/// JSON pointer into it (e.g. `"/result"`). When `from.query` is `None`,
+/// `root` is either the already-resolved array or a value `from.list` points into.
+pub fn extract_choices(root: &Value, from: &OptionsFrom) -> Vec<control::Choice> {
+    let items = if from.query.is_some() {
+        root.pointer(&from.list).and_then(Value::as_array)
+    } else {
+        root.as_array()
+            .or_else(|| root.pointer(&from.list).and_then(Value::as_array))
+    };
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let value = item.pointer(&from.value).and_then(Value::as_str)?;
+            let title = from
+                .title
+                .as_deref()
+                .and_then(|t| item.pointer(t))
+                .and_then(Value::as_str)
+                .unwrap_or(value);
+            Some(control::Choice {
+                value: value.to_owned(),
+                title: title.to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// The answer shape of a model step: the fields `assist.step_result`
@@ -980,7 +1019,9 @@ impl Workflow {
                     "no input step asks for it",
                 ));
             }
-            if let Some(from) = &input.from {
+            if let Some(from) = &input.from
+                && from.query.is_none()
+            {
                 let first = asked.get(name.as_str()).copied().unwrap_or(0);
                 self.pointer_rule(
                     out,
@@ -1159,14 +1200,19 @@ impl Workflow {
                             "options go with the choice control",
                         ));
                     }
-                    self.pointer_rule(
-                        out,
-                        &format!("{at}/options/list"),
-                        &options.list,
-                        n,
-                        asked,
-                        false,
-                    );
+                    if let Some(query) = &options.query {
+                        entry_rule(out, &format!("{at}/options/query"), query);
+                        item_pointer_rule(out, &format!("{at}/options/list"), &options.list);
+                    } else {
+                        self.pointer_rule(
+                            out,
+                            &format!("{at}/options/list"),
+                            &options.list,
+                            n,
+                            asked,
+                            false,
+                        );
+                    }
                     item_pointer_rule(out, &format!("{at}/options/value"), &options.value);
                     if let Some(title) = &options.title {
                         item_pointer_rule(out, &format!("{at}/options/title"), title);
@@ -1491,6 +1537,10 @@ impl Input {
             }
             T::EnumFrom => match &self.from {
                 Some(from) => {
+                    if let Some(query) = &from.query {
+                        entry_rule(out, &format!("{at}/from/query"), query);
+                        item_pointer_rule(out, &format!("{at}/from/list"), &from.list);
+                    }
                     item_pointer_rule(out, &format!("{at}/from/value"), &from.value);
                     if let Some(title) = &from.title {
                         item_pointer_rule(out, &format!("{at}/from/title"), title);
@@ -1498,7 +1548,7 @@ impl Input {
                 }
                 None => out.push(problem(
                     format!("{at}/from"),
-                    "name the step result the options come from",
+                    "name the step result or query the options come from",
                 )),
             },
             T::PageRanges => {

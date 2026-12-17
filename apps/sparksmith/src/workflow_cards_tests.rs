@@ -47,6 +47,7 @@ pub(crate) fn fixture() -> Vec<Listed> {
 struct Node {
     role: Role,
     name: String,
+    value: Option<String>,
     rect: egui::Rect,
     disabled: bool,
 }
@@ -239,6 +240,7 @@ fn nodes(update: &TreeUpdate) -> Vec<Node> {
             Node {
                 role: node.role(),
                 name,
+                value: node.value().map(str::to_owned),
                 rect,
                 disabled: node.is_disabled(),
             }
@@ -1286,5 +1288,126 @@ fn a_part_name_with_its_maker_reaches_the_part_design_card_whole() -> Fallible {
     };
     assert_eq!(workflow, "part-design");
     assert_eq!(inputs["part"], "Espressif ESP32-S31-WROOM-3");
+    Ok(())
+}
+
+/// `build-board` replaces the legacy free-text `"Routing and fab profile"` /
+/// `"default"` box with a live `"Fab profile"` dropdown populated from
+/// `rules.fab_profiles` that defaults to `"Auto (choose from requirements)"`,
+/// emits `fab_profile = "jlcpcb-4-layer"` when chosen, and omits `fab_profile`
+/// when left on Auto.
+#[test]
+fn build_board_shows_live_fab_profile_dropdown_defaulting_to_auto() -> Fallible {
+    let engine = sparksmith_core::Engine::default();
+
+    // Case 1: Pick a specific shipped fab profile ("JLCPCB 4-layer").
+    let mut chat = Chat::new(SIZES[1])?;
+    chat.cards = WorkflowCards::with(shipped(), Some(chat.dir.path().join("conversation")));
+    let mut prefill = Map::new();
+    prefill.insert("brief".into(), json!("4-layer STM32 CAN controller"));
+    chat.cards
+        .offer_with("build-board", prefill, "", Some(&engine))?;
+    chat.settle();
+
+    assert!(
+        !chat.has("Routing and fab profile"),
+        "legacy free-text label should be gone: {:?}",
+        chat.names()
+    );
+    assert!(
+        chat.find(Role::TextInput, "Routing and fab profile")
+            .is_err(),
+        "no free-text Routing and fab profile input"
+    );
+    let combo = chat.find(Role::ComboBox, "Fab profile")?;
+    assert_eq!(
+        combo.value.as_deref(),
+        Some(cards::AUTO_CHOICE_LABEL),
+        "dropdown defaults to Auto"
+    );
+
+    // Open dropdown and verify real shipped profiles appear.
+    chat.click(Role::ComboBox, "Fab profile")?;
+    for expected in [
+        cards::AUTO_CHOICE_LABEL,
+        "Standard",
+        "JLCPCB 4-layer",
+        "AISLER 4-layer",
+        "PCBWay 4-layer",
+        "OSH Park 4-layer",
+    ] {
+        assert!(
+            chat.find(Role::Button, expected).is_ok(),
+            "expected shipped fab profile {expected:?} in {:?}",
+            chat.names()
+        );
+    }
+
+    // Select JLCPCB 4-layer and accept.
+    chat.click(Role::Button, "JLCPCB 4-layer")?;
+    let combo = chat.find(Role::ComboBox, "Fab profile")?;
+    assert_eq!(combo.value.as_deref(), Some("JLCPCB 4-layer"));
+
+    chat.click(Role::Button, "Accept and continue")?;
+    let [
+        CardAction::Start {
+            workflow, inputs, ..
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(workflow, "build-board");
+    assert_eq!(inputs["brief"], "4-layer STM32 CAN controller");
+    assert_eq!(inputs["fab_profile"], "jlcpcb-4-layer");
+    chat.settle();
+    assert!(
+        chat.names()
+            .iter()
+            .any(|n| n.contains("Fab profile: JLCPCB 4-layer")),
+        "answered card should show human-readable profile title: {:?}",
+        chat.names()
+    );
+
+    // Case 2: Leave on Auto -> fab_profile is omitted from submitted inputs.
+    let mut chat_auto = Chat::new(SIZES[1])?;
+    chat_auto.cards =
+        WorkflowCards::with(shipped(), Some(chat_auto.dir.path().join("conversation")));
+    let mut prefill_auto = Map::new();
+    prefill_auto.insert("brief".into(), json!("2-layer USB-C sensor"));
+    chat_auto
+        .cards
+        .offer_with("build-board", prefill_auto, "", Some(&engine))?;
+    chat_auto.settle();
+    let combo = chat_auto.find(Role::ComboBox, "Fab profile")?;
+    assert_eq!(combo.value.as_deref(), Some(cards::AUTO_CHOICE_LABEL));
+    chat_auto.click(Role::Button, "Accept and continue")?;
+    let [
+        CardAction::Start {
+            workflow, inputs, ..
+        },
+    ] = chat_auto.actions.as_slice()
+    else {
+        return Err(format!("{:?}", chat_auto.actions).into());
+    };
+    assert_eq!(workflow, "build-board");
+    assert_eq!(inputs["brief"], "2-layer USB-C sensor");
+    assert!(
+        inputs.get("fab_profile").is_none(),
+        "Auto must omit fab_profile, got {inputs:?}"
+    );
+
+    // Case 3: `plan-and-route` no longer shows the dead free-text Routing profile input.
+    let mut chat_pr = Chat::new(SIZES[1])?;
+    chat_pr.cards = WorkflowCards::with(shipped(), Some(chat_pr.dir.path().join("conversation")));
+    chat_pr
+        .cards
+        .offer_with("plan-and-route", Map::new(), "", Some(&engine))?;
+    chat_pr.settle();
+    assert!(
+        !chat_pr.has("Routing profile"),
+        "dead Routing profile input should be removed: {:?}",
+        chat_pr.names()
+    );
     Ok(())
 }

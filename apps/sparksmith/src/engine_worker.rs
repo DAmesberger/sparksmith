@@ -175,6 +175,7 @@ impl WindowHost for OffscreenWindowHost {
 
     fn offer(
         &mut self,
+        _engine: &Engine,
         _offer: &sparksmith_automation::workflow::Offer,
     ) -> Result<String, Box<FrontError>> {
         Err(Box::new(sparksmith_automation::gate::refusal(

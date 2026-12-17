@@ -55,9 +55,9 @@ impl App {
         let Some(workflow) = id.strip_prefix(PALETTE_PREFIX) else {
             return false;
         };
-        if let Err(why) = self
-            .workflow_cards
-            .offer(workflow, serde_json::Map::new(), "")
+        if let Err(why) =
+            self.workflow_cards
+                .offer_with(workflow, serde_json::Map::new(), "", Some(&self.engine))
         {
             self.messages.push(Level::Error, &why, self.now);
             self.toast(
@@ -221,10 +221,12 @@ impl App {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| resolved.display().to_string());
-                if let Err(why) =
-                    self.workflow_cards
-                        .offer("kicad-import", inputs, &format!("You chose {name}."))
-                {
+                if let Err(why) = self.workflow_cards.offer_with(
+                    "kicad-import",
+                    inputs,
+                    &format!("You chose {name}."),
+                    Some(&self.engine),
+                ) {
                     self.messages.push(Level::Error, &why, self.now);
                     self.toast(
                         Level::Error,

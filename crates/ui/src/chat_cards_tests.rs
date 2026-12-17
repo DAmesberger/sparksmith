@@ -403,7 +403,7 @@ fn input_fields_are_named_by_their_titles_and_take_text() {
                     number_input(ui, egui::Id::unique("pitch"), &mut size, "mm", true)
                 });
                 field(ui, &Field { title: "Package", help: "", optional: false }, None, |ui| {
-                    choice_input(ui, egui::Id::unique("package"), &options, &mut chosen, false)
+                    choice_input(ui, egui::Id::unique("package"), &options, &mut chosen, false, false)
                 });
                 if let Some(e) =
                     field(ui, &Field { title: "Datasheets", help: "", optional: false }, None, |ui| files_input(ui, &files, "PDFs", true))
@@ -566,4 +566,40 @@ fn snapshot_chip_supports_click_and_remove_with_wcag_aa_contrast_in_dark_and_lig
         });
     }
     crate::tokens::set_dark(false);
+}
+
+#[test]
+fn single_choice_with_many_options_renders_optional_auto_dropdown() {
+    every_size(|h| {
+        let options = [
+            ChoiceOption { value: "opt-a", title: "Option A" },
+            ChoiceOption { value: "opt-b", title: "Option B" },
+            ChoiceOption { value: "opt-c", title: "Option C" },
+            ChoiceOption { value: "opt-d", title: "Option D" },
+        ];
+        let chosen = std::cell::RefCell::new(Vec::<String>::new());
+        let mut draw = |ui: &mut Ui| {
+            card(ui, "Starter", "", |ui| {
+                compact_row(ui, "Profile", None, |ui| {
+                    let mut current = chosen.borrow_mut();
+                    choice_input(ui, egui::Id::unique("profile"), &options, &mut current, false, true);
+                });
+            });
+        };
+        h.settle(&mut draw);
+        h.find(Role::ComboBox, "Profile");
+        assert!(chosen.borrow().is_empty());
+
+        h.click(Role::ComboBox, "Profile", &mut draw);
+        h.frame(vec![], &mut draw);
+        h.click(Role::Button, "Option C", &mut draw);
+        h.frame(vec![], &mut draw);
+        assert_eq!(*chosen.borrow(), vec!["opt-c".to_owned()]);
+
+        h.click(Role::ComboBox, "Profile", &mut draw);
+        h.frame(vec![], &mut draw);
+        h.click(Role::Button, AUTO_CHOICE_LABEL, &mut draw);
+        h.frame(vec![], &mut draw);
+        assert!(chosen.borrow().is_empty());
+    });
 }

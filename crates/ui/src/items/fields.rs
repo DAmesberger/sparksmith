@@ -47,7 +47,7 @@ fn control(ui: &mut Ui, draw: &mut Draw<'_, '_>, column: &Column, key: &str, hel
         ValueKind::Choice => {
             let options: Vec<ChoiceOption<'_>> = column.options.iter().map(|o| ChoiceOption { value: o, title: o }).collect();
             let mut chosen: Vec<String> = held.as_str().map(|s| vec![s.to_owned()]).unwrap_or_default();
-            let changed = crate::chat_cards::choice_input(ui, id, &options, &mut chosen, false);
+            let changed = crate::chat_cards::choice_input(ui, id, &options, &mut chosen, false, false);
             changed.then(|| chosen.first().map_or(Value::Null, |c| Value::String(c.clone())))
         }
         ValueKind::Text | ValueKind::Number => {
