@@ -374,7 +374,9 @@ fn file_name(path: &str) -> String {
 
 /// A path as the link stores it, read against the project's folder when
 /// relative. A relative path is kept `/`-separated; one written with `\`
-/// (by a Windows build before that) reads the same.
+/// (by a Windows build before that) reads the same. If a stored absolute path
+/// no longer exists (e.g. the project folder was moved), falls back to a
+/// sibling file of the same name beside the project when present.
 pub(super) fn resolved(project: Option<&Path>, given: &str) -> PathBuf {
     let path = Path::new(given);
     match project.and_then(Path::parent) {
@@ -382,6 +384,15 @@ pub(super) fn resolved(project: Option<&Path>, given: &str) -> PathBuf {
             .split(['/', '\\'])
             .filter(|part| !part.is_empty())
             .fold(folder.to_path_buf(), |path, part| path.join(part)),
+        Some(folder) if !folder.as_os_str().is_empty() && !path.exists() => {
+            if let Some(name) = path.file_name() {
+                let sibling = folder.join(name);
+                if sibling.exists() {
+                    return sibling;
+                }
+            }
+            path.to_path_buf()
+        }
         _ => path.to_path_buf(),
     }
 }
@@ -1624,9 +1635,25 @@ impl PcbEditor {
                                 };
                                 let summary =
                                     format!("{} · {}", file_name(&l.assembly_hint), status_tail);
-                                if kit::summary_row(ui, &summary, Some("Update…")) {
-                                    update_link = Some(l.id);
-                                }
+                                ui.horizontal(|ui| {
+                                    if kit::summary_row(ui, &summary, Some("Update…")) {
+                                        update_link = Some(l.id);
+                                    }
+                                    if sparksmith_ui::ui_kit::button(
+                                        ui,
+                                        "Unlink",
+                                        sparksmith_ui::ui_kit::Button::Small,
+                                    )
+                                    .on_hover_text("Detach this linked SolidCraft enclosure")
+                                    .clicked()
+                                    {
+                                        operation = Some(Operation::Assembly(
+                                            sparksmith_core::interface::assembly_link::AssemblyCommand::Unlink {
+                                                link: l.id,
+                                            },
+                                        ));
+                                    }
+                                });
                             });
                         });
                     }

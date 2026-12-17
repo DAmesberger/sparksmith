@@ -150,7 +150,7 @@ fn bloom_extract(sample: vec4<f32>) -> vec3<f32> {
         return vec3<f32>(0.0);
     }
     let straight = sample.rgb / sample.a;
-    let excess = max(straight - vec3<f32>(1.45), vec3<f32>(0.0));
+    let excess = max(straight - vec3<f32>(1.35), vec3<f32>(0.0));
     return excess * sample.a;
 }
 
@@ -277,6 +277,8 @@ pub struct PcbFrame {
     pub tonemap: ToneMapMode,
     pub bounds: Aabb3,
     pub shadow_key_dir: [f32; 3],
+    /// Active HDR self-emissive glow preset when Follow-the-Net X-Ray is drawing.
+    pub follow_net_glow: Option<super::scene::FollowNetGlowPreset>,
 }
 
 /// Egui paint callback drawing a realistic PCB frame via [`PcbRenderer`].
@@ -1618,7 +1620,7 @@ impl PcbRenderer {
         let hl_tri = make_pipe(
             "pcb_hl_tri",
             "vs_tri",
-            "fs_trans",
+            "fs_hl",
             &tri_bufs,
             hl_depth.clone(),
             alpha_blend,
@@ -1627,7 +1629,7 @@ impl PcbRenderer {
         let hl_inst = make_pipe(
             "pcb_hl_inst",
             "vs_inst",
-            "fs_trans",
+            "fs_hl",
             &inst_bufs,
             hl_depth,
             alpha_blend,
@@ -2296,6 +2298,7 @@ impl PcbRenderer {
             ss_px,
             if self.suppress_dither { 0.0 } else { 1.0 },
             1.0,
+            pf.follow_net_glow.is_some(),
         );
         queue.write_buffer(&self.post_uniform, 0, &post_bytes);
 
@@ -2743,6 +2746,7 @@ impl PcbRenderer {
             ss_px,
             if self.suppress_dither { 0.0 } else { 1.0 },
             weight,
+            false,
         );
         queue.write_buffer(&self.post_uniform, 0, &post_bytes);
         let load = if clear {
@@ -2818,6 +2822,7 @@ impl PcbRenderer {
             [viewport[2], viewport[3]],
             if self.suppress_dither { 0.0 } else { 1.0 },
             1.0,
+            false,
         );
         queue.write_buffer(&self.post_uniform, 0, &post_bytes);
         pass.set_viewport(viewport[0], viewport[1], viewport[2], viewport[3], 0.0, 1.0);
@@ -3240,11 +3245,16 @@ fn build_post_uniform_bytes(
     size_px: [f32; 2],
     dither_strength: f32,
     accum_weight: f32,
+    follow_net_glow: bool,
 ) -> [u8; POST_UNIFORM_BYTES] {
-    let bloom_weight = match backdrop {
-        StudioBackdrop::StudioLight => 0.032_f32,
-        StudioBackdrop::StudioDark => 0.036_f32,
-        StudioBackdrop::DarkCad => 0.018_f32,
+    let bloom_weight = if follow_net_glow {
+        0.11_f32
+    } else {
+        match backdrop {
+            StudioBackdrop::StudioLight => 0.032_f32,
+            StudioBackdrop::StudioDark => 0.036_f32,
+            StudioBackdrop::DarkCad => 0.018_f32,
+        }
     };
     let words: [f32; 8] = [
         if linear_target { 1.0 } else { 0.0 },
@@ -3382,13 +3392,22 @@ fn build_uniform_bytes(
         pf.shadow_key_dir[2],
         shadow_strength,
     ]);
-    push4([cb.hover_tint[0], cb.hover_tint[1], cb.hover_tint[2], 0.0]);
+    let xray_flag = if pf.follow_net_glow.is_some() {
+        1.0
+    } else {
+        0.0
+    };
     push4([
-        cb.selection_tint[0],
-        cb.selection_tint[1],
-        cb.selection_tint[2],
-        0.0,
+        cb.hover_tint[0],
+        cb.hover_tint[1],
+        cb.hover_tint[2],
+        xray_flag,
     ]);
+    let (sel_rgb, sel_emissive) = match pf.follow_net_glow {
+        Some(preset) => (preset.hdr_radiance(), 1.0_f32),
+        None => (cb.selection_tint, 0.0_f32),
+    };
+    push4([sel_rgb[0], sel_rgb[1], sel_rgb[2], sel_emissive]);
     let lights = cb.product_lights.as_deref().unwrap_or(&[]);
     let light_count = lights.len().min(21);
     push4([

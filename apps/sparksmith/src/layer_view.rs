@@ -148,6 +148,51 @@ impl From<Slot> for ViewLayer {
     }
 }
 
+/// Shared display-only 3D visibility layers for both PCB 3D and Multi-PCB
+/// Assembly 3D viewports. Toggling any entry updates draw/overlay state with
+/// zero mesh rebuilds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Scene3dVisibility {
+    /// Boards & populated components (ON by default).
+    pub boards_and_components: bool,
+    /// Harnesses & interconnects (ON by default).
+    pub harnesses_and_interconnects: bool,
+    /// Translucent ghosted mating plug + cable overmold + insertion-sweep
+    /// envelopes on external `MatingPort`s (OFF by default).
+    pub mating_plug_envelopes: bool,
+    /// 3D `MatingPort` axis gizmos (OFF by default).
+    pub port_gizmos: bool,
+    /// 3D keepout clearance envelopes (OFF by default).
+    pub keepouts: bool,
+    /// 3D dimensions & measurement witness lines (ON by default).
+    pub dimensions: bool,
+}
+
+impl Default for Scene3dVisibility {
+    fn default() -> Self {
+        Self {
+            boards_and_components: true,
+            harnesses_and_interconnects: true,
+            mating_plug_envelopes: false,
+            port_gizmos: false,
+            keepouts: false,
+            dimensions: true,
+        }
+    }
+}
+
+impl Scene3dVisibility {
+    /// Whether any default-ON visibility layer is currently hidden.
+    pub fn hides_any(self) -> bool {
+        !self.boards_and_components || !self.harnesses_and_interconnects || !self.dimensions
+    }
+
+    /// Whether any default-OFF inspection overlay layer is currently shown.
+    pub fn has_overlays(self) -> bool {
+        self.mating_plug_envelopes || self.port_gizmos || self.keepouts
+    }
+}
+
 /// The hidden layers; everything else is shown.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayerView {
@@ -155,6 +200,9 @@ pub struct LayerView {
     /// The X-ray look: the shown copper and vias drawn see-through
     /// ([`Self::x_ray`]), kept while single layers are toggled.
     see_through: bool,
+    /// Shared high-level 3D visibility layers (boards/components, harnesses,
+    /// mating plug envelopes, port gizmos, keepouts, dimensions).
+    scene: Scene3dVisibility,
 }
 
 impl LayerView {
@@ -206,7 +254,35 @@ impl LayerView {
 
     /// Whether any layer is hidden or the copper is drawn see-through.
     pub fn hides_any(&self) -> bool {
-        !self.hidden.is_empty() || self.see_through
+        !self.hidden.is_empty() || self.see_through || self.scene.hides_any()
+    }
+
+    /// Shared 3D visibility layer toggles.
+    pub fn scene_visibility(&self) -> Scene3dVisibility {
+        self.scene
+    }
+
+    /// Toggle `Boards & Components` visibility (display-only; zero mesh rebuild).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_boards_and_components(&mut self, visible: bool) {
+        self.scene.boards_and_components = visible;
+    }
+
+    /// Whether `Mating Connectors & Plug Envelopes` overlay is shown (OFF by default).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn mating_plug_envelopes(&self) -> bool {
+        self.scene.mating_plug_envelopes
+    }
+
+    /// Toggle `Mating Connectors & Plug Envelopes` overlay (OFF by default).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_mating_plug_envelopes(&mut self, visible: bool) {
+        self.scene.mating_plug_envelopes = visible;
+    }
+
+    /// Whether 3D `Dimensions` are shown (ON by default).
+    pub fn dimensions(&self) -> bool {
+        self.scene.dimensions
     }
 
     /// Whether the shown copper and vias are drawn see-through (X-ray).
@@ -259,6 +335,9 @@ impl LayerView {
     /// the markings also the bodies they sit on ([`Self::visible`] is the
     /// toggle alone, as the popover shows it).
     pub fn draws(&self, layer: ViewLayer) -> bool {
+        if !self.scene.boards_and_components {
+            return false;
+        }
         match layer {
             ViewLayer::Markings => self.shows_markings(),
             layer => self.visible(layer),
@@ -274,16 +353,29 @@ impl LayerView {
 }
 
 /// Interactive 3D linked `.sc` enclosure controls embedded inside the 3D Layers
-/// popover (`Hidden | X-Ray | Solid`), shown when the board has linked designs.
+/// popover (`Off | X-Ray | Solid`), plus missing-file warning & `Unlink` action.
 pub struct EnclosurePopoverControls<'a> {
     pub mode: &'a mut crate::model_scene::MechanicalDisplayMode,
+    /// Unreadable or missing linked `.sc` paths (if any), surfaced as a clear warning.
+    pub missing_files: &'a [String],
+    /// Set to `true` when the user clicks `Unlink` to detach the linked enclosure.
+    pub unlink_clicked: &'a mut bool,
 }
 
 /// Interactive 3D PDN heatmap controls embedded inside the 3D Layers popover.
 pub struct PdnPopoverControls<'a> {
     pub mode: &'a mut crate::pdn_heatmap::PdnOverlayMode,
+    pub copper_model: &'a mut crate::pdn_heatmap::CopperModel,
+    pub show_all_nets: &'a mut bool,
+    pub hidden_signal_count: usize,
     pub selected_rail: &'a mut Option<sparksmith_core::Id>,
     pub rails: &'a [(sparksmith_core::Id, String)],
+}
+
+/// Interactive 3D Follow-the-Net HDR glow preset controls embedded inside the
+/// 3D Layers popover (`Molten Copper` | `Champagne Gold` | `Luminous Silver`).
+pub struct FollowGlowPopoverControls<'a> {
+    pub preset: &'a mut crate::pcb_renderer::FollowNetGlowPreset,
 }
 
 /// Interactive 3D Studio backdrop & lighting controls embedded inside the 3D
@@ -314,6 +406,7 @@ pub fn button(
     plan_overlays: Option<&mut BTreeMap<CopperLayer, bool>>,
     follow: &mut bool,
     follow_label: &str,
+    mut follow_glow: Option<FollowGlowPopoverControls<'_>>,
     explode: &mut f32,
     mut enclosure: Option<EnclosurePopoverControls<'_>>,
     mut pdn: Option<PdnPopoverControls<'_>>,
@@ -331,7 +424,14 @@ pub fn button(
     let pdn_active = pdn
         .as_ref()
         .is_some_and(|p| *p.mode != crate::pdn_heatmap::PdnOverlayMode::Off);
-    if view.hides_any() || *follow || any_plan || enclosure_active || pdn_active || *explode > 0.0 {
+    if view.hides_any()
+        || view.scene.has_overlays()
+        || *follow
+        || any_plan
+        || enclosure_active
+        || pdn_active
+        || *explode > 0.0
+    {
         ui.painter().rect_stroke(
             response.rect,
             t.radius_sm,
@@ -368,11 +468,15 @@ pub fn button(
                         ui.set_width(inner_w);
                         ui.set_max_width(inner_w);
                         changed = popover_with_plan(ui, view, stack, interface, plan_overlays);
+                        changed |= scene_visibility_rows(ui, &mut view.scene, false);
                         if let Some(enc) = enclosure.as_mut() {
                             enclosure_row(ui, enc);
                         }
                         explode_row(ui, explode);
                         follow_row(ui, follow, follow_label);
+                        if let Some(glow) = follow_glow.as_mut() {
+                            follow_glow_row(ui, glow.preset);
+                        }
                         if let Some(studio_controls) = studio.as_mut() {
                             studio_rows(ui, studio_controls);
                         }
@@ -419,6 +523,71 @@ fn popover_place(canvas: egui::Rect) -> (egui::Rect, f32) {
     (egui::Rect::from_min_max(corner, corner), height)
 }
 
+/// Shared selectable 3D Visibility Layer toggles used by both PCB 3D and
+/// Multi-PCB Assembly 3D viewports (zero mesh rebuilds!). Returns `true`
+/// when `Boards & Components` or `Harnesses & Interconnects` changed.
+pub fn scene_visibility_rows(
+    ui: &mut Ui,
+    vis: &mut Scene3dVisibility,
+    show_harnesses_toggle: bool,
+) -> bool {
+    let t = Tokens::get();
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), CAPTION_HEIGHT), Sense::hover());
+    ui.painter().text(
+        pos2(rect.left() + t.space_4, rect.center().y),
+        Align2::LEFT_CENTER,
+        "3D Visibility",
+        FontId::proportional(t.font_caption),
+        t.text_dim,
+    );
+    let mut geometry_changed = false;
+    geometry_changed |=
+        crate::kit::check(ui, "Boards & Components", &mut vis.boards_and_components);
+    if show_harnesses_toggle {
+        geometry_changed |= crate::kit::check(
+            ui,
+            "Harnesses & Interconnects",
+            &mut vis.harnesses_and_interconnects,
+        );
+    }
+    let _ = crate::kit::check(
+        ui,
+        "Mating Connectors & Plug Envelopes",
+        &mut vis.mating_plug_envelopes,
+    );
+    let _ = crate::kit::check(ui, "Port Gizmos", &mut vis.port_gizmos);
+    let _ = crate::kit::check(ui, "Keepouts", &mut vis.keepouts);
+    let _ = crate::kit::check(ui, "Dimensions", &mut vis.dimensions);
+    geometry_changed
+}
+
+/// Inline selectable pills for the 3 HDR metallic Follow-the-Net glow presets
+/// (`Molten Copper` | `Champagne Gold` | `Luminous Silver`).
+pub fn follow_glow_row(ui: &mut Ui, preset: &mut crate::pcb_renderer::FollowNetGlowPreset) -> bool {
+    use crate::pcb_renderer::FollowNetGlowPreset;
+    let t = Tokens::get();
+    let mut changed = false;
+    ui.add_space(t.space_2);
+    ui.label(
+        egui::RichText::new("Net glow preset")
+            .font(FontId::proportional(t.font_small))
+            .color(t.text_dim),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
+        for candidate in FollowNetGlowPreset::ALL {
+            if popover_pill(ui, *preset == candidate, candidate.label()).clicked()
+                && *preset != candidate
+            {
+                *preset = candidate;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
 fn enclosure_row(ui: &mut Ui, enc: &mut EnclosurePopoverControls<'_>) {
     use crate::model_scene::MechanicalDisplayMode as M;
     let t = Tokens::get();
@@ -427,18 +596,30 @@ fn enclosure_row(ui: &mut Ui, enc: &mut EnclosurePopoverControls<'_>) {
     ui.painter().text(
         pos2(rect.left() + t.space_4, rect.center().y),
         Align2::LEFT_CENTER,
-        "Enclosure",
+        "Enclosure / Mechanical",
         FontId::proportional(t.font_caption),
         t.text_dim,
     );
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = t.space_4;
-        for mode in [M::Hidden, M::XRay, M::Solid] {
-            if popover_pill(ui, *enc.mode == mode, mode.label()).clicked() {
+        for (mode, label) in [(M::Solid, "Solid"), (M::XRay, "X-Ray"), (M::Hidden, "Off")] {
+            if popover_pill(ui, *enc.mode == mode, label).clicked() {
                 *enc.mode = mode;
             }
         }
+        ui.add_space(t.space_4);
+        if ui_kit::button(ui, "Unlink", Button::Small)
+            .on_hover_text("Unlink the attached SolidCraft enclosure design")
+            .clicked()
+        {
+            *enc.unlink_clicked = true;
+            ui.close();
+        }
     });
+    if !enc.missing_files.is_empty() {
+        let joined = enc.missing_files.join(", ");
+        crate::kit::warning_row(ui, &format!("Missing linked enclosure file: {joined}"));
+    }
     crate::kit::hint(
         ui,
         "Linked SolidCraft enclosure overlay (Alt picks front wall in X-Ray)",
@@ -627,6 +808,31 @@ fn pdn_heatmap_rows(ui: &mut Ui, pdn: &mut PdnPopoverControls<'_>) {
             *pdn.mode = mode;
         }
     });
+    if *pdn.mode != PdnOverlayMode::Off {
+        ui.add_space(t.space_4);
+        ui.label(
+            egui::RichText::new("Copper model")
+                .font(FontId::proportional(t.font_small))
+                .color(t.text_dim),
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(t.space_4, t.space_4);
+            for (model, label) in [
+                (
+                    crate::pdn_heatmap::CopperModel::ActualCopper,
+                    "Actual copper",
+                ),
+                (
+                    crate::pdn_heatmap::CopperModel::HypotheticalPlane,
+                    "Hypothetical plane",
+                ),
+            ] {
+                if popover_pill(ui, *pdn.copper_model == model, label).clicked() {
+                    *pdn.copper_model = model;
+                }
+            }
+        });
+    }
     if *pdn.mode != PdnOverlayMode::Off && !pdn.rails.is_empty() {
         let current = pdn
             .selected_rail
@@ -650,6 +856,14 @@ fn pdn_heatmap_rows(ui: &mut Ui, pdn: &mut PdnPopoverControls<'_>) {
                     }
                 }
             });
+        }
+        if pdn.hidden_signal_count > 0 || *pdn.show_all_nets {
+            let toggle_label = if pdn.hidden_signal_count > 0 && !*pdn.show_all_nets {
+                format!("Show all nets (+{})", pdn.hidden_signal_count)
+            } else {
+                "Show all nets".to_owned()
+            };
+            let _ = crate::kit::check(ui, &toggle_label, pdn.show_all_nets);
         }
     }
     crate::kit::hint(
@@ -1169,6 +1383,7 @@ mod tests {
                     None,
                     &mut follow,
                     "Follow",
+                    None,
                     &mut 0.0,
                     None,
                     None,
@@ -1216,5 +1431,38 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn shared_3d_visibility_defaults_and_boards_toggle_work_without_rebuild() {
+        let mut view = LayerView::default();
+        let vis = view.scene_visibility();
+        assert!(
+            vis.boards_and_components,
+            "Boards & Components ON by default"
+        );
+        assert!(
+            vis.harnesses_and_interconnects,
+            "Harnesses & Interconnects ON by default"
+        );
+        assert!(
+            !vis.mating_plug_envelopes,
+            "Mating Connectors & Plug Envelopes MUST be OFF by default"
+        );
+        assert!(!vis.port_gizmos, "Port Gizmos OFF by default");
+        assert!(!vis.keepouts, "Keepouts OFF by default");
+        assert!(vis.dimensions, "Dimensions ON by default");
+        assert!(view.draws(ViewLayer::Bodies));
+        assert!(view.draws(ViewLayer::Copper(CopperLayer::Top)));
+
+        view.set_boards_and_components(false);
+        assert!(!view.draws(ViewLayer::Bodies));
+        assert!(!view.draws(ViewLayer::Copper(CopperLayer::Top)));
+        assert!(view.hides_any());
+
+        view.set_boards_and_components(true);
+        view.set_mating_plug_envelopes(true);
+        assert!(view.mating_plug_envelopes());
+        assert!(view.scene_visibility().has_overlays());
     }
 }

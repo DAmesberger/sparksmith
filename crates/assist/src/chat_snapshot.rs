@@ -77,6 +77,19 @@ impl SnapshotTarget {
     }
 }
 
+/// Placed footprint closest to a captured spatial spot, attached automatically
+/// so AI Chat immediately receives exact `refdes`, instance ID, `(x, y)` mm
+/// pose, board layer, and distance without extra round-trips.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NearbyFootprint {
+    pub designator: String,
+    pub instance_id: u64,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub layer: String,
+    pub distance_mm: f64,
+}
+
 /// One ephemeral spatial snapshot queued into an AI chat turn (`#1`, `#2`, …).
 ///
 /// Intentionally does NOT derive `Serialize` or `Deserialize` into any project
@@ -89,6 +102,8 @@ pub struct ChatSnapshotAttachment {
     pub query_summary: String,
     pub hits: SpatialHits,
     pub three_d_pick: Option<ThreeDSpatialPick>,
+    /// Nearest 1–3 placed PCB footprints around this spot for immediate AI context.
+    pub nearby_footprints: Vec<NearbyFootprint>,
     pub png_bytes: Option<Vec<u8>>,
     pub target: SnapshotTarget,
 }
@@ -106,6 +121,7 @@ impl ChatSnapshotAttachment {
             query_summary,
             hits,
             three_d_pick: None,
+            nearby_footprints: Vec::new(),
             png_bytes: clamp_png(png_bytes),
             target,
         }
@@ -138,9 +154,16 @@ impl ChatSnapshotAttachment {
             query_summary,
             hits,
             three_d_pick: Some(pick),
+            nearby_footprints: Vec::new(),
             png_bytes: clamp_png(png_bytes),
             target,
         }
+    }
+
+    /// Attach the nearest 1–3 placed PCB footprints to this spatial snapshot.
+    pub fn with_nearby_footprints(mut self, footprints: Vec<NearbyFootprint>) -> Self {
+        self.nearby_footprints = footprints;
+        self
     }
 
     /// Concise composer / transcript chip title (e.g. `#1 R1 · 2 tracks`).
@@ -196,6 +219,15 @@ impl ChatSnapshotAttachment {
                 .map(|i| format!("{} (instance:{})", i.designator, i.id))
                 .collect();
             lines.push(format!("- Instances: {}", items.join(", ")));
+        }
+        if !self.nearby_footprints.is_empty() {
+            lines.push("- Nearest placed footprints:".into());
+            for fp in &self.nearby_footprints {
+                lines.push(format!(
+                    "  - {} (instance:{}) at ({:.2}, {:.2}) mm on {} ({:.2} mm away)",
+                    fp.designator, fp.instance_id, fp.x_mm, fp.y_mm, fp.layer, fp.distance_mm
+                ));
+            }
         }
         if !self.hits.pins.is_empty() {
             let items: Vec<String> = self

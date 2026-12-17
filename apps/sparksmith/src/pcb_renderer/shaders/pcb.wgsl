@@ -987,17 +987,28 @@ fn fs_solid(i: TOut) -> @location(0) vec4<f32> {
     return vec4<f32>(shaded.rgb, i.c.a);
 }
 
-// Translucent, faded, shadow, and highlight faces (linear HDR output for fs_post).
+// Translucent, faded, and shadow faces (linear HDR output for fs_post).
 @fragment
 fn fs_trans(i: TOut) -> @location(0) vec4<f32> {
     var shading_n = i.n;
     if (length(shading_n) < 0.5) {
         return vec4<f32>(srgb_decode(i.c.rgb), i.c.a);
     }
-    let v = normalize(u.back.xyz);
+    var view = u.back.xyz;
+    if (u.eye.w > 0.5) { view = u.eye.xyz - i.wp; }
+    let v = sc_unit(view);
     var n = normalize(shading_n);
     if (dot(n, v) < 0.0) { n = -n; }
-    let albedo = srgb_decode(i.c.rgb);
+    var albedo = srgb_decode(i.c.rgb);
+    let ndotv = clamp(dot(n, v), 0.0, 1.0);
+
+    // When Follow-the-Net X-Ray is active (`u.tint.w > 0.5`), slightly deepen
+    // the ghosted dark-glass FR4 / board backdrop so glowing copper traces pop.
+    let xray_ghost = u.tint.w > 0.5 && i.c.a < 0.20;
+    if (xray_ghost) {
+        albedo = albedo * vec3<f32>(0.44, 0.48, 0.56);
+    }
+
     if (u.product_lights_meta.x > 0.0) {
         var radiance = vec3<f32>(0.0);
         for (var k = 0u; k < min(u32(u.product_lights_meta.y), 21u); k += 1u) {
@@ -1008,7 +1019,12 @@ fn fs_trans(i: TOut) -> @location(0) vec4<f32> {
             let sample = product_light_sample(k, i.wp);
             radiance += albedo * sample[1] * (max(dot(n, sample[0]), 0.0) / 3.141592653589793);
         }
-        return vec4<f32>(max(radiance * u.look.x, vec3<f32>(0.0)), i.c.a);
+        var out_rgb = max(radiance * u.look.x, vec3<f32>(0.0));
+        if (xray_ghost) {
+            let glass_rim = pow(1.0 - ndotv, 3.0) * 0.055;
+            out_rgb = out_rgb * 0.68 + vec3<f32>(0.09, 0.11, 0.15) * glass_rim;
+        }
+        return vec4<f32>(out_rgb, i.c.a);
     }
     let key = normalize(v * 0.8 + vec3<f32>(-0.3, 0.2, 0.6));
     let diff = max(dot(n, key), 0.0);
@@ -1016,7 +1032,44 @@ fn fs_trans(i: TOut) -> @location(0) vec4<f32> {
     let h = normalize(key + v);
     let spec = pow(max(dot(n, h), 0.0), 40.0) * 0.25;
     let k = 0.48 + 0.42 * diff + 0.28 * fill;
-    return vec4<f32>(albedo * k + vec3<f32>(spec), i.c.a);
+    var out_rgb = albedo * k + vec3<f32>(spec);
+    if (xray_ghost) {
+        let glass_rim = pow(1.0 - ndotv, 3.0) * 0.055;
+        out_rgb = out_rgb * 0.65 + vec3<f32>(0.09, 0.11, 0.15) * glass_rim;
+    }
+    return vec4<f32>(out_rgb, i.c.a);
+}
+
+// Highlight & Follow-the-Net HDR self-emissive metallic copper/gold/silver glow.
+// When `u.sel.w > 0.5` and alpha indicates a net/selection highlight (`>= 0.5`),
+// emits physically grounded metallic radiance + Fresnel rim cleanly above
+// `fs_post`'s `1.35` linear HDR bloom threshold.
+@fragment
+fn fs_hl(i: TOut) -> @location(0) vec4<f32> {
+    if (u.sel.w > 0.5 && i.c.a >= 0.5) {
+        var view = u.back.xyz;
+        if (u.eye.w > 0.5) { view = u.eye.xyz - i.wp; }
+        let v = sc_unit(view);
+        var n = i.n;
+        if (length(n) < 0.5) {
+            n = v;
+        } else {
+            n = normalize(n);
+            if (dot(n, v) < 0.0) { n = -n; }
+        }
+        let ndotv = clamp(dot(n, v), 0.0, 1.0);
+        let key = normalize(v * 0.65 + vec3<f32>(-0.25, 0.22, 0.70));
+        let h = normalize(key + v);
+        let spec_sheen = pow(max(dot(n, h), 0.0), 28.0) * 0.36;
+        let fresnel_rim = pow(1.0 - ndotv, 2.6) * 0.44;
+        // Selected primary item (higher palette alpha ~0.97) gets a subtle hot-core boost.
+        let primary_boost = select(1.0, 1.14, i.c.a > 0.92);
+        let core = u.sel.xyz * (0.86 + 0.18 * ndotv) * primary_boost;
+        let rim_tint = mix(u.sel.xyz, vec3<f32>(2.45, 2.25, 1.85), 0.28);
+        let hdr_glow = core + rim_tint * (fresnel_rim + spec_sheen);
+        return vec4<f32>(max(hdr_glow, vec3<f32>(0.0)), i.c.a);
+    }
+    return fs_trans(i);
 }
 
 // --- PCB Material Stream & Instanced Shaded Pass ---

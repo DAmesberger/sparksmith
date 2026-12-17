@@ -32,10 +32,12 @@ pub use compat::{
     keying_allows, match_contacts_by_geometry, seated_axial_offset_mm,
 };
 pub use erc::{
-    AssemblyCheckReport, AssemblyErcReport, AssemblyFinding, BoardNetMember, CrossBoardNet,
-    CrossBoardNetGraph, FindingSeverity, IntraBoardTieEdge, NetDomain, check_assembly,
-    check_assembly_with_mechanical_meshes, check_assembly_with_solver, check_resolved_assembly,
-    check_resolved_assembly_with_mechanical_meshes, classify_net_name,
+    AssemblyCheckOptions, AssemblyCheckReport, AssemblyErcReport, AssemblyFinding, BoardNetMember,
+    CrossBoardNet, CrossBoardNetGraph, FindingSeverity, IntraBoardTieEdge, NetDomain,
+    check_assembly, check_assembly_with_mechanical_meshes, check_assembly_with_options,
+    check_assembly_with_solver, check_resolved_assembly,
+    check_resolved_assembly_with_mechanical_meshes, check_resolved_assembly_with_options,
+    classify_net_name,
 };
 pub use ffc::{FfcFoldTopology, FfcPinOrder, FlexInterconnectInput, ResolvedFfc};
 pub use flex::{
@@ -50,8 +52,9 @@ pub use interconnect::{
     resolve_all_interconnects,
 };
 pub use interference::{
-    FLUSH_TOL_MM, InterferenceHit, MechanicalSolidMesh, PreparedSolidMesh, shrink_aabb,
-    triangle_intersects_aabb,
+    FLUSH_TOL_MM, InterferenceHit, MATING_PLUG_FACE_OFFSET_MM, MatingPlugEnvelope,
+    MechanicalSolidMesh, PreparedSolidMesh, derive_mating_plug_envelope, is_external_mating_port,
+    shrink_aabb, triangle_intersects_aabb,
 };
 pub use mates::{Aabb3, ResolvedAssembly, ResolvedBoard, ResolvedMechanical, ResolvedPort};
 pub use mesh::{

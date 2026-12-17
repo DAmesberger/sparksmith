@@ -225,6 +225,9 @@ pub struct Viewport {
     clicked_at: Option<egui::Pos2>,
     /// Follow the net: a view preference, off by default ([`follow`]).
     follow: bool,
+    /// Selectable HDR self-emissive metallic highlight glow preset for
+    /// Follow-the-Net X-Ray mode (zero geometry rebuild on switch).
+    follow_net_glow: crate::pcb_renderer::FollowNetGlowPreset,
     /// The pick identities the follow-the-net look keeps solid (the
     /// selected net's bodies), whether or not it is on.
     focus: Vec<u64>,
@@ -426,6 +429,7 @@ impl Viewport {
             hovered: None,
             clicked_at: None,
             follow: false,
+            follow_net_glow: crate::pcb_renderer::FollowNetGlowPreset::default(),
             focus: Vec::new(),
             fade: None,
             explode: Default::default(),
@@ -969,11 +973,11 @@ impl Viewport {
     /// selection colour. Model geometry and its key stay as they are.
     fn publish_highlight(&mut self) {
         // When Follow-the-Net X-Ray is active, tint ALL focused net bodies
-        // (PCB tracks, pads, vias, fills, AND FFC conductors) in crisp
-        // high-contrast luminous electric-cyan so thin copper traces on both
-        // PCBs pop just as clearly as the FFC conductor.
+        // (PCB tracks, pads, vias, fills, AND FFC conductors) in the active
+        // physically grounded metallic copper/gold/silver palette (and `fs_hl`
+        // emits linear HDR radiance above `1.35` bloom threshold).
         let (rgba, strong) = if self.following() {
-            ([0, 232, 255, 215], [96, 248, 255, 245])
+            self.follow_net_glow.palette_rgba()
         } else {
             let selected = crate::palette::board().selected;
             (
@@ -1410,6 +1414,7 @@ impl Viewport {
             tonemap: self.tonemap,
             bounds: self.bounds,
             shadow_key_dir: lighting::shadow_key_direction(&self.camera, self.backdrop).to_f32(),
+            follow_net_glow: self.following().then_some(self.follow_net_glow),
         }
     }
 

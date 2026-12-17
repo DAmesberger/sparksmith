@@ -3393,6 +3393,10 @@ impl App {
                 &self.pcb.lit(),
                 &self.pcb.tie_focus(),
             );
+            let pcb_overlay = self.pcb.build_pcb_3d_overlay(self.engine.project());
+            self.scene
+                .viewport
+                .set_assembly_overlay(pcb_overlay.as_ref());
             let pick = self.scene.viewport.show(ui, viewport::NavCaps::BOARD);
             // How to move the view; the Fit view button's hover help lists
             // every binding.
@@ -3409,6 +3413,8 @@ impl App {
                 let ctx = ui.ctx().clone();
                 let operation = self.pcb.variant_pill(ui, rect, self.engine.project(), row);
                 self.apply(&ctx, crate::refusal::Origin::Command, operation);
+                let warn_row = row + usize::from(self.engine.project().variants.list.len() > 1);
+                self.missing_enclosure_banner(ui, rect, warn_row);
                 if crate::pdn_heatmap::show_legend_pill(ui, rect, &self.pdn_heatmap) {
                     self.pdn_heatmap
                         .set_mode(crate::pdn_heatmap::PdnOverlayMode::Off);

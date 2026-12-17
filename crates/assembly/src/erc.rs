@@ -7,7 +7,10 @@ use crate::harness::ResolvedHarness;
 use crate::interconnect::{
     ConnectorPins, ResolvedInterconnect, connector_pins_silent, resolve_all_interconnects,
 };
-use crate::interference::{FLUSH_TOL_MM, MechanicalSolidMesh, PreparedSolidMesh};
+use crate::interference::{
+    FLUSH_TOL_MM, MechanicalSolidMesh, PreparedSolidMesh, derive_mating_plug_envelope,
+    is_external_mating_port,
+};
 use crate::mates::{Aabb3, ResolvedAssembly};
 use crate::mesh::{AssemblyConductorRef, add3, scale3};
 use crate::model::{AssemblySpec, PortRef};
@@ -168,6 +171,20 @@ impl AssemblyCheckReport {
     }
 }
 
+/// Optional verification toggles for multi-board assembly checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AssemblyCheckOptions {
+    /// When `true`, derive realistic swept mating-plug + cable-overmold
+    /// envelopes on every unmated external `MatingPort` and test them against
+    /// evaluated SolidCraft mechanical enclosure meshes, emitting
+    /// `assembly.mating_plug_enclosure_collision` (`FindingSeverity::Error`).
+    ///
+    /// Defaults to `false` so existing `assembly check` runs remain unchanged
+    /// unless explicitly enabled.
+    #[serde(default)]
+    pub check_mating_plugs: bool,
+}
+
 /// Alias for [`AssemblyCheckReport`].
 pub type AssemblyErcReport = AssemblyCheckReport;
 
@@ -179,7 +196,13 @@ pub fn check_assembly(
     spec: &AssemblySpec,
     projects: &BTreeMap<String, &Project>,
 ) -> Result<AssemblyCheckReport, String> {
-    check_assembly_with_mechanical_meshes(spec, projects, &AcyclicTreeSolver, &[])
+    check_assembly_with_options(
+        spec,
+        projects,
+        &AcyclicTreeSolver,
+        &[],
+        AssemblyCheckOptions::default(),
+    )
 }
 
 /// Run full parametric mate solving via `solver`, flex/rigid-flex validation,
@@ -191,7 +214,7 @@ pub fn check_assembly_with_solver(
     projects: &BTreeMap<String, &Project>,
     solver: &dyn AssemblySolver,
 ) -> Result<AssemblyCheckReport, String> {
-    check_assembly_with_mechanical_meshes(spec, projects, solver, &[])
+    check_assembly_with_options(spec, projects, solver, &[], AssemblyCheckOptions::default())
 }
 
 /// Run full parametric mate solving via `solver` and full ERC including real
@@ -204,8 +227,27 @@ pub fn check_assembly_with_mechanical_meshes(
     solver: &dyn AssemblySolver,
     mechanical_meshes: &[MechanicalSolidMesh],
 ) -> Result<AssemblyCheckReport, String> {
+    check_assembly_with_options(
+        spec,
+        projects,
+        solver,
+        mechanical_meshes,
+        AssemblyCheckOptions::default(),
+    )
+}
+
+/// Run full parametric mate solving via `solver` and full ERC with explicit
+/// [`AssemblyCheckOptions`] (such as opt-in physical mating-plug overmold vs.
+/// enclosure collision verification).
+pub fn check_assembly_with_options(
+    spec: &AssemblySpec,
+    projects: &BTreeMap<String, &Project>,
+    solver: &dyn AssemblySolver,
+    mechanical_meshes: &[MechanicalSolidMesh],
+    options: AssemblyCheckOptions,
+) -> Result<AssemblyCheckReport, String> {
     let resolved = ResolvedAssembly::solve_with_solver(spec, projects, solver)?;
-    check_resolved_assembly_with_mechanical_meshes(spec, &resolved, projects, mechanical_meshes)
+    check_resolved_assembly_with_options(spec, &resolved, projects, mechanical_meshes, options)
 }
 
 /// Run all ERC, continuity, and 3D collision checks against an already-solved
@@ -215,7 +257,13 @@ pub fn check_resolved_assembly(
     resolved: &ResolvedAssembly,
     projects: &BTreeMap<String, &Project>,
 ) -> Result<AssemblyCheckReport, String> {
-    check_resolved_assembly_with_mechanical_meshes(spec, resolved, projects, &[])
+    check_resolved_assembly_with_options(
+        spec,
+        resolved,
+        projects,
+        &[],
+        AssemblyCheckOptions::default(),
+    )
 }
 
 /// Run all ERC, continuity, 3D collision, and solid-mesh enclosure interference
@@ -225,6 +273,25 @@ pub fn check_resolved_assembly_with_mechanical_meshes(
     resolved: &ResolvedAssembly,
     projects: &BTreeMap<String, &Project>,
     mechanical_meshes: &[MechanicalSolidMesh],
+) -> Result<AssemblyCheckReport, String> {
+    check_resolved_assembly_with_options(
+        spec,
+        resolved,
+        projects,
+        mechanical_meshes,
+        AssemblyCheckOptions::default(),
+    )
+}
+
+/// Run all ERC, continuity, 3D collision, solid-mesh enclosure interference /
+/// opening-clearance, and optional mating-plug overmold collision checks against
+/// an already-solved [`ResolvedAssembly`].
+pub fn check_resolved_assembly_with_options(
+    spec: &AssemblySpec,
+    resolved: &ResolvedAssembly,
+    projects: &BTreeMap<String, &Project>,
+    mechanical_meshes: &[MechanicalSolidMesh],
+    options: AssemblyCheckOptions,
 ) -> Result<AssemblyCheckReport, String> {
     let mut findings: Vec<AssemblyFinding> = Vec::new();
 
@@ -539,6 +606,7 @@ pub fn check_resolved_assembly_with_mechanical_meshes(
         projects,
         min_clearance_mm,
         mechanical_meshes,
+        options,
         &mut findings,
     );
 
@@ -901,6 +969,7 @@ struct BodyVolume {
     aabb: Aabb3,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_3d_collisions_and_clearance(
     spec: &AssemblySpec,
     resolved: &ResolvedAssembly,
@@ -908,6 +977,7 @@ fn check_3d_collisions_and_clearance(
     projects: &BTreeMap<String, &Project>,
     min_clearance_mm: f64,
     mechanical_meshes: &[MechanicalSolidMesh],
+    options: AssemblyCheckOptions,
     findings: &mut Vec<AssemblyFinding>,
 ) {
     // Collect mated component pairs from both `AssemblySpec::mates` and `DirectMate` connections.
@@ -1276,28 +1346,35 @@ fn check_3d_collisions_and_clearance(
         }
     }
 
-    // E & F. Real 3D Solid-Mesh Enclosure Interference & Opening-Clearance ERC:
-    //        Test actual triangulated SolidCraft mechanical bodies against every
-    //        board substrate, populated 3D component body, and connector opening/port
-    //        keepout envelope.
+    // E, F & G. Real 3D Solid-Mesh Enclosure Interference, Opening-Clearance, and
+    //           optional Mating-Plug Overmold ERC:
+    //           Test actual triangulated SolidCraft mechanical bodies against every
+    //           board substrate, populated 3D component body, connector opening/port
+    //           keepout envelope, and (when `options.check_mating_plugs`) swept
+    //           mating plug + cable overmold prisms on unmated external ports.
     if !mechanical_meshes.is_empty() {
         check_solid_mechanical_interference(
             spec,
             resolved,
+            resolved_interconnects,
             projects,
             &volumes,
             mechanical_meshes,
+            options,
             findings,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_solid_mechanical_interference(
     spec: &AssemblySpec,
     resolved: &ResolvedAssembly,
+    resolved_interconnects: &[ResolvedInterconnect],
     projects: &BTreeMap<String, &Project>,
     volumes: &[BodyVolume],
     mechanical_meshes: &[MechanicalSolidMesh],
+    options: AssemblyCheckOptions,
     findings: &mut Vec<AssemblyFinding>,
 ) {
     let prepared: Vec<PreparedSolidMesh> = mechanical_meshes
@@ -1519,6 +1596,151 @@ fn check_solid_mechanical_interference(
                         interconnect: None,
                         at_mm: Some(hit.at_mm),
                     });
+                }
+            }
+        }
+    }
+
+    // G. Optional Mating-Plug + Cable-Overmold vs. Enclosure Collision ERC
+    //    (`assembly.mating_plug_enclosure_collision`, opt-in via `options.check_mating_plugs`).
+    if options.check_mating_plugs {
+        // Track every component port already occupied by an active mate or interconnect
+        // so we only test unmated external connector ports for cable-plug clearance.
+        let mut occupied_component_ports: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut occupied_components: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut mark_port = |p: &PortRef| {
+            if let PortRef::Component {
+                board,
+                designator,
+                port,
+            } = p
+            {
+                occupied_component_ports.insert((
+                    board.clone(),
+                    designator.to_ascii_uppercase(),
+                    port.clone(),
+                ));
+            }
+        };
+        for m in &spec.mates {
+            if m.suppressed {
+                continue;
+            }
+            mark_port(&m.port_a);
+            mark_port(&m.port_b);
+        }
+        for conn in &spec.connections {
+            match conn {
+                crate::model::AssemblyConnection::FlexInterconnect { port_a, port_b, .. }
+                | crate::model::AssemblyConnection::DirectMate { port_a, port_b, .. } => {
+                    mark_port(port_a);
+                    mark_port(port_b);
+                }
+                crate::model::AssemblyConnection::CableHarness { wires, .. } => {
+                    for w in wires {
+                        mark_port(&w.from_port);
+                        mark_port(&w.to_port);
+                    }
+                }
+            }
+        }
+        for ric in resolved_interconnects {
+            for ((b1, c1), (b2, c2)) in &ric.mated_connector_pairs {
+                occupied_components.insert((b1.clone(), c1.to_ascii_uppercase()));
+                occupied_components.insert((b2.clone(), c2.to_ascii_uppercase()));
+            }
+        }
+
+        for (bid, rb) in &resolved.boards {
+            let Some(project) = projects.get(bid).copied() else {
+                continue;
+            };
+            for placed in all_board_ports(project) {
+                let sparksmith_core::interface::package::PlacedPortOwner::Component {
+                    instance,
+                    designator,
+                } = &placed.owner
+                else {
+                    continue;
+                };
+                let populated = project
+                    .instance(*instance)
+                    .is_some_and(|inst| completeness::assembly(project, inst).populated());
+                if !populated {
+                    continue;
+                }
+                if !is_external_mating_port(placed.external, &placed.interface) {
+                    continue;
+                }
+                let des_upper = designator.to_ascii_uppercase();
+                if occupied_component_ports.contains(&(
+                    bid.clone(),
+                    des_upper.clone(),
+                    placed.name.clone(),
+                )) || occupied_components.contains(&(bid.clone(), des_upper.clone()))
+                {
+                    continue;
+                }
+                let Some(plug) =
+                    derive_mating_plug_envelope(&placed.interface, placed.keepout, &placed.name)
+                else {
+                    continue;
+                };
+
+                let port_ref =
+                    PortRef::component(bid.clone(), designator.clone(), placed.name.clone());
+                let (origin, x_ax, y_ax, z_ax) = match resolved.resolve_port(&port_ref, projects) {
+                    Ok(rp) => (rp.origin_mm, rp.index_axis, rp.normal_axis, rp.mating_axis),
+                    Err(_) => (
+                        rb.transform.apply(placed.origin_mm),
+                        rb.transform.apply_vector(placed.index_axis),
+                        rb.transform.apply_vector(placed.normal_axis),
+                        rb.transform.apply_vector(placed.mating_axis),
+                    ),
+                };
+
+                for mesh in &prepared {
+                    if mated_component_ports_to_mech.contains(&(
+                        bid.clone(),
+                        des_upper.clone(),
+                        placed.name.clone(),
+                        mesh.mechanical_id.clone(),
+                    )) {
+                        continue;
+                    }
+                    if let Some(hit) = mesh.intersect_oriented_box(
+                        origin,
+                        x_ax,
+                        y_ax,
+                        z_ax,
+                        &plug.local_box,
+                        FLUSH_TOL_MM,
+                    ) {
+                        let body_label = format_body_label(mesh);
+                        findings.push(AssemblyFinding {
+                            code: "assembly.mating_plug_enclosure_collision".into(),
+                            severity: FindingSeverity::Error,
+                            message: format!(
+                                "Mating plug collision: {bid}:{designator} port '{}' ({} {:.1}×{:.1}×{:.1} mm) collides with solid mechanical body {} at ({:.2}, {:.2}, {:.2}) mm",
+                                placed.name,
+                                plug.family_label,
+                                plug.width_mm,
+                                plug.height_mm,
+                                plug.reach_mm,
+                                body_label,
+                                hit.at_mm[0],
+                                hit.at_mm[1],
+                                hit.at_mm[2]
+                            ),
+                            hint: Some(
+                                "Widen or recess the enclosure cutout to accept the physical mating plug overmold and cable strain relief, or move the connector closer to the panel wall."
+                                    .into(),
+                            ),
+                            boards: vec![bid.clone()],
+                            interconnect: None,
+                            at_mm: Some(hit.at_mm),
+                        });
+                    }
                 }
             }
         }

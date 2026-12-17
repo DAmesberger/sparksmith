@@ -660,7 +660,9 @@ impl PcbEditor {
         });
         self.paint_floorplan_3d(&painter, &scene.viewport, project);
         self.paint_datums(ui, &painter, &scene.viewport, engine, self.interface_shown);
-        self.paint_dimensions(ui, &painter, &scene.viewport, project, true);
+        if self.layer_view().dimensions() || armed {
+            self.paint_dimensions(ui, &painter, &scene.viewport, project, true);
+        }
         let at = pointer.filter(|_| !armed && !moving);
         let room = crate::shell::canvas_clear(ui.ctx(), rect);
         self.hover_card_3d(ui, scene, engine, at, (rect, room));
@@ -678,7 +680,9 @@ impl PcbEditor {
             let painter = ui.painter_at(rect);
             self.paint_floorplan_3d(&painter, &scene.viewport, engine.project());
             self.paint_datums(ui, &painter, &scene.viewport, engine, self.interface_shown);
-            self.paint_dimensions(ui, &painter, &scene.viewport, engine.project(), false);
+            if self.layer_view().dimensions() {
+                self.paint_dimensions(ui, &painter, &scene.viewport, engine.project(), false);
+            }
         }
     }
 

@@ -12,11 +12,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparksmith_assembly::{
-    AssemblyConnection, AssemblyFinding, AssemblyMate, AssemblySpec, BoardEntry, BoardSourceRef,
-    CompatibilityMode, CompatibilityReport, ConductorKind, CrossBoardNet, FfcCableType,
-    HarnessWire, MateConflict, MateKind, MateSolveError, NetBridge, NetBridgePurpose, PinMapMode,
-    PortRef, ResolvedAssembly, check_placed_port_compatibility,
-    check_resolved_assembly_with_mechanical_meshes,
+    AssemblyCheckOptions, AssemblyConnection, AssemblyFinding, AssemblyMate, AssemblySpec,
+    BoardEntry, BoardSourceRef, CompatibilityMode, CompatibilityReport, ConductorKind,
+    CrossBoardNet, FfcCableType, HarnessWire, MateConflict, MateKind, MateSolveError, NetBridge,
+    NetBridgePurpose, PinMapMode, PortRef, ResolvedAssembly, check_placed_port_compatibility,
+    check_resolved_assembly_with_mechanical_meshes, check_resolved_assembly_with_options,
 };
 use sparksmith_core::diagnostics::Error as CoreError;
 use sparksmith_core::format::{
@@ -169,6 +169,10 @@ pub struct AssemblyCheckParams {
     /// Optional minimum 3D mechanical clearance threshold override in millimetres.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_clearance_mm: Option<f64>,
+    /// When `true`, test realistic swept mating-plug + cable-overmold envelopes
+    /// on every unmated external `MatingPort` against solid enclosure meshes.
+    #[serde(default)]
+    pub check_mating_plugs: bool,
 }
 
 /// Reply returned by `assembly.check`.
@@ -915,11 +919,14 @@ impl Session {
         )
         .map_err(invalid)?;
         let mech_meshes = mechanicals.solid_meshes(&resolved);
-        let report = check_resolved_assembly_with_mechanical_meshes(
+        let report = check_resolved_assembly_with_options(
             &loaded.spec,
             &resolved,
             &refs,
             &mech_meshes,
+            AssemblyCheckOptions {
+                check_mating_plugs: params.check_mating_plugs,
+            },
         )
         .map_err(invalid)?;
         let dof: BTreeMap<String, usize> = resolved
@@ -1251,11 +1258,12 @@ impl Session {
         )
         .map_err(invalid)?;
         let mech_meshes = mechanicals.solid_meshes(&resolved);
-        let report = check_resolved_assembly_with_mechanical_meshes(
+        let report = check_resolved_assembly_with_options(
             &loaded.spec,
             &resolved,
             &refs,
             &mech_meshes,
+            AssemblyCheckOptions::default(),
         )
         .map_err(invalid)?;
         let remaining_net_name_mismatches = report

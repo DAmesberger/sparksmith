@@ -13,6 +13,70 @@ use sparksmith_solidcraft::material::BodyKind;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// Linear HDR luminance threshold in `fs_post` above which emissive highlights
+/// trigger optical specular bloom.
+#[cfg(test)]
+pub const HDR_BLOOM_THRESHOLD: f32 = 1.35;
+
+/// Selectable physically grounded metallic self-emissive HDR glow preset for
+/// `Follow-the-Net X-Ray` highlighting. Changing presets updates GPU uniforms
+/// and the highlight palette with zero mesh rebuilds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FollowNetGlowPreset {
+    /// Warm incandescent copper-amber linear HDR `[2.40, 1.45, 0.42]`.
+    #[default]
+    MoltenCopper,
+    /// Luminous warm champagne-gold linear HDR `[2.25, 1.85, 0.92]`.
+    ChampagneGold,
+    /// Cool luminous silver-white linear HDR `[1.85, 2.05, 2.30]`.
+    LuminousSilver,
+}
+
+impl FollowNetGlowPreset {
+    pub const ALL: [Self; 3] = [
+        Self::MoltenCopper,
+        Self::ChampagneGold,
+        Self::LuminousSilver,
+    ];
+
+    /// User-facing label for Layers popover & Assembly 3D controls.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MoltenCopper => "Molten Copper",
+            Self::ChampagneGold => "Champagne Gold",
+            Self::LuminousSilver => "Luminous Silver",
+        }
+    }
+
+    /// Scene-referred linear HDR self-emissive core radiance (`Rgba16Float`).
+    /// Peak channel cleanly exceeds [`HDR_BLOOM_THRESHOLD`] (`1.35`) so thin
+    /// energized traces receive a refined optical glow in `fs_post`.
+    pub fn hdr_radiance(self) -> [f32; 3] {
+        match self {
+            Self::MoltenCopper => [2.40, 1.45, 0.42],
+            Self::ChampagneGold => [2.25, 1.85, 0.92],
+            Self::LuminousSilver => [1.85, 2.05, 2.30],
+        }
+    }
+
+    /// Peak linear HDR channel across RGB.
+    #[cfg(test)]
+    pub fn peak_radiance(self) -> f32 {
+        let [r, g, b] = self.hdr_radiance();
+        r.max(g).max(b)
+    }
+
+    /// Fallback sRGB highlight palette `(net_member, selected_primary)` used
+    /// in `hl_slot` (metallic copper/gold/silver tones, never flat electric cyan).
+    pub fn palette_rgba(self) -> ([u8; 4], [u8; 4]) {
+        match self {
+            Self::MoltenCopper => ([255, 184, 82, 224], [255, 214, 132, 248]),
+            Self::ChampagneGold => ([252, 216, 128, 224], [255, 236, 176, 248]),
+            Self::LuminousSilver => ([220, 232, 248, 224], [242, 248, 255, 248]),
+        }
+    }
+}
+
 /// Vertex stride of the streamed PCB material buffer: position (12), normal
 /// (12), material index (4).
 pub const PCB_VERTEX_SIZE: usize = 28;

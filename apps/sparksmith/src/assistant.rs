@@ -2461,6 +2461,7 @@ impl Assistant {
                                 };
                                 actions.push(Action::SetMode(next));
                             }
+                            let _ = crate::spot_tool::toolbar_button(ui);
                             if ui.available_width() >= 48.0 {
                                 let _ = ui
                                     .add(

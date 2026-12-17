@@ -17,7 +17,9 @@ use egui::{
     Align2, CornerRadius, FontId, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2,
     vec2,
 };
-use sparksmith_assist::chat_snapshot::{ChatSnapshotAttachment, SnapshotTarget, ThreeDSpatialPick};
+use sparksmith_assist::chat_snapshot::{
+    ChatSnapshotAttachment, NearbyFootprint, SnapshotTarget, ThreeDSpatialPick,
+};
 use sparksmith_assist::hub_review::NoteView;
 use sparksmith_core::ids::SheetId;
 use sparksmith_core::model::Project;
@@ -100,6 +102,7 @@ struct CapturedSpot {
     screen_rect: Option<Rect>,
     hits: SpatialHits,
     three_d_pick: Option<ThreeDSpatialPick>,
+    nearby_footprints: Vec<NearbyFootprint>,
     png_bytes: Option<Vec<u8>>,
     project: Option<ProjectRef>,
     board_slug: Option<BoardSlug>,
@@ -302,6 +305,7 @@ pub fn open_with_2d_hits_for_target(
             screen_rect,
             hits,
             three_d_pick: None,
+            nearby_footprints: Vec::new(),
             png_bytes,
             project,
             board_slug,
@@ -358,6 +362,7 @@ pub fn open_with_3d_pick_for_target(
             screen_rect,
             hits,
             three_d_pick: Some(pick),
+            nearby_footprints: Vec::new(),
             png_bytes,
             project,
             board_slug,
@@ -506,8 +511,102 @@ fn submit_captured_team_note(cap: &mut CapturedSpot) {
     }
 }
 
-/// Compact toolbar toggle button for the Spot Tool (`Shift+C`).
-#[allow(dead_code)]
+/// Compute the nearest `1..=limit` placed footprints in `project` to `xy_mm`
+/// with exact `(designator, instance_id, (x, y) mm, layer, distance mm)`.
+pub fn nearest_placed_footprints(
+    project: &Project,
+    xy_mm: [f64; 2],
+    limit: usize,
+) -> Vec<NearbyFootprint> {
+    if limit == 0 || !xy_mm[0].is_finite() || !xy_mm[1].is_finite() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<NearbyFootprint> = project
+        .placements
+        .iter()
+        .filter_map(|p| {
+            let inst = project.instance(p.instance)?;
+            let pos = p.position_mm();
+            let dx = pos[0] - xy_mm[0];
+            let dy = pos[1] - xy_mm[1];
+            let distance_mm = (dx * dx + dy * dy).sqrt();
+            if !distance_mm.is_finite() {
+                return None;
+            }
+            let layer = match p.layer {
+                sparksmith_core::Layer::Top => "Top",
+                sparksmith_core::Layer::Bottom => "Bottom",
+            };
+            Some(NearbyFootprint {
+                designator: inst.designator.clone(),
+                instance_id: inst.id,
+                x_mm: pos[0],
+                y_mm: pos[1],
+                layer: layer.to_owned(),
+                distance_mm,
+            })
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        a.distance_mm
+            .total_cmp(&b.distance_mm)
+            .then_with(|| a.designator.cmp(&b.designator))
+            .then_with(|| a.instance_id.cmp(&b.instance_id))
+    });
+    ranked.truncate(limit.min(3));
+    ranked
+}
+
+/// Automatically enrich an active captured spot with the nearest 1–3 placed
+/// PCB footprints from `project` (when not yet populated), so every Spot
+/// location chip sent to AI Chat includes exact nearby footprint coordinates.
+pub fn enrich_captured_from_project(project: &Project) {
+    with_state_mut(|guard| {
+        let Some(cap) = guard.captured.as_mut() else {
+            return;
+        };
+        if !cap.nearby_footprints.is_empty() {
+            return;
+        }
+        let target_xy = if let Some(pick) = &cap.three_d_pick {
+            [pick.local_pos_mm[0], pick.local_pos_mm[1]]
+        } else {
+            cap.hits.query.center_nm().to_mm_f64()
+        };
+        // On schematic hits, prefer placed footprints matching the directly clicked
+        // schematic instances first; otherwise fall back to nearest board placements.
+        if cap.view == SpatialView::Schematic && !cap.hits.instances.is_empty() {
+            let mut matched = Vec::new();
+            for hit in &cap.hits.instances {
+                if let Some(p) = project.placements.iter().find(|p| p.instance == hit.id) {
+                    let pos = p.position_mm();
+                    let layer = match p.layer {
+                        sparksmith_core::Layer::Top => "Top",
+                        sparksmith_core::Layer::Bottom => "Bottom",
+                    };
+                    matched.push(NearbyFootprint {
+                        designator: hit.designator.clone(),
+                        instance_id: hit.id,
+                        x_mm: pos[0],
+                        y_mm: pos[1],
+                        layer: layer.to_owned(),
+                        distance_mm: hit.distance_mm,
+                    });
+                    if matched.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            if !matched.is_empty() {
+                cap.nearby_footprints = matched;
+                return;
+            }
+        }
+        cap.nearby_footprints = nearest_placed_footprints(project, target_xy, 3);
+    });
+}
+
+/// Compact toolbar/composer toggle button for the Spot Tool (`Shift+C`).
 pub fn toolbar_button(ui: &mut Ui) -> bool {
     let armed = is_armed();
     let label = if armed { "Spot ●" } else { "Spot" };
@@ -515,12 +614,12 @@ pub fn toolbar_button(ui: &mut Ui) -> bool {
         ui,
         label,
         if armed {
-            Button::Primary
+            Button::SmallSelected
         } else {
-            Button::Normal
+            Button::Small
         },
     )
-    .on_hover_text("Spatial Spot Tool (Shift+C): click or drag to ask AI or leave a Team Note");
+    .on_hover_text("Spatial Spot Tool (Shift+C): click or drag on canvas to attach a spot to AI Chat or Team Note");
     if resp.clicked() {
         toggle();
         return true;
@@ -547,7 +646,7 @@ pub fn handle_schematic_canvas(
         Some(sheet_id),
         &to_screen,
     );
-    handle_2d_gesture(
+    let consumed = handle_2d_gesture(
         ui,
         painter,
         rect,
@@ -555,7 +654,11 @@ pub fn handle_schematic_canvas(
         &to_world_mm,
         &to_screen,
         |query| query_schematic(project, sheet_id, query, 1.5, None),
-    )
+    );
+    if consumed {
+        enrich_captured_from_project(project);
+    }
+    consumed
 }
 
 /// PCB 2D canvas hook: intercepts primary click/drag while the Spot Tool is
@@ -573,7 +676,7 @@ pub fn handle_pcb_canvas(
     to_screen: impl Fn([f64; 2]) -> Pos2,
 ) -> bool {
     paint_2d_queued_markers(painter, rect, SpatialView::Layout, None, &to_screen);
-    handle_2d_gesture(
+    let consumed = handle_2d_gesture(
         ui,
         painter,
         rect,
@@ -581,7 +684,11 @@ pub fn handle_pcb_canvas(
         &to_world_mm,
         &to_screen,
         |query| query_pcb(project, query, active_layer, visible_layers, 1.0, None),
-    )
+    );
+    if consumed {
+        enrich_captured_from_project(project);
+    }
+    consumed
 }
 
 /// 3D viewport hook: intercepts primary click/drag while the Spot Tool is armed,
@@ -1144,7 +1251,7 @@ pub fn show_popover(ctx: &egui::Context) {
 }
 
 fn build_attachment(id: u32, cap: &CapturedSpot) -> ChatSnapshotAttachment {
-    if let Some(pick) = &cap.three_d_pick {
+    let base = if let Some(pick) = &cap.three_d_pick {
         ChatSnapshotAttachment::from_3d_pick(
             id,
             pick.clone(),
@@ -1153,7 +1260,8 @@ fn build_attachment(id: u32, cap: &CapturedSpot) -> ChatSnapshotAttachment {
         )
     } else {
         ChatSnapshotAttachment::from_2d_hits(id, cap.hits.clone(), cap.png_bytes.clone())
-    }
+    };
+    base.with_nearby_footprints(cap.nearby_footprints.clone())
 }
 
 fn build_team_note_from_capture(
@@ -1230,6 +1338,15 @@ fn render_hit_summary_chips(ui: &mut Ui, cap: &CapturedSpot) {
         }
         if let Some(pick) = &cap.three_d_pick {
             chat_cards::chip(ui, &pick.node_key, ChipTone::Neutral);
+        }
+        if !cap.nearby_footprints.is_empty() {
+            let near_summary = cap
+                .nearby_footprints
+                .iter()
+                .map(|f| format!("{} ({:.1}mm)", f.designator, f.distance_mm))
+                .collect::<Vec<_>>()
+                .join(", ");
+            chat_cards::chip(ui, &format!("Near: {near_summary}"), ChipTone::Neutral);
         }
     });
 }
@@ -1506,6 +1623,76 @@ mod tests {
         assert!(matches!(&toasts[0], SpotAction::Toast(msg) if msg.contains("saved")));
 
         review_pins_ui::clear_canvas_pins();
+        reset_for_tests();
+        Ok(())
+    }
+
+    #[test]
+    fn spot_tool_automatically_attaches_nearest_placed_footprints_to_ai_chat_payload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_core::model::{Layer, Placement};
+        use sparksmith_core::units::Angle;
+
+        reset_for_tests();
+        let demo = sparksmith_core::Engine::demo()?;
+        let template = demo
+            .project()
+            .instances
+            .first()
+            .ok_or("demo project has no component instances")?
+            .clone();
+        let mut project = Project::default();
+        let specs = [
+            (1u64, "U1", [10.0, 10.0], Layer::Top),
+            (2u64, "C1", [12.0, 10.0], Layer::Top),
+            (3u64, "R1", [15.0, 10.0], Layer::Bottom),
+            (4u64, "J1", [45.0, 40.0], Layer::Top),
+        ];
+        for (id, des, xy, layer) in specs {
+            project.instances.push(template.duplicate(id, des.into()));
+            project.placements.push(Placement {
+                instance: id,
+                position: PointNm::from_mm_f64_rounded(xy)?,
+                rotation_mdeg: Angle::ZERO,
+                layer,
+                locked: false,
+                fill_override: Default::default(),
+                pad_fill_overrides: Vec::new(),
+            });
+        }
+
+        let hits = SpatialHits::empty(
+            SpatialView::Layout,
+            SpatialQuery::Point(PointNm::from_mm_f64_rounded([11.0, 10.0])?),
+        );
+        open_with_2d_hits(hits, pos2(200.0, 200.0), None, None);
+        enrich_captured_from_project(&project);
+
+        let snap = with_state(|g| -> Result<ChatSnapshotAttachment, String> {
+            let cap = g.captured.as_ref().ok_or("missing captured spot")?;
+            Ok(build_attachment(1, cap))
+        })?;
+        assert_eq!(
+            snap.nearby_footprints.len(),
+            3,
+            "must attach nearest 1-3 footprints"
+        );
+        assert_eq!(snap.nearby_footprints[0].designator, "C1");
+        assert_eq!(snap.nearby_footprints[0].instance_id, 2);
+        assert_eq!(snap.nearby_footprints[1].designator, "U1");
+        assert_eq!(snap.nearby_footprints[2].designator, "R1");
+        assert_eq!(snap.nearby_footprints[2].layer, "Bottom");
+
+        let ctx_text = snap.structured_context();
+        assert!(
+            ctx_text.contains("Nearest placed footprints:"),
+            "{ctx_text}"
+        );
+        assert!(ctx_text.contains("C1 (instance:2)"), "{ctx_text}");
+        assert!(ctx_text.contains("R1 (instance:3)"), "{ctx_text}");
+        assert!(ctx_text.contains("on Bottom"), "{ctx_text}");
+        assert!(!ctx_text.contains("J1"), "4th distant footprint excluded");
+
         reset_for_tests();
         Ok(())
     }

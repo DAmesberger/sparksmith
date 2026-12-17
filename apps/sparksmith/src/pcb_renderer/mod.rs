@@ -22,14 +22,16 @@ pub mod studio_render;
 
 pub use assembly_overlay::{
     AssemblyGizmo, AssemblyOverlay, CollisionBox, CollisionSeverity, GizmoAxis, GizmoMode,
-    MeasureDimension, PortGizmo, PortGizmoStatus, SnapGuide,
+    KeepoutOverlay, MatingPlugOverlay, MeasureDimension, PortGizmo, PortGizmoStatus, SnapGuide,
 };
 pub use copper_relief::CopperReliefMap;
 #[allow(unused_imports)]
 pub use heatmap::{PdnHeatmapMode, PdnHeatmapOverlay, encode_pdn_heatmap_rgba};
 pub use ibl::{ProductLook, StudioEnvironment, StudioPreset, StudioRoom};
 pub use renderer::{PcbFrame, PcbRenderer, PcbViewportCallback};
-pub use scene::{PcbScene, PcbSlot, PdnHeatmapSlot};
+#[cfg(test)]
+pub use scene::HDR_BLOOM_THRESHOLD;
+pub use scene::{FollowNetGlowPreset, PcbScene, PcbSlot, PdnHeatmapSlot};
 pub use studio_render::{
     StudioBitDepth, StudioCameraPreset, StudioRenderOptions, StudioRenderWatch, StudioResolution,
     StudioSamples, render_studio_png,

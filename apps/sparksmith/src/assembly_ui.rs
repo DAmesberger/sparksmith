@@ -12,10 +12,12 @@
 //! Strictly uses `ui_kit::Window`, `ui_kit::button`, and `crate::kit` rows so
 //! `xtask ui-containers`, `xtask ui-forms`, and `xtask raw-keys` all pass.
 use crate::kit::{self, severity::Level, toast};
+use crate::layer_view::{Scene3dVisibility, follow_glow_row, scene_visibility_rows};
 use crate::model_scene::MechanicalDisplayMode;
 use crate::pcb_renderer::{
-    AssemblyGizmo, AssemblyOverlay, CollisionBox, CollisionSeverity, GizmoAxis, GizmoMode,
-    MeasureDimension, PortGizmo, PortGizmoStatus, SnapGuide,
+    AssemblyGizmo, AssemblyOverlay, CollisionBox, CollisionSeverity, FollowNetGlowPreset,
+    GizmoAxis, GizmoMode, KeepoutOverlay, MatingPlugOverlay, MeasureDimension, PortGizmo,
+    PortGizmoStatus, SnapGuide,
 };
 use crate::scene::{
     AssemblyBoardInput, AssemblyDisplayOptions, AssemblyMechanicalInput, AssemblyMemberRef,
@@ -25,14 +27,15 @@ use crate::scene::{
 use crate::shell::{Group as RibbonGroup, Ribbon, Tab as RibbonTab, Tool as RibbonTool};
 use crate::viewport::surface::{Hovered, SurfaceHit, resolve_xray_surface_hit};
 use sparksmith_assembly::{
-    AssemblyCheckReport, AssemblyConnection, AssemblyFinding, AssemblyMate, AssemblyMaterialKind,
-    AssemblyMeshPart, AssemblySpec, BoardEntry, BoardSubstrate, CableHarnessInput,
-    CompatibilityMode, CompatibilityReport, ConductorKind, CrossBoardNetGraph, FfcCableType,
-    FfcPinOrder, FindingSeverity, FlexInterconnectInput, HarnessWire, MateKind, NetBridge,
-    NetBridgePurpose, NetDomain, PinMapMode, PortRef, ResolvedAssembly, ResolvedFfc,
-    ResolvedHarness, ResolvedInterconnect, ResolvedPort, TransformSpec, UnifiedAssemblyBom, bom,
-    build_unified_bom_with_resolved, check_placed_port_compatibility,
-    check_resolved_assembly_with_mechanical_meshes, classify_net_name, collect_assembly_mesh_parts,
+    Aabb3, AssemblyCheckOptions, AssemblyCheckReport, AssemblyConnection, AssemblyFinding,
+    AssemblyMate, AssemblyMaterialKind, AssemblyMeshPart, AssemblySpec, BoardEntry, BoardSubstrate,
+    CableHarnessInput, CompatibilityMode, CompatibilityReport, ConductorKind, CrossBoardNetGraph,
+    FLUSH_TOL_MM, FfcCableType, FfcPinOrder, FindingSeverity, FlexInterconnectInput, HarnessWire,
+    MateKind, NetBridge, NetBridgePurpose, NetDomain, PinMapMode, PortRef, PreparedSolidMesh,
+    ResolvedAssembly, ResolvedFfc, ResolvedHarness, ResolvedInterconnect, ResolvedPort,
+    TransformSpec, UnifiedAssemblyBom, bom, build_unified_bom_with_resolved,
+    check_placed_port_compatibility, check_resolved_assembly_with_options, classify_net_name,
+    collect_assembly_mesh_parts, derive_mating_plug_envelope, is_external_mating_port,
 };
 use sparksmith_core::fabrication::mixed_panel::MixedPanelSuggestRequest;
 use sparksmith_core::fabrication::panel_suggest::DepanelPreference;
@@ -972,6 +975,13 @@ pub struct AssemblyInspectorState {
     pub show_collision_aabbs: bool,
     pub show_3d_notes: bool,
     pub show_ports: bool,
+    /// Shared 3D visibility layers (`Boards & Components`, `Harnesses & Interconnects`,
+    /// `Mating Connectors & Plug Envelopes` OFF by default, `Port Gizmos`, `Keepouts`, `Dimensions`).
+    pub visibility: Scene3dVisibility,
+    /// Explicit opt-in mating-plug vs. enclosure collision check (`false` by default).
+    pub check_mating_plugs: bool,
+    /// Selectable metallic HDR glow preset for Follow-the-Net X-Ray (`MoltenCopper` default).
+    pub follow_net_glow: FollowNetGlowPreset,
     pub mate_connect_mode: bool,
     pub selected_port_a: Option<PortRef>,
     pub hovered_port: Option<PortRef>,
@@ -1042,6 +1052,9 @@ impl Default for AssemblyInspectorState {
             show_collision_aabbs: true,
             show_3d_notes: true,
             show_ports: false,
+            visibility: Scene3dVisibility::default(),
+            check_mating_plugs: false,
+            follow_net_glow: FollowNetGlowPreset::default(),
             mate_connect_mode: false,
             selected_port_a: None,
             hovered_port: None,
@@ -5227,6 +5240,10 @@ impl AssemblyInspectorState {
         ((self.explode_fraction * 1000.0).round() as i32).hash(&mut hasher);
         self.mechanical_mode.hash(&mut hasher);
         self.isolated_board.hash(&mut hasher);
+        self.visibility.boards_and_components.hash(&mut hasher);
+        self.visibility
+            .harnesses_and_interconnects
+            .hash(&mut hasher);
 
         let mut boards = Vec::with_capacity(loaded.spec.boards.len());
         for (idx, entry) in loaded.spec.boards.iter().enumerate() {
@@ -5348,6 +5365,8 @@ impl AssemblyInspectorState {
                 explode_fraction: self.explode_fraction.clamp(0.0, 1.0),
                 mechanical_mode: self.mechanical_mode,
                 isolated_board: self.isolated_board.clone(),
+                hide_boards: !self.visibility.boards_and_components,
+                hide_harnesses: !self.visibility.harnesses_and_interconnects,
             },
         })
     }
@@ -5461,7 +5480,9 @@ impl AssemblyInspectorState {
 
         overlay.snap_guide = self.snap_guide.clone();
 
-        if let Some(res) = &self.measure_result {
+        if self.visibility.dimensions
+            && let Some(res) = &self.measure_result
+        {
             let ea = body_explode_z(
                 loaded,
                 &res.pick_a.body_id,
@@ -5489,53 +5510,194 @@ impl AssemblyInspectorState {
             });
         }
 
-        if self.show_ports || self.mate_connect_mode {
+        let show_ports = self.show_ports || self.visibility.port_gizmos || self.mate_connect_mode;
+        let show_plugs = self.visibility.mating_plug_envelopes;
+        let show_keepouts = self.visibility.keepouts;
+        if show_ports || show_plugs || show_keepouts {
             let refs: BTreeMap<String, &Project> = loaded
                 .projects
                 .iter()
                 .map(|(k, v)| (k.clone(), v))
                 .collect();
             let all_ports = loaded.resolved.all_resolved_ports(&loaded.spec, &refs);
-            let port_a = self
-                .selected_port_a
-                .as_ref()
-                .and_then(|pr| loaded.resolved.resolve_port(pr, &refs).ok());
-            for rp in &all_ports {
-                let mut origin = rp.origin_mm;
-                if let Some(bid) = rp.port_ref.board_id()
-                    && let Some(idx) = loaded.spec.boards.iter().position(|b| b.id == bid)
-                {
-                    origin[2] += (idx as f64) * 24.0 * explode;
-                }
-                let status = if self.selected_port_a.as_ref() == Some(&rp.port_ref) {
-                    PortGizmoStatus::Selected
-                } else if let Some(pa) = &port_a {
-                    if pa.port_ref.body_key() == rp.port_ref.body_key() {
-                        PortGizmoStatus::Incompatible
-                    } else if best_port_compatibility(&pa.local, &rp.local).0 {
-                        PortGizmoStatus::Compatible
-                    } else {
-                        PortGizmoStatus::Incompatible
+
+            if show_ports {
+                let port_a = self
+                    .selected_port_a
+                    .as_ref()
+                    .and_then(|pr| loaded.resolved.resolve_port(pr, &refs).ok());
+                for rp in &all_ports {
+                    let mut origin = rp.origin_mm;
+                    if let Some(bid) = rp.port_ref.board_id()
+                        && let Some(idx) = loaded.spec.boards.iter().position(|b| b.id == bid)
+                    {
+                        origin[2] += (idx as f64) * 24.0 * explode;
                     }
-                } else {
-                    PortGizmoStatus::Neutral
-                };
-                overlay.ports.push(PortGizmo {
-                    label: rp.port_ref.display_label(),
-                    origin_mm: [origin[0] as f32, origin[1] as f32, origin[2] as f32],
-                    mating_axis: [
-                        rp.mating_axis[0] as f32,
-                        rp.mating_axis[1] as f32,
-                        rp.mating_axis[2] as f32,
-                    ],
-                    index_axis: [
-                        rp.index_axis[0] as f32,
-                        rp.index_axis[1] as f32,
-                        rp.index_axis[2] as f32,
-                    ],
-                    radius_mm: 2.2,
-                    status,
-                });
+                    let status = if self.selected_port_a.as_ref() == Some(&rp.port_ref) {
+                        PortGizmoStatus::Selected
+                    } else if let Some(pa) = &port_a {
+                        if pa.port_ref.body_key() == rp.port_ref.body_key() {
+                            PortGizmoStatus::Incompatible
+                        } else if best_port_compatibility(&pa.local, &rp.local).0 {
+                            PortGizmoStatus::Compatible
+                        } else {
+                            PortGizmoStatus::Incompatible
+                        }
+                    } else {
+                        PortGizmoStatus::Neutral
+                    };
+                    overlay.ports.push(PortGizmo {
+                        label: rp.port_ref.display_label(),
+                        origin_mm: [origin[0] as f32, origin[1] as f32, origin[2] as f32],
+                        mating_axis: [
+                            rp.mating_axis[0] as f32,
+                            rp.mating_axis[1] as f32,
+                            rp.mating_axis[2] as f32,
+                        ],
+                        index_axis: [
+                            rp.index_axis[0] as f32,
+                            rp.index_axis[1] as f32,
+                            rp.index_axis[2] as f32,
+                        ],
+                        radius_mm: 2.2,
+                        status,
+                    });
+                }
+            }
+
+            if show_plugs {
+                // Gather cached mechanical solid meshes (zero disk re-parse) for live red
+                // interference highlighting on colliding mating plug envelopes.
+                let base_dir = loaded.path.as_deref().and_then(Path::parent);
+                let mut prepared_mechs: Vec<PreparedSolidMesh> = Vec::new();
+                for lm in &loaded.spec.linked_mechanicals {
+                    if let Some(sc_path) =
+                        resolve_mechanical_design_path(lm.design_path.as_deref(), base_dir)
+                        && let Some(design) = self.mechanical_cache.peek(&sc_path, None)
+                    {
+                        let to_asm = loaded
+                            .resolved
+                            .mechanicals
+                            .get(&lm.id)
+                            .map_or(Transform3::IDENTITY, |rm| rm.transform);
+                        for m in design.to_assembly_solid_meshes(&lm.id, &to_asm) {
+                            let prep = PreparedSolidMesh::build(&m);
+                            if prep.triangle_count() > 0 {
+                                prepared_mechs.push(prep);
+                            }
+                        }
+                    }
+                }
+                let mut occupied_ports: std::collections::BTreeSet<PortRef> =
+                    std::collections::BTreeSet::new();
+                for m in &loaded.spec.mates {
+                    if !m.suppressed {
+                        occupied_ports.insert(m.port_a.clone());
+                        occupied_ports.insert(m.port_b.clone());
+                    }
+                }
+                for c in &loaded.spec.connections {
+                    match c {
+                        AssemblyConnection::FlexInterconnect { port_a, port_b, .. }
+                        | AssemblyConnection::DirectMate { port_a, port_b, .. } => {
+                            occupied_ports.insert(port_a.clone());
+                            occupied_ports.insert(port_b.clone());
+                        }
+                        AssemblyConnection::CableHarness { wires, .. } => {
+                            for w in wires {
+                                occupied_ports.insert(w.from_port.clone());
+                                occupied_ports.insert(w.to_port.clone());
+                            }
+                        }
+                    }
+                }
+                for rp in &all_ports {
+                    if !matches!(rp.port_ref, PortRef::Component { .. })
+                        || occupied_ports.contains(&rp.port_ref)
+                        || !is_external_mating_port(rp.local.external, &rp.local.interface)
+                    {
+                        continue;
+                    }
+                    let Some(plug) = derive_mating_plug_envelope(
+                        &rp.local.interface,
+                        rp.local.keepout,
+                        &rp.local.name,
+                    ) else {
+                        continue;
+                    };
+                    let mut origin = rp.origin_mm;
+                    if let Some(bid) = rp.port_ref.board_id()
+                        && let Some(idx) = loaded.spec.boards.iter().position(|b| b.id == bid)
+                    {
+                        origin[2] += (idx as f64) * 24.0 * explode;
+                    }
+                    let colliding = prepared_mechs.iter().any(|mesh| {
+                        mesh.intersect_oriented_box(
+                            rp.origin_mm,
+                            rp.index_axis,
+                            rp.normal_axis,
+                            rp.mating_axis,
+                            &plug.local_box,
+                            FLUSH_TOL_MM,
+                        )
+                        .is_some()
+                    }) || loaded.report.findings.iter().any(|f| {
+                        f.code == "assembly.mating_plug_enclosure_collision"
+                            && f.message.contains(&rp.local.name)
+                            && rp
+                                .port_ref
+                                .designator()
+                                .is_none_or(|d| f.message.contains(d))
+                    });
+                    let corners =
+                        plug.world_corners(origin, rp.index_axis, rp.normal_axis, rp.mating_axis);
+                    let sweep_end = [
+                        (origin[0] + rp.mating_axis[0] * plug.reach_mm) as f32,
+                        (origin[1] + rp.mating_axis[1] * plug.reach_mm) as f32,
+                        (origin[2] + rp.mating_axis[2] * plug.reach_mm) as f32,
+                    ];
+                    overlay.mating_plugs.push(MatingPlugOverlay {
+                        label: format!("{} ({})", rp.port_ref.display_label(), plug.family_label),
+                        corners_mm: corners.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]),
+                        sweep_from_mm: [origin[0] as f32, origin[1] as f32, origin[2] as f32],
+                        sweep_to_mm: sweep_end,
+                        colliding,
+                    });
+                }
+            }
+
+            if show_keepouts {
+                for rp in &all_ports {
+                    let Some(ko) = rp.local.keepout else {
+                        continue;
+                    };
+                    let hx = ko.aperture_mm[0] * 0.5;
+                    let hy = ko.aperture_mm[1] * 0.5;
+                    if hx <= 0.05 || hy <= 0.05 || ko.reach_mm <= 0.3 {
+                        continue;
+                    }
+                    let mut origin = rp.origin_mm;
+                    if let Some(bid) = rp.port_ref.board_id()
+                        && let Some(idx) = loaded.spec.boards.iter().position(|b| b.id == bid)
+                    {
+                        origin[2] += (idx as f64) * 24.0 * explode;
+                    }
+                    let env = sparksmith_assembly::MatingPlugEnvelope {
+                        family_label: String::new(),
+                        local_box: Aabb3 {
+                            min: [-hx, -hy, 0.25],
+                            max: [hx, hy, ko.reach_mm],
+                        },
+                        width_mm: ko.aperture_mm[0],
+                        height_mm: ko.aperture_mm[1],
+                        reach_mm: ko.reach_mm,
+                    };
+                    let corners =
+                        env.world_corners(origin, rp.index_axis, rp.normal_axis, rp.mating_axis);
+                    overlay.keepouts.push(KeepoutOverlay {
+                        corners_mm: corners.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]),
+                    });
+                }
             }
         }
         overlay
@@ -5994,6 +6156,9 @@ pub fn assembly_workspace_canvas_ui(
         ui.set_clip_rect(viewport_rect);
         let overlay = state.build_overlay();
         scene.viewport.set_assembly_overlay(Some(&overlay));
+        scene
+            .viewport
+            .set_follow_net_glow_preset(state.follow_net_glow);
         if let Some(net_idx) = state.selected_cross_net_idx
             && let Some(loaded) = &state.loaded
         {
@@ -6414,14 +6579,29 @@ fn render_assembly_dock_inspector(
                 state.explode_fraction = (explode_pct / 100.0).clamp(0.0, 1.0);
             }
             let enc_choices = [
-                (MechanicalDisplayMode::Hidden, "Hidden".to_owned()),
-                (MechanicalDisplayMode::XRay, "X-Ray".to_owned()),
                 (MechanicalDisplayMode::Solid, "Solid".to_owned()),
+                (MechanicalDisplayMode::XRay, "X-Ray".to_owned()),
+                (MechanicalDisplayMode::Hidden, "Off".to_owned()),
             ];
-            kit::choice_row(ui, "Enclosure", &mut state.mechanical_mode, &enc_choices);
+            kit::choice_row(
+                ui,
+                "Enclosure / Mechanical",
+                &mut state.mechanical_mode,
+                &enc_choices,
+            );
+            state.visibility.port_gizmos = state.show_ports;
+            let _ = scene_visibility_rows(ui, &mut state.visibility, true);
+            state.show_ports = state.visibility.port_gizmos;
+            if kit::check_row(
+                ui,
+                "Check Mating Plugs vs. Enclosure",
+                &mut state.check_mating_plugs,
+            ) {
+                state.recheck_current();
+            }
             kit::check_row(ui, "Follow-the-Net X-Ray", &mut state.follow_net_xray);
+            follow_glow_row(ui, &mut state.follow_net_glow);
             kit::check_row(ui, "Collision AABBs", &mut state.show_collision_aabbs);
-            kit::check_row(ui, "Show Ports", &mut state.show_ports);
             if kit::check_row(ui, "Measure / Dimension (D)", &mut state.measure_mode)
                 && !state.measure_mode
             {
@@ -6954,6 +7134,26 @@ fn solve_assembly_full_with_container(
     mechanical_manifest: &[(String, String)],
     cache: &mut MechanicalDesignCache,
 ) -> Result<(ResolvedAssembly, AssemblyCheckReport, UnifiedAssemblyBom), String> {
+    solve_assembly_full_with_options(
+        spec,
+        projects,
+        base_dir,
+        container_entries,
+        mechanical_manifest,
+        cache,
+        AssemblyCheckOptions::default(),
+    )
+}
+
+fn solve_assembly_full_with_options(
+    spec: &AssemblySpec,
+    projects: &BTreeMap<String, &Project>,
+    base_dir: Option<&Path>,
+    container_entries: &BTreeMap<String, sparksmith_core::model::PreservedEntry>,
+    mechanical_manifest: &[(String, String)],
+    cache: &mut MechanicalDesignCache,
+    options: AssemblyCheckOptions,
+) -> Result<(ResolvedAssembly, AssemblyCheckReport, UnifiedAssemblyBom), String> {
     let loaded_mechs = load_cached_mechanical_designs(
         spec,
         base_dir,
@@ -6978,7 +7178,7 @@ fn solve_assembly_full_with_container(
         mech_meshes.extend(design.to_assembly_solid_meshes(id, &to_assembly));
     }
     let report =
-        check_resolved_assembly_with_mechanical_meshes(spec, &resolved, projects, &mech_meshes)?;
+        check_resolved_assembly_with_options(spec, &resolved, projects, &mech_meshes, options)?;
     let bom = build_unified_bom_with_resolved(spec, &resolved, projects)?;
     Ok((resolved, report, bom))
 }
@@ -7009,6 +7209,43 @@ fn body_explode_z(
 }
 
 impl AssemblyInspectorState {
+    /// Re-run ERC & mechanical interference checks on the currently loaded
+    /// assembly with the active `check_mating_plugs` setting.
+    pub fn recheck_current(&mut self) {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return;
+        };
+        let refs: BTreeMap<String, &Project> = loaded
+            .projects
+            .iter()
+            .map(|(k, v)| (k.clone(), v))
+            .collect();
+        let base_dir = loaded.path.as_deref().and_then(Path::parent);
+        match solve_assembly_full_with_options(
+            &loaded.spec,
+            &refs,
+            base_dir,
+            &self.container_mechanical_entries,
+            &self.container_mechanical_manifest,
+            &mut self.mechanical_cache,
+            AssemblyCheckOptions {
+                check_mating_plugs: self.check_mating_plugs,
+            },
+        ) {
+            Ok((resolved, report, unified_bom)) => {
+                loaded.resolved = resolved;
+                loaded.report = report;
+                loaded.unified_bom = unified_bom;
+                loaded.solve_error = None;
+                self.error = None;
+            }
+            Err(err) => {
+                loaded.solve_error = Some(err.clone());
+                self.error = Some(err);
+            }
+        }
+    }
+
     /// Toggle interactive 3D Measure / Dimension mode (`D` / `Shift+D`).
     pub fn toggle_measure_mode(&mut self) {
         self.measure_mode = !self.measure_mode;
