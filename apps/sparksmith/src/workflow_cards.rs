@@ -576,6 +576,7 @@ impl WorkflowCards {
                     revision: 0,
                     folder: self.project.clone(),
                     known: Vec::new(),
+                    team_candidates: Vec::new(),
                 },
                 ui.ctx(),
             );

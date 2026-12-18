@@ -6,18 +6,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     pub query: String,
     pub revision: u64,
     pub folder: Option<PathBuf>,
     pub known: Vec<PathBuf>,
+    /// Optional Team Shared Folder candidates (`@team/<path>`) merged into
+    /// non-path searches (Track F integration seam).
+    pub team_candidates: Vec<Candidate>,
 }
 
 pub struct Matches {
     pub candidates: Vec<Candidate>,
     pub ranked: Vec<Candidate>,
     pub limited: bool,
+    /// Present in live path-navigation mode (`@/`, `@~/`, `@./`, `@../`, `@C:\`):
+    /// the composer prefix (ending with `/`) used to drill into subfolders.
+    pub path_prefix: Option<String>,
 }
 
 struct Active {
@@ -52,9 +58,7 @@ impl Search {
 
     pub fn refresh(&mut self, request: Request, ctx: &egui::Context) -> bool {
         let changed = self.wanted.as_ref() != Some(&request);
-        self.refresh_with(request, ctx, |request, cancel| {
-            traversal::collect(&request.known, request.folder.as_deref(), cancel)
-        });
+        self.refresh_with(request, ctx, traversal::collect_request);
         changed
     }
 
@@ -102,7 +106,8 @@ impl Search {
             .name("file-mentions".into())
             .spawn(move || {
                 let found = collect(&input, &thread_cancel).and_then(|found| {
-                    let ranked = rank(&input.query, &found.candidates)
+                    let rank_query = found.filter_query.as_deref().unwrap_or(&input.query);
+                    let ranked = rank(rank_query, &found.candidates)
                         .into_iter()
                         .cloned()
                         .collect();
@@ -110,6 +115,7 @@ impl Search {
                         candidates: found.candidates,
                         ranked,
                         limited: found.limited,
+                        path_prefix: found.path_prefix,
                     })
                 });
                 let _ = send.send(found);

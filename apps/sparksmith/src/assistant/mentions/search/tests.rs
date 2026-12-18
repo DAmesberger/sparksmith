@@ -9,6 +9,7 @@ fn request(query: &str) -> Request {
         revision: 1,
         folder: None,
         known: Vec::new(),
+        team_candidates: Vec::new(),
     }
 }
 
@@ -19,8 +20,12 @@ fn found(name: &str) -> traversal::Found {
             name: name.into(),
             detail: String::new(),
             known: true,
+            kind: super::super::CandidateKind::File,
+            badge: "PDF".into(),
         }],
         limited: false,
+        filter_query: None,
+        path_prefix: None,
     }
 }
 
