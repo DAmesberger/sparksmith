@@ -48,7 +48,9 @@ const PRESETS: &str = include_str!("../presets.json");
 /// (`marking_height`).
 /// 5: the SDK's pin table (`pin_table`) and part numbers
 /// (`part_numbers`).
-const VERSION: u32 = 6;
+/// 7: expose `min_standoff`, raise default DIP standoff to 0.51 mm, and add
+/// maximum body dimensions for courtyard sizing.
+const VERSION: u32 = 7;
 
 /// The share of a radial body's height its part file's `marking-sleeve`
 /// spans (`marking_sleeve_l = 0.8 * body_height`), in tenths.
@@ -83,9 +85,9 @@ const MAX_TO_PINS: i64 = 64;
 
 /// Estimated standoffs (body underside above the board) when none is
 /// given: an axial or radial body rests on the board; a DIP stands on its
-/// lead shoulders (JEDEC MS-001 gives at least 0.38 mm); a TO body sits on
-/// its lead stops (est.).
-const DIP_STANDOFF_NM: i64 = 500_000;
+/// lead shoulders (0.51 mm meets JEDEC MS-001's 0.38 mm and TI PDIP's
+/// 0.51 mm minimum); a TO body sits on its lead stops (est.).
+const DIP_STANDOFF_NM: i64 = 510_000;
 const TO_STANDOFF_NM: i64 = 1_000_000;
 /// A DIP lead's strip thickness (est.: 0.2–0.36 mm); `lead_diameter` is
 /// its width.
@@ -353,7 +355,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
                 "estimated",
                 "body",
             ),
-            "Estimated: an axial or radial body on the board, a DIP 0.5 mm and a TO body 1 mm above it.",
+            "Estimated: an axial or radial body on the board, a DIP 0.51 mm and a TO body 1 mm above it.",
         )
         .advanced(),
         length(
@@ -363,6 +365,18 @@ fn description_with(presets: Vec<Preset>) -> Description {
             20 * MM,
             0,
             "body",
+        )
+        .advanced(),
+        helped(
+            length(
+                "min_standoff",
+                "Minimum standoff",
+                0,
+                20 * MM,
+                0,
+                "body",
+            ),
+            "The drawing's minimum body standoff above the board; 0 when not specified. The modelled standoff must be at least this.",
         )
         .advanced(),
         length(
@@ -416,6 +430,61 @@ fn description_with(presets: Vec<Preset>) -> Description {
         )
         .visible_when_is("construction", TWO_LEAD)
         .derived_from(&["construction", "lead_pitch"]),
+        helped(
+            length(
+                "body_length_max",
+                "Maximum body length",
+                0,
+                100 * MM,
+                0,
+                "body",
+            ),
+            "Maximum body length from the drawing's tolerance; 0 uses body_length. The courtyard encloses this.",
+        )
+        .advanced()
+        .visible_unless("construction", &["radial"])
+        .derived_from(&["construction", "pins", "lead_pitch"]),
+        helped(
+            length(
+                "body_width_max",
+                "Maximum body width (DIP, TO)",
+                0,
+                50 * MM,
+                0,
+                "body",
+            ),
+            "Maximum body width from the drawing's tolerance; 0 uses body_width. The courtyard encloses this.",
+        )
+        .advanced()
+        .visible_when_is("construction", &["dip", "to"])
+        .derived_from(&["construction", "row_pitch"]),
+        helped(
+            length(
+                "body_diameter_max",
+                "Maximum body diameter (axial, radial)",
+                0,
+                50 * MM,
+                0,
+                "body",
+            ),
+            "Maximum body diameter from the drawing's tolerance; 0 uses body_diameter. The courtyard encloses this.",
+        )
+        .advanced()
+        .visible_when_is("construction", TWO_LEAD)
+        .derived_from(&["construction", "lead_pitch"]),
+        helped(
+            length(
+                "body_height_max",
+                "Maximum body height (radial, DIP, TO)",
+                0,
+                100 * MM,
+                0,
+                "body",
+            ),
+            "Maximum body height from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+        )
+        .advanced()
+        .visible_unless("construction", &["axial"]),
         enumeration("symbol", "Symbol", &symbols, "box", "symbol")
             .derived_from(&["construction", "pins"]),
         style
@@ -491,11 +560,16 @@ struct Dims {
     /// The centreline bend radius.
     bend: i64,
     standoff: i64,
+    min_standoff: i64,
     row_pitch: i64,
     body_length: i64,
     body_width: i64,
     body_height: i64,
     body_diameter: i64,
+    body_length_max: i64,
+    body_width_max: i64,
+    body_diameter_max: i64,
+    body_height_max: i64,
     symbol: Sym,
 }
 
@@ -535,34 +609,50 @@ impl Dims {
         }
     }
 
-    /// Body and leads above the seating plane: x, y and z.
+    /// Body and leads above the seating plane: x, y and z (z preserves
+    /// `body_height_max` / `body_diameter_max` when given for clearance checks).
     fn envelope(&self) -> [i64; 3] {
         let (s, d) = (self.standoff, self.d);
         match self.construction {
             Construction::Axial => [
                 self.body_length.max(self.pitch + d),
                 self.body_diameter,
-                s + self.body_diameter,
+                s + self.body_diameter.max(self.body_diameter_max),
             ],
             Construction::Radial => [
                 self.body_diameter.max(self.pitch + d),
                 self.body_diameter,
-                s + self.body_height,
+                s + self.body_height.max(self.body_height_max),
             ],
             Construction::Dip => [
                 self.body_length,
                 self.body_width.max(self.row_pitch + DIP_LEAD_THICKNESS_NM),
-                s + self.body_height,
+                s + self.body_height.max(self.body_height_max),
             ],
             Construction::To => {
                 let row = (self.pins - 1) * self.pitch + d;
                 [
                     self.body_length.max(row),
                     self.body_width.max(d),
-                    s + self.body_height,
+                    s + self.body_height.max(self.body_height_max),
                 ]
             }
         }
+    }
+
+    /// Body box sized against maximum body dimensions (never smaller than the
+    /// nominal envelope) so the courtyard always encloses worst-case tolerances.
+    fn courtyard_body(&self) -> Box2 {
+        let [env_x, env_y, _] = self.envelope();
+        let max_x = match self.construction {
+            Construction::Radial => env_x.max(self.body_diameter_max),
+            _ => env_x.max(self.body_length_max),
+        };
+        let max_y = match self.construction {
+            Construction::Axial | Construction::Radial => env_y.max(self.body_diameter_max),
+            Construction::Dip | Construction::To => env_y.max(self.body_width_max),
+        };
+        Box2::centred([0, 0], [max_x, max_y])
     }
 
     /// The lead's largest cross-section: a round lead's diameter, a DIP
@@ -641,14 +731,18 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         0 => d,
         given => given,
     };
-    let standoff = if args.text("standoff_basis").map_err(one)? == "given" {
-        args.int("standoff").map_err(one)?
+    let given_standoff = args.int("standoff").map_err(one)?;
+    let min_standoff = args.int("min_standoff").map_err(one)?;
+    let standoff_given = args.text("standoff_basis").map_err(one)? == "given";
+    let estimated_standoff = match construction {
+        Construction::Axial | Construction::Radial => 0,
+        Construction::Dip => DIP_STANDOFF_NM,
+        Construction::To => TO_STANDOFF_NM,
+    };
+    let standoff = if standoff_given || given_standoff > 0 {
+        given_standoff
     } else {
-        match construction {
-            Construction::Axial | Construction::Radial => 0,
-            Construction::Dip => DIP_STANDOFF_NM,
-            Construction::To => TO_STANDOFF_NM,
-        }
+        estimated_standoff.max(min_standoff)
     };
     let pins = match construction {
         Construction::Axial | Construction::Radial => 2,
@@ -663,11 +757,16 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         body_pitch,
         bend,
         standoff,
+        min_standoff,
         row_pitch: args.int("row_pitch").map_err(one)?,
         body_length: args.int("body_length").map_err(one)?,
         body_width: args.int("body_width").map_err(one)?,
         body_height: args.int("body_height").map_err(one)?,
         body_diameter: args.int("body_diameter").map_err(one)?,
+        body_length_max: args.int("body_length_max").map_err(one)?,
+        body_width_max: args.int("body_width_max").map_err(one)?,
+        body_diameter_max: args.int("body_diameter_max").map_err(one)?,
+        body_height_max: args.int("body_height_max").map_err(one)?,
         symbol,
     };
     let problems = consistency(&dims, args.int("body_pitch").map_err(one)? != 0);
@@ -843,6 +942,61 @@ fn consistency(f: &Dims, body_pitch_given: bool) -> Vec<Problem> {
             f.body_pitch < p,
             "body_pitch",
             "Leads formed inward (a pitch at the body above the board's) are not modelled.".into(),
+        );
+    }
+    if f.min_standoff > 0 {
+        rule(
+            s >= f.min_standoff,
+            "standoff",
+            format!(
+                "Standoff {} is below the printed minimum standoff {}.",
+                mm_text(s),
+                mm_text(f.min_standoff)
+            ),
+        );
+    }
+    if f.construction != Construction::Radial {
+        rule(
+            f.body_length_max == 0 || f.body_length_max >= f.body_length,
+            "body_length_max",
+            format!(
+                "Maximum body length {} is shorter than body length {}.",
+                mm_text(f.body_length_max),
+                mm_text(f.body_length)
+            ),
+        );
+    }
+    if matches!(f.construction, Construction::Dip | Construction::To) {
+        rule(
+            f.body_width_max == 0 || f.body_width_max >= f.body_width,
+            "body_width_max",
+            format!(
+                "Maximum body width {} is shorter than body width {}.",
+                mm_text(f.body_width_max),
+                mm_text(f.body_width)
+            ),
+        );
+    }
+    if matches!(f.construction, Construction::Axial | Construction::Radial) {
+        rule(
+            f.body_diameter_max == 0 || f.body_diameter_max >= f.body_diameter,
+            "body_diameter_max",
+            format!(
+                "Maximum body diameter {} is smaller than body diameter {}.",
+                mm_text(f.body_diameter_max),
+                mm_text(f.body_diameter)
+            ),
+        );
+    }
+    if f.construction != Construction::Axial {
+        rule(
+            f.body_height_max == 0 || f.body_height_max >= f.body_height,
+            "body_height_max",
+            format!(
+                "Maximum body height {} is shorter than body height {}.",
+                mm_text(f.body_height_max),
+                mm_text(f.body_height)
+            ),
         );
     }
     out
@@ -1172,8 +1326,20 @@ fn name(d: &Dims) -> String {
             mm(d.body_height),
             mm(d.pitch)
         ),
-        Construction::Dip => format!("DIP-{}, rows {} mm apart", d.pins, mm(d.row_pitch)),
-        Construction::To => format!("TO, {} leads at {} mm", d.pins, mm(d.pitch)),
+        Construction::Dip => format!(
+            "DIP-{}, rows {} mm apart, body {} × {} mm",
+            d.pins,
+            mm(d.row_pitch),
+            mm(d.body_length),
+            mm(d.body_width)
+        ),
+        Construction::To => format!(
+            "TO, {} leads at {} mm, body {} × {} mm",
+            d.pins,
+            mm(d.pitch),
+            mm(d.body_length),
+            mm(d.body_width)
+        ),
     }
 }
 
@@ -1219,7 +1385,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let pads = pads(&d);
     let envelope = d.envelope();
     let body = Box2::centred([0, 0], [envelope[0], envelope[1]]);
-    let courtyard = land::courtyard(&pads, Some(body)).unwrap_or_default();
+    let courtyard = land::courtyard(&pads, Some(d.courtyard_body())).unwrap_or_default();
     let top = courtyard.iter().map(|p| p[1]).max().unwrap_or(body.max[1]);
     let mut silk = land::silk_outline(&pads, body, mask_expansion);
     silk.push(land::silk_designator(body, top));
@@ -1390,11 +1556,15 @@ fn derive_params(params: &v1::Params) -> v1::Params {
                 .saturating_add(2 * DIP_END_NM)
                 .max(row.saturating_add(d));
             set("body_length", ParamValue::Int(length));
+            if int("body_length_max").is_some_and(|m| m > 0 && m < length) {
+                set("body_length_max", ParamValue::Int(0));
+            }
             if let Some(rows) = int("row_pitch") {
-                set(
-                    "body_width",
-                    ParamValue::Int(rows.saturating_sub(DIP_ROW_INSET_NM)),
-                );
+                let width = rows.saturating_sub(DIP_ROW_INSET_NM);
+                set("body_width", ParamValue::Int(width));
+                if int("body_width_max").is_some_and(|m| m > 0 && m < width) {
+                    set("body_width_max", ParamValue::Int(0));
+                }
             }
         }
         (Construction::To, _, Some(d)) => {
@@ -1402,24 +1572,29 @@ fn derive_params(params: &v1::Params) -> v1::Params {
                 let fit = (pins - 1).max(0).saturating_mul(bp).saturating_add(d);
                 let length = current.max(pins.saturating_mul(bp)).max(fit);
                 set("body_length", ParamValue::Int(length));
+                if int("body_length_max").is_some_and(|m| m > 0 && m < length) {
+                    set("body_length_max", ParamValue::Int(0));
+                }
             }
         }
         (Construction::Axial, Some(p), Some(d)) => {
             if let Some(current) = int("body_length")
                 && p.saturating_sub(current) <= d.saturating_mul(2)
             {
-                set(
-                    "body_length",
-                    ParamValue::Int(p.saturating_sub(d.saturating_mul(4))),
-                );
+                let length = p.saturating_sub(d.saturating_mul(4));
+                set("body_length", ParamValue::Int(length));
+                if int("body_length_max").is_some_and(|m| m > 0 && m < length) {
+                    set("body_length_max", ParamValue::Int(0));
+                }
             }
         }
         (Construction::Radial, _, Some(d)) => {
             if let (Some(bp), Some(current)) = (at_body, int("body_diameter")) {
-                set(
-                    "body_diameter",
-                    ParamValue::Int(current.max(bp.saturating_add(d))),
-                );
+                let diameter = current.max(bp.saturating_add(d));
+                set("body_diameter", ParamValue::Int(diameter));
+                if int("body_diameter_max").is_some_and(|m| m > 0 && m < diameter) {
+                    set("body_diameter_max", ParamValue::Int(0));
+                }
             }
         }
         _ => {}

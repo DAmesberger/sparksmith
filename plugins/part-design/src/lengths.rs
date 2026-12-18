@@ -13,30 +13,68 @@ use core::fmt;
 use sparksmith_generator_sdk::step::serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use sparksmith_generator_sdk::step::serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// A length as printed, in nanometres: a number with up to six decimals
-/// and a unit (mm, µm or um, mil, in); a bare number is millimetres. A
-/// nominal with its tolerance (`22±0.2`, `3.5 ± 0.15 mm`) is its nominal,
-/// in the unit printed after either. None when it does not read.
-pub fn length_nm(text: &str) -> Option<i64> {
-    let text = text.trim();
-    if let Some((nominal, tolerance)) = text.split_once('±') {
-        let nominal = nominal.trim();
-        let unit_after = tolerance
-            .trim()
-            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
-            .trim();
-        // The nominal's own unit, else the one after the tolerance.
-        return if nominal.ends_with(|c: char| c.is_ascii_digit()) && !unit_after.is_empty() {
-            length_nm(&format!("{nominal} {unit_after}"))
-        } else {
-            length_nm(nominal)
-        };
+/// Tolerance bounds read from a printed length or range, in nanometres.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bounds {
+    pub min: Option<i64>,
+    pub nom: Option<i64>,
+    pub max: Option<i64>,
+}
+
+/// A derived pad-row centre span with a traceable arithmetic expression
+/// referencing the printed inputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedSpan {
+    /// Centre-to-centre span between opposite pad rows, in nanometres.
+    pub center_span_nm: i64,
+    /// Optional implied pad length `(outer - inner) / 2`, in nanometres.
+    pub pad_length_nm: Option<i64>,
+    /// Human-readable traceable expression, e.g. `"(7.75 + 6.00) / 2 = 6.875 mm"`.
+    pub expression: String,
+}
+
+/// An outward per-side pad-row offset derived from target and baseline row
+/// spans, with a traceable arithmetic expression.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedOffset {
+    /// Outward offset per side, in nanometres (negative is inward).
+    pub offset_nm: i64,
+    /// Human-readable traceable expression, e.g. `"(5.4 - 5.165) / 2 = 0.1175 mm"`.
+    pub expression: String,
+}
+
+/// Converted generator parameters together with any printed `[min, max]`
+/// tolerance bounds and traceable derived row-span expressions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConvertedParams {
+    pub params: BTreeMap<String, Param>,
+    pub bounds: BTreeMap<String, Bounds>,
+    pub derived_spans: BTreeMap<String, DerivedSpan>,
+}
+
+/// Divide `value` by 2, rounding half away from zero.
+fn half_round(value: i64) -> i64 {
+    if value >= 0 {
+        value.saturating_add(1) / 2
+    } else {
+        value.saturating_sub(1) / 2
     }
+}
+
+/// Split a printed length into `(number_part, unit_part)`.
+fn split_number_unit(text: &str) -> (&str, &str) {
+    let text = text.trim();
     let split = text
         .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
         .unwrap_or(text.len());
     let (number, unit) = text.split_at(split);
-    let unit = unit.trim();
+    (number.trim(), unit.trim())
+}
+
+/// Parse a single length without `±`, returning `(nm, unit)`.
+fn single_length_nm(text: &str) -> Option<(i64, &str)> {
+    let (number, unit) = split_number_unit(text);
     // The number in millionths of the unit.
     let millionths = crate::values::nm(number.trim_start_matches('+'))?;
     let nm = match unit {
@@ -47,7 +85,166 @@ pub fn length_nm(text: &str) -> Option<i64> {
         "in" | "inch" | "\"" => millionths.checked_mul(254)?.checked_div(10),
         _ => None,
     }?;
-    Some(nm)
+    Some((nm, unit))
+}
+
+/// Format a printed length for a traceable mm expression: keep the printed
+/// millimetre digits when already printed in mm (e.g. `"6.00 mm"` -> `"6.00"`),
+/// otherwise render the converted millimetre value.
+fn printed_mm_token(text: &str, nm: i64) -> String {
+    let (number, unit) = split_number_unit(text);
+    if matches!(unit, "" | "mm") && !number.is_empty() {
+        number.trim_start_matches('+').to_string()
+    } else {
+        mm(nm)
+    }
+}
+
+/// A length as printed, in nanometres, together with any `±` tolerance bounds.
+pub fn length_bounds_nm(text: &str) -> Option<(i64, Bounds)> {
+    let text = text.trim();
+    if let Some((nominal_raw, tol_raw)) = text.split_once('±') {
+        let (nom_num, nom_unit) = split_number_unit(nominal_raw);
+        let (tol_num, tol_unit) = split_number_unit(tol_raw);
+        let nom_effective = if nom_unit.is_empty() && !tol_unit.is_empty() {
+            format!("{nom_num} {tol_unit}")
+        } else {
+            nominal_raw.trim().to_string()
+        };
+        let (nominal_nm, resolved_nom_unit) = single_length_nm(&nom_effective)?;
+        let tol_effective = if tol_unit.is_empty() && !resolved_nom_unit.is_empty() {
+            format!("{tol_num} {resolved_nom_unit}")
+        } else {
+            tol_raw.trim().to_string()
+        };
+        let (tol_nm, _) = single_length_nm(&tol_effective)?;
+        let tol_abs = tol_nm.abs();
+        let min = nominal_nm.checked_sub(tol_abs)?;
+        let max = nominal_nm.checked_add(tol_abs)?;
+        return Some((
+            nominal_nm,
+            Bounds {
+                min: Some(min),
+                nom: Some(nominal_nm),
+                max: Some(max),
+            },
+        ));
+    }
+    let (nm, _) = single_length_nm(text)?;
+    Some((nm, Bounds::default()))
+}
+
+/// A length as printed, in nanometres: a number with up to six decimals
+/// and a unit (mm, µm or um, mil, in); a bare number is millimetres. A
+/// nominal with its tolerance (`22±0.2`, `3.5 ± 0.15 mm`) is its nominal,
+/// in the unit printed after either. None when it does not read.
+pub fn length_nm(text: &str) -> Option<i64> {
+    length_bounds_nm(text).map(|(nm, _)| nm)
+}
+
+/// Derive a centre-to-centre pad-row span from explicit printed inner and
+/// outer land-pattern extents (e.g. `inner = "6.00 mm"`, `outer = "7.75 mm"`
+/// → `(7.75 + 6.00) / 2 = 6.875 mm`, pad length `0.875 mm`).
+pub fn derive_row_span_from_extents(
+    inner_text: &str,
+    outer_text: &str,
+) -> Result<DerivedSpan, String> {
+    let inner_nm = length_nm(inner_text).ok_or_else(|| {
+        format!("inner extent \"{inner_text}\" is not a length as printed (e.g. \"6.00 mm\")")
+    })?;
+    let outer_nm = length_nm(outer_text).ok_or_else(|| {
+        format!("outer extent \"{outer_text}\" is not a length as printed (e.g. \"7.75 mm\")")
+    })?;
+    if outer_nm <= inner_nm {
+        return Err(format!(
+            "outer extent {} mm must exceed inner extent {} mm",
+            mm(outer_nm),
+            mm(inner_nm)
+        ));
+    }
+    let sum = outer_nm
+        .checked_add(inner_nm)
+        .ok_or_else(|| "land extents overflow nanometre range".to_string())?;
+    let diff = outer_nm
+        .checked_sub(inner_nm)
+        .ok_or_else(|| "land extents overflow nanometre range".to_string())?;
+    let center_span_nm = half_round(sum);
+    let pad_length_nm = half_round(diff);
+    let outer_tok = printed_mm_token(outer_text, outer_nm);
+    let inner_tok = printed_mm_token(inner_text, inner_nm);
+    let expression = format!("({outer_tok} + {inner_tok}) / 2 = {} mm", mm(center_span_nm));
+    Ok(DerivedSpan {
+        center_span_nm,
+        pad_length_nm: Some(pad_length_nm),
+        expression,
+    })
+}
+
+/// Derive a centre-to-centre pad-row span from a single printed extent
+/// (outer or inner) and a printed pad length.
+#[allow(dead_code)]
+pub fn derive_row_span_from_extent_and_pad(
+    extent_text: &str,
+    pad_length_text: &str,
+    is_outer: bool,
+) -> Result<DerivedSpan, String> {
+    let extent_nm = length_nm(extent_text).ok_or_else(|| {
+        format!("land extent \"{extent_text}\" is not a length as printed (e.g. \"7.75 mm\")")
+    })?;
+    let pad_nm = length_nm(pad_length_text).ok_or_else(|| {
+        format!("pad length \"{pad_length_text}\" is not a length as printed (e.g. \"0.875 mm\")")
+    })?;
+    if pad_nm <= 0 {
+        return Err("pad length must be positive".into());
+    }
+    let (center_span_nm, op) = if is_outer {
+        if extent_nm <= pad_nm {
+            return Err(format!(
+                "outer extent {} mm must exceed pad length {} mm",
+                mm(extent_nm),
+                mm(pad_nm)
+            ));
+        }
+        (
+            extent_nm
+                .checked_sub(pad_nm)
+                .ok_or_else(|| "land span overflow".to_string())?,
+            "-",
+        )
+    } else {
+        (
+            extent_nm
+                .checked_add(pad_nm)
+                .ok_or_else(|| "land span overflow".to_string())?,
+            "+",
+        )
+    };
+    let ext_tok = printed_mm_token(extent_text, extent_nm);
+    let pad_tok = printed_mm_token(pad_length_text, pad_nm);
+    let expression = format!("({ext_tok} {op} {pad_tok}) = {} mm", mm(center_span_nm));
+    Ok(DerivedSpan {
+        center_span_nm,
+        pad_length_nm: Some(pad_nm),
+        expression,
+    })
+}
+
+/// Derive the outward per-side pad-row offset from a target centre-to-centre
+/// row span and a baseline row span, with a traceable arithmetic expression.
+#[allow(dead_code)]
+pub fn derive_row_offset(target_span_nm: i64, base_span_nm: i64) -> DerivedOffset {
+    let diff = target_span_nm.saturating_sub(base_span_nm);
+    let offset_nm = half_round(diff);
+    let expression = format!(
+        "({} - {}) / 2 = {} mm",
+        mm(target_span_nm),
+        mm(base_span_nm),
+        mm(offset_nm)
+    );
+    DerivedOffset {
+        offset_nm,
+        expression,
+    }
 }
 
 /// One parameter as the model gave it.
@@ -56,11 +253,15 @@ pub enum Given {
     Whole(i64),
     Text(String),
     Flag(bool),
-    /// A printed range: its least and greatest, as printed.
+    /// A printed range: its least, optional nominal/typical, and greatest, as printed.
     Range {
         min: Option<String>,
+        nom: Option<String>,
         max: Option<String>,
     },
+    /// Explicit inner and outer land-pattern extents, as printed:
+    /// `{"inner": "6.00 mm", "outer": "7.75 mm"}`.
+    Extent { inner: String, outer: String },
     /// Anything else (a list, an object of other fields).
     Other,
 }
@@ -101,11 +302,15 @@ impl<'de> Deserialize<'de> for Given {
                 Ok(Given::Other)
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Given, A::Error> {
-                let (mut min, mut max, mut other) = (None, None, false);
+                let (mut min, mut nom, mut max, mut inner, mut outer, mut other) =
+                    (None, None, None, None, None, false);
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "min" => min = Some(map.next_value::<Given>()?),
+                        "nom" | "nominal" | "typ" => nom = Some(map.next_value::<Given>()?),
                         "max" => max = Some(map.next_value::<Given>()?),
+                        "inner" => inner = Some(map.next_value::<Given>()?),
+                        "outer" => outer = Some(map.next_value::<Given>()?),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                             other = true;
@@ -118,12 +323,21 @@ impl<'de> Deserialize<'de> for Given {
                     None => Ok(None),
                     Some(_) => Err(()),
                 };
-                match (text(min), text(max)) {
-                    (Ok(min), Ok(max)) if !other && (min.is_some() || max.is_some()) => {
-                        Ok(Given::Range { min, max })
+                if !other && min.is_none() && nom.is_none() && max.is_none() {
+                    if let (Ok(Some(inner)), Ok(Some(outer))) = (text(inner), text(outer)) {
+                        return Ok(Given::Extent { inner, outer });
                     }
-                    _ => Ok(Given::Other),
+                    return Ok(Given::Other);
                 }
+                if !other
+                    && inner.is_none()
+                    && outer.is_none()
+                    && let (Ok(min), Ok(nom), Ok(max)) = (text(min), text(nom), text(max))
+                    && (min.is_some() || nom.is_some() || max.is_some())
+                {
+                    return Ok(Given::Range { min, nom, max });
+                }
+                Ok(Given::Other)
             }
         }
         deserializer.deserialize_any(Seen)
@@ -220,39 +434,132 @@ impl Serialize for Bare<'_> {
     }
 }
 
-/// The model's values in the generator's units: each length in
-/// nanometres, a range's middle (rounded to the nanometre), the rest as
-/// given. Every value that does not read, in words that say what to give.
-pub fn convert(
+/// The model's values in the generator's units, together with printed
+/// tolerance bounds and traceable derived row-span expressions.
+pub fn convert_with_trace(
     given: &BTreeMap<String, Given>,
     lengths: &[String],
-) -> Result<BTreeMap<String, Param>, String> {
+) -> Result<ConvertedParams, String> {
     let mut out = BTreeMap::new();
+    let mut bounds = BTreeMap::new();
+    let mut derived_spans = BTreeMap::new();
     let mut wrong = Vec::new();
+    let has_length = |name: &str| lengths.iter().any(|l| l == name);
     let read = |key: &str, text: &str, wrong: &mut Vec<String>| {
-        let nm = length_nm(text);
-        if nm.is_none() {
+        let parsed = length_bounds_nm(text);
+        if parsed.is_none() {
             wrong.push(format!(
                 "{key}: \"{text}\" is not a length as printed (give it with its unit, such as \"2.90 mm\")"
             ));
         }
-        nm
+        parsed
     };
     for (key, value) in given {
-        let length = lengths.iter().any(|l| l == key);
+        let length = has_length(key);
         let param = match (length, value) {
-            (true, Given::Text(text)) => read(key, text, &mut wrong).map(Param::Whole),
-            (true, Given::Range { min, max }) => {
-                let min = min.as_deref().map(|t| read(key, t, &mut wrong));
-                let max = max.as_deref().map(|t| read(key, t, &mut wrong));
-                match (min, max) {
-                    (Some(Some(a)), Some(Some(b))) => {
-                        let (a, b) = (a.min(b), a.max(b));
-                        // The middle, rounded half up to the nanometre.
-                        Some(Param::Whole(a + (b - a + 1) / 2))
+            (true, Given::Text(text)) => {
+                if let Some((nm, b)) = read(key, text, &mut wrong) {
+                    if b.min.is_some() || b.max.is_some() {
+                        bounds.insert(key.clone(), b);
                     }
-                    (Some(Some(a)), None) | (None, Some(Some(a))) => Some(Param::Whole(a)),
-                    _ => None,
+                    if let Some(max_nm) = b.max {
+                        let max_key = format!("{key}_max");
+                        if has_length(&max_key) && !given.contains_key(&max_key) {
+                            out.entry(max_key).or_insert(Param::Whole(max_nm));
+                        }
+                    }
+                    if key == "standoff"
+                        && let Some(min_nm) = b.min
+                        && has_length("min_standoff")
+                        && !given.contains_key("min_standoff")
+                    {
+                        out.entry("min_standoff".into())
+                            .or_insert(Param::Whole(min_nm));
+                    }
+                    Some(Param::Whole(nm))
+                } else {
+                    None
+                }
+            }
+            (true, Given::Range { min, nom, max }) => {
+                let min = min.as_deref().map(|t| read(key, t, &mut wrong).map(|(v, _)| v));
+                let nom = nom.as_deref().map(|t| read(key, t, &mut wrong).map(|(v, _)| v));
+                let max = max.as_deref().map(|t| read(key, t, &mut wrong).map(|(v, _)| v));
+                let any_err = matches!(min, Some(None))
+                    || matches!(nom, Some(None))
+                    || matches!(max, Some(None));
+                if any_err {
+                    None
+                } else {
+                    let mut min_v = min.flatten();
+                    let nom_v = nom.flatten();
+                    let mut max_v = max.flatten();
+                    if let (Some(a), Some(b)) = (min_v, max_v) {
+                        min_v = Some(a.min(b));
+                        max_v = Some(a.max(b));
+                    }
+                    bounds.insert(
+                        key.clone(),
+                        Bounds {
+                            min: min_v,
+                            nom: nom_v,
+                            max: max_v,
+                        },
+                    );
+                    if let Some(max_nm) = max_v {
+                        let max_key = format!("{key}_max");
+                        if has_length(&max_key) && !given.contains_key(&max_key) {
+                            out.entry(max_key).or_insert(Param::Whole(max_nm));
+                        }
+                    }
+                    if key == "standoff"
+                        && let Some(min_nm) = min_v
+                        && has_length("min_standoff")
+                        && !given.contains_key("min_standoff")
+                    {
+                        out.entry("min_standoff".into())
+                            .or_insert(Param::Whole(min_nm));
+                    }
+                    match (nom_v, min_v, max_v) {
+                        (Some(n), _, _) => Some(Param::Whole(n)),
+                        (None, Some(a), Some(b)) => {
+                            // The middle, rounded half up to the nanometre.
+                            Some(Param::Whole(a + (b - a + 1) / 2))
+                        }
+                        (None, Some(a), None) => Some(Param::Whole(a)),
+                        (None, None, Some(b)) => Some(Param::Whole(b)),
+                        (None, None, None) => None,
+                    }
+                }
+            }
+            (true, Given::Extent { inner, outer }) => {
+                match derive_row_span_from_extents(inner, outer) {
+                    Ok(derived) => {
+                        let center = derived.center_span_nm;
+                        derived_spans.insert(key.clone(), derived);
+                        if key == "land_row_span"
+                            && has_length("land_inner_span")
+                            && has_length("land_outer_span")
+                        {
+                            if let (Some(inner_nm), Some(outer_nm)) =
+                                (length_nm(inner), length_nm(outer))
+                            {
+                                if !given.contains_key("land_inner_span") {
+                                    out.insert("land_inner_span".into(), Param::Whole(inner_nm));
+                                }
+                                if !given.contains_key("land_outer_span") {
+                                    out.insert("land_outer_span".into(), Param::Whole(outer_nm));
+                                }
+                            }
+                            None
+                        } else {
+                            Some(Param::Whole(center))
+                        }
+                    }
+                    Err(why) => {
+                        wrong.push(format!("{key}: {why}"));
+                        None
+                    }
                 }
             }
             (true, Given::Whole(n)) => {
@@ -264,9 +571,9 @@ pub fn convert(
             (_, Given::Whole(n)) => Some(Param::Whole(*n)),
             (_, Given::Text(t)) => Some(Param::Text(t.clone())),
             (_, Given::Flag(b)) => Some(Param::Flag(*b)),
-            (false, Given::Range { .. }) | (_, Given::Other) => {
+            (false, Given::Range { .. } | Given::Extent { .. }) | (_, Given::Other) => {
                 wrong.push(format!(
-                    "{key}: give a length as printed (\"2.90 mm\") or a printed range ({{\"min\": \"2.75 mm\", \"max\": \"3.05 mm\"}}), a whole number, or a choice's key"
+                    "{key}: give a length as printed (\"2.90 mm\"), a printed range ({{\"min\": \"2.75 mm\", \"max\": \"3.05 mm\"}}), printed land extents ({{\"inner\": \"6.00 mm\", \"outer\": \"7.75 mm\"}}), a whole number, or a choice's key"
                 ));
                 None
             }
@@ -275,14 +582,42 @@ pub fn convert(
             out.insert(key.clone(), param);
         }
     }
+    // When explicit separate `land_inner_span` and `land_outer_span` are both
+    // supplied as printed texts, record the traceable centre-span derivation.
+    if let (Some(Given::Text(inner)), Some(Given::Text(outer))) = (
+        given.get("land_inner_span"),
+        given.get("land_outer_span"),
+    ) && !derived_spans.contains_key("land_row_span")
+    {
+        match derive_row_span_from_extents(inner, outer) {
+            Ok(derived) => {
+                derived_spans.insert("land_row_span".into(), derived);
+            }
+            Err(why) => wrong.push(format!("land_outer_span: {why}")),
+        }
+    }
     if wrong.is_empty() {
-        Ok(out)
+        Ok(ConvertedParams {
+            params: out,
+            bounds,
+            derived_spans,
+        })
     } else {
         Err(format!(
             "Some values do not read: {}. Give each as printed: no conversion, no arithmetic.",
             wrong.join("; ")
         ))
     }
+}
+
+/// The model's values in the generator's units: each length in
+/// nanometres, a range's middle (rounded to the nanometre), the rest as
+/// given. Every value that does not read, in words that say what to give.
+pub fn convert(
+    given: &BTreeMap<String, Given>,
+    lengths: &[String],
+) -> Result<BTreeMap<String, Param>, String> {
+    convert_with_trace(given, lengths).map(|c| c.params)
 }
 
 /// A generator parameter's type, as the description gives it.
@@ -458,6 +793,7 @@ mod tests {
             "body_length".to_string(),
             Given::Range {
                 min: Some("2.75 mm".into()),
+                nom: None,
                 max: Some("3.05 mm".into()),
             },
         );
@@ -496,6 +832,116 @@ mod tests {
         .unwrap_or_default();
         assert!(refused.contains("pitch:"), "{refused}");
         assert!(!refused.contains("span:"), "{refused}");
+        Ok(())
+    }
+
+    #[test]
+    fn inner_outer_extents_derive_traceable_center_span_and_offset() -> Result<(), String> {
+        // Outer 7.75 mm + inner 6.00 mm -> (7.75 + 6.00) / 2 = 6.875 mm, pad length 0.875 mm.
+        let derived = derive_row_span_from_extents("6.00 mm", "7.75 mm")?;
+        assert_eq!(derived.center_span_nm, 6_875_000);
+        assert_eq!(derived.pad_length_nm, Some(875_000));
+        assert_eq!(derived.expression, "(7.75 + 6.00) / 2 = 6.875 mm");
+
+        // Outward per-side offset relative to baseline 6.600 mm row span.
+        let offset = derive_row_offset(derived.center_span_nm, 6_600_000);
+        assert_eq!(offset.offset_nm, 137_500);
+        assert_eq!(offset.expression, "(6.875 - 6.6) / 2 = 0.1375 mm");
+
+        // Dual-row 5.40 mm row span relative to 5.165 mm baseline -> 0.1175 mm outward per row.
+        let dual_offset = derive_row_offset(5_400_000, 5_165_000);
+        assert_eq!(dual_offset.offset_nm, 117_500);
+        assert_eq!(dual_offset.expression, "(5.4 - 5.165) / 2 = 0.1175 mm");
+
+        // Decoding {"inner": "6.00 mm", "outer": "7.75 mm"} in package params JSON.
+        let raw = r#"{"land_row_span": {"inner": "6.00 mm", "outer": "7.75 mm"}}"#;
+        let given: BTreeMap<String, Given> = crate::decoded(raw, "extents")?;
+        let lengths = [
+            "land_row_span".to_string(),
+            "land_inner_span".to_string(),
+            "land_outer_span".to_string(),
+        ];
+        let converted = convert_with_trace(&given, &lengths)?;
+        assert_eq!(
+            converted.params.get("land_inner_span"),
+            Some(&Param::Whole(6_000_000))
+        );
+        assert_eq!(
+            converted.params.get("land_outer_span"),
+            Some(&Param::Whole(7_750_000))
+        );
+        assert_eq!(
+            converted.derived_spans.get("land_row_span"),
+            Some(&derived)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ranges_and_nominal_max_preserve_bounds_and_max_envelope_params() -> Result<(), String> {
+        let raw = r#"{
+            "body_length": {"min": "9.02 mm", "max": "10.16 mm"},
+            "body_width": {"min": "6.10 mm", "max": "6.60 mm"},
+            "body_height": {"nom": "1.17 mm", "max": "1.45 mm"},
+            "standoff": {"min": "0.51 mm"}
+        }"#;
+        let given: BTreeMap<String, Given> = crate::decoded(raw, "bounds")?;
+        let lengths: Vec<String> = [
+            "body_length",
+            "body_length_max",
+            "body_width",
+            "body_width_max",
+            "body_height",
+            "body_height_max",
+            "standoff",
+            "min_standoff",
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+        let converted = convert_with_trace(&given, &lengths)?;
+        // Midpoints / nominals for the 3D body.
+        assert_eq!(
+            converted.params.get("body_length"),
+            Some(&Param::Whole(9_590_000))
+        );
+        assert_eq!(
+            converted.params.get("body_height"),
+            Some(&Param::Whole(1_170_000))
+        );
+        // Maxima & min standoff auto-propagated for courtyard / clearance / tolerance checks.
+        assert_eq!(
+            converted.params.get("body_length_max"),
+            Some(&Param::Whole(10_160_000))
+        );
+        assert_eq!(
+            converted.params.get("body_width_max"),
+            Some(&Param::Whole(6_600_000))
+        );
+        assert_eq!(
+            converted.params.get("body_height_max"),
+            Some(&Param::Whole(1_450_000))
+        );
+        assert_eq!(
+            converted.params.get("min_standoff"),
+            Some(&Param::Whole(510_000))
+        );
+        assert_eq!(
+            converted.bounds.get("body_height"),
+            Some(&Bounds {
+                min: None,
+                nom: Some(1_170_000),
+                max: Some(1_450_000),
+            })
+        );
+        assert_eq!(
+            converted.bounds.get("standoff"),
+            Some(&Bounds {
+                min: Some(510_000),
+                nom: None,
+                max: None,
+            })
+        );
         Ok(())
     }
 }

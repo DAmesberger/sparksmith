@@ -777,7 +777,8 @@ pub(crate) fn generate(
             format!(" Generator notes: {}", notes.join(" "))
         }
     ));
-    let part_description = bounded(preset.map(|p| p.description.clone()).unwrap_or_default());
+    let part_description =
+        effective_part_description(preset, &wire.params, &made.generation, &description);
     // The same part imported from a library before it was made here: when
     // this generation, laid onto a project component's revisions under the
     // same name, is exactly those revisions, it is that part, and is
@@ -1276,4 +1277,149 @@ pub(super) fn bounded(text: String) -> String {
         end -= 1;
     }
     text[..end].to_string()
+}
+
+/// Description for a generated part: keeps the preset's description when no
+/// geometric preset parameter was overridden, and otherwise derives the
+/// description from the generator's effective evaluated output so stale
+/// preset dimensions never leak after overrides.
+fn effective_part_description(
+    preset: Option<&v1::Preset>,
+    wire_params: &v1::Params,
+    generation: &v1::Generation,
+    description: &v1::Description,
+) -> String {
+    let preset_overridden = preset.is_some_and(|p| {
+        p.params.iter().any(|(param_key, preset_value)| {
+            !matches!(
+                param_key.as_str(),
+                "marking" | "marking_height" | "marking_codes"
+            ) && wire_params
+                .get(param_key)
+                .is_some_and(|effective| effective != preset_value)
+        })
+    });
+    bounded(if preset_overridden {
+        generation
+            .component
+            .as_ref()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| {
+                let [lx, ly, lz] = generation.package.geometry.envelope_nm;
+                let fmt_mm = |nm: i64| {
+                    let sign = if nm < 0 { "-" } else { "" };
+                    let abs = nm.unsigned_abs();
+                    let whole = abs / 1_000_000;
+                    let frac = abs % 1_000_000;
+                    if frac == 0 {
+                        format!("{sign}{whole}")
+                    } else {
+                        let digits = format!("{frac:06}");
+                        format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
+                    }
+                };
+                format!(
+                    "{}, {} terminals, envelope {} × {} × {} mm",
+                    description.title,
+                    generation.package.terminals.len(),
+                    fmt_mm(lx),
+                    fmt_mm(ly),
+                    fmt_mm(lz)
+                )
+            })
+    } else {
+        preset.map(|p| p.description.clone()).unwrap_or_default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_generation(component_name: &str, envelope_nm: [i64; 3]) -> v1::Generation {
+        v1::Generation {
+            component: Some(v1::Component {
+                ties: Default::default(),
+                assembly: Default::default(),
+                terminals: Vec::new(),
+                prefix: "U".into(),
+                name: component_name.into(),
+                fields: Vec::new(),
+            }),
+            symbol: None,
+            package: v1::Package {
+                ports: Vec::new(),
+                terminals: vec!["1".into(), "2".into()],
+                geometry: v1::PackageGeometry {
+                    envelope_nm,
+                    seating_nm: 0,
+                    leads: Vec::new(),
+                    pin1: "1".into(),
+                },
+            },
+            footprint: v1::Footprint {
+                bridges: Vec::new(),
+                pads: Vec::new(),
+                courtyard: Vec::new(),
+                silk: Vec::new(),
+                assembly: Vec::new(),
+                keepouts: Vec::new(),
+            },
+            binding: Vec::new(),
+            model: None,
+            fields: Vec::new(),
+            notes: Vec::new(),
+            marking: None,
+            orderable: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn overridden_preset_uses_effective_generator_description() {
+        let mut preset_params = v1::Params::new();
+        preset_params.insert("body_length".into(), v1::ParamValue::Int(22_860_000));
+        preset_params.insert("body_width".into(), v1::ParamValue::Int(6_350_000));
+        let preset = v1::Preset {
+            key: "tht-dip-18-300-mil".into(),
+            name: "DIP-18 300 mil".into(),
+            aliases: Vec::new(),
+            description: "Plastic dual in-line, 18 pins at 2.54 mm, rows 7.62 mm apart, body 22.86 × 6.35 mm.".into(),
+            params: preset_params.clone(),
+            citation: None,
+            basis: v1::Basis::Estimated,
+            note: None,
+        };
+        let desc = v1::Description {
+            abi: v1::ABI,
+            id: "tht".into(),
+            version: 7,
+            title: "Through-hole packages".into(),
+            licence: "MIT".into(),
+            deterministic: true,
+            capabilities: Vec::new(),
+            needs: Vec::new(),
+        };
+
+        // Unchanged preset retains preset description.
+        let unoverridden = sample_generation(
+            "DIP-18, rows 7.62 mm apart, body 22.86 × 6.35 mm",
+            [22_860_000, 7_870_000, 3_810_000],
+        );
+        assert_eq!(
+            effective_part_description(Some(&preset), &preset_params, &unoverridden, &desc),
+            preset.description
+        );
+
+        // Overridden body dimensions replace stale preset dimensions with effective description.
+        let mut wire = preset_params;
+        wire.insert("body_length".into(), v1::ParamValue::Int(23_240_000));
+        wire.insert("body_width".into(), v1::ParamValue::Int(7_100_000));
+        let overridden = sample_generation(
+            "DIP-18, rows 7.62 mm apart, body 23.24 × 7.1 mm",
+            [23_240_000, 7_870_000, 3_810_000],
+        );
+        let got = effective_part_description(Some(&preset), &wire, &overridden, &desc);
+        assert!(got.contains("23.24") && got.contains("7.1"), "{got}");
+        assert!(!got.contains("22.86") && !got.contains("6.35"), "{got}");
+    }
 }

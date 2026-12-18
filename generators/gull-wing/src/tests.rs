@@ -466,3 +466,66 @@ fn a_quad_body_set_by_hand_keeps_its_span_in_step() {
     assert_eq!(suggested.get("body_width"), None);
     assert_eq!(suggested.get("span"), Some(&ParamValue::Int(12_000_000)));
 }
+
+/// Regression fixture (SOIC-8 3.9 mm with explicit 5.40 mm row span and
+/// 0.60 × 1.55 mm pads): every pad lands at exact ±2.700 mm without manual
+/// land_offset arithmetic, and inner/outer extents derive the same result.
+#[test]
+fn explicit_row_span_and_extents_place_soic_pads_with_zero_drift() -> Result<(), Vec<Problem>> {
+    let mut from_row_span = preset("gull-wing-soic-8-3.9");
+    from_row_span.push(kv("land_row_span", 5_400_000));
+    from_row_span.push(kv("land_width", 600_000));
+    from_row_span.push(kv("land_length", 1_550_000));
+    let g = GullWing::generate(&request(Scope::Component, &from_row_span))?;
+    assert_eq!(g.footprint.pads.len(), 8);
+    for (idx, pad) in g.footprint.pads.iter().enumerate() {
+        let expected_y = if idx < 4 { -2_700_000 } else { 2_700_000 };
+        assert_eq!(
+            pad.at[1], expected_y,
+            "pad {} landed at y={}, expected {expected_y}",
+            pad.key, pad.at[1]
+        );
+        assert_eq!(
+            pad.shape,
+            PadShape::Rect {
+                size: [600_000, 1_550_000]
+            }
+        );
+    }
+
+    // Equivalent inner (3.85 mm) + outer (6.95 mm) extents derive both
+    // row span (5.40 mm) and pad length (1.55 mm) automatically.
+    let mut from_extents = preset("gull-wing-soic-8-3.9");
+    from_extents.push(kv("land_inner_span", 3_850_000));
+    from_extents.push(kv("land_outer_span", 6_950_000));
+    from_extents.push(kv("land_width", 600_000));
+    let g_ext = GullWing::generate(&request(Scope::Component, &from_extents))?;
+    assert_eq!(g_ext.footprint.pads, g.footprint.pads);
+    assert!(
+        g_ext
+            .notes
+            .iter()
+            .any(|n| n.contains("(6.95 + 3.85) / 2 = 5.4 mm")),
+        "notes should record traceable derivation: {:?}",
+        g_ext.notes
+    );
+    Ok(())
+}
+
+#[test]
+fn gull_wing_max_body_and_height_envelopes_size_courtyard_and_clearance() -> Result<(), Vec<Problem>>
+{
+    let mut params = preset("gull-wing-soic-8-3.9");
+    params.push(kv("body_length_max", 5_400_000));
+    params.push(kv("body_width_max", 4_100_000));
+    params.push(kv("body_height", 1_170_000));
+    params.push(kv("body_height_max", 1_450_000));
+    let g = GullWing::generate(&request(Scope::Package, &params))?;
+    let min_x = g.footprint.courtyard.iter().map(|p| p[0]).min().unwrap_or(0);
+    let max_x = g.footprint.courtyard.iter().map(|p| p[0]).max().unwrap_or(0);
+    // Courtyard strictly exceeds max body length 5.40 mm + 2 * 0.25 mm = 5.90 mm.
+    assert!(max_x - min_x >= 5_900_000, "courtyard x {}", max_x - min_x);
+    // Envelope preserves standoff (0.175) + max body height (1.45) = 1.625 mm.
+    assert_eq!(g.package.geometry.envelope_nm[2], 175_000 + 1_450_000);
+    Ok(())
+}

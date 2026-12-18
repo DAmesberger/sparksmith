@@ -41,7 +41,9 @@ const PRESETS: &str = include_str!("../presets.json");
 /// text at the height its preset gives (`marking_height`).
 /// 5: the SDK's pin table (`pin_table`) and part numbers
 /// (`part_numbers`).
-const VERSION: u32 = 6;
+/// 7: explicit land row / inner / outer span parameters and maximum body
+/// dimensions for courtyard sizing.
+const VERSION: u32 = 7;
 
 /// Most leads on one side: the part files' lead looks are named up to
 /// this count, and four sides of it are the core's 512 leads of a form.
@@ -201,6 +203,40 @@ fn description_with(presets: Vec<Preset>) -> Description {
         ..Param::BLANK
     }
     .advanced();
+    let mut land_row_span =
+        length("land_row_span", "Land row centre span", 0, 0, "lands").advanced();
+    land_row_span.help = Some(
+        "Explicit centre-to-centre span between opposite land rows across y (and x on a square four-sided package); 0 uses the foot centre plus land_offset."
+            .into(),
+    );
+    let mut land_inner_span =
+        length("land_inner_span", "Land inner span", 0, 0, "lands").advanced();
+    land_inner_span.help = Some(
+        "Explicit inner-to-inner land extent between opposite rows; 0 when not given.".into(),
+    );
+    let mut land_outer_span =
+        length("land_outer_span", "Land outer span", 0, 0, "lands").advanced();
+    land_outer_span.help = Some(
+        "Explicit outer-to-outer land extent between opposite rows; 0 when not given.".into(),
+    );
+    let mut body_length_max =
+        length("body_length_max", "Maximum body length (x)", 0, 0, "body").advanced();
+    body_length_max.help = Some(
+        "Maximum body length (x) from the drawing's tolerance; 0 uses body_length. The courtyard encloses this."
+            .into(),
+    );
+    let mut body_width_max =
+        length("body_width_max", "Maximum body width (y)", 0, 0, "body").advanced();
+    body_width_max.help = Some(
+        "Maximum body width (y) from the drawing's tolerance; 0 uses body_width. The courtyard encloses this."
+            .into(),
+    );
+    let mut body_height_max =
+        length("body_height_max", "Maximum body height (z)", 0, 0, "body").advanced();
+    body_height_max.help = Some(
+        "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks."
+            .into(),
+    );
     let mut short = count("leads_short", "Leads per short side", 0, 0)
         .visible_when_is("sides", &["four"])
         .derived_from(&["sides"]);
@@ -241,6 +277,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
             "body",
         )
         .derived_from(&["sides", "leads_short", "pitch", "lead_width"]),
+        body_length_max,
+        body_width_max,
+        body_height_max,
         length(
             "body_height",
             "Body height",
@@ -291,6 +330,9 @@ fn description_with(presets: Vec<Preset>) -> Description {
         land_width,
         land_length,
         land_offset,
+        land_row_span,
+        land_inner_span,
+        land_outer_span,
         Param {
             key: "pin1_bevel".into(),
             label: "Bevelled pin-1 edge".into(),
@@ -362,6 +404,10 @@ struct Dims {
     pitch: i64,
     body_length: i64,
     body_width: i64,
+    /// Maximum body dimensions from tolerance (0: use nominal body).
+    body_length_max: i64,
+    body_width_max: i64,
+    body_height_max: i64,
     body_height: i64,
     standoff: i64,
     span: i64,
@@ -370,11 +416,14 @@ struct Dims {
     lead_thickness: i64,
     foot_length: i64,
     land_extra: i64,
-    /// The recommended land pattern's land size and outward offset (0:
-    /// estimated from the leads).
+    /// The recommended land pattern's land size, outward offset, and
+    /// explicit row / inner / outer spans (0: estimated / unused).
     land_width: i64,
     land_length: i64,
     land_offset: i64,
+    land_row_span: i64,
+    land_inner_span: i64,
+    land_outer_span: i64,
     /// The pin-1 row's top edge bevelled (two sides).
     bevel: bool,
 }
@@ -400,6 +449,46 @@ impl Dims {
             self.body_length
         };
         Box2::centred([0, 0], [length, self.span.max(self.body_width)])
+    }
+
+    /// The maximum outline used to size the courtyard: encloses the nominal
+    /// outline as well as `body_length_max` and `body_width_max` when given.
+    fn courtyard_outline(&self) -> Box2 {
+        let length = if self.four {
+            self.span_x.max(self.body_length).max(self.body_length_max)
+        } else {
+            self.body_length.max(self.body_length_max)
+        };
+        let width = self.span.max(self.body_width).max(self.body_width_max);
+        Box2::centred([0, 0], [length, width])
+    }
+
+    /// Land length: explicit `land_length`, else `(outer - inner) / 2` when
+    /// both extents are given, else the foot-based estimate.
+    fn resolved_land_length(&self) -> i64 {
+        if self.land_length > 0 {
+            self.land_length
+        } else if self.land_inner_span > 0 && self.land_outer_span > 0 {
+            div_round(self.land_outer_span - self.land_inner_span, 2).unwrap_or(0)
+        } else {
+            self.foot_length + LAND_LENGTH_EXTRA_NM
+        }
+    }
+
+    /// Target centre-to-centre row span across y when explicitly given or
+    /// derived from inner / outer land extents.
+    fn explicit_row_span(&self) -> Option<i64> {
+        if self.land_inner_span > 0 && self.land_outer_span > 0 {
+            div_round(self.land_inner_span + self.land_outer_span, 2)
+        } else if self.land_row_span > 0 {
+            Some(self.land_row_span)
+        } else if self.land_outer_span > 0 {
+            Some(self.land_outer_span - self.resolved_land_length())
+        } else if self.land_inner_span > 0 {
+            Some(self.land_inner_span + self.resolved_land_length())
+        } else {
+            None
+        }
     }
 
     /// Where each lead's foot touches the seating plane, in lead order,
@@ -431,6 +520,9 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         pitch: args.int("pitch").map_err(one)?,
         body_length: args.int("body_length").map_err(one)?,
         body_width: args.int("body_width").map_err(one)?,
+        body_length_max: args.int("body_length_max").map_err(one)?,
+        body_width_max: args.int("body_width_max").map_err(one)?,
+        body_height_max: args.int("body_height_max").map_err(one)?,
         body_height: args.int("body_height").map_err(one)?,
         standoff: args.int("standoff").map_err(one)?,
         span: args.int("span").map_err(one)?,
@@ -442,6 +534,9 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         land_width: args.int("land_width").map_err(one)?,
         land_length: args.int("land_length").map_err(one)?,
         land_offset: args.int("land_offset").map_err(one)?,
+        land_row_span: args.int("land_row_span").map_err(one)?,
+        land_inner_span: args.int("land_inner_span").map_err(one)?,
+        land_outer_span: args.int("land_outer_span").map_err(one)?,
         bevel: args.flag("pin1_bevel").map_err(one)?,
     };
     let mut problems = Vec::new();
@@ -528,6 +623,103 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
             "A two-sided package has no short-side leads or span (0).".into(),
         );
     }
+    rule(
+        d.body_length_max == 0 || d.body_length_max >= d.body_length,
+        "body_length_max",
+        format!(
+            "Maximum body length {} mm is shorter than body length {} mm.",
+            mm(d.body_length_max),
+            mm(d.body_length)
+        ),
+    );
+    rule(
+        d.body_width_max == 0 || d.body_width_max >= d.body_width,
+        "body_width_max",
+        format!(
+            "Maximum body width {} mm is shorter than body width {} mm.",
+            mm(d.body_width_max),
+            mm(d.body_width)
+        ),
+    );
+    rule(
+        d.body_height_max == 0 || d.body_height_max >= d.body_height,
+        "body_height_max",
+        format!(
+            "Maximum body height {} mm is shorter than body height {} mm.",
+            mm(d.body_height_max),
+            mm(d.body_height)
+        ),
+    );
+    let has_explicit_span = d.land_row_span > 0 || d.land_inner_span > 0 || d.land_outer_span > 0;
+    rule(
+        !(has_explicit_span && d.land_offset != 0),
+        "land_offset",
+        "Give either land_offset or explicit land row/inner/outer span, not both.".into(),
+    );
+    if d.land_inner_span > 0 && d.land_outer_span > 0 {
+        rule(
+            d.land_outer_span > d.land_inner_span,
+            "land_outer_span",
+            format!(
+                "Land outer span {} mm must exceed land inner span {} mm.",
+                mm(d.land_outer_span),
+                mm(d.land_inner_span)
+            ),
+        );
+        let center = div_round(d.land_inner_span + d.land_outer_span, 2).unwrap_or(0);
+        if d.land_row_span > 0 {
+            rule(
+                (d.land_row_span - center).abs() <= UM,
+                "land_row_span",
+                format!(
+                    "Land row span {} mm disagrees with ({} + {}) / 2 = {} mm.",
+                    mm(d.land_row_span),
+                    mm(d.land_outer_span),
+                    mm(d.land_inner_span),
+                    mm(center)
+                ),
+            );
+        }
+    } else if d.land_outer_span > 0 {
+        let len = d.resolved_land_length();
+        rule(
+            d.land_outer_span > len,
+            "land_outer_span",
+            format!(
+                "Land outer span {} mm must exceed land length {} mm.",
+                mm(d.land_outer_span),
+                mm(len)
+            ),
+        );
+        if d.land_row_span > 0 {
+            let derived = d.land_outer_span - len;
+            rule(
+                (d.land_row_span - derived).abs() <= UM,
+                "land_row_span",
+                format!(
+                    "Land row span {} mm disagrees with outer span {} mm minus land length {} mm ({} mm).",
+                    mm(d.land_row_span),
+                    mm(d.land_outer_span),
+                    mm(len),
+                    mm(derived)
+                ),
+            );
+        }
+    } else if d.land_inner_span > 0 && d.land_row_span > 0 {
+        let len = d.resolved_land_length();
+        let derived = d.land_inner_span + len;
+        rule(
+            (d.land_row_span - derived).abs() <= UM,
+            "land_row_span",
+            format!(
+                "Land row span {} mm disagrees with inner span {} mm plus land length {} mm ({} mm).",
+                mm(d.land_row_span),
+                mm(d.land_inner_span),
+                mm(len),
+                mm(derived)
+            ),
+        );
+    }
     if problems.is_empty() {
         Ok(d)
     } else {
@@ -549,24 +741,34 @@ fn mm(nm: i64) -> String {
 }
 
 fn pads(d: &Dims) -> Vec<Pad> {
+    let explicit_span = d.explicit_row_span();
     let land = [
         if d.land_width > 0 {
             d.land_width
         } else {
             d.lead_width + d.land_extra
         },
-        if d.land_length > 0 {
-            d.land_length
-        } else {
-            d.foot_length + LAND_LENGTH_EXTRA_NM
-        },
+        d.resolved_land_length(),
     ];
+    let default_reach_y = div_round(d.span - d.foot_length, 2).unwrap_or(0);
     d.feet()
         .into_iter()
         .enumerate()
         .map(|(k, (foot, short_side))| {
             // Outward from the body, along the row's normal.
-            let at = if short_side {
+            let at = if let Some(row_span) = explicit_span {
+                let half = div_round(row_span, 2).unwrap_or(0);
+                if short_side {
+                    if d.span_x == d.span {
+                        [foot[0].signum() * half, foot[1]]
+                    } else {
+                        let offset = half - default_reach_y;
+                        [foot[0] + foot[0].signum() * offset, foot[1]]
+                    }
+                } else {
+                    [foot[0], foot[1].signum() * half]
+                }
+            } else if short_side {
                 [foot[0] + foot[0].signum() * d.land_offset, foot[1]]
             } else {
                 [foot[0], foot[1] + foot[1].signum() * d.land_offset]
@@ -692,8 +894,35 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     let mask_expansion = args.int(v1::BOARD_MASK_EXPANSION).map_err(|p| vec![p])?;
     let d = dims(&args)?;
     let pads = pads(&d);
+    if let Some(target_span) = d.explicit_row_span() {
+        for (pad, (_, short_side)) in pads.iter().zip(d.feet()) {
+            let actual_span = if short_side {
+                if d.span_x == d.span {
+                    Some(2 * pad.at[0].abs())
+                } else {
+                    None
+                }
+            } else {
+                Some(2 * pad.at[1].abs())
+            };
+            if let Some(actual_span) = actual_span
+                && (actual_span - target_span).abs() > 1
+            {
+                return Err(vec![problem(
+                    "land.row_span_mismatch",
+                    "land_row_span",
+                    format!(
+                        "Pad {} landed at row span {} mm, expected {} mm.",
+                        pad.key,
+                        mm(actual_span),
+                        mm(target_span)
+                    ),
+                )]);
+            }
+        }
+    }
     let outline = d.outline();
-    let courtyard = land::courtyard(&pads, Some(outline)).unwrap_or_default();
+    let courtyard = land::courtyard(&pads, Some(d.courtyard_outline())).unwrap_or_default();
     let top = courtyard
         .iter()
         .map(|p| p[1])
@@ -728,7 +957,11 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
-            envelope_nm: [size[0], size[1], d.standoff + d.body_height],
+            envelope_nm: [
+                size[0],
+                size[1],
+                d.standoff + d.body_height.max(d.body_height_max),
+            ],
             seating_nm: 0,
             leads: pads
                 .iter()
@@ -786,14 +1019,27 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         model: Some(model(&d)),
         fields: Vec::new(),
         notes: vec![
-            if d.land_width > 0 || d.land_length > 0 || d.land_offset != 0 {
+            if d.land_inner_span > 0 && d.land_outer_span > 0 {
+                let span = d.explicit_row_span().unwrap_or(0);
+                format!(
+                    "Lands use the derived row span ({} + {}) / 2 = {} mm; confirm them against \
+                     the package's recommended land pattern.",
+                    mm(d.land_outer_span),
+                    mm(d.land_inner_span),
+                    mm(span)
+                )
+            } else if d.land_width > 0
+                || d.land_length > 0
+                || d.land_offset != 0
+                || d.explicit_row_span().is_some()
+            {
                 "Lands are the given land size and offset; confirm them against the package's \
              recommended land pattern."
                     .into()
             } else {
                 "Lands are estimated from the leads (the foot + 0.6 mm long, the lead plus the land \
              rule's extra wide); confirm them against the package's recommended land pattern."
-                .into()
+                    .into()
             },
         ],
     })
