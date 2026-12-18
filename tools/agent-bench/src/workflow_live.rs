@@ -572,6 +572,7 @@ pub fn run_workflow_live(args: &[String]) -> Result<()> {
             inputs,
             grant,
             config: &run_cfg,
+            start_step: None,
         },
         backend.as_mut(),
         &mut desk,
