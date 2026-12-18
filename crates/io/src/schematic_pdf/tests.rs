@@ -714,3 +714,161 @@ fn schematic_pdf_renders_rich_text_plain_spans_scripts_and_exact_overline_bars()
 
     Ok(())
 }
+
+#[test]
+fn color_and_monochrome_schematic_pdf_emit_expected_palettes() -> TestResult {
+    use sparksmith_core::model::{BusKind, FreeEnd};
+    use sparksmith_core::schematic::WireTarget;
+
+    let (mut engine, child) = two_sheets()?;
+    let top = engine.project().sheets.first();
+
+    // Add a local net label, a bus + bus entry, a signal wire, and a no-connect
+    // so every semantic element in the colour palette is exercised.
+    apply(
+        &mut engine,
+        C::PlaceLabel {
+            sheet: Some(top),
+            name: "USB_CC1".into(),
+            kind: LabelKind::Local,
+            position: pt([60.0, -90.0]),
+            rotation: Default::default(),
+            attach: None,
+        },
+    )?;
+    let free = |p: Point| FreeEnd::new(p).map(WireTarget::Free).ok_or("free");
+    apply(
+        &mut engine,
+        C::DrawWire {
+            sheet: Some(top),
+            from: free([25.0, -110.0])?,
+            corners: vec![],
+            to: free([75.0, -110.0])?,
+        },
+    )?;
+    apply(
+        &mut engine,
+        C::AddBus {
+            sheet: Some(top),
+            points: vec![pt([25.0, -130.0]), pt([95.0, -130.0])],
+            label: Some("DATA[0..3]".into()),
+            kind: BusKind::Vector {
+                base: "DATA".into(),
+                start: 0,
+                end: 3,
+            },
+        },
+    )?;
+    let bus = engine
+        .project()
+        .buses
+        .last()
+        .map(|b| b.id)
+        .ok_or("no bus")?;
+    apply(
+        &mut engine,
+        C::AddBusEntry {
+            bus,
+            at: pt([40.0, -127.46]),
+            delta: pt([2.54, -2.54]),
+            member: "DATA[0]".into(),
+        },
+    )?;
+    let _ = child;
+
+    let default_pdf = schematic_pdf(engine.project(), &[])?;
+    let explicit_color =
+        schematic_pdf_with_style(engine.project(), &[], SchematicPdfStyle::Color)?;
+    let mono_pdf = schematic_pdf_with_style(engine.project(), &[], SchematicPdfStyle::Monochrome)?;
+
+    assert_eq!(
+        default_pdf, explicit_color,
+        "schematic_pdf must default to SchematicPdfStyle::Color"
+    );
+
+    let color_stream = String::from_utf8_lossy(&default_pdf);
+    let mono_stream = String::from_utf8_lossy(&mono_pdf);
+
+    // Colour PDF must emit distinct RGB operators for each schematic semantic layer:
+    // - forest green wires (`0 0.48 0.2 RG`)
+    assert!(
+        color_stream.contains("0 0.48 0.2 RG"),
+        "expected forest-green signal wire strokes in colour PDF"
+    );
+    // - crimson power ports (`0.72 0.1 0.14 RG` / `rg`)
+    assert!(
+        color_stream.contains("0.72 0.1 0.14 RG") && color_stream.contains("0.72 0.1 0.14 rg"),
+        "expected crimson power-port strokes and labels in colour PDF"
+    );
+    // - deep maroon symbol outlines (`0.52 0.08 0.08 RG`)
+    assert!(
+        color_stream.contains("0.52 0.08 0.08 RG"),
+        "expected maroon symbol outlines in colour PDF"
+    );
+    // - steel-blue label outline + pale-blue fill
+    assert!(
+        color_stream.contains("0.12 0.34 0.68 RG") && color_stream.contains("0.93 0.96 1 rg"),
+        "expected steel-blue/pale-blue net-label pill styling in colour PDF"
+    );
+    // - cobalt-blue buses
+    assert!(
+        color_stream.contains("0.08 0.3 0.72 RG"),
+        "expected cobalt-blue bus strokes in colour PDF"
+    );
+    // - indigo/teal sheet symbols
+    assert!(
+        color_stream.contains("0.12 0.42 0.52 RG"),
+        "expected indigo/teal sheet symbol strokes in colour PDF"
+    );
+    // - distinct bold navy refdes (`/F2` + `0.12 0.18 0.46 rg`) vs dark teal value (`0.08 0.36 0.36 rg`)
+    assert!(
+        color_stream.contains("0.12 0.18 0.46 rg") && color_stream.contains("/F2 "),
+        "expected bold dark-navy refdes text in colour PDF"
+    );
+    assert!(
+        color_stream.contains("0.08 0.36 0.36 rg"),
+        "expected dark-teal value text in colour PDF"
+    );
+
+    // Also verify filled IC symbol bodies (ivory fill) & amber-red no-connect crosses
+    // on the full ESP32-S31 example schematic, and strict grayscale in Monochrome mode.
+    let esp_path = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith"
+    ));
+    let esp_project = crate::read_project(esp_path)?.project;
+    let esp_color = schematic_pdf(&esp_project, &[])?;
+    let esp_color_stream = String::from_utf8_lossy(&esp_color);
+    assert!(
+        esp_color_stream.contains("0.996 0.988 0.945 rg"),
+        "expected subtle ivory symbol body fill in colour PDF"
+    );
+    assert!(
+        esp_color_stream.contains("0.78 0.2 0.1 RG"),
+        "expected warm amber-red no-connect crosses in colour PDF"
+    );
+    let esp_mono = schematic_pdf_with_style(&esp_project, &[], SchematicPdfStyle::Monochrome)?;
+    let esp_mono_stream = String::from_utf8_lossy(&esp_mono);
+    assert!(
+        !esp_mono_stream.contains(" RG\n") && !esp_mono_stream.contains(" rg\n"),
+        "monochrome ESP32 PDF must emit zero RGB operators"
+    );
+
+    // Monochrome PDF must emit strictly grayscale/black ink (ZERO RGB operators!).
+    assert!(
+        !mono_stream.contains(" RG\n") && !mono_stream.contains(" rg\n"),
+        "monochrome PDF must emit strictly grayscale/black operators with zero RGB strokes/fills"
+    );
+    assert!(
+        mono_stream.contains("0 G\n") && mono_stream.contains("0 g\n"),
+        "monochrome PDF must emit black ink operators"
+    );
+    assert!(
+        mono_stream.contains("(USB_CC1) Tj")
+            && mono_stream.contains("(VBUS) Tj")
+            && mono_stream.contains("(GND) Tj"),
+        "monochrome PDF must still render all schematic text"
+    );
+
+    Ok(())
+}

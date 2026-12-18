@@ -423,13 +423,16 @@ struct LabelCandidate {
 /// port ALWAYS uses `Rotation::R0` (positive rails UP, grounds DOWN) — never
 /// `R180` upside-down or sideways `R90`/`R270`. Horizontal or opposite-facing
 /// power pins take crisp orthogonal `2.54 mm` stubs before turning UP/DOWN.
+#[allow(clippy::too_many_arguments)]
 fn build_label_candidates(
     l: &Label,
     end: Point,
     d: Point,
     start_offset: f64,
     crowded: bool,
-    prefer_ujog: bool,
+    prefer_tuck_supply: bool,
+    tuck_min_h: f64,
+    prefer_tall_gnd_split: bool,
     m: TextMetric,
 ) -> Vec<LabelCandidate> {
     let mut cands = Vec::new();
@@ -495,92 +498,124 @@ fn build_label_candidates(
                 }
             } else if d[0].abs() > 0.5 {
                 // Horizontal pin (LEFT or RIGHT):
-                // When another pin of opposite polarity or a non-power label sits
-                // immediately in our `up` direction (e.g. VBUS/+3V3 or a local
-                // label directly below a Ground pin), bias straight-down/up stubs
-                // higher so the solver tries crisp U-jogs away from the neighbor
-                // first and avoids 3-label deadlock traps.
-                let straight_bias: i64 = if prefer_ujog { 120 } else { 0 };
-                let ujog_base: i64 = if prefer_ujog { 10 } else { 90 };
+                // - Ground ports NEVER hook upward over their own ground bars:
+                //   they extend cleanly outward along `d` (staggering outward
+                //   in clean steps when adjacent pins sit nearby) and drop
+                //   strictly downward with upright `R0`.
+                // - Supply ports (`Bar`/`Arrow`) extend cleanly outward along
+                //   `d` and rise upward with upright `R0`; only when strictly
+                //   blocked above by an adjacent GND horizontal stub do they
+                //   fall back to a compact downward tuck-under so GND never
+                //   hooks upward and stubs never intersect or overlap.
+                let is_ground = matches!(style, PowerStyle::Ground);
+                let straight_bias: i64 = if (!is_ground && prefer_tuck_supply)
+                    || (is_ground && prefer_tall_gnd_split)
+                {
+                    120
+                } else {
+                    0
+                };
 
                 // 1. Direct upright R0 at pin end when clear.
                 if start_offset <= 0.0 {
-                    for (ni, &upright) in names.iter().enumerate() {
-                        let dr = label_at(l, end, Rotation::R0, 0.0, upright);
-                        push_power(&mut cands, dr, 0, straight_bias + (ni as i64) * 5);
-                    }
+                    let dr = label_at(l, end, Rotation::R0, 0.0, false);
+                    push_power(&mut cands, dr, 0, straight_bias);
                 }
-                // 2. Crisp orthogonal horizontal stub along `d` (1.5-grid pitch
-                //    matches the 3.0 mm GND bar width so long vertical rows of
-                //    horizontal GND pins form compact non-overlapping staircases)
-                //    then turn UP/DOWN with R0!
-                let h_stubs: &[f64] = &[
-                    0.5, 0.8, 1.0, 1.4, 2.0, 2.8, 3.5, 4.2, 5.6, 7.0, 8.4, 9.8, 11.2, 12.6, 14.0,
-                    15.4, 16.8, 18.2, 19.6, 21.0, 22.4, 23.8, 25.2,
-                ];
+                // 2. Crisp orthogonal horizontal stub along `d` (staggered
+                //    outward at clean 1.4-module pitches so adjacent power/GND
+                //    pins and vertical stacks form neat non-overlapping staircases),
+                //    then turn UP (supply) or DOWN (ground) with R0!
+                //    Total candidates stay <= 48 so 2-opt in `label_solve`
+                //    evaluates every slot including fallbacks.
+                let h_stubs: &[f64] = if is_ground {
+                    &[
+                        1.0, 2.0, 0.5, 1.4, 2.8, 4.2, 5.6, 7.0, 8.4, 9.8, 11.2, 12.6, 14.0, 15.4,
+                        16.8, 18.2, 19.6, 21.0, 22.4, 23.8, 25.2,
+                    ]
+                } else {
+                    &[
+                        1.0, 2.0, 0.5, 1.4, 2.8, 4.2, 5.6, 7.0, 8.4, 9.8, 11.2, 12.6, 14.0, 15.4,
+                        16.8, 18.2,
+                    ]
+                };
                 for (hi, &h_mult) in h_stubs.iter().enumerate() {
                     let h_len = start_offset + h_mult * step_mm;
                     let bend = [end[0] + d[0] * h_len, end[1]];
-                    for (ni, &upright) in names.iter().enumerate() {
+                    let mut dr = Drawing::default();
+                    dr.line(end, bend, WIRE_MM);
+                    dr.extend(label_at(l, bend, Rotation::R0, 0.0, false));
+                    let cost = straight_bias + 15 + (hi as i64) * 5;
+                    push_power(&mut cands, dr, 1, cost);
+                }
+                // 3. Compact horizontal stub + vertical leader extension in the
+                //    port's natural `up` direction (`v_step = 1..=2`: strictly
+                //    downward for Ground, strictly upward for Supply).
+                for v_step in 1..=2usize {
+                    let v_leader = v_step as f64 * step_mm;
+                    for (hi, &h_mult) in [0.5_f64, 1.0, 2.0].iter().enumerate() {
+                        let h_len = start_offset + h_mult * step_mm;
+                        let bend = [end[0] + d[0] * h_len, end[1]];
                         let mut dr = Drawing::default();
                         dr.line(end, bend, WIRE_MM);
-                        dr.extend(label_at(l, bend, Rotation::R0, 0.0, upright));
-                        let cost = straight_bias + 15 + (hi as i64) * 5 + (ni as i64) * 2;
-                        push_power(&mut cands, dr, 1, cost);
+                        dr.extend(label_at(l, bend, Rotation::R0, v_leader, false));
+                        let cost = straight_bias + 135 + (v_step as i64) * 14 + (hi as i64) * 6;
+                        push_power(&mut cands, dr, 2, cost);
                     }
                 }
-                // 3. Opposite-vertical U-jog (still strictly upright R0!): when a
-                //    Ground pin sits immediately ABOVE a Supply pin on the same
-                //    horizontal edge, or in the upper half of a tall stacked GND
-                //    row, step outward at 1.7-grid pitch (4.25 mm > 3.675 mm
-                //    bar + wire + clearance), jog away in `-up`, and step out
-                //    1.95 mm so the symbol clears its own vertical leg cleanly.
-                let ujog_hs: &[f64] = &[
-                    0.5, 1.0, 2.1, 3.0, 3.7, 5.3, 6.9, 8.5, 10.1, 11.7, 13.3, 14.9, 16.5, 18.1,
-                    19.7, 21.3, 22.9, 24.5, 26.1,
-                ];
-                for (hi, &h_mult) in ujog_hs.iter().enumerate() {
-                    let h_len = start_offset + h_mult * step_mm;
-                    let bend = [end[0] + d[0] * h_len, end[1]];
-                    for (vi, &(v_jog, tip_mm, upright)) in [
-                        (4.0_f64, 1.95_f64, true),
-                        (4.5, 1.95, true),
-                        (3.0, 2.5, false),
-                        (3.5, 2.5, false),
-                        (5.0, 2.5, false),
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        let corner = [bend[0], bend[1] - up * v_jog * step_mm];
-                        let tip = [corner[0] + d[0] * tip_mm, corner[1]];
+                // 4. Fallback jog:
+                //    - For Supply (`Bar`/`Arrow`): compact downward tuck-under
+                //      so an adjacent Ground pin above it can extend cleanly
+                //      outward and drop strictly downward without hooking upward
+                //      (and without 3-label deadlocks when stacked below 2 GNDs).
+                //    - For Ground (`Ground`): emergency upward escape (500+ cost,
+                //      or prioritized only in the upper half of a >= 12-pin
+                //      contiguous GND thermal-pad stack so 27-pin MCU stacks fit).
+                if !is_ground {
+                    let tuck_base: i64 = if prefer_tuck_supply { 12 } else { 190 };
+                    let tuck_hs: &[f64] = &[0.4, 0.8, 1.0, 1.6, 2.1, 2.8, 4.2, 5.6];
+                    let base_h = start_offset.max(tuck_min_h);
+                    for (hi, &h_mult) in tuck_hs.iter().enumerate() {
+                        let h_len = base_h + h_mult * step_mm;
+                        let bend = [end[0] + d[0] * h_len, end[1]];
+                        for (vi, &(v_jog, tip_mm, upright)) in [
+                            (0.78_f64, 1.95_f64, false),
+                            (1.0, 1.95, false),
+                            (1.4, 1.95, false),
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            let corner = [bend[0], bend[1] - up * v_jog * step_mm];
+                            let tip = [corner[0] + d[0] * tip_mm, corner[1]];
+                            let mut dr = Drawing::default();
+                            dr.line(end, bend, WIRE_MM);
+                            dr.line(bend, corner, WIRE_MM);
+                            dr.line(corner, tip, WIRE_MM);
+                            dr.extend(label_at(l, tip, Rotation::R0, 0.0, upright));
+                            let cost = tuck_base + (hi as i64) * 6 + (vi as i64) * 4;
+                            push_power(&mut cands, dr, 3, cost);
+                        }
+                    }
+                } else {
+                    let esc_base: i64 = if prefer_tall_gnd_split { 10 } else { 500 };
+                    // 1.6-module pitch (`4.0 mm > 3.675 mm` bar + wire + clearance)
+                    // with `tip_mm = 1.95` keeps every escape leg strictly disjoint.
+                    let esc_hs: &[f64] = &[
+                        0.5, 2.1, 3.7, 5.3, 6.9, 8.5, 10.1, 11.7, 13.3, 14.9, 16.5, 18.1, 19.7,
+                        21.3, 22.9, 24.5, 26.1, 27.7,
+                    ];
+                    for (hi, &h_mult) in esc_hs.iter().enumerate() {
+                        let h_len = start_offset + h_mult * step_mm;
+                        let bend = [end[0] + d[0] * h_len, end[1]];
+                        let corner = [bend[0], bend[1] - up * 4.0 * step_mm];
+                        let tip = [corner[0] + d[0] * 1.95, corner[1]];
                         let mut dr = Drawing::default();
                         dr.line(end, bend, WIRE_MM);
                         dr.line(bend, corner, WIRE_MM);
                         dr.line(corner, tip, WIRE_MM);
-                        dr.extend(label_at(l, tip, Rotation::R0, 0.0, upright));
-                        let cost = ujog_base + (hi as i64) * 5 + (vi as i64) * 4;
+                        dr.extend(label_at(l, tip, Rotation::R0, 0.0, true));
+                        let cost = esc_base + (hi as i64) * 5;
                         push_power(&mut cands, dr, 3, cost);
-                    }
-                }
-                // 4. Compact horizontal stub + vertical leader extension (`v_step = 1..=5`)
-                //    for narrow vertical channels between nearby symbols.
-                for v_step in 1..=5usize {
-                    let v_leader = v_step as f64 * step_mm;
-                    for (hi, &h_mult) in [0.5_f64, 1.0, 1.5, 2.0, 3.0, 4.0].iter().enumerate() {
-                        let h_len = start_offset + h_mult * step_mm;
-                        let bend = [end[0] + d[0] * h_len, end[1]];
-                        for (ni, &upright) in names.iter().enumerate() {
-                            let mut dr = Drawing::default();
-                            dr.line(end, bend, WIRE_MM);
-                            dr.extend(label_at(l, bend, Rotation::R0, v_leader, upright));
-                            let cost = straight_bias
-                                + 155
-                                + (v_step as i64) * 14
-                                + (hi as i64) * 6
-                                + (ni as i64) * 2;
-                            push_power(&mut cands, dr, 2, cost);
-                        }
                     }
                 }
             } else {
@@ -712,7 +747,7 @@ pub fn sheet_labels(project: &Project, sheet: SheetId) -> Vec<(Id, Drawing)> {
     labels_on(project, sheet, &units)
 }
 
-fn labels_on(project: &Project, sheet: SheetId, units: &[PlacedUnit]) -> Vec<(Id, Drawing)> {
+pub fn labels_on(project: &Project, sheet: SheetId, units: &[PlacedUnit]) -> Vec<(Id, Drawing)> {
     placed_labels(project, sheet, units).0
 }
 
@@ -755,6 +790,43 @@ fn placed_labels(
     let page_rects = page_safe_rect(project, sheet);
     if let Some((_, title_block)) = page_rects {
         taken.push(title_block);
+    }
+
+    // Track routed signal wires on this sheet as a soft cost penalty (never a
+    // hard `static_hits` obstacle that could force label<->label overlaps).
+    struct WireObstacle {
+        from: crate::model::WireEnd,
+        to: crate::model::WireEnd,
+        a: Point,
+        b: Point,
+        bounds: Bounds,
+    }
+    let mut wire_obstacles: Vec<WireObstacle> = Vec::new();
+    for w in project.wires.iter().filter(|w| w.sheet == sheet) {
+        let is_auto_attach = |end: crate::model::WireEnd| {
+            end.label_id()
+                .and_then(|id| project.label(id))
+                .is_some_and(|l| !l.manual)
+        };
+        if is_auto_attach(w.from) || is_auto_attach(w.to) {
+            continue;
+        }
+        if let Some(path) = wiring::wire_path(project, w) {
+            for seg in path.windows(2) {
+                let dx = seg[1][0] - seg[0][0];
+                let dy = seg[1][1] - seg[0][1];
+                if dx * dx + dy * dy <= 1e-12 {
+                    continue;
+                }
+                wire_obstacles.push(WireObstacle {
+                    from: w.from,
+                    to: w.to,
+                    a: seg[0],
+                    b: seg[1],
+                    bounds: Bounds::point(seg[0]).including(seg[1]).inflated(WIRE_MM / 2.0),
+                });
+            }
+        }
     }
 
     let on_sheet: Vec<&Label> = project.labels.iter().filter(|l| l.sheet == sheet).collect();
@@ -854,37 +926,43 @@ fn placed_labels(
                 gap > 1e-9 && gap < (width + text_width(&l.name, LABEL_TEXT_MM)) / 2.0 + 0.5
             }
         });
-        // Prefer opposite-vertical U-jog on a horizontal Ground pin when:
-        // (a) an opposite-polarity Supply pin sits within 6.5 mm below it on
-        //     the same pin edge (avoids facing-polarity deadlocks like GND
-        //     above VBUS/+3V3), OR
-        // (b) it sits in the upper half of a tall (`>= 12`-pin) vertical stack
-        //     of horizontal Ground pins (splits the staircase cleanly into a
-        //     lower downward half and an upper upward half so it stays compact).
-        let prefer_ujog = if d[0].abs() > 0.5
+        // When a horizontal Supply pin sits immediately BELOW a horizontal
+        // Ground pin on the same edge (e.g. `J1.A4B9` VBUS below `J1.A1B12`
+        // GND), prefer the compact downward tuck-under on the Supply port so
+        // the Ground port above it can extend cleanly outward and drop
+        // downward with zero upward hook and zero 3-label deadlock.
+        let prefer_tuck_supply = d[0].abs() > 0.5
+            && matches!(
+                l.kind,
+                LabelKind::Power {
+                    style: PowerStyle::Bar | PowerStyle::Arrow
+                }
+            )
+            && auto.iter().any(|&(oj, op, od)| {
+                if oj == i || od != d || (op[0] - end[0]).abs() > 0.1 {
+                    return false;
+                }
+                let dy = op[1] - end[1];
+                (0.1..=6.5).contains(&dy)
+                    && on_sheet.get(oj).is_some_and(|ol| {
+                        matches!(
+                            ol.kind,
+                            LabelKind::Power {
+                                style: PowerStyle::Ground
+                            }
+                        )
+                    })
+            });
+        // Only split tall (`>= 12`-pin) contiguous thermal-pad Ground stacks
+        // (such as ESP32 module GND rows) into lower downward + upper upward
+        // halves so they stay compact inside the page frame.
+        let prefer_tall_gnd_split = if d[0].abs() > 0.5
             && matches!(
                 l.kind,
                 LabelKind::Power {
                     style: PowerStyle::Ground
                 }
             ) {
-            let supply_below = auto.iter().any(|&(oj, op, od)| {
-                if oj == i || od != d || (op[0] - end[0]).abs() > 0.1 {
-                    return false;
-                }
-                let dy = end[1] - op[1];
-                if !(0.1..=6.5).contains(&dy) {
-                    return false;
-                }
-                on_sheet.get(oj).is_some_and(|ol| {
-                    matches!(
-                        ol.kind,
-                        LabelKind::Power {
-                            style: PowerStyle::Bar | PowerStyle::Arrow
-                        }
-                    )
-                })
-            });
             let mut gnd_ys: Vec<f64> = auto
                 .iter()
                 .filter_map(|&(oj, op, od)| {
@@ -903,33 +981,75 @@ fn placed_labels(
                 })
                 .collect();
             gnd_ys.sort_by(f64::total_cmp);
-            // Count contiguous ground pins in the same vertical run (gaps <= 6.0 mm).
-            let pos = gnd_ys.iter().position(|&y| (y - end[1]).abs() < 0.05);
-            let upper_half_of_tall_stack = pos.is_some_and(|idx| {
-                let mut lo = idx;
-                while lo > 0 && (gnd_ys[lo] - gnd_ys[lo - 1]) <= 6.0 {
-                    lo -= 1;
-                }
-                let mut hi = idx;
-                while hi + 1 < gnd_ys.len() && (gnd_ys[hi + 1] - gnd_ys[hi]) <= 6.0 {
-                    hi += 1;
-                }
-                let run_len = hi - lo + 1;
-                let rank_from_bottom = idx - lo;
-                run_len >= 12 && rank_from_bottom >= run_len / 2
-            });
-            supply_below || upper_half_of_tall_stack
+            gnd_ys
+                .iter()
+                .position(|&y| (y - end[1]).abs() < 0.05)
+                .is_some_and(|idx| {
+                    let mut lo = idx;
+                    while lo > 0 && (gnd_ys[lo] - gnd_ys[lo - 1]) <= 6.0 {
+                        lo -= 1;
+                    }
+                    let mut hi = idx;
+                    while hi + 1 < gnd_ys.len() && (gnd_ys[hi + 1] - gnd_ys[hi]) <= 6.0 {
+                        hi += 1;
+                    }
+                    let run_len = hi - lo + 1;
+                    let rank_from_bottom = idx - lo;
+                    run_len >= 12 && rank_from_bottom >= run_len / 2
+                })
         } else {
             false
         };
-        let cands = build_label_candidates(l, end, d, start[i], crowded, prefer_ujog, m);
+        // If a non-power net label sits directly below this tucking Supply pin
+        // (e.g. `CC2` directly below `J1.B4A9` VBUS), start the tuck-under
+        // past that label's horizontal extent so it never drops through the pill.
+        let tuck_min_h = if prefer_tuck_supply {
+            auto.iter()
+                .filter_map(|&(oj, op, od)| {
+                    if oj == i || od != d || (op[0] - end[0]).abs() > 0.1 {
+                        return None;
+                    }
+                    let dy = end[1] - op[1];
+                    if !(0.1..=3.5).contains(&dy) {
+                        return None;
+                    }
+                    let ol = on_sheet.get(oj)?;
+                    let w = match ol.kind {
+                        LabelKind::Local => text_width(&ol.name, LABEL_TEXT_MM) + 2.0 * TAG_PAD_MM,
+                        LabelKind::Global { .. } => {
+                            text_width(&ol.name, LABEL_TEXT_MM) + 2.0 * FLAG_HALF_MM + 1.0
+                        }
+                        LabelKind::Hierarchical { .. } => {
+                            text_width(&ol.name, LABEL_TEXT_MM) + 2.4 * LABEL_TEXT_MM + 0.6
+                        }
+                        LabelKind::Power { .. } => return None,
+                    };
+                    Some(start[oj] + w + 0.6)
+                })
+                .fold(0.0_f64, f64::max)
+        } else {
+            0.0
+        };
+        let cands = build_label_candidates(
+            l,
+            end,
+            d,
+            start[i],
+            crowded,
+            prefer_tuck_supply,
+            tuck_min_h,
+            prefer_tall_gnd_split,
+            m,
+        );
+        let attached_ep = labels::attached_pin(project, l);
         let slots: Vec<LabelSlot> = cands
             .iter()
             .enumerate()
             .map(|(si, cand)| {
                 // Penalize any ink box (including bent leader strokes) that hits
-                // a static obstacle or a foreign pin stub so `label_solve` prefers
-                // completely clean strokes while solving pairwise label conflicts.
+                // a static obstacle, foreign pin stub, or foreign routed signal wire
+                // so `label_solve` prefers completely clean strokes while solving
+                // pairwise label conflicts.
                 let static_hits: usize = cand
                     .ink
                     .iter()
@@ -942,6 +1062,26 @@ fn placed_labels(
                                 .count()
                     })
                     .sum();
+                let wire_hits: usize = cand
+                    .ink
+                    .iter()
+                    .map(|b| {
+                        let inf = b.inflated(LABEL_CLEARANCE_MM);
+                        wire_obstacles
+                            .iter()
+                            .filter(|wo| {
+                                let own = attached_ep.is_some_and(|ep| {
+                                    let t_end = crate::model::WireEnd::Terminal(ep);
+                                    wo.from == t_end || wo.to == t_end
+                                }) || ((wo.a[0] - end[0]).abs() < 1e-3
+                                    && (wo.a[1] - end[1]).abs() < 1e-3)
+                                    || ((wo.b[0] - end[0]).abs() < 1e-3
+                                        && (wo.b[1] - end[1]).abs() < 1e-3);
+                                !own && overlap(&inf, &wo.bounds)
+                            })
+                            .count()
+                    })
+                    .sum();
                 let full_bounds = cand
                     .ink
                     .iter()
@@ -951,7 +1091,7 @@ fn placed_labels(
                 LabelSlot {
                     bounds: full_bounds,
                     detail_boxes: cand.ink.clone(),
-                    cost: cand.pref_cost,
+                    cost: cand.pref_cost + (wire_hits as i64) * 450,
                     static_hits,
                     tag: si as u32,
                 }

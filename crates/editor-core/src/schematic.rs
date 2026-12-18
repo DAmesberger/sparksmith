@@ -2001,6 +2001,66 @@ fn draw(
         pins,
         fields: Vec::new(),
     };
+    // Push bottom-edge value/MPN text clear of downward-pointing bottom-edge pins
+    // (e.g. USB-C `SHIELD` -> `GND` stub) so the pin stem and power stub never
+    // slice straight through the value text.
+    let body_bounds = placed
+        .shapes
+        .iter()
+        .map(|s| s.shape.bounds(s.width))
+        .reduce(Bounds::union);
+    let bottom_pin_xs: Vec<f64> = placed
+        .pins
+        .iter()
+        .filter(|p| p.end[1] < p.body_end[1] - 0.1)
+        .map(|p| p.end[0])
+        .collect();
+    if !bottom_pin_xs.is_empty()
+        && let Some(body) = body_bounds
+    {
+        let min_pin_x = bottom_pin_xs.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_pin_x = bottom_pin_xs
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let left_pins = placed
+            .pins
+            .iter()
+            .filter(|p| p.end[0] < p.body_end[0] - 0.1)
+            .count();
+        let right_pins = placed
+            .pins
+            .iter()
+            .filter(|p| p.end[0] > p.body_end[0] + 0.1)
+            .count();
+        // Prefer the side with fewer horizontal pins (defaulting left on tie to
+        // keep outgoing right-side signal channels uncluttered).
+        let shift_right = right_pins < left_pins;
+        let metric = scene::LABEL_METRIC;
+        for text in &mut placed.texts {
+            if text.text.trim().is_empty()
+                || text.at[1] > body.min[1] + 0.1
+                || text.rotation_deg.rem_euclid(180.0).abs() > 1e-6
+            {
+                continue;
+            }
+            let tb = text.bounds(metric);
+            let hits_bottom_pin = bottom_pin_xs
+                .iter()
+                .any(|&px| px >= tb.min[0] - 1.6 && px <= tb.max[0] + 1.6);
+            if hits_bottom_pin {
+                // Leave >= 2.0 mm horizontal clearance from the bottom pin so a
+                // 3.0 mm-wide GND symbol (`±1.5 mm`) clears the value text cleanly.
+                if shift_right {
+                    text.at[0] = max_pin_x + 2.0;
+                    text.justify.h = HAlign::Left;
+                } else {
+                    text.at[0] = min_pin_x - 2.0;
+                    text.justify.h = HAlign::Right;
+                }
+            }
+        }
+    }
     let m = TextMetric::default();
     let below = placed
         .bounds(m)
