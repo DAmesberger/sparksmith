@@ -44,6 +44,36 @@ static char *g_cached_api_key = NULL;
 static size_t g_cached_api_key_len = 0;
 static JSValue g_cached_api;
 static uint8_t g_has_cached_api = 0;
+static JSValue g_last_host_err_obj;
+static uint8_t g_has_last_host_err = 0;
+static char g_last_host_err_kind[16] = {0};
+
+static void clear_last_host_err(JSContext *ctx) {
+    if (g_has_last_host_err) {
+        JS_FreeValue(ctx, g_last_host_err_obj);
+        g_has_last_host_err = 0;
+    }
+    g_last_host_err_kind[0] = '\0';
+}
+
+static void set_last_host_err(JSContext *ctx, JSValueConst err_obj, const char *kind) {
+    clear_last_host_err(ctx);
+    if (!JS_IsObject(err_obj) || !kind) {
+        return;
+    }
+    if (strcmp(kind, "reference") != 0 &&
+        strcmp(kind, "budget") != 0 &&
+        strcmp(kind, "runtime") != 0) {
+        return;
+    }
+    size_t klen = strlen(kind);
+    if (klen >= sizeof(g_last_host_err_kind)) {
+        return;
+    }
+    memcpy(g_last_host_err_kind, kind, klen + 1);
+    g_last_host_err_obj = JS_DupValue(ctx, err_obj);
+    g_has_last_host_err = 1;
+}
 
 static uint64_t pack_ptr_len(const void *ptr, size_t len) {
     return (((uint64_t)(uintptr_t)ptr) << 32) | ((uint64_t)(uint32_t)len);
@@ -108,21 +138,22 @@ static uint64_t format_exception(JSContext *ctx, const char *default_kind) {
     JSValue exc = JS_GetException(ctx);
     /* QuickJS signals out-of-memory with JS_NULL when it cannot allocate an Error. */
     if (JS_IsNull(exc)) {
+        clear_last_host_err(ctx);
         JS_RunGC(g_rt);
         return set_output_cstr("{\"err\":{\"kind\":\"budget\",\"message\":\"The script exceeded the memory limit.\"}}");
     }
     const char *kind = default_kind ? default_kind : "runtime";
 
-    JSValue kind_val = JS_UNDEFINED;
-    const char *kind_cstr = NULL;
-    if (JS_IsObject(exc)) {
-        kind_val = JS_GetPropertyStr(ctx, exc, "__sparksmith_kind");
-        if (JS_IsString(kind_val)) {
-            kind_cstr = JS_ToCString(ctx, kind_val);
-            if (kind_cstr && kind_cstr[0] != '\0') {
-                kind = kind_cstr;
-            }
-        }
+    /* Only trust the unforgeable C-side host error brand when the exact
+     * JSObject thrown by js_host_method_trampoline reaches here uncaught. */
+    int is_host_err = 0;
+    if (g_has_last_host_err &&
+        JS_IsObject(exc) &&
+        JS_IsObject(g_last_host_err_obj) &&
+        JS_VALUE_GET_PTR(exc) == JS_VALUE_GET_PTR(g_last_host_err_obj) &&
+        g_last_host_err_kind[0] != '\0') {
+        kind = g_last_host_err_kind;
+        is_host_err = 1;
     }
 
     const char *msg_cstr = NULL;
@@ -138,7 +169,7 @@ static uint64_t format_exception(JSContext *ctx, const char *default_kind) {
     }
 
     /* Detect QuickJS stack overflow, string/array size cap, or OOM as budget errors. */
-    if (!kind_cstr && msg_cstr) {
+    if (!is_host_err && msg_cstr) {
         if (strstr(msg_cstr, "stack overflow") != NULL ||
             strstr(msg_cstr, "Maximum call stack") != NULL ||
             strstr(msg_cstr, "out of memory") != NULL ||
@@ -152,7 +183,7 @@ static uint64_t format_exception(JSContext *ctx, const char *default_kind) {
     /* Prefix name (e.g. SyntaxError: ...) for compile/runtime errors unless host tagged. */
     char stack_buf[768];
     const char *final_msg = msg_cstr ? msg_cstr : "script error";
-    if (!kind_cstr && JS_IsObject(exc)) {
+    if (!is_host_err && JS_IsObject(exc)) {
         JSValue name_val = JS_GetPropertyStr(ctx, exc, "name");
         if (JS_IsString(name_val)) {
             const char *name_cstr = JS_ToCString(ctx, name_val);
@@ -180,11 +211,8 @@ static uint64_t format_exception(JSContext *ctx, const char *default_kind) {
         JS_FreeCString(ctx, msg_cstr);
     }
     JS_FreeValue(ctx, msg_val);
-    if (kind_cstr) {
-        JS_FreeCString(ctx, kind_cstr);
-    }
-    JS_FreeValue(ctx, kind_val);
     JS_FreeValue(ctx, exc);
+    clear_last_host_err(ctx);
     return out;
 }
 
@@ -237,6 +265,8 @@ static JSValue js_host_method_trampoline(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     }
 
+    clear_last_host_err(ctx);
+
     uint64_t packed = sparksmith_host_call(
         (uint32_t)(uintptr_t)op_str, (uint32_t)op_len,
         (uint32_t)(uintptr_t)arg_str, (uint32_t)arg_len);
@@ -248,7 +278,15 @@ static JSValue js_host_method_trampoline(JSContext *ctx, JSValueConst this_val,
     uint32_t resp_ptr = (uint32_t)(packed >> 32);
     uint32_t resp_len = (uint32_t)(packed & 0xffffffffu);
     if (resp_ptr == 0 || resp_len == 0) {
-        return JS_ThrowInternalError(ctx, "empty host response");
+        JSValue js_err = JS_NewError(ctx);
+        if (!JS_IsException(js_err)) {
+            JS_DefinePropertyValueStr(
+                ctx, js_err, "message",
+                JS_NewString(ctx, "out of memory allocating host response"),
+                JS_PROP_C_W_E);
+            set_last_host_err(ctx, js_err, "budget");
+        }
+        return JS_Throw(ctx, js_err);
     }
 
     char *resp_buf = (char *)(uintptr_t)resp_ptr;
@@ -263,18 +301,19 @@ static JSValue js_host_method_trampoline(JSContext *ctx, JSValueConst this_val,
         JSValue kind_val = JS_GetPropertyStr(ctx, err_obj, "kind");
         JSValue msg_val = JS_GetPropertyStr(ctx, err_obj, "message");
         const char *msg_cstr = JS_ToCString(ctx, msg_val);
+        const char *kind_cstr = JS_IsString(kind_val) ? JS_ToCString(ctx, kind_val) : NULL;
         JSValue js_err = JS_NewError(ctx);
         if (!JS_IsException(js_err)) {
             JS_DefinePropertyValueStr(
                 ctx, js_err, "message",
                 JS_NewString(ctx, msg_cstr ? msg_cstr : "host error"),
                 JS_PROP_C_W_E);
-            if (JS_IsString(kind_val)) {
-                JS_DefinePropertyValueStr(
-                    ctx, js_err, "__sparksmith_kind",
-                    JS_DupValue(ctx, kind_val),
-                    JS_PROP_C_W_E);
+            if (kind_cstr) {
+                set_last_host_err(ctx, js_err, kind_cstr);
             }
+        }
+        if (kind_cstr) {
+            JS_FreeCString(ctx, kind_cstr);
         }
         if (msg_cstr) {
             JS_FreeCString(ctx, msg_cstr);
@@ -351,6 +390,38 @@ static JSValue build_api_object(JSContext *ctx, const char *methods_json, size_t
     return api;
 }
 
+static int neuter_function_proto(JSContext *ctx, const char *probe_expr,
+                                 const char *blocked_name, int required) {
+    JSValue probe = JS_Eval(ctx, probe_expr, strlen(probe_expr), "<harden>",
+                            JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(probe)) {
+        JSValue ex = JS_GetException(ctx);
+        JS_FreeValue(ctx, ex);
+        return required ? -1 : 0;
+    }
+    JSValue proto = JS_GetPrototype(ctx, probe);
+    if (JS_IsObject(proto)) {
+        JSAtom ctor_atom = JS_NewAtom(ctx, "constructor");
+        JS_DeleteProperty(ctx, proto, ctor_atom, 0);
+        JSValue blocked = JS_NewCFunction(ctx, js_disabled_eval, blocked_name, 0);
+        int def_rc = JS_DefinePropertyValue(ctx, proto, ctor_atom, blocked, 0);
+        JS_FreeAtom(ctx, ctor_atom);
+        if (def_rc < 0) {
+            JS_FreeValue(ctx, proto);
+            JS_FreeValue(ctx, probe);
+            return -1;
+        }
+        if (JS_FreezeObject(ctx, proto) < 0) {
+            JS_FreeValue(ctx, proto);
+            JS_FreeValue(ctx, probe);
+            return -1;
+        }
+    }
+    JS_FreeValue(ctx, proto);
+    JS_FreeValue(ctx, probe);
+    return 0;
+}
+
 static int harden_context(JSContext *ctx) {
     JSValue global = JS_GetGlobalObject(ctx);
 
@@ -373,44 +444,55 @@ static int harden_context(JSContext *ctx) {
     }
     JS_FreeValue(ctx, math_obj);
 
-    /* Disable (function(){}).constructor -> Function dynamic codegen */
-    JSValue probe_fn = JS_Eval(ctx, "(function(){})", 14, "<harden>", JS_EVAL_TYPE_GLOBAL);
-    if (!JS_IsException(probe_fn)) {
-        JSValue fn_proto = JS_GetPrototype(ctx, probe_fn);
-        if (JS_IsObject(fn_proto)) {
-            JSValue blocked = JS_NewCFunction(ctx, js_disabled_eval, "Function", 0);
-            JSAtom ctor_atom = JS_NewAtom(ctx, "constructor");
-            JS_DefinePropertyValue(ctx, fn_proto, ctor_atom, blocked, 0);
-            JS_FreeAtom(ctx, ctor_atom);
-            JS_FreezeObject(ctx, fn_proto);
-        }
-        JS_FreeValue(ctx, fn_proto);
-        JS_FreeValue(ctx, probe_fn);
-    } else {
-        JSValue ex = JS_GetException(ctx);
-        JS_FreeValue(ctx, ex);
+    /* Disable dynamic codegen via Function, GeneratorFunction, AsyncFunction,
+     * and AsyncGeneratorFunction prototype constructors and freeze each proto. */
+    if (neuter_function_proto(ctx, "(function(){})", "Function", 1) != 0 ||
+        neuter_function_proto(ctx, "(function*(){})", "GeneratorFunction", 1) != 0 ||
+        neuter_function_proto(ctx, "(async function(){})", "AsyncFunction", 0) != 0 ||
+        neuter_function_proto(ctx, "(async function*(){})", "AsyncGeneratorFunction", 0) != 0) {
         JS_FreeValue(ctx, global);
         return -1;
     }
 
-    /* Freeze core prototypes and globalThis so reused contexts stay 100% isolated */
+    /* Freeze core built-ins, error/symbol/iterator prototypes, and globalThis
+     * so reused contexts stay 100% isolated. */
     static const char *const freeze_expr =
-        "Object.freeze(Object.prototype);"
-        "Object.freeze(Array.prototype);"
-        "Object.freeze(String.prototype);"
-        "Object.freeze(Number.prototype);"
-        "Object.freeze(Boolean.prototype);"
-        "Object.freeze(RegExp.prototype);"
-        "Object.freeze(Map.prototype);"
-        "Object.freeze(Set.prototype);"
-        "Object.freeze(Error.prototype);"
-        "Object.freeze(JSON);"
-        "Object.freeze(Object);"
-        "Object.freeze(Array);"
-        "Object.freeze(String);"
-        "Object.freeze(Number);"
-        "Object.freeze(Boolean);"
-        "Object.freeze(globalThis);";
+        "(function(){"
+        "var freezeProtoChain=function(o){"
+        "  var p=o;"
+        "  while(p&&p!==Object.prototype){"
+        "    Object.freeze(p);"
+        "    p=Object.getPrototypeOf(p);"
+        "  }"
+        "};"
+        "try{freezeProtoChain(Object.getPrototypeOf([][Symbol.iterator]()));}catch(e){}"
+        "try{freezeProtoChain(Object.getPrototypeOf(''[Symbol.iterator]()));}catch(e){}"
+        "try{freezeProtoChain(Object.getPrototypeOf((new Map())[Symbol.iterator]()));}catch(e){}"
+        "try{freezeProtoChain(Object.getPrototypeOf((new Set())[Symbol.iterator]()));}catch(e){}"
+        "try{freezeProtoChain(Object.getPrototypeOf((function*(){})()));}catch(e){}"
+        "try{freezeProtoChain(Object.getPrototypeOf((async function*(){})()));}catch(e){}"
+        "var targets=["
+        "  Object.prototype,Array.prototype,String.prototype,Number.prototype,"
+        "  Boolean.prototype,RegExp.prototype,Map.prototype,Set.prototype,"
+        "  Error.prototype,TypeError.prototype,RangeError.prototype,"
+        "  SyntaxError.prototype,ReferenceError.prototype,URIError.prototype,"
+        "  EvalError.prototype,Symbol.prototype,"
+        "  typeof AggregateError!=='undefined'?AggregateError.prototype:null,"
+        "  typeof InternalError!=='undefined'?InternalError.prototype:null,"
+        "  typeof Iterator!=='undefined'?Iterator.prototype:null,"
+        "  JSON,Array,String,Number,Boolean,RegExp,Map,Set,"
+        "  Error,TypeError,RangeError,SyntaxError,ReferenceError,URIError,"
+        "  EvalError,Symbol,"
+        "  typeof AggregateError!=='undefined'?AggregateError:null,"
+        "  typeof InternalError!=='undefined'?InternalError:null,"
+        "  typeof Iterator!=='undefined'?Iterator:null,"
+        "  Object,globalThis"
+        "];"
+        "for(var i=0;i<targets.length;i++){"
+        "  var t=targets[i];"
+        "  if(t&&(typeof t==='object'||typeof t==='function'))Object.freeze(t);"
+        "}"
+        "})();";
     JSValue fr = JS_Eval(ctx, freeze_expr, strlen(freeze_expr), "<harden>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(fr)) {
         JSValue ex = JS_GetException(ctx);
@@ -538,9 +620,117 @@ uint64_t sb_compile_slot(uint32_t slot, uint32_t code_ptr, uint32_t code_len) {
     return set_output_cstr("{\"ok\":true}");
 }
 
+static char *concat_frame(const char *prefix, size_t prefix_len,
+                          const char *body, size_t body_len,
+                          const char *suffix, size_t suffix_len,
+                          size_t *out_len) {
+    if (body_len > SIZE_MAX - prefix_len - suffix_len - 1) {
+        return NULL;
+    }
+    size_t total = prefix_len + body_len + suffix_len;
+    char *buf = (char *)malloc(total + 1);
+    if (!buf) {
+        return NULL;
+    }
+    memcpy(buf, prefix, prefix_len);
+    if (body_len > 0) {
+        memcpy(buf + prefix_len, body, body_len);
+    }
+    memcpy(buf + prefix_len + body_len, suffix, suffix_len);
+    buf[total] = '\0';
+    *out_len = total;
+    return buf;
+}
+
+__attribute__((export_name("sb_compile_body_slot")))
+uint64_t sb_compile_body_slot(uint32_t slot, uint32_t body_ptr, uint32_t body_len) {
+    if (!g_ctx) {
+        return set_output_cstr("{\"err\":{\"kind\":\"runtime\",\"message\":\"sandbox not initialized\"}}");
+    }
+    if (slot >= MAX_SLOTS) {
+        return make_error_json(g_ctx, "budget", "slot index out of bounds");
+    }
+    JS_UpdateStackTop(g_rt);
+    clear_last_host_err(g_ctx);
+    if (g_slot_used[slot]) {
+        JS_FreeValue(g_ctx, g_slots[slot]);
+        g_slot_used[slot] = 0;
+    }
+
+    const char *body = (const char *)(uintptr_t)body_ptr;
+    size_t blen = (size_t)body_len;
+
+    /* Dual-grammar breakout proof (zero code execution during syntax check):
+     * 1. Frame A (top-level function declaration, COMPILE_ONLY): after an
+     *    unmatched `}` closing the body, neither `,` nor `}` is valid at the
+     *    start of a Statement (and `super` is disallowed). Never executed so
+     *    frozen `globalThis` is untouched.
+     * 2. Frame C (object literal method, COMPILE_ONLY -> EvalFunction): after
+     *    an unmatched `}` closing the method body, ECMAScript grammar ONLY
+     *    permits `,` or `}`.
+     * The intersection of legal breakout tokens is empty, so ANY unbalanced
+     * delimiter (`}); ...`, `} + function() {`, `}, n() {`, etc.) fails with
+     * SyntaxError before a single instruction of user code can execute. */
+    static const char frame_a_prefix[] = "function __sparksmith_fn(api,input){\n\"use strict\";\n";
+    static const char frame_a_suffix[] = "\n}";
+    size_t frame_a_len = 0;
+    char *frame_a = concat_frame(
+        frame_a_prefix, sizeof(frame_a_prefix) - 1,
+        body, blen,
+        frame_a_suffix, sizeof(frame_a_suffix) - 1,
+        &frame_a_len);
+    if (!frame_a) {
+        return set_output_cstr("{\"err\":{\"kind\":\"budget\",\"message\":\"out of memory\"}}");
+    }
+    JSValue check_a = JS_Eval(
+        g_ctx, frame_a, frame_a_len, "<script>",
+        JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY);
+    free(frame_a);
+    if (JS_IsException(check_a)) {
+        return format_exception(g_ctx, "compile");
+    }
+    JS_FreeValue(g_ctx, check_a);
+
+    static const char frame_c_prefix[] = "({m(api,input){\n\"use strict\";\n";
+    static const char frame_c_suffix[] = "\n}})";
+    size_t frame_c_len = 0;
+    char *frame_c = concat_frame(
+        frame_c_prefix, sizeof(frame_c_prefix) - 1,
+        body, blen,
+        frame_c_suffix, sizeof(frame_c_suffix) - 1,
+        &frame_c_len);
+    if (!frame_c) {
+        return set_output_cstr("{\"err\":{\"kind\":\"budget\",\"message\":\"out of memory\"}}");
+    }
+    JSValue bytecode = JS_Eval(
+        g_ctx, frame_c, frame_c_len, "<script>",
+        JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY);
+    free(frame_c);
+    if (JS_IsException(bytecode)) {
+        return format_exception(g_ctx, "compile");
+    }
+    JSValue obj = JS_EvalFunction(g_ctx, bytecode);
+    if (JS_IsException(obj)) {
+        return format_exception(g_ctx, "compile");
+    }
+    JSValue fn = JS_GetPropertyStr(g_ctx, obj, "m");
+    JS_FreeValue(g_ctx, obj);
+    if (JS_IsException(fn)) {
+        return format_exception(g_ctx, "compile");
+    }
+    if (!JS_IsFunction(g_ctx, fn)) {
+        JS_FreeValue(g_ctx, fn);
+        return make_error_json(g_ctx, "compile", "compiled script is not a function");
+    }
+    g_slots[slot] = fn;
+    g_slot_used[slot] = 1;
+    return set_output_cstr("{\"ok\":true}");
+}
+
 static uint64_t invoke_function(JSContext *ctx, JSValue fn,
                                 uint32_t api_methods_ptr, uint32_t api_methods_len,
                                 uint32_t input_ptr, uint32_t input_len) {
+    clear_last_host_err(ctx);
     JSValue argv[2];
     int argc = 0;
 
@@ -571,6 +761,7 @@ static uint64_t invoke_function(JSContext *ctx, JSValue fn,
     if (JS_IsException(ret)) {
         return format_exception(ctx, "runtime");
     }
+    clear_last_host_err(ctx);
 
     if (JS_IsUndefined(ret)) {
         JS_FreeValue(ctx, ret);

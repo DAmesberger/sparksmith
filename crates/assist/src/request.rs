@@ -260,7 +260,7 @@ fn out_of_output(max: u64) -> Stopped {
 }
 
 /// The run's use against its budget, for the chat's meter.
-fn meter(tally: &Tally, budget: &Budget, started: Instant) -> Meter {
+pub(crate) fn meter(tally: &Tally, budget: &Budget, started: Instant) -> Meter {
     Meter {
         requests: Gauge {
             used: tally.requests.into(),

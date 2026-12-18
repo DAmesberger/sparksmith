@@ -313,6 +313,9 @@ pub struct Held {
     pub request: ToolRequest,
     pub ask: u64,
     pub question: sparksmith_automation::Question,
+    /// Single-use Ask approvals accumulated for a held `script` call so
+    /// approving one nested `api.*` call never blanket-approves the rest.
+    pub approved_once: Vec<crate::engine_worker::ApprovedQuestion>,
 }
 
 /// A tool call (`assist.ask`) waiting for the person's answers on the

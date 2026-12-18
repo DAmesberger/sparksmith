@@ -752,14 +752,27 @@ pub fn turn_controlled(
                         ai_mode: config.ai_mode,
                         hub_project: config.hub_project.clone(),
                         max_turns_override: None,
+                        budget: *budget,
+                        spent_requests: tally.requests,
+                        spent_usage: tally.usage,
+                        started: Some(started),
                     };
-                    crate::subagent::execute_spawn_agents(
+                    let out = crate::subagent::execute_spawn_agents_accounted(
                         &input,
                         &parent,
                         runtime.as_ref(),
                         events,
                         cancel,
-                    )
+                    );
+                    if out.requests > 0 || out.usage != crate::usage::Usage::default() {
+                        tally.requests = tally.requests.saturating_add(out.requests);
+                        tally.usage.add(&out.usage);
+                        tally.usage_estimated |= out.usage_estimated;
+                        events(Event::Usage(crate::request::meter(
+                            &tally, budget, started,
+                        )));
+                    }
+                    out.envelope
                 } else {
                     tools.call(&name, &input)
                 };

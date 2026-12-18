@@ -162,6 +162,15 @@ impl Kind {
     }
 }
 
+/// Resolve Settings › AI's permission rule for `question` using the single
+/// authoritative [`Kind::of`] classifier.
+pub(crate) fn permission_rule_for_question(
+    question: &Question,
+    permissions: &Permissions,
+) -> Rule {
+    Kind::of(question).rule(permissions)
+}
+
 /// How the chat asks: a question the gate asks follows Settings › AI's
 /// rule for its kind (always allowed, denied, or a card); a card is not
 /// shown when the person already allowed this call, or every entry it
@@ -2742,8 +2751,18 @@ impl App {
     pub(super) fn run_chat_call(
         &mut self,
         ctx: &egui::Context,
+        request: ToolRequest,
+        allowed: bool,
+    ) {
+        self.run_chat_call_with_approvals(ctx, request, allowed, Vec::new());
+    }
+
+    fn run_chat_call_with_approvals(
+        &mut self,
+        ctx: &egui::Context,
         mut request: ToolRequest,
         allowed: bool,
+        approved_once: Vec<crate::engine_worker::ApprovedQuestion>,
     ) {
         let (chat_grant, reach) = match self.chat_grant() {
             Ok(both) => both,
@@ -3010,6 +3029,146 @@ impl App {
                 Err(req) => request = *req,
             }
         }
+        // Offload `script` verb execution off the main egui UI thread onto
+        // `EngineWorker` with per-call `DesktopCallGuard` enforcement (Co-op
+        // whole-file & reconciler, multi-board / container-metadata,
+        // `permissions.view`, and scoped Ask approvals — NEVER blanket `allowed`).
+        let is_script_verb = !request.run.as_ref().is_some_and(|r| r.entry)
+            && request.verb == sparksmith_assist::verbs::SCRIPT;
+        if is_script_verb {
+            let guard = crate::engine_worker::DesktopCallGuard {
+                coop_active,
+                coop_editing_live: self.project_sync.coop.is_editing_live(),
+                is_multi_board: self.project_workspace.is_multi_board(),
+                needs_container_io,
+                permissions,
+                allowed_session: self.assistant.allowed_session.clone(),
+                unasked: unasked.clone(),
+                approved_once: approved_once.clone(),
+            };
+            let turn_label = if request.run.is_none() {
+                self.assistant.turn.as_ref().map(|t| t.label.clone())
+            } else {
+                None
+            };
+            let spec = crate::engine_worker::ToolJobSpec {
+                opening: self.engine.opening(),
+                base_revision: rev_now,
+                base_document: self.engine.document().clone(),
+                fork: self.engine.fork(),
+                host: host.clone(),
+                grant: grant.clone(),
+                turn_label,
+                unasked: unasked.clone(),
+                always_edits: permissions.edits == Rule::Always,
+                always_files: permissions.files == Rule::Always,
+                always_view: permissions.view == Rule::Always,
+                request,
+                allowed: false,
+                script_guard: Some(guard.clone()),
+                online: self.assistant.session.online_source(),
+            };
+            match self.engine_worker.start_tool(ctx.clone(), spec) {
+                Ok(()) => return,
+                Err(spec) => {
+                    // Fallback if worker slot is already occupied: still enforce
+                    // the exact same per-call `DesktopCallGuard` on a forked engine
+                    // so no guard or Co-op invariant can ever be bypassed.
+                    let mut fork = spec.fork;
+                    let mut fallback_session = sparksmith_automation::Session::lending();
+                    if let Some(online) = spec.online {
+                        fallback_session.set_online(Some(online));
+                    }
+                    let (mut window, _, _) = self.window_for_assistant(busy);
+                    let (outcome, changes) =
+                        fallback_session.lend_file(&mut fork, &spec.host, |s| {
+                            crate::engine_worker::run_guarded_script(
+                                s,
+                                &spec.grant,
+                                None,
+                                Some(&mut window),
+                                &guard,
+                                spec.request.input.clone(),
+                            )
+                        });
+                    if let Some(question) = outcome.pending_question {
+                        self.hold_with_approvals(spec.request, question, approved_once);
+                        return;
+                    }
+                    if coop_active {
+                        if !outcome.coop_ops.is_empty() {
+                            if !self.project_sync.coop.is_editing_live() {
+                                let rev = self.engine.revision();
+                                let _ = spec.request.reply.send(Called {
+                                    envelope: json!({
+                                        "ok": false,
+                                        "error": {
+                                            "code": "coop.read_only_or_paused",
+                                            "message": "Assistant edits are refused while the Co-op Room is read-only or paused for resync. Nothing was changed."
+                                        }
+                                    }),
+                                    before: rev,
+                                    after: rev,
+                                });
+                                return;
+                            }
+                            match self.coop_apply_automated_ops(outcome.coop_ops) {
+                                Ok(_) => {
+                                    let after = self.engine.revision();
+                                    let mut env = outcome.called.envelope;
+                                    if env["ok"] == true
+                                        && let Some(obj) = env
+                                            .get_mut("result")
+                                            .and_then(serde_json::Value::as_object_mut)
+                                    {
+                                        obj.insert("revision".into(), json!(after));
+                                    }
+                                    let _ = spec.request.reply.send(Called {
+                                        envelope: env,
+                                        before: rev_now,
+                                        after,
+                                    });
+                                }
+                                Err(err) => {
+                                    let rev = self.engine.revision();
+                                    let _ = spec.request.reply.send(Called {
+                                        envelope: json!({
+                                            "ok": false,
+                                            "error": {
+                                                "code": "coop.refused",
+                                                "message": err.to_string(),
+                                            }
+                                        }),
+                                        before: rev,
+                                        after: rev,
+                                    });
+                                }
+                            }
+                            return;
+                        }
+                        let _ = spec.request.reply.send(outcome.called);
+                        return;
+                    }
+                    if fork.revision() != rev_now {
+                        let _ = self.adopt_assistant_worker_edit(
+                            rev_now,
+                            fork,
+                            "Script edit",
+                            turn.as_deref(),
+                            spec.turn_label.as_deref(),
+                        );
+                    }
+                    self.file_changes(changes, true);
+                    let _ = spec.request.reply.send(Called {
+                        envelope: outcome.called.envelope,
+                        before: rev_now,
+                        after: self.engine.revision(),
+                    });
+                    return;
+                }
+            }
+        }
+
         // Offload heavy assistant/workflow operations onto the background
         // `EngineWorker` thread whenever no interactive permission Ask is
         // pending, keeping the UI frame budget strictly under 4 ms.
@@ -3063,6 +3222,8 @@ impl App {
                 always_view: permissions.view == Rule::Always,
                 request,
                 allowed,
+                script_guard: None,
+                online: self.assistant.session.online_source(),
             };
             let _ = self.engine_worker.start_tool(ctx.clone(), spec);
             return;
@@ -3435,6 +3596,8 @@ impl App {
                         "message": "Not run: the person stopped the turn. Nothing was changed."
                     }
                 })));
+            } else if let Some(question) = done.pending_question {
+                self.hold_with_approvals(done.request, question, done.approved_once);
             } else {
                 if done.request.run.is_none()
                     && let Some(turn) = self.assistant.turn.as_mut()
@@ -3443,7 +3606,114 @@ impl App {
                     turn.metrics
                         .record_entries_timing(&entries, done.elapsed_ms);
                 }
-                if let Some(built) = done.built {
+                if done.coop_active {
+                    if !done.coop_ops.is_empty() {
+                        let rev_now = self.engine.revision();
+                        if !self.is_coop_room_active() || !self.project_sync.coop.is_editing_live()
+                        {
+                            let _ = done.request.reply.send(Called {
+                                envelope: json!({
+                                    "ok": false,
+                                    "error": {
+                                        "code": "coop.read_only_or_paused",
+                                        "message": "Assistant edits are refused while the Co-op Room is read-only or paused for resync. Nothing was changed."
+                                    }
+                                }),
+                                before: rev_now,
+                                after: rev_now,
+                            });
+                        } else if rev_now != done.base_revision {
+                            let _ = done.request.reply.send(Called {
+                                envelope: crate::engine_worker::stale_envelope(
+                                    &done.entry,
+                                    done.base_revision,
+                                    rev_now,
+                                ),
+                                before: rev_now,
+                                after: rev_now,
+                            });
+                        } else {
+                            let from = (done.base_revision, done.base_document);
+                            match self.coop_apply_automated_ops(done.coop_ops) {
+                                Ok(_) => {
+                                    let after = self.engine.revision();
+                                    if let Some(params) = done.view_open {
+                                        let (mut win, engine) = self.window_and_engine();
+                                        let _ = sparksmith_automation::WindowHost::open(
+                                            &mut win, engine, &params,
+                                        );
+                                    }
+                                    if let Some(objects) = done.view_select {
+                                        let (mut win, engine) = self.window_and_engine();
+                                        let _ = sparksmith_automation::WindowHost::select(
+                                            &mut win, engine, &objects,
+                                        );
+                                    }
+                                    if done.request.run.is_none()
+                                        && let Some(turn) = self.assistant.turn.as_mut()
+                                    {
+                                        turn.called(from, &self.engine);
+                                    }
+                                    let mut env = done.called.envelope;
+                                    if env["ok"] == true
+                                        && let Some(obj) = env
+                                            .get_mut("result")
+                                            .and_then(serde_json::Value::as_object_mut)
+                                    {
+                                        obj.insert("revision".into(), json!(after));
+                                    }
+                                    let _ = done.request.reply.send(Called {
+                                        envelope: env,
+                                        before: done.base_revision,
+                                        after,
+                                    });
+                                }
+                                Err(err) => {
+                                    let rev = self.engine.revision();
+                                    let _ = done.request.reply.send(Called {
+                                        envelope: json!({
+                                            "ok": false,
+                                            "error": {
+                                                "code": "coop.refused",
+                                                "message": err.to_string(),
+                                            }
+                                        }),
+                                        before: rev,
+                                        after: rev,
+                                    });
+                                }
+                            }
+                        }
+                    } else if done.built.is_some() {
+                        // Defense-in-depth: never adopt a raw forked engine while Co-op is active.
+                        let rev_now = self.engine.revision();
+                        let _ = done.request.reply.send(Called {
+                            envelope: json!({
+                                "ok": false,
+                                "error": {
+                                    "code": "coop.unsupported_assistant_op",
+                                    "message": "This assistant action cannot be replicated over a live Co-op Room; leave the Co-op Room first. Nothing was changed."
+                                }
+                            }),
+                            before: rev_now,
+                            after: rev_now,
+                        });
+                    } else {
+                        if let Some(params) = done.view_open {
+                            let (mut win, engine) = self.window_and_engine();
+                            let _ = sparksmith_automation::WindowHost::open(
+                                &mut win, engine, &params,
+                            );
+                        }
+                        if let Some(objects) = done.view_select {
+                            let (mut win, engine) = self.window_and_engine();
+                            let _ = sparksmith_automation::WindowHost::select(
+                                &mut win, engine, &objects,
+                            );
+                        }
+                        let _ = done.request.reply.send(done.called);
+                    }
+                } else if let Some(built) = done.built {
                     let rev_now = self.engine.revision();
                     if rev_now != done.base_revision {
                         let _ = done.request.reply.send(Called {
@@ -3517,6 +3787,18 @@ impl App {
                                 {
                                     turn.called(from, &self.engine);
                                 }
+                                if let Some(params) = done.view_open {
+                                    let (mut win, engine) = self.window_and_engine();
+                                    let _ = sparksmith_automation::WindowHost::open(
+                                        &mut win, engine, &params,
+                                    );
+                                }
+                                if let Some(objects) = done.view_select {
+                                    let (mut win, engine) = self.window_and_engine();
+                                    let _ = sparksmith_automation::WindowHost::select(
+                                        &mut win, engine, &objects,
+                                    );
+                                }
                                 self.file_changes(done.file_changes, true);
                                 let _ = done.request.reply.send(Called {
                                     envelope: done.called.envelope,
@@ -3538,6 +3820,18 @@ impl App {
                         }
                     }
                 } else {
+                    if let Some(params) = done.view_open {
+                        let (mut win, engine) = self.window_and_engine();
+                        let _ = sparksmith_automation::WindowHost::open(
+                            &mut win, engine, &params,
+                        );
+                    }
+                    if let Some(objects) = done.view_select {
+                        let (mut win, engine) = self.window_and_engine();
+                        let _ = sparksmith_automation::WindowHost::select(
+                            &mut win, engine, &objects,
+                        );
+                    }
                     if done.called.envelope["ok"] == true {
                         self.surface_mission_card(
                             ctx,
@@ -3763,6 +4057,17 @@ impl App {
 
     /// Hold `request` as an Ask card about `question`.
     fn hold(&mut self, request: ToolRequest, question: Question) {
+        self.hold_with_approvals(request, question, Vec::new());
+    }
+
+    /// Hold `request` as an Ask card about `question`, preserving any prior
+    /// scoped single-use approvals for a `script` call.
+    fn hold_with_approvals(
+        &mut self,
+        request: ToolRequest,
+        question: Question,
+        approved_once: Vec<crate::engine_worker::ApprovedQuestion>,
+    ) {
         let conversation = &mut self.assistant.conversation;
         let id = conversation.next_id();
         let command = sparksmith_automation::session::metadata::find(&question.command)
@@ -3779,6 +4084,7 @@ impl App {
             request,
             ask: id,
             question,
+            approved_once,
         });
     }
 
@@ -3806,7 +4112,22 @@ impl App {
             Allow::Once | Allow::Deny => {}
         }
         if allow != Allow::Deny {
-            self.run_chat_call(ctx, held.request, true);
+            let is_script_verb = !held.request.run.as_ref().is_some_and(|r| r.entry)
+                && held.request.verb == sparksmith_assist::verbs::SCRIPT;
+            if is_script_verb {
+                // NEVER re-run a script with blanket `allowed = true`: attach only
+                // the single approved question token (on Allow::Once) so every
+                // other nested `api.*` call still enforces its own permission rule.
+                let mut approved_once = held.approved_once;
+                if allow == Allow::Once && !session_rule {
+                    approved_once.push(crate::engine_worker::ApprovedQuestion::from_question(
+                        &held.question,
+                    ));
+                }
+                self.run_chat_call_with_approvals(ctx, held.request, false, approved_once);
+            } else {
+                self.run_chat_call(ctx, held.request, true);
+            }
         } else {
             let _ = held
                 .request

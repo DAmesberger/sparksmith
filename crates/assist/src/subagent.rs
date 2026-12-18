@@ -23,9 +23,10 @@
 //!     `X-Sparksmith-*` headers (`X-Sparksmith-Agent-Role`, `X-Sparksmith-Parent-Run-Id`) are
 //!     strictly scoped to `Provider::SparksmithAccount` by [`crate::model::openai::OpenAiBackend`].
 use crate::model::{
-    AgentRole, AiPrivacyMode, DesignPhase, HarnessHeaders, Message, ModelBackend, ModelProfile,
-    ModelRequest, Part, Role, StopReason, ToolSpec, new_harness_run_id,
+    AgentRole, AiPrivacyMode, Budget, DesignPhase, HarnessHeaders, Message, ModelBackend,
+    ModelProfile, ModelRequest, Part, Role, StopReason, ToolSpec, new_harness_run_id,
 };
+use crate::usage::Usage;
 use crate::verbs::Agent;
 use crate::{Error, Event, Result};
 use serde::{Deserialize, Serialize};
@@ -291,6 +292,15 @@ pub struct AgentDecision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changeset_id: Option<String>,
     pub turns_used: u32,
+    /// Model token usage accumulated across all requests made by this subagent.
+    #[serde(default)]
+    pub usage: Usage,
+    /// Total model requests attempted by this subagent (including any grace turn).
+    #[serde(default)]
+    pub requests_used: u32,
+    /// Whether any token counts reported by this subagent were estimated.
+    #[serde(default)]
+    pub usage_estimated: bool,
 }
 
 /// One recorded mutating verb call inside a `board_clone` sandbox.
@@ -582,6 +592,164 @@ pub struct ParentContext {
     pub ai_mode: Option<AiPrivacyMode>,
     pub hub_project: Option<String>,
     pub max_turns_override: Option<u32>,
+    /// Parent run/turn budget enforced across all concurrent subagent requests.
+    pub budget: Budget,
+    /// Requests already consumed by the parent before this `spawn_agents` call.
+    pub spent_requests: u32,
+    /// Token usage already consumed by the parent before this `spawn_agents` call.
+    pub spent_usage: Usage,
+    /// Start instant of the parent turn/run for enforcing `budget.max_duration`.
+    pub started: Option<Instant>,
+}
+
+/// Accounted result of executing `spawn_agents`, including aggregated token and
+/// request usage to fold back into the parent's `Tally` and `Meter`.
+#[derive(Clone, Debug)]
+pub struct SpawnAgentsOutcome {
+    pub envelope: Value,
+    pub usage: Usage,
+    pub requests: u32,
+    pub usage_estimated: bool,
+    pub decisions: Vec<AgentDecision>,
+}
+
+struct BudgetState {
+    requests: u32,
+    usage: Usage,
+}
+
+/// Thread-safe shared budget enforcer coordinating concurrent subagent workers
+/// against the parent's remaining [`Budget`].
+struct BudgetTracker {
+    budget: Budget,
+    started: Option<Instant>,
+    state: Mutex<BudgetState>,
+}
+
+impl BudgetTracker {
+    fn new(parent: &ParentContext) -> Self {
+        Self {
+            budget: parent.budget,
+            started: parent.started,
+            state: Mutex::new(BudgetState {
+                requests: parent.spent_requests,
+                usage: parent.spent_usage,
+            }),
+        }
+    }
+
+    fn check_exhausted_locked(&self, state: &BudgetState) -> std::result::Result<(), String> {
+        if let Some(max) = self.budget.max_requests
+            && state.requests >= max
+        {
+            return Err(format!("parent request budget exhausted ({max} requests)"));
+        }
+        if let Some(max) = self.budget.max_duration
+            && self.started.is_some_and(|s| s.elapsed() >= max)
+        {
+            return Err(format!(
+                "parent duration budget exhausted ({}s)",
+                max.as_secs()
+            ));
+        }
+        if let Some(max) = self.budget.max_output_tokens
+            && state.usage.output_tokens >= max
+        {
+            return Err(format!(
+                "parent output token budget exhausted ({max} output tokens)"
+            ));
+        }
+        if let Some(max) = self.budget.max_total_tokens {
+            let used = state
+                .usage
+                .prompt()
+                .saturating_add(state.usage.output_tokens);
+            if used >= max {
+                return Err(format!(
+                    "parent total token budget exhausted ({max} tokens)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_exhausted(&self) -> std::result::Result<(), String> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.check_exhausted_locked(&guard)
+    }
+
+    /// Atomically checks remaining parent budget and reserves one request slot
+    /// before a subagent dispatches a model request. Returns the clamped
+    /// `max_output_tokens` and optional remaining duration cap.
+    fn try_reserve_request(
+        &self,
+        desired_max_output: u32,
+    ) -> std::result::Result<(u32, Option<Duration>), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.check_exhausted_locked(&guard)?;
+
+        let mut max_output = desired_max_output;
+        if let Some(max) = self.budget.max_output_tokens {
+            let left = max.saturating_sub(guard.usage.output_tokens);
+            if left == 0 {
+                return Err(format!(
+                    "parent output token budget exhausted ({max} output tokens)"
+                ));
+            }
+            if let Ok(left_u32) = u32::try_from(left) {
+                max_output = max_output.min(left_u32);
+            }
+        }
+        if let Some(max) = self.budget.max_total_tokens {
+            let used = guard
+                .usage
+                .prompt()
+                .saturating_add(guard.usage.output_tokens);
+            let left = max.saturating_sub(used);
+            if left == 0 {
+                return Err(format!(
+                    "parent total token budget exhausted ({max} tokens)"
+                ));
+            }
+            if let Ok(left_u32) = u32::try_from(left) {
+                max_output = max_output.min(left_u32);
+            }
+        }
+        if max_output == 0 {
+            return Err("parent token budget leaves no room for output tokens".into());
+        }
+
+        let remaining_duration = match (self.budget.max_duration, self.started) {
+            (Some(max), Some(s)) => {
+                let left = max.saturating_sub(s.elapsed());
+                if left.is_zero() {
+                    return Err(format!(
+                        "parent duration budget exhausted ({}s)",
+                        max.as_secs()
+                    ));
+                }
+                Some(left)
+            }
+            _ => None,
+        };
+
+        guard.requests = guard.requests.saturating_add(1);
+        Ok((max_output, remaining_duration))
+    }
+
+    fn record_usage(&self, usage: &Usage) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.usage.add(usage);
+    }
 }
 
 /// Resolve and clamp per-subagent turn cap into `8..=12` (default `10`).
@@ -825,35 +993,63 @@ pub fn execute_spawn_agents(
     events: &mut dyn FnMut(Event),
     cancel: &AtomicBool,
 ) -> Value {
+    execute_spawn_agents_accounted(raw_input, parent, runtime, events, cancel).envelope
+}
+
+/// Parse & execute a `spawn_agents` coordinator tool call, returning both the
+/// transport envelope and the aggregated token/request usage across all spawned
+/// subagents so the parent can fold them into its [`crate::usage::Tally`] and
+/// [`crate::Meter`].
+pub fn execute_spawn_agents_accounted(
+    raw_input: &Value,
+    parent: &ParentContext,
+    runtime: &SubagentRuntime,
+    events: &mut dyn FnMut(Event),
+    cancel: &AtomicBool,
+) -> SpawnAgentsOutcome {
+    let refuse = |code: &str, message: String| SpawnAgentsOutcome {
+        envelope: crate::verbs::failure(code, message),
+        usage: Usage::default(),
+        requests: 0,
+        usage_estimated: false,
+        decisions: Vec::new(),
+    };
     let parsed: SpawnAgentsInput = match serde_json::from_value(raw_input.clone()) {
         Ok(parsed) => parsed,
         Err(err) => {
-            return crate::verbs::failure(
+            return refuse(
                 "subagent.invalid_input",
                 format!("invalid spawn_agents arguments: {err}"),
             );
         }
     };
     if let Err((code, message)) = validate_spawn_input(&parsed) {
-        return crate::verbs::failure(&code, message);
+        return refuse(&code, message);
     }
     if cancel.load(Ordering::Relaxed) {
-        return crate::verbs::failure(
+        return refuse(
             "subagent.cancelled",
             "Not run: the parent turn was stopped.".into(),
+        );
+    }
+    let tracker = BudgetTracker::new(parent);
+    if let Err(why) = tracker.check_exhausted() {
+        return refuse(
+            "subagent.budget_exceeded",
+            format!("Not run: {why}."),
         );
     }
     let snapshot = match (runtime.snapshot)() {
         Ok(snap) => snap,
         Err(err) => {
-            return crate::verbs::failure(
+            return refuse(
                 "subagent.snapshot_failed",
                 format!("could not snapshot project for subagents: {err}"),
             );
         }
     };
     if cancel.load(Ordering::Relaxed) {
-        return crate::verbs::failure(
+        return refuse(
             "subagent.cancelled",
             "Not run: the parent turn was stopped.".into(),
         );
@@ -886,22 +1082,39 @@ pub fn execute_spawn_agents(
         parent,
         snapshot,
         runtime,
+        &tracker,
         events,
         cancel,
     );
+
+    let mut total_usage = Usage::default();
+    let mut total_requests: u32 = 0;
+    let mut usage_estimated = false;
+    for decision in &decisions {
+        total_usage.add(&decision.usage);
+        total_requests = total_requests.saturating_add(decision.requests_used);
+        usage_estimated |= decision.usage_estimated;
+    }
 
     events(Event::SubagentGroupFinished {
         group_id: group_id.clone(),
         decisions: decisions.clone(),
     });
 
-    json!({
+    let envelope = json!({
         "ok": true,
         "result": {
             "group_id": group_id,
             "decisions": decisions,
         }
-    })
+    });
+    SpawnAgentsOutcome {
+        envelope,
+        usage: total_usage,
+        requests: total_requests,
+        usage_estimated,
+        decisions,
+    }
 }
 
 /// Execute an `apply_candidate` coordinator tool call.
@@ -1086,6 +1299,7 @@ fn run_fan_out_inner(
     parent: &ParentContext,
     snapshot: SubagentSnapshot,
     runtime: &SubagentRuntime,
+    budget_tracker: &BudgetTracker,
     events: &mut dyn FnMut(Event),
     cancel: &AtomicBool,
 ) -> Vec<AgentDecision> {
@@ -1125,11 +1339,43 @@ fn run_fan_out_inner(
                         break;
                     };
                     if cancel.load(Ordering::Relaxed) {
-                        let decision = cancelled_decision(task, 0);
+                        let decision = cancelled_decision(task, 0, Usage::default(), 0, false);
                         let _ = ev_tx.send(Event::SubagentTaskUpdated {
                             group_id: group_id.to_owned(),
                             task_id: task.id.clone(),
                             status: SubagentStatus::Cancelled,
+                            turns_used: 0,
+                            summary: Some(decision.summary.clone()),
+                            scorecard: None,
+                            changeset_id: None,
+                        });
+                        if let Ok(mut out) = results.lock()
+                            && let Some(slot) = out.get_mut(idx)
+                        {
+                            *slot = Some(decision);
+                        }
+                        continue;
+                    }
+                    if let Err(why) = budget_tracker.check_exhausted() {
+                        let decision = AgentDecision {
+                            id: task.id.clone(),
+                            role: task.role,
+                            isolation: task.isolation,
+                            status: SubagentStatus::Failed,
+                            summary: format!("Not run: {why}."),
+                            findings: Vec::new(),
+                            recommendations: Vec::new(),
+                            scorecard: None,
+                            changeset_id: None,
+                            turns_used: 0,
+                            usage: Usage::default(),
+                            requests_used: 0,
+                            usage_estimated: false,
+                        };
+                        let _ = ev_tx.send(Event::SubagentTaskUpdated {
+                            group_id: group_id.to_owned(),
+                            task_id: task.id.clone(),
+                            status: SubagentStatus::Failed,
                             turns_used: 0,
                             summary: Some(decision.summary.clone()),
                             scorecard: None,
@@ -1162,6 +1408,7 @@ fn run_fan_out_inner(
                         &base_grant,
                         online.clone(),
                         runtime,
+                        budget_tracker,
                         &ev_tx,
                         cancel,
                     );
@@ -1209,6 +1456,9 @@ fn run_fan_out_inner(
                     scorecard: None,
                     changeset_id: None,
                     turns_used: 0,
+                    usage: Usage::default(),
+                    requests_used: 0,
+                    usage_estimated: false,
                 }
             })
         })
@@ -1227,6 +1477,7 @@ fn run_single_subagent(
     base_grant: &Grant,
     online: Option<Arc<dyn sparksmith_automation::session::online::OnlineSource>>,
     runtime: &SubagentRuntime,
+    budget_tracker: &BudgetTracker,
     ev_tx: &mpsc::Sender<Event>,
     cancel: &AtomicBool,
 ) -> AgentDecision {
@@ -1244,6 +1495,9 @@ fn run_single_subagent(
                 scorecard: None,
                 changeset_id: None,
                 turns_used: 0,
+                usage: Usage::default(),
+                requests_used: 0,
+                usage_estimated: false,
             };
         }
     };
@@ -1275,6 +1529,9 @@ fn run_single_subagent(
     let mut recorded_mutations: Vec<RecordedMutation> = Vec::new();
     let mut ops_count: u32 = 0;
     let mut turns_used: u32 = 0;
+    let mut requests_used: u32 = 0;
+    let mut usage = Usage::default();
+    let mut usage_estimated = false;
     let mut final_text = String::new();
     let mut status = SubagentStatus::Completed;
     let mut inspect_dedupe = crate::chat::InspectDedupe::default();
@@ -1299,13 +1556,21 @@ fn run_single_subagent(
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return cancelled_decision(task, turns_used);
+            return cancelled_decision(task, turns_used, usage, requests_used, usage_estimated);
         }
         if turns_used >= max_turns {
             // Grant 1 final tool-free JSON grace turn so a subagent that hit
             // its turn cap while gathering data still emits a clean structured
-            // decision rather than throwing away all collected findings.
-            if ended_with_tool_calls && started.elapsed() < max_duration {
+            // decision rather than throwing away all collected findings — only
+            // when the parent's remaining budget permits an extra request.
+            if ended_with_tool_calls
+                && started.elapsed() < max_duration
+                && let Ok((grace_max_output, budget_timeout)) =
+                    budget_tracker.try_reserve_request(subagent_max_output.min(1_536))
+            {
+                requests_used = requests_used.saturating_add(1);
+                let local_timeout = max_duration.saturating_sub(started.elapsed());
+                let timeout = Some(budget_timeout.map_or(local_timeout, |t| local_timeout.min(t)));
                 messages.push(Message {
                     role: Role::User,
                     content: vec![Part::text(
@@ -1322,16 +1587,25 @@ fn run_single_subagent(
                     system,
                     tools: &[],
                     messages: &messages,
-                    max_output_tokens: subagent_max_output.min(1_536),
-                    timeout: Some(max_duration.saturating_sub(started.elapsed())),
+                    max_output_tokens: grace_max_output,
+                    timeout,
                     reasoning: Some(crate::model::reasoning::Reasoning::Low),
                     phase: parent.phase.map(DesignPhase::as_header),
                     ai_mode: parent.ai_mode.map(AiPrivacyMode::as_header),
                     hub_project: parent.hub_project.as_deref(),
                 };
                 if let Ok(grace_reply) = backend.stream(&grace_req, &mut |_| {}, cancel) {
+                    usage.add(&grace_reply.usage);
+                    usage_estimated |= grace_reply.usage_estimated;
+                    budget_tracker.record_usage(&grace_reply.usage);
                     if grace_reply.stop == StopReason::Stopped || cancel.load(Ordering::Relaxed) {
-                        return cancelled_decision(task, turns_used);
+                        return cancelled_decision(
+                            task,
+                            turns_used,
+                            usage,
+                            requests_used,
+                            usage_estimated,
+                        );
                     }
                     let grace_parts: Vec<&str> = grace_reply
                         .content
@@ -1360,6 +1634,18 @@ fn run_single_subagent(
             break;
         }
 
+        let (req_max_output, budget_timeout) =
+            match budget_tracker.try_reserve_request(subagent_max_output) {
+                Ok(allowance) => allowance,
+                Err(why) => {
+                    status = SubagentStatus::Failed;
+                    if final_text.trim().is_empty() {
+                        final_text = format!("Subagent stopped: {why}.");
+                    }
+                    break;
+                }
+            };
+        requests_used = requests_used.saturating_add(1);
         turns_used = turns_used.saturating_add(1);
         let mut child_harness = parent.harness.clone();
         child_harness.run_id = Some(child_run_id.clone());
@@ -1368,12 +1654,14 @@ fn run_single_subagent(
         child_harness.turn = Some(turns_used);
         backend.set_harness_headers(child_harness);
 
+        let local_timeout = max_duration.saturating_sub(started.elapsed());
+        let timeout = Some(budget_timeout.map_or(local_timeout, |t| local_timeout.min(t)));
         let request = ModelRequest {
             system,
             tools: &tools,
             messages: &messages,
-            max_output_tokens: subagent_max_output,
-            timeout: Some(max_duration.saturating_sub(started.elapsed())),
+            max_output_tokens: req_max_output,
+            timeout,
             reasoning: subagent_reasoning,
             phase: parent.phase.map(DesignPhase::as_header),
             ai_mode: parent.ai_mode.map(AiPrivacyMode::as_header),
@@ -1384,7 +1672,13 @@ fn run_single_subagent(
             Ok(reply) => reply,
             Err(err) => {
                 if cancel.load(Ordering::Relaxed) {
-                    return cancelled_decision(task, turns_used);
+                    return cancelled_decision(
+                        task,
+                        turns_used,
+                        usage,
+                        requests_used,
+                        usage_estimated,
+                    );
                 }
                 status = SubagentStatus::Failed;
                 final_text = format!("subagent model error: {err}");
@@ -1392,8 +1686,12 @@ fn run_single_subagent(
             }
         };
 
+        usage.add(&reply.usage);
+        usage_estimated |= reply.usage_estimated;
+        budget_tracker.record_usage(&reply.usage);
+
         if reply.stop == StopReason::Stopped || cancel.load(Ordering::Relaxed) {
-            return cancelled_decision(task, turns_used);
+            return cancelled_decision(task, turns_used, usage, requests_used, usage_estimated);
         }
 
         let text_parts: Vec<&str> = reply
@@ -1452,7 +1750,13 @@ fn run_single_subagent(
         let mut results: Vec<Part> = Vec::with_capacity(calls.len());
         for (call_id, name, mut input, malformed) in calls {
             if cancel.load(Ordering::Relaxed) {
-                return cancelled_decision(task, turns_used);
+                return cancelled_decision(
+                    task,
+                    turns_used,
+                    usage,
+                    requests_used,
+                    usage_estimated,
+                );
             }
             if let Some(why) = malformed {
                 results.push(Part::ToolResult {
@@ -1556,6 +1860,9 @@ fn run_single_subagent(
         scorecard,
         changeset_id,
         turns_used,
+        usage,
+        requests_used,
+        usage_estimated,
     }
 }
 
@@ -1674,7 +1981,13 @@ fn dispatch_subagent_tool(
     }
 }
 
-fn cancelled_decision(task: &SubagentTaskSpec, turns_used: u32) -> AgentDecision {
+fn cancelled_decision(
+    task: &SubagentTaskSpec,
+    turns_used: u32,
+    usage: Usage,
+    requests_used: u32,
+    usage_estimated: bool,
+) -> AgentDecision {
     AgentDecision {
         id: task.id.clone(),
         role: task.role,
@@ -1686,6 +1999,9 @@ fn cancelled_decision(task: &SubagentTaskSpec, turns_used: u32) -> AgentDecision
         scorecard: None,
         changeset_id: None,
         turns_used,
+        usage,
+        requests_used,
+        usage_estimated,
     }
 }
 

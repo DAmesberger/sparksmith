@@ -169,6 +169,8 @@ fn gate_3a_heavy_ops_run_off_ui_thread_on_engine_worker_and_autoroute_worker() -
         always_view: true,
         request: req,
         allowed: true,
+        script_guard: None,
+        online: None,
     };
     let start_t = Instant::now();
     ew.start_tool(ctx.clone(), spec)

@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 use wasmi::errors::{ErrorKind, MemoryError};
 use wasmi::{
     Caller, CompilationMode, Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits,
-    StoreLimitsBuilder, TrapCode, TypedFunc,
+    StoreLimitsBuilder, TrapCode, TypedFunc, TypedResumableCall,
 };
 
 /// Authoritative script engine identifier for format/manifest/contract locking.
@@ -41,12 +41,18 @@ pub const DEFAULT_JS_MEMORY_BYTES: u32 = 2 * 1024 * 1024;
 pub const DEFAULT_JS_STACK_BYTES: u32 = 128 * 1024;
 /// Default fuel budget for a single sandbox evaluation.
 pub const DEFAULT_EVAL_FUEL: u64 = 2_000_000;
-/// Wasm linear memory limit for AI dynamic workflow scripts (16 MiB).
+/// Wasm linear memory limit for AI dynamic workflow scripts (32 MiB).
 pub const WORKFLOW_WASM_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 /// QuickJS heap memory limit for AI dynamic workflow scripts (16 MiB).
 pub const WORKFLOW_JS_MEMORY_BYTES: u32 = 16 * 1024 * 1024;
 /// QuickJS C stack limit for AI dynamic workflow scripts (128 KiB).
 pub const WORKFLOW_JS_STACK_BYTES: u32 = 128 * 1024;
+/// Maximum UTF-8 byte length of a single string read across the guest-host boundary (8 MiB).
+pub const MAX_GUEST_STRING_BYTES: usize = 8 * 1024 * 1024;
+/// Dedicated fuel slice reserved for guest allocation while marshalling a host response.
+const HOST_MARSHAL_FUEL: u64 = 100_000;
+/// Fuel slice size for polling cancellation between resumable execution slices.
+const CANCEL_FUEL_SLICE: u64 = 1_000_000;
 
 /// Embedded QuickJS-ng 0.17.0 (MIT) Wasm reactor guest built by `guest/build.sh`.
 const GUEST_WASM: &[u8] = include_bytes!("../assets/quickjs_sandbox.wasm");
@@ -222,6 +228,7 @@ struct LiveInstance {
     sb_clear_slots: TypedFunc<(), ()>,
     sb_check_syntax: TypedFunc<(u32, u32), u64>,
     sb_compile_slot: TypedFunc<(u32, u32, u32), u64>,
+    sb_compile_body_slot: TypedFunc<(u32, u32, u32), u64>,
     sb_call_slot: TypedFunc<(u32, u32, u32, u32, u32), u64>,
     sb_eval_once: TypedFunc<(u32, u32, u32, u32, u32, u32), u64>,
 }
@@ -336,6 +343,9 @@ fn instantiate(limits: Limits) -> Result<LiveInstance, ScriptError> {
     let sb_compile_slot = instance
         .get_typed_func::<(u32, u32, u32), u64>(&store, "sb_compile_slot")
         .map_err(|e| ScriptError::Runtime(format!("missing sb_compile_slot: {e}")))?;
+    let sb_compile_body_slot = instance
+        .get_typed_func::<(u32, u32, u32), u64>(&store, "sb_compile_body_slot")
+        .map_err(|e| ScriptError::Runtime(format!("missing sb_compile_body_slot: {e}")))?;
     let sb_call_slot = instance
         .get_typed_func::<(u32, u32, u32, u32, u32), u64>(&store, "sb_call_slot")
         .map_err(|e| ScriptError::Runtime(format!("missing sb_call_slot: {e}")))?;
@@ -363,6 +373,7 @@ fn instantiate(limits: Limits) -> Result<LiveInstance, ScriptError> {
         sb_clear_slots,
         sb_check_syntax,
         sb_compile_slot,
+        sb_compile_body_slot,
         sb_call_slot,
         sb_eval_once,
     })
@@ -467,7 +478,17 @@ fn write_guest_response(
     let Some(alloc_len) = len.checked_add(1) else {
         return 0;
     };
-    let Ok(ptr) = alloc_fn.call(&mut *caller, alloc_len) else {
+    // Grant a small dedicated fuel slice for guest `sb_alloc` so low remaining
+    // script fuel never turns host response marshalling into an InternalError.
+    // Restore the exact remaining script fuel immediately afterward so fuel
+    // exhaustion still traps cleanly as `ScriptError::Budget`.
+    let saved_fuel = caller.get_fuel().ok();
+    let _ = caller.set_fuel(HOST_MARSHAL_FUEL);
+    let alloc_res = alloc_fn.call(&mut *caller, alloc_len);
+    if let Some(rem) = saved_fuel {
+        let _ = caller.set_fuel(rem);
+    }
+    let Ok(ptr) = alloc_res else {
         return 0;
     };
     if ptr == 0 {
@@ -491,10 +512,82 @@ fn read_guest_string(
     ptr: u32,
     len: u32,
 ) -> Result<String, String> {
-    let mut buf = vec![0u8; len as usize];
-    mem.read(&store, ptr as usize, &mut buf)
-        .map_err(|e| format!("failed to read guest memory: {e}"))?;
-    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 from guest: {e}"))
+    let ptr_usize =
+        usize::try_from(ptr).map_err(|_| "guest string pointer out of range".to_owned())?;
+    let len_usize =
+        usize::try_from(len).map_err(|_| "guest string length out of range".to_owned())?;
+    if len_usize > MAX_GUEST_STRING_BYTES {
+        return Err(format!(
+            "guest string length {len_usize} exceeds maximum {MAX_GUEST_STRING_BYTES} bytes"
+        ));
+    }
+    let mem_bytes = mem.data(&store);
+    let end = ptr_usize
+        .checked_add(len_usize)
+        .filter(|&end| end <= mem_bytes.len())
+        .ok_or_else(|| {
+            format!(
+                "guest string range {ptr_usize}..+{len_usize} out of bounds for {} bytes of guest memory",
+                mem_bytes.len()
+            )
+        })?;
+    std::str::from_utf8(&mem_bytes[ptr_usize..end])
+        .map(str::to_owned)
+        .map_err(|e| format!("invalid UTF-8 from guest: {e}"))
+}
+
+fn run_resumable_u64<Params: wasmi::WasmParams>(
+    store: &mut Store<StoreData>,
+    func: &TypedFunc<Params, u64>,
+    params: Params,
+    total_fuel: u64,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> Result<(u64, u64), ScriptError> {
+    if is_cancelled() {
+        return Err(ScriptError::Budget("script cancelled by caller".into()));
+    }
+    let mut remaining_budget = total_fuel.max(1);
+    let mut fuel_used: u64 = 0;
+    let mut slice = remaining_budget.min(CANCEL_FUEL_SLICE);
+    remaining_budget = remaining_budget.saturating_sub(slice);
+    if store.set_fuel(slice).is_err() {
+        return Err(ScriptError::Runtime("failed to set fuel".into()));
+    }
+    let mut state = func.call_resumable(&mut *store, params);
+    loop {
+        match state {
+            Ok(TypedResumableCall::Finished(val)) => {
+                let leftover = store.get_fuel().unwrap_or(0);
+                fuel_used = fuel_used.saturating_add(slice.saturating_sub(leftover));
+                return Ok((val, fuel_used));
+            }
+            Ok(TypedResumableCall::OutOfFuel(handle)) => {
+                let leftover = store.get_fuel().unwrap_or(0);
+                fuel_used = fuel_used.saturating_add(slice.saturating_sub(leftover));
+                if is_cancelled() {
+                    return Err(ScriptError::Budget("script cancelled by caller".into()));
+                }
+                if remaining_budget == 0 {
+                    return Err(ScriptError::Budget(
+                        "The script ran out of fuel (execution limit).".into(),
+                    ));
+                }
+                slice = remaining_budget.min(CANCEL_FUEL_SLICE);
+                remaining_budget = remaining_budget.saturating_sub(slice);
+                if store.set_fuel(slice).is_err() {
+                    return Err(ScriptError::Runtime("failed to set fuel".into()));
+                }
+                state = handle.resume(&mut *store);
+            }
+            Ok(TypedResumableCall::HostTrap(trap)) => {
+                return Err(ScriptError::Runtime(format!(
+                    "Sandbox host trap: {}",
+                    trap.host_error()
+                )));
+            }
+            Err(err) => return Err(classify_wasm_error(&err)),
+        }
+    }
 }
 
 fn classify_wasm_error(err: &wasmi::Error) -> ScriptError {
@@ -713,6 +806,52 @@ impl Sandbox {
         }
     }
 
+    /// Compile a raw strict-mode JS function body `(api, input) => { "use strict"; body }`
+    /// into `slot` (`0..MAX_SLOTS`) using QuickJS's strict `FunctionBody` grammar so
+    /// unbalanced delimiters (`}); ...`) cannot break out of the wrapper and zero
+    /// top-level code executes during compilation.
+    pub fn compile_body_slot(
+        &mut self,
+        slot: u32,
+        body_js: &str,
+        fuel: u64,
+    ) -> Result<u64, ScriptError> {
+        if slot >= MAX_SLOTS {
+            return Err(ScriptError::Budget(format!(
+                "script slot {slot} exceeds maximum {MAX_SLOTS}"
+            )));
+        }
+        let fuel = fuel.max(1);
+        let live = self.ensure_live()?;
+        if live.store.set_fuel(fuel).is_err() {
+            return Err(ScriptError::Runtime("failed to set fuel".into()));
+        }
+        let (ptr, len) = match Self::alloc_and_write(live, body_js.as_bytes()) {
+            Ok(v) => v,
+            Err(e) => {
+                self.live = None;
+                return Err(e);
+            }
+        };
+        let call_res = live
+            .sb_compile_body_slot
+            .call(&mut live.store, (slot, ptr, len));
+        let remaining = live.store.get_fuel().unwrap_or(0);
+        let fuel_used = fuel.saturating_sub(remaining);
+        match call_res {
+            Ok(packed) => {
+                let _ = live.store.set_fuel(HOST_MARSHAL_FUEL);
+                Self::free_buf(live, ptr);
+                Self::decode_guest_output(live, packed, fuel_used)?;
+                Ok(fuel_used)
+            }
+            Err(e) => {
+                self.live = None;
+                Err(classify_wasm_error(&e))
+            }
+        }
+    }
+
     /// Call a previously compiled function in `slot`.
     ///
     /// - If `api_methods` is non-empty, passes a frozen `api` object exposing those
@@ -725,6 +864,20 @@ impl Sandbox {
         input: Option<&Value>,
         host: Box<dyn HostApi>,
         fuel: u64,
+    ) -> Result<EvalOutcome, ScriptError> {
+        self.call_slot_cancellable(slot, api_methods, input, host, fuel, || false)
+    }
+
+    /// Call a previously compiled function in `slot`, polling `is_cancelled`
+    /// between bounded fuel slices so tight loops abort promptly on cancellation.
+    pub fn call_slot_cancellable(
+        &mut self,
+        slot: u32,
+        api_methods: &[&str],
+        input: Option<&Value>,
+        host: Box<dyn HostApi>,
+        fuel: u64,
+        is_cancelled: impl FnMut() -> bool,
     ) -> Result<EvalOutcome, ScriptError> {
         let fuel = fuel.max(1);
         let methods_bytes = if api_methods.is_empty() {
@@ -740,7 +893,7 @@ impl Sandbox {
         };
 
         let live = self.ensure_live()?;
-        if live.store.set_fuel(fuel).is_err() {
+        if live.store.set_fuel(fuel.max(HOST_MARSHAL_FUEL)).is_err() {
             return Err(ScriptError::Runtime("failed to set fuel".into()));
         }
         let (m_ptr, m_len) = match Self::alloc_and_write(live, &methods_bytes) {
@@ -758,29 +911,27 @@ impl Sandbox {
             }
         };
 
-        // Reset fuel right before the script invocation so allocation overhead is excluded.
-        if live.store.set_fuel(fuel).is_err() {
-            self.live = None;
-            return Err(ScriptError::Runtime("failed to set fuel".into()));
-        }
         live.store.data_mut().host = Some(host);
-        let call_res = live
-            .sb_call_slot
-            .call(&mut live.store, (slot, m_ptr, m_len, i_ptr, i_len));
+        let sb_call_slot = live.sb_call_slot;
+        let call_res = run_resumable_u64(
+            &mut live.store,
+            &sb_call_slot,
+            (slot, m_ptr, m_len, i_ptr, i_len),
+            fuel,
+            is_cancelled,
+        );
         live.store.data_mut().host = None;
 
-        let remaining = live.store.get_fuel().unwrap_or(0);
-        let fuel_used = fuel.saturating_sub(remaining);
         match call_res {
-            Ok(packed) => {
-                let _ = live.store.set_fuel(100_000);
+            Ok((packed, fuel_used)) => {
+                let _ = live.store.set_fuel(HOST_MARSHAL_FUEL);
                 Self::free_buf(live, i_ptr);
                 Self::free_buf(live, m_ptr);
                 Self::decode_guest_output(live, packed, fuel_used)
             }
             Err(e) => {
                 self.live = None;
-                Err(classify_wasm_error(&e))
+                Err(e)
             }
         }
     }
@@ -793,6 +944,20 @@ impl Sandbox {
         input: Option<&Value>,
         host: Box<dyn HostApi>,
         fuel: u64,
+    ) -> Result<EvalOutcome, ScriptError> {
+        self.eval_once_cancellable(wrapped_js, api_methods, input, host, fuel, || false)
+    }
+
+    /// Compile and invoke a JS function expression in one call, polling
+    /// `is_cancelled` between bounded fuel slices.
+    pub fn eval_once_cancellable(
+        &mut self,
+        wrapped_js: &str,
+        api_methods: &[&str],
+        input: Option<&Value>,
+        host: Box<dyn HostApi>,
+        fuel: u64,
+        is_cancelled: impl FnMut() -> bool,
     ) -> Result<EvalOutcome, ScriptError> {
         let fuel = fuel.max(1);
         let methods_bytes = if api_methods.is_empty() {
@@ -833,21 +998,20 @@ impl Sandbox {
             }
         };
 
-        if live.store.set_fuel(fuel).is_err() {
-            self.live = None;
-            return Err(ScriptError::Runtime("failed to set fuel".into()));
-        }
         live.store.data_mut().host = Some(host);
-        let call_res = live
-            .sb_eval_once
-            .call(&mut live.store, (c_ptr, c_len, m_ptr, m_len, i_ptr, i_len));
+        let sb_eval_once = live.sb_eval_once;
+        let call_res = run_resumable_u64(
+            &mut live.store,
+            &sb_eval_once,
+            (c_ptr, c_len, m_ptr, m_len, i_ptr, i_len),
+            fuel,
+            is_cancelled,
+        );
         live.store.data_mut().host = None;
 
-        let remaining = live.store.get_fuel().unwrap_or(0);
-        let fuel_used = fuel.saturating_sub(remaining);
         match call_res {
-            Ok(packed) => {
-                let _ = live.store.set_fuel(100_000);
+            Ok((packed, fuel_used)) => {
+                let _ = live.store.set_fuel(HOST_MARSHAL_FUEL);
                 Self::free_buf(live, i_ptr);
                 Self::free_buf(live, m_ptr);
                 Self::free_buf(live, c_ptr);
@@ -855,7 +1019,7 @@ impl Sandbox {
             }
             Err(e) => {
                 self.live = None;
-                Err(classify_wasm_error(&e))
+                Err(e)
             }
         }
     }
@@ -954,8 +1118,8 @@ mod tests {
     #[test]
     fn sandbox_enforces_syntax_fuel_memory_and_stack_limits() -> TestResult {
         let mut sb = Sandbox::new(Limits::workflow())?;
-        assert_eq!(Limits::workflow().wasm_memory_bytes, 16 * 1024 * 1024);
-        assert_eq!(Limits::workflow().js_memory_bytes, 4 * 1024 * 1024);
+        assert_eq!(Limits::workflow().wasm_memory_bytes, 32 * 1024 * 1024);
+        assert_eq!(Limits::workflow().js_memory_bytes, 16 * 1024 * 1024);
         assert_eq!(Limits::workflow().js_stack_bytes, 128 * 1024);
 
         let syn_err = sb
@@ -1016,6 +1180,176 @@ mod tests {
             .ok_or("expected memory error")?;
         assert!(matches!(mem, ScriptError::Budget(_)), "got {mem:?}");
 
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_blocks_generator_async_constructors_and_freezes_extra_prototypes() -> TestResult {
+        let mut sb = Sandbox::with_defaults()?;
+        for code in [
+            r#"(function() { "use strict"; return (function*(){}).constructor("return 42")().next().value; })"#,
+            r#"(function() { "use strict"; return (async function(){}).constructor("return 42")(); })"#,
+            r#"(function() { "use strict"; return (async function*(){}).constructor("return 42")(); })"#,
+            r#"(function() { "use strict"; return Object.getPrototypeOf((function*(){})()).constructor.constructor("return 42")(); })"#,
+            r#"(function() { "use strict"; TypeError.prototype.leak = 1; return 1; })"#,
+            r#"(function() { "use strict"; RangeError.prototype.leak = 1; return 1; })"#,
+            r#"(function() { "use strict"; Symbol.prototype.leak = 1; return 1; })"#,
+            r#"(function() { "use strict"; Object.getPrototypeOf([][Symbol.iterator]()).leak = 1; return 1; })"#,
+        ] {
+            let err = sb
+                .eval_once(code, &[], None, Box::new(NoopHost), DEFAULT_EVAL_FUEL)
+                .err()
+                .ok_or_else(|| format!("expected runtime error for {code}"))?;
+            assert!(
+                matches!(err, ScriptError::Runtime(_)),
+                "expected Runtime error for {code}, got {err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spoofed_sparksmith_kind_is_not_trusted_while_real_host_error_preserves_kind() -> TestResult {
+        let mut sb = Sandbox::with_defaults()?;
+        for spoof in [
+            r#"(function() { "use strict"; throw { __sparksmith_kind: "reference", message: "spoofed ref" }; })"#,
+            r#"(function() { "use strict"; throw { __sparksmith_kind: "compile", message: "spoofed compile" }; })"#,
+            r#"(function() { "use strict"; throw { __sparksmith_kind: "budget", message: "spoofed budget" }; })"#,
+            r#"(function(api) { "use strict"; try { api.missing(); } catch (e) { throw { __sparksmith_kind: "reference", message: "replaced" }; } })"#,
+        ] {
+            let err = sb
+                .eval_once(
+                    spoof,
+                    &["missing"],
+                    None,
+                    Box::new(EchoHost),
+                    DEFAULT_EVAL_FUEL,
+                )
+                .err()
+                .ok_or_else(|| format!("expected error for {spoof}"))?;
+            assert!(
+                matches!(err, ScriptError::Runtime(_)),
+                "spoofed exception must be Runtime, got {err:?} for {spoof}"
+            );
+        }
+
+        // Catching and rethrowing the genuine host Error preserves its Reference kind.
+        let rethrown = sb
+            .eval_once(
+                r#"(function(api) { "use strict"; try { api.missing(); } catch (e) { throw e; } })"#,
+                &["missing"],
+                None,
+                Box::new(EchoHost),
+                DEFAULT_EVAL_FUEL,
+            )
+            .err()
+            .ok_or("expected reference error on rethrow")?;
+        assert!(
+            matches!(rethrown, ScriptError::Reference(ref m) if m.contains("NOPE")),
+            "got {rethrown:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_guest_string_rejects_oversized_and_out_of_bounds_lengths() -> TestResult {
+        let sb = Sandbox::with_defaults()?;
+        let live = sb.live.as_ref().ok_or("expected live instance")?;
+        assert!(read_guest_string(&live.memory, &live.store, 0, u32::MAX).is_err());
+        let over_cap = u32::try_from(MAX_GUEST_STRING_BYTES + 1)?;
+        assert!(read_guest_string(&live.memory, &live.store, 0, over_cap).is_err());
+        assert!(read_guest_string(&live.memory, &live.store, u32::MAX - 4, 16).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn compile_body_slot_rejects_wrapper_breakout_and_executes_valid_body() -> TestResult {
+        let mut sb = Sandbox::with_defaults()?;
+        for breakout in [
+            "}); (function() { return 1337; ",
+            "} (function(){ return 1; })(); function x() {",
+            "} + function() {",
+            "}, m() {",
+            "}); return 42; (",
+        ] {
+            let err = sb
+                .compile_body_slot(0, breakout, DEFAULT_COMPILE_FUEL)
+                .err()
+                .ok_or_else(|| format!("expected compile error for breakout: {breakout}"))?;
+            assert!(
+                matches!(err, ScriptError::Compile(_)),
+                "expected Compile error for {breakout}, got {err:?}"
+            );
+        }
+
+        let compile_fuel = sb.compile_body_slot(
+            0,
+            "return api.add(input.a, 2);",
+            DEFAULT_COMPILE_FUEL,
+        )?;
+        assert!(compile_fuel > 0);
+        let out = sb.call_slot(
+            0,
+            &["add"],
+            Some(&json!({"a": 40})),
+            Box::new(EchoHost),
+            DEFAULT_EVAL_FUEL,
+        )?;
+        assert_eq!(out.value, Some(json!(42)));
+        Ok(())
+    }
+
+    #[test]
+    fn low_fuel_host_response_reports_budget_instead_of_internal_error() -> TestResult {
+        let mut sb = Sandbox::with_defaults()?;
+        sb.compile_body_slot(
+            0,
+            "let acc = 0; for (let i = 0; i < 200; i++) { acc = api.add(acc, 1); } return acc;",
+            DEFAULT_COMPILE_FUEL,
+        )?;
+        for fuel in [5_000u64, 15_000, 30_000, 60_000, 120_000] {
+            if let Err(err) = sb.call_slot(0, &["add"], None, Box::new(EchoHost), fuel) {
+                assert!(
+                    matches!(err, ScriptError::Budget(_)),
+                    "fuel={fuel} must report Budget, never InternalError/Runtime, got {err:?}"
+                );
+                let _ = sb.compile_body_slot(
+                    0,
+                    "let acc = 0; for (let i = 0; i < 200; i++) { acc = api.add(acc, 1); } return acc;",
+                    DEFAULT_COMPILE_FUEL,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancellable_tight_loop_aborts_promptly() -> TestResult {
+        let mut sb = Sandbox::with_defaults()?;
+        sb.compile_body_slot(0, "while (true) {}", DEFAULT_COMPILE_FUEL)?;
+        let mut polls: u32 = 0;
+        let err = sb
+            .call_slot_cancellable(
+                0,
+                &[],
+                None,
+                Box::new(NoopHost),
+                1_000_000_000,
+                || {
+                    polls = polls.saturating_add(1);
+                    polls >= 4
+                },
+            )
+            .err()
+            .ok_or("expected cancellation error")?;
+        assert!(
+            matches!(err, ScriptError::Budget(ref m) if m.contains("cancelled")),
+            "expected cancelled Budget error, got {err:?}"
+        );
+        assert_eq!(
+            polls, 4,
+            "should abort on the exact fuel slice when cancellation triggers"
+        );
         Ok(())
     }
 }

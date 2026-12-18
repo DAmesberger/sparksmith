@@ -11,13 +11,13 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 OUT_WASM="${REPO_ROOT}/crates/script/assets/quickjs_sandbox.wasm"
 
 QJS_SRC="$(nix build --no-link --print-out-paths --impure --expr \
-  '((builtins.getFlake "'"${REPO_ROOT}"'").inputs.nixpkgs.legacyPackages.x86_64-linux).quickjs-ng.src')"
+  '((builtins.getFlake "path:'"${REPO_ROOT}"'").inputs.nixpkgs.legacyPackages.x86_64-linux).quickjs-ng.src')"
 WASI_CC_DIR="$(nix build --no-link --print-out-paths --impure --expr \
-  '((builtins.getFlake "'"${REPO_ROOT}"'").inputs.nixpkgs.legacyPackages.x86_64-linux).pkgsCross.wasi32.stdenv.cc')"
+  '((builtins.getFlake "path:'"${REPO_ROOT}"'").inputs.nixpkgs.legacyPackages.x86_64-linux).pkgsCross.wasi32.stdenv.cc')"
 WASI_BINTOOLS_DIR="$(nix build --no-link --print-out-paths --impure --expr \
-  '((builtins.getFlake "'"${REPO_ROOT}"'").inputs.nixpkgs.legacyPackages.x86_64-linux).pkgsCross.wasi32.stdenv.cc.bintools')"
+  '((builtins.getFlake "path:'"${REPO_ROOT}"'").inputs.nixpkgs.legacyPackages.x86_64-linux).pkgsCross.wasi32.stdenv.cc.bintools')"
 WASI_LLD_DIR="$(nix build --no-link --print-out-paths --impure --expr \
-  '((builtins.getFlake "'"${REPO_ROOT}"'").inputs.nixpkgs.legacyPackages.x86_64-linux).pkgsCross.wasi32.stdenv.cc.bintools.bintools')"
+  '((builtins.getFlake "path:'"${REPO_ROOT}"'").inputs.nixpkgs.legacyPackages.x86_64-linux).pkgsCross.wasi32.stdenv.cc.bintools.bintools')"
 export PATH="${WASI_LLD_DIR}/bin:${WASI_BINTOOLS_DIR}/bin:${WASI_CC_DIR}/bin:${PATH}"
 WASI_CLANG="${WASI_CC_DIR}/bin/wasm32-unknown-wasip1-clang"
 
@@ -53,7 +53,7 @@ LDFLAGS=(
   -Wl,--strip-all
   -Wl,-z,stack-size=524288
   -Wl,--initial-memory=2097152
-  -Wl,--max-memory=16777216
+  -Wl,--max-memory=33554432
 )
 
 "${WASI_CLANG}" "${CFLAGS[@]}" -c "${QJS_SRC}/quickjs.c" -o "${TMP_DIR}/quickjs.o"
