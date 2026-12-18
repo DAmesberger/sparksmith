@@ -972,11 +972,13 @@ mod tests {
                 id: TerminalId(1),
                 name: "P1".into(),
                 class: TerminalClass::Electrical(Default::default()),
+                note: None,
             },
             Terminal {
                 id: TerminalId(2),
                 name: "P2".into(),
                 class: TerminalClass::Electrical(Default::default()),
+                note: None,
             },
         ];
         proj.library.components.push(comp);

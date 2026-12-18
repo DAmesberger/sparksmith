@@ -329,6 +329,7 @@ fn make_board_with_port(
             id: TerminalId((i + 1) as u32),
             name: (i + 1).to_string(),
             class: TerminalClass::Electrical(TerminalFunctions::default()),
+            note: None,
         })
         .collect();
     conn_comp.definition = ComponentDefinition {
@@ -433,11 +434,13 @@ fn add_intra_board_net_tie(
                 id: TerminalId(1),
                 name: "1".into(),
                 class: TerminalClass::Electrical(TerminalFunctions::default()),
+                note: None,
             },
             Terminal {
                 id: TerminalId(2),
                 name: "2".into(),
                 class: TerminalClass::Electrical(TerminalFunctions::default()),
+                note: None,
             },
         ],
         ties: vec![TieSpec {
@@ -2509,6 +2512,7 @@ fn make_clean_board_with_component(
         id: TerminalId(1),
         name: "1".into(),
         class: TerminalClass::Electrical(TerminalFunctions::default()),
+        note: None,
     }];
     let comp_id = comp.id;
 

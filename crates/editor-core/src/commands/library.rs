@@ -961,6 +961,67 @@ fn apply_datasheet(
     })
 }
 
+/// Common corporate suffixes stripped from the end of a manufacturer name when
+/// checking lineage compatibility (only while at least one root word remains).
+const MANUFACTURER_SUFFIXES: &[&str] = &[
+    "inc",
+    "incorporated",
+    "corp",
+    "corporation",
+    "ltd",
+    "limited",
+    "llc",
+    "gmbh",
+    "ag",
+    "co",
+    "company",
+    "systems",
+    "semiconductor",
+    "semiconductors",
+    "electronics",
+    "technologies",
+    "technology",
+    "microelectronics",
+    "devices",
+    "products",
+];
+
+fn normalize_manufacturer_words(raw: &str) -> Vec<String> {
+    let mut words: Vec<String> = raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    while words.len() > 1
+        && words
+            .last()
+            .is_some_and(|w| MANUFACTURER_SUFFIXES.contains(&w.as_str()))
+    {
+        words.pop();
+    }
+    words
+}
+
+/// Whether two manufacturer strings denote the same vendor for Part lineage
+/// reuse on the same component and MPN (exact case-insensitive match, equal
+/// suffix-stripped root words, or a strict token-prefix match of non-empty
+/// normalized words).
+fn manufacturers_compatible(a: &str, b: &str) -> bool {
+    let a_trim = a.trim();
+    let b_trim = b.trim();
+    if a_trim.eq_ignore_ascii_case(b_trim) {
+        return true;
+    }
+    let words_a = normalize_manufacturer_words(a_trim);
+    let words_b = normalize_manufacturer_words(b_trim);
+    if words_a.is_empty() || words_b.is_empty() {
+        return false;
+    }
+    words_a == words_b
+        || (words_a.len() < words_b.len() && words_b.starts_with(&words_a))
+        || (words_b.len() < words_a.len() && words_a.starts_with(&words_b))
+}
+
 /// `library.draft_part`: a new Part draft named "<manufacturer> <mpn>"
 /// pinning `component`'s draft (its pending revision) or latest revision
 /// and the binding that revision lists.
@@ -1031,30 +1092,44 @@ fn draft_part_id(
             )));
         }
     };
-    let same_part = |existing: &library::PartDefinition| {
-        existing.component.id == component
-            && existing.manufacturer.trim().eq_ignore_ascii_case(manufacturer)
-            && existing.mpn.trim().eq_ignore_ascii_case(mpn)
+    let find_draft = |matcher: &dyn Fn(&library::PartDefinition) -> bool| {
+        document.drafts.items.iter().find_map(|draft| {
+            if let Definition::Part(existing) = &draft.definition
+                && matcher(existing)
+            {
+                Some((draft.id, draft.meta.clone(), (**existing).clone()))
+            } else {
+                None
+            }
+        })
     };
-    let existing_draft = document.drafts.items.iter().find_map(|draft| {
-        if let Definition::Part(existing) = &draft.definition
-            && same_part(existing)
-        {
-            Some((draft.id, draft.meta.clone(), (**existing).clone()))
-        } else {
-            None
-        }
-    });
-    let existing_published = if existing_draft.is_none() {
+    let find_published = |matcher: &dyn Fn(&library::PartDefinition) -> bool| {
         document
             .project
             .library
             .latest_parts()
             .into_iter()
-            .find(|p| same_part(&p.definition) && document.drafts.get(p.id).is_none())
+            .find(|p| matcher(&p.definition) && document.drafts.get(p.id).is_none())
             .map(|p| (p.id, p.revision, p.meta.clone(), p.definition.clone()))
+    };
+    let exact_part = |existing: &library::PartDefinition| {
+        existing.component.id == component
+            && existing.manufacturer.trim().eq_ignore_ascii_case(manufacturer)
+            && existing.mpn.trim().eq_ignore_ascii_case(mpn)
+    };
+    let compatible_part = |existing: &library::PartDefinition| {
+        existing.component.id == component
+            && manufacturers_compatible(&existing.manufacturer, manufacturer)
+            && existing.mpn.trim().eq_ignore_ascii_case(mpn)
+    };
+    let (existing_draft, existing_published) = if let Some(draft) = find_draft(&exact_part) {
+        (Some(draft), None)
+    } else if let Some(published) = find_published(&exact_part) {
+        (None, Some(published))
+    } else if let Some(draft) = find_draft(&compatible_part) {
+        (Some(draft), None)
     } else {
-        None
+        (None, find_published(&compatible_part))
     };
 
     let (meta, mut part) = match (&existing_draft, &existing_published) {
@@ -1644,5 +1719,49 @@ pub(crate) fn apply_library(
             }
             Ok(outcome)
         }
+    }
+}
+
+#[cfg(test)]
+mod manufacturer_tests {
+    use super::manufacturers_compatible;
+
+    #[test]
+    fn manufacturers_compatible_matches_corporate_suffix_and_token_prefix_aliases() {
+        assert!(manufacturers_compatible("Espressif Systems", "Espressif"));
+        assert!(manufacturers_compatible(
+            "Espressif Systems (Shanghai) Co., Ltd.",
+            "Espressif"
+        ));
+        assert!(manufacturers_compatible("Diodes Incorporated", "Diodes"));
+        assert!(manufacturers_compatible("Diodes Inc.", "Diodes Incorporated"));
+        assert!(manufacturers_compatible("Winbond Electronics", "Winbond"));
+        assert!(manufacturers_compatible(
+            "Microchip Technology Inc.",
+            "Microchip"
+        ));
+        assert!(manufacturers_compatible(
+            "Texas Instruments",
+            "Texas Instruments Incorporated"
+        ));
+        assert!(manufacturers_compatible(
+            "Raspberry Pi Ltd",
+            "Raspberry Pi"
+        ));
+        assert!(manufacturers_compatible("Systems Inc.", "Systems"));
+    }
+
+    #[test]
+    fn manufacturers_compatible_keeps_distinct_vendors_separate() {
+        assert!(!manufacturers_compatible("TI", "ST"));
+        assert!(!manufacturers_compatible("NXP", "Onsemi"));
+        assert!(!manufacturers_compatible(
+            "Analog Devices",
+            "Texas Instruments"
+        ));
+        assert!(!manufacturers_compatible("ST", "STMicroelectronics"));
+        assert!(!manufacturers_compatible("Microchip", "STMicroelectronics"));
+        assert!(!manufacturers_compatible("Espressif", ""));
+        assert!(!manufacturers_compatible("---", "Espressif"));
     }
 }

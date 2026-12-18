@@ -2103,6 +2103,7 @@ mod tests {
                 gpio: None,
                 options: Vec::new(),
             }),
+            note: None,
         };
 
         let bind_rev = tpl_bind.revision;
@@ -2183,11 +2184,13 @@ mod tests {
                 id: TerminalId(1),
                 name: "1".into(),
                 class: TerminalClass::Electrical(Default::default()),
+                note: None,
             },
             Terminal {
                 id: TerminalId(2),
                 name: "2".into(),
                 class: TerminalClass::Electrical(Default::default()),
+                note: None,
             },
         ];
         proj.library.components.push(rc);
@@ -2539,6 +2542,7 @@ mod tests {
                     id: TerminalId(i),
                     name: format!("{i}"),
                     class: TerminalClass::Electrical(Default::default()),
+                    note: None,
                 })
                 .collect();
             proj.library.components.push(comp);

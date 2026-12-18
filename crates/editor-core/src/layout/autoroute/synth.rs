@@ -1432,6 +1432,7 @@ impl BoardBuilder {
                 id: tid,
                 name: format!("{}", i + 1),
                 class: passive_terminal_class(fid)?,
+                note: None,
             });
             pkg_terminals.push(PackageTerminal {
                 id: ptid,

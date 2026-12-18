@@ -1468,6 +1468,7 @@ fn pin_metadata_inspector_renders_drive_signal_electrical_reserved_and_source_in
             id: res_id,
             name: "RSVD_1".into(),
             class: TerminalClass::Reserved,
+            note: None,
         });
         let nc_local = comp.next_local;
         comp.next_local += 1;
@@ -1476,6 +1477,7 @@ fn pin_metadata_inspector_renders_drive_signal_electrical_reserved_and_source_in
             id: nc_id,
             name: "NC_2".into(),
             class: TerminalClass::DeviceNc,
+            note: None,
         });
         (first_id, fn_id, res_id, nc_id)
     };

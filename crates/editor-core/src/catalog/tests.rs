@@ -1879,6 +1879,7 @@ fn build_multi_pin_definitions(
             id: tid,
             name: format!("P{num}"),
             class: TerminalClass::Electrical(TerminalFunctions::fixed(fid, Direction::Passive)),
+            note: None,
         });
         mappings.push(TerminalMap {
             package_terminal: ptid,
@@ -2373,5 +2374,222 @@ fn mpn_filter_excludes_generic_component_without_part_and_matches_real_part() ->
         mpn_after.results[0].entry.mpn.as_deref(),
         Some("ULN2803ADWR")
     );
+    Ok(())
+}
+
+/// `library.draft_part` reuses an existing Part lineage on the same component
+/// and MPN when the manufacturer differs by a corporate suffix (e.g.
+/// `"Espressif Systems"` vs `"Espressif"`, `"Diodes Incorporated"` vs
+/// `"Diodes"`), while keeping genuinely distinct manufacturers and different
+/// MPNs/components as separate Part lineages.
+#[test]
+fn draft_part_reuses_lineage_across_manufacturer_suffix_aliases_only() -> TestResult {
+    use crate::Operation;
+    use crate::commands::{LibraryCommand, Outcome};
+    use crate::library::{Definition, Published};
+
+    let mut project = crate::model::Project::new(&crate::NewBoard::fixture());
+    let comp_a = project.allocate_definition()?;
+    let sym_a = project.allocate_definition()?;
+    let pkg_a = project.allocate_definition()?;
+    let fp_a = project.allocate_definition()?;
+    let bind_a = project.allocate_definition()?;
+    let part_espressif = project.allocate_definition()?;
+
+    let comp_b = project.allocate_definition()?;
+    let sym_b = project.allocate_definition()?;
+    let pkg_b = project.allocate_definition()?;
+    let fp_b = project.allocate_definition()?;
+    let bind_b = project.allocate_definition()?;
+    let part_diodes = project.allocate_definition()?;
+
+    let mut add_component = |comp, sym, pkg, fp, bind, name: &str| -> TestResult {
+        for edit in build_multi_pin_definitions(
+            comp,
+            sym,
+            pkg,
+            fp,
+            bind,
+            Revision::FIRST,
+            name,
+            "QFN",
+            4,
+            0.5,
+            [3.0, 3.0, 1.0],
+        )? {
+            match edit.definition {
+                Definition::Component(d) => project.library.components.push(Published {
+                    id: edit.id,
+                    revision: Revision::FIRST,
+                    meta: edit.meta,
+                    definition: d,
+                }),
+                Definition::Symbol(d) => project.library.symbols.push(Published {
+                    id: edit.id,
+                    revision: Revision::FIRST,
+                    meta: edit.meta,
+                    definition: d,
+                }),
+                Definition::Package(d) => project.library.packages.push(Published {
+                    id: edit.id,
+                    revision: Revision::FIRST,
+                    meta: edit.meta,
+                    definition: d,
+                }),
+                Definition::Footprint(d) => project.library.footprints.push(Published {
+                    id: edit.id,
+                    revision: Revision::FIRST,
+                    meta: edit.meta,
+                    definition: d,
+                }),
+                Definition::Binding(d) => project.library.bindings.push(Published {
+                    id: edit.id,
+                    revision: Revision::FIRST,
+                    meta: edit.meta,
+                    definition: d,
+                }),
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    add_component(comp_a, sym_a, pkg_a, fp_a, bind_a, "ESP32-S3-WROOM-1")?;
+    add_component(comp_b, sym_b, pkg_b, fp_b, bind_b, "AP2112K-3.3")?;
+
+    project.library.parts.push(Published {
+        id: part_espressif,
+        revision: Revision::FIRST,
+        meta: DefinitionMeta {
+            name: "Espressif Systems ESP32-S3-WROOM-1-N16R8".into(),
+            description: String::new(),
+            provenance: "preset".into(),
+        },
+        definition: PartDefinition {
+            manufacturer: "Espressif Systems".into(),
+            mpn: "ESP32-S3-WROOM-1-N16R8".into(),
+            component: ComponentRef::new(comp_a, Revision::FIRST),
+            binding: BindingRef::new(bind_a, Revision::FIRST),
+            ..PartDefinition::default()
+        },
+    });
+    project.library.parts.push(Published {
+        id: part_diodes,
+        revision: Revision::FIRST,
+        meta: DefinitionMeta {
+            name: "Diodes Incorporated AP2112K-3.3TRG1".into(),
+            description: String::new(),
+            provenance: "preset".into(),
+        },
+        definition: PartDefinition {
+            manufacturer: "Diodes Incorporated".into(),
+            mpn: "AP2112K-3.3TRG1".into(),
+            component: ComponentRef::new(comp_b, Revision::FIRST),
+            binding: BindingRef::new(bind_b, Revision::FIRST),
+            ..PartDefinition::default()
+        },
+    });
+
+    let mut engine = Engine::from_file(EditorFile {
+        version: FILE_VERSION,
+        project,
+        drafts: Drafts::default(),
+    })?;
+
+    // 1. "Espressif" reuses published "Espressif Systems" on the same component + MPN.
+    let Outcome::DraftCreated { id: reused_esp } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_a,
+            manufacturer: "Espressif".into(),
+            mpn: "ESP32-S3-WROOM-1-N16R8".into(),
+            binding: None,
+            datasheet: None,
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated for Espressif".into());
+    };
+    assert_eq!(reused_esp, part_espressif);
+
+    // 2. Subsequent call with full legal name updates the same draft in place.
+    let Outcome::DraftCreated { id: reused_esp2 } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_a,
+            manufacturer: "Espressif Systems (Shanghai) Co., Ltd.".into(),
+            mpn: "ESP32-S3-WROOM-1-N16R8".into(),
+            binding: None,
+            datasheet: None,
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated for Espressif Systems".into());
+    };
+    assert_eq!(reused_esp2, part_espressif);
+
+    // 3. "Diodes" reuses published "Diodes Incorporated" on comp_b + AP2112K-3.3TRG1.
+    let Outcome::DraftCreated { id: reused_diodes } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_b,
+            manufacturer: "Diodes".into(),
+            mpn: "AP2112K-3.3TRG1".into(),
+            binding: None,
+            datasheet: None,
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated for Diodes".into());
+    };
+    assert_eq!(reused_diodes, part_diodes);
+
+    // 4. Distinct manufacturer on the SAME component + MPN allocates a separate Part.
+    let Outcome::DraftCreated { id: distinct_maker } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_b,
+            manufacturer: "Onsemi".into(),
+            mpn: "AP2112K-3.3TRG1".into(),
+            binding: None,
+            datasheet: None,
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated for distinct manufacturer".into());
+    };
+    assert_ne!(distinct_maker, part_diodes);
+
+    // 5. Same manufacturer alias on a DIFFERENT component allocates a separate Part.
+    let Outcome::DraftCreated { id: other_comp } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_b,
+            manufacturer: "Espressif".into(),
+            mpn: "ESP32-S3-WROOM-1-N16R8".into(),
+            binding: None,
+            datasheet: None,
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated for different component".into());
+    };
+    assert_ne!(other_comp, part_espressif);
+
+    // 6. Same component + compatible manufacturer but DIFFERENT MPN allocates a separate Part.
+    let Outcome::DraftCreated { id: other_mpn } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_a,
+            manufacturer: "Espressif".into(),
+            mpn: "ESP32-S3-WROOM-1-N8R8".into(),
+            binding: None,
+            datasheet: None,
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated for different MPN".into());
+    };
+    assert_ne!(other_mpn, part_espressif);
+
     Ok(())
 }

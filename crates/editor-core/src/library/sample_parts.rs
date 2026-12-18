@@ -163,6 +163,7 @@ fn sample(name: &str, kind: Kind<'_>, refs: SampleRefs, layout: Layout) -> Resul
                             function,
                             Direction::Passive,
                         )),
+                        note: None,
                     })
                     .collect(),
                 resources: vec![],

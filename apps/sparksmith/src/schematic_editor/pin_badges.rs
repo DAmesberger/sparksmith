@@ -455,6 +455,7 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(2),
@@ -479,11 +480,13 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(3),
                     name: "RSVD0".to_owned(),
                     class: TerminalClass::Reserved,
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(4),
@@ -501,6 +504,7 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 },
             ],
             pin_rules: vec![PinRule {

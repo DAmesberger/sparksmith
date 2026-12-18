@@ -2208,6 +2208,7 @@ fn component_body(
                     id: *id,
                     name: (*name).to_owned(),
                     class: TerminalClass::Electrical(functions),
+                    note: None,
                 }
             })
             .collect(),

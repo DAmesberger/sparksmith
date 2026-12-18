@@ -1931,6 +1931,7 @@ mod tests {
                     id: TerminalId(idx),
                     name: format!("P{idx}"),
                     class: TerminalClass::Electrical(Default::default()),
+                    note: None,
                 })
                 .collect();
             proj.library.components.push(comp);

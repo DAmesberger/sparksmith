@@ -5737,6 +5737,7 @@ mod tests {
                             id: TerminalId(t),
                             name: t.to_string(),
                             class: template_term_class.clone(),
+                            note: None,
                         })
                         .collect(),
                     representations: vec![crate::ids::SymbolRef::new(sym_id, Revision::FIRST)],

@@ -29,6 +29,7 @@ fn an_end_cannot_be_listed_twice() {
                         crate::functions::Direction::Passive,
                     ),
                 ),
+                note: None,
             })
             .to_vec(),
         ..Default::default()

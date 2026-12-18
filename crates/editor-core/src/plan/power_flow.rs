@@ -1125,6 +1125,7 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 })
                 .collect();
             proj.library.components.push(comp);

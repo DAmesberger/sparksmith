@@ -475,6 +475,7 @@ fn component_definition(
                     functions
                 }),
             },
+            note: None,
         })
         .collect();
     Ok(ComponentDefinition {
