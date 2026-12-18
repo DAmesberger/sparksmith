@@ -391,8 +391,42 @@ pub fn auto_layout(project: &mut Project, params: AutoLayoutParams) -> Result<Au
         .iter()
         .any(|&id| project.occurrences_of(id).any(|o| o.sheet != sheet));
 
+    // Choose the smallest standard sheet (`A4` -> `A3`) that comfortably fits
+    // the schematic at <= MAX_PAGE_DENSITY so small 15-35 part boards are never
+    // cramped into the top corner of an oversized A2/A1 sheet. When the sheet
+    // already holds fixed hierarchy symbols, preserve its current size first so
+    // existing symbols cannot be clipped.
     let single_sheet_fit: Option<(Paper, PaperOrientation, Vec<PointNm>)> =
-        if let Some((deltas, density)) = pack_groups_bounded(
+        if !has_existing_hierarchy && sheet_instances.len() <= MAX_SINGLE_SHEET_PARTS_A3 {
+            let mut fit = None;
+            for paper in [Paper::A4, Paper::A3] {
+                let orient = if paper == cur_page.paper {
+                    cur_page.orientation
+                } else {
+                    PaperOrientation::Landscape
+                };
+                if let Some((deltas, density)) = pack_groups_bounded(
+                    project,
+                    sheet,
+                    paper,
+                    orient,
+                    &groups,
+                    &flow,
+                    &net_infos,
+                )? && density <= MAX_PAGE_DENSITY
+                {
+                    if paper != cur_page.paper || orient != cur_page.orientation {
+                        sheets::set_page(project, sheet, paper, orient)?;
+                        if paper != cur_page.paper {
+                            report.promoted_paper = Some(paper);
+                        }
+                    }
+                    fit = Some((paper, orient, deltas));
+                    break;
+                }
+            }
+            fit
+        } else if let Some((deltas, density)) = pack_groups_bounded(
             project,
             sheet,
             cur_page.paper,
@@ -4385,6 +4419,45 @@ fn pack_groups_bounded(
         }
 
         if all_fit {
+            // Center the packed schematic horizontally and vertically inside the
+            // printable frame while preserving strict title-block and fixed
+            // sheet-symbol clearance.
+            let placed_boxes = &occupied[base_occupied.len()..];
+            if let Some(content) = placed_boxes.iter().copied().reduce(Bounds::union) {
+                let ideal_sx = snap_mm(safe.center()[0] - content.center()[0], GRID_MM);
+                let ideal_sy = snap_mm(safe.center()[1] - content.center()[1], GRID_MM);
+                let above_tb_y = (title_block.max[1] + safe.max[1]) * 0.5;
+                let above_tb_sy = snap_mm(above_tb_y - content.center()[1], GRID_MM);
+                let candidates = [
+                    [ideal_sx, ideal_sy],
+                    [ideal_sx, above_tb_sy],
+                    [ideal_sx, snap_mm(ideal_sy * 0.75, GRID_MM)],
+                    [ideal_sx, snap_mm(ideal_sy * 0.5, GRID_MM)],
+                    [ideal_sx, 0.0],
+                    [0.0, ideal_sy],
+                    [0.0, above_tb_sy],
+                ];
+                for [sx, sy] in candidates {
+                    if sx.abs() <= EPS_MM && sy.abs() <= EPS_MM {
+                        continue;
+                    }
+                    let legal = placed_boxes.iter().all(|b| {
+                        let shifted = translate_bounds(*b, sx, sy);
+                        shifted.min[0] >= safe.min[0] - EPS_MM
+                            && shifted.max[0] <= safe.max[0] + EPS_MM
+                            && shifted.min[1] >= safe.min[1] - EPS_MM
+                            && shifted.max[1] <= safe.max[1] + EPS_MM
+                            && base_occupied.iter().all(|o| !bounds_overlap(&shifted, o))
+                    });
+                    if legal {
+                        let shift_nm = snap_point_grid([sx, sy])?;
+                        for d in &mut deltas {
+                            *d = add_nm(*d, shift_nm)?;
+                        }
+                        break;
+                    }
+                }
+            }
             let density = total_block_area / usable_area;
             return Ok(Some((deltas, density)));
         }
@@ -4595,15 +4668,23 @@ fn route_hybrid_nets(
     // 2. Build obstacle map, live pin coordinates, and existing rigid/protected segments.
     let (mut ctx, pin_pos, pin_out) = channel_route::build_routing_context(project, sheet);
     let rigid_subgroups = compute_wire_subgroups(project, sheet);
+    let mut pin_net_map: BTreeMap<Endpoint, Id> = BTreeMap::new();
+    for net in net_infos {
+        for &ep in &net.sheet_terminals {
+            pin_net_map.insert(ep, net.id);
+        }
+    }
 
-    // 3. Process power/ground rails first (always upright R0 power/GND ports!) and
-    //    precompute representative endpoints for all signal nets.
+    // 3. Classify power/ground rails vs known-labeled signal nets vs wireable
+    //    signal nets before routing.
     let mut reps_by_net: BTreeMap<usize, Vec<Endpoint>> = BTreeMap::new();
     let mut signal_indices: Vec<(i64, usize)> = Vec::new();
+    let mut pre_labeled: BTreeSet<usize> = BTreeSet::new();
+    let mut power_indices: Vec<usize> = Vec::new();
+    let mut pre_label_indices: Vec<usize> = Vec::new();
     for (idx, net) in net_infos.iter().enumerate() {
         if net.is_power {
-            attach_labels_to_net(project, sheet, net, &rigid_subgroups, &pin_pos, &pin_out)?;
-            report.power_labeled_nets += 1;
+            power_indices.push(idx);
         } else {
             let reps = representative_endpoints(
                 &net.sheet_terminals,
@@ -4611,8 +4692,27 @@ fn route_hybrid_nets(
                 &net.originally_labeled_pins,
             );
             let span = net_mst_manhattan(&reps, &pin_pos);
-            reps_by_net.insert(idx, reps);
-            signal_indices.push(((span * 1000.0).round() as i64, idx));
+            let known_labeled = if net.sheet_terminals.len() == 1 {
+                net.has_external_terminals
+                    || net.has_sheet_pin
+                    || net.has_bus
+                    || net.had_sheet_label
+            } else if reps.len() <= 1 {
+                net.has_external_terminals || net.has_sheet_pin || net.has_bus
+            } else {
+                net.has_external_terminals
+                    || net.has_sheet_pin
+                    || net.has_bus
+                    || reps.len() > channel_route::MAX_DIRECT_WIRE_TERMINALS
+                    || wire_max_distance_mm <= 0.0
+            };
+            if known_labeled {
+                pre_label_indices.push(idx);
+                pre_labeled.insert(idx);
+            } else {
+                reps_by_net.insert(idx, reps);
+                signal_indices.push(((span * 1000.0).round() as i64, idx));
+            }
         }
     }
     signal_indices.sort_unstable();
@@ -4620,7 +4720,9 @@ fn route_hybrid_nets(
     let mut ch_stats = ChannelRouteStats::default();
 
     // 4. Tier 0 (D3): River-route planar parallel bundles between adjacent blocks
-    //    via Left-Edge vertical gutter track packing (0 crossings!).
+    //    via Left-Edge vertical gutter track packing (0 crossings!) first so
+    //    adjacent power ports on a gutter edge automatically avoid the parallel
+    //    river wires rather than dropping across their pin mouths.
     let river_routed = channel_route::river_route_parallel_bundles(
         project,
         sheet,
@@ -4635,6 +4737,34 @@ fn route_hybrid_nets(
     )?;
     report.river_routed_nets += ch_stats.river_routed_nets;
     report.wired_nets += ch_stats.river_routed_nets;
+
+    // 4b. Place ALL power/ground ports and pre-labeled signal nets (`USB_CC1`,
+    //     external, single-pin), then immediately register EVERY placed label,
+    //     power port, and stub wire into `ctx` BEFORE Tier 1 & Tier 2 route
+    //     any remaining signal nets!
+    for idx in power_indices {
+        attach_labels_to_net(
+            project,
+            sheet,
+            &net_infos[idx],
+            &rigid_subgroups,
+            &pin_pos,
+            &pin_out,
+        )?;
+        report.power_labeled_nets += 1;
+    }
+    for idx in pre_label_indices {
+        attach_labels_to_net(
+            project,
+            sheet,
+            &net_infos[idx],
+            &rigid_subgroups,
+            &pin_pos,
+            &pin_out,
+        )?;
+        report.labeled_nets += 1;
+    }
+    ctx.sync_label_obstacles(project, sheet, &pin_net_map);
 
     // 5. Tier 1 (D3): Synthesize thick `bus.rs` 45° bus spines when >= 4 aligned
     //    long cross-block nets connect two blocks across the sheet!
@@ -4652,36 +4782,28 @@ fn route_hybrid_nets(
     )?;
     report.buses_synthesized += ch_stats.buses_synthesized;
     report.labeled_nets += ch_stats.bus_routed_nets;
+    if !bus_routed.is_empty() {
+        ctx.sync_label_obstacles(project, sheet, &pin_net_map);
+    }
 
     // 6. Tier 2 (D3): Costed 2.54 mm-grid A* / Steiner orthogonal router for
     //    remaining local & adjacent-block signal nets (up to 8 terminals!),
     //    demoting individual nets to labels ONLY when J_label < J_wire!
     for (_, idx) in signal_indices {
-        if river_routed.contains(&idx) || bus_routed.contains(&idx) {
+        if pre_labeled.contains(&idx) || river_routed.contains(&idx) || bus_routed.contains(&idx) {
             continue;
         }
         let net = &net_infos[idx];
         let reps = reps_by_net.get(&idx).map(Vec::as_slice).unwrap_or(&[]);
 
-        // Single-pin net on sheet: only restore a label if it connects externally
-        // or originally carried a label.
+        // Single-pin net on sheet that did not carry a label: nothing to wire.
         if net.sheet_terminals.len() == 1 {
-            if net.has_external_terminals || net.has_sheet_pin || net.has_bus || net.had_sheet_label
-            {
-                attach_labels_to_net(project, sheet, net, &rigid_subgroups, &pin_pos, &pin_out)?;
-                report.labeled_nets += 1;
-            }
             continue;
         }
 
         // If all pins of this net on `sheet` are ALREADY connected by rigid wires:
         if reps.len() <= 1 {
-            if net.has_external_terminals || net.has_sheet_pin || net.has_bus {
-                attach_labels_to_net(project, sheet, net, &rigid_subgroups, &pin_pos, &pin_out)?;
-                report.labeled_nets += 1;
-            } else {
-                report.wired_nets += 1;
-            }
+            report.wired_nets += 1;
             continue;
         }
 
@@ -4723,8 +4845,10 @@ fn route_hybrid_nets(
             }
         }
 
-        // Per-net demotion: attach clean net labels at each representative endpoint.
+        // Per-net demotion: attach clean net labels at each representative endpoint
+        // and immediately register the newly placed labels/stubs into `ctx`!
         attach_labels_to_net(project, sheet, net, &rigid_subgroups, &pin_pos, &pin_out)?;
+        ctx.sync_label_obstacles(project, sheet, &pin_net_map);
         report.labeled_nets += 1;
     }
 
@@ -7524,6 +7648,304 @@ mod tests {
         assert!(
             hier_findings.is_empty(),
             "expected 0 ErcHierarchyMismatch findings, got {hier_findings:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usbc_j1_routed_wires_avoid_placed_power_ports_and_net_label_pills() -> Result<()> {
+        let mut engine = Engine::default();
+        // Reproduce J1 (USB-C with adjacent horizontal GND above VBUS, CC1, CC2,
+        // plus bottom-edge SHIELD pin) alongside R1/R2 (5.1k CC pulldowns).
+        let usbc_f = component(
+            &mut engine,
+            &Spec {
+                name: "USB4105-GF-A",
+                terminals: vec![
+                    (1, "A1B12", power_out()),
+                    (2, "A4B9", power_out()),
+                    (3, "CC1", passive()),
+                    (4, "CC2", passive()),
+                    (5, "SHIELD", passive()),
+                ],
+                units: vec![(
+                    1,
+                    "A",
+                    vec![
+                        (1, [10.16, 5.08]),  // Right edge top: GND
+                        (2, [10.16, 2.54]),  // Right edge directly below GND: VBUS
+                        (3, [10.16, 0.0]),   // Right edge: USB_CC1 (pill label)
+                        (4, [10.16, -2.54]), // Right edge: USB_CC2 (routed wire -> R2)
+                        (5, [0.0, -10.16]),  // Bottom edge: SHIELD -> GND
+                    ],
+                )],
+                package: (1..=5).map(|i| (i, "1")).collect(),
+                mapping: (1..=5).map(|i| (i, i)).collect(),
+                physical: false,
+            },
+        )?;
+        let res_f = component(&mut engine, &two_pin_spec("5.1 kOhm", "1", "2"))?;
+
+        let j1 = place_at(&mut engine, &usbc_f, "J1", [40.0, -60.0])?;
+        let r1 = place_at(&mut engine, &res_f, "R1", [70.0, -55.0])?;
+        let r2 = place_at(&mut engine, &res_f, "R2", [70.0, -70.0])?;
+
+        let gnd = LabelKind::Power {
+            style: PowerStyle::Ground,
+        };
+        let vbus = LabelKind::Power {
+            style: PowerStyle::Bar,
+        };
+        label_pins(&mut engine, "GND", gnd, &[(j1, 1), (j1, 5), (r1, 2), (r2, 2)])?;
+        label_pins(&mut engine, "VBUS", vbus, &[(j1, 2)])?;
+        // Make USB_CC1 a global net label so it stays as a NetLabel pill on J1.CC1
+        // while USB_CC2 routes as a direct signal wire from J1.CC2 -> R2.1!
+        label_pins(
+            &mut engine,
+            "USB_CC1",
+            LabelKind::Global {
+                shape: crate::model::PortShape::Bidirectional,
+            },
+            &[(j1, 3), (r1, 1)],
+        )?;
+        label_pins(&mut engine, "USB_CC2", LabelKind::Local, &[(j1, 4), (r2, 1)])?;
+
+        let mut proj = engine.project().clone();
+        let sheet = proj.sheets.first();
+        let before_sig = ElectricalSignature::capture(&proj);
+
+        let report = auto_layout(&mut proj, AutoLayoutParams::default())?;
+        let ver = report
+            .verification
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("expected verification".into()))?;
+        assert!(
+            ver.is_clean(),
+            "USB-C J1 + R1/R2 layout failed verify: {ver:?}"
+        );
+        assert_eq!(ElectricalSignature::capture(&proj), before_sig);
+
+        // 1. Check ZERO routed signal wire segments intersect ANY placed power-port
+        //    or NetLabel pill bounding box!
+        let sheet_scene = scene::sheet_scene(&proj, sheet);
+        let drawn_labels = scene::sheet_labels(&proj, sheet);
+        let m = scene::LABEL_METRIC;
+        let label_cores: Vec<(Id, String, Bounds)> = drawn_labels
+            .iter()
+            .filter_map(|(id, d)| {
+                let name = proj.label(*id)?.name.clone();
+                let core = d
+                    .strokes
+                    .iter()
+                    .filter(|s| (s.width - scene::WIRE_MM).abs() >= 1e-6 || s.filled)
+                    .map(|s| s.shape.bounds(s.width))
+                    .chain(d.texts.iter().map(|t| t.bounds(m)))
+                    .reduce(Bounds::union)?;
+                Some((*id, name, core))
+            })
+            .collect();
+
+        for wire_shape in &sheet_scene.wires {
+            let pts = wire_shape.flatten(0.05);
+            for seg in pts.windows(2) {
+                for (lbl_id, lbl_name, core) in &label_cores {
+                    assert!(
+                        !ortho_segment_hits_box(seg[0], seg[1], core),
+                        "routed signal wire {:?} -> {:?} intersected placed label {} ({lbl_id}) box {:?}",
+                        seg[0],
+                        seg[1],
+                        lbl_name,
+                        core
+                    );
+                }
+            }
+        }
+
+        // 2. Horizontal GND pin on J1 (A1B12) must NEVER hook upward over its own
+        //    ground bars (all stroke endpoints must stay at or below the pin Y).
+        for (lbl_id, d) in &drawn_labels {
+            let Some(lbl) = proj.label(*lbl_id) else {
+                continue;
+            };
+            if !matches!(
+                lbl.kind,
+                LabelKind::Power {
+                    style: PowerStyle::Ground
+                }
+            ) {
+                continue;
+            }
+            if let Some((pin_end, dir)) = labels::pin_frame(&proj, lbl)
+                && dir[0].abs() > 0.5
+            {
+                for s in &d.strokes {
+                    let b = s.shape.bounds(0.0);
+                    assert!(
+                        b.max[1] <= pin_end[1] + 0.15,
+                        "horizontal GND label ({lbl_id}) hooked upward above pin Y {:.2}: stroke max_y = {:.2}",
+                        pin_end[1],
+                        b.max[1]
+                    );
+                }
+            }
+        }
+
+        // 3. Bottom-edge SHIELD pin on J1 must NOT slice through J1's bottom value text.
+        if let Some(j1_occ) = proj.occurrences.iter().find(|o| o.instance == j1)
+            && let Ok(j1_unit) = placed_unit(&proj, j1_occ.id)
+            && let Some(shield_pin) = j1_unit.pins.iter().find(|p| p.terminal == TerminalId(5))
+        {
+            let pin_stub = Bounds::point(shield_pin.end)
+                .including(shield_pin.body_end)
+                .inflated(0.2);
+            for t in &j1_unit.texts {
+                if t.text.contains("USB4105") {
+                    let tb = t.bounds(m);
+                    assert!(
+                        !bounds_overlap(&pin_stub, &tb),
+                        "J1 bottom value text {:?} overlapped SHIELD pin stub {:?}",
+                        tb,
+                        pin_stub
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn small_board_on_oversized_a2_sheet_auto_sizes_and_centers() -> Result<()> {
+        let mut engine = Engine::default();
+        let mcu_f = component(
+            &mut engine,
+            &Spec {
+                name: "STM32G0 MCU",
+                terminals: (1..=8)
+                    .map(|i| {
+                        let (name, func) = match i {
+                            1 => ("VDD", power_in()),
+                            2 => ("GND", power_in()),
+                            _ => ("IO", output()),
+                        };
+                        (i, name, func)
+                    })
+                    .collect(),
+                units: vec![(
+                    1,
+                    "A",
+                    (1..=8)
+                        .map(|i| {
+                            if i <= 4 {
+                                (i, [-7.62, 5.08 - (i as f64 - 1.0) * 2.54])
+                            } else {
+                                (i, [7.62, 5.08 - (i as f64 - 5.0) * 2.54])
+                            }
+                        })
+                        .collect(),
+                )],
+                package: (1..=8).map(|i| (i, "1")).collect(),
+                mapping: (1..=8).map(|i| (i, i)).collect(),
+                physical: false,
+            },
+        )?;
+        let res_f = component(&mut engine, &two_pin_spec("10k", "1", "2"))?;
+        let cap_f = component(&mut engine, &two_pin_spec("100nF", "1", "2"))?;
+
+        let u1 = place_at(&mut engine, &mcu_f, "U1", [20.0, -20.0])?;
+        let mut vdd_pins = vec![(u1, 1)];
+        let mut gnd_pins = vec![(u1, 2)];
+
+        // Build a 25-part single-sheet board starting on an oversized A2 sheet.
+        for k in 0..12 {
+            let c = place_at(&mut engine, &cap_f, &format!("C{}", k + 1), [30.0 + k as f64, -30.0])?;
+            vdd_pins.push((c, 1));
+            gnd_pins.push((c, 2));
+        }
+        for k in 0..12 {
+            let r = place_at(&mut engine, &res_f, &format!("R{}", k + 1), [40.0 + k as f64, -40.0])?;
+            gnd_pins.push((r, 2));
+            let io_pin = 3 + (k % 6) as u32;
+            label_pins(
+                &mut engine,
+                &format!("SIG_{k}"),
+                LabelKind::Local,
+                &[(u1, io_pin), (r, 1)],
+            )?;
+        }
+        label_pins(
+            &mut engine,
+            "3V3",
+            LabelKind::Power {
+                style: PowerStyle::Bar,
+            },
+            &vdd_pins,
+        )?;
+        label_pins(
+            &mut engine,
+            "GND",
+            LabelKind::Power {
+                style: PowerStyle::Ground,
+            },
+            &gnd_pins,
+        )?;
+
+        let mut proj = engine.project().clone();
+        let sheet = proj.sheets.first();
+        // Start explicitly on an oversized A2 sheet!
+        sheets::set_page(&mut proj, sheet, Paper::A2, PaperOrientation::Landscape)?;
+        let before_sig = ElectricalSignature::capture(&proj);
+        let before_erc = crate::erc::checks(&proj).len();
+
+        let report = auto_layout(&mut proj, AutoLayoutParams::default())?;
+        let final_page = proj
+            .sheet(sheet)
+            .ok_or_else(|| Error::Invalid("missing sheet".into()))?;
+        assert!(
+            matches!(final_page.paper, Paper::A4 | Paper::A3),
+            "25-part board must downsize from A2 to A4 or A3, got {:?}",
+            final_page.paper
+        );
+
+        // Verify the schematic content is centered rather than crammed into the top-left corner.
+        let (safe, _) = scene::page_safe_rect(&proj, sheet)
+            .ok_or_else(|| Error::Invalid("missing safe rect".into()))?;
+        let content = proj
+            .occurrences
+            .iter()
+            .filter(|o| o.sheet == sheet)
+            .filter_map(|o| {
+                placed_unit(&proj, o.id)
+                    .ok()
+                    .map(|u| unit_full_bounds(&u, o.position.to_mm_f64()))
+            })
+            .reduce(Bounds::union)
+            .ok_or_else(|| Error::Invalid("no occurrences".into()))?;
+        let left_margin = content.min[0] - safe.min[0];
+        let right_margin = safe.max[0] - content.max[0];
+        let top_margin = safe.max[1] - content.max[1];
+        let bottom_margin = content.min[1] - safe.min[1];
+        assert!(
+            (left_margin - right_margin).abs() <= (safe.max[0] - safe.min[0]) * 0.30,
+            "expected roughly centered horizontal margins (left={left_margin:.1}, right={right_margin:.1})"
+        );
+        assert!(
+            top_margin > 5.0 || bottom_margin < (safe.max[1] - safe.min[1]) * 0.65,
+            "content must not be cramped into the top 15% of the sheet (top_margin={top_margin:.1}, bottom_margin={bottom_margin:.1})"
+        );
+
+        let ver = report
+            .verification
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("expected verification".into()))?;
+        assert!(
+            ver.is_clean(),
+            "auto-sized 25-part sheet failed verify: {ver:?}"
+        );
+        assert_eq!(ElectricalSignature::capture(&proj), before_sig);
+        assert!(
+            crate::erc::checks(&proj).len() <= before_erc,
+            "auto-layout must not introduce ERC regressions"
         );
         Ok(())
     }

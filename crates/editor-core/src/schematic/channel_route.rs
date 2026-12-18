@@ -43,6 +43,14 @@ const ASTAR_STEP_COST: i64 = 10;
 const ASTAR_BEND_PENALTY: i64 = 25;
 const ASTAR_CROSS_PENALTY: i64 = 120;
 const ASTAR_CROWDING_PENALTY: i64 = 6;
+/// High soft penalty for routing a signal wire through component refdes/value text.
+const ASTAR_TEXT_KEEPOUT_PENALTY: i64 = 160;
+/// Hard-obstacle clearance around placed power-port symbols and net-label pills, mm.
+const LABEL_OBSTACLE_MARGIN_MM: f64 = 0.5;
+/// Hard-obstacle clearance around placed label/power-port stub wire segments, mm.
+const LABEL_STUB_MARGIN_MM: f64 = 0.4;
+/// Soft keepout margin around component refdes/value text boxes, mm.
+const TEXT_KEEPOUT_MARGIN_MM: f64 = 0.45;
 /// Hard cap on A* node expansions per terminal pair so worst-case routing stays fast.
 const ASTAR_MAX_EXPANSIONS: usize = 6_000;
 
@@ -53,10 +61,66 @@ const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 /// Obstacles and geometry shared across all routing passes on one sheet.
 pub(super) struct RoutingContext {
     pub body_obstacles: Vec<(Id, Bounds)>,
+    /// Hard obstacles from placed power ports, net-label pills, and their stub
+    /// wires: `(net_id_or_0, Bounds)`. Recomputed via [`Self::sync_label_obstacles`].
+    pub label_obstacles: Vec<(Id, Bounds)>,
+    /// Soft high-cost keepout zones around component refdes/value text.
+    pub text_keepouts: Vec<Bounds>,
+    /// Cached placed units on this sheet for fast label-obstacle refresh.
+    pub sheet_units: Vec<super::PlacedUnit>,
     pub all_connection_points: Vec<(Point, Option<Endpoint>)>,
     pub routed_segs: Vec<WireSeg>,
     pub safe_rect: Option<Bounds>,
     pub title_block: Option<Bounds>,
+}
+
+impl RoutingContext {
+    /// Register every currently placed label and power port on `sheet` (both
+    /// its symbol/pill + text extent and its stub wire segments) as hard
+    /// obstacles in `self.label_obstacles`.
+    pub(super) fn sync_label_obstacles(
+        &mut self,
+        project: &Project,
+        sheet: SheetId,
+        pin_net_map: &BTreeMap<Endpoint, Id>,
+    ) {
+        self.label_obstacles.clear();
+        let m = scene::LABEL_METRIC;
+        let drawn = scene::labels_on(project, sheet, &self.sheet_units);
+        for (label_id, drawing) in drawn {
+            let obs_net = project
+                .label(label_id)
+                .and_then(|l| labels::attached_pin(project, l))
+                .and_then(|ep| pin_net_map.get(&ep).copied())
+                .unwrap_or(0);
+
+            let mut core_bounds: Option<Bounds> = None;
+            for s in &drawing.strokes {
+                let is_leader = (s.width - scene::WIRE_MM).abs() < 1e-6 && !s.filled;
+                if is_leader {
+                    self.label_obstacles
+                        .push((obs_net, s.shape.bounds(s.width).inflated(LABEL_STUB_MARGIN_MM)));
+                } else {
+                    let b = s.shape.bounds(s.width);
+                    core_bounds = Some(match core_bounds {
+                        Some(acc) => acc.union(b),
+                        None => b,
+                    });
+                }
+            }
+            for t in &drawing.texts {
+                let b = t.bounds(m);
+                core_bounds = Some(match core_bounds {
+                    Some(acc) => acc.union(b),
+                    None => b,
+                });
+            }
+            if let Some(core) = core_bounds {
+                self.label_obstacles
+                    .push((obs_net, core.inflated(LABEL_OBSTACLE_MARGIN_MM)));
+            }
+        }
+    }
 }
 
 /// Summary counters produced by channel routing on one sheet.
@@ -109,6 +173,16 @@ pub(super) fn check_segment_legal(
     // 2. Must never intersect any symbol body bounding box.
     for (_, body) in &ctx.body_obstacles {
         if ortho_segment_hits_box(a, b, body) {
+            return None;
+        }
+    }
+
+    // 2b. Must never intersect any placed power port, net-label pill, or label stub.
+    for (obs_net, box_b) in &ctx.label_obstacles {
+        if *obs_net != 0 && *obs_net == net_id {
+            continue;
+        }
+        if ortho_segment_hits_box(a, b, box_b) {
             return None;
         }
     }
@@ -580,7 +654,11 @@ pub(super) fn synthesize_bus_spines(
                 .body_obstacles
                 .iter()
                 .any(|(_, b)| crate::label_solve::boxes_overlap(&corridor, &b.inflated(1.27)));
-            if !hits_tb && !hits_body {
+            let hits_label = ctx
+                .label_obstacles
+                .iter()
+                .any(|(_, b)| crate::label_solve::boxes_overlap(&corridor, &b.inflated(0.5)));
+            if !hits_tb && !hits_body && !hits_label {
                 chosen_y = Some(y_cand);
                 break;
             }
@@ -764,6 +842,9 @@ pub(super) fn route_net_astar_steiner(
     // conflict with themselves while still avoiding every foreign net.
     let mut temp_ctx = RoutingContext {
         body_obstacles: ctx.body_obstacles.clone(),
+        label_obstacles: ctx.label_obstacles.clone(),
+        text_keepouts: ctx.text_keepouts.clone(),
+        sheet_units: Vec::new(),
         all_connection_points: ctx.all_connection_points.clone(),
         routed_segs: ctx.routed_segs.clone(),
         safe_rect: ctx.safe_rect,
@@ -845,7 +926,7 @@ fn find_grid_astar_path(
 ) -> Option<(Vec<Point>, usize)> {
     let max_path_len = (max_distance_mm * 1.5).max(manhattan(pa, pb) + 30.48);
 
-    type FastRouteCand = ((usize, usize, usize, i64), Vec<Point>, usize);
+    type FastRouteCand = ((usize, usize, usize, usize, i64), Vec<Point>, usize);
     // 1. Fast exact probe of straight, L, and outward-stubbed Z paths (0 expansions!).
     let mut best_fast: Option<FastRouteCand> = None;
     let mut quick_cands: Vec<Vec<Point>> = Vec::with_capacity(24);
@@ -880,66 +961,74 @@ fn find_grid_astar_path(
         else {
             continue;
         };
+        let text_hits = count_path_text_hits(&path, &ctx.text_keepouts);
         let dir_pen = endpoint_direction_penalty(&path, pa, da, pb, db);
         let bends = path.len().saturating_sub(2);
-        let score = (crossings, dir_pen, bends, (len * 1000.0).round() as i64);
+        let score = (
+            crossings,
+            text_hits,
+            dir_pen,
+            bends,
+            (len * 1000.0).round() as i64,
+        );
         if best_fast.as_ref().is_none_or(|(bs, _, _)| score < *bs) {
             best_fast = Some((score, path[1..path.len() - 1].to_vec(), crossings));
         }
     }
-    // If we already found a crisp 0-crossing, outward-aligned, <= 2-bend path, return immediately!
-    if let Some(((0, 0, bends, _), corners, 0)) = &best_fast
+    // If we already found a crisp 0-crossing, 0-text-hit, outward-aligned, <= 2-bend path, return immediately!
+    if let Some(((0, 0, 0, bends, _), corners, 0)) = &best_fast
         && *bends <= 2
     {
         return Some((corners.clone(), 0));
     }
 
-    // 2. Full directional 2.54 mm grid A* detour search around bodies & foreign pins!
+    // 2. Full directional 2.54 mm grid A* detour search around bodies, labels & foreign pins!
     let to_grid = |v: f64| -> i32 { (v / GRID_MM).round() as i32 };
     let from_grid = |g: i32| -> f64 { g as f64 * GRID_MM };
 
-    // Escape one grid step outward from each pin onto the grid.
-    let start_pt = [
-        snap_mm(pa[0] + da[0] * GRID_MM, GRID_MM),
-        snap_mm(pa[1] + da[1] * GRID_MM, GRID_MM),
-    ];
-    let goal_pt = [
-        snap_mm(pb[0] + db[0] * GRID_MM, GRID_MM),
-        snap_mm(pb[1] + db[1] * GRID_MM, GRID_MM),
-    ];
-    let sx = to_grid(start_pt[0]);
-    let sy = to_grid(start_pt[1]);
-    let gx = to_grid(goal_pt[0]);
-    let gy = to_grid(goal_pt[1]);
-
-    // Check pin-to-escape stubs are legal (try direct snapped pin if 1-step escape is blocked).
-    let (start_stub, s_cell) =
-        if check_segment_legal(net_id, pa, start_pt, net_terminals, ctx, max_crossings).is_some()
-            && ((pa[0] - start_pt[0]).abs() <= EPS_MM || (pa[1] - start_pt[1]).abs() <= EPS_MM)
-        {
-            (vec![pa, start_pt], (sx, sy))
-        } else {
-            let p_snap = [snap_mm(pa[0], GRID_MM), snap_mm(pa[1], GRID_MM)];
-            if (pa[0] - p_snap[0]).abs() <= EPS_MM && (pa[1] - p_snap[1]).abs() <= EPS_MM {
-                (vec![pa], (to_grid(pa[0]), to_grid(pa[1])))
-            } else {
-                return best_fast.map(|(_, c, x)| (c, x));
+    // Build an orthogonal escape from pin `p` outward along `d` onto a legal
+    // `GRID_MM` cell (supporting off-grid 2.5 mm pins and escaping past nearby
+    // power-port / label obstacles!).
+    let find_escape = |p: Point, d: Point, reverse: bool| -> Option<(Vec<Point>, (i32, i32))> {
+        let across = [-d[1], d[0]];
+        for step in [1.0_f64, 2.0, 3.0, 4.0, 0.0] {
+            for side in [0.0_f64, 1.0, -1.0] {
+                if step == 0.0 && side != 0.0 {
+                    continue;
+                }
+                let target = [
+                    snap_mm(
+                        p[0] + d[0] * step * GRID_MM + across[0] * side * GRID_MM,
+                        GRID_MM,
+                    ),
+                    snap_mm(
+                        p[1] + d[1] * step * GRID_MM + across[1] * side * GRID_MM,
+                        GRID_MM,
+                    ),
+                ];
+                let raw = if d[0].abs() >= d[1].abs() {
+                    vec![p, [target[0], p[1]], target]
+                } else {
+                    vec![p, [p[0], target[1]], target]
+                };
+                let mut path = simplify_orthogonal(raw);
+                if reverse {
+                    path.reverse();
+                }
+                if check_path_legal(net_id, &path, net_terminals, ctx, max_crossings).is_some() {
+                    return Some((path, (to_grid(target[0]), to_grid(target[1]))));
+                }
             }
-        };
+        }
+        None
+    };
 
-    let (goal_stub, g_cell) =
-        if check_segment_legal(net_id, goal_pt, pb, net_terminals, ctx, max_crossings).is_some()
-            && ((pb[0] - goal_pt[0]).abs() <= EPS_MM || (pb[1] - goal_pt[1]).abs() <= EPS_MM)
-        {
-            (vec![goal_pt, pb], (gx, gy))
-        } else {
-            let p_snap = [snap_mm(pb[0], GRID_MM), snap_mm(pb[1], GRID_MM)];
-            if (pb[0] - p_snap[0]).abs() <= EPS_MM && (pb[1] - p_snap[1]).abs() <= EPS_MM {
-                (vec![pb], (to_grid(pb[0]), to_grid(pb[1])))
-            } else {
-                return best_fast.map(|(_, c, x)| (c, x));
-            }
-        };
+    let Some((start_stub, s_cell)) = find_escape(pa, da, false) else {
+        return best_fast.map(|(_, c, x)| (c, x));
+    };
+    let Some((goal_stub, g_cell)) = find_escape(pb, db, true) else {
+        return best_fast.map(|(_, c, x)| (c, x));
+    };
 
     // Bounding box of the search window in grid cells (padded by 10 grid steps,
     // clamped inside `safe_rect` when present).
@@ -977,6 +1066,21 @@ fn find_grid_astar_path(
         .body_obstacles
         .iter()
         .map(|(_, b)| *b)
+        .filter(|b| crate::label_solve::boxes_overlap(b, &win_bounds))
+        .collect();
+    let local_labels: Vec<Bounds> = ctx
+        .label_obstacles
+        .iter()
+        .filter(|(obs_net, b)| {
+            (*obs_net == 0 || *obs_net != net_id)
+                && crate::label_solve::boxes_overlap(b, &win_bounds)
+        })
+        .map(|(_, b)| *b)
+        .collect();
+    let local_text_keepouts: Vec<Bounds> = ctx
+        .text_keepouts
+        .iter()
+        .copied()
         .filter(|b| crate::label_solve::boxes_overlap(b, &win_bounds))
         .collect();
     let local_foreign_pts: Vec<Point> = ctx
@@ -1064,6 +1168,12 @@ fn find_grid_astar_path(
             {
                 continue;
             }
+            if local_labels
+                .iter()
+                .any(|b| ortho_segment_hits_box(p_cur, p_nxt, b))
+            {
+                continue;
+            }
             if local_foreign_pts.iter().any(|&pt| {
                 point_to_ortho_segment_dist(pt, p_cur, p_nxt) <= FOREIGN_PIN_CLEARANCE_MM
             }) {
@@ -1115,8 +1225,20 @@ fn find_grid_astar_path(
             } else {
                 0
             };
-            let new_g =
-                g + ASTAR_STEP_COST + bend + (step_cross as i64) * ASTAR_CROSS_PENALTY + crowding;
+            let text_pen = if local_text_keepouts
+                .iter()
+                .any(|b| ortho_segment_hits_box(p_cur, p_nxt, b))
+            {
+                ASTAR_TEXT_KEEPOUT_PENALTY
+            } else {
+                0
+            };
+            let new_g = g
+                + ASTAR_STEP_COST
+                + bend
+                + (step_cross as i64) * ASTAR_CROSS_PENALTY
+                + crowding
+                + text_pen;
 
             let nstate = (nx, ny, ndir_u8);
             if best_g.get(&nstate).is_none_or(|&(bg, _)| new_g < bg) {
@@ -1152,9 +1274,16 @@ fn find_grid_astar_path(
             && let Some(crossings) =
                 check_path_legal(net_id, &path, net_terminals, ctx, max_crossings)
         {
+            let text_hits = count_path_text_hits(&path, &ctx.text_keepouts);
             let dir_pen = endpoint_direction_penalty(&path, pa, da, pb, db);
             let bends = path.len().saturating_sub(2);
-            let astar_score = (crossings, dir_pen, bends, (len * 1000.0).round() as i64);
+            let astar_score = (
+                crossings,
+                text_hits,
+                dir_pen,
+                bends,
+                (len * 1000.0).round() as i64,
+            );
             if best_fast
                 .as_ref()
                 .is_none_or(|(bs, _, _)| astar_score < *bs)
@@ -1165,6 +1294,19 @@ fn find_grid_astar_path(
     }
 
     best_fast.map(|(_, c, x)| (c, x))
+}
+
+fn count_path_text_hits(path: &[Point], text_keepouts: &[Bounds]) -> usize {
+    if text_keepouts.is_empty() {
+        return 0;
+    }
+    text_keepouts
+        .iter()
+        .filter(|box_b| {
+            path.windows(2)
+                .any(|seg| ortho_segment_hits_box(seg[0], seg[1], box_b))
+        })
+        .count()
 }
 
 fn endpoint_direction_penalty(path: &[Point], pa: Point, da: Point, pb: Point, db: Point) -> usize {
@@ -1300,12 +1442,19 @@ pub(super) fn build_routing_context(
     let mut pin_pos: BTreeMap<Endpoint, Point> = BTreeMap::new();
     let mut pin_out: BTreeMap<Endpoint, Point> = BTreeMap::new();
     let mut body_obstacles: Vec<(Id, Bounds)> = Vec::new();
+    let mut text_keepouts: Vec<Bounds> = Vec::new();
+    let mut sheet_units: Vec<super::PlacedUnit> = Vec::new();
     let mut all_connection_points: Vec<(Point, Option<Endpoint>)> = Vec::new();
 
     for occ in project.occurrences.iter().filter(|o| o.sheet == sheet) {
         if let Ok(unit) = super::placed_unit(project, occ.id) {
             if let Some(body) = super::auto_layout::unit_body_bounds(&unit) {
                 body_obstacles.push((occ.instance, body.inflated(BODY_CLEARANCE_MM)));
+            }
+            for t in unit.texts.iter().chain(&unit.fields) {
+                if !t.text.trim().is_empty() {
+                    text_keepouts.push(t.bounds(scene::LABEL_METRIC).inflated(TEXT_KEEPOUT_MARGIN_MM));
+                }
             }
             for pin in &unit.pins {
                 let ep = Endpoint {
@@ -1319,6 +1468,7 @@ pub(super) fn build_routing_context(
                 );
                 all_connection_points.push((pin.end, Some(ep)));
             }
+            sheet_units.push(unit);
         }
     }
     for j in project.junctions.iter().filter(|j| j.sheet == sheet) {
@@ -1361,13 +1511,17 @@ pub(super) fn build_routing_context(
         None => (None, None),
     };
 
-    let ctx = RoutingContext {
+    let mut ctx = RoutingContext {
         body_obstacles,
+        label_obstacles: Vec::new(),
+        text_keepouts,
+        sheet_units,
         all_connection_points,
         routed_segs,
         safe_rect,
         title_block,
     };
+    ctx.sync_label_obstacles(project, sheet, &BTreeMap::new());
 
     (ctx, pin_pos, pin_out)
 }

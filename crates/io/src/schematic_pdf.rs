@@ -1,15 +1,19 @@
 //! Schematic printing: a vector PDF with one page per sheet at its paper
-//! size, drawn only from `sparksmith_core::schematic::scene::sheet_scene`
-//! (page frame and title block, labels, power ports, sheet symbols,
-//! furniture, wires, junction dots, no-connect crosses and units), so the
-//! print matches the canvas. Black ink on white, through the shared PDF
-//! canvas ([`crate::pdf`]). A sheet symbol links to its child sheet's page
-//! when that page is printed.
+//! size, drawn from `sparksmith_core::schematic::scene` (page frame and title
+//! block, labels, power ports, buses, sheet symbols, furniture, wires,
+//! junction dots, no-connect crosses and units), so the print matches the
+//! canvas. Defaults to a high-contrast colour EDA palette on white paper, with
+//! an explicit monochrome black-ink style ([`SchematicPdfStyle::Monochrome`]),
+//! through the shared PDF canvas ([`crate::pdf`]). A sheet symbol links to its
+//! child sheet's page when that page is printed.
 use crate::pdf::{Align, Colour, Document, Font, Page, Stroke};
 use crate::persistence::{WriteProtected, atomic_write_over};
 use crate::{Error, Result};
 use sparksmith_core::geometry::{Point, Shape};
-use sparksmith_core::library::{Fill, HAlign, PlacedText};
+use sparksmith_core::instances;
+use sparksmith_core::library::{Fill, HAlign, Item, PlacedText, TextContent};
+use sparksmith_core::model::LabelKind;
+use sparksmith_core::schematic::PlacedUnit;
 use sparksmith_core::schematic::scene::{self, Drawing, SheetScene};
 use sparksmith_core::schematic::{
     OVERLINE_CLEARANCE_RATIO, OVERLINE_STROKE_RATIO, SCRIPT_SCALE, SUBSCRIPT_SHIFT_RATIO,
@@ -30,6 +34,103 @@ const MIN_STROKE_MM: f64 = 0.1;
 /// `schematic::NO_CONNECT_MM`, as on the canvas.
 const DOT_MM: f64 = 0.4;
 const WHITE: Colour = Colour::Grey(1.0);
+
+/// Colour style for schematic PDF export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SchematicPdfStyle {
+    /// High-contrast EDA colour palette on white paper (default).
+    #[default]
+    Color,
+    /// Traditional black ink on white paper.
+    Monochrome,
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    frame: Colour,
+    note: Colour,
+    wire: Colour,
+    dot: Colour,
+    bus: Colour,
+    bus_badge_fill: Option<Colour>,
+    symbol_stroke: Colour,
+    symbol_body_fill: Colour,
+    symbol_solid_fill: Colour,
+    pin_stroke: Colour,
+    pin_text: Colour,
+    refdes_text: Colour,
+    refdes_font: Font,
+    value_text: Colour,
+    symbol_literal_text: Colour,
+    power: Colour,
+    label_stroke: Colour,
+    label_fill: Option<Colour>,
+    label_text: Colour,
+    no_connect: Colour,
+    sheet_stroke: Colour,
+    sheet_fill: Option<Colour>,
+    sheet_pin_fill: Option<Colour>,
+    sheet_text: Colour,
+}
+
+impl Palette {
+    const fn of(style: SchematicPdfStyle) -> Self {
+        match style {
+            SchematicPdfStyle::Color => Self {
+                frame: Colour::Rgb(0.18, 0.20, 0.24),
+                note: Colour::Rgb(0.18, 0.20, 0.24),
+                wire: Colour::Rgb(0.00, 0.48, 0.20),
+                dot: Colour::Rgb(0.00, 0.48, 0.20),
+                bus: Colour::Rgb(0.08, 0.30, 0.72),
+                bus_badge_fill: Some(Colour::Rgb(0.93, 0.96, 1.00)),
+                symbol_stroke: Colour::Rgb(0.52, 0.08, 0.08),
+                symbol_body_fill: Colour::Rgb(0.996, 0.988, 0.945),
+                symbol_solid_fill: Colour::Rgb(0.52, 0.08, 0.08),
+                pin_stroke: Colour::Rgb(0.52, 0.08, 0.08),
+                pin_text: Colour::Rgb(0.15, 0.18, 0.24),
+                refdes_text: Colour::Rgb(0.12, 0.18, 0.46),
+                refdes_font: Font::Bold,
+                value_text: Colour::Rgb(0.08, 0.36, 0.36),
+                symbol_literal_text: Colour::Rgb(0.18, 0.20, 0.24),
+                power: Colour::Rgb(0.72, 0.10, 0.14),
+                label_stroke: Colour::Rgb(0.12, 0.34, 0.68),
+                label_fill: Some(Colour::Rgb(0.93, 0.96, 1.00)),
+                label_text: Colour::Rgb(0.08, 0.18, 0.42),
+                no_connect: Colour::Rgb(0.78, 0.20, 0.10),
+                sheet_stroke: Colour::Rgb(0.12, 0.42, 0.52),
+                sheet_fill: Some(Colour::Rgb(0.95, 0.985, 0.99)),
+                sheet_pin_fill: Some(Colour::Rgb(0.88, 0.96, 0.98)),
+                sheet_text: Colour::Rgb(0.08, 0.30, 0.40),
+            },
+            SchematicPdfStyle::Monochrome => Self {
+                frame: Colour::BLACK,
+                note: Colour::BLACK,
+                wire: Colour::BLACK,
+                dot: Colour::BLACK,
+                bus: Colour::BLACK,
+                bus_badge_fill: None,
+                symbol_stroke: Colour::BLACK,
+                symbol_body_fill: WHITE,
+                symbol_solid_fill: Colour::BLACK,
+                pin_stroke: Colour::BLACK,
+                pin_text: Colour::BLACK,
+                refdes_text: Colour::BLACK,
+                refdes_font: Font::Regular,
+                value_text: Colour::BLACK,
+                symbol_literal_text: Colour::BLACK,
+                power: Colour::BLACK,
+                label_stroke: Colour::BLACK,
+                label_fill: None,
+                label_text: Colour::BLACK,
+                no_connect: Colour::BLACK,
+                sheet_stroke: Colour::BLACK,
+                sheet_fill: None,
+                sheet_pin_fill: None,
+                sheet_text: Colour::BLACK,
+            },
+        }
+    }
+}
 
 /// Text the WinAnsi canvas can set: Ω (resistance values) is spelled
 /// "Ohm"; anything else the encoding lacks prints as `?`.
@@ -59,12 +160,19 @@ impl Frame {
     }
 }
 
-fn ink(width: f64) -> Stroke {
-    Stroke::new(width.max(MIN_STROKE_MM), Colour::BLACK)
+fn stroke_ink(width: f64, colour: Colour) -> Stroke {
+    Stroke::new(width.max(MIN_STROKE_MM), colour)
 }
 
 /// Stroke a shape, filling it first with `fill` when given.
-fn shape(page: &mut Page, f: &Frame, shape: &Shape, width: f64, fill: Option<Colour>) {
+fn shape(
+    page: &mut Page,
+    f: &Frame,
+    shape: &Shape,
+    width: f64,
+    stroke_colour: Colour,
+    fill: Option<Colour>,
+) {
     let points: Vec<Point> = shape
         .flatten(CHORD_MM)
         .into_iter()
@@ -77,19 +185,19 @@ fn shape(page: &mut Page, f: &Frame, shape: &Shape, width: f64, fill: Option<Col
         page.fill(std::slice::from_ref(&points), colour, false);
     }
     if fill.is_none() || width > 0.0 {
-        page.polyline(&points, closed, &ink(width));
+        page.polyline(&points, closed, &stroke_ink(width, stroke_colour));
     }
 }
 
-fn line(page: &mut Page, f: &Frame, a: Point, b: Point) {
-    page.line(f.map(a), f.map(b), &ink(scene::LINE_MM));
+fn line(page: &mut Page, f: &Frame, a: Point, b: Point, colour: Colour) {
+    page.line(f.map(a), f.map(b), &stroke_ink(scene::LINE_MM, colour));
 }
 
 /// One placed text: each line's cap box is centred on its anchor, then
 /// aligned horizontally by the text's justification. KiCad rich-text spans
 /// (`~{...}`, `_{...}`, `^{...}`) emit plain text at normal/script baselines
 /// and exact vector overline bars (`m ... l S`) above every overlined span.
-fn text(page: &mut Page, f: &Frame, t: &PlacedText) {
+fn text(page: &mut Page, f: &Frame, t: &PlacedText, font: Font, colour: Colour) {
     if t.text.trim().is_empty() || !(t.height.is_finite() && t.height > 0.0) {
         return;
     }
@@ -115,10 +223,10 @@ fn text(page: &mut Page, f: &Frame, t: &PlacedText) {
                 baseline,
                 size,
                 &printable(l.text),
-                Font::Regular,
+                font,
                 align,
                 rotation_deg,
-                Colour::BLACK,
+                colour,
             );
             continue;
         }
@@ -183,16 +291,16 @@ fn text(page: &mut Page, f: &Frame, t: &PlacedText) {
                 to_page(run_x, run_y),
                 run_size,
                 &run_text,
-                Font::Regular,
+                font,
                 Align::Left,
                 rotation_deg,
-                Colour::BLACK,
+                colour,
             );
         }
 
         // Emit contiguous overline bars directly above each `overline == true`
         // span run, respecting alignment and rotation.
-        let bar_stroke = ink(t.height * OVERLINE_STROKE_RATIO);
+        let bar_stroke = stroke_ink(t.height * OVERLINE_STROKE_RATIO, colour);
         let clearance = OVERLINE_CLEARANCE_RATIO * t.height;
         let mut idx = 0usize;
         while idx < measured.len() {
@@ -225,60 +333,237 @@ fn text(page: &mut Page, f: &Frame, t: &PlacedText) {
     }
 }
 
-fn drawing(page: &mut Page, f: &Frame, d: &Drawing) {
+fn drawing(
+    page: &mut Page,
+    f: &Frame,
+    d: &Drawing,
+    stroke_colour: Colour,
+    text_colour: Colour,
+    closed_fill: Option<Colour>,
+) {
     for s in &d.strokes {
-        shape(
-            page,
-            f,
-            &s.shape,
-            s.width,
-            s.filled.then_some(Colour::BLACK),
-        );
+        let fill = if s.filled {
+            Some(stroke_colour)
+        } else if s.shape.is_closed() {
+            closed_fill
+        } else {
+            None
+        };
+        shape(page, f, &s.shape, s.width, stroke_colour, fill);
     }
     for t in &d.texts {
-        text(page, f, t);
+        text(page, f, t, Font::Regular, text_colour);
     }
 }
 
-/// Draw one sheet onto a page of its paper size.
-fn draw(scene: &SheetScene) -> Page {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitTextRole {
+    Refdes,
+    Value,
+    Literal,
+}
+
+fn unit_text_role(
+    symbol_unit: Option<&sparksmith_core::library::Unit>,
+    t: &PlacedText,
+) -> UnitTextRole {
+    let Some(sym_unit) = symbol_unit else {
+        return UnitTextRole::Literal;
+    };
+    let Some(graphic_id) = t.graphic else {
+        return UnitTextRole::Literal;
+    };
+    let Some(graphic) = sym_unit.graphics.iter().find(|g| g.id == graphic_id) else {
+        return UnitTextRole::Literal;
+    };
+    match &graphic.item {
+        Item::Text(gt) => match gt.content {
+            TextContent::Designator => UnitTextRole::Refdes,
+            TextContent::ComponentName | TextContent::Field(_) => UnitTextRole::Value,
+            TextContent::Literal(_) | TextContent::UnitLabel => UnitTextRole::Literal,
+        },
+        Item::Shape { .. } => UnitTextRole::Literal,
+    }
+}
+
+fn resolve_symbol_unit<'a>(
+    project: &'a Project,
+    unit: &PlacedUnit,
+) -> Option<&'a sparksmith_core::library::Unit> {
+    let occ_id = unit.occurrence?;
+    let occ = project.occurrence(occ_id)?;
+    let inst = project.drawing_instance(occ.instance)?;
+    let resolved = instances::resolve(&project.library, inst).ok()?;
+    resolved.symbol.definition.unit(occ.unit)
+}
+
+fn is_leader_wire(width: f64) -> bool {
+    (width - scene::WIRE_MM).abs() < 1e-6
+}
+
+/// Draw one sheet onto a page of its paper size using `palette`.
+fn draw(
+    project: &Project,
+    sheet: SheetId,
+    path: Option<&sparksmith_core::model::sheet::SheetPath>,
+    scene: &SheetScene,
+    palette: &Palette,
+) -> Page {
     let f = Frame::of(scene);
     let mut page = Page::new(scene.size);
-    drawing(&mut page, &f, &scene.frame);
-    for wire in &scene.wires {
-        shape(&mut page, &f, wire, scene::WIRE_MM, None);
+
+    // 1. Page frame & title block.
+    drawing(&mut page, &f, &scene.frame, palette.frame, palette.frame, None);
+
+    // 2. Hierarchical sheet symbols & sheet pins.
+    for symbol in project.sheet_symbols.iter().filter(|s| s.sheet == sheet) {
+        let d = scene::sheet_symbol_in(project, symbol, path);
+        for (idx, s) in d.strokes.iter().enumerate() {
+            let fill = if s.filled {
+                Some(palette.sheet_stroke)
+            } else if idx == 0 {
+                palette.sheet_fill
+            } else if s.shape.is_closed() {
+                palette.sheet_pin_fill
+            } else {
+                None
+            };
+            shape(&mut page, &f, &s.shape, s.width, palette.sheet_stroke, fill);
+        }
+        for t in &d.texts {
+            text(&mut page, &f, t, Font::Regular, palette.sheet_text);
+        }
     }
+
+    // 3. Engineering notes, lines, and rectangles.
+    for d in project.drawings.iter().filter(|d| d.sheet == sheet) {
+        let drawn = scene::item(&d.item);
+        drawing(&mut page, &f, &drawn, palette.note, palette.note, None);
+    }
+
+    // 4. Buses & 45-degree bus entries.
+    for b in project.buses.iter().filter(|b| b.sheet == sheet) {
+        let drawn = scene::bus(b);
+        drawing(
+            &mut page,
+            &f,
+            &drawn,
+            palette.bus,
+            palette.bus,
+            palette.bus_badge_fill,
+        );
+    }
+    for e in project.bus_entries.iter().filter(|e| e.sheet == sheet) {
+        let drawn = scene::bus_entry(e);
+        drawing(&mut page, &f, &drawn, palette.bus, palette.bus, None);
+    }
+
+    // 5. Signal wires.
+    for wire in &scene.wires {
+        shape(&mut page, &f, wire, scene::WIRE_MM, palette.wire, None);
+    }
+
+    // 6. Placed component units (bodies, pins, pin names/numbers, refdes, values).
     for unit in &scene.units {
         for s in &unit.shapes {
             let fill = match s.fill {
                 Fill::None => None,
-                Fill::Body => Some(WHITE),
-                Fill::Solid => Some(Colour::BLACK),
+                Fill::Body => Some(palette.symbol_body_fill),
+                Fill::Solid => Some(palette.symbol_solid_fill),
             };
-            shape(&mut page, &f, &s.shape, s.width, fill);
+            shape(&mut page, &f, &s.shape, s.width, palette.symbol_stroke, fill);
         }
         for pin in &unit.pins {
-            line(&mut page, &f, pin.end, pin.line_end);
+            line(&mut page, &f, pin.end, pin.line_end, palette.pin_stroke);
             for d in &pin.decorations {
-                shape(&mut page, &f, d, scene::LINE_MM, None);
+                shape(&mut page, &f, d, scene::LINE_MM, palette.pin_stroke, None);
             }
             for t in pin.name.iter().chain(&pin.number) {
-                text(&mut page, &f, t);
+                text(&mut page, &f, t, Font::Regular, palette.pin_text);
             }
         }
-        for t in unit.texts.iter().chain(&unit.fields) {
-            text(&mut page, &f, t);
+        let sym_unit = resolve_symbol_unit(project, unit);
+        for t in &unit.texts {
+            let (font, colour) = match unit_text_role(sym_unit, t) {
+                UnitTextRole::Refdes => (palette.refdes_font, palette.refdes_text),
+                UnitTextRole::Value => (Font::Regular, palette.value_text),
+                UnitTextRole::Literal => (Font::Regular, palette.symbol_literal_text),
+            };
+            text(&mut page, &f, t, font, colour);
+        }
+        for t in &unit.fields {
+            text(&mut page, &f, t, Font::Regular, palette.value_text);
         }
     }
-    drawing(&mut page, &f, &scene.items);
-    for p in &scene.dots {
-        page.disc(f.map(*p), DOT_MM, Colour::BLACK);
+
+    // 7. Power ports & net-label pills (Local / Global / Hierarchical).
+    for (id, d) in scene::labels_on(project, sheet, &scene.units) {
+        let is_power = project
+            .label(id)
+            .is_some_and(|l| matches!(l.kind, LabelKind::Power { .. }));
+        if is_power {
+            for s in &d.strokes {
+                if is_leader_wire(s.width) && !s.filled {
+                    shape(&mut page, &f, &s.shape, s.width, palette.wire, None);
+                } else {
+                    shape(
+                        &mut page,
+                        &f,
+                        &s.shape,
+                        s.width,
+                        palette.power,
+                        s.filled.then_some(palette.power),
+                    );
+                }
+            }
+            for t in &d.texts {
+                text(&mut page, &f, t, Font::Regular, palette.power);
+            }
+        } else {
+            for s in &d.strokes {
+                if is_leader_wire(s.width) && !s.filled {
+                    shape(&mut page, &f, &s.shape, s.width, palette.wire, None);
+                } else {
+                    let fill = if s.filled {
+                        Some(palette.label_stroke)
+                    } else if s.shape.is_closed() {
+                        palette.label_fill
+                    } else {
+                        None
+                    };
+                    shape(&mut page, &f, &s.shape, s.width, palette.label_stroke, fill);
+                }
+            }
+            for t in &d.texts {
+                text(&mut page, &f, t, Font::Regular, palette.label_text);
+            }
+        }
     }
+
+    // 8. Junction dots.
+    for p in &scene.dots {
+        page.disc(f.map(*p), DOT_MM, palette.dot);
+    }
+
+    // 9. No-connect crosses.
     for p in &scene.no_connects {
         let h = sparksmith_core::schematic::NO_CONNECT_MM;
-        line(&mut page, &f, [p[0] - h, p[1] - h], [p[0] + h, p[1] + h]);
-        line(&mut page, &f, [p[0] - h, p[1] + h], [p[0] + h, p[1] - h]);
+        line(
+            &mut page,
+            &f,
+            [p[0] - h, p[1] - h],
+            [p[0] + h, p[1] + h],
+            palette.no_connect,
+        );
+        line(
+            &mut page,
+            &f,
+            [p[0] - h, p[1] + h],
+            [p[0] + h, p[1] - h],
+            palette.no_connect,
+        );
     }
+
     page
 }
 
@@ -310,9 +595,19 @@ fn selection<'a>(project: &'a Project, sheets: &[SheetId]) -> Result<Vec<Printed
 }
 
 /// A vector PDF of `sheets` (all for an empty slice), one page per sheet in
-/// page order at its paper size.
+/// page order at its paper size, using the default colour EDA palette.
 pub fn schematic_pdf(project: &Project, sheets: &[SheetId]) -> Result<Vec<u8>> {
+    schematic_pdf_with_style(project, sheets, SchematicPdfStyle::Color)
+}
+
+/// A vector PDF of `sheets` (all for an empty slice) rendered with `style`.
+pub fn schematic_pdf_with_style(
+    project: &Project,
+    sheets: &[SheetId],
+    style: SchematicPdfStyle,
+) -> Result<Vec<u8>> {
     let pages = selection(project, sheets)?;
+    let palette = Palette::of(style);
     let mut doc = Document::new();
     doc.title(if project.properties.title.trim().is_empty() {
         &project.name
@@ -322,7 +617,7 @@ pub fn schematic_pdf(project: &Project, sheets: &[SheetId]) -> Result<Vec<u8>> {
     for (sheet, path) in &pages {
         let scene = scene::sheet_scene_in(project, *sheet, *path);
         let f = Frame::of(&scene);
-        let mut page = draw(&scene);
+        let mut page = draw(project, *sheet, *path, &scene, &palette);
         // A link over each sheet symbol whose child page is printed.
         for symbol in project.sheet_symbols.iter().filter(|s| s.sheet == *sheet) {
             let child = path
@@ -353,8 +648,20 @@ pub fn export_schematic_pdf(
     path: &Path,
     protected: WriteProtected,
 ) -> Result<usize> {
+    export_schematic_pdf_with_style(project, sheets, path, protected, SchematicPdfStyle::Color)
+}
+
+/// Write [`schematic_pdf_with_style`] to `path` atomically, over a
+/// write-protected file as `protected` says; returns the page count.
+pub fn export_schematic_pdf_with_style(
+    project: &Project,
+    sheets: &[SheetId],
+    path: &Path,
+    protected: WriteProtected,
+    style: SchematicPdfStyle,
+) -> Result<usize> {
     let pages = selection(project, sheets)?.len();
-    let bytes = schematic_pdf(project, sheets)?;
+    let bytes = schematic_pdf_with_style(project, sheets, style)?;
     atomic_write_over(path, &bytes, protected)?;
     Ok(pages)
 }
