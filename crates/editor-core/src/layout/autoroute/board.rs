@@ -66,6 +66,7 @@ use crate::geometry::Point;
 use crate::ids::Id;
 use crate::layout::connectivity::CopperGraph;
 use crate::layout::fill::{FillCache, compute_stale};
+use crate::layout::pin_swap::{self, PinSwapPair, PinSwapRequest, PinSwapSummary};
 use crate::layout::return_path::{
     ReferencePlaneIndex, ViaReturnStatus, audit_return_paths, check_via_return_stitching,
 };
@@ -233,11 +234,17 @@ pub struct AutorouteReport {
     /// monotonic stage.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stage_grades: Vec<StageGradeSummary>,
+    /// Function-aware or declared-group pin swaps committed during routing
+    /// (and backpropagated atomically to schematic wires, labels, and pin config).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pin_swaps_applied: Vec<PinSwapSummary>,
 }
 
 /// Complete planned atomic edit for `layout.autoroute` (applied as one undo step).
 #[derive(Clone, Debug)]
 pub struct AutoroutePlan {
+    /// Atomic pin-swap requests to apply before copper edits in the same undo step.
+    pub pin_swaps: Vec<PinSwapRequest>,
     /// Unlocked tracks/vias removed (from `rip_up_existing` or rip-up rounds).
     pub removed_vias: Objects,
     /// Track & via additions/replacements/moves applied via `layout.route_apply`.
@@ -392,6 +399,19 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     if !stashed_stitch_vias.is_empty() {
         let stash_ids: BTreeSet<Id> = stashed_stitch_vias.iter().map(|v| v.id).collect();
         work.vias.retain(|v| !stash_ids.contains(&v.id));
+    }
+
+    // Pre-route function-aware & declared-group pin-swap optimization on unlocked
+    // non-strapping pins (untwists crossings and shortens HPWL before global routing).
+    let mut applied_pin_swaps: Vec<PinSwapRequest> = Vec::new();
+    let mut pin_swaps_applied: Vec<PinSwapSummary> = Vec::new();
+    if brief.allow_pin_swap && routing_stages_active && brief.from_stage.is_none() {
+        pin_swap::optimize_board_pin_swaps(
+            &mut work,
+            scope.as_ref(),
+            &mut applied_pin_swaps,
+            &mut pin_swaps_applied,
+        );
     }
 
     let mut stage_grades: Vec<StageGradeSummary> = Vec::new();
@@ -1847,6 +1867,23 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         };
         check_cancel(0, total_nets_count, 0, ripup_rounds + 1)?;
 
+        // Stage 4b+ Pin-Swap Open-Net Repair: if unlocked compatible pins can
+        // resolve a still-open net (without introducing DRC defects), commit
+        // the swap + route on a verified fork.
+        if brief.allow_pin_swap
+            && !remaining_open_connections(&work, &scope, &pair_nets).is_empty()
+        {
+            repair_open_nets_via_pin_swap(
+                &mut work,
+                &scope,
+                &pair_nets,
+                brief,
+                profile,
+                &mut applied_pin_swaps,
+                &mut pin_swaps_applied,
+            );
+        }
+
         // Exclusive Reference Plane Policy (Track 1 / D2):
         // Stage 4c's silent inner-plane shredding fallback has been deleted.
         // Dedicated reference planes (`LayerRole::Reference { exclusive: true }`,
@@ -2714,15 +2751,27 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         }
     }
 
-    // Compute exact edits relative to the starting `project`:
+    // Compute exact edits relative to the post-pin-swap starting baseline so
+    // `Engine::apply_all_hosted` executes `[PinSwap..., DeleteObjects, ApplyRoute, Refill]`
+    // in one atomic undoable transaction without referencing tracks/vias already
+    // unrouted by `PinSwap`.
+    let post_swap_base: std::borrow::Cow<'_, Project> = if applied_pin_swaps.is_empty() {
+        std::borrow::Cow::Borrowed(project)
+    } else {
+        let mut base = project.clone();
+        for req in &applied_pin_swaps {
+            let _ = pin_swap::apply_pin_swap(&mut base, req);
+        }
+        std::borrow::Cow::Owned(base)
+    };
     let after_via_ids: BTreeSet<Id> = work.vias.iter().map(|v| v.id).collect();
     let mut removed_vias = Objects::default();
-    for v in &project.vias {
+    for v in &post_swap_base.vias {
         if !after_via_ids.contains(&v.id) {
             removed_vias.vias.push(v.id);
         }
     }
-    let edits = diff_route_edits(project, &work);
+    let edits = diff_route_edits(&post_swap_base, &work);
 
     // Build findings diff against the real board checks.
     let findings_after = copper_finding_keys(&work);
@@ -2766,6 +2815,24 @@ pub fn plan_autoroute_with_strategy_and_hooks(
         rep.open_connections == 0 && findings_new.is_empty() && findings_after.is_empty();
 
     let mut summary_lines = rep.lines.clone();
+    if !pin_swaps_applied.is_empty() {
+        let swapped_desc: Vec<String> = pin_swaps_applied
+            .iter()
+            .take(6)
+            .map(|s| format!("{}:{}↔{}", s.designator, s.pin_a_name, s.pin_b_name))
+            .collect();
+        let suffix = if pin_swaps_applied.len() > 6 {
+            format!(" (+{} more)", pin_swaps_applied.len() - 6)
+        } else {
+            String::new()
+        };
+        summary_lines.push(format!(
+            "pin_swaps: {} backpropagated to schematic ({}{})",
+            pin_swaps_applied.len(),
+            swapped_desc.join(", "),
+            suffix
+        ));
+    }
     summary_lines.push(format!(
         "summary: {}/{} nets routed ({} open), {} tracks, {} vias, {:.1}mm, {} new / {} resolved findings",
         rep.nets_routed,
@@ -2787,6 +2854,7 @@ pub fn plan_autoroute_with_strategy_and_hooks(
     });
 
     Ok(AutoroutePlan {
+        pin_swaps: applied_pin_swaps,
         removed_vias,
         edits,
         refill_pours: do_refill,
@@ -2817,8 +2885,148 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                 .as_ref()
                 .map(|_| prior_state.priors.len()),
             stage_grades,
+            pin_swaps_applied,
         },
     })
+}
+
+/// Rip-up / open-net repair via compatible pin-swap: evaluates candidate swaps
+/// on unlocked components for nets that remain open after Stage 4b, committing
+/// a fork only when it strictly reduces open connections with zero new DRC defects.
+fn repair_open_nets_via_pin_swap(
+    work: &mut Project,
+    scope: &Option<BTreeSet<Id>>,
+    pair_nets: &BTreeSet<Id>,
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+    applied_requests: &mut Vec<PinSwapRequest>,
+    applied_summaries: &mut Vec<PinSwapSummary>,
+) {
+    let open_conns = remaining_open_connections(work, scope, pair_nets);
+    let mut open_nets: Vec<Id> = open_conns
+        .iter()
+        .map(|(net, _, _)| *net)
+        .filter(|n| !pair_nets.contains(n))
+        .collect();
+    open_nets.sort_unstable();
+    open_nets.dedup();
+    open_nets.truncate(8);
+
+    let pricing = PortalPricing::default();
+    for open_net in open_nets {
+        let open_before = count_total_open(work, scope);
+        if open_before == 0 {
+            break;
+        }
+        let anchor_drc = super::connect::drc_defect_counts(work);
+        let Some(net_ref) = work.net(open_net) else {
+            continue;
+        };
+        let endpoints: Vec<crate::ids::Endpoint> = net_ref.terminals.clone();
+        let mut resolved_this_net = false;
+
+        for ep in endpoints {
+            if work.placement_of(ep.instance).is_none_or(|p| p.locked)
+                || crate::layout::blocks::lock_refusal(work, ep.instance, "swap pins on").is_some()
+            {
+                continue;
+            }
+            let Ok(candidates) =
+                pin_swap::compatible_swap_targets(work, ep.instance, ep.terminal, false)
+            else {
+                continue;
+            };
+            for cand in candidates.into_iter().take(6) {
+                let displaced_net = work
+                    .net_of(crate::ids::Endpoint {
+                        instance: ep.instance,
+                        terminal: cand.target_terminal,
+                    })
+                    .map(|n| n.id);
+                if let Some(sc) = scope
+                    && displaced_net.is_some_and(|dn| !sc.contains(&dn))
+                {
+                    continue;
+                }
+                let req = PinSwapRequest {
+                    instance: ep.instance,
+                    scope: cand.scope.clone(),
+                    swaps: vec![PinSwapPair {
+                        terminal_a: ep.terminal,
+                        terminal_b: cand.target_terminal,
+                    }],
+                    allow_strapping: false,
+                };
+                let mut trial = work.clone();
+                if pin_swap::apply_pin_swap(&mut trial, &req).is_err() {
+                    continue;
+                }
+                // Route the newly swapped open net (and any displaced net).
+                let mut nets_to_route = vec![open_net];
+                if let Some(dn) = displaced_net
+                    && dn != open_net
+                {
+                    nets_to_route.push(dn);
+                }
+                for route_net in nets_to_route {
+                    let g = CopperGraph::of(&trial);
+                    let airwires: Vec<(WorldPad, WorldPad)> = g
+                        .airwires()
+                        .into_iter()
+                        .filter(|(a, _)| a.net == route_net)
+                        .collect();
+                    let pref = brief.net_pref(&trial, route_net);
+                    let width = layout::route_width(&trial, route_net).value;
+                    let Ok((allowed_layers, max_vias)) =
+                        net_constraints(&trial, route_net, brief.max_vias)
+                    else {
+                        continue;
+                    };
+                    let _ = profile;
+                    let prefer_layers = pref.map(|p| p.prefer_layers.as_slice()).unwrap_or(&[]);
+                    let corridor = pref.map(|p| p.corridor.as_slice()).unwrap_or(&[]);
+                    for (pa, pb) in airwires {
+                        let _ = connect_pad_pair(
+                            &mut trial,
+                            route_net,
+                            width,
+                            &pa,
+                            &pb,
+                            &allowed_layers,
+                            prefer_layers,
+                            corridor,
+                            max_vias,
+                            brief.max_detour,
+                            brief.mode,
+                            &pricing,
+                            None,
+                        );
+                    }
+                }
+                if count_total_open(&trial, scope) < open_before
+                    && !super::connect::adds_drc_defect(&anchor_drc, &trial)
+                {
+                    let summary = pin_swap::build_swap_summary(
+                        work,
+                        &trial,
+                        &req,
+                        cand.crossing_delta,
+                        cand.hpwl_delta_mm,
+                    );
+                    *work = trial;
+                    applied_requests.push(req);
+                    if let Some(s) = summary {
+                        applied_summaries.push(s);
+                    }
+                    resolved_this_net = true;
+                    break;
+                }
+            }
+            if resolved_this_net {
+                break;
+            }
+        }
+    }
 }
 
 /// Deterministic per-stage routing and return-path grade snapshot.

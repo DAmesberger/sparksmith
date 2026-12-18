@@ -43,6 +43,7 @@ pub mod fill;
 pub mod grid;
 pub mod impedance;
 pub mod legend;
+pub mod pin_swap;
 pub mod legend_check;
 pub mod length;
 pub mod limits;
@@ -350,6 +351,13 @@ pub enum LayoutCommand {
     SetRefusedImportTracks {
         tracks: Vec<crate::model::import_review::RefusedTrack>,
     },
+    /// Swap compatible pins on a component and backpropagate to schematic and pin config.
+    ///
+    /// Supports both declared swap groups and function-compatible MCU pin-mux swaps,
+    /// updating schematic wires, net labels, nets, pin config, functions, and diff pairs
+    /// and unrouting unlocked copper on the swapped nets in one atomic undo step.
+    #[serde(rename = "layout.pin_swap")]
+    PinSwap { request: pin_swap::PinSwapRequest },
 }
 
 // A new command chooses its permission class here.
@@ -384,6 +392,7 @@ declare_entries!(LayoutCommand in layout {
     AddText "layout.text_add" Edit "Add text to the silkscreen" [returns(text_added)],
     EditText "layout.text_edit" Edit "Edit a board text",
     DeleteText "layout.text_delete" Edit "Delete a board text",
+    PinSwap "layout.pin_swap" Edit "Swap compatible pins on a part" [since(3, 0)],
 });
 
 impl LayoutCommand {
@@ -1104,6 +1113,9 @@ fn apply_inner(project: &mut Project, command: LayoutCommand) -> Result<Option<I
         LayoutCommand::SetRefusedImportTracks { tracks } => {
             crate::model::import_review::check_refused(&tracks)?;
             project.refused_import_tracks = tracks;
+        }
+        LayoutCommand::PinSwap { request } => {
+            let _ = pin_swap::apply_pin_swap(project, &request)?;
         }
     }
     Ok(None)

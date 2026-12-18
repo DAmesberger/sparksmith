@@ -16,8 +16,8 @@ use sparksmith_core::{Engine, Id, Operation};
 /// What a click at a board point picks, in the order a click selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Hit {
-    /// A pad: its part, and the pad's net.
-    Pad(Id, Option<Id>),
+    /// A pad: its part, optional electrical terminal, and the pad's net.
+    Pad(Id, Option<sparksmith_core::TerminalId>, Option<Id>),
     Tie(Id, sparksmith_core::TieId),
     Hole(super::BoardFeatureId),
     Via(Id, Id),
@@ -37,9 +37,9 @@ pub(super) enum Hit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Part(Id),
-    /// A pad with an electrical net: offers the part's rows plus net actions
-    /// including `Unroute net`.
-    Pad(Id, Id),
+    /// A pad: offers the part's rows, interactive `Swap pin…`, plus net actions
+    /// (including `Unroute net`) when connected to an electrical net.
+    Pad(Id, Option<sparksmith_core::TerminalId>, Option<Id>),
     Track(Id),
     Via(Id),
     Fill(Id),
@@ -87,6 +87,8 @@ pub(super) enum Act {
     SelectBlock(Id),
     /// Let a part go from its block.
     Release(Id, Id),
+    /// Enter interactive Pin-Swap Mode for `(instance, terminal)`.
+    SwapPin(Id, sparksmith_core::TerminalId),
     /// Take the group's parts into its block.
     AddToBlock,
 }
@@ -104,13 +106,13 @@ impl PcbEditor {
                 self.select_hit(hit);
                 Target::Part(instance)
             }
-            Hit::Pad(instance, Some(net)) => {
-                if self.instance != Some(instance) {
+            Hit::Pad(instance, terminal, net) => {
+                if self.instance != Some(instance) || self.selected_pad != terminal.map(|t| (instance, t)) {
                     self.select_hit(hit);
                 }
-                Target::Pad(instance, net)
+                Target::Pad(instance, terminal, net)
             }
-            Hit::Pad(instance, None) | Hit::Part(instance) => {
+            Hit::Part(instance) => {
                 if self.instance != Some(instance) {
                     self.select_hit(hit);
                 }
@@ -279,10 +281,24 @@ impl PcbEditor {
                 ]);
                 rows
             }
-            Target::Pad(instance, net) => {
+            Target::Pad(instance, terminal, net) => {
                 let mut rows = self.menu_rows(ctx, engine, Target::Part(instance));
                 if !rows.is_empty() {
-                    rows.extend(self.net_rows(ctx, project, net, reviewing));
+                    if let Some(term) = terminal {
+                        rows.push(None);
+                        rows.push(Some(
+                            Entry::act(
+                                "Swap pin…",
+                                "pattern_flip",
+                                Act::SwapPin(instance, term),
+                                !reviewing,
+                            )
+                            .key_of(ctx, "pcb.pin-swap"),
+                        ));
+                    }
+                    if let Some(net) = net {
+                        rows.extend(self.net_rows(ctx, project, net, reviewing));
+                    }
                 }
                 rows
             }
@@ -565,6 +581,12 @@ impl PcbEditor {
                 add: Vec::new(),
                 remove: vec![instance],
             })),
+            Act::SwapPin(instance, terminal) => {
+                if let Err(why) = self.enter_pin_swap(project, instance, terminal) {
+                    self.tool_refused = Some(why);
+                }
+                None
+            }
             Act::AddToBlock => self.add_to_block().map(|(_, operation)| operation),
             Act::GroupPopulation => {
                 crate::variants::toggle(project, self.group.parts.iter().copied().collect())

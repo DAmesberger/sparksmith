@@ -97,6 +97,11 @@ pub enum Operation {
 }
 
 impl Operation {
+    /// Construct a first-class undoable pin-swap operation (`layout.pin_swap`).
+    pub fn pin_swap(request: layout::pin_swap::PinSwapRequest) -> Self {
+        Self::Layout(layout::LayoutCommand::PinSwap { request })
+    }
+
     /// This operation's permission class, chosen beside its command enum.
     pub const fn class(&self) -> Class {
         match self {
@@ -229,7 +234,10 @@ impl Operation {
             Self::Layout(
                 L::Place { instance, .. }
                 | L::SetPart { instance, .. }
-                | L::RemovePart { instance },
+                | L::RemovePart { instance }
+                | L::PinSwap {
+                    request: layout::pin_swap::PinSwapRequest { instance, .. },
+                },
             )
             | Self::Instance(
                 InstanceCommand::Remove { instance }
@@ -675,9 +683,18 @@ pub enum Query {
     /// the findings. `assembly.preview` reads the file.
     #[serde(rename = "assembly.status")]
     AssemblyStatus {},
+    /// List compatible pin-swap targets for a terminal, sorted by crossing and wirelength gain.
+    ///
+    /// Covers both declared `SwapGroup`s and function-compatible MCU alternate-function pins.
+    #[serde(rename = "layout.pin_swap_candidates")]
+    PinSwapCandidates {
+        instance: Id,
+        terminal: ids::TerminalId,
+        /// Include protected strapping/boot pins as candidates (default `false`).
+        #[serde(default)]
+        allow_strapping: bool,
+    },
 }
-
-// A new command chooses its permission class here.
 declare_entries!(Query in project {
     InspectInstance "component.inspect" Read "Inspect an instance" [in schematic, link, returns(instance)],
     CheckDefinition "component.check" Read "Check a definition" [in library, link, returns(definition)],
@@ -732,6 +749,7 @@ declare_entries!(Query in project {
     PanelSuggest "fab.panel_suggest" Read "Suggest board panelization" [in fab, link, returns(panel_suggestion)],
     InterfaceList "interface.list" Read "List the board interface" [in model3d, returns(interface_list)],
     AssemblyStatus "assembly.status" Read "Check the assembly link" [in model3d, returns(assembly_status)],
+    PinSwapCandidates "layout.pin_swap_candidates" Read "List compatible pin-swap targets" [in layout, link, since(3, 0), returns(pin_swap_candidates)],
 });
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -791,6 +809,7 @@ pub enum QueryResult {
     PanelSuggestion(Box<fabrication::panel_suggest::PanelSuggestion>),
     InterfaceList(Box<interface::InterfaceList>),
     AssemblyStatus(Box<interface::assembly_link::AssemblyStatus>),
+    PinSwapCandidates(Vec<layout::pin_swap::PinSwapCandidate>),
 }
 
 /// The host engines a command may need. The core never interprets a
@@ -2201,6 +2220,7 @@ impl Engine {
         // geometry its references own.
         let assembly_command = matches!(operation, Operation::Assembly(_));
         let sheet_move = matches!(&operation, Operation::Schematic(c) if c.is_move());
+        let pin_swap = matches!(&operation, Operation::Layout(layout::LayoutCommand::PinSwap { .. }));
         let preserve_copper = matches!(operation, Operation::Board(_) | Operation::Dimension(_));
         // Recording a publish is no undo step, like a save: the files it
         // records stay written (docs/architecture/board-interface.md).
@@ -2684,13 +2704,15 @@ impl Engine {
                         reviewed,
                         assembly_command,
                         sheet_move,
+                        pin_swap,
                     },
                 )?
                 .rerouted;
             }
             // Every operation, from any surface: two named nets become one
-            // only when a reviewed update asks for it.
-            if !merge_named && schematic_edited {
+            // only when a reviewed update asks for it (a pin swap bijectively
+            // exchanges pins between nets without merging them).
+            if !merge_named && !pin_swap && schematic_edited {
                 nets::refuse_named_merges(&self.document.project, project)?;
             }
             // Collections stay in the order a file holds them, so a saved
@@ -3143,6 +3165,18 @@ impl Engine {
                     space.report(window, encoding.unwrap_or_default()),
                 )))
             }
+            Query::PinSwapCandidates {
+                instance,
+                terminal,
+                allow_strapping,
+            } => Ok(QueryResult::PinSwapCandidates(
+                layout::pin_swap::compatible_swap_targets(
+                    &self.document.project,
+                    instance,
+                    terminal,
+                    allow_strapping,
+                )?,
+            )),
             Query::Issues { scope } => {
                 let all = self.issue_report()?;
                 Ok(QueryResult::Issues(match scope {

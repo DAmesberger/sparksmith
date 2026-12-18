@@ -12,6 +12,7 @@ pub mod geometry;
 pub mod isolation;
 pub mod mating_edge;
 pub mod notes;
+pub mod pin_swap;
 pub mod place;
 pub mod pose_solver;
 pub mod power_flow;

@@ -295,6 +295,7 @@ fn run_board(
         prior_infer_ms: None,
         prior_nets: None,
         stage_grades: Vec::new(),
+        pin_swaps_applied: Vec::new(),
     };
     let craft: CraftsmanshipMetrics = evaluate_craftsmanship(&final_project, &synth_report);
 

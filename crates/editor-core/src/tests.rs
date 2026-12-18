@@ -30,6 +30,7 @@ mod orientation;
 mod part_authoring;
 mod parts;
 mod paste;
+mod pin_swap;
 mod placement;
 mod profile_fit;
 mod profile_rules;

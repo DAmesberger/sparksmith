@@ -419,8 +419,14 @@ pub const SHADOWS: &[(Context, Chord, &str)] = &[
         Chord::key(egui::Key::A),
         "schematic.arc-corner",
     ),
-    // Tuning: F flips the meander's side instead of fitting the view.
+    // Tuning: F flips the meander's side instead of fitting the view, and ⇧S
+    // narrows meander spacing instead of entering Pin-Swap Mode.
     (Context::PcbTune, Chord::key(egui::Key::F), "view.fit"),
+    (
+        Context::PcbTune,
+        Chord::key(egui::Key::S).with_shift(),
+        "pcb.pin-swap",
+    ),
     (
         Context::PcbRoute,
         Chord::key(egui::Key::Escape),
@@ -2253,6 +2259,16 @@ fn defaults() -> Vec<Command> {
         .chord(Chord::key(K::T))
         .icon("dimension")
         .keywords("meander length match skew serpentine trombone accordion"),
+        tool(
+            "pcb.pin-swap",
+            "Swap pin…",
+            C::PcbLayout,
+            Workspace::Pcb,
+            "pin-swap",
+        )
+        .chord(Chord::key(K::S).with_shift())
+        .icon("pattern_flip")
+        .keywords("pin swap mux alternate function ratsnest untangle schematic"),
         // Board-only parts (fiducials, mounting holes, logos) from the
         // Place palette; P is Fill's here, so C for Component.
         tool(

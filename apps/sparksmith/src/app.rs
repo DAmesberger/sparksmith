@@ -1181,6 +1181,9 @@ impl App {
                 match done.outcome {
                     Ok(plan) => {
                         let mut ops: Vec<Operation> = Vec::new();
+                        for request in plan.pin_swaps {
+                            ops.push(Operation::pin_swap(request));
+                        }
                         if !plan.removed_vias.vias.is_empty()
                             || !plan.removed_vias.tracks.is_empty()
                         {
@@ -1218,9 +1221,16 @@ impl App {
                             match self.engine.apply_all_hosted(rev, ops, evaluators) {
                                 Ok(_) => {
                                     let r = &plan.report;
+                                    let swap_note = if r.pin_swaps_applied.is_empty() {
+                                        String::new()
+                                    } else {
+                                        let n = r.pin_swaps_applied.len();
+                                        let noun = if n == 1 { "pin swap" } else { "pin swaps" };
+                                        format!(" · {n} {noun} backpropagated")
+                                    };
                                     let msg = if r.nets_open > 0 || r.open_connections > 0 {
                                         format!(
-                                            "Autoroute finished: {}/{} nets routed ({} open) · {} vias ({:.1}s)",
+                                            "Autoroute finished: {}/{} nets routed ({} open) · {} vias{swap_note} ({:.1}s)",
                                             r.nets_routed,
                                             r.nets_total,
                                             r.nets_open,
@@ -1229,7 +1239,7 @@ impl App {
                                         )
                                     } else {
                                         format!(
-                                            "Autoroute finished: {}/{} nets routed · {} vias ({:.1}s)",
+                                            "Autoroute finished: {}/{} nets routed · {} vias{swap_note} ({:.1}s)",
                                             r.nets_routed,
                                             r.nets_total,
                                             r.total_vias,

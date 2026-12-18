@@ -59,6 +59,9 @@ pub use plan_card::{
 mod group;
 mod keepout_tool;
 mod pad_fill_card;
+mod pin_swap;
+#[cfg(test)]
+mod pin_swap_tests;
 mod text_tool;
 pub use group::Group;
 mod hold_mark;
@@ -163,6 +166,8 @@ enum Tool {
     /// Dimension a part to a face, edge, hole or board edge, in Layout or
     /// 3D (`dimensions`).
     Dimension,
+    /// Interactive function-aware Pin-Swap Mode (`pin_swap`).
+    PinSwap,
 }
 
 /// Most inner copper layers a stackup has: every layer but the two sides
@@ -715,6 +720,14 @@ pub struct PcbEditor {
     /// PCB 3D's last hover ray: the pointer and what it hit.
     hover_3d_at: Option<hover_card::Hover3d>,
     /// What the thing under the pointer is (`about`).
+    /// The last pad explicitly clicked/selected (`(instance, terminal)`), for `Shift+P`.
+    selected_pad: Option<(Id, sparksmith_core::TerminalId)>,
+    /// Pointer's board coordinate on the last hovered frame, for `Shift+P` fallback.
+    hovered_board_at: Option<Point>,
+    /// Live state while Interactive Pin-Swap Mode (`Tool::PinSwap`) is active.
+    pin_swap: Option<pin_swap::PinSwapState>,
+    /// Bound to the Autoroute "Allow pin-swap" checkbox (default checked).
+    allow_pin_swap_autoroute: bool,
     hover_card: hover_card::HoverCard,
 }
 
@@ -862,6 +875,10 @@ impl Default for PcbEditor {
             table: Default::default(),
             hover: Default::default(),
             hover_3d_at: None,
+            selected_pad: None,
+            hovered_board_at: None,
+            pin_swap: None,
+            allow_pin_swap_autoroute: true,
             hover_card: hover_card::HoverCard::default(),
         }
     }
@@ -888,6 +905,7 @@ impl PcbEditor {
             fill_display: old.fill_display,
             focus: old.focus,
             filter: old.filter,
+            allow_pin_swap_autoroute: old.allow_pin_swap_autoroute,
             blocks: old.blocks.kept(),
             route: route_tool::RouteState {
                 posture: old.route.posture,
@@ -1415,6 +1433,7 @@ impl PcbEditor {
     /// net highlight the route made goes with it.
     fn end_route(&mut self) {
         self.tool = Tool::Select;
+        self.pin_swap = None;
         self.reset_route();
         self.route.ended = false;
         self.fill_draw.clear();
@@ -1506,6 +1525,9 @@ impl PcbEditor {
                 )
             {
                 self.end_route();
+            }
+            if self.tool == Tool::PinSwap {
+                self.exit_pin_swap();
             }
             self.stack = engine.project().stackup.layers();
             if !self.stack.contains(&self.layer) {
@@ -2127,8 +2149,13 @@ impl PcbEditor {
             }
             "autoroute" if self.needs_profile(&engine.project().rules, "Can't autoroute") => {
                 self.end_route();
-                self.floorplan.pending_autoroute =
-                    Some(layout::autoroute::AutorouteBrief::default());
+                self.floorplan.pending_autoroute = Some(layout::autoroute::AutorouteBrief {
+                    allow_pin_swap: self.allow_pin_swap_autoroute,
+                    ..layout::autoroute::AutorouteBrief::default()
+                });
+            }
+            "pin-swap" if !self.is_3d() => {
+                self.trigger_pin_swap_command(engine.project());
             }
             "fanout" if self.needs_profile(&engine.project().rules, "Can't run fanout") => {
                 self.end_route();
@@ -2214,6 +2241,9 @@ impl PcbEditor {
                 if let Ok(op) = self.make_block() {
                     return Some(op);
                 }
+            }
+            "refill" if self.selected_pad.is_some() && !self.is_3d() => {
+                self.trigger_pin_swap_command(engine.project());
             }
             "refill" if !engine.project().fills.is_empty() => {
                 return Some(Operation::Fill(layout::fill::FillCommand::Refill {
@@ -2382,7 +2412,13 @@ impl PcbEditor {
         } else if ((self.shape.active
             || matches!(
                 self.tool,
-                Tool::Route | Tool::Via | Tool::Fill | Tool::Keepout | Tool::Text | Tool::Tune
+                Tool::Route
+                    | Tool::Via
+                    | Tool::Fill
+                    | Tool::Keepout
+                    | Tool::Text
+                    | Tool::Tune
+                    | Tool::PinSwap
             ))
             && self.mode == PcbMode::Layout)
             || self.tool == Tool::Dimension
@@ -2459,6 +2495,9 @@ impl PcbEditor {
             Subject::Tool if self.tool == Tool::Tune => {
                 self.tune_card(ui, engine.project(), engine.revision());
                 CardResponse::output(None)
+            }
+            Subject::Tool if self.tool == Tool::PinSwap => {
+                CardResponse::output(self.pin_swap_card(ui, engine.project()))
             }
             Subject::Tool => CardResponse::output(self.route_card(ui, engine.project())),
             Subject::Dialog if self.board_settings.is_some() => {
@@ -2954,6 +2993,10 @@ impl PcbEditor {
         // a route puts a via at the pointer, which the next click routes
         // through.
         self.hover_at = None;
+        self.hovered_board_at = cursor.filter(|_| response.hovered());
+        if self.tool == Tool::PinSwap {
+            self.update_pin_swap_hover(project, cursor.filter(|_| response.hovered()));
+        }
         if self.tool == Tool::Route && response.hovered() {
             let at = cursor.map(|at| self.route_point(project, at, scale));
             self.hover_at = at;
@@ -3327,6 +3370,8 @@ impl PcbEditor {
                 operation = self.text_click(project, at);
             } else if self.tool == Tool::Tune {
                 operation = self.tune_click(ui.ctx(), project, engine.revision());
+            } else if self.tool == Tool::PinSwap {
+                operation = self.pin_swap_click(ui.ctx(), project, at);
             } else if self.tool == Tool::Route {
                 if !double {
                     operation = self.route_click(project, engine.revision(), at, scale);
@@ -3439,6 +3484,9 @@ impl PcbEditor {
         if self.tool == Tool::Tune {
             self.paint_tune_preview(&painter, view, project, engine.revision(), pointer);
         }
+        if self.tool == Tool::PinSwap {
+            self.paint_pin_swap(&painter, view, project, pointer.filter(|_| response.hovered()));
+        }
         if self.tool == Tool::Via
             && let Some(at) = cursor
             && response.hovered()
@@ -3480,6 +3528,7 @@ impl PcbEditor {
                     Tool::Keepout => "Keepout (A arcs, Enter closes)",
                     Tool::Text => "Text",
                     Tool::Tune => "Tune",
+                    Tool::PinSwap => "Swap pin (click green target pad, Esc cancels)",
                     Tool::Dimension => "Dimension",
                     Tool::Select if corner_hint.is_some() => {
                         corner_hint.as_deref().unwrap_or("Select / move")
@@ -4006,7 +4055,14 @@ impl PcbEditor {
     fn pad_hit(&self, instance: Id, pad: sparksmith_core::PadId, net: Option<Id>) -> menu::Hit {
         match self.board_ties.group_of_pad(instance, pad) {
             Some(group) => menu::Hit::Tie(instance, group),
-            None => menu::Hit::Pad(instance, net),
+            None => {
+                let terminal = self
+                    .board_pads
+                    .iter()
+                    .find(|bp| bp.placed.instance == instance && bp.placed.pad.id == pad)
+                    .and_then(|bp| bp.placed.terminal.map(|ep| ep.terminal));
+                menu::Hit::Pad(instance, terminal, net)
+            }
         }
     }
 
@@ -4074,23 +4130,52 @@ impl PcbEditor {
     fn select_hit(&mut self, hit: menu::Hit) {
         use menu::Hit;
         match hit {
-            Hit::Pad(instance, net) => self.set_selection(Some(instance), None, net),
-            Hit::Via(id, net) => self.select_via(id, Some(net)),
-            Hit::Track(id, net) => self.set_selection(None, Some(id), Some(net)),
+            Hit::Pad(instance, terminal, net) => {
+                self.set_selection(Some(instance), None, net);
+                self.selected_pad = terminal.map(|t| (instance, t));
+            }
+            Hit::Via(id, net) => {
+                self.selected_pad = None;
+                self.select_via(id, Some(net));
+            }
+            Hit::Track(id, net) => {
+                self.selected_pad = None;
+                self.set_selection(None, Some(id), Some(net));
+            }
             Hit::Tie(instance, group) => {
+                self.selected_pad = None;
                 self.set_selection(Some(instance), None, None);
                 self.tie_group = Some(group);
             }
-            Hit::Part(instance) => self.set_selection(Some(instance), None, None),
-            Hit::Fill(id, net) => self.select_fill(id, net),
-            Hit::Block(id) => self.select_block(id),
+            Hit::Part(instance) => {
+                self.selected_pad = None;
+                self.set_selection(Some(instance), None, None);
+            }
+            Hit::Fill(id, net) => {
+                self.selected_pad = None;
+                self.select_fill(id, net);
+            }
+            Hit::Block(id) => {
+                self.selected_pad = None;
+                self.select_block(id);
+            }
             Hit::Hole(id) => {
+                self.selected_pad = None;
                 self.set_selection(None, None, None);
                 self.hole = Some(id);
             }
-            Hit::Keepout(id) => self.select_keepout(id),
-            Hit::BoardText(id) => self.select_board_text(id),
-            Hit::Nothing => self.set_selection(None, None, None),
+            Hit::Keepout(id) => {
+                self.selected_pad = None;
+                self.select_keepout(id);
+            }
+            Hit::BoardText(id) => {
+                self.selected_pad = None;
+                self.select_board_text(id);
+            }
+            Hit::Nothing => {
+                self.selected_pad = None;
+                self.set_selection(None, None, None);
+            }
         }
     }
 
@@ -4285,7 +4370,18 @@ impl PcbEditor {
         self.paint_courtyard_overlaps(painter, view, near);
         self.paint_not_fitted(painter, view, project);
         if self.show_airwires {
+            let preview_inst = (self.tool == Tool::PinSwap)
+                .then(|| {
+                    self.pin_swap
+                        .as_ref()
+                        .filter(|s| s.preview_airwires.is_some())
+                        .map(|s| s.instance)
+                })
+                .flatten();
             for (a, b) in self.visible_airwires() {
+                if preview_inst.is_some_and(|id| a.instance == id || b.instance == id) {
+                    continue;
+                }
                 painter.line_segment(
                     [screen(a.position), screen(b.position)],
                     Stroke::new(1.0, t.text_dim.gamma_multiply(0.65)),

@@ -102,6 +102,9 @@ pub struct PinConfig {
     /// Firmware identifier override; a named net's name is the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// When true, prevents automatic or interactive pin-swap from moving this pin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 /// An instance's pin configuration by terminal.

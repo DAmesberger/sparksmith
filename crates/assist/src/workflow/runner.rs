@@ -1488,7 +1488,7 @@ mod build_board_tests {
             .map_err(|e| Error::Config(format!("build-board parse: {e}")))?;
         assert_eq!(workflow.format, 1);
         assert_eq!(workflow.id, "build-board");
-        assert_eq!(workflow.version, "1.22");
+        assert_eq!(workflow.version, "1.23");
         let fab = workflow
             .input("fab_profile")
             .ok_or_else(|| Error::Config("missing fab_profile input".into()))?;
@@ -1515,43 +1515,43 @@ mod build_board_tests {
         for expected_need in [
             Need {
                 module: "project".into(),
-                major: 2,
+                major: 3,
                 minor: 0,
             },
             Need {
                 module: "schematic".into(),
                 major: 2,
-                minor: 0,
+                minor: 1,
             },
             Need {
                 module: "rules".into(),
                 major: 2,
-                minor: 0,
+                minor: 1,
             },
             Need {
                 module: "plan".into(),
-                major: 2,
+                major: 3,
                 minor: 0,
             },
             Need {
                 module: "layout".into(),
-                major: 2,
-                minor: 1,
+                major: 3,
+                minor: 0,
             },
             Need {
                 module: "model3d".into(),
                 major: 3,
-                minor: 1,
+                minor: 2,
             },
             Need {
                 module: "checks".into(),
                 major: 2,
-                minor: 0,
+                minor: 1,
             },
             Need {
                 module: "fab".into(),
                 major: 2,
-                minor: 0,
+                minor: 1,
             },
             Need {
                 module: "assist".into(),

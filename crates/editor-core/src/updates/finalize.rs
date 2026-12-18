@@ -35,6 +35,9 @@ pub(crate) struct Finalize<'a> {
     /// dragged): it may connect a free pin where it lands, never join two
     /// nets that already connect pins ([`nets::refuse_moved_merges`]).
     pub sheet_move: bool,
+    /// An explicit `layout.pin_swap` operation: unlocked copper on swapped nets
+    /// was intentionally unrouted while locked copper was already refused.
+    pub pin_swap: bool,
 }
 
 /// What a finalization changed besides the candidate itself.
@@ -150,7 +153,7 @@ pub(crate) fn finalize(
     layout::fill::follow_board(project)?;
     // Floorplan follows board outline edits, part placements and deleted objects.
     crate::plan::follow(base, project)?;
-    if !f.reviewed && schematic_edited {
+    if !f.reviewed && !f.pin_swap && schematic_edited {
         schematic::protect_routed_nets(base, project)?;
     }
     // The interface's automatic datums follow the board: a new hole takes a

@@ -90,11 +90,16 @@ pub struct AutorouteBrief {
     #[serde(default = "yes")]
     pub refill_pours: bool,
     /// When true (the default) and `project.floorplan` is non-empty, steer
-    /// routing using floorplan corridors, fast lanes, area uses, and power
-    /// plans as soft preferences (never hard walls). Explicit `prefer` entries
-    /// override or extend floorplan hints on the same net.
+    /// routing using floorplan hints as soft preferences (never hard walls).
+    /// Explicit `prefer` entries override or extend floorplan hints on the same net.
     #[serde(default = "yes")]
     pub prefer_floorplan: bool,
+    /// When true (the default), allow deterministic function-aware pin-swap
+    /// optimization across unlocked non-strapping pins (declared `SwapGroup`s
+    /// and compatible MCU alternate-function pins) with atomic schematic
+    /// backpropagation.
+    #[serde(default = "yes")]
+    pub allow_pin_swap: bool,
     /// Detailed routing mode passed to `router::plan` / `pair_plan`.
     #[serde(default)]
     pub mode: RouteMode,
@@ -137,6 +142,7 @@ impl Default for AutorouteBrief {
             rip_up_existing: false,
             refill_pours: true,
             prefer_floorplan: true,
+            allow_pin_swap: true,
             mode: RouteMode::Shove,
             prior_model: None,
             prior_tuning: None,
