@@ -10,8 +10,8 @@
 //! revision kept, or an import into a project that holds the old copy is
 //! `library.source_modified`.
 //!
-//! No temperature field: a unit here is a scale of the SI unit, and a
-//! Celsius reading needs an offset.
+//! Affine units (such as Celsius with a +273.15 K offset) carry an explicit
+//! SI offset on their [`UnitOfMeasure`](crate::quantity::UnitOfMeasure).
 use super::bundle::{self, Bundle};
 use super::{Definition, Library, standards};
 use crate::diagnostics::{Error, Result};
@@ -94,7 +94,7 @@ impl StandardFields {
                 continue;
             };
             match &field.value_type {
-                ValueType::Quantity { kind, .. } => {
+                ValueType::Quantity { kind, .. } | ValueType::Range { kind } => {
                     let set = record
                         .links
                         .iter()

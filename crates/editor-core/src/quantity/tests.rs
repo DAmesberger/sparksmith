@@ -8,6 +8,7 @@ fn unit(symbol: &str, aliases: &[&str], scale: f64, si_prefixes: bool) -> UnitOf
         symbol: symbol.into(),
         aliases: aliases.iter().map(|a| (*a).into()).collect(),
         scale,
+        offset: None,
         si_prefixes,
     }
 }

@@ -550,6 +550,9 @@ pub fn rewrite_refs(definition: &mut Definition, map: &mut dyn RefMap) -> Result
                     field,
                     value: _,
                     meaning: _,
+                    kind: _,
+                    conditions: _,
+                    citation: _,
                 } = spec;
                 let (id, revision) = exact(map, DefinitionKind::Field, field.id, field.revision)?;
                 *field = FieldRef::new(id, revision);

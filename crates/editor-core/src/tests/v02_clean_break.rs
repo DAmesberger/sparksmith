@@ -93,6 +93,7 @@ fn library_compact_prunes_unreferenced_revisions_and_assets() -> Result<()> {
                         symbol: "Hz".into(),
                         aliases: Vec::new(),
                         scale: 1.0,
+                        offset: None,
                         si_prefixes: true,
                     }],
                 },

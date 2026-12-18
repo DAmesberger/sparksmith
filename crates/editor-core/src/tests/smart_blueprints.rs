@@ -49,6 +49,7 @@ fn unit(symbol: &str, aliases: &[&str]) -> UnitOfMeasure {
         symbol: symbol.into(),
         aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
         scale: 1.0,
+        offset: None,
         si_prefixes: true,
     }
 }
@@ -1042,6 +1043,9 @@ fn apply_suggested_values_clears_stale_mpn_and_param_edit_updates_checks() -> Fa
                         field: f.res_field,
                         value: r11_val,
                         meaning: crate::fields::SpecMeaning::ExactNominal,
+                        kind: None,
+                        conditions: Vec::new(),
+                        citation: None,
                     }],
                     references: Vec::new(),
                     offers: Vec::new(),

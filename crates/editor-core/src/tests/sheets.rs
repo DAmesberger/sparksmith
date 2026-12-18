@@ -1395,6 +1395,7 @@ fn repeated_front_ends_have_independent_parts_and_copper() -> Result<()> {
                     symbol: "Ω".into(),
                     aliases: vec![],
                     scale: 1.,
+                    offset: None,
                     si_prefixes: true,
                 }],
             },

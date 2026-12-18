@@ -41,6 +41,9 @@ fn spec(value: FieldValue, meaning: SpecMeaning) -> RatedSpec {
         field: FieldRef::new(FIELD, Revision::FIRST),
         value,
         meaning,
+        kind: None,
+        conditions: Vec::new(),
+        citation: None,
     }
 }
 

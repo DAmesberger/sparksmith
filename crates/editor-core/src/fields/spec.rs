@@ -13,6 +13,12 @@ use serde::{Deserialize, Serialize};
 
 /// Rated specs one Part revision carries.
 pub const MAX_RATED_SPECS: usize = 64;
+/// Operating conditions one rated spec carries.
+pub const MAX_SPEC_CONDITIONS: usize = 16;
+/// Bytes of one condition or citation location.
+pub const MAX_SPEC_TEXT: usize = 256;
+/// Bytes of one citation quote.
+pub const MAX_SPEC_QUOTE: usize = 512;
 /// Relative tolerance of quantity equality, as in catalog search.
 pub const QUANTITY_EPSILON: f64 = 1e-9;
 
@@ -27,14 +33,73 @@ pub enum SpecMeaning {
     /// relative [`QUANTITY_EPSILON`].
     ExactNominal,
     /// The part is rated at least the required value (a 25 V part meets a
-    /// 16 V requirement). Quantities and integers only.
+    /// 16 V requirement; an operating range covers the required range).
     MinimumRating,
+    /// The part's value is at most the required ceiling (a 10 mΩ RDS(on) or
+    /// 200 mV dropout meets a 20 mΩ / 300 mV maximum; a protective current
+    /// limit stays within a ceiling). Quantities and integers only.
+    MaximumLimit,
     /// The part's tolerance is no wider than the required one, each side
     /// compared (±0.5 % meets ±1 %). Tolerances only.
     MaximumTolerance,
+    /// A typical datasheet characterization (e.g. typ 0.7 MHz GBW, typ
+    /// 0.3 V/µs slew rate) rather than a guaranteed min/max bound.
+    Typical,
 }
 
-/// One rated value of a Part: a typed field value with its meaning.
+/// Semantic role of a rated specification, distinguishing guaranteed operating
+/// capability from protective/threshold limits, nominal targets, operating
+/// ranges and typical characterizations.
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RatingKind {
+    /// Fixed nominal value (e.g. 3.3 V regulated output).
+    Nominal,
+    /// Continuous operating capability (e.g. 600 mA output drive, ±200 mA source/sink).
+    Capability,
+    /// Protective or threshold limit (e.g. short-circuit current limit, ceiling).
+    Limit,
+    /// Recommended operating range (e.g. 3–30 V supply, 0–70 °C ambient).
+    OperatingRange,
+    /// Typical datasheet characterization (e.g. typ 0.7 MHz GBW, typ 0.3 V/µs slew rate).
+    Typical,
+}
+
+/// Per-fact datasheet provenance for one extracted specification.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpecCitation {
+    /// 1-based PDF page number where this fact is printed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    /// Section, table, or printed parameter label (e.g. "§5.3", "Electrical Characteristics").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Verbatim printed excerpt supporting this single fact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+}
+
+impl SpecCitation {
+    pub fn is_empty(&self) -> bool {
+        self.page.is_none() && self.location.is_none() && self.quote.is_none()
+    }
+
+    pub fn within_bounds(&self) -> bool {
+        self.location
+            .as_ref()
+            .is_none_or(|s| s.len() <= MAX_SPEC_TEXT && !s.chars().any(char::is_control))
+            && self
+                .quote
+                .as_ref()
+                .is_none_or(|s| s.len() <= MAX_SPEC_QUOTE && !s.chars().any(char::is_control))
+    }
+}
+
+/// One rated value of a Part: a typed field value with its meaning, optional
+/// semantic kind, operating conditions and per-fact citation.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RatedSpec {
@@ -43,6 +108,31 @@ pub struct RatedSpec {
     pub field: FieldRef,
     pub value: FieldValue,
     pub meaning: SpecMeaning,
+    /// Semantic role distinguishing capability vs limit vs nominal/range/typical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RatingKind>,
+    /// Operating or test conditions qualifying this value (e.g. `"VIN = 4.3 V"`, `"TA = 25 °C"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<String>,
+    /// Per-fact datasheet provenance (page, table/location, verbatim quote).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation: Option<SpecCitation>,
+}
+
+impl RatedSpec {
+    /// Text and list bounds a draft must respect to persist.
+    pub fn within_bounds(&self) -> bool {
+        self.value.within_bounds()
+            && self.conditions.len() <= MAX_SPEC_CONDITIONS
+            && self
+                .conditions
+                .iter()
+                .all(|c| !c.trim().is_empty() && c.len() <= MAX_SPEC_TEXT && !c.chars().any(char::is_control))
+            && self
+                .citation
+                .as_ref()
+                .is_none_or(SpecCitation::within_bounds)
+    }
 }
 
 /// An instance's effective value of one field, with what comparing it needs.
@@ -80,9 +170,13 @@ impl SpecMeaning {
     pub fn fits(self, value_type: &ValueType) -> bool {
         match self {
             Self::ExactNominal => !matches!(value_type, ValueType::Tolerance { .. }),
-            Self::MinimumRating => matches!(
+            Self::MinimumRating | Self::Typical => matches!(
                 value_type,
                 ValueType::Quantity { .. } | ValueType::Integer { .. } | ValueType::Range { .. }
+            ),
+            Self::MaximumLimit => matches!(
+                value_type,
+                ValueType::Quantity { .. } | ValueType::Integer { .. }
             ),
             Self::MaximumTolerance => matches!(value_type, ValueType::Tolerance { .. }),
         }
@@ -93,7 +187,9 @@ impl SpecMeaning {
         match self {
             Self::ExactNominal => "exact nominal",
             Self::MinimumRating => "minimum rating",
+            Self::MaximumLimit => "maximum limit",
             Self::MaximumTolerance => "maximum tolerance",
+            Self::Typical => "typical value",
         }
     }
 }
@@ -198,6 +294,10 @@ fn compare(requirement: &Requirement, spec: &RatedSpec, spec_type: &ValueType) -
             Some(at_least(s.to_f64(), r.to_f64()))
         }
         (M::MinimumRating, V::Integer(r), V::Integer(s)) => Some(s >= r),
+        (M::MaximumLimit, V::Quantity { si: r, .. }, V::Quantity { si: s, .. }) => {
+            Some(at_least(r.to_f64(), s.to_f64()))
+        }
+        (M::MaximumLimit, V::Integer(r), V::Integer(s)) => Some(s <= r),
         // A rated range covers the required one: an operating range of
         // −40 … 125 °C meets a requirement of −20 … 85 °C.
         (

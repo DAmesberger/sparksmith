@@ -113,6 +113,7 @@ fn kind(dimension: [i8; 7], symbol: &str, aliases: &[&str]) -> QuantityKind {
                 symbol: symbol.into(),
                 aliases: aliases.iter().map(|a| (*a).into()).collect(),
                 scale: 1.0,
+                offset: None,
                 si_prefixes: true,
             }],
         },
@@ -530,6 +531,9 @@ fn exact_part(
                 field: FieldRef::new(field, Revision::FIRST),
                 value,
                 meaning,
+                kind: None,
+                conditions: Vec::new(),
+                citation: None,
             })
             .collect(),
         references: vec![Reference {

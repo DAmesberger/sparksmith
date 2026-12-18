@@ -16,7 +16,10 @@ pub use stage::{StagedDraft, StagedImport, check_document, stage};
 
 use super::{DefinitionMeta, Drafts, Library};
 use crate::diagnostics::{Error, Finding, ObjectRef, Result, Stage};
-use crate::functions::{Direction, Drive, EnablePolarity, GpioRef, Pull, SignalKind, SourceSpan};
+use crate::functions::{
+    Direction, Drive, EnablePolarity, GpioRef, PinCurrentKind, PinElectricalFact, Pull, SignalKind,
+    SourceSpan,
+};
 use crate::ids::{DefinitionId, PackageRowRef, TerminalId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -149,12 +152,25 @@ pub struct PinoutFunction {
     /// P1: optional maximum current, microamps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_max_ua: Option<u32>,
+    /// Optional semantic role distinguishing rated current capability vs protective limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_kind: Option<PinCurrentKind>,
     /// P1: optional maximum toggle or bit rate, kilohertz.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rate_khz: Option<u64>,
     /// P1: optional fastest rise/fall edge time, picoseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_edge_ps: Option<u32>,
+    /// Explicit datasheet source for this function's electrical limits,
+    /// kept distinct from the pin table page in `PinoutPin::source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electrical_source: Option<SourceSpan>,
+    /// Operating conditions qualifying this function's electrical limits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electrical_conditions: Vec<String>,
+    /// Per-fact electrical limit citations and conditional breakpoints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electrical_facts: Vec<PinElectricalFact>,
 }
 
 fn no_drive() -> Drive {

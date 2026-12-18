@@ -77,7 +77,7 @@ fn index_of(id: DefinitionId) -> Option<usize> {
 }
 
 fn unit(symbol: &str, aliases: &[&str], scale: f64, si_prefixes: bool) -> UnitOfMeasure {
-    UnitOfMeasure { symbol: symbol.to_owned(), aliases: aliases.iter().map(|a| (*a).to_owned()).collect(), scale, si_prefixes }
+    UnitOfMeasure { symbol: symbol.to_owned(), aliases: aliases.iter().map(|a| (*a).to_owned()).collect(), scale, offset: None, si_prefixes }
 }
 
 fn kind(name: &str, units: UnitSet, default_unit: &str) -> VocabularyKind {

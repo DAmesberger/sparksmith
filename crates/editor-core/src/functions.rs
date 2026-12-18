@@ -41,6 +41,12 @@ pub const MAX_KIND: usize = 32;
 pub const MAX_INTERFACE_ID: usize = 64;
 /// Bytes of an electrical citation (`PinElectrical::source`).
 pub const MAX_ELECTRICAL_SOURCE: usize = 256;
+/// Operating conditions one [`PinElectrical`] or [`PinElectricalFact`] may carry.
+pub const MAX_ELECTRICAL_CONDITIONS: usize = 16;
+/// Per-fact citations one [`PinElectrical`] may carry.
+pub const MAX_ELECTRICAL_FACTS: usize = 16;
+/// Bytes of a fact quote (`PinElectricalFact::quote`).
+pub const MAX_ELECTRICAL_QUOTE: usize = 512;
 /// Edits one `instance.select_functions` applies.
 pub const MAX_FUNCTION_EDITS: usize = 256;
 /// Functions one binding marks unavailable.
@@ -65,6 +71,68 @@ pub struct TerminalFunctions {
     pub options: Vec<PinOption>,
 }
 
+/// Semantic kind of a pin's declared current rating.
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PinCurrentKind {
+    /// Continuous rated source/sink or supply drive capability.
+    Capability,
+    /// Protective current limit or maximum clamp/fault current ceiling.
+    Limit,
+}
+
+/// Per-fact source citation and optional operating conditions for one pin
+/// electrical limit (distinct from the pin table page where the terminal is listed).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PinElectricalFact {
+    /// Parameter name this citation qualifies (e.g. `"voltage"`, `"current"`, `"max_rate"`, `"min_edge"`).
+    pub parameter: String,
+    /// Optional printed value text (e.g. `"±200 mA"`, `"133 MHz"`, `"104 MHz"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// 1-based PDF page where this limit is printed (distinct from the pinout page).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    /// Section, table, or heading (e.g. `"§5.3"`, `"§9.6"`, `"Table 6-2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Verbatim printed excerpt supporting this limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// Operating conditions under which this limit holds (e.g. `"VCC = 3.0–3.6 V"`, `"Read 03h"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<String>,
+}
+
+impl PinElectricalFact {
+    pub fn within_bounds(&self) -> bool {
+        !self.parameter.trim().is_empty()
+            && self.parameter.len() <= MAX_INTERFACE_ID
+            && !self.parameter.chars().any(char::is_control)
+            && self
+                .value
+                .as_ref()
+                .is_none_or(|v| v.len() <= MAX_INTERFACE_ID && !v.chars().any(char::is_control))
+            && self
+                .location
+                .as_ref()
+                .is_none_or(|l| l.len() <= MAX_ELECTRICAL_SOURCE && !l.chars().any(char::is_control))
+            && self
+                .quote
+                .as_ref()
+                .is_none_or(|q| q.len() <= MAX_ELECTRICAL_QUOTE && !q.chars().any(char::is_control))
+            && self.conditions.len() <= MAX_ELECTRICAL_CONDITIONS
+            && self.conditions.iter().all(|c| {
+                !c.trim().is_empty()
+                    && c.len() <= MAX_ELECTRICAL_SOURCE
+                    && !c.chars().any(char::is_control)
+            })
+    }
+}
+
 /// Optional electrical ratings declared on a [`Function`] (integer units only).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +146,9 @@ pub struct PinElectrical {
     /// Maximum current drawn (power input) or sourced/driven (output), microamps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_max_ua: Option<u32>,
+    /// Whether `current_max_ua` denotes rated drive/supply capability or a protective limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_kind: Option<PinCurrentKind>,
     /// Maximum toggle or bit rate, kilohertz.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rate_khz: Option<u64>,
@@ -87,6 +158,12 @@ pub struct PinElectrical {
     /// Short citation (e.g. datasheet table/page) for these values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Operating conditions qualifying these limits (e.g. `"VCC = 3.0–3.6 V"`, `"TA = 25 °C"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<String>,
+    /// Per-fact source citations and conditional breakpoints for individual limits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facts: Vec<PinElectricalFact>,
 }
 
 impl PinElectrical {
@@ -94,19 +171,30 @@ impl PinElectrical {
         self.voltage_min_mv.is_none()
             && self.voltage_max_mv.is_none()
             && self.current_max_ua.is_none()
+            && self.current_kind.is_none()
             && self.max_rate_khz.is_none()
             && self.min_edge_ps.is_none()
             && self.source.is_none()
+            && self.conditions.is_empty()
+            && self.facts.is_empty()
     }
 
     pub fn within_bounds(&self) -> bool {
         self.source
             .as_ref()
-            .is_none_or(|s| s.len() <= MAX_ELECTRICAL_SOURCE)
+            .is_none_or(|s| s.len() <= MAX_ELECTRICAL_SOURCE && !s.chars().any(char::is_control))
             && match (self.voltage_min_mv, self.voltage_max_mv) {
                 (Some(min), Some(max)) => min <= max,
                 _ => true,
             }
+            && self.conditions.len() <= MAX_ELECTRICAL_CONDITIONS
+            && self.conditions.iter().all(|c| {
+                !c.trim().is_empty()
+                    && c.len() <= MAX_ELECTRICAL_SOURCE
+                    && !c.chars().any(char::is_control)
+            })
+            && self.facts.len() <= MAX_ELECTRICAL_FACTS
+            && self.facts.iter().all(PinElectricalFact::within_bounds)
     }
 }
 

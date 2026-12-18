@@ -985,6 +985,278 @@
           "lineage": "4c7ea92816d34fb09a65d8c3f1072eb6"
         }
       ]
+    },
+    {
+      "lineage": "a275d49e081b43fcf5e093c268d105b3",
+      "revision": 1,
+      "kind": "quantity_kind",
+      "meta": {
+        "name": "Temperature",
+        "description": "Built-in SI quantity kind: thermodynamic temperature (kelvin and Celsius).",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "quantity_kind",
+        "body": {
+          "units": {
+            "dimension": [0, 0, 0, 0, 1, 0, 0],
+            "units": [
+              {
+                "symbol": "°C",
+                "aliases": [
+                  "C",
+                  "degC"
+                ],
+                "scale": 1.0,
+                "offset": 273.15,
+                "si_prefixes": false
+              },
+              {
+                "symbol": "K",
+                "aliases": [],
+                "scale": 1.0,
+                "si_prefixes": false
+              }
+            ]
+          },
+          "default_unit": "°C"
+        }
+      },
+      "links": []
+    },
+    {
+      "lineage": "b386e5af192c440d86f1a4d379e216c4",
+      "revision": 1,
+      "kind": "quantity_kind",
+      "meta": {
+        "name": "Slew rate",
+        "description": "Built-in SI quantity kind: rate of change of voltage per unit time.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "quantity_kind",
+        "body": {
+          "units": {
+            "dimension": [2, 1, -4, -1, 0, 0, 0],
+            "units": [
+              {
+                "symbol": "V·µs⁻¹",
+                "aliases": [
+                  "V·us⁻¹"
+                ],
+                "scale": 1000000.0,
+                "si_prefixes": false
+              },
+              {
+                "symbol": "V·ms⁻¹",
+                "aliases": [],
+                "scale": 1000.0,
+                "si_prefixes": false
+              },
+              {
+                "symbol": "V·s⁻¹",
+                "aliases": [],
+                "scale": 1.0,
+                "si_prefixes": false
+              }
+            ]
+          },
+          "default_unit": "V·µs⁻¹"
+        }
+      },
+      "links": []
+    },
+    {
+      "lineage": "c497f6b02a3d451e9702b5e48af327d5",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Supply voltage",
+        "description": "Built-in field: recommended operating supply voltage range.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "range",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            }
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "92d5c04e7ab1486d8f39e6b10c47da23"
+        }
+      ]
+    },
+    {
+      "lineage": "d5a807c13b4e462fa813c6f59b0438e6",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Operating temperature",
+        "description": "Built-in field: recommended operating ambient or junction temperature range.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "range",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            }
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "a275d49e081b43fcf5e093c268d105b3"
+        }
+      ]
+    },
+    {
+      "lineage": "e6b918d24c5f4730b924d706ac1549f7",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Output current",
+        "description": "Built-in field: signed or bidirectional continuous output current drive capability.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "range",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            }
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "4c7ea92816d34fb09a65d8c3f1072eb6"
+        }
+      ]
+    },
+    {
+      "lineage": "f7ca29e35d604841ca35e817bd265a08",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Current limit",
+        "description": "Built-in field: protective or short-circuit current limit threshold, distinct from continuous current capability.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": 0.0,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "4c7ea92816d34fb09a65d8c3f1072eb6"
+        }
+      ]
+    },
+    {
+      "lineage": "08db3af46e714952db46f928ce376b19",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Gain-bandwidth product",
+        "description": "Built-in field: amplifier unity-gain bandwidth.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": 0.0,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "2e98c4b7013d4fa6b7d05a96e1c38f42"
+        }
+      ]
+    },
+    {
+      "lineage": "19ec4b057f824a63ec570a39df487c2a",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Slew rate",
+        "description": "Built-in field: amplifier output voltage slew rate.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": 0.0,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "b386e5af192c440d86f1a4d379e216c4"
+        }
+      ]
     }
   ],
   "assets": []

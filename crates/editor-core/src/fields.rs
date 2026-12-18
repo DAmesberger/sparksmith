@@ -16,7 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod spec;
 mod template;
-pub use spec::{MAX_RATED_SPECS, RatedSpec, Requirement, SpecMeaning, satisfies};
+pub use spec::{
+    MAX_RATED_SPECS, MAX_SPEC_CONDITIONS, MAX_SPEC_QUOTE, MAX_SPEC_TEXT, RatedSpec, RatingKind,
+    Requirement, SpecCitation, SpecMeaning, satisfies,
+};
 pub use template::{MAX_ALTERNATIVE_BYTES, MAX_ALTERNATIVES, TemplatePiece, ValueTemplate};
 
 /// Fields one component revision selects; overrides one instance holds.
@@ -281,7 +284,10 @@ impl QuantityKind {
         self.units.within_bounds() && self.default_unit.len() <= MAX_SYMBOL
     }
     pub fn values_finite(&self) -> bool {
-        self.units.units.iter().all(|u| u.scale.is_finite())
+        self.units
+            .units
+            .iter()
+            .all(|u| u.scale.is_finite() && u.offset.is_none_or(f64::is_finite))
     }
 }
 
@@ -455,19 +461,102 @@ pub fn parse_value(
         ),
         ValueType::Text { .. } => FieldValue::Text(text.into()),
         ValueType::Tolerance { basis } => parse_tolerance(trimmed, basis, kind)?,
-        ValueType::Range { .. } => {
-            let mut sides = trimmed.split("..");
-            let (Some(low), Some(high), None) = (sides.next(), sides.next(), sides.next()) else {
-                return Err(invalid(format!("‘{trimmed}’ is not a range ‘min .. max’")));
-            };
-            FieldValue::Range {
-                min: parse_quantity(low.trim(), kind)?.si,
-                max: parse_quantity(high.trim(), kind)?.si,
-            }
-        }
+        ValueType::Range { .. } => parse_range(trimmed, kind)?,
     };
     check_value(&value, value_type, kind)?;
     Ok(value)
+}
+
+/// Split a printed range expression into `(low, high)` bounds without losing
+/// leading signs on negative endpoints (e.g. `−40 to +85 °C`, `-40–85 °C`,
+/// `3–30 V`, `4.5..16 V`, `3 - 30 V`).
+pub(crate) fn split_range_bounds(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    if let Some((a, b)) = trimmed.split_once("..") {
+        return (!b.contains("..") && !a.trim().is_empty() && !b.trim().is_empty())
+            .then_some((a.trim(), b.trim()));
+    }
+    for sep in ['–', '—', '~', '…'] {
+        if let Some((a, b)) = trimmed.split_once(sep) {
+            return (!b.contains(sep) && !a.trim().is_empty() && !b.trim().is_empty())
+                .then_some((a.trim(), b.trim()));
+        }
+    }
+    // Case-insensitive word "to" surrounded by whitespace.
+    let bytes = trimmed.as_bytes();
+    for i in 1..bytes.len().saturating_sub(2) {
+        if bytes[i - 1].is_ascii_whitespace()
+            && bytes[i].eq_ignore_ascii_case(&b't')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'o')
+            && bytes[i + 2].is_ascii_whitespace()
+        {
+            let a = trimmed[..i].trim();
+            let b = trimmed[i + 2..].trim();
+            if !a.is_empty() && !b.is_empty() {
+                return Some((a, b));
+            }
+        }
+    }
+    for sep in [" - ", " \u{2212} "] {
+        if let Some((a, b)) = trimmed.split_once(sep) {
+            return (!a.trim().is_empty() && !b.trim().is_empty())
+                .then_some((a.trim(), b.trim()));
+        }
+    }
+    // Unspaced hyphen after at least one digit (and not an exponent sign like 1e-3):
+    // e.g. "3-30 V" or "-40-85 °C".
+    let mut saw_digit = false;
+    let mut prev = '\0';
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_ascii_digit() {
+            saw_digit = true;
+        } else if ch == '-' && saw_digit && !matches!(prev, 'e' | 'E') {
+            let a = trimmed[..idx].trim();
+            let b = trimmed[idx + 1..].trim();
+            if !a.is_empty() && !b.is_empty() {
+                return Some((a, b));
+            }
+        }
+        prev = ch;
+    }
+    None
+}
+
+fn parse_range(trimmed: &str, kind: Option<&QuantityKind>) -> Result<FieldValue> {
+    if let Some(rest) = trimmed
+        .strip_prefix('±')
+        .or_else(|| trimmed.strip_prefix("+/-"))
+    {
+        let rest = rest.trim();
+        if rest.starts_with(['+', '-', '\u{2212}', '±']) {
+            return Err(invalid(format!("‘{trimmed}’ is not a symmetric range")));
+        }
+        let parsed = parse_quantity(rest, kind)?;
+        if parsed.si.is_negative() {
+            return Err(invalid(format!("‘{trimmed}’ is not a symmetric range")));
+        }
+        return Ok(FieldValue::Range {
+            min: parsed.si.checked_neg()?,
+            max: parsed.si,
+        });
+    }
+    let Some((low, high)) = split_range_bounds(trimmed) else {
+        return Err(invalid(format!(
+            "‘{trimmed}’ is not a range ‘min .. max’ or ‘min–max’"
+        )));
+    };
+    let kind_ref = kind.ok_or_else(|| invalid("this field has no quantity kind".into()))?;
+    let high_parsed = quantity::parse(high, &kind_ref.units, &kind_ref.default_unit)?;
+    let low_parsed = quantity::parse_in_unit(
+        low,
+        &kind_ref.units,
+        &kind_ref.default_unit,
+        high_parsed.unit.as_deref(),
+    )?;
+    Ok(FieldValue::Range {
+        min: low_parsed.si,
+        max: high_parsed.si,
+    })
 }
 
 fn parse_quantity(text: &str, kind: Option<&QuantityKind>) -> Result<quantity::Parsed> {

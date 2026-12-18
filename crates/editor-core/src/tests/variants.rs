@@ -754,6 +754,9 @@ fn a_substitute_is_resolved_only_after_review_and_within_its_requirements() -> R
                 display_unit: Some("Ω".into()),
             },
             meaning: crate::fields::SpecMeaning::ExactNominal,
+            kind: None,
+            conditions: Vec::new(),
+            citation: None,
         }];
         publish_part(engine, body)
     };
@@ -850,6 +853,9 @@ fn reviewed_substitute() -> Result<(Board, Id, PartRef)> {
             display_unit: Some("Ω".into()),
         },
         meaning: crate::fields::SpecMeaning::ExactNominal,
+        kind: None,
+        conditions: Vec::new(),
+        citation: None,
     }];
     let lower = publish_part(engine, body)?;
     let alt = add(engine, "Alt")?;
