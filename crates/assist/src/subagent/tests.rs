@@ -145,6 +145,10 @@ fn parent_context(parent_run_id: &str) -> ParentContext {
         ai_mode: Some(AiPrivacyMode::EuHybrid),
         hub_project: Some("acme/demo".into()),
         max_turns_override: None,
+        budget: crate::model::Budget::default(),
+        spent_requests: 0,
+        spent_usage: crate::usage::Usage::default(),
+        started: None,
     }
 }
 
@@ -1564,5 +1568,252 @@ fn build_board_method_has_zero_scope_project_bug_and_documents_subagents() -> Fa
     assert!(text.contains("wire-to-board"));
     assert!(text.contains("spawn_agents"));
     assert!(text.contains("apply_candidate"));
+    Ok(())
+}
+
+#[test]
+fn subagent_fan_out_enforces_parent_max_requests_and_accounts_usage() -> Fallible {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+
+    struct CountingBackend {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ModelBackend for CountingBackend {
+        fn label(&self) -> String {
+            "counting".into()
+        }
+
+        fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> Result<Option<u64>> {
+            Ok(None)
+        }
+
+        fn send(&mut self, _request: &ModelRequest<'_>) -> Result<ModelReply> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ModelReply {
+                model: "counting".into(),
+                content: vec![tool_call_part(
+                    "c1",
+                    "query",
+                    json!({"name": "project.inspect", "params": {"at": "/project/name"}}),
+                )],
+                stop: StopReason::ToolCalls,
+                usage: Usage {
+                    input_tokens: 120,
+                    output_tokens: 30,
+                    ..Usage::default()
+                },
+                usage_estimated: false,
+                relay_meta: None,
+            })
+        }
+    }
+
+    let runtime = SubagentRuntime {
+        connect: Arc::new(move || {
+            Ok(Box::new(CountingBackend {
+                calls: Arc::clone(&calls_ref),
+            }))
+        }),
+        snapshot: Arc::new(demo_snapshot),
+        candidates: Arc::new(CandidateStore::new()),
+        apply_changeset: None,
+    };
+
+    let mut parent = parent_context("budget-req-test");
+    parent.max_turns_override = Some(5);
+    parent.budget = crate::model::Budget {
+        max_requests: Some(3),
+        ..crate::model::Budget::default()
+    };
+    parent.spent_requests = 1; // Only 2 requests remain for the entire fan-out!
+
+    let out = execute_spawn_agents_accounted(
+        &json!({
+            "tasks": [
+                {"id": "t1", "role": "research", "isolation": "read_only", "goal": "Inspect 1"},
+                {"id": "t2", "role": "review", "isolation": "read_only", "goal": "Inspect 2"},
+                {"id": "t3", "role": "summarize", "isolation": "read_only", "goal": "Inspect 3"},
+                {"id": "t4", "role": "research", "isolation": "read_only", "goal": "Inspect 4"}
+            ]
+        }),
+        &parent,
+        &runtime,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    );
+    assert_eq!(out.envelope["ok"], true, "{}", out.envelope);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "concurrent subagents must never exceed remaining parent max_requests"
+    );
+    assert_eq!(out.requests, 2);
+    assert_eq!(out.usage.input_tokens, 240);
+    assert_eq!(out.usage.output_tokens, 60);
+    let decision_requests: u32 = out.decisions.iter().map(|d| d.requests_used).sum();
+    assert_eq!(decision_requests, 2);
+    assert!(
+        out.decisions
+            .iter()
+            .any(|d| d.status == SubagentStatus::Failed && d.summary.contains("budget")),
+        "tasks stopped by parent request budget must report budget failure: {:?}",
+        out.decisions
+    );
+    Ok(())
+}
+
+#[test]
+fn chat_turn_folds_subagent_usage_into_parent_tally_and_enforces_total_token_budget() -> Fallible {
+    let library = ChatLibrary::locate()?;
+    let subagent_calls = Arc::new(AtomicUsize::new(0));
+    let subagent_calls_ref = Arc::clone(&subagent_calls);
+
+    struct HeavyTokenSubagent {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ModelBackend for HeavyTokenSubagent {
+        fn label(&self) -> String {
+            "heavy-subagent".into()
+        }
+
+        fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> Result<Option<u64>> {
+            Ok(None)
+        }
+
+        fn send(&mut self, _request: &ModelRequest<'_>) -> Result<ModelReply> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ModelReply {
+                model: "heavy-subagent".into(),
+                content: vec![Part::text(r#"{"summary":"done","findings":["ok"]}"#)],
+                stop: StopReason::EndTurn,
+                usage: Usage {
+                    input_tokens: 10_000,
+                    output_tokens: 4_000,
+                    ..Usage::default()
+                },
+                usage_estimated: false,
+                relay_meta: None,
+            })
+        }
+    }
+
+    struct ParentBackend {
+        replies: VecDeque<ModelReply>,
+    }
+
+    impl ModelBackend for ParentBackend {
+        fn label(&self) -> String {
+            "parent".into()
+        }
+
+        fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> Result<Option<u64>> {
+            Ok(Some(1_000))
+        }
+
+        fn send(&mut self, _request: &ModelRequest<'_>) -> Result<ModelReply> {
+            Ok(self
+                .replies
+                .pop_front()
+                .unwrap_or_else(|| text_reply("Should not run after budget exhausted.")))
+        }
+    }
+
+    struct NoopTools;
+    impl Tools for NoopTools {
+        fn call(&mut self, _name: &str, _input: &Value) -> Value {
+            json!({"ok": false, "error": {"code": "unused", "message": "unused"}})
+        }
+    }
+
+    let runtime = Arc::new(SubagentRuntime {
+        connect: Arc::new(move || {
+            Ok(Box::new(HeavyTokenSubagent {
+                calls: Arc::clone(&subagent_calls_ref),
+            }))
+        }),
+        snapshot: Arc::new(demo_snapshot),
+        candidates: Arc::new(CandidateStore::new()),
+        apply_changeset: None,
+    });
+
+    let mut parent_backend = ParentBackend {
+        replies: VecDeque::from(vec![
+            ModelReply {
+                model: "parent".into(),
+                content: vec![tool_call_part(
+                    "call-spawn",
+                    SPAWN_AGENTS_TOOL,
+                    json!({
+                        "tasks": [
+                            {"id": "s1", "role": "research", "isolation": "read_only", "goal": "First"},
+                            {"id": "s2", "role": "review", "isolation": "read_only", "goal": "Second"}
+                        ]
+                    }),
+                )],
+                stop: StopReason::ToolCalls,
+                usage: Usage {
+                    input_tokens: 2_000,
+                    output_tokens: 100,
+                    ..Usage::default()
+                },
+                usage_estimated: false,
+                relay_meta: None,
+            },
+            text_reply("Final answer that should be blocked by parent token budget."),
+        ]),
+    };
+
+    let config = ChatConfig::new(
+        &library,
+        ModelProfile::openai_compatible("coordinator-model", 16_384),
+        crate::model::Budget {
+            max_total_tokens: Some(15_000),
+            ..crate::model::Budget::default()
+        },
+    )?
+    .with_subagents(runtime);
+
+    let mut history = Vec::new();
+    let mut tools = NoopTools;
+    let cancel = AtomicBool::new(false);
+    let outcome = chat::turn(
+        &config,
+        &mut parent_backend,
+        &mut history,
+        vec![Part::text("Run subagents")],
+        &mut tools,
+        &mut |_| {},
+        &cancel,
+    );
+
+    assert!(
+        subagent_calls.load(Ordering::SeqCst) >= 1,
+        "at least one subagent should have run"
+    );
+    assert!(
+        outcome.usage.requests >= 2,
+        "parent outcome requests ({}) must include subagent requests",
+        outcome.usage.requests
+    );
+    assert!(
+        outcome.usage.reported.input_tokens >= 12_000
+            && outcome.usage.reported.output_tokens >= 4_100,
+        "parent tally must include subagent token usage: {:?}",
+        outcome.usage.reported
+    );
+    assert!(
+        matches!(
+            outcome.end,
+            End::Limit {
+                hit: crate::chat::Hit::Tokens,
+                ..
+            }
+        ),
+        "parent turn must stop on token budget after subagent usage, got {:?}",
+        outcome.end
+    );
     Ok(())
 }

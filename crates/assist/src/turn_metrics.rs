@@ -732,6 +732,9 @@ mod tests {
                 scorecard: None,
                 changeset_id: Some("cs-1".into()),
                 turns_used: 2,
+                usage: crate::usage::Usage::default(),
+                requests_used: 2,
+                usage_estimated: false,
             },
             AgentDecision {
                 id: "t2".into(),
@@ -744,6 +747,9 @@ mod tests {
                 scorecard: None,
                 changeset_id: None,
                 turns_used: 1,
+                usage: crate::usage::Usage::default(),
+                requests_used: 1,
+                usage_estimated: false,
             },
         ];
         c.record_subagent_group_finished(&decisions);

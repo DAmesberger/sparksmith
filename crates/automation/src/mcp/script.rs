@@ -543,10 +543,6 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     out
 }
 
-fn wrap_code(code: &str) -> String {
-    format!("(function(api, input) {{\n\"use strict\";\n{code}\n}})")
-}
-
 /// Runs the `script` verb over `calls` and returns the standard transport
 /// envelope (`{"ok": true, "result": ...}` or `{"ok": false, "error": ...}`).
 pub fn run(calls: &mut dyn Calls, args: ScriptArgs) -> Value {
@@ -593,18 +589,25 @@ fn run_with_limits(
         );
     }
 
-    let wrapped = wrap_code(&args.code);
+    let code = args.code.clone();
     let input = args.input.clone();
+    let cancel_token = sparksmith_generators::cancel::current();
     let mut bridge = Bridge::new(calls, &args);
 
     let eval_result: Result<EvalOutcome, ScriptError> = std::thread::scope(|scope| {
         let (req_tx, req_rx) = mpsc::sync_channel::<HostCallReq>(1);
         let worker = scope.spawn(move || -> Result<EvalOutcome, ScriptError> {
             let mut sandbox = Sandbox::new(Limits::workflow())?;
-            let compile_fuel = sandbox.check_syntax(&wrapped, SCRIPT_COMPILE_FUEL)?;
+            let compile_fuel = sandbox.compile_body_slot(0, &code, SCRIPT_COMPILE_FUEL)?;
             let host: Box<dyn HostApi> = Box::new(ChannelHost { req_tx });
-            let mut outcome =
-                sandbox.eval_once(&wrapped, API_METHODS, input.as_ref(), host, eval_fuel)?;
+            let mut outcome = sandbox.call_slot_cancellable(
+                0,
+                API_METHODS,
+                input.as_ref(),
+                host,
+                eval_fuel,
+                || cancel_token.as_ref().is_some_and(|c| c.is_set()),
+            )?;
             outcome.fuel_used = outcome.fuel_used.saturating_add(compile_fuel);
             Ok(outcome)
         });
@@ -653,7 +656,9 @@ fn run_with_limits(
                 && last_msg == &msg
                 && (code == "script.read_only"
                     || code == "script.call_limit"
-                    || code.starts_with("gate."))
+                    || code.starts_with("gate.")
+                    || code.starts_with("coop.")
+                    || code.starts_with("workspace."))
             {
                 return err_with_state(code, msg, &bridge);
             }
@@ -743,5 +748,76 @@ mod tests {
         );
         assert_eq!(reply["ok"], false, "{reply}");
         assert_eq!(reply["error"]["code"], "script.budget", "{reply}");
+    }
+
+    #[test]
+    fn wrapper_breakout_rejected_as_syntax_error() {
+        let mut calls = DummyCalls;
+        for breakout in [
+            "}); (function() { return 1337; ",
+            "}); api.query('project.inspect'); (function() {",
+            "} return 1; function extra() {",
+        ] {
+            let reply = run(
+                &mut calls,
+                ScriptArgs {
+                    project: None,
+                    code: breakout.into(),
+                    input: None,
+                    read_only: true,
+                    dry_run: false,
+                },
+            );
+            assert_eq!(reply["ok"], false, "breakout must fail: {reply}");
+            assert_eq!(
+                reply["error"]["code"], "script.syntax",
+                "breakout must fail with script.syntax: {reply}"
+            );
+            assert_eq!(reply["error"]["calls"], 0, "no host calls may run: {reply}");
+        }
+    }
+
+    #[test]
+    fn tight_loop_aborts_promptly_when_cancel_requested() {
+        use std::time::{Duration, Instant};
+
+        let cancel = sparksmith_generators::cancel::Cancel::default();
+        let trigger = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            trigger.set();
+        });
+        let started = Instant::now();
+        let reply = cancel.scope(|| {
+            let mut calls = DummyCalls;
+            // Use a very large fuel cap so the loop can only terminate promptly
+            // via fuel-slice cancellation polling, not fuel exhaustion.
+            run_with_limits(
+                &mut calls,
+                ScriptArgs {
+                    project: None,
+                    code: "while (true) {}".into(),
+                    input: None,
+                    read_only: true,
+                    dry_run: false,
+                },
+                100_000_000_000,
+                MAX_OUTPUT_BYTES,
+            )
+        });
+        let elapsed = started.elapsed();
+        let _ = handle.join();
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["error"]["code"], "script.budget", "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("cancelled")),
+            "expected cancellation message, got {reply}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "tight loop cancellation took too long: {elapsed:?}"
+        );
     }
 }
