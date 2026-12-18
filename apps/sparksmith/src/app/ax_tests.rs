@@ -1979,3 +1979,184 @@ fn a_part_placed_over_another_moves_clear_in_the_same_undo_step() -> Fallible {
     );
     Ok(())
 }
+
+/// Regression (v0.3.3 QA): `Swap pin…` (`pcb.pin-swap`) is enabled in
+/// `PCB › Layout` and runs cleanly via both Command Palette and `Shift+S`
+/// (instead of falsely failing with `"Not available here; it applies in PCB › Layout"`).
+#[test]
+fn pcb_layout_swap_pin_via_shift_s_and_command_palette() -> Fallible {
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    let cmd = ax
+        .app
+        .registry
+        .get("pcb.pin-swap")
+        .cloned()
+        .ok_or("pcb.pin-swap missing from registry")?;
+
+    // Available in PCB › Layout; refused in PCB 3D, Schematic, and Home.
+    assert_eq!(ax.app.availability(&cmd, &[]), Ok(()));
+    ax.app.pcb.set_3d(true);
+    assert!(ax.app.availability(&cmd, &[]).is_err());
+    ax.app.pcb.set_3d(false);
+    ax.app.enter_home();
+    assert!(ax.app.availability(&cmd, &[]).is_err());
+    ax.app.enter_project();
+    ax.app.window().show_workspace(Workspace::Schematic);
+    assert!(ax.app.availability(&cmd, &[]).is_err());
+    ax.app.window().show_workspace(Workspace::Pcb);
+    ax.settle();
+    assert_eq!(ax.app.availability(&cmd, &[]), Ok(()));
+
+    // 1. Command Palette: "Swap pin…" is enabled and activates Pin-Swap Mode.
+    ax.app.run_command(&ax.ctx, "app.palette");
+    ax.settle();
+    ax.type_text("Swap pin");
+    ax.settle();
+    assert!(
+        !ax.texts
+            .iter()
+            .any(|t| t.contains("Not available here; it applies in PCB")),
+        "Command Palette must not mark Swap pin… unavailable in PCB Layout: {:?}",
+        ax.texts
+    );
+    ax.key(Key::Enter);
+    ax.settle();
+    assert!(
+        ax.app.pcb.is_pin_swap_tool_active(),
+        "Command Palette 'Swap pin…' must enter Pin-Swap Mode in PCB Layout"
+    );
+
+    // Esc exits Pin-Swap Mode cleanly.
+    ax.key(Key::Escape);
+    ax.settle();
+    assert!(!ax.app.pcb.is_pin_swap_tool_active());
+
+    // 2. Shift+S shortcut in PCB › Layout activates Pin-Swap Mode cleanly.
+    ax.key_with(Key::S, Modifiers::SHIFT);
+    ax.settle();
+    assert!(
+        ax.app.pcb.is_pin_swap_tool_active(),
+        "Shift+S must enter Pin-Swap Mode cleanly in PCB Layout"
+    );
+    Ok(())
+}
+
+/// Regression (v0.3.3 QA): clicking `Unroute` inside the `Autoroute ▾` ribbon
+/// dropdown closes the dropdown immediately before/while the `Unroute board`
+/// confirmation modal is open.
+#[test]
+fn autoroute_dropdown_closes_when_opening_unroute_confirmation_modal() -> Fallible {
+    let mut engine = Engine::demo()?;
+    let net = engine
+        .project()
+        .net_of(sparksmith_core::Endpoint {
+            instance: engine.project().instances[0].id,
+            terminal: sparksmith_core::TerminalId(2),
+        })
+        .map(|n| n.id)
+        .ok_or("demo has a routed net")?;
+    let rev = engine.revision();
+    engine.apply(
+        rev,
+        Operation::Layout(sparksmith_core::layout::LayoutCommand::Route {
+            request: sparksmith_core::layout::RouteRequest {
+                net,
+                start: [9.2, 8.0],
+                end: [14.8, 8.0],
+                width: 0.3,
+                layer: sparksmith_core::CopperLayer::Top,
+            },
+        }),
+    )?;
+    let mut ax = Ax::with_engine(engine, Workspace::Pcb)?;
+    // Open the `Autoroute ▾` split-button family menu (the lower half has the
+    // family label `"Autoroute"`).
+    let autoroute_buttons = ax.all(Role::Button, "Autoroute");
+    let arrow = autoroute_buttons
+        .iter()
+        .max_by(|a, b| a.rect.center().y.total_cmp(&b.rect.center().y))
+        .ok_or("missing Autoroute dropdown button")?
+        .rect
+        .center();
+    ax.click_at(arrow);
+    ax.settle();
+    assert!(
+        egui::Popup::is_any_open(&ax.ctx),
+        "Autoroute family dropdown must open"
+    );
+
+    // Click `Unroute` inside the dropdown -> opens `Unroute board` modal and
+    // closes the ribbon dropdown immediately.
+    ax.button("Unroute")?;
+    ax.settle();
+    assert!(
+        !egui::Popup::is_any_open(&ax.ctx),
+        "Autoroute dropdown must close when Unroute confirmation modal opens"
+    );
+    assert!(
+        ax.texts.iter().any(|t| t.contains("Unroute board")),
+        "Unroute board confirmation modal must be open: {:?}",
+        ax.texts
+    );
+    Ok(())
+}
+
+/// Regression (v0.3.3 QA): Welcome Screen `File` menu disables board-only
+/// actions (`Save`, `Save as…`, exports, etc.) when no project is open,
+/// matching `Home`, while keeping project-creation/open/app items enabled.
+#[test]
+fn welcome_screen_file_menu_disables_board_only_items() -> Fallible {
+    use crate::menu_bar::{self, IN_WINDOW_FILE};
+
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    ax.app.enter_home();
+    ax.settle();
+    assert!(ax.app.in_home());
+
+    let ctx = ax.ctx.clone();
+    let rows = ax
+        .app
+        .menu_now(&ctx, |now| menu_bar::rows(now, IN_WINDOW_FILE));
+    let enabled_of = |id: &str| -> Fallible<bool> {
+        rows.iter()
+            .flatten()
+            .find(|r| r.id == id)
+            .map(|r| r.state.enabled)
+            .ok_or_else(|| format!("{id} missing from IN_WINDOW_FILE").into())
+    };
+
+    for disabled_id in [
+        "file.home",
+        "file.save",
+        "file.save-as",
+        "file.save-as-folder",
+        "file.share-zip",
+        "project.sync",
+        "project.compare",
+        "project.assembly",
+        "file.export",
+        "file.export-studio-render",
+        "file.export-schematic-pdf",
+        "file.export-firmware",
+    ] {
+        assert!(
+            !enabled_of(disabled_id)?,
+            "{disabled_id} must be disabled on the Welcome/Home screen"
+        );
+    }
+
+    for enabled_id in [
+        "file.new",
+        "file.open",
+        "file.open-example",
+        "file.import-kicad",
+        "app.settings",
+        "app.quit",
+    ] {
+        assert!(
+            enabled_of(enabled_id)?,
+            "{enabled_id} must stay enabled on the Welcome/Home screen"
+        );
+    }
+    Ok(())
+}

@@ -1099,7 +1099,7 @@ impl SettingsWindow {
                     - t.space_24 * 3.0
                     - t.space_12 * 2.0)
                     .max(320.0);
-                let target_cap = if compact_page { 480.0_f32 } else { 740.0_f32 };
+                let target_cap = if compact_page { 600.0_f32 } else { 740.0_f32 };
                 let pane_h = max_h.min(target_cap);
                 let (full_rect, _) =
                     ui.allocate_exact_size(egui::vec2(total_w, pane_h), egui::Sense::hover());
@@ -3965,6 +3965,86 @@ mod tests {
         // Zero legacy sidecar files created.
         assert!(!dirs.config.join("interface-prefs.json").exists());
         assert!(!dirs.config.join("viewport-3d.json").exists());
+        Ok(())
+    }
+
+    /// Regression: Settings modal keeps enough height on short tabs (`Rules & fab`,
+    /// `About`) so the bottom `About` entry in the left category rail is never
+    /// clipped below the fold.
+    #[test]
+    fn settings_modal_short_tabs_do_not_clip_about_in_left_nav()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let registry = Registry::standard();
+        let config = tempfile::tempdir()?;
+        let mut window = SettingsWindow {
+            ai: super::super::settings_ai::AiPage::at(config.path().to_path_buf()),
+            ..SettingsWindow::default()
+        };
+        let (mut reveal, mut reason) = (RevealSettings::default(), false);
+
+        for (size, section) in [
+            (egui::vec2(1280.0, 800.0), SettingsSection::Rules),
+            (egui::vec2(1280.0, 800.0), SettingsSection::About),
+            (egui::vec2(1380.0, 900.0), SettingsSection::Rules),
+            (egui::vec2(1380.0, 900.0), SettingsSection::About),
+        ] {
+            window.open_section(section);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(crate::test_frame::run(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        window.show(
+                            ui.ctx(),
+                            &registry,
+                            &mut reveal,
+                            &mut reason,
+                            &mut None,
+                            &[],
+                        );
+                    },
+                ));
+            }
+            let out = out.ok_or("missing frame output")?;
+            let mut about_hits: Vec<(egui::Rect, egui::Rect)> = Vec::new();
+            fn collect_text(
+                clip: egui::Rect,
+                shape: &egui::epaint::Shape,
+                out: &mut Vec<(egui::Rect, egui::Rect)>,
+            ) {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == "About" => {
+                        let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                        out.push((rect, clip));
+                    }
+                    egui::epaint::Shape::Vec(v) => {
+                        for s in v {
+                            collect_text(clip, s, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                collect_text(c.clip_rect, &c.shape, &mut about_hits);
+            }
+            // The left-rail "About" nav row is the leftmost "About" text.
+            let (nav_rect, clip_rect) = about_hits
+                .into_iter()
+                .min_by(|a, b| a.0.left().total_cmp(&b.0.left()))
+                .ok_or_else(|| format!("left-nav 'About' missing on {section:?} at {size:?}"))?;
+            assert!(
+                nav_rect.top() >= clip_rect.top() && nav_rect.bottom() <= clip_rect.bottom(),
+                "left-nav 'About' ({nav_rect:?}) clipped by {clip_rect:?} on {section:?} at {size:?}"
+            );
+        }
         Ok(())
     }
 }

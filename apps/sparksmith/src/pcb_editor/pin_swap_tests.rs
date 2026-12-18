@@ -571,3 +571,94 @@ fn interactive_pin_swap_highlights_candidates_applies_and_undoes() -> TestResult
 
     Ok(())
 }
+
+/// Regression: `Shift+S` resolves cleanly to `pcb.pin-swap` in `PCB › Layout`
+/// (with `Shift+P` staying `pcb.refill`), hovering a pad starts pin-swap on
+/// that pad, invoking with no hovered/selected pad enters source-pad picker
+/// mode cleanly instead of refusing, and the inspector hint refers to the
+/// target list above it.
+#[test]
+fn pin_swap_shift_s_picker_mode_and_card_hint_copy() -> TestResult {
+    use crate::commands::{Chord, Context, Registry};
+
+    let registry = Registry::standard();
+    let layout = crate::commands::active_contexts(Context::PcbLayout);
+    let shift_s = registry
+        .resolve(Chord::key(egui::Key::S).with_shift(), &layout)
+        .ok_or("Shift+S must resolve in PCB Layout")?;
+    assert_eq!(shift_s.id, "pcb.pin-swap");
+    let shift_p = registry
+        .resolve(Chord::key(egui::Key::P).with_shift(), &layout)
+        .ok_or("Shift+P must resolve in PCB Layout")?;
+    assert_eq!(shift_p.id, "pcb.refill");
+
+    let (engine, _u1) = build_ui_pin_swap_engine()?;
+    let ctx = egui::Context::default();
+    let mut editor = PcbEditor::default();
+    crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+        let _ = editor.canvas(ui, &engine);
+    });
+
+    // 1. Invoking pin-swap with no hovered or selected pad enters interactive
+    //    source-pad picker mode instead of refusing.
+    editor.trigger_pin_swap(&engine);
+    assert!(
+        editor.is_pin_swap_tool_active(),
+        "must arm PinSwap tool in source-pad picker mode"
+    );
+    assert!(
+        !editor.is_pin_swap_active(),
+        "source pad has not been picked yet"
+    );
+    assert!(
+        editor.take_tool_refusal().is_none(),
+        "must not post a refusal when entering source-pad picker mode"
+    );
+
+    // Clicking U1:IO1 pad in source-pad picker mode transitions cleanly to target selection.
+    let io1_center = editor
+        .board_pads
+        .iter()
+        .find(|bp| bp.placed.terminal.is_some_and(|ep| ep.terminal == TerminalId(1)))
+        .ok_or("expected U1:IO1 pad")?
+        .placed
+        .center();
+    let op = editor.pin_swap_click(&ctx, engine.project(), io1_center);
+    assert!(op.is_none(), "picking source pad does not commit yet");
+    assert!(
+        editor.is_pin_swap_active(),
+        "clicking a swappable pad in picker mode enters target selection"
+    );
+
+    // 2. Verify the right-hand tool card hint points to the targets above it.
+    let out = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+        let _ = editor.subject_slot(ui, &engine);
+    });
+    let painted_texts: Vec<String> = crate::kit::text::tests::painted(&out)
+        .into_iter()
+        .map(|(text, ..)| text)
+        .collect();
+    assert!(
+        painted_texts
+            .iter()
+            .any(|t| t.contains("choose a target above")),
+        "expected pin-swap card hint to say 'choose a target above', got: {painted_texts:?}"
+    );
+    assert!(
+        !painted_texts.iter().any(|t| t.contains("choose a target below")),
+        "pin-swap card hint must not say 'choose a target below'"
+    );
+
+    // 3. Exiting and triggering while hovering U1:IO1 starts pin-swap directly on it.
+    editor.exit_pin_swap();
+    editor.selected_pad = None;
+    editor.hovered_board_at = Some(io1_center);
+    editor.trigger_pin_swap(&engine);
+    assert!(
+        editor.is_pin_swap_active(),
+        "triggering while hovering a swappable pad enters target selection immediately"
+    );
+    assert!(editor.take_tool_refusal().is_none());
+
+    Ok(())
+}

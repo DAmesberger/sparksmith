@@ -1,11 +1,11 @@
-//! Interactive PCB Pin-Swap Mode (`Shift+P` or right-click pad -> "Swap pin…").
+//! Interactive PCB Pin-Swap Mode (`Shift+S` or right-click pad -> "Swap pin…").
 //!
 //! Queries `sparksmith_core::layout::pin_swap::compatible_swap_targets`, highlights
 //! legally compatible target pads on the same component with crisp green rings
 //! (dimming incompatible/locked pads), previews the untangled ratsnest and delta
 //! tooltip on hover, and commits `Operation::pin_swap` in one atomic undoable step
 //! with live schematic backpropagation.
-use super::{BoardView, PcbEditor, Tool};
+use super::{BoardView, PcbEditor, PcbMode, Tool};
 use crate::kit::{self, ToolCard, severity::Level, toast::ToastAction};
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
 use sparksmith_core::layout::connectivity::CopperGraph;
@@ -150,10 +150,16 @@ impl PcbEditor {
         }
     }
 
-    /// Whether Interactive Pin-Swap Mode is currently active.
+    /// Whether Interactive Pin-Swap Mode is currently active (with a source pad chosen).
     #[cfg(test)]
     pub(super) fn is_pin_swap_active(&self) -> bool {
         self.tool == Tool::PinSwap && self.pin_swap.is_some()
+    }
+
+    /// Whether the Pin-Swap tool is active (either choosing a source pad or a target pad).
+    #[cfg(test)]
+    pub(crate) fn is_pin_swap_tool_active(&self) -> bool {
+        self.tool == Tool::PinSwap
     }
 
     /// Compatible candidate terminals currently highlighted in Pin-Swap Mode.
@@ -165,23 +171,48 @@ impl PcbEditor {
             .unwrap_or(&[])
     }
 
-    /// Trigger pin-swap from keyboard shortcut (`Shift+P`) or palette command:
-    /// uses the selected pad, falling back to the pad currently under the pointer.
+    /// Whether interactive Pin-Swap Mode is available in the current PCB view.
+    pub fn can_pin_swap(&self) -> Result<(), String> {
+        if self.mode != PcbMode::Layout {
+            return Err("Switch to PCB › Layout to swap pins".into());
+        }
+        if self.update.is_open() {
+            return Err("Finish reviewing Update PCB first".into());
+        }
+        if self.shape.active {
+            return Err("Finish editing the board shape first".into());
+        }
+        Ok(())
+    }
+
+    /// Sync the board pad cache and trigger interactive Pin-Swap Mode from
+    /// `Shift+S` or the Command Palette.
+    pub fn trigger_pin_swap(&mut self, engine: &sparksmith_core::Engine) {
+        self.sync(engine);
+        self.trigger_pin_swap_command(engine.project());
+    }
+
+    /// Trigger pin-swap from keyboard shortcut (`Shift+S`) or palette command:
+    /// prefers the pad currently under the pointer, falls back to the selected
+    /// pad, and otherwise enters interactive source-pad picker mode cleanly
+    /// rather than refusing.
     pub(super) fn trigger_pin_swap_command(&mut self, project: &Project) {
-        let target = self.selected_pad.or_else(|| {
-            let at = self.hovered_board_at?;
+        let hovered_pad = self.hovered_board_at.and_then(|at| {
             let layers = self.seen();
             let pad = self.pick_pad(at, |p| layers.pad(p))?;
             Some((pad.instance, pad.terminal?.terminal))
         });
-        let Some((instance, terminal)) = target else {
-            self.tool_refused =
-                Some("Select or hover a pad on a placed part to swap pins".to_owned());
+        if let Some((instance, terminal)) = hovered_pad.or(self.selected_pad) {
+            if let Err(why) = self.enter_pin_swap(project, instance, terminal) {
+                self.tool_refused = Some(why);
+            }
             return;
-        };
-        if let Err(why) = self.enter_pin_swap(project, instance, terminal) {
-            self.tool_refused = Some(why);
         }
+        // No hovered or selected pad: arm interactive Pin-Swap picker mode so
+        // the user can click any swappable pad on the board (or press Esc).
+        self.end_route();
+        self.pin_swap = None;
+        self.tool = Tool::PinSwap;
     }
 
     /// Update hovered candidate pad & untangled ratsnest preview during Pin-Swap Mode.
@@ -267,11 +298,24 @@ impl PcbEditor {
     pub(super) fn pin_swap_click(
         &mut self,
         ctx: &egui::Context,
-        _project: &Project,
+        project: &Project,
         at: Point,
     ) -> Option<Operation> {
-        let instance = self.pin_swap.as_ref()?.instance;
         let layers = self.seen();
+        let Some(instance) = self.pin_swap.as_ref().map(|s| s.instance) else {
+            // Source-pad picker mode: clicking a pad selects it as the swap source.
+            let clicked = self
+                .pick_pad(at, |p| layers.pad(p))
+                .and_then(|p| Some((p.instance, p.terminal?.terminal)));
+            if let Some((inst, term)) = clicked {
+                if let Err(why) = self.enter_pin_swap(project, inst, term) {
+                    kit::toast::post(ctx, Level::Info, why, Vec::new());
+                }
+            } else {
+                self.exit_pin_swap();
+            }
+            return None;
+        };
         let clicked_term = self
             .pick_pad(at, |p| layers.pad(p) && p.instance == instance)
             .and_then(|p| p.terminal.map(|ep| ep.terminal));
@@ -293,16 +337,68 @@ impl PcbEditor {
         &self,
         painter: &Painter,
         view: BoardView,
-        _project: &Project,
+        project: &Project,
         pointer: Option<Pos2>,
     ) {
         if self.tool != Tool::PinSwap {
             return;
         }
+        let t = Tokens::get();
         let Some(state) = self.pin_swap.as_ref() else {
+            // Source-pad picker mode: ring the pad under the pointer with a short prompt.
+            if let Some(at) = self.hovered_board_at {
+                let layers = self.seen();
+                if let Some(pad) = self.pick_pad(at, |p| layers.pad(p))
+                    && let Some(ep) = pad.terminal
+                {
+                    let center = view.screen(pad.center());
+                    painter.circle_stroke(center, 9.0, Stroke::new(2.2, t.body_selected));
+                    let (designator, pin_name) = project
+                        .instance(pad.instance)
+                        .map(|inst| {
+                            let pin = sparksmith_core::instances::resolve(&project.library, inst)
+                                .ok()
+                                .and_then(|r| {
+                                    r.component
+                                        .definition
+                                        .terminal(ep.terminal)
+                                        .map(|term| term.name.clone())
+                                })
+                                .unwrap_or_else(|| format!("{}", ep.terminal.0));
+                            (inst.designator.as_str(), pin)
+                        })
+                        .unwrap_or(("", format!("{}", ep.terminal.0)));
+                    let text = if designator.is_empty() {
+                        format!("Click to swap pin {pin_name}")
+                    } else {
+                        format!("Click to swap {designator}:{pin_name}")
+                    };
+                    let anchor = pointer.unwrap_or(center);
+                    let font = type_face::medium(t.font_small);
+                    let galley = painter.layout_no_wrap(text, font, t.text);
+                    let pad_px = vec2(8.0, 5.0);
+                    let size = galley.size() + pad_px * 2.0;
+                    let mut pos = Pos2::new(anchor.x + 14.0, anchor.y - size.y - 12.0);
+                    let clip = painter.clip_rect();
+                    if pos.x + size.x > clip.right() - 8.0 {
+                        pos.x = (anchor.x - size.x - 14.0).max(clip.left() + 8.0);
+                    }
+                    if pos.y < clip.top() + 8.0 {
+                        pos.y = anchor.y + 18.0;
+                    }
+                    let bg_rect = Rect::from_min_size(pos, size);
+                    painter.rect(
+                        bg_rect,
+                        CornerRadius::same(6),
+                        t.toolbar.gamma_multiply(0.96),
+                        Stroke::new(1.2, t.body_selected),
+                        StrokeKind::Inside,
+                    );
+                    painter.galley(pos + pad_px, galley, t.text);
+                }
+            }
             return;
         };
-        let t = Tokens::get();
         let green = Color32::from_rgb(34, 197, 94);
         let green_bright = Color32::from_rgb(74, 222, 128);
         let source_ring = t.body_selected;
@@ -396,21 +492,50 @@ impl PcbEditor {
     }
 
     /// Right-column tool card shown while `Tool::PinSwap` is active.
-    pub(super) fn pin_swap_card(&mut self, ui: &mut Ui, _project: &Project) -> Option<Operation> {
-        let state = self.pin_swap.clone()?;
+    pub(super) fn pin_swap_card(&mut self, ui: &mut Ui, project: &Project) -> Option<Operation> {
+        let t = Tokens::get();
+        let margin = egui::Margin::symmetric(t.space_8 as i8, 0);
+        let Some(state) = self.pin_swap.clone() else {
+            let selected_designator = self
+                .instance
+                .and_then(|id| project.instance(id))
+                .map(|inst| inst.designator.as_str());
+            let card = ToolCard {
+                icon: "pattern_flip",
+                name: "Swap pin",
+                key: "",
+                hint: "Click a pad on the board to see compatible swap targets",
+                tip: "Click any swappable pad on a placed component to highlight legally \
+                      compatible target pads on the same component. Press Esc to cancel.",
+                finish: None,
+            };
+            let response = egui::Frame::NONE
+                .inner_margin(margin)
+                .show(ui, |ui| {
+                    kit::tool_card(ui, &card, |ui| {
+                        kit::value_row(ui, "Step", "Choose source pad");
+                        if let Some(designator) = selected_designator {
+                            kit::value_row(ui, "Selected", designator);
+                        }
+                    })
+                })
+                .inner;
+            if response.done {
+                self.exit_pin_swap();
+            }
+            return None;
+        };
         let card = ToolCard {
             icon: "pattern_flip",
             name: "Swap pin",
             key: "",
-            hint: "Click a highlighted green pad on the board or choose a target below",
+            hint: "Click a highlighted green pad on the board or choose a target above",
             tip: "Swapping exchanges the two pins atomically across the PCB and schematic: \
                   net-label stubs re-anchor to the new pin, pin_config and alternate-function \
                   assignments update for firmware export, and unlocked copper on the swapped \
                   nets is unrouted cleanly. Press Esc to cancel.",
             finish: None,
         };
-        let t = Tokens::get();
-        let margin = egui::Margin::symmetric(t.space_8 as i8, 0);
         let mut chosen: Option<TerminalId> = None;
         let mut show_all = state.list_all;
         let response = egui::Frame::NONE

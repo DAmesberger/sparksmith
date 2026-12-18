@@ -243,6 +243,21 @@ impl App {
                     Err("Switch to the Assembly 3D workspace to use it".into())
                 }
                 AppCommand::Home if self.in_home() => Err("Already on the Home screen".into()),
+                AppCommand::Save
+                | AppCommand::SaveAs
+                | AppCommand::SaveAsFolder
+                | AppCommand::ShareZip
+                | AppCommand::ProjectSync
+                | AppCommand::CompareProjects
+                | AppCommand::MultiBoardAssembly
+                | AppCommand::Export
+                | AppCommand::ExportStudioRender
+                | AppCommand::ExportSchematicPdf
+                | AppCommand::ExportFirmware
+                    if self.in_home() =>
+                {
+                    Err("Open or create a project first".into())
+                }
                 AppCommand::Home
                 | AppCommand::New
                 | AppCommand::Open
@@ -297,6 +312,15 @@ impl App {
                 }
                 self.pcb.make_block().map(|_| ())
             }
+            Action::PcbPinSwap => {
+                if self.in_home() {
+                    return Err("Open or create a project first".into());
+                }
+                if self.workspace != Workspace::Pcb {
+                    return Err("Not available here; it applies in PCB › Layout".into());
+                }
+                self.pcb.can_pin_swap()
+            }
             Action::Ribbon(workspace, event) => ribbons
                 .iter()
                 .find(|r| r.workspace == workspace)
@@ -345,6 +369,13 @@ impl App {
             Action::MakeBlock => {
                 let operation = self.pcb.make_block().ok();
                 self.apply(ctx, crate::refusal::Origin::Command, operation);
+            }
+            Action::PcbPinSwap => {
+                self.enter(Workspace::Pcb);
+                self.pcb.trigger_pin_swap(&self.engine);
+                if let Some(reason) = self.pcb.take_tool_refusal() {
+                    self.say(Level::Info, reason);
+                }
             }
             Action::Key => {}
         }
