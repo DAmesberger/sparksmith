@@ -61,6 +61,14 @@ pub const DEFAULT_REGISTRY_URL: &str = "https://hub.sparksmith.io";
 /// Optional environment override for the Sparksmith Hub base URL (local
 /// staging / automated test harnesses, e.g. `http://127.0.0.1:8080`).
 pub const HUB_URL_ENV: &str = "SPARKSMITH_HUB_URL";
+/// Optional environment flag disabling online registry connections
+/// (`SPARKSMITH_OFFLINE=1` / `true` / `yes` / `on`).
+pub const OFFLINE_ENV: &str = "SPARKSMITH_OFFLINE";
+/// Subdirectory under the user data directory for the default writable local
+/// library (`<data_dir>/local-library`).
+pub const DEFAULT_LOCAL_LIBRARY_DIR: &str = "local-library";
+/// Display name of the auto-provisioned default writable local library.
+pub const DEFAULT_LOCAL_LIBRARY_NAME: &str = "My Local Library";
 
 /// Validated `SPARKSMITH_HUB_URL` override when set outside unit tests.
 pub fn hub_url_override() -> Option<String> {
@@ -72,6 +80,40 @@ pub fn hub_url_override() -> Option<String> {
         }
     }
     None
+}
+
+/// Whether `SPARKSMITH_OFFLINE` disables online registry access.
+pub fn is_offline_env() -> bool {
+    is_offline_from_vars(|name| std::env::var_os(name))
+}
+
+/// [`is_offline_env`] over any variable lookup (tests).
+pub fn is_offline_from_vars(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    var(OFFLINE_ENV)
+        .and_then(|v| v.into_string().ok())
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+/// Effective online registry setting: `SPARKSMITH_HUB_URL` override when set,
+/// else the first configured registry in `settings.registries`, else the
+/// hosted production Hub ([`DEFAULT_REGISTRY_URL`]) enabled by default.
+pub fn effective_registry_setting(settings: &UserSettings) -> RegistrySetting {
+    if let Some(url) = hub_url_override() {
+        return RegistrySetting { url, enabled: true };
+    }
+    settings
+        .registries
+        .first()
+        .cloned()
+        .unwrap_or_else(|| RegistrySetting {
+            url: DEFAULT_REGISTRY_URL.to_owned(),
+            enabled: true,
+        })
 }
 
 /// Effective Hub registry base URL: honors `SPARKSMITH_HUB_URL` when set to a
@@ -215,6 +257,43 @@ pub struct UserSettings {
     /// 3D studio viewport display preferences (Settings › Interface, 3D toolbar).
     #[serde(default, skip_serializing_if = "Viewport3dSettings::is_default")]
     pub viewport_3d: Viewport3dSettings,
+    /// Local library preferences (Settings › Libraries): auto-saving designed
+    /// parts and tracking whether the default `"My Local Library"` was dismissed.
+    #[serde(default, skip_serializing_if = "LibrarySettings::is_default")]
+    pub library: LibrarySettings,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Local library preferences (Settings › Libraries).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LibrarySettings {
+    /// Automatically promote newly designed custom / device-specific parts
+    /// into the default writable local library (`"My Local Library"`).
+    #[serde(default = "default_true")]
+    pub auto_save_designed_parts: bool,
+    /// Set when the user explicitly removes the auto-provisioned
+    /// `"My Local Library"` source so it is not recreated on the next launch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_local_library_dismissed: bool,
+}
+
+impl Default for LibrarySettings {
+    fn default() -> Self {
+        Self {
+            auto_save_designed_parts: true,
+            default_local_library_dismissed: false,
+        }
+    }
+}
+
+impl LibrarySettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// In-app UI theme preference (Settings › Interface).
@@ -630,6 +709,7 @@ impl Default for UserSettings {
             updates: UpdateSettings::default(),
             interface: InterfaceSettings::default(),
             viewport_3d: Viewport3dSettings::default(),
+            library: LibrarySettings::default(),
         }
     }
 }
@@ -831,6 +911,25 @@ impl UserDirs {
     /// settings.
     pub fn approvals_path(&self) -> PathBuf {
         self.config.join(crate::plugin_approvals::APPROVALS_FILE)
+    }
+
+    /// Default writable `"My Local Library"` folder (`<data_dir>/local-library`),
+    /// falling back to `<config>/local-library` when the platform data directory
+    /// cannot be resolved.
+    pub fn default_local_library_dir(&self) -> PathBuf {
+        Self::data_from_env()
+            .unwrap_or_else(|_| self.config.clone())
+            .join(DEFAULT_LOCAL_LIBRARY_DIR)
+    }
+
+    /// [`Self::default_local_library_dir`] over any variable lookup (tests).
+    pub fn default_local_library_dir_from_vars(
+        &self,
+        var: impl Fn(&str) -> Option<OsString>,
+    ) -> PathBuf {
+        Self::data_from_vars(var)
+            .unwrap_or_else(|_| self.config.clone())
+            .join(DEFAULT_LOCAL_LIBRARY_DIR)
     }
 
     /// Where the app keeps what it writes for the person and that is
@@ -2047,6 +2146,92 @@ mod tests {
             };
             assert!(settings.check().is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn library_settings_defaults_round_trip_and_default_local_library_dir() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(SETTINGS_FILE);
+
+        // Default values omit the `library` key when serialized.
+        let defaults = UserSettings::default();
+        assert!(defaults.library.auto_save_designed_parts);
+        assert!(!defaults.library.default_local_library_dismissed);
+        write_settings(&path, &defaults)?;
+        let raw_default = std::fs::read_to_string(&path)?;
+        assert!(!raw_default.contains("\"library\""), "{raw_default}");
+
+        // Non-default values round-trip cleanly.
+        let custom = UserSettings {
+            library: LibrarySettings {
+                auto_save_designed_parts: false,
+                default_local_library_dismissed: true,
+            },
+            ..UserSettings::default()
+        };
+        write_settings(&path, &custom)?;
+        assert_eq!(read_settings(&path)?, custom);
+
+        // Partial object applies `auto_save_designed_parts: true` by default.
+        std::fs::write(
+            &path,
+            r#"{"format":1,"sources":[],"favourites":[],"recent":[],
+            "library":{"default_local_library_dismissed":true}}"#,
+        )?;
+        let partial = read_settings(&path)?;
+        assert!(partial.library.auto_save_designed_parts);
+        assert!(partial.library.default_local_library_dismissed);
+
+        // Unknown fields are rejected.
+        std::fs::write(
+            &path,
+            r#"{"format":1,"sources":[],"favourites":[],"recent":[],
+            "library":{"unknown":true}}"#,
+        )?;
+        assert!(read_settings(&path).is_err());
+
+        // default_local_library_dir resolves `<data_dir>/local-library`.
+        let dirs = UserDirs {
+            config: PathBuf::from(abs("/cfg/sparksmith")),
+            cache: PathBuf::from(abs("/cache/sparksmith")),
+        };
+        let data = abs("/data/sparksmith");
+        let resolved = dirs.default_local_library_dir_from_vars(|name| {
+            (name == DATA_VAR).then(|| OsString::from(&data))
+        });
+        assert_eq!(
+            resolved,
+            PathBuf::from(&data).join(DEFAULT_LOCAL_LIBRARY_DIR)
+        );
+        // Falls back to `<config>/local-library` when no data dir can be resolved.
+        let fallback = dirs.default_local_library_dir_from_vars(|_| None);
+        assert_eq!(fallback, dirs.config.join(DEFAULT_LOCAL_LIBRARY_DIR));
+
+        // Offline env parsing.
+        assert!(is_offline_from_vars(|k| {
+            (k == OFFLINE_ENV).then(|| OsString::from("1"))
+        }));
+        assert!(is_offline_from_vars(|k| {
+            (k == OFFLINE_ENV).then(|| OsString::from("true"))
+        }));
+        assert!(!is_offline_from_vars(|k| {
+            (k == OFFLINE_ENV).then(|| OsString::from("0"))
+        }));
+        assert!(!is_offline_from_vars(|_| None));
+
+        // Effective registry setting defaults to Hub enabled, respects explicit opt-out.
+        let default_reg = effective_registry_setting(&UserSettings::default());
+        assert_eq!(default_reg.url, DEFAULT_REGISTRY_URL);
+        assert!(default_reg.enabled);
+        let opted_out = UserSettings {
+            registries: vec![RegistrySetting {
+                url: DEFAULT_REGISTRY_URL.into(),
+                enabled: false,
+            }],
+            ..UserSettings::default()
+        };
+        assert!(!effective_registry_setting(&opted_out).enabled);
         Ok(())
     }
 }

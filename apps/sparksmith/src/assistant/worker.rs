@@ -683,6 +683,7 @@ pub struct QuickAskStart {
     pub ai_mode: Option<sparksmith_assist::model::AiPrivacyMode>,
     pub hub_project: Option<String>,
     pub engine_snapshot: sparksmith_core::Engine,
+    pub sources: Option<sparksmith_automation::session::sources::Sources>,
     pub online: Option<Arc<dyn sparksmith_automation::session::online::OnlineSource>>,
     pub grant: Grant,
     pub prior_messages: Vec<sparksmith_assist::model::Message>,
@@ -718,7 +719,12 @@ pub fn start_quick_ask(
                     Ok(b) => b,
                     Err(why) => return (String::new(), Some(why)),
                 };
-                let mut session = sparksmith_automation::Session::new(start.engine_snapshot);
+                let mut session = match start.sources {
+                    Some(sources) => {
+                        sparksmith_automation::Session::with_sources(start.engine_snapshot, sources)
+                    }
+                    None => sparksmith_automation::Session::new(start.engine_snapshot),
+                };
                 if let Some(online) = start.online {
                     session.set_online(Some(online));
                 }

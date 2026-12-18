@@ -40,7 +40,9 @@ fn cli(home: &Path, cwd: &Path) -> Fallible<Command> {
         .env(sparksmith_io::shipped::ENV, library()?)
         .env("SPARKSMITH_CONFIG_DIR", home.join("config"))
         .env("SPARKSMITH_CACHE_DIR", home.join("cache"))
-        .env("SPARKSMITH_RECOVERY_DIR", home.join("recovery"));
+        .env("SPARKSMITH_DATA_DIR", home.join("data"))
+        .env("SPARKSMITH_RECOVERY_DIR", home.join("recovery"))
+        .env("SPARKSMITH_OFFLINE", "1");
     Ok(command)
 }
 

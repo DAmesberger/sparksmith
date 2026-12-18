@@ -36,23 +36,26 @@ const USAGE: &str = concat!(
     " <command>
   --version                        print the version
   commands                         print request, document and diagnostic schemas
-  stdio [--permission-mode MODE] [--allow-folder DIR]... [FILE.sparksmith]
+  stdio [--permission-mode MODE] [--allow-folder DIR]... [--offline] [FILE.sparksmith]
                                    JSON-lines requests on stdin, replies on stdout,
                                    gated exactly as mcp is, because ",
     sparksmith_core::product_name!(),
     " cannot
                                    tell a script from a model
-  stdio --operator [FILE.sparksmith] the same, ungated: you are running this yourself,
+  stdio --operator [--offline] [FILE.sparksmith]
+                                   the same, ungated: you are running this yourself,
                                    not a model; every class runs (settings, library
                                    sources, any path), as at the command line
-  mcp [--permission-mode MODE] [--allow-folder DIR]... [FILE.sparksmith]
+  mcp [--permission-mode MODE] [--allow-folder DIR]... [--offline] [FILE.sparksmith]
       [--no-script] [--wire-log NEW_FILE] [--bench-trace NEW_FILE [--bench-detail line|input|full]]
                                    MCP server on stdio (protocol 2026-07-28), always
                                    gated: the mode (ask-every-time, auto-allow-edits
                                    by default, allow-all) decides what runs, paths are
                                    limited to the given folders and FILE's, what would
                                    need a person is refused (gate.needs_person), and
-                                   settings never change; --no-script omits the script
+                                   settings never change; --offline (or SPARKSMITH_OFFLINE=1)
+                                   disables Sparksmith Hub online catalog queries;
+                                   --no-script omits the script
                                    verb (6-verb control mode); --wire-log records every
                                    line in and out, byte for byte, in a new file
   mcp --live [--port PORT] [--no-script] [--wire-log NEW_FILE]
@@ -145,25 +148,103 @@ fn execute(session: &mut Session, request: Value) -> Result<Value> {
     }
 }
 
-/// A session over the user's library sources (`SPARKSMITH_CONFIG_DIR` and
-/// `SPARKSMITH_CACHE_DIR` when set). When they cannot be read the session
-/// still runs without sources, says so, and refuses source changes instead
-/// of reporting them saved.
-fn user_session(mut engine: Engine) -> Session {
-    let sources = session::sources::Sources::from_env().unwrap_or_else(|error| {
-        eprintln!("library sources unavailable: {error}");
-        session::sources::Sources::unavailable(error.to_string())
-    });
+/// Build the online registry source for a headless CLI/MCP session unless
+/// disabled via `--offline`, `SPARKSMITH_OFFLINE`, or `settings.registries`
+/// with `enabled: false`. Performs zero network I/O on construction; queries
+/// degrade cleanly when offline.
+fn build_online_source(
+    offline: bool,
+    env_offline: bool,
+    dirs: Option<&sparksmith_io::settings::UserDirs>,
+    settings: &sparksmith_io::settings::UserSettings,
+) -> Option<std::sync::Arc<dyn sparksmith_automation::session::online::OnlineSource>> {
+    if offline || env_offline {
+        return None;
+    }
+    let reg = sparksmith_io::settings::effective_registry_setting(settings);
+    if !reg.enabled {
+        return None;
+    }
+    let cache = dirs.map(|d| d.cache.as_path());
+    let config = dirs.map(|d| d.config.as_path());
+    match sparksmith_assist::registry::RegistryClient::new(&reg.url, cache) {
+        Ok(client) => {
+            if let Ok(network) = sparksmith_assist::settings::network(config) {
+                client.set_network(network);
+            }
+            Some(std::sync::Arc::new(client)
+                as std::sync::Arc<dyn sparksmith_automation::session::online::OnlineSource>)
+        }
+        Err(error) => {
+            eprintln!("online library unavailable: {error}");
+            None
+        }
+    }
+}
+
+/// A session over explicit user directories (`dirs`), optional existing default
+/// local library (`default_local_dir`), and online catalog toggle.
+fn user_session_for(
+    mut engine: Engine,
+    dirs: Option<sparksmith_io::settings::UserDirs>,
+    default_local_dir: Option<&std::path::Path>,
+    offline: bool,
+    env_offline: bool,
+) -> Session {
+    let sources = match &dirs {
+        Some(dirs) => match session::sources::Sources::with_dirs(dirs.clone()) {
+            Ok(mut sources) => {
+                if let Some(local) = default_local_dir {
+                    sources.attach_existing_default_local(local);
+                }
+                sources
+            }
+            Err(error) => {
+                eprintln!("library sources unavailable: {error}");
+                session::sources::Sources::unavailable(error.to_string())
+            }
+        },
+        None => session::sources::Sources::from_env().unwrap_or_else(|error| {
+            eprintln!("library sources unavailable: {error}");
+            session::sources::Sources::unavailable(error.to_string())
+        }),
+    };
+    let settings = sources.settings().clone();
     // The engine takes the user's Settings as the app's does (a waiver's
     // required reason, the checks' settings); without them the checks
     // report each impedance target they cannot check.
-    if let Err(error) = sparksmith_io::settings::configure_from_env(&mut engine) {
+    if let Err(error) = settings.configure(&mut engine, sparksmith_io::settings::SettingsDefaults::shipped) {
         eprintln!("settings unavailable: {error}");
     }
+    let online = build_online_source(offline, env_offline, dirs.as_ref(), &settings);
     let mut session = Session::with_sources(engine, sources);
+    session.set_online(online);
     session.attach_workflow_driver(Some(Box::new(
         sparksmith_assist::engine::SessionWorkflowDriver::new(),
     )));
+    session
+}
+
+/// A session over the user's library sources (`SPARKSMITH_CONFIG_DIR` and
+/// `SPARKSMITH_CACHE_DIR` when set) and Sparksmith Hub online catalog unless
+/// `offline` or `SPARKSMITH_OFFLINE=1` or opted out in user settings.
+fn user_session(engine: Engine, offline: bool) -> Session {
+    let dirs = sparksmith_io::settings::UserDirs::from_env().ok();
+    let default_local = dirs
+        .as_ref()
+        .map(sparksmith_io::settings::UserDirs::default_local_library_dir);
+    let mut session = user_session_for(
+        engine,
+        dirs,
+        default_local.as_deref(),
+        offline,
+        sparksmith_io::settings::is_offline_env(),
+    );
+    if let Ok(data) = sparksmith_io::settings::UserDirs::data_from_env() {
+        let personal = data.join(session::sources::PERSONAL_LIBRARY);
+        let sources = std::mem::take(session.sources_mut()).with_personal(Some(personal));
+        session.set_sources(sources);
+    }
     session
 }
 
@@ -203,11 +284,19 @@ fn normalize_absolute(path: &std::path::Path) -> std::io::Result<std::path::Path
 
 /// A session, optionally starting from a project file.
 fn open(path: Option<&String>) -> Result<Session> {
+    open_with_offline(path, false)
+}
+
+/// [`open`] with an explicit `--offline` flag disabling Sparksmith Hub queries.
+fn open_with_offline(path: Option<&String>, offline: bool) -> Result<Session> {
     let context = context()?;
-    let mut session = user_session(match path {
-        Some(_) => sparksmith_io::new_project::empty_engine(&context)?,
-        None => starting_engine(&context)?,
-    });
+    let mut session = user_session(
+        match path {
+            Some(_) => sparksmith_io::new_project::empty_engine(&context)?,
+            None => starting_engine(&context)?,
+        },
+        offline,
+    );
     if let Some(path) = path {
         let resolved = normalize_absolute(std::path::Path::new(path))?;
         let revision = session.engine().revision();
@@ -236,6 +325,8 @@ struct McpOptions {
     /// `--no-script`: omit the `script` verb from `tools/list` and refuse calls
     /// with `script.disabled` (`mcp` only).
     no_script: bool,
+    /// `--offline`: disable the Sparksmith Hub online parts registry.
+    offline: bool,
 }
 
 impl McpOptions {
@@ -255,6 +346,7 @@ impl McpOptions {
                 "--bench-trace" => options.bench_trace = Some(value("--bench-trace")?.into()),
                 "--wire-log" => options.wire_log = Some(value("--wire-log")?.into()),
                 "--no-script" => options.no_script = true,
+                "--offline" => options.offline = true,
                 "--bench-detail" => {
                     options.bench_detail = Some(serde_json::from_value(serde_json::json!(value(
                         "--bench-detail"
@@ -332,7 +424,7 @@ fn run() -> Result<()> {
         [command, rest @ ..] if command == "stdio" => {
             let options = McpOptions::parse(rest)?;
             stdio(
-                open(options.project.as_ref())?,
+                open_with_offline(options.project.as_ref(), options.offline)?,
                 options.stdio_policy()?.as_ref(),
                 io::stdin().lock(),
                 io::stdout().lock(),
@@ -376,12 +468,13 @@ fn run() -> Result<()> {
             if options.operator {
                 return Err(format!("--operator is for stdio only\n{USAGE}").into());
             }
-            let session = open(options.project.as_ref())?;
+            let session = open_with_offline(options.project.as_ref(), options.offline)?;
             // Projects the client opens or creates later start like this
             // one: the run's standards, the user's sources and settings.
             let context = context()?;
+            let offline = options.offline;
             let new_session = move || match starting_engine(&context) {
-                Ok(engine) => user_session(engine),
+                Ok(engine) => user_session(engine, offline),
                 Err(error) => {
                     eprintln!("new projects start without the shipped defaults: {error}");
                     Session::lending()
@@ -804,6 +897,78 @@ mod mcp_option_tests {
             &[save_request],
         )?;
         assert_eq!(replies[0]["ok"], true, "{}", replies[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn offline_flag_parses_for_mcp_and_stdio() -> Result<()> {
+        let mcp_opts = parse(&["--offline", "--permission-mode", "allow-all"])?;
+        assert!(mcp_opts.offline);
+        assert!(mcp_opts.policy().is_ok());
+
+        let stdio_opts = parse(&["--operator", "--offline"])?;
+        assert!(stdio_opts.offline);
+        assert!(stdio_opts.stdio_policy()?.is_none());
+
+        assert!(!parse(&[])?.offline);
+        Ok(())
+    }
+
+    #[test]
+    fn user_session_attaches_hub_online_by_default_and_respects_offline_and_opt_out() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let dirs = sparksmith_io::settings::UserDirs {
+            config: dir.path().join("config"),
+            cache: dir.path().join("cache"),
+        };
+        let local_lib = dir
+            .path()
+            .join("data")
+            .join(sparksmith_io::settings::DEFAULT_LOCAL_LIBRARY_DIR);
+        sparksmith_io::library_folder::create_folder(
+            &local_lib,
+            sparksmith_io::settings::DEFAULT_LOCAL_LIBRARY_NAME,
+        )?;
+
+        // Default: online Hub source attached, existing default local library auto-loaded!
+        let default_sess =
+            user_session_for(Engine::default(), Some(dirs.clone()), Some(&local_lib), false, false);
+        assert_eq!(
+            default_sess.online_source().map(|o| o.name()),
+            Some("hub.sparksmith.io".to_owned()),
+            "default headless session should attach Sparksmith Hub online source"
+        );
+        assert!(
+            default_sess
+                .sources()
+                .default_local_library()
+                .is_some(),
+            "existing default local library on disk should be auto-loaded"
+        );
+
+        // `--offline`: no online source attached.
+        let cli_offline =
+            user_session_for(Engine::default(), Some(dirs.clone()), Some(&local_lib), true, false);
+        assert!(cli_offline.online_source().is_none());
+
+        // `SPARKSMITH_OFFLINE=1`: no online source attached.
+        let env_offline =
+            user_session_for(Engine::default(), Some(dirs.clone()), Some(&local_lib), false, true);
+        assert!(env_offline.online_source().is_none());
+
+        // Explicit user opt-out in settings.json (`enabled: false`): no online source attached.
+        let opted_out_settings = sparksmith_io::settings::UserSettings {
+            registries: vec![sparksmith_io::settings::RegistrySetting {
+                url: sparksmith_io::settings::DEFAULT_REGISTRY_URL.to_owned(),
+                enabled: false,
+            }],
+            ..sparksmith_io::settings::UserSettings::default()
+        };
+        sparksmith_io::settings::write_settings(&dirs.settings_path(), &opted_out_settings)?;
+        let opted_out =
+            user_session_for(Engine::default(), Some(dirs), Some(&local_lib), false, false);
+        assert!(opted_out.online_source().is_none());
         Ok(())
     }
 }

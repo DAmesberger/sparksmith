@@ -135,13 +135,78 @@ impl Sources {
     }
 
     /// [`Self::with_dirs`] of the user's directories (`SPARKSMITH_CONFIG_DIR`
-    /// and `SPARKSMITH_CACHE_DIR` when set).
+    /// and `SPARKSMITH_CACHE_DIR` when set), also attaching an existing
+    /// default `"My Local Library"` folder (`<data_dir>/local-library`) when
+    /// present on disk and not dismissed.
     pub fn from_env() -> Result<Self> {
-        Ok(Self::with_dirs(UserDirs::from_env()?)?.with_personal(
+        let dirs = UserDirs::from_env()?;
+        let default_local = dirs.default_local_library_dir();
+        let mut sources = Self::with_dirs(dirs)?.with_personal(
             UserDirs::data_from_env()
                 .ok()
                 .map(|data| data.join(PERSONAL_LIBRARY)),
-        ))
+        );
+        sources.attach_existing_default_local(&default_local);
+        Ok(sources)
+    }
+
+    /// Attach an already-created default local library folder
+    /// (`<data_dir>/local-library`) into this session's loaded sources when
+    /// it exists on disk, is not dismissed, and is not already configured.
+    /// Does not rewrite `settings.json`.
+    pub fn attach_existing_default_local(&mut self, dir: &Path) {
+        if self.unavailable.is_some() || self.settings.library.default_local_library_dismissed {
+            return;
+        }
+        let Ok(folder) = library_folder::inspect_folder(dir) else {
+            return;
+        };
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if self
+            .settings
+            .sources
+            .iter()
+            .any(|s| s.path == dir || s.path == canonical)
+        {
+            return;
+        }
+        if self
+            .ready()
+            .any(|(f, _)| f.manifest.library == folder.manifest.library)
+        {
+            return;
+        }
+        let setting = SourceSetting {
+            path: canonical,
+            enabled: true,
+            writable: true,
+            name: Some(folder.manifest.name.clone()),
+        };
+        let state = self.load(&setting);
+        self.settings.sources.push(setting.clone());
+        self.loaded.push(Loaded { setting, state });
+    }
+
+    /// Whether auto-saving newly designed custom/device-specific parts into
+    /// the default writable local library is enabled.
+    pub fn auto_save_designed_parts(&self) -> bool {
+        self.settings.library.auto_save_designed_parts
+    }
+
+    /// The ready, enabled, writable default local library (`"My Local Library"`
+    /// or `<data_dir>/local-library`), if configured and ready.
+    pub fn default_local_library(&self) -> Option<(&Folder, &Arc<SourceCatalog>)> {
+        self.loaded.iter().find_map(|loaded| {
+            if !loaded.setting.enabled || !loaded.setting.writable {
+                return None;
+            }
+            match &loaded.state {
+                State::Ready {
+                    folder, catalog, ..
+                } if is_default_local_folder(folder) => Some((folder, catalog)),
+                _ => None,
+            }
+        })
     }
 
     /// The settings another owner keeps, loaded from its `dirs` (for the
@@ -603,6 +668,17 @@ fn per_user(key: EntryKey) -> Result<()> {
             "favourites and recents name library items (source library and lineage); a project lineage id means something else in every project".into(),
         ))),
     }
+}
+
+/// Whether `folder` is the user's auto-provisioned default local library
+/// (`"My Local Library"` or `<data_dir>/local-library`).
+pub fn is_default_local_folder(folder: &Folder) -> bool {
+    folder.manifest.name == settings::DEFAULT_LOCAL_LIBRARY_NAME
+        || folder
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == settings::DEFAULT_LOCAL_LIBRARY_DIR)
 }
 
 fn core(error: sparksmith_core::Error) -> Error {

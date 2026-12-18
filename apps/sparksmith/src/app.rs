@@ -366,6 +366,7 @@ impl App {
         let mut sources = LibrarySources::from_env(&cc.egui_ctx);
         follow_system_theme(&cc.egui_ctx, sources.interface_settings().theme, true);
         if sources.online().is_none()
+            && sources.registry_setting().enabled
             && sparksmith_assist::model::keys::account_token_has(
                 &sparksmith_io::settings::effective_registry_url(""),
             )
@@ -840,6 +841,9 @@ impl App {
                     for op in ops {
                         self.forward_coop_local_op(op);
                     }
+                }
+                if let sparksmith_core::Outcome::Published { revisions } = &outcome {
+                    self.sources.auto_promote_published(&self.engine, revisions);
                 }
                 if let sparksmith_core::Outcome::Pasted { report } = &outcome {
                     self.schematic.select_pasted(self.engine.project(), report);

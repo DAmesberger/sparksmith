@@ -382,6 +382,19 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     // SERVICES — Account & libraries
     SearchEntry {
         page: SettingsPage::AccountLibraries,
+        label: "Auto-save designed parts to My Local Library",
+        description: "Automatically save newly designed custom parts locally for reuse in future boards",
+        keywords: &[
+            "libraries",
+            "local",
+            "auto-save",
+            "save",
+            "reuse",
+            "my local library",
+        ],
+    },
+    SearchEntry {
+        page: SettingsPage::AccountLibraries,
         label: "Search the online library",
         description: "Search the online parts registry alongside project and local folders",
         keywords: &["libraries", "online", "registry", "parts", "hub"],
@@ -767,9 +780,14 @@ pub(crate) struct UpdatesPage {
     pub open_updater: bool,
 }
 
-/// Settings › Libraries: the online parts registry, off until turned on.
-#[derive(Clone, Debug, Default)]
+/// Settings › Libraries: local auto-save preferences and the online parts
+/// registry (Sparksmith Hub, enabled by default).
+#[derive(Clone, Debug)]
 pub(crate) struct LibrariesPage {
+    /// Auto-save newly designed custom/device-specific parts to My Local Library.
+    pub auto_save_designed_parts: bool,
+    /// User toggled the auto-save setting this frame.
+    pub auto_save_changed: bool,
     /// The URL as typed; kept while focused.
     pub url: String,
     pub enabled: bool,
@@ -807,6 +825,33 @@ pub(crate) struct LibrariesPage {
     pub e2ee_init_requested: bool,
     /// User clicked "Import Recovery Key" in Settings › Libraries.
     pub e2ee_import_requested: bool,
+}
+
+impl Default for LibrariesPage {
+    fn default() -> Self {
+        Self {
+            auto_save_designed_parts: true,
+            auto_save_changed: false,
+            url: sparksmith_io::settings::DEFAULT_REGISTRY_URL.to_owned(),
+            enabled: true,
+            index: None,
+            status: None,
+            error: None,
+            changed: false,
+            editing: false,
+            account: None,
+            may_sign_in: false,
+            account_note: None,
+            account_action: None,
+            my_parts: None,
+            confirm: None,
+            e2ee_fingerprint: None,
+            e2ee_import_input: String::new(),
+            e2ee_note: None,
+            e2ee_init_requested: false,
+            e2ee_import_requested: false,
+        }
+    }
 }
 
 impl Default for SettingsWindow {
@@ -2121,6 +2166,8 @@ impl super::App {
         use crate::online_library::OnlineStatus;
         let page = &mut self.settings_window.libraries;
         page.changed = false;
+        page.auto_save_changed = false;
+        page.auto_save_designed_parts = self.sources.library_settings().auto_save_designed_parts;
         if !page.editing && page.error.is_none() {
             let setting = self.sources.registry_setting();
             page.url = setting.url;
@@ -2346,6 +2393,11 @@ impl super::App {
         let libraries = &mut self.settings_window.libraries;
         let want_e2ee_init = std::mem::take(&mut libraries.e2ee_init_requested);
         let want_e2ee_import = std::mem::take(&mut libraries.e2ee_import_requested);
+        if libraries.auto_save_changed {
+            let mut lib = self.sources.library_settings();
+            lib.auto_save_designed_parts = libraries.auto_save_designed_parts;
+            self.sources.set_library_settings(lib);
+        }
         if libraries.changed {
             libraries.error = self
                 .sources
@@ -2575,6 +2627,17 @@ fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
             );
             ui.add_space(6.0);
         }
+    });
+
+    sc::group_heading(ui, "Local library");
+    sc::card(ui, "settings-local-library-card", |ui| {
+        page.auto_save_changed |= sc::toggle_row(
+            ui,
+            "Auto-save designed parts to My Local Library",
+            "Automatically save newly designed custom and device-specific parts locally so future boards reuse them",
+            Some("setting/library.auto_save_designed_parts"),
+            &mut page.auto_save_designed_parts,
+        );
     });
 
     sc::group_heading(ui, "Online parts library");
