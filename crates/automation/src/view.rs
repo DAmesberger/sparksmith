@@ -156,6 +156,8 @@ pub enum SnapshotMode {
     Floorplan,
     #[serde(rename = "3d")]
     ThreeD,
+    #[serde(rename = "copper_xray")]
+    CopperXray,
 }
 
 /// Camera viewpoint for `view.render_snapshot`.
@@ -173,7 +175,7 @@ pub enum SnapshotCamera {
 #[serde(deny_unknown_fields)]
 pub struct SnapshotParams {
     pub workspace: SnapshotWorkspace,
-    /// Optional PCB view mode (`layout`, `floorplan`, or `3d`).
+    /// Optional PCB view mode (`layout`, `floorplan`, `3d`, or `copper_xray`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<SnapshotMode>,
     /// Requested output width in pixels (clamped safely to `64..=1280`).
@@ -824,6 +826,9 @@ mod snapshot_tests {
                     "pcb:floorplan".to_owned()
                 }
                 (SnapshotWorkspace::Pcb, Some(SnapshotMode::ThreeD)) => "pcb:3d".to_owned(),
+                (SnapshotWorkspace::Pcb, Some(SnapshotMode::CopperXray)) => {
+                    "pcb:copper_xray".to_owned()
+                }
                 (SnapshotWorkspace::Pcb, _) => "pcb:layout".to_owned(),
             };
             let som_legend = if params.som_overlay || !params.highlight_nets.is_empty() {
@@ -974,6 +979,31 @@ mod snapshot_tests {
         assert_eq!(
             host.last_params.as_ref().and_then(|p| p.height_px),
             Some(1280)
+        );
+        // 4. `copper_xray` mode dispatches cleanly with `"pcb:copper_xray"` view label.
+        let xray_reply = session
+            .call(
+                CallCx {
+                    who: Principal::RemoteAgent {
+                        grant: &grant,
+                        client: "test",
+                    },
+                    asker: &mut NoOne,
+                    verbose: false,
+                    window: Some(&mut host),
+                },
+                make_call(json!({
+                    "workspace": "pcb",
+                    "mode": "copper_xray",
+                    "width_px": 800,
+                    "height_px": 600
+                })),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(xray_reply["view"], "pcb:copper_xray");
+        assert_eq!(
+            host.last_params.as_ref().and_then(|p| p.mode),
+            Some(SnapshotMode::CopperXray)
         );
         assert_eq!(session.engine().revision(), rev_before);
         Ok(())

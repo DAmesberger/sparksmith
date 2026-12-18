@@ -304,13 +304,49 @@ pub(crate) fn render_snapshot_offscreen(
         Some(view::SnapshotCamera::Bottom) => crate::viewport::SnapshotCameraPreset::Bottom,
         Some(view::SnapshotCamera::Iso) => crate::viewport::SnapshotCameraPreset::Iso,
         Some(view::SnapshotCamera::Current) | None => match params.mode {
-            Some(view::SnapshotMode::Layout | view::SnapshotMode::Floorplan) => {
-                crate::viewport::SnapshotCameraPreset::Top
-            }
+            Some(
+                view::SnapshotMode::Layout
+                | view::SnapshotMode::Floorplan
+                | view::SnapshotMode::CopperXray,
+            ) => crate::viewport::SnapshotCameraPreset::Top,
             _ => crate::viewport::SnapshotCameraPreset::Iso,
         },
     };
     let (png, som_legend) = if matches!(
+        (params.workspace, params.mode),
+        (
+            view::SnapshotWorkspace::Pcb,
+            Some(view::SnapshotMode::CopperXray)
+        )
+    ) {
+        let overlay = sparksmith_solidcraft::snapshot::SnapshotOverlayOptions {
+            som_overlay: params.som_overlay,
+            highlight_nets: params.highlight_nets.clone(),
+        };
+        let render_cam = match params.camera {
+            Some(view::SnapshotCamera::Bottom) => {
+                sparksmith_solidcraft::snapshot::SnapshotCamera::Bottom
+            }
+            _ => sparksmith_solidcraft::snapshot::SnapshotCamera::Top,
+        };
+        let out = sparksmith_solidcraft::snapshot::render_project_snapshot(
+            project,
+            sparksmith_solidcraft::snapshot::SnapshotMode::CopperXray,
+            render_cam,
+            width_px,
+            height_px,
+            &overlay,
+        )
+        .map_err(|why| {
+            Box::new(sparksmith_automation::gate::refusal(
+                "host.unavailable",
+                "view.render_snapshot",
+                &format!("offscreen copper_xray snapshot render failed: {why}"),
+                "Check that the project board outline is valid and retry.",
+            ))
+        })?;
+        (out.png, out.som_legend)
+    } else if matches!(
         (params.workspace, params.mode),
         (
             view::SnapshotWorkspace::Pcb,
@@ -358,6 +394,9 @@ pub(crate) fn render_snapshot_offscreen(
             "pcb:floorplan".to_owned()
         }
         (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::ThreeD)) => "pcb:3d".to_owned(),
+        (view::SnapshotWorkspace::Pcb, Some(view::SnapshotMode::CopperXray)) => {
+            "pcb:copper_xray".to_owned()
+        }
         (view::SnapshotWorkspace::Pcb, _) => "pcb:layout".to_owned(),
     };
     Ok(view::SnapshotReply {

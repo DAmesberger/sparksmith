@@ -6,6 +6,7 @@
 //! Requires no GPU, Vulkan ICD, X11/Wayland display server, or Xvfb — works
 //! identically in minimal sandboxes, CI containers, Parts Factory harnesses,
 //! headless `sparksmith stdio --operator`, and `sparksmith render`.
+mod copper_xray;
 mod som;
 
 use crate::geom::{Aabb3, Vec3, srgb};
@@ -45,6 +46,10 @@ pub enum SnapshotMode {
     /// Translucent X-ray floorplan view exposing inner copper, via barrels,
     /// block borders and routing corridors.
     Floorplan,
+    /// Pure-Rust all-layers 2D EDA copper X-ray view showing F.Cu (red), B.Cu
+    /// (blue), In1.Cu (green), In2.Cu (amber), pads, vias, keepouts, courtyards,
+    /// refdes labels, and a bottom layer legend simultaneously.
+    CopperXray,
 }
 
 /// Camera viewpoint preset for headless offscreen snapshots.
@@ -71,6 +76,9 @@ pub fn render_project_png(
 ) -> Result<Vec<u8>> {
     let w = width_px.clamp(MIN_PX, MAX_PX);
     let h = height_px.clamp(MIN_PX, MAX_PX);
+    if mode == SnapshotMode::CopperXray {
+        return copper_xray::render_copper_xray_png(project, camera, w, h);
+    }
 
     let model = crate::project::build(project)?;
     let mut markings = crate::marking::board::BoardMarkings::default();
@@ -93,7 +101,7 @@ pub fn render_project_png(
                 matches!(g.kind, BodyKind::MaskTop)
                     || (g.kind == BodyKind::MaskCap && g.layer == Some(CopperLayer::Top))
             }
-            SnapshotMode::ThreeD | SnapshotMode::Floorplan => false,
+            SnapshotMode::ThreeD | SnapshotMode::Floorplan | SnapshotMode::CopperXray => false,
         };
         if skip {
             continue;
@@ -211,6 +219,9 @@ pub fn render_project_snapshot(
 ) -> Result<SnapshotOutput> {
     let w = width_px.clamp(MIN_PX, MAX_PX);
     let h = height_px.clamp(MIN_PX, MAX_PX);
+    if mode == SnapshotMode::CopperXray {
+        return copper_xray::render_copper_xray_snapshot(project, camera, w, h, overlay);
+    }
     if mode == SnapshotMode::Layout && (overlay.som_overlay || !overlay.highlight_nets.is_empty()) {
         let out = som::render_layout_som_snapshot(
             project,
@@ -274,6 +285,7 @@ mod tests {
             (SnapshotMode::ThreeD, SnapshotCamera::Iso),
             (SnapshotMode::Layout, SnapshotCamera::Top),
             (SnapshotMode::Floorplan, SnapshotCamera::Top),
+            (SnapshotMode::CopperXray, SnapshotCamera::Top),
         ] {
             let png = render_project_png(project, mode, cam, 320, 240)?;
             assert!(

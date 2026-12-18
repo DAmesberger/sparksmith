@@ -139,43 +139,43 @@ pub fn render_layout_som_snapshot(
 // Set-of-Mark Annotation & Legend Builder
 // ---------------------------------------------------------------------------
 
-struct SomNetBadge {
-    label: String,
-    net_id: Id,
-    net_name: String,
-    signal_class: SignalClass,
-    routed_mm: f64,
-    detour_ratio: f64,
-    vias: usize,
-    layers: Vec<String>,
-    ref_gap_mm: f64,
-    unstitched_ref_changes: usize,
-    midpoint_mm: Point,
-    is_open: bool,
-    has_drc: bool,
-    is_diff_pair: bool,
-    is_critical: bool,
+pub(super) struct SomNetBadge {
+    pub(super) label: String,
+    pub(super) net_id: Id,
+    pub(super) net_name: String,
+    pub(super) signal_class: SignalClass,
+    pub(super) routed_mm: f64,
+    pub(super) detour_ratio: f64,
+    pub(super) vias: usize,
+    pub(super) layers: Vec<String>,
+    pub(super) ref_gap_mm: f64,
+    pub(super) unstitched_ref_changes: usize,
+    pub(super) midpoint_mm: Point,
+    pub(super) is_open: bool,
+    pub(super) has_drc: bool,
+    pub(super) is_diff_pair: bool,
+    pub(super) is_critical: bool,
 }
 
-struct SomViaBadge {
-    label: String,
-    net_name: String,
-    pos_mm: Point,
-    span: String,
-    connected_layers: Vec<String>,
-    from_layer: Option<String>,
-    to_layer: Option<String>,
-    stitch_status: String,
-    stitched: Option<bool>,
+pub(super) struct SomViaBadge {
+    pub(super) label: String,
+    pub(super) net_name: String,
+    pub(super) pos_mm: Point,
+    pub(super) span: String,
+    pub(super) connected_layers: Vec<String>,
+    pub(super) from_layer: Option<String>,
+    pub(super) to_layer: Option<String>,
+    pub(super) stitch_status: String,
+    pub(super) stitched: Option<bool>,
 }
 
-struct SomAnnotation {
-    nets: Vec<SomNetBadge>,
-    vias: Vec<SomViaBadge>,
+pub(super) struct SomAnnotation {
+    pub(super) nets: Vec<SomNetBadge>,
+    pub(super) vias: Vec<SomViaBadge>,
 }
 
 impl SomAnnotation {
-    fn to_json(
+    pub(super) fn to_json(
         &self,
         project: &Project,
         bounds: Bounds,
@@ -234,7 +234,7 @@ impl SomAnnotation {
     }
 }
 
-fn resolve_highlight_net_ids(project: &Project, names: &[String]) -> BTreeSet<Id> {
+pub(super) fn resolve_highlight_net_ids(project: &Project, names: &[String]) -> BTreeSet<Id> {
     let mut out = BTreeSet::new();
     for req in names {
         let trimmed = req.trim();
@@ -250,7 +250,7 @@ fn resolve_highlight_net_ids(project: &Project, names: &[String]) -> BTreeSet<Id
     out
 }
 
-fn build_som_annotation(
+pub(super) fn build_som_annotation(
     project: &Project,
     highlight_ids: &BTreeSet<Id>,
     som_overlay: bool,
@@ -623,7 +623,7 @@ fn layer_rgb(layer: CopperLayer) -> (u8, u8, u8) {
 // Copper, Ruler & Badge Drawing
 // ---------------------------------------------------------------------------
 
-fn draw_mm_grid(canvas: &mut Canvas, vp: &Viewport, bounds: Bounds) {
+pub(super) fn draw_mm_grid(canvas: &mut Canvas, vp: &Viewport, bounds: Bounds) {
     let grid_col = [255, 255, 255, 22];
     let x_start = (bounds.min[0] / 5.0).ceil() * 5.0;
     let mut x = x_start;
@@ -643,7 +643,7 @@ fn draw_mm_grid(canvas: &mut Canvas, vp: &Viewport, bounds: Bounds) {
     }
 }
 
-fn draw_mm_ruler(canvas: &mut Canvas, vp: &Viewport, bounds: Bounds) {
+pub(super) fn draw_mm_ruler(canvas: &mut Canvas, vp: &Viewport, bounds: Bounds) {
     let bw = (bounds.max[0] - bounds.min[0]).max(1.0);
     let bh = (bounds.max[1] - bounds.min[1]).max(1.0);
     let step = if bw.max(bh) <= 32.0 {
@@ -872,7 +872,7 @@ fn draw_drills(canvas: &mut Canvas, vp: &Viewport, project: &Project, pads: &[Pl
     }
 }
 
-fn draw_badge_pill(
+pub(super) fn draw_badge_pill(
     canvas: &mut Canvas,
     target_x: f32,
     target_y: f32,
@@ -958,55 +958,86 @@ fn draw_badge_pill(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct Viewport {
+pub(super) struct Viewport {
     min_x: f64,
     min_y: f64,
+    max_x: f64,
     scale: f64,
     off_x: f64,
     off_y: f64,
-    height_px: f32,
+    top_y: f32,
+    box_h: f32,
+    mirror_x: bool,
 }
 
 impl Viewport {
-    fn fit(bounds: Bounds, width_px: u32, height_px: u32, pad_frac: f64) -> Self {
+    pub(super) fn fit(bounds: Bounds, width_px: u32, height_px: u32, pad_frac: f64) -> Self {
+        Self::fit_rect(
+            bounds,
+            0.0,
+            0.0,
+            f64::from(width_px),
+            f64::from(height_px),
+            pad_frac,
+            false,
+        )
+    }
+
+    pub(super) fn fit_rect(
+        bounds: Bounds,
+        rect_x: f64,
+        rect_y: f64,
+        rect_w: f64,
+        rect_h: f64,
+        pad_frac: f64,
+        mirror_x: bool,
+    ) -> Self {
         let bw = (bounds.max[0] - bounds.min[0]).max(1.0);
         let bh = (bounds.max[1] - bounds.min[1]).max(1.0);
-        let avail_w = (width_px as f64) * (1.0 - 2.0 * pad_frac);
-        let avail_h = (height_px as f64) * (1.0 - 2.0 * pad_frac);
+        let avail_w = (rect_w * (1.0 - 2.0 * pad_frac)).max(1.0);
+        let avail_h = (rect_h * (1.0 - 2.0 * pad_frac)).max(1.0);
         let scale = (avail_w / bw).min(avail_h / bh).max(0.01);
         let draw_w = bw * scale;
         let draw_h = bh * scale;
-        let off_x = 0.5 * ((width_px as f64) - draw_w);
-        let off_y = 0.5 * ((height_px as f64) - draw_h);
+        let off_x = rect_x + 0.5 * (rect_w - draw_w);
+        let off_y = 0.5 * (rect_h - draw_h);
         Self {
             min_x: bounds.min[0],
             min_y: bounds.min[1],
+            max_x: bounds.max[0],
             scale,
             off_x,
             off_y,
-            height_px: height_px as f32,
+            top_y: rect_y as f32,
+            box_h: rect_h as f32,
+            mirror_x,
         }
     }
 
-    fn pt(&self, p: Point) -> (f32, f32) {
-        let x = (self.off_x + (p[0] - self.min_x) * self.scale) as f32;
-        let y = self.height_px - (self.off_y + (p[1] - self.min_y) * self.scale) as f32;
+    pub(super) fn pt(&self, p: Point) -> (f32, f32) {
+        let dx = if self.mirror_x {
+            self.max_x - p[0]
+        } else {
+            p[0] - self.min_x
+        };
+        let x = (self.off_x + dx * self.scale) as f32;
+        let y = self.top_y + self.box_h - (self.off_y + (p[1] - self.min_y) * self.scale) as f32;
         (x, y)
     }
 
-    fn px(&self, mm: f64) -> f32 {
+    pub(super) fn px(&self, mm: f64) -> f32 {
         (mm * self.scale) as f32
     }
 }
 
-struct Canvas {
-    w: usize,
-    h: usize,
-    data: Vec<u8>,
+pub(super) struct Canvas {
+    pub(super) w: usize,
+    pub(super) h: usize,
+    pub(super) data: Vec<u8>,
 }
 
 impl Canvas {
-    fn new(w: usize, h: usize, bg: [u8; 4]) -> Self {
+    pub(super) fn new(w: usize, h: usize, bg: [u8; 4]) -> Self {
         let mut data = vec![0u8; w * h * 4];
         for px in data.chunks_exact_mut(4) {
             px.copy_from_slice(&bg);
@@ -1015,7 +1046,7 @@ impl Canvas {
     }
 
     #[inline]
-    fn blend_px(&mut self, x: i32, y: i32, col: [u8; 4], cov: f32) {
+    pub(super) fn blend_px(&mut self, x: i32, y: i32, col: [u8; 4], cov: f32) {
         if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
             return;
         }
@@ -1033,7 +1064,7 @@ impl Canvas {
         self.data[idx + 3] = 255;
     }
 
-    fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, col: [u8; 4]) {
+    pub(super) fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, col: [u8; 4]) {
         let x0 = x.floor().max(0.0) as i32;
         let y0 = y.floor().max(0.0) as i32;
         let x1 = (x + w).ceil().min(self.w as f32) as i32;
@@ -1045,14 +1076,14 @@ impl Canvas {
         }
     }
 
-    fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32, col: [u8; 4], width: f32) {
+    pub(super) fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32, col: [u8; 4], width: f32) {
         self.stroke_line(x, y, x + w, y, col, width);
         self.stroke_line(x + w, y, x + w, y + h, col, width);
         self.stroke_line(x + w, y + h, x, y + h, col, width);
         self.stroke_line(x, y + h, x, y, col, width);
     }
 
-    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 4]) {
+    pub(super) fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 4]) {
         let r = r.max(0.5);
         let x0 = (cx - r - 1.0).floor().max(0.0) as i32;
         let y0 = (cy - r - 1.0).floor().max(0.0) as i32;
@@ -1069,7 +1100,7 @@ impl Canvas {
         }
     }
 
-    fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 4], width: f32) {
+    pub(super) fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 4], width: f32) {
         let r = r.max(0.5);
         let half = (0.5 * width).max(0.5);
         let outer = r + half + 1.0;
@@ -1089,7 +1120,15 @@ impl Canvas {
         }
     }
 
-    fn stroke_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, col: [u8; 4], width: f32) {
+    pub(super) fn stroke_line(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        col: [u8; 4],
+        width: f32,
+    ) {
         let half = (0.5 * width).max(0.5);
         let pad = half + 1.0;
         let min_x = (x0.min(x1) - pad).floor().max(0.0) as i32;
@@ -1119,7 +1158,13 @@ impl Canvas {
         }
     }
 
-    fn stroke_closed_ring(&mut self, vp: &Viewport, ring: &[Point], col: [u8; 4], width: f32) {
+    pub(super) fn stroke_closed_ring(
+        &mut self,
+        vp: &Viewport,
+        ring: &[Point],
+        col: [u8; 4],
+        width: f32,
+    ) {
         if ring.len() < 3 {
             return;
         }
@@ -1130,7 +1175,58 @@ impl Canvas {
         }
     }
 
-    fn fill_polygon_with_holes(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stroke_dashed_closed_ring(
+        &mut self,
+        vp: &Viewport,
+        ring: &[Point],
+        col: [u8; 4],
+        width: f32,
+        dash_px: f32,
+        gap_px: f32,
+        phase_px: f32,
+    ) {
+        if ring.len() < 3 {
+            return;
+        }
+        let period = (dash_px + gap_px).max(2.0);
+        let dash = dash_px.clamp(1.0, period);
+        let mut cursor = phase_px.rem_euclid(period);
+        for i in 0..ring.len() {
+            let (x0, y0) = vp.pt(ring[i]);
+            let (x1, y1) = vp.pt(ring[(i + 1) % ring.len()]);
+            let seg = (x1 - x0).hypot(y1 - y0);
+            if seg < 1e-4 {
+                continue;
+            }
+            let ux = (x1 - x0) / seg;
+            let uy = (y1 - y0) / seg;
+            let mut pos = 0.0_f32;
+            while pos < seg {
+                let in_period = (cursor + pos).rem_euclid(period);
+                if in_period < dash {
+                    let take = (dash - in_period).min(seg - pos);
+                    if take > 0.25 {
+                        self.stroke_line(
+                            x0 + ux * pos,
+                            y0 + uy * pos,
+                            x0 + ux * (pos + take),
+                            y0 + uy * (pos + take),
+                            col,
+                            width,
+                        );
+                    }
+                    pos += take.max(0.25);
+                } else {
+                    let skip = (period - in_period).min(seg - pos);
+                    pos += skip.max(0.25);
+                }
+            }
+            cursor = (cursor + seg).rem_euclid(period);
+        }
+    }
+
+    pub(super) fn fill_polygon_with_holes(
         &mut self,
         vp: &Viewport,
         outer: &[Point],
@@ -1182,7 +1278,7 @@ impl Canvas {
         }
     }
 
-    fn draw_text(&mut self, x0: i32, y0: i32, text: &str, scale: i32, col: [u8; 4]) {
+    pub(super) fn draw_text(&mut self, x0: i32, y0: i32, text: &str, scale: i32, col: [u8; 4]) {
         let s = scale.max(1);
         let mut cursor_x = x0;
         for ch in text.chars() {
@@ -1208,7 +1304,7 @@ impl Canvas {
     }
 }
 
-fn encode_png(canvas: &Canvas) -> Result<Vec<u8>> {
+pub(super) fn encode_png(canvas: &Canvas) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, canvas.w as u32, canvas.h as u32);
@@ -1224,7 +1320,7 @@ fn encode_png(canvas: &Canvas) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn board_outer_bounds(project: &Project) -> Bounds {
+pub(super) fn board_outer_bounds(project: &Project) -> Bounds {
     let ring = project.board().outer.flatten(0.25);
     if let Some(&first) = ring.first() {
         let mut min = first;
@@ -1245,7 +1341,7 @@ fn board_outer_bounds(project: &Project) -> Bounds {
     }
 }
 
-fn seg_len(a: Point, b: Point) -> f64 {
+pub(super) fn seg_len(a: Point, b: Point) -> f64 {
     (b[0] - a[0]).hypot(b[1] - a[1])
 }
 
@@ -1427,6 +1523,21 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ],
         '/' => [
             0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000,
+        ],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        ',' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00100, 0b01000,
+        ],
+        '|' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        '=' => [
+            0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000,
         ],
         _ => [0; 7],
     }

@@ -1415,7 +1415,7 @@
  "SlotRole": {"enum":["ic","resistor","capacitor","inductor","diode","transistor","crystal","connector","any"],"type":"string"},
  "SlotRow": {"additionalProperties":false,"properties":{"at":{"$ref":"#/$defs/PointMm"},"land":{"anyOf":[{"$ref":"#/$defs/PointMm"},{"type":"null"}]},"number":{"type":"string"},"plated":{"default":true,"type":"boolean"},"slot":{"$ref":"#/$defs/PointMm"},"terminal":{"type":["string","null"]}},"required":["number","at","slot"],"type":"object"},
  "SnapshotCamera": {"enum":["top","bottom","iso","current"],"type":"string"},
- "SnapshotMode": {"enum":["layout","floorplan","3d"],"type":"string"},
+ "SnapshotMode": {"enum":["layout","floorplan","3d","copper_xray"],"type":"string"},
  "SnapshotWorkspace": {"enum":["pcb","schematic"],"type":"string"},
  "SolveStatus": {"enum":["solved","under_constrained","over_constrained","failed"],"type":"string"},
  "SolveSummary": {"additionalProperties":false,"properties":{"dof":{"format":"uint32","minimum":0,"type":"integer"},"evaluator":{"$ref":"#/$defs/EvaluatorRef"},"result_hash":{"type":"string"},"status":{"$ref":"#/$defs/SolveStatus"}},"required":["evaluator","status","dof","result_hash"],"type":"object"},
