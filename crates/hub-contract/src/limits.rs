@@ -248,6 +248,15 @@ pub const MAX_OPAQUE_MESSAGE_BYTES: usize = 4096;
 /// Maximum size of a WebAuthn registration/assertion payload field (32 KiB, contract 1.16).
 pub const MAX_WEBAUTHN_PAYLOAD_BYTES: usize = 32 * 1024;
 
+// Version-controlled Team Shared Folder (contract 1.17).
+
+/// Maximum UTF-8 byte length of a normalized POSIX relative path in an org shared folder (contract 1.17).
+pub const MAX_ORG_FILE_PATH_BYTES: usize = 256;
+/// Maximum raw binary upload or download size of one file in an org shared folder (50 MiB, contract 1.17).
+pub const MAX_ORG_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum UTF-8 byte length of an optional commit message on an org file upload, delete, or revert (contract 1.17).
+pub const MAX_ORG_FILE_MESSAGE_BYTES: usize = 512;
+
 const _: () = assert!(MAX_ASSET_BYTES.div_ceil(3) * 4 <= MAX_PACKED_BYTES);
 const _: () = assert!((MAX_PACKED_BYTES as u64) < MAX_BUNDLE_BYTES);
 const _: () =

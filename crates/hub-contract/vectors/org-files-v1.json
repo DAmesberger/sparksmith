@@ -1,0 +1,61 @@
+{
+  "list": {
+    "org_slug": "acme-hw",
+    "manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "total_bytes": 1048576,
+    "quota_bytes": 1073741824,
+    "files": [
+      {
+        "path": "datasheets/stm32h743.pdf",
+        "latest_rev": 2,
+        "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "size_bytes": 1048576,
+        "mime_type": "application/pdf",
+        "updated_by": "alice@acme.example",
+        "updated_at": "2026-12-18T14:00:00Z",
+        "message": "Rev 9 silicon datasheet"
+      }
+    ]
+  },
+  "history": {
+    "org_slug": "acme-hw",
+    "path": "datasheets/stm32h743.pdf",
+    "revisions": [
+      {
+        "rev": 2,
+        "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "size_bytes": 1048576,
+        "mime_type": "application/pdf",
+        "created_by": "alice@acme.example",
+        "created_at": "2026-12-18T14:00:00Z",
+        "message": "Rev 9 silicon datasheet",
+        "deleted": false
+      },
+      {
+        "rev": 1,
+        "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "size_bytes": 980000,
+        "mime_type": "application/pdf",
+        "created_by": "bob@acme.example",
+        "created_at": "2026-12-10T09:30:00Z",
+        "deleted": false
+      }
+    ]
+  },
+  "revert_request": {
+    "path": "datasheets/stm32h743.pdf",
+    "target_rev": 1,
+    "expected_rev": 2,
+    "message": "Rollback to Rev 8 datasheet"
+  },
+  "deleted_revision": {
+    "rev": 3,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "size_bytes": 0,
+    "mime_type": "application/octet-stream",
+    "created_by": "alice@acme.example",
+    "created_at": "2026-12-18T15:00:00Z",
+    "message": "Superseded by H745",
+    "deleted": true
+  }
+}

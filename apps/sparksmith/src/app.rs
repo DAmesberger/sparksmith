@@ -35,6 +35,7 @@ mod settings_ai;
 mod settings_window;
 mod shortcut_sheet;
 mod system_windows;
+mod team_files_ui;
 mod update_host;
 pub(crate) mod welcome;
 pub(crate) mod window_host;
@@ -172,7 +173,7 @@ pub struct App {
     /// library sources, project sync, part publish preview, Updates,
     /// Hardware Diff, Stuck-Route Reproducer, Firmware Export, and Publish Part to Hub
     /// open last frame (`system_windows`).
-    system_windows: [bool; 13],
+    system_windows: [bool; 14],
     /// Live MCP: assistants editing this window's project (off at start).
     live: live_mcp::LiveMcp,
     /// The update check, the Update window and Update now.
@@ -264,6 +265,7 @@ pub struct App {
     project_sync: project_sync::ProjectSyncWindow,
     part_publish: part_publish_modal::PartPublishModal,
     hardware_diff: hub2_windows::HardwareDiffHost,
+    team_files: team_files_ui::TeamFilesHost,
     assembly: crate::assembly_ui::AssemblyInspectorState,
     assembly_sync: assembly_sync::AssemblySyncHost,
     reproducer: hub2_windows::ReproducerHost,
@@ -563,7 +565,7 @@ impl App {
             toasts: Toasts::default(),
             messages,
             messages_open: false,
-            system_windows: [false; 13],
+            system_windows: [false; 14],
             live: Default::default(),
             updater: Default::default(),
             assistant: Default::default(),
@@ -605,6 +607,7 @@ impl App {
             project_sync: Default::default(),
             part_publish: Default::default(),
             hardware_diff: Default::default(),
+            team_files: Default::default(),
             assembly: Default::default(),
             assembly_sync: Default::default(),
             reproducer: Default::default(),
@@ -2533,6 +2536,7 @@ impl App {
             project_sync: _,
             part_publish,
             hardware_diff: _,
+            team_files: _,
             assembly,
             assembly_sync,
             reproducer: _,
@@ -3870,6 +3874,7 @@ impl eframe::App for App {
         self.project_sync_window(&ctx);
         self.part_publish_window(&ctx);
         self.hardware_diff_window(&ctx);
+        self.team_files_window(&ctx);
         crate::assembly_ui::assembly_window_ui(&ctx, &mut self.assembly);
         self.commit_assembly_to_workspace();
         self.assembly_sync.poll(&ctx, &mut self.assembly);

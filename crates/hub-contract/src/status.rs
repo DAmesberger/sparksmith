@@ -199,6 +199,12 @@ pub mod codes {
     /// 403: accessing a `fragment_and_pin` snapshot manifest or asset requires
     /// a valid scoped Share PIN session.
     pub const SNAPSHOT_PIN_REQUIRED: &str = "snapshot.pin_required";
+
+    // Version-controlled Team Shared Folder (contract 1.17).
+
+    /// 409: `expected_rev` did not match the org file's current `latest_rev`
+    /// (compare-and-swap conflict; refresh and retry without clobbering).
+    pub const ORG_FILES_CONFLICT: &str = "org_files.conflict";
 }
 
 impl ErrorBody {

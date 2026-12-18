@@ -93,6 +93,8 @@ pub const COLLAB_WS_FRAMES: &[u8] = include_bytes!("../vectors/collab-ws-frames.
 /// (`snapshot-v1` + `opaque-v1`), consumed by both Rust and Hub WebCrypto (1.16).
 pub const ACCOUNT_RECOVERY_V1: &[u8] = include_bytes!("../vectors/account-recovery-v1.json");
 pub const SNAPSHOT_V1: &[u8] = include_bytes!("../vectors/snapshot-v1.json");
+/// Golden JSON vectors for Version-Controlled Team Shared Folder (`org_files`, contract 1.17).
+pub const ORG_FILES_V1: &[u8] = include_bytes!("../vectors/org-files-v1.json");
 
 /// Hashes and request lines both sides must agree on.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

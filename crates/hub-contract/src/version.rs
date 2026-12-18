@@ -120,7 +120,13 @@ pub const MAJOR: u32 = 1;
 ///   omitted when claiming a handle for project sync / Hub Web without registering
 ///   a Desktop signing key) and organization-namespaced projects
 ///   (`CreateProjectRequest::org_slug` with `<org-slug>/<project>`).
-pub const MINOR: u32 = 16;
+///
+/// 17: Version-controlled Team Shared Folder (`org_files` module, `OrgFilePath`,
+/// `OrgFileEntry`, `OrgFilesListResponse`, `OrgFileRevision`,
+/// `OrgFileHistoryResponse`, `OrgFileRevertRequest`, 6 routes under
+/// `/v1/orgs/{slug}/files*`, `codes::ORG_FILES_CONFLICT`, `MAX_ORG_FILE_BYTES`,
+/// `MAX_ORG_FILE_PATH_BYTES`).
+pub const MINOR: u32 = 17;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

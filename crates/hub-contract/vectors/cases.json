@@ -438,6 +438,30 @@
     [
       "GET",
       "/v1/entries/maker/ex-r0603/1.0.0/manifest"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/files"
+    ],
+    [
+      "PUT",
+      "/v1/orgs/acme-hw/files/content?path=datasheets%2Fstm32.pdf&expected_rev=0&message=Initial%20upload&mime_type=application%2Fpdf"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/files/content?path=datasheets%2Fstm32.pdf&rev=2"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/files/history?path=datasheets%2Fstm32.pdf"
+    ],
+    [
+      "POST",
+      "/v1/orgs/acme-hw/files/revert"
+    ],
+    [
+      "DELETE",
+      "/v1/orgs/acme-hw/files/content?path=datasheets%2Fstm32.pdf&expected_rev=2&message=Obsolete"
     ]
   ],
   "refused": [
@@ -628,6 +652,26 @@
     [
       "POST",
       "/v1/snapshots/ERERERERERERERERERERERERERERERERERERERERERE"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/files/content?path=..%2Fsecret.pdf"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/files/content?path=%2Fetc%2Fpasswd"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/files/content?path=datasheets%2Fstm32.pdf&rev=0"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/files/history"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/files/revert"
     ]
   ],
   "manifest": "6e38796ecf300966746dd154e25b19a7df5762605b68fd92ac6fba83980000fd",

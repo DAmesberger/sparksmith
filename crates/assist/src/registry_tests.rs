@@ -1544,7 +1544,7 @@ fn publishing_vectors(
         Route::InviteOrgMember(org_slug.clone()),
         Route::RemoveOrgMember(org_slug.clone(), 1),
         Route::OrgPolicy(org_slug.clone()),
-        Route::UpdateOrgPolicy(org_slug),
+        Route::UpdateOrgPolicy(org_slug.clone()),
         Route::Share(project.clone()),
         Route::ShareFile(project.clone(), ShareFile::Model),
         Route::ShareFile(project.clone(), ShareFile::Project),
@@ -1577,6 +1577,42 @@ fn publishing_vectors(
         Route::DataReport,
         Route::Export,
         Route::Manifest(entry),
+        Route::OrgFiles(org_slug.clone()),
+        Route::OrgFileUpload(
+            org_slug.clone(),
+            sparksmith_hub_contract::org_files::OrgFileUploadQuery {
+                path: sparksmith_hub_contract::org_files::OrgFilePath::parse(
+                    "datasheets/stm32.pdf",
+                )?,
+                expected_rev: Some(0),
+                message: Some("Initial upload".into()),
+                mime_type: Some("application/pdf".into()),
+            },
+        ),
+        Route::OrgFileDownload(
+            org_slug.clone(),
+            sparksmith_hub_contract::org_files::OrgFileDownloadQuery {
+                path: sparksmith_hub_contract::org_files::OrgFilePath::parse(
+                    "datasheets/stm32.pdf",
+                )?,
+                rev: Some(2),
+            },
+        ),
+        Route::OrgFileHistory(
+            org_slug.clone(),
+            sparksmith_hub_contract::org_files::OrgFilePath::parse("datasheets/stm32.pdf")?,
+        ),
+        Route::OrgFileRevert(org_slug.clone()),
+        Route::OrgFileDelete(
+            org_slug,
+            sparksmith_hub_contract::org_files::OrgFileDeleteQuery {
+                path: sparksmith_hub_contract::org_files::OrgFilePath::parse(
+                    "datasheets/stm32.pdf",
+                )?,
+                expected_rev: Some(2),
+                message: Some("Obsolete".into()),
+            },
+        ),
     ];
     let line = |method: &str, target: &str| (method.to_owned(), target.to_owned());
     let refused = vec![
@@ -1633,6 +1669,14 @@ fn publishing_vectors(
             "POST",
             "/v1/snapshots/ERERERERERERERERERERERERERERERERERERERERERE",
         ),
+        line("GET", "/v1/orgs/acme-hw/files/content?path=..%2Fsecret.pdf"),
+        line("GET", "/v1/orgs/acme-hw/files/content?path=%2Fetc%2Fpasswd"),
+        line(
+            "GET",
+            "/v1/orgs/acme-hw/files/content?path=datasheets%2Fstm32.pdf&rev=0",
+        ),
+        line("GET", "/v1/orgs/acme-hw/files/history"),
+        line("GET", "/v1/orgs/acme-hw/files/revert"),
     ];
     Ok(Publishing {
         files,
