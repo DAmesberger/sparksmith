@@ -344,6 +344,7 @@ impl App {
         fonts::setup_bundled_fonts(&cc.egui_ctx);
         fonts::load_system_fonts_in_background(&cc.egui_ctx);
         let render_state = cc.wgpu_render_state.as_ref().ok_or("wgpu is required")?;
+        crate::file_picker::set_parent(&cc.egui_ctx, cc);
         let (mut engine, said) = file_ui::new_project()?;
         let mut files = FileUi::new(cc, &engine);
         // `sparksmith FILE.sparksmith` opens that project through the file

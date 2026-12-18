@@ -749,18 +749,12 @@ impl PartChooser {
         if self.picking.is_some() {
             return;
         }
-        let future = rfd::AsyncFileDialog::new()
+        let dialog = crate::file_picker::dialog(ctx)
             .set_title("Open a part file")
-            .add_filter("SolidCraft part file", &["solidcraft"])
-            .pick_file();
-        let (sender, receiver) = mpsc::channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
-            let picked = pollster::block_on(future).map(|h| h.path().to_path_buf());
-            let _ = sender.send(picked);
-            ctx.request_repaint();
-        }));
-        self.picking = Some(receiver);
+            .add_filter("SolidCraft part file", &["solidcraft"]);
+        if let Ok(receiver) = crate::file_picker::pick_file(ctx, dialog, "sparksmith-part-picker") {
+            self.picking = Some(receiver);
+        }
     }
 
     fn poll_picking(&mut self) {

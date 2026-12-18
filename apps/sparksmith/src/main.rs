@@ -17,6 +17,7 @@ mod document_version;
 mod engine_worker;
 mod fab_suggestions;
 mod feedback_ui;
+mod file_picker;
 mod file_ui;
 mod fill_worker;
 mod generator_form;

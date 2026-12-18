@@ -324,20 +324,10 @@ impl MixedPanelDraft {
         if self.picking_board.is_some() {
             return;
         }
-        let dialog = rfd::AsyncFileDialog::new()
+        let dialog = crate::file_picker::dialog(ctx)
             .set_title("Add .sparksmith board to mixed panel")
             .add_filter("Sparksmith project", &["sparksmith"]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let repaint = ctx.clone();
-        if std::thread::Builder::new()
-            .name("sparksmith-mixed-panel-pick".into())
-            .spawn(sparksmith_core::library::standards::carried(move || {
-                let picked = pollster::block_on(dialog.pick_file()).map(|f| f.path().to_path_buf());
-                let _ = tx.send(picked);
-                repaint.request_repaint();
-            }))
-            .is_ok()
-        {
+        if let Ok(rx) = crate::file_picker::pick_file(ctx, dialog, "sparksmith-mixed-panel-pick") {
             self.picking_board = Some(rx);
         }
     }
@@ -877,7 +867,7 @@ impl ProductionDialog {
             return;
         }
         self.picker_note = None;
-        let mut dialog = rfd::AsyncFileDialog::new();
+        let mut dialog = crate::file_picker::dialog(ctx);
         if let Some(dir) = self
             .location
             .as_deref()
@@ -886,41 +876,42 @@ impl ProductionDialog {
         {
             dialog = dialog.set_directory(dir);
         }
-        let future: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>,
-        > = match self.format {
-            Format::Folder => Box::pin(
-                dialog
-                    .set_title("Choose the folder for the production files")
-                    .pick_folder(),
+        let (dialog, kind) = match self.format {
+            Format::Folder => (
+                dialog.set_title("Choose the folder for the production files"),
+                crate::file_picker::DialogKind::PickFolder,
             ),
-            Format::Zip => Box::pin(
+            Format::Zip => (
                 dialog
                     .set_title("Save the production files as a ZIP")
                     .add_filter("ZIP archive", &["zip"])
-                    .set_file_name(format!("{stem}-production.zip"))
-                    .save_file(),
+                    .set_file_name(format!("{stem}-production.zip")),
+                crate::file_picker::DialogKind::SaveFile,
             ),
         };
         let saves = matches!(self.format, Format::Zip);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let repaint = ctx.clone();
-        let spawned = std::thread::Builder::new()
-            .name("sparksmith-production-picker".into())
-            .spawn(sparksmith_core::library::standards::carried(move || {
-                let mut picked = pollster::block_on(future).map(|f| f.path().to_path_buf());
+        match crate::file_picker::spawn_pick_then(
+            ctx,
+            dialog,
+            kind,
+            "sparksmith-production-picker",
+            move |picked| {
                 if saves {
-                    picked = picked.map(crate::file_ui::chosen);
+                    picked.map(crate::file_ui::chosen)
+                } else {
+                    picked
                 }
-                let _ = sender.send(picked);
-                repaint.request_repaint();
-            }));
-        if spawned.is_ok() {
-            self.picking = Some(receiver);
-            self.picker_started = Some(std::time::Instant::now());
-        } else {
-            self.picker_note =
-                Some("System file picker could not start. Edit the Save to path directly.".into());
+            },
+        ) {
+            Ok(receiver) => {
+                self.picking = Some(receiver);
+                self.picker_started = Some(std::time::Instant::now());
+            }
+            Err(_) => {
+                self.picker_note = Some(
+                    "System file picker could not start. Edit the Save to path directly.".into(),
+                );
+            }
         }
     }
 

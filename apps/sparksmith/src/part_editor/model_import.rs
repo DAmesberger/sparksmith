@@ -729,19 +729,14 @@ impl ModelImport {
         if self.busy() {
             return;
         }
-        let future = rfd::AsyncFileDialog::new()
+        let dialog = crate::file_picker::dialog(ctx)
             .set_title("Import a 3D model")
-            .add_filter("3D model", &["step", "stp", "glb", "gltf", "solidcraft"])
-            .pick_file();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
-            let picked = pollster::block_on(future).map(|h| h.path().to_path_buf());
-            let _ = sender.send(picked);
-            ctx.request_repaint();
-        }));
-        self.refusal = None;
-        self.state = State::Picking(receiver);
+            .add_filter("3D model", &["step", "stp", "glb", "gltf", "solidcraft"]);
+        if let Ok(receiver) = crate::file_picker::pick_file(ctx, dialog, "sparksmith-model-import")
+        {
+            self.refusal = None;
+            self.state = State::Picking(receiver);
+        }
     }
 
     /// Open the steps on an inspected file (also the tests' entry).

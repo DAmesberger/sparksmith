@@ -61,7 +61,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// Revision verification state for one child board in a loaded assembly.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2401,20 +2401,10 @@ impl AssemblyInspectorState {
         if self.picking_file.is_some() {
             return;
         }
-        let dialog = rfd::AsyncFileDialog::new()
+        let dialog = crate::file_picker::dialog(ctx)
             .set_title("Open Multi-Board Assembly (.sparksmith-asm.json)")
             .add_filter("Sparksmith Assembly", &["json"]);
-        let (tx, rx) = mpsc::channel();
-        let wake = ctx.clone();
-        if std::thread::Builder::new()
-            .name("sparksmith-asm-open".into())
-            .spawn(sparksmith_core::library::standards::carried(move || {
-                let picked = pollster::block_on(dialog.pick_file()).map(|f| f.path().to_path_buf());
-                let _ = tx.send(picked);
-                wake.request_repaint();
-            }))
-            .is_ok()
-        {
+        if let Ok(rx) = crate::file_picker::pick_file(ctx, dialog, "sparksmith-asm-open") {
             self.picking_file = Some(rx);
         }
     }
@@ -2433,21 +2423,11 @@ impl AssemblyInspectorState {
                 )
             })
             .unwrap_or_else(|| "assembly.sparksmith-asm.json".into());
-        let dialog = rfd::AsyncFileDialog::new()
+        let dialog = crate::file_picker::dialog(ctx)
             .set_title("Save Multi-Board Assembly (.sparksmith-asm.json)")
             .set_file_name(default_name)
             .add_filter("Sparksmith Assembly", &["json"]);
-        let (tx, rx) = mpsc::channel();
-        let wake = ctx.clone();
-        if std::thread::Builder::new()
-            .name("sparksmith-asm-save".into())
-            .spawn(sparksmith_core::library::standards::carried(move || {
-                let picked = pollster::block_on(dialog.save_file()).map(|f| f.path().to_path_buf());
-                let _ = tx.send(picked);
-                wake.request_repaint();
-            }))
-            .is_ok()
-        {
+        if let Ok(rx) = crate::file_picker::save_file(ctx, dialog, "sparksmith-asm-save") {
             self.picking_save_as = Some(rx);
         }
     }
@@ -2456,20 +2436,10 @@ impl AssemblyInspectorState {
         if self.picking_add_board.is_some() {
             return;
         }
-        let dialog = rfd::AsyncFileDialog::new()
+        let dialog = crate::file_picker::dialog(ctx)
             .set_title("Add .sparksmith board to assembly")
             .add_filter("Sparksmith Project", &["sparksmith"]);
-        let (tx, rx) = mpsc::channel();
-        let wake = ctx.clone();
-        if std::thread::Builder::new()
-            .name("sparksmith-asm-add-board".into())
-            .spawn(sparksmith_core::library::standards::carried(move || {
-                let picked = pollster::block_on(dialog.pick_file()).map(|f| f.path().to_path_buf());
-                let _ = tx.send(picked);
-                wake.request_repaint();
-            }))
-            .is_ok()
-        {
+        if let Ok(rx) = crate::file_picker::pick_file(ctx, dialog, "sparksmith-asm-add-board") {
             self.picking_add_board = Some(rx);
         }
     }
@@ -2478,19 +2448,8 @@ impl AssemblyInspectorState {
         if self.picking_export_dir.is_some() {
             return;
         }
-        let dialog = rfd::AsyncFileDialog::new().set_title("Choose assembly output folder");
-        let (tx, rx) = mpsc::channel();
-        let wake = ctx.clone();
-        if std::thread::Builder::new()
-            .name("sparksmith-asm-outdir".into())
-            .spawn(sparksmith_core::library::standards::carried(move || {
-                let picked =
-                    pollster::block_on(dialog.pick_folder()).map(|f| f.path().to_path_buf());
-                let _ = tx.send(picked);
-                wake.request_repaint();
-            }))
-            .is_ok()
-        {
+        let dialog = crate::file_picker::dialog(ctx).set_title("Choose assembly output folder");
+        if let Ok(rx) = crate::file_picker::pick_folder(ctx, dialog, "sparksmith-asm-outdir") {
             self.picking_export_dir = Some(rx);
         }
     }

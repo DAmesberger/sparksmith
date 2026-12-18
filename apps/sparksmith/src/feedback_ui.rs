@@ -472,14 +472,14 @@ impl FeedbackModal {
         if self.locked_sovereign || self.pending_attach_image.is_some() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        let wake = ctx.clone();
-        self.pending_attach_image = Some(rx);
-        std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                .pick_file();
-            let result = match picked {
+        let dialog = crate::file_picker::dialog(ctx)
+            .set_title("Attach screenshot")
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp"]);
+        match crate::file_picker::pick_file_then(
+            ctx,
+            dialog,
+            "sparksmith-feedback-image",
+            |picked| match picked {
                 None => Ok(None),
                 Some(path) => image::open(&path)
                     .map(|img| {
@@ -491,10 +491,15 @@ impl FeedbackModal {
                         ))
                     })
                     .map_err(|e| format!("Could not read image {}: {e}", path.display())),
-            };
-            let _ = tx.send(result);
-            wake.request_repaint();
-        });
+            },
+        ) {
+            Ok(rx) => {
+                self.pending_attach_image = Some(rx);
+            }
+            Err(e) => {
+                self.error = Some(format!("Could not start file picker: {e}"));
+            }
+        }
     }
 
     /// Compute live context-aware attachment recommendations for the current
@@ -774,20 +779,28 @@ impl FeedbackModal {
                 }
             }
         }
-        if let Some(rx) = &self.pending_zip
-            && let Ok(result) = rx.try_recv()
-        {
-            self.pending_zip = None;
-            self.saving_zip = false;
-            match result {
-                Ok(Some(path)) => {
-                    self.error = None;
-                    self.status_note = Some(format!("Saved local report archive to {path}"));
+        if let Some(rx) = &self.pending_zip {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.pending_zip = None;
+                    self.saving_zip = false;
+                    match result {
+                        Ok(Some(path)) => {
+                            self.error = None;
+                            self.status_note =
+                                Some(format!("Saved local report archive to {path}"));
+                        }
+                        Ok(None) => {}
+                        Err(why) => {
+                            self.error = Some(why);
+                        }
+                    }
                 }
-                Ok(None) => {}
-                Err(why) => {
-                    self.error = Some(why);
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_zip = None;
+                    self.saving_zip = false;
                 }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -1222,25 +1235,33 @@ impl FeedbackModal {
         if save_zip {
             match self.build_local_zip_bytes() {
                 Ok(zip_bytes) => {
-                    self.saving_zip = true;
-                    self.error = None;
-                    let (tx, rx) = mpsc::channel();
-                    let wake = ctx.clone();
-                    self.pending_zip = Some(rx);
-                    std::thread::spawn(move || {
-                        let res = match rfd::FileDialog::new()
-                            .add_filter("ZIP archive", &["zip"])
-                            .set_file_name("sparksmith-issue-report.zip")
-                            .save_file()
-                        {
-                            Some(path) => std::fs::write(&path, &zip_bytes)
-                                .map(|()| Some(path.display().to_string()))
-                                .map_err(|e| format!("Could not write zip archive: {e}")),
+                    let dialog = crate::file_picker::dialog(ctx)
+                        .set_title("Save issue report archive")
+                        .add_filter("ZIP archive", &["zip"])
+                        .set_file_name("sparksmith-issue-report.zip");
+                    match crate::file_picker::save_file_then(
+                        ctx,
+                        dialog,
+                        "sparksmith-feedback-zip",
+                        move |picked| match picked {
+                            Some(path) => {
+                                let path = crate::file_ui::chosen(path);
+                                std::fs::write(&path, &zip_bytes)
+                                    .map(|()| Some(path.display().to_string()))
+                                    .map_err(|e| format!("Could not write zip archive: {e}"))
+                            }
                             None => Ok(None),
-                        };
-                        let _ = tx.send(res);
-                        wake.request_repaint();
-                    });
+                        },
+                    ) {
+                        Ok(rx) => {
+                            self.saving_zip = true;
+                            self.error = None;
+                            self.pending_zip = Some(rx);
+                        }
+                        Err(e) => {
+                            self.error = Some(format!("Could not start file picker: {e}"));
+                        }
+                    }
                 }
                 Err(why) => {
                     self.error = Some(why);

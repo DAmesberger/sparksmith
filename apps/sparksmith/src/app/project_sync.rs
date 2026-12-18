@@ -2781,10 +2781,44 @@ impl App {
             return;
         }
         let registry_url = self.sources.registry_setting().url;
-        let (tx, rx) = mpsc::channel();
-        let wake = ctx.clone();
         self.project_sync.review_state.error_message = None;
         self.project_sync.review_state.status_message = None;
+        if let ReviewAction::UploadDocAsset { slug } = action {
+            let Some(parsed) = DocSlug::parse(&slug) else {
+                self.project_sync.review_state.error_message =
+                    Some(format!("Invalid research document slug '{slug}'."));
+                return;
+            };
+            let dialog =
+                crate::file_picker::dialog(ctx).set_title("Attach file to research document");
+            match crate::file_picker::pick_file_then(
+                ctx,
+                dialog,
+                "sparksmith-doc-asset-upload",
+                move |picked| {
+                    upload_doc_asset_job(
+                        &registry_url,
+                        &target_project,
+                        &target_board,
+                        opening_epoch,
+                        slug,
+                        &parsed,
+                        picked,
+                    )
+                },
+            ) {
+                Ok(rx) => {
+                    self.project_sync.review_job = Some(rx);
+                }
+                Err(e) => {
+                    self.project_sync.review_state.error_message =
+                        Some(format!("Could not start file picker: {e}"));
+                }
+            }
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
         self.project_sync.review_job = Some(rx);
         std::thread::spawn(move || {
             let done = run_review_action_job(
@@ -5688,6 +5722,66 @@ fn download_diverged_copy_with_client(
     (revisions, Some(copy_path), Some(copy_record))
 }
 
+fn upload_doc_asset_job(
+    registry_url: &str,
+    project: &SyncProjectRef,
+    board: &SyncBoardSlug,
+    opening_epoch: u64,
+    slug: String,
+    parsed: &DocSlug,
+    picked: Option<PathBuf>,
+) -> ReviewJobDone {
+    let fail = |error: String| ReviewJobDone::Failed {
+        target_project: project.clone(),
+        target_board: board.clone(),
+        opening_epoch,
+        error,
+    };
+    let Some(file_path) = picked else {
+        return ReviewJobDone::Mutated {
+            target_project: project.clone(),
+            target_board: board.clone(),
+            opening_epoch,
+            message: "Attachment upload cancelled.".into(),
+        };
+    };
+    let Some(client) = HubReviewClient::from_keychain_optional(registry_url) else {
+        return fail("Not signed in to Sparksmith Hub.".into());
+    };
+    let filename = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment.bin")
+        .to_owned();
+    let bytes = match std::fs::read(&file_path) {
+        Ok(b) => b,
+        Err(e) => return fail(format!("Could not read file: {e}")),
+    };
+    let content_type = match file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("csv") => "text/csv",
+        Some("txt") | Some("md") => "text/plain",
+        _ => "application/octet-stream",
+    };
+    match client.upload_doc_asset(project, parsed, &filename, content_type, &bytes) {
+        Ok(asset) => ReviewJobDone::UploadedAsset {
+            target_project: project.clone(),
+            target_board: board.clone(),
+            opening_epoch,
+            slug,
+            filename: asset.filename,
+        },
+        Err(e) => fail(e.to_string()),
+    }
+}
+
 fn run_review_action_job(
     registry_url: &str,
     project: &SyncProjectRef,
@@ -5868,40 +5962,11 @@ fn run_review_action_with_client(
             },
             None => fail(format!("Invalid research document slug '{slug}'.")),
         },
-        ReviewAction::UploadDocAsset { slug } => {
-            let Some(parsed) = DocSlug::parse(&slug) else {
-                return fail(format!("Invalid research document slug '{slug}'."));
-            };
-            let Some(file_path) = rfd::FileDialog::new().pick_file() else {
-                return mutated("Attachment upload cancelled.".into());
-            };
-            let filename = file_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("attachment.bin")
-                .to_owned();
-            let bytes = match std::fs::read(&file_path) {
-                Ok(b) => b,
-                Err(e) => return fail(format!("Could not read file: {e}")),
-            };
-            let content_type = match file_path.extension().and_then(|s| s.to_str()) {
-                Some("pdf") => "application/pdf",
-                Some("png") => "image/png",
-                Some("jpg") | Some("jpeg") => "image/jpeg",
-                Some("csv") => "text/csv",
-                Some("txt") | Some("md") => "text/plain",
-                _ => "application/octet-stream",
-            };
-            match client.upload_doc_asset(project, &parsed, &filename, content_type, &bytes) {
-                Ok(asset) => ReviewJobDone::UploadedAsset {
-                    target_project: project.clone(),
-                    target_board: board.clone(),
-                    opening_epoch,
-                    slug,
-                    filename: asset.filename,
-                },
-                Err(e) => fail(e.to_string()),
-            }
+        ReviewAction::UploadDocAsset { .. } => {
+            // Handled on the UI thread in `App::dispatch_review_action` via
+            // `crate::file_picker::pick_file_then` so the native dialog opens
+            // on the main thread (required by macOS AppKit).
+            fail("Attachment upload must be triggered from the UI thread.".into())
         }
         ReviewAction::DownloadDocAsset {
             slug,

@@ -15,7 +15,7 @@ use sparksmith_firmware::{Emitted, Emitter};
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// Target format offered in the Firmware Pin-Map Export dialog.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -248,25 +248,31 @@ impl FirmwareExportWindow {
         let suggested = format.suggested_file_name(designator);
         let filter_name = format.filter_name();
         let ext = format.extension();
-        let dialog = rfd::AsyncFileDialog::new()
+        let dialog = crate::file_picker::dialog(ctx)
             .set_title("Export firmware pinmap")
             .set_file_name(&suggested)
             .add_filter(filter_name, &[ext]);
-        let future = dialog.save_file();
-        let (tx, rx) = mpsc::channel();
-        let wake = ctx.clone();
-        self.export_rx = Some(rx);
         self.status = None;
-        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
-            let picked = pollster::block_on(future).map(|h| h.path().to_path_buf());
-            let result = picked.map(|path| {
-                sparksmith_io::persistence::atomic_write(&path, text.as_bytes())
-                    .map(|()| path)
-                    .map_err(|e| e.to_string())
-            });
-            let _ = tx.send(result);
-            wake.request_repaint();
-        }));
+        match crate::file_picker::save_file_then(
+            ctx,
+            dialog,
+            "sparksmith-firmware-export",
+            move |picked| {
+                picked.map(|path| {
+                    let path = crate::file_ui::chosen(path);
+                    sparksmith_io::persistence::atomic_write(&path, text.as_bytes())
+                        .map(|()| path)
+                        .map_err(|e| e.to_string())
+                })
+            },
+        ) {
+            Ok(rx) => {
+                self.export_rx = Some(rx);
+            }
+            Err(e) => {
+                self.status = Some((Level::Error, format!("Could not start file picker: {e}")));
+            }
+        }
     }
 }
 
