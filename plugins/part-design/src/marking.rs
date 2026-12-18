@@ -616,11 +616,16 @@ pub(super) fn order_row<'a>(page: &'a str, number: &str) -> Option<&'a str> {
         let Some(at) = fields.position(|field| field.eq_ignore_ascii_case(number)) else {
             continue;
         };
+        // In first-column layouts the same token can be the marking
+        // of another ordering variant. It does not identify that row.
+        if at != 0 && matches!(layout, Columns::Temperature | Columns::Package) {
+            continue;
+        }
         if found.is_some() {
             return None;
         }
         let mark = match layout {
-            Columns::Temperature if at == 0 => {
+            Columns::Temperature => {
                 let mark = fields.next_back()?;
                 let high = fields.next_back()?.parse::<i32>().ok()?;
                 if fields.next_back()? != "to" || fields.next_back()?.parse::<i32>().ok()? > high {
@@ -628,7 +633,7 @@ pub(super) fn order_row<'a>(page: &'a str, number: &str) -> Option<&'a str> {
                 }
                 mark
             }
-            Columns::Package if at == 0 => {
+            Columns::Package => {
                 // A numbered footnote may follow the order code.
                 let first = fields.next()?;
                 let mark = if first
@@ -671,7 +676,6 @@ pub(super) fn order_row<'a>(page: &'a str, number: &str) -> Option<&'a str> {
                 }
                 mark
             }
-            _ => return None,
         };
         if mark.len() > 32 || !mark.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
@@ -1243,7 +1247,12 @@ fn trace_code<'a>(page: &'a str, number: &str) -> Option<&'a str> {
     }
     let mut rows = page
         .lines()
-        .skip_while(|line| !line.trim().eq_ignore_ascii_case("device code"))
+        .skip_while(|line| {
+            let mut fields = line.split_whitespace();
+            !matches!((fields.next(), fields.next(), fields.next()),
+                (Some(a), Some(b), None)
+                    if a.eq_ignore_ascii_case("device") && b.eq_ignore_ascii_case("code"))
+        })
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             fields
@@ -1569,6 +1578,34 @@ mod tests {
                 "EX1"
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn shared_marking_in_another_variants_last_column_is_not_an_order_code() {
+        let page = "Orderable part number  Status\nOp temp (°C)  Part marking\nEX4.A Active 0 to 70 EX4\nEX4 Active 0 to 70 EX4\nEX4B Active 0 to 70 EX4";
+        assert_eq!(order_row(page, "EX4"), Some("EX4"));
+        assert_eq!(
+            order_row(&format!("{page}\nEX4 Active 0 to 70 OTHER"), "EX4"),
+            None
+        );
+        assert_eq!(
+            order_row(&page.replace("\nEX4 Active", "\nEX5 Active"), "EX4"),
+            None
+        );
+    }
+
+    #[test]
+    fn device_code_table_allows_column_spacing_but_not_extra_headings() {
+        let page = "Device  Code\nEX4-L  ABNN\nXXNN\nNNN  Alphanumeric traceability code";
+        assert_eq!(trace_code(page, "EX4-L"), Some("AB"));
+        assert_eq!(
+            trace_code(&page.replace("  Code", "\tCODE"), "EX4-L"),
+            Some("AB")
+        );
+        assert_eq!(
+            trace_code(&page.replace("  Code", " Code Example"), "EX4-L"),
+            None
         );
     }
 
