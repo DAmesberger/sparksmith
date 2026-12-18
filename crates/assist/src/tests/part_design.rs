@@ -4987,3 +4987,267 @@ fn every_form_key_exists_in_its_generator_and_is_listed_in_the_package_prompt() 
     }
     Ok(())
 }
+
+/// A straight flat-lead package (`dual-flat-lead`) no preset makes (e.g. a
+/// custom 6-lead flat package at 0.45 mm pitch) routes to the `tabbed` family
+/// with `construction: flat` and uses its printed land pattern cleanly.
+#[test]
+fn a_dual_flat_lead_package_routes_to_tabbed_flat_construction() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let sheet = drawn_datasheet(
+        &dir,
+        "XF-6 PIN TABLE PIN NAME TYPE 1 IO1 IO 2 GND P 3 IO2 IO 4 IO2 IO 5 VBUS P 6 IO1 IO",
+        "PACKAGE OUTLINE XF-6 FLAT LEAD 6 LEADS PITCH 0.45 BODY 1.60 X 1.20 HEIGHT 0.55 \
+         STANDOFF 0.00 SPAN 1.60 LEAD WIDTH 0.25 THICKNESS 0.13 FOOT 0.20 \
+         LAND PATTERN 6X 0.30 6X 0.99 ROW SPAN 1.61",
+    )?;
+    let ran = run(
+        sheet,
+        "Exemplar EXF-6P6",
+        vec![
+            pages("a1", 2),
+            package_form("a2", "XF-6", 6, "0.45mm", "dual-flat-lead"),
+            says(
+                "a3",
+                "package-values",
+                json!({
+                    "params": {
+                        "leads_s": 3, "leads_n": 3, "step_s": 1, "step_n": 1,
+                        "pitch": "0.45 mm", "body_length": "1.60 mm", "body_width": "1.20 mm",
+                        "body_height": "0.55 mm", "standoff": "0.00 mm", "span": "1.60 mm",
+                        "lead_width": "0.25 mm", "lead_thickness": "0.13 mm", "foot_length": "0.20 mm"
+                    },
+                    "stated": {
+                        "count": 6, "pitch": {"value": 0.45}, "row_span": {"value": 1.61},
+                        "pad": {"width": 0.30, "length": 0.99}
+                    }
+                }),
+            ),
+            says(
+                "ap",
+                "pin-table",
+                json!({"pins": [
+                    {"number": "1", "name": "IO1", "type": "IO", "functions": [{"label": "IO1", "direction": "bidirectional"}]},
+                    {"number": "2", "name": "GND", "type": "P", "functions": [{"label": "GND", "direction": "power_input"}]},
+                    {"number": "3", "name": "IO2", "type": "IO", "functions": [{"label": "IO2", "direction": "bidirectional"}]},
+                    {"number": "4", "name": "IO2", "type": "IO", "functions": [{"label": "IO2", "direction": "bidirectional"}]},
+                    {"number": "5", "name": "VBUS", "type": "P", "functions": [{"label": "VBUS", "direction": "power_input"}]},
+                    {"number": "6", "name": "IO1", "type": "IO", "functions": [{"label": "IO1", "direction": "bidirectional"}]}
+                ], "peripherals": []}),
+            ),
+        ],
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["path"], "from-drawing", "{result}\n{}", ran.record);
+    assert_eq!(result["generator"], "tabbed", "{result}\n{}", ran.record);
+    assert_eq!(result["lands"], "match", "{result}\n{}", ran.record);
+    assert_eq!(
+        recorded(&ran, "package/family")?,
+        [("rule:forms".to_owned(), "tabbed".to_owned())]
+    );
+    Ok(())
+}
+
+/// Regression for jobs/047 (Bosch BME280 metal-lid 8-pin LGA):
+/// (a) With `form = "ball-grid"`, `code = "none"`, 8 terminals, 0.65 mm pitch,
+/// gull-wing TSSOP-8 and MSOP-8 presets are NEVER recommended or offered.
+/// (b) With an unsupported square-contact LGA form (`square-lga`), gull-wing
+/// presets are NEVER recommended and the run fails closed cleanly with
+/// `package_diagnostic = "unsupported_package_form"` (zero retries, distinct
+/// from `unread_drawing`).
+#[test]
+fn lga_never_recommends_gull_wing_and_square_lga_fails_closed_as_unsupported_form() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    // (a) form = "ball-grid" filters out gull-wing TSSOP-8 / MSOP-8.
+    let mut session_a = profiled_session();
+    let sheet_a = drawn_datasheet(
+        &dir,
+        "LGA-8 PIN TABLE 1 GND 2 CSB 3 SDI 4 SCK 5 SDO 6 VDDIO 7 GND 8 VDD",
+        "CAVITY MEMS LGA 8 PADS PITCH 0.65 BODY 2.50 X 2.50",
+    )?;
+    let ran_a = run(
+        sheet_a,
+        "Bosch Sensortec 0273141185",
+        vec![
+            pages("a1", 2),
+            package_form("a2", "none", 8, "0.65mm", "ball-grid"),
+        ],
+        &mut session_a,
+    )?;
+    assert_eq!(
+        recorded(&ran_a, "package/generator")?,
+        [("check:library.match_generators".to_owned(), "none".to_owned())],
+        "ball-grid LGA-8 must never select gull-wing TSSOP-8/MSOP-8:\n{}",
+        ran_a.record
+    );
+    assert_eq!(
+        recorded(&ran_a, "package/family")?,
+        [("rule:forms".to_owned(), "grid".to_owned())],
+        "ball-grid LGA-8 routes to grid family:\n{}",
+        ran_a.record
+    );
+    assert!(
+        !ran_a.person.shown.iter().any(|id| id == "package/generator"),
+        "no incompatible preset choice card should be shown: {:?}",
+        ran_a.person.shown
+    );
+
+    // (b) Unsupported square-contact LGA fails closed cleanly with unsupported_package_form.
+    let mut session_b = profiled_session();
+    let sheet_b = drawn_datasheet(
+        &dir,
+        "LGA-8 PIN TABLE 1 GND 2 CSB 3 SDI 4 SCK 5 SDO 6 VDDIO 7 GND 8 VDD",
+        "METAL LID SQUARE LGA 8 PADS PITCH 0.65 BODY 2.50 X 2.50",
+    )?;
+    let ran_b = run(
+        sheet_b,
+        "Bosch Sensortec 0273141185",
+        vec![
+            pages("a1", 2),
+            package_form("a2", "none", 8, "0.65mm", "square-lga"),
+        ],
+        &mut session_b,
+    )?;
+    let (outcome, res) = result(&ran_b.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{res}\n{}", ran_b.record);
+    assert_eq!(res["path"], "from-drawing", "{res}");
+    assert_eq!(res["package_diagnostic"], "unsupported_package_form", "{res}");
+    let End::Ended(ended) = &ran_b.outcome.end else {
+        return Err("the run ended".into());
+    };
+    assert!(
+        ended.summary.contains("unsupported_package_form")
+            && !ended.summary.contains("not read"),
+        "{}",
+        ended.summary
+    );
+    assert_eq!(
+        recorded(&ran_b, "package/generator")?,
+        [("check:library.match_generators".to_owned(), "none".to_owned())],
+        "square-lga must never recommend or select gull-wing presets:\n{}",
+        ran_b.record
+    );
+    assert!(
+        ran_b.person.shown.is_empty(),
+        "square-lga must fail closed with no incompatible preset card: {:?}",
+        ran_b.person.shown
+    );
+    assert_eq!(
+        ran_b.sent.len(),
+        2,
+        "must not retry extraction after unsupported_package_form: {:?}",
+        ran_b.sent
+    );
+    Ok(())
+}
+
+/// Regression for jobs/080 (Winbond W25Q128JVSIQ in SOIC-8 208-mil):
+/// A `dual-gull-wing` IC (8 terminals, 1.27 mm pitch) NEVER recommends or
+/// offers a `board-to-board` connector preset.
+#[test]
+fn dual_gull_wing_soic_never_recommends_board_to_board_connector() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let sheet = drawn_datasheet(
+        &dir,
+        "SOIC-8 PIN TABLE 1 CS 2 DO 3 IO2 4 GND 5 DI 6 CLK 7 IO3 8 VCC",
+        "PACKAGE OUTLINE SOIC-8 208-mil 8 LEADS PITCH 1.27 BODY 5.28 X 5.28 SPAN 7.90",
+    )?;
+    let ran = run(
+        sheet,
+        "Winbond W25Q128JVSIQ",
+        vec![
+            pages("a1", 2),
+            package_form("a2", "SOIC-8 208-mil", 8, "1.27mm", "dual-gull-wing"),
+        ],
+        &mut session,
+    )?;
+    let chosen = recorded(&ran, "package/generator")?;
+    assert!(
+        !chosen.is_empty() && chosen.iter().all(|(_, v)| v.starts_with("gull-wing/")),
+        "dual-gull-wing SOIC-8 must pick a gull-wing preset, never board-to-board: {chosen:?}"
+    );
+    assert!(
+        !ran.person.shown.iter().any(|id| id == "package/generator"),
+        "no board-to-board choice card should be shown: {:?}",
+        ran.person.shown
+    );
+    Ok(())
+}
+
+/// Unread drawing (`unread_drawing`) stays strictly distinct from a cleanly
+/// read unsupported form (`unsupported_package_form`).
+#[test]
+fn unread_drawing_diagnostic_is_distinct_from_unsupported_package_form() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let sheet = drawn_datasheet(&dir, "PIN TABLE", "NO READABLE DRAWING")?;
+    let ran = run(
+        sheet,
+        "Exemplar EXU-9",
+        vec![
+            pages("a1", 2),
+            says("a2", "package", json!({"code": "none", "form": "unread"})),
+        ],
+        &mut session,
+    )?;
+    let (outcome, res) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{res}\n{}", ran.record);
+    assert_eq!(res["package_diagnostic"], "unread_drawing", "{res}");
+    let End::Ended(ended) = &ran.outcome.end else {
+        return Err("the run ended".into());
+    };
+    assert!(ended.summary.contains("unread_drawing"), "{}", ended.summary);
+    assert!(
+        !ended.summary.contains("unsupported_package_form"),
+        "{}",
+        ended.summary
+    );
+    Ok(())
+}
+
+/// Regression for jobs/075 (absent package form with numeric package code
+/// `2020`, 4 terminals, 1.00 mm pitch): MUST NOT recommend unrelated
+/// `wire-to-board` connector presets from weak pitch/pin-count coincidence,
+/// and fails closed cleanly as `unsupported_package_form`.
+#[test]
+fn absent_form_never_recommends_unrelated_connectors_and_fails_closed() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let sheet = drawn_datasheet(
+        &dir,
+        "2020 LED PIN TABLE 1 DOUT 2 VSS 3 DIN 4 VDD",
+        "PACKAGE OUTLINE 2020 4 PADS PITCH 1.00 BODY 2.00 X 2.00",
+    )?;
+    let ran = run(
+        sheet,
+        "Worldsemi WS2812B-2020-V7",
+        vec![
+            pages("a1", 2),
+            says(
+                "a2",
+                "package",
+                json!({"code": "2020", "terminals": 4, "pitch": "1.00mm"}),
+            ),
+        ],
+        &mut session,
+    )?;
+    let (outcome, res) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{res}\n{}", ran.record);
+    assert_eq!(res["path"], "from-drawing", "{res}");
+    assert_eq!(res["package_diagnostic"], "unsupported_package_form", "{res}");
+    assert_eq!(
+        recorded(&ran, "package/generator")?,
+        [("check:library.match_generators".to_owned(), "none".to_owned())],
+        "absent form must never recommend or select wire-to-board connector presets:\n{}",
+        ran.record
+    );
+    assert!(
+        ran.person.shown.is_empty(),
+        "no unrelated connector choice card should be shown: {:?}",
+        ran.person.shown
+    );
+    Ok(())
+}

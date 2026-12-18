@@ -1170,6 +1170,7 @@ pub mod fixture {
                     part(bytes!("tabbed/parts/tabbed-rows.solidcraft")),
                     part(bytes!("tabbed/parts/tabbed-tab-lead.solidcraft")),
                     part(bytes!("tabbed/parts/tabbed-flange.solidcraft")),
+                    part(bytes!("tabbed/parts/tabbed-flat-rows.solidcraft")),
                 ],
             },
             ShippedGenerator {

@@ -1,0 +1,1140 @@
+{
+  "format": "solidcraft/91",
+  "name": "Flat straight-lead small-outline package",
+  "units": "mm",
+  "params": [
+    {
+      "name": "pitch",
+      "expr": "0.5 mm",
+      "unit": "mm",
+      "comment": "the lead grid's pitch along x",
+      "model": false
+    },
+    {
+      "name": "body_length",
+      "expr": "1.6 mm",
+      "unit": "mm",
+      "comment": "moulded body length (x)",
+      "model": false
+    },
+    {
+      "name": "body_width",
+      "expr": "1.2 mm",
+      "unit": "mm",
+      "comment": "moulded body width (y)",
+      "model": false
+    },
+    {
+      "name": "body_height",
+      "expr": "0.55 mm",
+      "unit": "mm",
+      "comment": "moulded body height above the standoff",
+      "model": false
+    },
+    {
+      "name": "standoff",
+      "expr": "0 mm",
+      "unit": "mm",
+      "comment": "body bottom above the seating plane",
+      "model": false
+    },
+    {
+      "name": "span",
+      "expr": "1.6 mm",
+      "unit": "mm",
+      "comment": "lead tip to lead tip across y",
+      "model": false
+    },
+    {
+      "name": "lead_width",
+      "expr": "0.25 mm",
+      "unit": "mm",
+      "comment": "lead width along x",
+      "model": false
+    },
+    {
+      "name": "lead_thickness",
+      "expr": "0.13 mm",
+      "unit": "mm",
+      "comment": "lead thickness",
+      "model": false
+    },
+    {
+      "name": "foot_length",
+      "expr": "0.2 mm",
+      "unit": "mm",
+      "comment": "a flat lead's projecting solderable length on the seating plane",
+      "model": false
+    },
+    {
+      "name": "row_s_leads",
+      "expr": "3",
+      "unit": "",
+      "comment": "leads on the −y side",
+      "model": false
+    },
+    {
+      "name": "row_s_step",
+      "expr": "1",
+      "unit": "",
+      "comment": "grid positions between −y leads",
+      "model": false
+    },
+    {
+      "name": "row_n_leads",
+      "expr": "3",
+      "unit": "",
+      "comment": "leads on the +y side",
+      "model": false
+    },
+    {
+      "name": "row_n_step",
+      "expr": "1",
+      "unit": "",
+      "comment": "grid positions between +y leads",
+      "model": false
+    },
+    {
+      "name": "lead_exit",
+      "expr": "standoff + body_height / 2",
+      "unit": "mm",
+      "comment": "height of the mould parting line",
+      "model": false
+    },
+    {
+      "name": "draft",
+      "expr": "8 deg",
+      "unit": "deg",
+      "comment": "mould draft of the walls above and below the parting line",
+      "model": false
+    },
+    {
+      "name": "draft_inset",
+      "expr": "(standoff + body_height - lead_exit) * tan(draft)",
+      "unit": "mm",
+      "comment": "how far the top face's edge lies in from the parting line's",
+      "model": false
+    },
+    {
+      "name": "corner_round",
+      "expr": "max(min(0.2 mm, 0.06 * min(body_length, body_width)), draft_inset + 0.04 mm)",
+      "unit": "mm",
+      "comment": "round of the body's upright corners at the parting line",
+      "model": false
+    },
+    {
+      "name": "edge_round",
+      "expr": "min(0.12 mm, 0.1 * body_height, (body_height - lead_thickness) / 4, 0.6 * (corner_round - draft_inset))",
+      "unit": "mm",
+      "comment": "round of the body's top edges",
+      "model": false
+    },
+    {
+      "name": "half_body",
+      "expr": "body_width / 2",
+      "unit": "mm",
+      "comment": "half the body width",
+      "model": false
+    },
+    {
+      "name": "lead_root",
+      "expr": "min(0.25 mm, half_body / 3)",
+      "unit": "mm",
+      "comment": "how far a flat lead reaches into the body",
+      "model": false
+    },
+    {
+      "name": "lead_inner",
+      "expr": "min(half_body - lead_root, span / 2 - foot_length)",
+      "unit": "mm",
+      "comment": "inner y distance of a flat lead inside the body",
+      "model": false
+    },
+    {
+      "name": "lead_run",
+      "expr": "span / 2 - lead_inner",
+      "unit": "mm",
+      "comment": "overall length of one flat lead along y",
+      "model": false
+    },
+    {
+      "name": "marking_top_u",
+      "expr": "0.8 * (body_length - 2 * draft_inset)",
+      "unit": "mm",
+      "comment": "marking-top size along its u axis",
+      "model": false
+    },
+    {
+      "name": "marking_top_v",
+      "expr": "0.35 * body_width",
+      "unit": "mm",
+      "comment": "marking-top size across it",
+      "model": false
+    },
+    {
+      "name": "d2",
+      "expr": "corner_round",
+      "unit": "mm",
+      "model": true
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "body parting line",
+      "suppressed": false,
+      "param_names": [
+        "d1"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "lead_exit"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "corner1",
+            "pos": [-0.8, -0.6],
+            "fixed": true,
+            "exprs": {
+              "x": "-(body_length) / 2",
+              "y": "-(body_width) / 2"
+            }
+          },
+          {
+            "id": "corner2",
+            "pos": [0.8, 0.6],
+            "fixed": true,
+            "exprs": {
+              "x": "(body_length) / 2",
+              "y": "(body_width) / 2"
+            }
+          },
+          {
+            "id": "p5",
+            "pos": [-0.7213512704568423, -0.6],
+            "fixed": false
+          },
+          {
+            "id": "p6",
+            "pos": [-0.8, -0.5213512704568424],
+            "fixed": false
+          },
+          {
+            "id": "a1.center",
+            "pos": [-0.7213512704568423, -0.5213512704568424],
+            "fixed": false
+          },
+          {
+            "id": "p7",
+            "pos": [0.7213512704568423, -0.6],
+            "fixed": false
+          },
+          {
+            "id": "p8",
+            "pos": [0.8, -0.5213512704568425],
+            "fixed": false
+          },
+          {
+            "id": "a2.center",
+            "pos": [0.7213512704568423, -0.5213512704568424],
+            "fixed": false
+          },
+          {
+            "id": "p9",
+            "pos": [0.8, 0.5213512704568424],
+            "fixed": false
+          },
+          {
+            "id": "p10",
+            "pos": [0.7213512704568423, 0.6],
+            "fixed": false
+          },
+          {
+            "id": "a3.center",
+            "pos": [0.7213512704568423, 0.5213512704568424],
+            "fixed": false
+          },
+          {
+            "id": "p11",
+            "pos": [-0.7213512704568423, 0.6],
+            "fixed": false
+          },
+          {
+            "id": "p12",
+            "pos": [-0.8, 0.5213512704568425],
+            "fixed": false
+          },
+          {
+            "id": "a4.center",
+            "pos": [-0.7213512704568423, 0.5213512704568424],
+            "fixed": false
+          },
+          {
+            "id": "p13",
+            "pos": [0.0, 0.0],
+            "fixed": false
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 3,
+            "b": 6,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 7,
+            "b": 9,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 10,
+            "b": 12,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 13,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "a1",
+            "type": "arc",
+            "c": 5,
+            "a": 4,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "a2",
+            "type": "arc",
+            "c": 8,
+            "a": 6,
+            "b": 7,
+            "construction": false
+          },
+          {
+            "id": "a3",
+            "type": "arc",
+            "c": 11,
+            "a": 9,
+            "b": 10,
+            "construction": false
+          },
+          {
+            "id": "a4",
+            "type": "arc",
+            "c": 14,
+            "a": 12,
+            "b": 13,
+            "construction": false
+          },
+          {
+            "id": "l5",
+            "type": "line",
+            "a": 5,
+            "b": 11,
+            "construction": true
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "horizontal",
+            "l": 0
+          },
+          {
+            "id": "k2",
+            "type": "horizontal",
+            "l": 2
+          },
+          {
+            "id": "k3",
+            "type": "vertical",
+            "l": 1
+          },
+          {
+            "id": "k4",
+            "type": "vertical",
+            "l": 3
+          },
+          {
+            "id": "k5",
+            "type": "point_on_curve",
+            "p": 1,
+            "c": 0
+          },
+          {
+            "id": "k6",
+            "type": "point_on_curve",
+            "p": 1,
+            "c": 3
+          },
+          {
+            "id": "k7",
+            "type": "tangent",
+            "a": 0,
+            "b": 4
+          },
+          {
+            "id": "k8",
+            "type": "tangent",
+            "a": 3,
+            "b": 4
+          },
+          {
+            "id": "k9",
+            "type": "radius",
+            "c": 4,
+            "value": 0.07864872954315766,
+            "param": "d2"
+          },
+          {
+            "id": "k10",
+            "type": "tangent",
+            "a": 0,
+            "b": 5
+          },
+          {
+            "id": "k11",
+            "type": "tangent",
+            "a": 1,
+            "b": 5
+          },
+          {
+            "id": "k12",
+            "type": "equal",
+            "a": 4,
+            "b": 5
+          },
+          {
+            "id": "k13",
+            "type": "point_on_curve",
+            "p": 2,
+            "c": 1
+          },
+          {
+            "id": "k14",
+            "type": "point_on_curve",
+            "p": 2,
+            "c": 2
+          },
+          {
+            "id": "k15",
+            "type": "tangent",
+            "a": 1,
+            "b": 6
+          },
+          {
+            "id": "k16",
+            "type": "tangent",
+            "a": 2,
+            "b": 6
+          },
+          {
+            "id": "k17",
+            "type": "equal",
+            "a": 4,
+            "b": 6
+          },
+          {
+            "id": "k18",
+            "type": "tangent",
+            "a": 2,
+            "b": 7
+          },
+          {
+            "id": "k19",
+            "type": "tangent",
+            "a": 3,
+            "b": 7
+          },
+          {
+            "id": "k20",
+            "type": "equal",
+            "a": 4,
+            "b": 7
+          },
+          {
+            "id": "k21",
+            "type": "midpoint",
+            "p": 15,
+            "l": 8
+          }
+        ],
+        "counters": {
+          "a": 4,
+          "corner": 2,
+          "k": 21,
+          "l": 5,
+          "p": 13
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "body upper mould",
+      "suppressed": false,
+      "body_names": [
+        "body"
+      ],
+      "requested_body_names": [
+        "body"
+      ],
+      "param_names": [
+        "d3",
+        "d4"
+      ],
+      "type": "extrude",
+      "sketch": 1,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "(standoff + body_height) - (lead_exit)",
+        "convention": "total_distance",
+        "direction": "positive",
+        "taper": "-(draft)"
+      },
+      "operation": "new_body"
+    },
+    {
+      "id": 3,
+      "name": "body lower mould",
+      "suppressed": false,
+      "param_names": [
+        "d5",
+        "d6"
+      ],
+      "type": "extrude",
+      "sketch": 1,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "(lead_exit) - (standoff)",
+        "convention": "total_distance",
+        "direction": "negative",
+        "taper": "-(draft)"
+      },
+      "operation": "join",
+      "targets": [
+        "body"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "body top round",
+      "suppressed": false,
+      "param_names": [
+        "d7"
+      ],
+      "edge_refs": [
+        {
+          "dir": [1.0, 0.0, 0.0],
+          "min": [-0.8, -0.6000000000000001, 0.0],
+          "max": [0.8, 0.6, 0.5500000000000002]
+        }
+      ],
+      "edge_names": [
+        "F2:side:l1|F2:top"
+      ],
+      "type": "fillet",
+      "edges": [
+        [0.0, -0.5613512704568423, 0.55]
+      ],
+      "radius": "edge_round",
+      "body": "body",
+      "fit": "reduce",
+      "turn": "auto",
+      "overflow": "keep_edges"
+    },
+    {
+      "id": 5,
+      "name": "row_s lead",
+      "suppressed": false,
+      "body_names": [
+        "row_s lead"
+      ],
+      "requested_body_names": [
+        "row_s lead"
+      ],
+      "param_names": [
+        "d8",
+        "d9",
+        "d10"
+      ],
+      "type": "box",
+      "corner": [
+        "- (row_s_leads - 1) / 2 * row_s_step * pitch - lead_width / 2",
+        "- span / 2",
+        "0 mm"
+      ],
+      "length": "lead_width",
+      "width": "lead_run",
+      "height": "lead_thickness",
+      "operation": "new_body"
+    },
+    {
+      "id": 6,
+      "name": "row_s root",
+      "suppressed": false,
+      "param_names": [
+        "d11",
+        "d12",
+        "d13"
+      ],
+      "participants": [
+        "body"
+      ],
+      "type": "box",
+      "corner": [
+        "- (row_s_leads - 1) / 2 * row_s_step * pitch - lead_width / 2",
+        "- span / 2",
+        "0 mm"
+      ],
+      "length": "lead_width",
+      "width": "lead_run",
+      "height": "lead_thickness",
+      "operation": "cut"
+    },
+    {
+      "id": 7,
+      "name": "row_n lead",
+      "suppressed": false,
+      "body_names": [
+        "row_n lead"
+      ],
+      "requested_body_names": [
+        "row_n lead"
+      ],
+      "param_names": [
+        "d14",
+        "d15",
+        "d16"
+      ],
+      "type": "box",
+      "corner": [
+        "- (row_n_leads - 1) / 2 * row_n_step * pitch - lead_width / 2",
+        "lead_inner",
+        "0 mm"
+      ],
+      "length": "lead_width",
+      "width": "lead_run",
+      "height": "lead_thickness",
+      "operation": "new_body"
+    },
+    {
+      "id": 8,
+      "name": "row_n root",
+      "suppressed": false,
+      "param_names": [
+        "d17",
+        "d18",
+        "d19"
+      ],
+      "participants": [
+        "body"
+      ],
+      "type": "box",
+      "corner": [
+        "- (row_n_leads - 1) / 2 * row_n_step * pitch - lead_width / 2",
+        "lead_inner",
+        "0 mm"
+      ],
+      "length": "lead_width",
+      "width": "lead_run",
+      "height": "lead_thickness",
+      "operation": "cut"
+    },
+    {
+      "id": 9,
+      "name": "row_s roots",
+      "suppressed": false,
+      "param_names": [
+        "d20",
+        "d21"
+      ],
+      "type": "pattern",
+      "features": [6],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [1.0, 0.0, 0.0],
+        "count1": "row_s_leads",
+        "spacing1": "row_s_step * pitch"
+      },
+      "blend_copies_together": true
+    },
+    {
+      "id": 10,
+      "name": "row_s pattern",
+      "suppressed": false,
+      "body_names": [
+        "row_s lead (2)",
+        "row_s lead (3)",
+        "row_s lead (4)",
+        "row_s lead (5)",
+        "row_s lead (6)",
+        "row_s lead (7)",
+        "row_s lead (8)",
+        "row_s lead (9)",
+        "row_s lead (10)",
+        "row_s lead (11)",
+        "row_s lead (12)",
+        "row_s lead (13)",
+        "row_s lead (14)",
+        "row_s lead (15)",
+        "row_s lead (16)"
+      ],
+      "param_names": [
+        "d22",
+        "d23"
+      ],
+      "type": "pattern",
+      "features": [],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [1.0, 0.0, 0.0],
+        "count1": "row_s_leads",
+        "spacing1": "row_s_step * pitch"
+      },
+      "bodies": [
+        "row_s lead"
+      ],
+      "blend_copies_together": true
+    },
+    {
+      "id": 11,
+      "name": "row_n roots",
+      "suppressed": false,
+      "param_names": [
+        "d24",
+        "d25"
+      ],
+      "type": "pattern",
+      "features": [8],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [1.0, 0.0, 0.0],
+        "count1": "row_n_leads",
+        "spacing1": "row_n_step * pitch"
+      },
+      "blend_copies_together": true
+    },
+    {
+      "id": 12,
+      "name": "row_n pattern",
+      "suppressed": false,
+      "body_names": [
+        "row_n lead (2)",
+        "row_n lead (3)",
+        "row_n lead (4)",
+        "row_n lead (5)",
+        "row_n lead (6)",
+        "row_n lead (7)",
+        "row_n lead (8)",
+        "row_n lead (9)",
+        "row_n lead (10)",
+        "row_n lead (11)",
+        "row_n lead (12)",
+        "row_n lead (13)",
+        "row_n lead (14)",
+        "row_n lead (15)",
+        "row_n lead (16)"
+      ],
+      "param_names": [
+        "d26",
+        "d27"
+      ],
+      "type": "pattern",
+      "features": [],
+      "pattern": {
+        "type": "rectangular",
+        "dir1": [1.0, 0.0, 0.0],
+        "count1": "row_n_leads",
+        "spacing1": "row_n_step * pitch"
+      },
+      "bodies": [
+        "row_n lead"
+      ],
+      "blend_copies_together": true
+    },
+    {
+      "id": 13,
+      "name": "marking-top",
+      "suppressed": false,
+      "param_names": [
+        "d28"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "0 mm",
+            "standoff + body_height"
+          ],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [0.0, 1.0, 0.0]
+        },
+        "distance": "0 mm"
+      }
+    }
+  ],
+  "next_id": 14,
+  "next_component_color_index": 0,
+  "appearances": {
+    "bodies": {
+      "body": {
+        "name": "epoxy-mould",
+        "color": [41, 41, 43],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.45,
+          "dielectric_ior": 1.55
+        }
+      },
+      "row_n lead": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (10)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (11)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (12)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (13)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (14)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (15)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (16)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (2)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (3)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (4)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (5)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (6)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (7)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (8)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_n lead (9)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (10)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (11)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (12)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (13)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (14)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (15)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (16)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (2)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (3)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (4)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (5)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (6)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (7)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (8)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      },
+      "row_s lead (9)": {
+        "name": "tin-matte",
+        "color": [229, 229, 231],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 1.0,
+          "roughness": 0.32,
+          "dielectric_ior": 1.5
+        }
+      }
+    }
+  }
+}

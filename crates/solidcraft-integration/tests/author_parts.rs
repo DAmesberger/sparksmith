@@ -3201,6 +3201,232 @@ fn author_tabbed_flange() -> Vec<u8> {
     author_tabbed(TabbedSide::Flange)
 }
 
+/// A part file of the `tabbed` generator's bundle: a moulded body with two
+/// rows of flat, straight projecting leads on the seating plane (no
+/// gull-wing bends), as used by SOT-666, SOT-563, SC-89 and similar
+/// flat-lead packages. Saved at the SOT-666 starter values; the generator
+/// gives every input value.
+fn author_tabbed_flat_rows() -> Vec<u8> {
+    let mut params: Vec<(String, String, &'static str, String)> = [
+        ("pitch", "0.5 mm", "mm", "the lead grid's pitch along x"),
+        ("body_length", "1.6 mm", "mm", "moulded body length (x)"),
+        ("body_width", "1.2 mm", "mm", "moulded body width (y)"),
+        (
+            "body_height",
+            "0.55 mm",
+            "mm",
+            "moulded body height above the standoff",
+        ),
+        (
+            "standoff",
+            "0 mm",
+            "mm",
+            "body bottom above the seating plane",
+        ),
+        ("span", "1.6 mm", "mm", "lead tip to lead tip across y"),
+        ("lead_width", "0.25 mm", "mm", "lead width along x"),
+        ("lead_thickness", "0.13 mm", "mm", "lead thickness"),
+        (
+            "foot_length",
+            "0.2 mm",
+            "mm",
+            "a flat lead's projecting solderable length on the seating plane",
+        ),
+        ("row_s_leads", "3", "", "leads on the −y side"),
+        ("row_s_step", "1", "", "grid positions between −y leads"),
+        ("row_n_leads", "3", "", "leads on the +y side"),
+        ("row_n_step", "1", "", "grid positions between +y leads"),
+        (
+            "lead_exit",
+            "standoff + body_height / 2",
+            "mm",
+            "height of the mould parting line",
+        ),
+        (
+            "draft",
+            "8 deg",
+            "deg",
+            "mould draft of the walls above and below the parting line",
+        ),
+        (
+            "draft_inset",
+            "(standoff + body_height - lead_exit) * tan(draft)",
+            "mm",
+            "how far the top face's edge lies in from the parting line's",
+        ),
+        (
+            "corner_round",
+            "max(min(0.2 mm, 0.06 * min(body_length, body_width)), draft_inset + 0.04 mm)",
+            "mm",
+            "round of the body's upright corners at the parting line",
+        ),
+        (
+            "edge_round",
+            "min(0.12 mm, 0.1 * body_height, (body_height - lead_thickness) / 4, 0.6 * (corner_round - draft_inset))",
+            "mm",
+            "round of the body's top edges",
+        ),
+        ("half_body", "body_width / 2", "mm", "half the body width"),
+        (
+            "lead_root",
+            "min(0.25 mm, half_body / 3)",
+            "mm",
+            "how far a flat lead reaches into the body",
+        ),
+        (
+            "lead_inner",
+            "min(half_body - lead_root, span / 2 - foot_length)",
+            "mm",
+            "inner y distance of a flat lead inside the body",
+        ),
+        (
+            "lead_run",
+            "span / 2 - lead_inner",
+            "mm",
+            "overall length of one flat lead along y",
+        ),
+        (
+            "marking_top_u",
+            "0.8 * (body_length - 2 * draft_inset)",
+            "mm",
+            "marking-top size along its u axis",
+        ),
+        (
+            "marking_top_v",
+            "0.35 * body_width",
+            "mm",
+            "marking-top size across it",
+        ),
+    ]
+    .into_iter()
+    .map(|(n, e, u, c)| (n.into(), e.into(), u, c.into()))
+    .collect();
+    sparksmith_solidcraft::ensure_engine_commands();
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "file.new",
+        json!({"name": "Flat straight-lead small-outline package"}),
+    );
+    let rows: Vec<serde_json::Value> = params
+        .drain(..)
+        .map(|(name, expression, unit, comment)| {
+            json!({"name": name, "expression": expression, "unit": unit, "comment": comment})
+        })
+        .collect();
+    run(
+        &mut s,
+        "parameters.import",
+        json!({"text": serde_json::to_string(&rows).unwrap()}),
+    );
+    let inset = 0.55 / 2.0 * 8f64.to_radians().tan();
+    moulded_body(
+        &mut s,
+        "body",
+        ["body_length", "body_width"],
+        ["standoff", "lead_exit", "standoff + body_height"],
+        "corner_round",
+        "draft",
+        "edge_round",
+        [0.0, -(1.2 / 2.0 - inset), 0.55],
+    );
+    let lead_rows: &[(&str, bool)] = &[("row_s", false), ("row_n", true)];
+    for &(row, plus) in lead_rows {
+        let x = format!("- ({row}_leads - 1) / 2 * {row}_step * pitch - lead_width / 2");
+        let y = if plus {
+            "lead_inner".to_owned()
+        } else {
+            "- span / 2".to_owned()
+        };
+        let corner = json!([x, y, "0 mm"]);
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "corner": corner,
+                "length": "lead_width",
+                "width": "lead_run",
+                "height": "lead_thickness",
+                "name": format!("{row} lead"),
+                "body_name": format!("{row} lead")
+            }),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "corner": corner,
+                "length": "lead_width",
+                "width": "lead_run",
+                "height": "lead_thickness",
+                "operation": "cut",
+                "targets": ["body"],
+                "name": format!("{row} root")
+            }),
+        );
+    }
+    for &(row, _) in lead_rows {
+        let pattern = |what: serde_json::Value, name: String| {
+            let mut p = json!({
+                "dir1": [1, 0, 0],
+                "count1": format!("{row}_leads"),
+                "spacing1": format!("{row}_step * pitch"),
+                "name": name
+            });
+            if let (Some(map), Some(extra)) = (p.as_object_mut(), what.as_object()) {
+                map.extend(extra.clone());
+            }
+            p
+        };
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            pattern(
+                json!({"features": [format!("{row} root")]}),
+                format!("{row} roots"),
+            ),
+        );
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            pattern(
+                json!({"bodies": [format!("{row} lead")]}),
+                format!("{row} pattern"),
+            ),
+        );
+    }
+    // Assign tin look to all 16 possible leads on each side, then restore.
+    let mut changes = serde_json::Map::new();
+    for &(row, _) in lead_rows {
+        changes.insert(format!("{row}_leads"), json!("16"));
+        changes.insert(format!("{row}_step"), json!("1"));
+    }
+    changes.insert("body_length".into(), json!("16 mm"));
+    run(&mut s, "parameters.change", json!({"changes": changes}));
+    s.refresh();
+    let leads: Vec<String> = s
+        .model
+        .state()
+        .bodies
+        .iter()
+        .map(|b| b.name.clone())
+        .filter(|n| n != "body")
+        .collect();
+    assert_eq!(leads.len(), 32, "{leads:?}");
+    let leads: Vec<&str> = leads.iter().map(String::as_str).collect();
+    assign_look(&mut s, &["body"], MaterialId::EpoxyMould);
+    assign_look(&mut s, &leads, MaterialId::TinMatte);
+    let mut changes = serde_json::Map::new();
+    for &(row, _) in lead_rows {
+        changes.insert(format!("{row}_leads"), json!("3"));
+        changes.insert(format!("{row}_step"), json!("1"));
+    }
+    changes.insert("body_length".into(), json!("1.6 mm"));
+    run(&mut s, "parameters.change", json!({"changes": changes}));
+    s.refresh();
+    finish_part(s, "standoff + body_height")
+}
+
 /// One row of gull-wing leads in a part file: its body name stem, the
 /// origin plane its side profile is drawn on, how profile (s, z) maps to
 /// sketch (u, v) (signs; a mirroring map turns arcs round), the axis it
@@ -6244,6 +6470,11 @@ fn author_parts() {
             "generators/tabbed/parts",
             "tabbed-plcc-led",
             author_plcc_led,
+        ),
+        (
+            "generators/tabbed/parts",
+            "tabbed-flat-rows",
+            author_tabbed_flat_rows,
         ),
         // The module generator's bundle (`generators/module/parts/`): LGA
         // pads or castellated, the ground array along the axes or turned

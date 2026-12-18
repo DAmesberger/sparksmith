@@ -1161,3 +1161,123 @@ fn a_preset_that_misses_one_criterion_is_a_near_fit() -> Fallible {
     assert_eq!(fitting["near"], serde_json::json!([]), "{fitting}");
     Ok(())
 }
+
+/// Negative binding case: SOT-666 (0.50 mm pitch, flat straight leads) and
+/// SOT-23-6 / SOT23-6L (0.95 mm pitch, gull-wing leads, e.g. USBLC6-2SC6)
+/// are distinct packages and never cross-match in either direction.
+#[test]
+fn sot666_and_sot23_6l_do_not_cross_match() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    // SOT-666 (and alias SOT666) at 0.50 mm pitch uniquely chooses tabbed-sot-666.
+    for code in ["SOT-666", "SOT666"] {
+        let matched = session.execute(Request::MatchGenerators(MatchParams {
+            package: Some(code.into()),
+            terminals: Some(6),
+            pitch: Some(serde_json::from_value(serde_json::json!("0.50mm"))?),
+            ..MatchParams::default()
+        }))?;
+        let fitting: Vec<&str> = matched["presets"]
+            .as_array()
+            .ok_or("presets")?
+            .iter()
+            .filter(|r| r["fits"] == true)
+            .filter_map(|r| r["preset"].as_str())
+            .collect();
+        assert_eq!(fitting, vec!["tabbed-sot-666"], "{code}: {matched}");
+        assert_eq!(
+            matched["chosen"].as_str(),
+            Some("tabbed/tabbed-sot-666"),
+            "{code}: {matched}"
+        );
+    }
+    // USBLC6-2SC6 in SOT23-6L (0.95 mm pitch, 6 terminals) never binds to SOT-666.
+    let sc6 = session.execute(Request::MatchGenerators(MatchParams {
+        package: Some("SOT23-6L".into()),
+        terminals: Some(6),
+        pitch: Some(serde_json::from_value(serde_json::json!("0.95mm"))?),
+        ..MatchParams::default()
+    }))?;
+    let sc6_fits: Vec<&str> = sc6["presets"]
+        .as_array()
+        .ok_or("presets")?
+        .iter()
+        .filter(|r| r["fits"] == true)
+        .filter_map(|r| r["preset"].as_str())
+        .collect();
+    assert!(
+        !sc6_fits.contains(&"tabbed-sot-666"),
+        "SOT23-6L must never match tabbed-sot-666: {sc6}"
+    );
+    assert!(
+        sc6_fits.contains(&"tabbed-sot-23-6"),
+        "SOT23-6L (6 leads, 0.95 mm) should match SOT-23-6: {sc6}"
+    );
+    // Conversely, asking for SOT-666 at 0.95 mm never binds to SOT-23-6.
+    let bad_sot666 = session.execute(Request::MatchGenerators(MatchParams {
+        package: Some("SOT-666".into()),
+        terminals: Some(6),
+        pitch: Some(serde_json::from_value(serde_json::json!("0.95mm"))?),
+        ..MatchParams::default()
+    }))?;
+    let bad_fits: Vec<&str> = bad_sot666["presets"]
+        .as_array()
+        .ok_or("presets")?
+        .iter()
+        .filter(|r| r["fits"] == true)
+        .filter_map(|r| r["preset"].as_str())
+        .collect();
+    assert!(
+        bad_fits.is_empty(),
+        "SOT-666 at 0.95 mm must not fall back to SOT-23-6: {bad_sot666}"
+    );
+    Ok(())
+}
+
+/// Mechanical mounting pads (with `terminal == None`) must NOT be counted as
+/// electrical package terminals when matching `ask.terminals`: a 2-pin JST-SH
+/// connector with 2 mechanical pads (4 physical pads, 2 electrical terminals)
+/// must NOT match `terminals = 4` at 1.00 mm pitch, and DOES match
+/// `terminals = 2`.
+#[test]
+fn mechanical_mounting_pads_do_not_inflate_electrical_terminal_count() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let four = session.execute(Request::MatchGenerators(MatchParams {
+        terminals: Some(4),
+        pitch: Some(serde_json::from_value(serde_json::json!("1.00mm"))?),
+        ..MatchParams::default()
+    }))?;
+    let four_rows = four["presets"].as_array().ok_or("presets")?;
+    for preset in ["wtb-sh-side-2", "wtb-sh-top-2"] {
+        let row = four_rows
+            .iter()
+            .find(|r| r["preset"] == preset)
+            .ok_or_else(|| format!("missing {preset} row"))?;
+        assert_eq!(
+            row["fits"], false,
+            "{preset} has 2 electrical terminals + 2 mechanical pads and must not fit terminals=4: {row}"
+        );
+        assert!(
+            row["misses"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|x| x == "terminals")),
+            "{preset} must report missing terminals: {row}"
+        );
+    }
+    let two = session.execute(Request::MatchGenerators(MatchParams {
+        terminals: Some(2),
+        pitch: Some(serde_json::from_value(serde_json::json!("1.00mm"))?),
+        ..MatchParams::default()
+    }))?;
+    let two_rows = two["presets"].as_array().ok_or("presets")?;
+    for preset in ["wtb-sh-side-2", "wtb-sh-top-2"] {
+        let row = two_rows
+            .iter()
+            .find(|r| r["preset"] == preset)
+            .ok_or_else(|| format!("missing {preset} row"))?;
+        assert_eq!(
+            row["fits"], true,
+            "{preset} has 2 electrical terminals at 1.00 mm pitch and should fit terminals=2: {row}"
+        );
+    }
+    Ok(())
+}

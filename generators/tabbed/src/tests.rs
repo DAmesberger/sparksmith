@@ -41,8 +41,8 @@ fn golden_hashes_match_natively() -> Result<(), String> {
 #[test]
 fn presets_are_the_starter_rows_and_all_generate() -> Result<(), Vec<Problem>> {
     let description = description();
-    // The ten starter rows, the WS2812B and the AP2112K-3.3.
-    assert_eq!(description.presets().len(), 12);
+    // The ten starter rows, WS2812B, AP2112K-3.3, and SOT-666.
+    assert_eq!(description.presets().len(), 13);
     for p in description.presets() {
         for scope in [Scope::Component, Scope::Package] {
             let g = sdk::generate::<Tabbed>(&request(scope, &preset(&p.key)))?;
@@ -301,6 +301,9 @@ fn every_preset_names_its_part_file_with_every_value() -> Result<(), String> {
         if p.params.get("construction") == Some(&ParamValue::Text("led_plcc".into())) {
             assert_eq!(asset, parts::TABBED_PLCC_LED, "{}", p.key);
             want.extend(["row_n_leads", "row_n_step"]);
+        } else if p.params.get("construction") == Some(&ParamValue::Text("flat".into())) {
+            assert_eq!(asset, parts::TABBED_FLAT_ROWS, "{}", p.key);
+            want.extend(["row_n_leads", "row_n_step"]);
         } else if tab == Some(&ParamValue::Text("none".into())) {
             assert_eq!(asset, parts::TABBED_ROWS, "{}", p.key);
             want.extend(["row_n_leads", "row_n_step"]);
@@ -331,6 +334,7 @@ fn the_part_file_hashes_are_the_bundles_files() -> Result<(), String> {
         ("tabbed-tab-lead", parts::TABBED_TAB_LEAD),
         ("tabbed-flange", parts::TABBED_FLANGE),
         ("tabbed-plcc-led", parts::TABBED_PLCC_LED),
+        ("tabbed-flat-rows", parts::TABBED_FLAT_ROWS),
     ] {
         let path = format!("{}/parts/{stem}.solidcraft", env!("CARGO_MANIFEST_DIR"));
         let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -495,4 +499,139 @@ fn the_form_opens_to_a_few_primary_parameters() {
             primary.len()
         );
     }
+}
+
+/// Verified SOT-666 preset (ST DS4260 Rev 7, Fig. 20–21): six 0.30 × 0.99 mm
+/// lands at 0.50 mm pitch and 1.61 mm centre-to-centre row span, flat straight
+/// projecting leads with contacts on their pads, 1.60 × 1.60 × 0.55 mm
+/// envelope, and courtyard enclosing the 1.70 × 1.70 mm maximum outline.
+#[test]
+fn sot666_preset_has_flat_leads_fig21_lands_and_max_body_courtyard() -> Result<(), Vec<Problem>> {
+    let g = sdk::generate::<Tabbed>(&request(Scope::Component, &preset("tabbed-sot-666")))?;
+    let lands: Vec<(&str, Point2, PadShape)> = g
+        .footprint
+        .pads
+        .iter()
+        .map(|p| (p.terminal.as_str(), p.at, p.shape.clone()))
+        .collect();
+    let pad_shape = PadShape::Rect {
+        size: [300_000, 990_000],
+    };
+    assert_eq!(
+        lands,
+        vec![
+            ("1", [-500_000, -805_000], pad_shape.clone()),
+            ("2", [0, -805_000], pad_shape.clone()),
+            ("3", [500_000, -805_000], pad_shape.clone()),
+            ("4", [500_000, 805_000], pad_shape.clone()),
+            ("5", [0, 805_000], pad_shape.clone()),
+            ("6", [-500_000, 805_000], pad_shape),
+        ]
+    );
+    assert_eq!(
+        g.package.geometry.envelope_nm,
+        [1_600_000, 1_600_000, 550_000]
+    );
+    // Lead contacts sit at ±(1.60 - 0.20) / 2 = ±0.70 mm on z = 0, each inside
+    // its pad copper box (y ∈ [±0.310, ±1.300] mm).
+    let contacts: Vec<(&str, [i64; 3])> = g
+        .package
+        .geometry
+        .leads
+        .iter()
+        .map(|l| (l.key.as_str(), l.contact))
+        .collect();
+    assert_eq!(
+        contacts,
+        vec![
+            ("1", [-500_000, -700_000, 0]),
+            ("2", [0, -700_000, 0]),
+            ("3", [500_000, -700_000, 0]),
+            ("4", [500_000, 700_000, 0]),
+            ("5", [0, 700_000, 0]),
+            ("6", [-500_000, 700_000, 0]),
+        ]
+    );
+    for (lead, pad) in g.package.geometry.leads.iter().zip(&g.footprint.pads) {
+        let b = land::pad_box(pad);
+        assert!(
+            lead.contact[0] >= b.min[0]
+                && lead.contact[0] <= b.max[0]
+                && lead.contact[1] >= b.min[1]
+                && lead.contact[1] <= b.max[1],
+            "lead {} contact {:?} outside pad box {:?}",
+            lead.key,
+            lead.contact,
+            b
+        );
+    }
+    // Courtyard encloses maximum body length and lead span (1.70 × 1.70 mm -> ±0.85 mm).
+    let xs = g.footprint.courtyard.iter().map(|p| p[0]);
+    let ys = g.footprint.courtyard.iter().map(|p| p[1]);
+    let min_x = xs.clone().min().unwrap_or(0);
+    let max_x = xs.max().unwrap_or(0);
+    let min_y = ys.clone().min().unwrap_or(0);
+    let max_y = ys.max().unwrap_or(0);
+    assert!(
+        min_x <= -850_000 && max_x >= 850_000 && min_y <= -850_000 && max_y >= 850_000,
+        "courtyard [{min_x}..{max_x}, {min_y}..{max_y}] does not enclose max 1.70 × 1.70 mm"
+    );
+    let Some(v1::Model::PartFile { asset, .. }) = &g.model else {
+        return Err(Vec::new());
+    };
+    assert_eq!(asset, parts::TABBED_FLAT_ROWS);
+    Ok(())
+}
+
+/// Parametric flat straight-lead geometry works generically for non-preset
+/// outlines (e.g. SOT-563 / SC-89 / custom 8-lead flat package) without
+/// enforcing gull-wing bend clearance, while still rejecting impossible
+/// flat-lead parameters.
+#[test]
+fn flat_straight_leads_work_generically_and_reject_invalid_geometry() -> Result<(), Vec<Problem>> {
+    let custom = [
+        ("construction".into(), ParamValue::Text("flat".into())),
+        ("tab".into(), ParamValue::Text("none".into())),
+        kv("leads_s", 4),
+        kv("leads_n", 4),
+        kv("step_s", 1),
+        kv("step_n", 1),
+        kv("pitch", 450_000),
+        kv("body_length", 2_000_000),
+        kv("body_width", 1_200_000),
+        kv("body_height", 550_000),
+        kv("standoff", 0),
+        kv("span", 1_600_000),
+        kv("lead_width", 200_000),
+        kv("lead_thickness", 130_000),
+        kv("foot_length", 200_000),
+    ];
+    let g = sdk::generate::<Tabbed>(&request(Scope::Package, &custom))?;
+    assert_eq!(g.footprint.pads.len(), 8);
+
+    // A tab with flat straight leads is refused.
+    let mut with_tab = custom.to_vec();
+    with_tab.push(("tab".into(), ParamValue::Text("lead".into())));
+    with_tab.push(kv("leads_n", 0));
+    let refused = sdk::generate::<Tabbed>(&request(Scope::Package, &with_tab))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        refused.iter().any(|p| p.field.as_deref() == Some("tab")),
+        "{refused:?}"
+    );
+
+    // Standoff >= lead_thickness floats the flat lead below the body and is refused.
+    let mut floating = custom.to_vec();
+    floating.push(kv("standoff", 150_000));
+    let refused = sdk::generate::<Tabbed>(&request(Scope::Package, &floating))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        refused
+            .iter()
+            .any(|p| p.field.as_deref() == Some("lead_thickness")),
+        "{refused:?}"
+    );
+    Ok(())
 }

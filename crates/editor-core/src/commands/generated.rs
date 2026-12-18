@@ -777,8 +777,12 @@ pub(crate) fn generate(
             format!(" Generator notes: {}", notes.join(" "))
         }
     ));
-    let part_description =
-        effective_part_description(preset, &wire.params, &made.generation, &description);
+    let part_description = bounded(effective_part_description(
+        &description,
+        preset,
+        &wire.params,
+        &made.generation,
+    ));
     // The same part imported from a library before it was made here: when
     // this generation, laid onto a project component's revisions under the
     // same name, is exactly those revisions, it is that part, and is
@@ -1279,57 +1283,116 @@ pub(super) fn bounded(text: String) -> String {
     text[..end].to_string()
 }
 
-/// Description for a generated part: keeps the preset's description when no
-/// geometric preset parameter was overridden, and otherwise derives the
-/// description from the generator's effective evaluated output so stale
-/// preset dimensions never leak after overrides.
+fn fmt_mm(nm: i64) -> String {
+    const MM: i64 = 1_000_000;
+    let sign = if nm < 0 { "-" } else { "" };
+    let abs = nm.unsigned_abs();
+    let whole = abs / (MM as u64);
+    let mut frac = format!("{:06}", abs % (MM as u64));
+    while frac.len() > 1 && frac.ends_with('0') {
+        frac.pop();
+    }
+    format!("{sign}{whole}.{frac}")
+}
+
+/// Whether `wire_params` overrides any dimensional or structural parameter of
+/// `preset` (ignoring host board mask expansion and cosmetic marking params).
+fn preset_geometry_overridden(
+    description: &v1::Description,
+    preset: &v1::Preset,
+    wire_params: &v1::Params,
+) -> bool {
+    let from_schema = description.params().iter().any(|param| {
+        if param.key == v1::BOARD_MASK_EXPANSION || param.key.starts_with("marking") {
+            return false;
+        }
+        let geometric = matches!(
+            param.ty,
+            v1::ParamType::Length { .. }
+                | v1::ParamType::Count { .. }
+                | v1::ParamType::Enum { .. }
+        );
+        if !geometric {
+            return false;
+        }
+        let baseline = preset.params.get(&param.key).unwrap_or(&param.default);
+        wire_params
+            .get(&param.key)
+            .is_some_and(|actual| actual != baseline)
+    });
+    let from_preset = preset.params.iter().any(|(param_key, preset_value)| {
+        param_key != v1::BOARD_MASK_EXPANSION
+            && !param_key.starts_with("marking")
+            && wire_params
+                .get(param_key)
+                .is_some_and(|effective| effective != preset_value)
+    });
+    from_schema || from_preset
+}
+
+/// Effective metadata description for a generated part/package/footprint.
+/// Keeps the preset's authored description when its geometry is unmodified;
+/// when dimensional or structural parameters override the preset, synthesises
+/// the description from the actual evaluated generation so saved copper and
+/// envelope dimensions are never contradicted by stale preset text.
 fn effective_part_description(
+    description: &v1::Description,
     preset: Option<&v1::Preset>,
     wire_params: &v1::Params,
     generation: &v1::Generation,
-    description: &v1::Description,
 ) -> String {
-    let preset_overridden = preset.is_some_and(|p| {
-        p.params.iter().any(|(param_key, preset_value)| {
-            !matches!(
-                param_key.as_str(),
-                "marking" | "marking_height" | "marking_codes"
-            ) && wire_params
-                .get(param_key)
-                .is_some_and(|effective| effective != preset_value)
-        })
-    });
-    bounded(if preset_overridden {
-        generation
-            .component
-            .as_ref()
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| {
-                let [lx, ly, lz] = generation.package.geometry.envelope_nm;
-                let fmt_mm = |nm: i64| {
-                    let sign = if nm < 0 { "-" } else { "" };
-                    let abs = nm.unsigned_abs();
-                    let whole = abs / 1_000_000;
-                    let frac = abs % 1_000_000;
-                    if frac == 0 {
-                        format!("{sign}{whole}")
-                    } else {
-                        let digits = format!("{frac:06}");
-                        format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
-                    }
-                };
-                format!(
-                    "{}, {} terminals, envelope {} × {} × {} mm",
-                    description.title,
-                    generation.package.terminals.len(),
-                    fmt_mm(lx),
-                    fmt_mm(ly),
-                    fmt_mm(lz)
-                )
-            })
-    } else {
-        preset.map(|p| p.description.clone()).unwrap_or_default()
-    })
+    let Some(preset) = preset else {
+        return String::new();
+    };
+    if !preset_geometry_overridden(description, preset, wire_params) {
+        return preset.description.clone();
+    }
+    let [ex, ey, ez] = generation.package.geometry.envelope_nm;
+    let headline = generation
+        .component
+        .as_ref()
+        .map(|c| c.name.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(preset.name.as_str());
+    let mut summary = format!(
+        "{headline} (customised): envelope {} × {} × {} mm",
+        fmt_mm(ex),
+        fmt_mm(ey),
+        fmt_mm(ez),
+    );
+    let electrical: Vec<&v1::Pad> = generation
+        .footprint
+        .pads
+        .iter()
+        .filter(|p| !p.terminal.is_empty())
+        .collect();
+    if !electrical.is_empty() {
+        let uniform = electrical.first().and_then(|first| {
+            let same = electrical.iter().all(|p| p.shape == first.shape);
+            if !same {
+                return None;
+            }
+            match &first.shape {
+                v1::PadShape::Rect { size }
+                | v1::PadShape::RoundRect { size, .. }
+                | v1::PadShape::Oval { size } => {
+                    Some(format!("{} × {} mm", fmt_mm(size[0]), fmt_mm(size[1])))
+                }
+                v1::PadShape::Circle { diameter_nm } => Some(format!("Ø {} mm", fmt_mm(*diameter_nm))),
+                v1::PadShape::Polygon { .. } | v1::PadShape::Outline { .. } => None,
+            }
+        });
+        match uniform {
+            Some(size) => {
+                summary.push_str(&format!(", {} lands {size}", electrical.len()));
+            }
+            None => {
+                summary.push_str(&format!(", {} lands", electrical.len()));
+            }
+        }
+    }
+    summary.push('.');
+    summary
 }
 
 #[cfg(test)]
@@ -1406,7 +1469,7 @@ mod tests {
             [22_860_000, 7_870_000, 3_810_000],
         );
         assert_eq!(
-            effective_part_description(Some(&preset), &preset_params, &unoverridden, &desc),
+            effective_part_description(&desc, Some(&preset), &preset_params, &unoverridden),
             preset.description
         );
 
@@ -1418,7 +1481,7 @@ mod tests {
             "DIP-18, rows 7.62 mm apart, body 23.24 × 7.1 mm",
             [23_240_000, 7_870_000, 3_810_000],
         );
-        let got = effective_part_description(Some(&preset), &wire, &overridden, &desc);
+        let got = effective_part_description(&desc, Some(&preset), &wire, &overridden);
         assert!(got.contains("23.24") && got.contains("7.1"), "{got}");
         assert!(!got.contains("22.86") && !got.contains("6.35"), "{got}");
     }

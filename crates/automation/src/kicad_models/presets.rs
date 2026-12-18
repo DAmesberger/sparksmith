@@ -70,6 +70,23 @@ pub(super) struct Candidate {
     departures: Vec<String>,
 }
 
+impl Candidate {
+    /// Count of distinct electrical package terminals on this preset,
+    /// excluding mechanical / mounting pads that have no terminal binding.
+    /// Falls back to physical land count only for mechanical-only parts with
+    /// zero electrical terminals (e.g. fiducials or standoffs).
+    fn electrical_terminal_count(&self) -> usize {
+        let count = self
+            .shape
+            .terminals
+            .iter()
+            .filter(|t| !t.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if count > 0 { count } else { self.lands.len() }
+    }
+}
+
 /// What matching and the build read of a preset's generation, and nothing
 /// more: the preset index keeps this, never a whole generation (a part is
 /// generated whole only when it is built, [`super::parts`]).
@@ -858,7 +875,7 @@ impl Presets {
             let mut why = Vec::new();
             let mut misses: Vec<&'static str> = Vec::new();
             if let Some(terminals) = ask.terminals {
-                let n = candidate.lands.len();
+                let n = candidate.electrical_terminal_count();
                 if n != terminals && by_mpn(candidate) > 0 {
                     // A count read off the pages decides only among the
                     // presets nothing names: one the part number names
@@ -940,7 +957,11 @@ impl Presets {
         let code_decides = candidates
             .iter()
             .zip(&out)
-            .any(|(candidate, (assessed, _))| assessed.fits && named(candidate));
+            .any(|(candidate, (assessed, _))| {
+                named(candidate)
+                    && (assessed.fits
+                        || matches!(assessed.misses.as_slice(), [one] if *one != "terminals"))
+            });
         let longest = candidates
             .iter()
             .zip(&out)

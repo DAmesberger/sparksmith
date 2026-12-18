@@ -49,8 +49,9 @@ const PRESETS: &str = include_str!("../presets.json");
 
 /// The generator's version (`Description::version`): 5 sets the marking
 /// text at the height its preset gives (`marking_height`); 6 gives the
-/// WS2812B preset its pin table (`pin_table`).
-const VERSION: u32 = 7;
+/// WS2812B preset its pin table (`pin_table`); 8 adds flat straight
+/// projecting leads (`construction: flat`) and the SOT-666 preset.
+const VERSION: u32 = 8;
 
 /// Most leads on one side, and most grid positions between neighbours.
 pub const MAX_LEADS_PER_SIDE: i64 = 16;
@@ -183,12 +184,13 @@ fn description_with(presets: Vec<Preset>) -> Description {
         key: "construction".into(),
         label: "Construction".into(),
         help: Some(
-            "A moulded body with gull-wing leads, or a PLCC LED's white body with a clear-filled cavity over its chips, its leads folded down the sides and under it (5050 addressable LEDs)."
+            "A moulded body with gull-wing leads, flat straight projecting leads on the seating plane (SOT-666, SOT-563, SC-89), or a PLCC LED's white body with a clear-filled cavity over its chips, its leads folded down the sides and under it (5050 addressable LEDs)."
                 .into(),
         ),
         ty: ParamType::Enum {
             choices: vec![
                 choice("moulded", "Moulded, gull-wing leads"),
+                choice("flat", "Moulded, flat straight leads"),
                 choice("led_plcc", "PLCC LED, leads folded under"),
             ],
         },
@@ -443,6 +445,18 @@ enum Tab {
     Flange,
 }
 
+/// The body and lead construction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Construction {
+    /// Moulded epoxy body with bent gull-wing leads.
+    Moulded,
+    /// Moulded epoxy body with flat, straight leads projecting horizontally on
+    /// the seating plane without gull-wing bends (SOT-666, SOT-563, SC-89).
+    Flat,
+    /// A PLCC LED's body, its leads folded under it.
+    LedPlcc,
+}
+
 /// A package's values, checked.
 struct Dims {
     leads: [i64; 2],
@@ -462,8 +476,8 @@ struct Dims {
     flange: i64,
     /// The datasheet's land pattern, when given.
     lands: Option<Lands>,
-    /// A PLCC LED's body, its leads folded under it.
-    plcc: bool,
+    /// The package construction (gull-wing, flat straight leads, or PLCC LED).
+    construction: Construction,
 }
 
 /// A given land pattern: the lead land `[across the lead, along it]`, the
@@ -632,7 +646,11 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
             }),
             _ => None,
         },
-        plcc: args.text("construction").map_err(one)? == "led_plcc",
+        construction: match args.text("construction").map_err(one)? {
+            "flat" => Construction::Flat,
+            "led_plcc" => Construction::LedPlcc,
+            _ => Construction::Moulded,
+        },
     };
     let problems = problems(&d);
     if problems.is_empty() {
@@ -679,37 +697,57 @@ fn problems(d: &Dims) -> Vec<Problem> {
         "The lead span must reach past the body width.",
     );
     let t = d.lead_thickness;
-    if d.plcc {
-        rule(
-            d.tab == Tab::None,
-            "tab",
-            "A PLCC LED has leads on both sides and no tab.",
-        );
-        rule(
-            d.standoff >= t && d.span - d.body_width >= 2 * t && 2 * d.foot_length <= d.span,
-            "foot_length",
-            "A PLCC LED's leads fold under its body: the standoff holds their feet (standoff ≥ lead thickness), the span leaves a lead thickness beside the body, and each foot ends before the middle (foot length ≤ span / 2).",
-        );
-    } else {
-        rule(
-            2 * d.foot_length <= d.span - d.body_width,
-            "foot_length",
-            "The foot must lie outside the body (foot length ≤ (span − body width) / 2).",
-        );
-        rule(
-            // Lead exit (standoff + height / 2) − t / 2 > t, doubled.
-            2 * d.standoff + d.body_height - t > 2 * t && t < d.body_height,
-            "lead_thickness",
-            "Leads must fit the body height: thinner than the body, and leaving it (at mid-height) \
-             more than 1.5 × lead thickness above the seating plane.",
-        );
-        rule(
-            // Equality is a bend of zero inner radius: a real lead.
-            d.span - 2 * d.foot_length - d.body_width >= 2 * t,
-            "span",
-            "The span must leave at least a lead thickness outside the body for the lead to bend \
-             down to its foot ((span − body width) / 2 − foot length ≥ lead thickness).",
-        );
+    match d.construction {
+        Construction::LedPlcc => {
+            rule(
+                d.tab == Tab::None,
+                "tab",
+                "A PLCC LED has leads on both sides and no tab.",
+            );
+            rule(
+                d.standoff >= t && d.span - d.body_width >= 2 * t && 2 * d.foot_length <= d.span,
+                "foot_length",
+                "A PLCC LED's leads fold under its body: the standoff holds their feet (standoff ≥ lead thickness), the span leaves a lead thickness beside the body, and each foot ends before the middle (foot length ≤ span / 2).",
+            );
+        }
+        Construction::Flat => {
+            rule(
+                d.tab == Tab::None,
+                "tab",
+                "Flat straight leads sit on both sides with no tab.",
+            );
+            rule(
+                d.standoff < t && t < d.body_height,
+                "lead_thickness",
+                "Flat straight leads sit on the seating plane and enter the body: thinner than the body and thicker than the standoff (standoff < lead thickness < body height).",
+            );
+            rule(
+                2 * d.foot_length < d.span,
+                "foot_length",
+                "Each flat straight lead's foot must end before the middle of the package (foot length < span / 2).",
+            );
+        }
+        Construction::Moulded => {
+            rule(
+                2 * d.foot_length <= d.span - d.body_width,
+                "foot_length",
+                "The foot must lie outside the body (foot length ≤ (span − body width) / 2).",
+            );
+            rule(
+                // Lead exit (standoff + height / 2) − t / 2 > t, doubled.
+                2 * d.standoff + d.body_height - t > 2 * t && t < d.body_height,
+                "lead_thickness",
+                "Leads must fit the body height: thinner than the body, and leaving it (at mid-height) \
+                 more than 1.5 × lead thickness above the seating plane.",
+            );
+            rule(
+                // Equality is a bend of zero inner radius: a real lead.
+                d.span - 2 * d.foot_length - d.body_width >= 2 * t,
+                "span",
+                "The span must leave at least a lead thickness outside the body for the lead to bend \
+                 down to its foot ((span − body width) / 2 − foot length ≥ lead thickness).",
+            );
+        }
     }
     match d.tab {
         Tab::None => {}
@@ -770,7 +808,9 @@ fn problems(d: &Dims) -> Vec<Problem> {
         if d.tab == Tab::Lead {
             feet.push(d.tab_length);
         }
-        if !d.plcc && feet.into_iter().any(|foot| !bends_fit(d, foot)) {
+        if d.construction == Construction::Moulded
+            && feet.into_iter().any(|foot| !bends_fit(d, foot))
+        {
             out.push(problem(
                 "param.inconsistent",
                 "lead_thickness",
@@ -964,10 +1004,10 @@ fn model(d: &Dims) -> v1::Model {
         Tab::None => {
             set("row_n_leads", d.leads[1]);
             set("row_n_step", d.step[1]);
-            if d.plcc {
-                parts::TABBED_PLCC_LED
-            } else {
-                parts::TABBED_ROWS
+            match d.construction {
+                Construction::LedPlcc => parts::TABBED_PLCC_LED,
+                Construction::Flat => parts::TABBED_FLAT_ROWS,
+                Construction::Moulded => parts::TABBED_ROWS,
             }
         }
         Tab::Lead => {
@@ -993,6 +1033,12 @@ fn name(d: &Dims) -> String {
     let body = format!("{} × {} mm", mm(d.body_length), mm(d.body_width));
     let pitch = mm(d.pitch);
     match d.tab {
+        Tab::None if d.construction == Construction::Flat => format!(
+            "SOT flat {} leads ({} + {}), {pitch} mm grid, {body}",
+            d.leads[0] + d.leads[1],
+            d.leads[0],
+            d.leads[1]
+        ),
         Tab::None => format!(
             "SOT {} leads ({} + {}), {pitch} mm grid, {body}",
             d.leads[0] + d.leads[1],
