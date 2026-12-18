@@ -168,8 +168,7 @@ impl App {
             }
             Err(e) => {
                 self.hardware_diff.state.loading_note = None;
-                self.hardware_diff.state.error =
-                    Some(format!("Could not start file picker: {e}"));
+                self.hardware_diff.state.error = Some(format!("Could not start file picker: {e}"));
             }
         }
     }

@@ -1034,10 +1034,7 @@ pub fn execute_spawn_agents_accounted(
     }
     let tracker = BudgetTracker::new(parent);
     if let Err(why) = tracker.check_exhausted() {
-        return refuse(
-            "subagent.budget_exceeded",
-            format!("Not run: {why}."),
-        );
+        return refuse("subagent.budget_exceeded", format!("Not run: {why}."));
     }
     let snapshot = match (runtime.snapshot)() {
         Ok(snap) => snap,
@@ -1750,13 +1747,7 @@ fn run_single_subagent(
         let mut results: Vec<Part> = Vec::with_capacity(calls.len());
         for (call_id, name, mut input, malformed) in calls {
             if cancel.load(Ordering::Relaxed) {
-                return cancelled_decision(
-                    task,
-                    turns_used,
-                    usage,
-                    requests_used,
-                    usage_estimated,
-                );
+                return cancelled_decision(task, turns_used, usage, requests_used, usage_estimated);
             }
             if let Some(why) = malformed {
                 results.push(Part::ToolResult {

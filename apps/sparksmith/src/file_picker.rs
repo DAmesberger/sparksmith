@@ -24,8 +24,7 @@ pub(crate) enum DialogKind {
 }
 
 /// A `Send` future for an already-started native dialog.
-pub(crate) type DialogFuture =
-    Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
+pub(crate) type DialogFuture = Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
 
 fn parent_id() -> egui::Id {
     egui::Id::unique("sparksmith.file_picker.parent_dialog")
@@ -236,8 +235,7 @@ mod tests {
             "sparksmith-picker-unit-test",
             move |picked| {
                 // Verify standards context was carried into the worker thread.
-                let has_standards =
-                    sparksmith_core::library::standards::Context::current().is_ok();
+                let has_standards = sparksmith_core::library::standards::Context::current().is_ok();
                 (picked, has_standards)
             },
         )

@@ -831,7 +831,11 @@ fn unique_nonce() -> String {
         h.write_u128(nanos);
         h.finish()
     };
-    format!("{:016x}{:016x}", mix(0x9e37_79b9_7f4a_7c15), mix(0xbf58_476d_1ce4_e5b9))
+    format!(
+        "{:016x}{:016x}",
+        mix(0x9e37_79b9_7f4a_7c15),
+        mix(0xbf58_476d_1ce4_e5b9)
+    )
 }
 
 /// Atomically create a brand-new probe file without following symlinks
@@ -865,7 +869,11 @@ fn writable(dir: &Path) -> std::io::Result<()> {
 
 /// Two folders in `dir` exchange in one step.
 fn exchanges(dir: &Path) -> Result<(), String> {
-    let tag = format!("{STAGING_PREFIX}probe-{}-{}", std::process::id(), unique_nonce());
+    let tag = format!(
+        "{STAGING_PREFIX}probe-{}-{}",
+        std::process::id(),
+        unique_nonce()
+    );
     let a = dir.join(format!("{tag}-a"));
     let b = dir.join(format!("{tag}-b"));
     let made = std::fs::create_dir(&a).and_then(|()| std::fs::create_dir(&b));
@@ -1634,7 +1642,11 @@ mod hardening_tests {
 
         let out = run_for_output(&script, &[], Duration::from_secs(5))?;
         assert_eq!(out.lines().next(), Some("Sparksmith 0.1.0-alpha.3"));
-        assert_eq!(out.len(), 64 * 1024, "captured output must be bounded at 64 KiB");
+        assert_eq!(
+            out.len(),
+            64 * 1024,
+            "captured output must be bounded at 64 KiB"
+        );
         Ok(())
     }
 
@@ -1654,7 +1666,11 @@ mod hardening_tests {
         // writable() uses an unpredictable name + O_EXCL and leaves victim untouched.
         writable(dir.path())?;
         assert_eq!(std::fs::read(&victim)?, b"do not clobber");
-        assert!(std::fs::symlink_metadata(&predictable)?.file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&predictable)?
+                .file_type()
+                .is_symlink()
+        );
 
         // 2. Even if the exact path collides with a symlink, create_probe_file refuses
         // with AlreadyExists instead of following the symlink.

@@ -164,10 +164,7 @@ impl Kind {
 
 /// Resolve Settings › AI's permission rule for `question` using the single
 /// authoritative [`Kind::of`] classifier.
-pub(crate) fn permission_rule_for_question(
-    question: &Question,
-    permissions: &Permissions,
-) -> Rule {
+pub(crate) fn permission_rule_for_question(question: &Question, permissions: &Permissions) -> Rule {
     Kind::of(question).rule(permissions)
 }
 
@@ -3701,9 +3698,8 @@ impl App {
                     } else {
                         if let Some(params) = done.view_open {
                             let (mut win, engine) = self.window_and_engine();
-                            let _ = sparksmith_automation::WindowHost::open(
-                                &mut win, engine, &params,
-                            );
+                            let _ =
+                                sparksmith_automation::WindowHost::open(&mut win, engine, &params);
                         }
                         if let Some(objects) = done.view_select {
                             let (mut win, engine) = self.window_and_engine();
@@ -3822,15 +3818,12 @@ impl App {
                 } else {
                     if let Some(params) = done.view_open {
                         let (mut win, engine) = self.window_and_engine();
-                        let _ = sparksmith_automation::WindowHost::open(
-                            &mut win, engine, &params,
-                        );
+                        let _ = sparksmith_automation::WindowHost::open(&mut win, engine, &params);
                     }
                     if let Some(objects) = done.view_select {
                         let (mut win, engine) = self.window_and_engine();
-                        let _ = sparksmith_automation::WindowHost::select(
-                            &mut win, engine, &objects,
-                        );
+                        let _ =
+                            sparksmith_automation::WindowHost::select(&mut win, engine, &objects);
                     }
                     if done.called.envelope["ok"] == true {
                         self.surface_mission_card(

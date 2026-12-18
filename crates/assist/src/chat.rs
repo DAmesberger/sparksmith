@@ -768,9 +768,7 @@ pub fn turn_controlled(
                         tally.requests = tally.requests.saturating_add(out.requests);
                         tally.usage.add(&out.usage);
                         tally.usage_estimated |= out.usage_estimated;
-                        events(Event::Usage(crate::request::meter(
-                            &tally, budget, started,
-                        )));
+                        events(Event::Usage(crate::request::meter(&tally, budget, started)));
                     }
                     out.envelope
                 } else {

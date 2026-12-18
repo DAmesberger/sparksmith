@@ -129,29 +129,31 @@ pub fn role_allows_operation(role: CollabRole, operation: &Operation) -> bool {
 /// rebase.
 pub fn is_local_only_operation(operation: &Operation) -> bool {
     match operation {
-        Operation::Library(command) => matches!(
-            command,
-            LibraryCommand::NewDraft { .. }
-                | LibraryCommand::DraftFrom { .. }
-                | LibraryCommand::DraftClosure { .. }
-                | LibraryCommand::Edit { .. }
-                | LibraryCommand::DiscardDraft { .. }
-                | LibraryCommand::SetGrid { .. }
-                | LibraryCommand::SetSymbolConventions { .. }
-                | LibraryCommand::RestyleSymbol { .. }
-                | LibraryCommand::EditGraphics { .. }
-                | LibraryCommand::EditFootprint { .. }
-                | LibraryCommand::FootprintFromPads(_)
-                | LibraryCommand::AssignTerminals { .. }
-                | LibraryCommand::Duplicate { .. }
-                | LibraryCommand::EditPackage { .. }
-                | LibraryCommand::FitLeads { .. }
-                | LibraryCommand::PinoutApply(_)
-        ) || matches!(
-            command,
-            LibraryCommand::DraftPart { datasheet, .. }
-                if datasheet.as_ref().is_none_or(|d| d.ratings.is_empty())
-        ),
+        Operation::Library(command) => {
+            matches!(
+                command,
+                LibraryCommand::NewDraft { .. }
+                    | LibraryCommand::DraftFrom { .. }
+                    | LibraryCommand::DraftClosure { .. }
+                    | LibraryCommand::Edit { .. }
+                    | LibraryCommand::DiscardDraft { .. }
+                    | LibraryCommand::SetGrid { .. }
+                    | LibraryCommand::SetSymbolConventions { .. }
+                    | LibraryCommand::RestyleSymbol { .. }
+                    | LibraryCommand::EditGraphics { .. }
+                    | LibraryCommand::EditFootprint { .. }
+                    | LibraryCommand::FootprintFromPads(_)
+                    | LibraryCommand::AssignTerminals { .. }
+                    | LibraryCommand::Duplicate { .. }
+                    | LibraryCommand::EditPackage { .. }
+                    | LibraryCommand::FitLeads { .. }
+                    | LibraryCommand::PinoutApply(_)
+            ) || matches!(
+                command,
+                LibraryCommand::DraftPart { datasheet, .. }
+                    if datasheet.as_ref().is_none_or(|d| d.ratings.is_empty())
+            )
+        }
         _ => false,
     }
 }
@@ -448,11 +450,12 @@ impl CollabSession {
             if let Some(inverse) =
                 compute_inverse(&before_project, self.view.project(), &operation, &outcome)
             {
-                self.undo_stack.push(UndoStep::Invertible(CompensatingEntry {
-                    title: operation.title(),
-                    inverse,
-                    forward: vec![operation.clone()],
-                }));
+                self.undo_stack
+                    .push(UndoStep::Invertible(CompensatingEntry {
+                        title: operation.title(),
+                        inverse,
+                        forward: vec![operation.clone()],
+                    }));
             } else {
                 self.undo_stack.push(UndoStep::NonInvertible {
                     title: operation.title(),
@@ -635,11 +638,12 @@ impl CollabSession {
         } else {
             entry.inverse
         };
-        self.undo_stack.push(UndoStep::Invertible(CompensatingEntry {
-            title: entry.title,
-            inverse,
-            forward: entry.forward,
-        }));
+        self.undo_stack
+            .push(UndoStep::Invertible(CompensatingEntry {
+                title: entry.title,
+                inverse,
+                forward: entry.forward,
+            }));
         Ok(envelopes)
     }
 
@@ -2248,9 +2252,23 @@ mod tests {
         env_publish.seq = 4;
         let ra_pub = a.apply_remote(env_publish.clone())?;
         let rb_pub = b.apply_remote(env_publish)?;
-        assert!(ra_pub.conflicts.is_empty(), "A publish conflicts: {:?}", ra_pub.conflicts);
-        assert!(rb_pub.conflicts.is_empty(), "B publish conflicts: {:?}", rb_pub.conflicts);
-        assert!(b.project().library.models.iter().any(|m| m.id == model_draft_id));
+        assert!(
+            ra_pub.conflicts.is_empty(),
+            "A publish conflicts: {:?}",
+            ra_pub.conflicts
+        );
+        assert!(
+            rb_pub.conflicts.is_empty(),
+            "B publish conflicts: {:?}",
+            rb_pub.conflicts
+        );
+        assert!(
+            b.project()
+                .library
+                .models
+                .iter()
+                .any(|m| m.id == model_draft_id)
+        );
         assert!(
             b.project()
                 .library
@@ -2272,11 +2290,11 @@ mod tests {
     #[test]
     fn package_from_generator_survives_remote_rebase_and_converges_on_peers() -> Result<()> {
         use crate::commands::{Generate, GeneratedModel, ModuleSource, PackageFromGenerator};
+        use crate::library::PackageDefinition;
         use crate::library::bundle::{AssetBytes, asset_hash};
         use crate::library::generated::{GeneratorParams, GeneratorRuntime, GeneratorScope};
         use crate::library::model3d::{AssetRef, ModelDefinition, ModelFormat, ModelProvenance};
         use crate::library::package_model::{PartDerived, PartValue};
-        use crate::library::PackageDefinition;
         use crate::units::Nm;
         use sparksmith_generator_abi::v1::{
             ABI, Capability, Description, Effect, Footprint, GENERATE_PART, Generation, Graphic,
@@ -2459,7 +2477,10 @@ mod tests {
             [Nm::new(length / 2)?, Nm::new(400_000)?, Nm::new(450_000)?],
         ];
         let mut params = GeneratorParams::new();
-        params.insert("length".into(), crate::library::generated::ParamValue::Int(length));
+        params.insert(
+            "length".into(),
+            crate::library::generated::ParamValue::Int(length),
+        );
         let gen_op = Operation::Library(LibraryCommand::PackageFromGenerator(Box::new(
             PackageFromGenerator {
                 draft: pkg_draft,
@@ -2530,7 +2551,11 @@ mod tests {
             .ok_or_else(|| Error::Invalid("missing peer env".into()))?;
         env_peer.seq = 1;
         let ra1 = a.apply_remote(env_peer.clone())?;
-        assert!(ra1.conflicts.is_empty(), "A rebase conflicts: {:?}", ra1.conflicts);
+        assert!(
+            ra1.conflicts.is_empty(),
+            "A rebase conflicts: {:?}",
+            ra1.conflicts
+        );
         b.apply_remote(env_peer)?;
 
         assert!(
@@ -2554,8 +2579,16 @@ mod tests {
         env_gen.seq = 2;
         let ra2 = a.apply_remote(env_gen.clone())?;
         let rb2 = b.apply_remote(env_gen)?;
-        assert!(ra2.conflicts.is_empty(), "A gen conflicts: {:?}", ra2.conflicts);
-        assert!(rb2.conflicts.is_empty(), "B gen conflicts: {:?}", rb2.conflicts);
+        assert!(
+            ra2.conflicts.is_empty(),
+            "A gen conflicts: {:?}",
+            ra2.conflicts
+        );
+        assert!(
+            rb2.conflicts.is_empty(),
+            "B gen conflicts: {:?}",
+            rb2.conflicts
+        );
         assert!(
             b.confirmed()
                 .library
@@ -2717,26 +2750,34 @@ mod tests {
             .ok_or_else(|| Error::Invalid("expected peer env".into()))?;
         env_peer.seq = 2;
         let ra_peer = a.apply_remote(env_peer.clone())?;
-        assert!(ra_peer.conflicts.is_empty(), "pending ApplyUpdate rebase failed: {:?}", ra_peer.conflicts);
+        assert!(
+            ra_peer.conflicts.is_empty(),
+            "pending ApplyUpdate rebase failed: {:?}",
+            ra_peer.conflicts
+        );
         b.apply_remote(env_peer)?;
 
         // Confirm ApplyUpdate as seq 3 on BOTH author A (echo) and peer B -> zero conflicts, byte-identical!
         env_update.seq = 3;
         let ra_upd = a.apply_remote(env_update.clone())?;
         let rb_upd = b.apply_remote(env_update)?;
-        assert!(ra_upd.conflicts.is_empty(), "A echo ApplyUpdate failed: {:?}", ra_upd.conflicts);
-        assert!(rb_upd.conflicts.is_empty(), "B peer ApplyUpdate failed: {:?}", rb_upd.conflicts);
+        assert!(
+            ra_upd.conflicts.is_empty(),
+            "A echo ApplyUpdate failed: {:?}",
+            ra_upd.conflicts
+        );
+        assert!(
+            rb_upd.conflicts.is_empty(),
+            "B peer ApplyUpdate failed: {:?}",
+            rb_upd.conflicts
+        );
         assert!(ra_upd.acknowledged_local);
         assert_eq!(
-            a.confirmed()
-                .instance(r1)
-                .map(|i| i.component.revision),
+            a.confirmed().instance(r1).map(|i| i.component.revision),
             Some(new_comp_rev)
         );
         assert_eq!(
-            b.confirmed()
-                .instance(r1)
-                .map(|i| i.component.revision),
+            b.confirmed().instance(r1).map(|i| i.component.revision),
             Some(new_comp_rev)
         );
         assert_eq!(a.confirmed_project_sha256()?, b.confirmed_project_sha256()?);
@@ -3049,7 +3090,10 @@ mod tests {
             903,
         )?;
         a.undo_local(904)?;
-        assert!(a.can_redo(), "redo_stack should be non-empty before non-invertible op");
+        assert!(
+            a.can_redo(),
+            "redo_stack should be non-empty before non-invertible op"
+        );
 
         // 2. Non-invertible edit: remove R2 via ApplyUpdate (one of the 11 non-invertible Operation families).
         a.apply_local(
@@ -3064,8 +3108,14 @@ mod tests {
             905,
         )?;
         // Must clear redo_stack and refuse to leapfrog over Remove to undo MoveParts underneath!
-        assert!(!a.can_redo(), "non-invertible op must clear stale redo stack");
-        assert!(!a.can_undo(), "can_undo must be false at a non-invertible barrier");
+        assert!(
+            !a.can_redo(),
+            "non-invertible op must clear stale redo stack"
+        );
+        assert!(
+            !a.can_undo(),
+            "can_undo must be false at a non-invertible barrier"
+        );
         assert_eq!(a.undo_title(), None);
 
         let err = a.undo_local(906);

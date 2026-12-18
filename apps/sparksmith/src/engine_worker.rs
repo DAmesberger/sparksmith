@@ -220,11 +220,7 @@ impl DesktopCallGuard {
                     Rule::Ask
                 },
                 publish_library: Rule::Ask,
-                view: if always_view {
-                    Rule::Always
-                } else {
-                    Rule::Ask
-                },
+                view: if always_view { Rule::Always } else { Rule::Ask },
             },
             allowed_session: HashSet::new(),
             unasked,
@@ -279,7 +275,8 @@ impl Asker for ScopedAsker {
         if unasked {
             return Answer::Allow;
         }
-        match crate::app::assistant_host::permission_rule_for_question(question, &self.permissions) {
+        match crate::app::assistant_host::permission_rule_for_question(question, &self.permissions)
+        {
             Rule::Always => Answer::Allow,
             Rule::Deny => Answer::Deny,
             Rule::Ask | Rule::Session => {
@@ -415,8 +412,10 @@ impl<'a> GuardedDesktopCalls<'a> {
         }
 
         // 4. Co-op Room live-editing & Viewer/paused reconciler guard.
-        let is_turn_bookkeeping =
-            matches!(call.entry.as_str(), "project.turn_begin" | "project.turn_end");
+        let is_turn_bookkeeping = matches!(
+            call.entry.as_str(),
+            "project.turn_begin" | "project.turn_end"
+        );
         let is_mutating = !call.dry_run
             && (call.entry == "project.apply_all"
                 || meta.is_some_and(|m| m.class == sparksmith_core::Class::Edit));
@@ -967,10 +966,9 @@ impl EngineWorker {
                     file_changes.clear();
                     coop_ops.clear();
                 }
-                let built = (!suppress_side_effects
-                    && !coop_active
-                    && fork.revision() != base_revision)
-                    .then_some(fork);
+                let built =
+                    (!suppress_side_effects && !coop_active && fork.revision() != base_revision)
+                        .then_some(fork);
                 let (view_open, view_select) = if suppress_side_effects {
                     (None, None)
                 } else {
@@ -1548,7 +1546,11 @@ mod tests {
             r#"return api.show("view.open", {workspace: "schematic"});"#,
             guard,
         )?;
-        assert_eq!(done.called.envelope["ok"], false, "{}", done.called.envelope);
+        assert_eq!(
+            done.called.envelope["ok"], false,
+            "{}",
+            done.called.envelope
+        );
         assert_eq!(
             done.called.envelope["error"]["code"], "gate.denied",
             "{}",
@@ -1560,8 +1562,8 @@ mod tests {
     }
 
     #[test]
-    fn script_blocks_mutation_under_coop_viewer_or_paused()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn script_blocks_mutation_under_coop_viewer_or_paused() -> Result<(), Box<dyn std::error::Error>>
+    {
         let _ctx_guard = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let mut engine = Engine::demo()?;
         let start_rev = engine.revision();
@@ -1585,7 +1587,11 @@ mod tests {
             r#"return api.apply([{op: "board.set_rectangle", params: {size: [88, 88]}}]);"#,
             guard,
         )?;
-        assert_eq!(done.called.envelope["ok"], false, "{}", done.called.envelope);
+        assert_eq!(
+            done.called.envelope["ok"], false,
+            "{}",
+            done.called.envelope
+        );
         assert_eq!(
             done.called.envelope["error"]["code"], "coop.read_only_or_paused",
             "{}",
@@ -1623,7 +1629,11 @@ mod tests {
             r#"return api.act("project.open", {path: "/tmp/coop-bypass.sparksmith"});"#,
         ] {
             let done = run_script_with_guard(&mut engine, code, coop_guard.clone())?;
-            assert_eq!(done.called.envelope["ok"], false, "{}", done.called.envelope);
+            assert_eq!(
+                done.called.envelope["ok"], false,
+                "{}",
+                done.called.envelope
+            );
             assert_eq!(
                 done.called.envelope["error"]["code"], "coop.file_op_refused",
                 "{}",
@@ -1651,10 +1661,13 @@ mod tests {
             r#"return api.act("project.open", {path: "/tmp/mb-bypass.sparksmith"});"#,
         ] {
             let done = run_script_with_guard(&mut engine, code, multiboard_guard.clone())?;
-            assert_eq!(done.called.envelope["ok"], false, "{}", done.called.envelope);
             assert_eq!(
-                done.called.envelope["error"]["code"],
-                "workspace.multiboard_file_op_refused",
+                done.called.envelope["ok"], false,
+                "{}",
+                done.called.envelope
+            );
+            assert_eq!(
+                done.called.envelope["error"]["code"], "workspace.multiboard_file_op_refused",
                 "{}",
                 done.called.envelope
             );
@@ -1705,7 +1718,10 @@ mod tests {
         let q2 = second
             .pending_question
             .ok_or("expected second Ask question for api.apply mutation")?;
-        assert_ne!(q2.command, "view.open", "must ask for the edit, not view.open");
+        assert_ne!(
+            q2.command, "view.open",
+            "must ask for the edit, not view.open"
+        );
         assert!(
             second.built.is_none(),
             "script with pending Ask must not produce a committed fork"

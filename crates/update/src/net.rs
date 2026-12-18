@@ -166,7 +166,9 @@ fn resolve_redirect_target(
             .bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
-        return Err(FetchError::Failed("invalid redirect Location header".into()));
+        return Err(FetchError::Failed(
+            "invalid redirect Location header".into(),
+        ));
     }
     let resolved = if location.starts_with("//") {
         format!("https:{location}")
@@ -228,8 +230,8 @@ fn follow_redirects_with<T>(
                 "GitHub redirected too many times".into(),
             ));
         }
-        let loc = location
-            .ok_or_else(|| FetchError::Failed("redirect had no Location header".into()))?;
+        let loc =
+            location.ok_or_else(|| FetchError::Failed("redirect had no Location header".into()))?;
         current_uri = resolve_redirect_target(&response_uri, &loc)?;
     }
     Err(FetchError::Failed(
@@ -254,14 +256,13 @@ fn call_github(
             .call()
             .map_err(|e| FetchError::Failed(format!("{connect_err_prefix}: {e}")))?;
         let status = response.status().as_u16();
-        let location = match response.headers().get("location") {
-            Some(val) => Some(
-                val.to_str()
-                    .map(str::to_owned)
-                    .map_err(|_| FetchError::Failed("redirect Location was not valid ASCII".into()))?,
-            ),
-            None => None,
-        };
+        let location =
+            match response.headers().get("location") {
+                Some(val) => Some(val.to_str().map(str::to_owned).map_err(|_| {
+                    FetchError::Failed("redirect Location was not valid ASCII".into())
+                })?),
+                None => None,
+            };
         let uri = response.get_uri().clone();
         Ok((status, location, uri, response))
     })?;
@@ -601,17 +602,16 @@ mod tests {
             let uri = url
                 .parse::<ureq::http::Uri>()
                 .map_err(|e| FetchError::Failed(e.to_string()))?;
-            Ok((
-                302,
-                Some("https://evil.example/bounce".into()),
-                uri,
-                (),
-            ))
+            Ok((302, Some("https://evil.example/bounce".into()), uri, ()))
         })
         .err()
         .ok_or("expected disallowed intermediate hop to fail")?;
         assert!(err.to_string().contains("not GitHub"), "{err}");
-        assert_eq!(contacted, vec![start.clone()], "evil hop must never be contacted");
+        assert_eq!(
+            contacted,
+            vec![start.clone()],
+            "evil hop must never be contacted"
+        );
 
         // 3. Plain HTTP redirect, protocol-relative evil host, and `..` redirect all fail.
         for bad_loc in [

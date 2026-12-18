@@ -1282,11 +1282,8 @@ mod tests {
             );
         }
 
-        let compile_fuel = sb.compile_body_slot(
-            0,
-            "return api.add(input.a, 2);",
-            DEFAULT_COMPILE_FUEL,
-        )?;
+        let compile_fuel =
+            sb.compile_body_slot(0, "return api.add(input.a, 2);", DEFAULT_COMPILE_FUEL)?;
         assert!(compile_fuel > 0);
         let out = sb.call_slot(
             0,
@@ -1329,17 +1326,10 @@ mod tests {
         sb.compile_body_slot(0, "while (true) {}", DEFAULT_COMPILE_FUEL)?;
         let mut polls: u32 = 0;
         let err = sb
-            .call_slot_cancellable(
-                0,
-                &[],
-                None,
-                Box::new(NoopHost),
-                1_000_000_000,
-                || {
-                    polls = polls.saturating_add(1);
-                    polls >= 4
-                },
-            )
+            .call_slot_cancellable(0, &[], None, Box::new(NoopHost), 1_000_000_000, || {
+                polls = polls.saturating_add(1);
+                polls >= 4
+            })
             .err()
             .ok_or("expected cancellation error")?;
         assert!(

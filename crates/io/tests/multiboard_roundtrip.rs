@@ -1080,8 +1080,7 @@ fn multi_board_verify_checks_board_two_when_board_one_is_clean() -> Fallible<()>
 
     // Construct a 2-board MultiBoardFile where board 1 ("alpha") has no generated
     // parts and board 2 ("beta") owns the generated part.
-    let mut multi =
-        sparksmith_core::format::MultiBoardFile::from_editor_file(clean_board.clone())?;
+    let mut multi = sparksmith_core::format::MultiBoardFile::from_editor_file(clean_board.clone())?;
     multi.board_entries = vec![
         BoardManifestEntry {
             id: "alpha".into(),
@@ -1142,7 +1141,8 @@ fn multi_board_verify_checks_board_two_when_board_one_is_clean() -> Fallible<()>
         .iter_mut()
         .find(|a| a.hash == module_hash)
         .ok_or("missing generator module asset")?;
-    module_asset.data = sparksmith_core::library::bundle::AssetBytes::new(b"not-valid-wasm".to_vec());
+    module_asset.data =
+        sparksmith_core::library::bundle::AssetBytes::new(b"not-valid-wasm".to_vec());
 
     let err = sparksmith_io::generated::verify_multi_board(&tampered_module)
         .err()
