@@ -7997,7 +7997,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -8036,7 +8036,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-agent-bench"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "rmcp",
  "serde",
@@ -8052,7 +8052,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-assembly"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "schemars",
  "serde",
@@ -8064,7 +8064,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-assist"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -8100,7 +8100,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-automation"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "getrandom 0.3.4",
  "jsonschema",
@@ -8132,7 +8132,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-cli"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "serde_json",
  "sparksmith-assembly",
@@ -8148,7 +8148,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "datamatrix",
  "i_overlay",
@@ -8169,14 +8169,14 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-fabcheck"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "i_overlay",
 ]
 
 [[package]]
 name = "sparksmith-firmware"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "rhai",
  "schemars",
@@ -8188,7 +8188,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-barrel-jack"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8196,7 +8196,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-board-to-board"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8204,7 +8204,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-buzzer"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8212,7 +8212,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-chip"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8220,7 +8220,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-electrolytic"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8228,7 +8228,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-ffc-zif"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8236,21 +8236,21 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-fiducial"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-sdk",
 ]
 
 [[package]]
 name = "sparksmith-gen-fixture"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-sdk",
 ]
 
 [[package]]
 name = "sparksmith-gen-grid"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8258,7 +8258,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-gull-wing"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8266,7 +8266,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-header"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8274,14 +8274,14 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-kicad-import"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-sdk",
 ]
 
 [[package]]
 name = "sparksmith-gen-microsd"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8289,7 +8289,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-module"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8297,7 +8297,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-molded"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8305,7 +8305,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-no-lead"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8313,14 +8313,14 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-part-design"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-sdk",
 ]
 
 [[package]]
 name = "sparksmith-gen-power-inductor"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8328,7 +8328,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-reed"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8336,7 +8336,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-rj45"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8344,7 +8344,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-sma-coax"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8352,7 +8352,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-smd-crystal"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8360,7 +8360,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-standoff"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8368,14 +8368,14 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-step-fixture"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-sdk",
 ]
 
 [[package]]
 name = "sparksmith-gen-tabbed"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8383,7 +8383,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-tactile"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8391,7 +8391,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-tht"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8399,7 +8399,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-tie"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8407,7 +8407,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-usb-c-receptacle"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8415,7 +8415,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-usb-micro-b"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8423,7 +8423,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-wire-to-board"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -8431,7 +8431,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-generator-abi"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "schemars",
  "serde",
@@ -8441,7 +8441,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-generator-sdk"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "dlmalloc",
  "serde",
@@ -8451,7 +8451,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-generators"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "serde_json",
  "sparksmith-generator-abi",
@@ -8461,7 +8461,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-generators-probe"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generators",
@@ -8469,7 +8469,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-help-search"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "model2vec-rs",
  "safetensors",
@@ -8481,7 +8481,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-hub-contract"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "ed25519-dalek",
  "schemars",
@@ -8492,7 +8492,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-io"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "cap-std",
  "getrandom 0.3.4",
@@ -8514,7 +8514,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-items"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "schemars",
  "serde",
@@ -8523,7 +8523,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-kicad"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "i_overlay",
  "serde",
@@ -8534,7 +8534,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-plugin-bench"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "serde_json",
  "sparksmith-assist",
@@ -8546,7 +8546,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-route-infer"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "half",
  "pollster 0.4.0",
@@ -8563,7 +8563,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-script"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -8572,7 +8572,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-solidcraft"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "i_overlay",
@@ -8596,7 +8596,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-ui"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "arboard",
  "egui",
@@ -8624,7 +8624,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-units-derive"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8633,7 +8633,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-update"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "lzma-rs",
  "minisign-verify",
@@ -11217,7 +11217,7 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "xtask"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "proc-macro2",
  "schemars",

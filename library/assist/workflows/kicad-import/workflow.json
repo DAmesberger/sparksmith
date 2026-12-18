@@ -12,10 +12,10 @@
   "offer_when": [{"extension": "kicad_pro"}],
   "needs": [
     {"module": "project", "major": 3, "minor": 0},
-    {"module": "files", "major": 2, "minor": 1},
+    {"module": "files", "major": 3, "minor": 0},
     {"module": "kicad", "major": 1, "minor": 0},
-    {"module": "library", "major": 3, "minor": 1},
-    {"module": "generators", "major": 3, "minor": 1},
+    {"module": "library", "major": 4, "minor": 0},
+    {"module": "generators", "major": 4, "minor": 0},
     {"module": "assist", "major": 1, "minor": 0}
   ],
   "reach": {"project": "read", "files": "ask", "kicad": "ask", "library": "ask", "generators": "edit", "assist": "read"},
@@ -37,7 +37,7 @@
   },
   "module": {
     "file": "kicad-import.wasm",
-    "sha256": "aac62302ffa5eb425e1e1bf7d4ac4c2b78a12e619f228cb18e03bdc19562ba88"
+    "sha256": "b9bb13580600b6305f67e5b9d5a520e1ea9228e48aa0b3e21482db1f65990daa"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},

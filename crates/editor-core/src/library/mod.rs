@@ -32,7 +32,6 @@ pub mod part_refs;
 pub mod pinout;
 pub mod port;
 mod publish;
-pub mod ratings;
 pub mod registry;
 pub mod rich_text;
 pub mod sample_parts;

@@ -5,9 +5,9 @@
 //! compound rate units (`0.3 V/µs`), and condition-dependent specifications
 //! (`@ TA = 25 °C`, `@ VIN = 4.3 V`) against the project's typed standard
 //! fields, preserving per-fact provenance and capability-vs-limit semantics.
-use super::{
-    Basis, ComponentDefinition, Definition, DraftEdit, PartDefinition, Reference, ReferenceKind,
-    drafts, standard_fields, standards,
+use crate::library::{
+    Basis, Bundle, ComponentDefinition, Definition, DraftEdit, PartDefinition, Reference,
+    ReferenceKind, drafts, standard_fields, standards,
 };
 use crate::commands::{PartDatasheet, PrintedRating};
 use crate::diagnostics::{Error, Result};
@@ -265,7 +265,7 @@ pub(crate) fn apply_datasheet(
     part: &mut PartDefinition,
     mut body: ComponentDefinition,
     sheet: &PartDatasheet,
-    import_bundle: impl FnOnce(&mut Document, &super::Bundle) -> Result<()>,
+    import_bundle: impl FnOnce(&mut Document, &Bundle) -> Result<()>,
 ) -> Result<()> {
     if !crate::ids::printable(&sheet.title) || sheet.ratings.len() > fields::MAX_RATED_SPECS {
         return Err(Error::Invalid(

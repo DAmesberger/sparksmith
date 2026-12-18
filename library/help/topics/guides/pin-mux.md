@@ -3,7 +3,7 @@
   "covers": {
     "entry/functions.suggest": "d909e8b0615b28a9",
     "entry/instance.select_functions": "c5dd642036031d5f",
-    "entry/library.explain_rules": "a1a211b40bf4d6d3"
+    "entry/library.explain_rules": "371540cdc488b4cd"
   },
   "id": "guide/pin-mux",
   "keywords": [

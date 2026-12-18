@@ -1245,8 +1245,12 @@ pub fn document(
                     voltage_min_mv: None,
                     voltage_max_mv: None,
                     current_max_ua: None,
+                    current_kind: None,
                     max_rate_khz: None,
                     min_edge_ps: None,
+                    electrical_source: None,
+                    electrical_conditions: Vec::new(),
+                    electrical_facts: Vec::new(),
                 });
             }
         }
@@ -1314,8 +1318,12 @@ pub fn document(
                 voltage_min_mv: None,
                 voltage_max_mv: None,
                 current_max_ua: None,
+                current_kind: None,
                 max_rate_khz: None,
                 min_edge_ps: None,
+                electrical_source: None,
+                electrical_conditions: Vec::new(),
+                electrical_facts: Vec::new(),
             });
         }
         let port = port_column.map(cell).filter(|p| !p.is_empty());
@@ -1369,6 +1377,8 @@ pub fn document(
             class,
             gpio,
             options: PinoutOptions::default(),
+            polarity: None,
+            clock_edge: None,
             functions,
             default: default.map(str::to_owned),
             source: page.map(|page| SourceSpan {

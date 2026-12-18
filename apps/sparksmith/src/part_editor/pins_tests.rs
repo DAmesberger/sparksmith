@@ -1408,6 +1408,7 @@ fn pin_metadata_formats_parses_and_validates_electrical_ratings() -> TestResult 
         max_rate_khz: Some(50_000),
         min_edge_ps: Some(500),
         source: Some("Table 5, p. 18".into()),
+        ..PinElectrical::default()
     };
     assert!(valid.within_bounds());
     let inverted = PinElectrical {
@@ -1454,6 +1455,7 @@ fn pin_metadata_inspector_renders_drive_signal_electrical_reserved_and_source_in
                     max_rate_khz: Some(400),
                     min_edge_ps: Some(500),
                     source: Some("Table 5, p. 18".into()),
+                    ..PinElectrical::default()
                 });
                 func.id
             }

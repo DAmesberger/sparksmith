@@ -435,11 +435,6 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_false(b: &bool) -> bool {
-    !*b
-}
-
 /// The most pages a pin table may run over.
 pub const MAX_PIN_TABLE_PAGES: u32 = 8;
 

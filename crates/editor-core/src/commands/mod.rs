@@ -9,6 +9,7 @@ mod library;
 pub(crate) mod marking;
 pub(crate) mod model3d;
 pub(crate) mod pinout;
+pub mod ratings;
 pub mod spatial;
 pub mod working_package;
 

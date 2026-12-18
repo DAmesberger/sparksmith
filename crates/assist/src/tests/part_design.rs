@@ -5248,6 +5248,10 @@ fn absent_form_never_recommends_unrelated_connectors_and_fails_closed() -> Falli
         ran.person.shown.is_empty(),
         "no unrelated connector choice card should be shown: {:?}",
         ran.person.shown
+    );
+    Ok(())
+}
+
 /// Full-scale end-to-end test exercising 51 rows / 57 terminals / 277 functions /
 /// 19 peripherals (all with descriptive non-type-map types) through the real
 /// compiled `part-design.wasm` plugin: chunked extraction, chunked voting with

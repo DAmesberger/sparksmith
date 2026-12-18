@@ -7,6 +7,6 @@ T2    0.300     plated      hit    via         none         46  cross
 T3    0.600     plated      slot   component   none          4  square
 T4    1.005     plated      hit    component   none         28  triangle
 T5    0.650     non-plated  hit    mechanical  none          2  x
-T6    2.700     non-plated  hit    mechanical  none          3  diamond
+T6    2.700     non-plated  hit    mechanical  none          4  diamond
 
-Holes: 92 (87 plated, 5 non-plated), of which 4 routed slots.
+Holes: 93 (87 plated, 6 non-plated), of which 4 routed slots.

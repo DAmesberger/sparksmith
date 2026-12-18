@@ -1619,13 +1619,13 @@ mod build_board_tests {
             },
             Need {
                 module: "schematic".into(),
-                major: 2,
-                minor: 1,
+                major: 3,
+                minor: 0,
             },
             Need {
                 module: "rules".into(),
-                major: 2,
-                minor: 1,
+                major: 3,
+                minor: 0,
             },
             Need {
                 module: "plan".into(),
@@ -1639,18 +1639,18 @@ mod build_board_tests {
             },
             Need {
                 module: "model3d".into(),
-                major: 3,
-                minor: 2,
+                major: 4,
+                minor: 0,
             },
             Need {
                 module: "checks".into(),
-                major: 2,
-                minor: 1,
+                major: 3,
+                minor: 0,
             },
             Need {
                 module: "fab".into(),
-                major: 2,
-                minor: 1,
+                major: 3,
+                minor: 0,
             },
             Need {
                 module: "assist".into(),

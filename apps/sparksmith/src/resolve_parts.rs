@@ -1236,6 +1236,9 @@ pub fn demo_part(engine: &mut Engine, mpn: &str) -> sparksmith_core::Result<Part
             },
             field: r.field,
             value: r.value,
+            kind: None,
+            conditions: Vec::new(),
+            citation: None,
         })
         .collect();
     let binding = engine

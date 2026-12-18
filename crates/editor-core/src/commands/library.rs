@@ -22,7 +22,6 @@ use crate::model::PhysicalChoice;
 use crate::units::PointNm;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// A datasheet cited by a new Part. Its source is recorded even if
@@ -957,7 +956,7 @@ fn apply_datasheet(
     body: library::ComponentDefinition,
     sheet: &PartDatasheet,
 ) -> Result<()> {
-    library::ratings::apply_datasheet(document, part, body, sheet, |doc, bundle| {
+    super::ratings::apply_datasheet(document, part, body, sheet, |doc, bundle| {
         import_bundle(doc, bundle).map(|_| ())
     })
 }

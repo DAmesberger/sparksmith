@@ -485,6 +485,67 @@
     }
   },
   {
+    "id": "setting/library",
+    "title": "Library",
+    "summary": "Local library preferences (Settings › Libraries): auto-saving designed parts and tracking whether the default `\"My Local Library\"` was dismissed.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "additionalProperties": false,
+        "description": "Local library preferences (Settings › Libraries): auto-saving designed\nparts and tracking whether the default `\"My Local Library\"` was dismissed.",
+        "properties": {
+          "auto_save_designed_parts": {
+            "default": true,
+            "description": "Automatically promote newly designed custom / device-specific parts\ninto the default writable local library (`\"My Local Library\"`).",
+            "type": "boolean"
+          },
+          "default_local_library_dismissed": {
+            "description": "Set when the user explicitly removes the auto-provisioned\n`\"My Local Library\"` source so it is not recreated on the next launch.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/library.auto_save_designed_parts",
+    "title": "Auto save designed parts",
+    "summary": "Automatically promote newly designed custom / device-specific parts into the default writable local library (`\"My Local Library\"`).",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "default": true,
+        "description": "Automatically promote newly designed custom / device-specific parts\ninto the default writable local library (`\"My Local Library\"`).",
+        "type": "boolean"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/library.default_local_library_dismissed",
+    "title": "Default local library dismissed",
+    "summary": "Set when the user explicitly removes the auto-provisioned `\"My Local Library\"` source so it is not recreated on the next launch.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "description": "Set when the user explicitly removes the auto-provisioned\n`\"My Local Library\"` source so it is not recreated on the next launch.",
+        "type": "boolean"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
     "id": "setting/lists",
     "title": "Lists",
     "summary": "Row density, reduced motion and saved list filters.",

@@ -13331,6 +13331,48 @@
           ]
         },
         {
+          "key": "body_length_max",
+          "label": "Maximum body length (x)",
+          "help": "Maximum body length (x) from the drawing's tolerance; 0 uses body_length. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        },
+        {
+          "key": "body_width_max",
+          "label": "Maximum body width (y)",
+          "help": "Maximum body width (y) from the drawing's tolerance; 0 uses body_width. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        },
+        {
+          "key": "body_height_max",
+          "label": "Maximum body height (z)",
+          "help": "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        },
+        {
           "key": "body_height",
           "label": "Body height",
           "type": {
@@ -13501,6 +13543,48 @@
             "length": {
               "min_nm": -5000000,
               "max_nm": 5000000
+            }
+          },
+          "default": 0,
+          "group": "lands",
+          "tier": "advanced"
+        },
+        {
+          "key": "land_row_span",
+          "label": "Land row centre span",
+          "help": "Explicit centre-to-centre span between opposite land rows across y (and x on a square four-sided package); 0 uses the foot centre plus land_offset.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "lands",
+          "tier": "advanced"
+        },
+        {
+          "key": "land_inner_span",
+          "label": "Land inner span",
+          "help": "Explicit inner-to-inner land extent between opposite rows; 0 when not given.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "lands",
+          "tier": "advanced"
+        },
+        {
+          "key": "land_outer_span",
+          "label": "Land outer span",
+          "help": "Explicit outer-to-outer land extent between opposite rows; 0 when not given.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
             }
           },
           "default": 0,
@@ -15174,6 +15258,9 @@
       "generator/gull-wing#pitch",
       "generator/gull-wing#body_length",
       "generator/gull-wing#body_width",
+      "generator/gull-wing#body_length_max",
+      "generator/gull-wing#body_width_max",
+      "generator/gull-wing#body_height_max",
       "generator/gull-wing#body_height",
       "generator/gull-wing#standoff",
       "generator/gull-wing#span",
@@ -15185,6 +15272,9 @@
       "generator/gull-wing#land_width",
       "generator/gull-wing#land_length",
       "generator/gull-wing#land_offset",
+      "generator/gull-wing#land_row_span",
+      "generator/gull-wing#land_inner_span",
+      "generator/gull-wing#land_outer_span",
       "generator/gull-wing#pin1_bevel",
       "generator/gull-wing#marking",
       "generator/gull-wing#marking_height",
@@ -15255,6 +15345,35 @@
     ]
   },
   {
+    "id": "generator/gull-wing#body_height_max",
+    "title": "Maximum body height (z)",
+    "summary": "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_height_max",
+          "label": "Maximum body height (z)",
+          "help": "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
     "id": "generator/gull-wing#body_length",
     "title": "Body length (x)",
     "summary": "Body length (x)",
@@ -15280,6 +15399,35 @@
             "pitch",
             "lead_width"
           ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
+    "id": "generator/gull-wing#body_length_max",
+    "title": "Maximum body length (x)",
+    "summary": "Maximum body length (x) from the drawing's tolerance; 0 uses body_length. The courtyard encloses this.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_length_max",
+          "label": "Maximum body length (x)",
+          "help": "Maximum body length (x) from the drawing's tolerance; 0 uses body_length. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
         }
       ],
       "presets": []
@@ -15322,6 +15470,35 @@
     ]
   },
   {
+    "id": "generator/gull-wing#body_width_max",
+    "title": "Maximum body width (y)",
+    "summary": "Maximum body width (y) from the drawing's tolerance; 0 uses body_width. The courtyard encloses this.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_width_max",
+          "label": "Maximum body width (y)",
+          "help": "Maximum body width (y) from the drawing's tolerance; 0 uses body_width. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
     "id": "generator/gull-wing#foot_length",
     "title": "Foot length",
     "summary": "Foot length",
@@ -15340,6 +15517,35 @@
           },
           "default": 835000,
           "group": "leads",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
+    "id": "generator/gull-wing#land_inner_span",
+    "title": "Land inner span",
+    "summary": "Explicit inner-to-inner land extent between opposite rows; 0 when not given.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "land_inner_span",
+          "label": "Land inner span",
+          "help": "Explicit inner-to-inner land extent between opposite rows; 0 when not given.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "lands",
           "tier": "advanced"
         }
       ],
@@ -15408,6 +15614,35 @@
     ]
   },
   {
+    "id": "generator/gull-wing#land_outer_span",
+    "title": "Land outer span",
+    "summary": "Explicit outer-to-outer land extent between opposite rows; 0 when not given.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "land_outer_span",
+          "label": "Land outer span",
+          "help": "Explicit outer-to-outer land extent between opposite rows; 0 when not given.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "lands",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
     "id": "generator/gull-wing#land_pattern",
     "title": "Land pattern",
     "summary": "The lands as given (a manufacturer's land pattern, or a board's own lands), one pad per item, each the generator ABI's pad in JSON in the package frame: key, terminal (a package terminal, or empty for a non-plated hole or a mechanical or fiducial pad), shape, at, rot_mdeg, side, hole, mask, paste, number, kind. Empty: the generator's own lands.",
@@ -15430,6 +15665,35 @@
             }
           },
           "default": [],
+          "group": "lands",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
+    "id": "generator/gull-wing#land_row_span",
+    "title": "Land row centre span",
+    "summary": "Explicit centre-to-centre span between opposite land rows across y (and x on a square four-sided package); 0 uses the foot centre plus land_offset.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "land_row_span",
+          "label": "Land row centre span",
+          "help": "Explicit centre-to-centre span between opposite land rows across y (and x on a square four-sided package); 0 uses the foot centre plus land_offset.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
           "group": "lands",
           "tier": "advanced"
         }
@@ -25558,6 +25822,48 @@
           ]
         },
         {
+          "key": "body_length_max",
+          "label": "Maximum body length (x)",
+          "help": "Maximum body length (x) from the drawing's tolerance; 0 uses body_length. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 30000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        },
+        {
+          "key": "body_width_max",
+          "label": "Maximum body width (y)",
+          "help": "Maximum body width (y) from the drawing's tolerance; 0 uses body_width. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 30000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        },
+        {
+          "key": "body_height_max",
+          "label": "Maximum body height (z)",
+          "help": "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 5000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        },
+        {
           "key": "body_height",
           "label": "Body height",
           "type": {
@@ -25640,6 +25946,69 @@
           ]
         },
         {
+          "key": "thermal_via_count",
+          "label": "Thermal via count",
+          "help": "Number of thermal vias recommended in the exposed pad by the datasheet (0: none specified). Retained as layout guidance when vias are not emitted directly in the footprint.",
+          "type": {
+            "count": {
+              "min": 0,
+              "max": 64
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "exposed_pad",
+            "values": [
+              true
+            ]
+          }
+        },
+        {
+          "key": "thermal_via_drill",
+          "label": "Thermal via drill",
+          "help": "Recommended finished drill diameter for exposed-pad thermal vias (0: not specified).",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 2000000
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "exposed_pad",
+            "values": [
+              true
+            ]
+          }
+        },
+        {
+          "key": "thermal_via_pitch",
+          "label": "Thermal via pitch",
+          "help": "Recommended centre-to-centre pitch of exposed-pad thermal vias (0: not specified).",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 10000000
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "exposed_pad",
+            "values": [
+              true
+            ]
+          }
+        },
+        {
           "key": "mask_web",
           "label": "Least mask web",
           "help": "The least solder-mask web between two lands; the project's mask rules fill it.",
@@ -25712,6 +26081,48 @@
             "length": {
               "min_nm": -10000000,
               "max_nm": 10000000
+            }
+          },
+          "default": 0,
+          "group": "lands",
+          "tier": "advanced"
+        },
+        {
+          "key": "land_row_span",
+          "label": "Land row centre span",
+          "help": "Explicit centre-to-centre span between opposite land rows across y (and x on a square four-sided package); 0 uses land_offset or the estimate.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 60000000
+            }
+          },
+          "default": 0,
+          "group": "lands",
+          "tier": "advanced"
+        },
+        {
+          "key": "land_inner_span",
+          "label": "Land inner span",
+          "help": "Explicit inner-to-inner land extent between opposite rows (e.g. a drawing's inner land span); 0 when not given.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 60000000
+            }
+          },
+          "default": 0,
+          "group": "lands",
+          "tier": "advanced"
+        },
+        {
+          "key": "land_outer_span",
+          "label": "Land outer span",
+          "help": "Explicit outer-to-outer land extent between opposite rows (e.g. a drawing's outer land span); 0 when not given.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 60000000
             }
           },
           "default": 0,
@@ -27892,15 +28303,24 @@
       "generator/no-lead#terminal_width",
       "generator/no-lead#body_length",
       "generator/no-lead#body_width",
+      "generator/no-lead#body_length_max",
+      "generator/no-lead#body_width_max",
+      "generator/no-lead#body_height_max",
       "generator/no-lead#body_height",
       "generator/no-lead#exposed_pad",
       "generator/no-lead#pad_length",
       "generator/no-lead#pad_width",
+      "generator/no-lead#thermal_via_count",
+      "generator/no-lead#thermal_via_drill",
+      "generator/no-lead#thermal_via_pitch",
       "generator/no-lead#mask_web",
       "generator/no-lead#pad_clearance",
       "generator/no-lead#land_width",
       "generator/no-lead#land_length",
       "generator/no-lead#land_offset",
+      "generator/no-lead#land_row_span",
+      "generator/no-lead#land_inner_span",
+      "generator/no-lead#land_outer_span",
       "generator/no-lead#construction",
       "generator/no-lead#wettable_flank",
       "generator/no-lead#pullback",
@@ -27988,6 +28408,35 @@
     ]
   },
   {
+    "id": "generator/no-lead#body_height_max",
+    "title": "Maximum body height (z)",
+    "summary": "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_height_max",
+          "label": "Maximum body height (z)",
+          "help": "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 5000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/no-lead"
+    ]
+  },
+  {
     "id": "generator/no-lead#body_length",
     "title": "Body length (x)",
     "summary": "Body length (x)",
@@ -28025,6 +28474,35 @@
     ]
   },
   {
+    "id": "generator/no-lead#body_length_max",
+    "title": "Maximum body length (x)",
+    "summary": "Maximum body length (x) from the drawing's tolerance; 0 uses body_length. The courtyard encloses this.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_length_max",
+          "label": "Maximum body length (x)",
+          "help": "Maximum body length (x) from the drawing's tolerance; 0 uses body_length. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 30000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/no-lead"
+    ]
+  },
+  {
     "id": "generator/no-lead#body_width",
     "title": "Body width (y)",
     "summary": "Body width (y)",
@@ -28053,6 +28531,35 @@
             "terminal_length",
             "pullback"
           ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/no-lead"
+    ]
+  },
+  {
+    "id": "generator/no-lead#body_width_max",
+    "title": "Maximum body width (y)",
+    "summary": "Maximum body width (y) from the drawing's tolerance; 0 uses body_width. The courtyard encloses this.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_width_max",
+          "label": "Maximum body width (y)",
+          "help": "Maximum body width (y) from the drawing's tolerance; 0 uses body_width. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 30000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
         }
       ],
       "presets": []
@@ -28419,6 +28926,35 @@
     ]
   },
   {
+    "id": "generator/no-lead#land_inner_span",
+    "title": "Land inner span",
+    "summary": "Explicit inner-to-inner land extent between opposite rows (e.g. a drawing's inner land span); 0 when not given.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "land_inner_span",
+          "label": "Land inner span",
+          "help": "Explicit inner-to-inner land extent between opposite rows (e.g. a drawing's inner land span); 0 when not given.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 60000000
+            }
+          },
+          "default": 0,
+          "group": "lands",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/no-lead"
+    ]
+  },
+  {
     "id": "generator/no-lead#land_length",
     "title": "Land length",
     "summary": "The recommended land pattern's land length; 0 for the estimate from the terminal.",
@@ -28477,6 +29013,35 @@
     ]
   },
   {
+    "id": "generator/no-lead#land_outer_span",
+    "title": "Land outer span",
+    "summary": "Explicit outer-to-outer land extent between opposite rows (e.g. a drawing's outer land span); 0 when not given.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "land_outer_span",
+          "label": "Land outer span",
+          "help": "Explicit outer-to-outer land extent between opposite rows (e.g. a drawing's outer land span); 0 when not given.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 60000000
+            }
+          },
+          "default": 0,
+          "group": "lands",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/no-lead"
+    ]
+  },
+  {
     "id": "generator/no-lead#land_pattern",
     "title": "Land pattern",
     "summary": "The lands as given (a manufacturer's land pattern, or a board's own lands), one pad per item, each the generator ABI's pad in JSON in the package frame: key, terminal (a package terminal, or empty for a non-plated hole or a mechanical or fiducial pad), shape, at, rot_mdeg, side, hole, mask, paste, number, kind. Empty: the generator's own lands.",
@@ -28499,6 +29064,35 @@
             }
           },
           "default": [],
+          "group": "lands",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/no-lead"
+    ]
+  },
+  {
+    "id": "generator/no-lead#land_row_span",
+    "title": "Land row centre span",
+    "summary": "Explicit centre-to-centre span between opposite land rows across y (and x on a square four-sided package); 0 uses land_offset or the estimate.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "land_row_span",
+          "label": "Land row centre span",
+          "help": "Explicit centre-to-centre span between opposite land rows across y (and x on a square four-sided package); 0 uses land_offset or the estimate.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 60000000
+            }
+          },
+          "default": 0,
           "group": "lands",
           "tier": "advanced"
         }
@@ -29309,6 +29903,114 @@
           "derived_from": [
             "sides"
           ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/no-lead"
+    ]
+  },
+  {
+    "id": "generator/no-lead#thermal_via_count",
+    "title": "Thermal via count",
+    "summary": "Number of thermal vias recommended in the exposed pad by the datasheet (0: none specified). Retained as layout guidance when vias are not emitted directly in the footprint.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "thermal_via_count",
+          "label": "Thermal via count",
+          "help": "Number of thermal vias recommended in the exposed pad by the datasheet (0: none specified). Retained as layout guidance when vias are not emitted directly in the footprint.",
+          "type": {
+            "count": {
+              "min": 0,
+              "max": 64
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "exposed_pad",
+            "values": [
+              true
+            ]
+          }
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/no-lead"
+    ]
+  },
+  {
+    "id": "generator/no-lead#thermal_via_drill",
+    "title": "Thermal via drill",
+    "summary": "Recommended finished drill diameter for exposed-pad thermal vias (0: not specified).",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "thermal_via_drill",
+          "label": "Thermal via drill",
+          "help": "Recommended finished drill diameter for exposed-pad thermal vias (0: not specified).",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 2000000
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "exposed_pad",
+            "values": [
+              true
+            ]
+          }
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/no-lead"
+    ]
+  },
+  {
+    "id": "generator/no-lead#thermal_via_pitch",
+    "title": "Thermal via pitch",
+    "summary": "Recommended centre-to-centre pitch of exposed-pad thermal vias (0: not specified).",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "thermal_via_pitch",
+          "label": "Thermal via pitch",
+          "help": "Recommended centre-to-centre pitch of exposed-pad thermal vias (0: not specified).",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 10000000
+            }
+          },
+          "default": 0,
+          "group": "exposed pad",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "exposed_pad",
+            "values": [
+              true
+            ]
+          }
         }
       ],
       "presets": []
@@ -35210,13 +35912,17 @@
         {
           "key": "construction",
           "label": "Construction",
-          "help": "A moulded body with gull-wing leads, or a PLCC LED's white body with a clear-filled cavity over its chips, its leads folded down the sides and under it (5050 addressable LEDs).",
+          "help": "A moulded body with gull-wing leads, flat straight projecting leads on the seating plane (SOT-666, SOT-563, SC-89), or a PLCC LED's white body with a clear-filled cavity over its chips, its leads folded down the sides and under it (5050 addressable LEDs).",
           "type": {
             "enum": {
               "choices": [
                 {
                   "key": "moulded",
                   "label": "Moulded, gull-wing leads"
+                },
+                {
+                  "key": "flat",
+                  "label": "Moulded, flat straight leads"
                 },
                 {
                   "key": "led_plcc",
@@ -35766,6 +36472,48 @@
           },
           "basis": "cited",
           "note": "From Diodes' AP2112 datasheet (https://www.diodes.com/assets/Datasheets/AP2112.pdf, DS39724 Rev. 2 - 2, June 2017). Package, p. 14 SOT25 outline, typical values: body H 3.00 by B 1.60 mm, C 2.80 mm over the leads, pitch D 0.95, lead width A 0.38, thickness M 0.15, foot L 0.40, standoff J 0.05, overall height K 1.10 (so the moulding is 1.05 above the standoff). Lands, p. 14 suggested pad layout: X 0.55 by Y 0.80, rows C1 2.40 apart, C2 0.95. Pins, p. 1 pin assignments (SOT25, top view) and p. 2 pin descriptions: 1 VIN (input voltage) power input, 2 GND, 3 EN (chip enable, high on) an input, 4 NC (no connection, shown on the SOT25 pin assignment) not connected, 5 VOUT power output; counter-clockwise from above, pin 5 opposite pin 1 and pin 4 opposite pin 3. Ordering code and top mark, p. 12 ordering information: AP2112K-3.3TRG1, SOT25, 3.3 V, marking ID G3P (p. 13: the maker's logo before it, which is not drawn; no pin-1 dot). Application, p. 2: 1 µF ceramic X7R or X5R input and output capacitors."
+        },
+        {
+          "key": "tabbed-sot-666",
+          "name": "SOT-666",
+          "aliases": [
+            "SOT-666",
+            "SOT666"
+          ],
+          "description": "Flat straight-lead small outline transistor, 6 leads at 0.50 mm, body 1.60 × 1.20 × 0.55 mm, 1.60 mm over the leads; lands 0.30 × 0.99 mm, rows 1.61 mm apart centre to centre.",
+          "params": {
+            "body_height": 550000,
+            "body_length": 1600000,
+            "body_width": 1200000,
+            "construction": "flat",
+            "foot_length": 200000,
+            "land_length": 990000,
+            "land_span": 1610000,
+            "land_width": 300000,
+            "lands": "explicit",
+            "lead_thickness": 130000,
+            "lead_width": 250000,
+            "leads_n": 3,
+            "leads_s": 3,
+            "marking": [
+              "{mpn}"
+            ],
+            "marking_height": 300000,
+            "marking_pin1_dot": true,
+            "pitch": 500000,
+            "span": 1600000,
+            "standoff": 0,
+            "step_n": 1,
+            "step_s": 1,
+            "tab": "none"
+          },
+          "citation": {
+            "document": "STMicroelectronics DS4260, SOT-666 package outline (Fig. 20, Table 4) and recommended land pattern (Fig. 21)",
+            "revision": "Rev 7",
+            "page": 14
+          },
+          "basis": "cited",
+          "note": "Generic SOT-666 package (two rows of 3 flat, straight projecting leads at 0.50 mm pitch, no gull-wing bends): body D 1.60 (1.50–1.70) × E1 1.20 (1.10–1.30) × A 0.55 (0.45–0.62) mm, lead span E 1.60 (1.50–1.70) mm, lead width b 0.25 (0.17–0.34) mm, thickness A3 0.13 (0.08–0.18) mm, projection L2 0.20 (0.10–0.30) mm. Recommended lands (p. 15 Fig. 21): six 0.30 × 0.99 mm pads at 0.50 mm pitch, 0.62 mm inside gap and 2.60 mm outside span (1.61 mm centre-to-centre row span)."
         }
       ]
     },
@@ -35921,7 +36669,7 @@
   {
     "id": "generator/tabbed#construction",
     "title": "Construction",
-    "summary": "A moulded body with gull-wing leads, or a PLCC LED's white body with a clear-filled cavity over its chips, its leads folded down the sides and under it (5050 addressable LEDs).",
+    "summary": "A moulded body with gull-wing leads, flat straight projecting leads on the seating plane (SOT-666, SOT-563, SC-89), or a PLCC LED's white body with a clear-filled cavity over its chips, its leads folded down the sides and under it (5050 addressable LEDs).",
     "since": "0.1.0",
     "facts": {
       "kind": "generator",
@@ -35929,13 +36677,17 @@
         {
           "key": "construction",
           "label": "Construction",
-          "help": "A moulded body with gull-wing leads, or a PLCC LED's white body with a clear-filled cavity over its chips, its leads folded down the sides and under it (5050 addressable LEDs).",
+          "help": "A moulded body with gull-wing leads, flat straight projecting leads on the seating plane (SOT-666, SOT-563, SC-89), or a PLCC LED's white body with a clear-filled cavity over its chips, its leads folded down the sides and under it (5050 addressable LEDs).",
           "type": {
             "enum": {
               "choices": [
                 {
                   "key": "moulded",
                   "label": "Moulded, gull-wing leads"
+                },
+                {
+                  "key": "flat",
+                  "label": "Moulded, flat straight leads"
                 },
                 {
                   "key": "led_plcc",
@@ -38356,7 +39108,7 @@
         {
           "key": "standoff_basis",
           "label": "Standoff",
-          "help": "Estimated: an axial or radial body on the board, a DIP 0.5 mm and a TO body 1 mm above it.",
+          "help": "Estimated: an axial or radial body on the board, a DIP 0.51 mm and a TO body 1 mm above it.",
           "type": {
             "enum": {
               "choices": [
@@ -38378,6 +39130,20 @@
         {
           "key": "standoff",
           "label": "Body underside above the board",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 20000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        },
+        {
+          "key": "min_standoff",
+          "label": "Minimum standoff",
+          "help": "The drawing's minimum body standoff above the board; 0 when not specified. The modelled standoff must be at least this.",
           "type": {
             "length": {
               "min_nm": 0,
@@ -38504,6 +39270,105 @@
             "construction",
             "lead_pitch"
           ]
+        },
+        {
+          "key": "body_length_max",
+          "label": "Maximum body length",
+          "help": "Maximum body length from the drawing's tolerance; 0 uses body_length. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 100000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "not_equals",
+            "param": "construction",
+            "values": [
+              "radial"
+            ]
+          },
+          "derived_from": [
+            "construction",
+            "pins",
+            "lead_pitch"
+          ]
+        },
+        {
+          "key": "body_width_max",
+          "label": "Maximum body width (DIP, TO)",
+          "help": "Maximum body width from the drawing's tolerance; 0 uses body_width. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 50000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "construction",
+            "values": [
+              "dip",
+              "to"
+            ]
+          },
+          "derived_from": [
+            "construction",
+            "row_pitch"
+          ]
+        },
+        {
+          "key": "body_diameter_max",
+          "label": "Maximum body diameter (axial, radial)",
+          "help": "Maximum body diameter from the drawing's tolerance; 0 uses body_diameter. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 50000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "construction",
+            "values": [
+              "axial",
+              "radial"
+            ]
+          },
+          "derived_from": [
+            "construction",
+            "lead_pitch"
+          ]
+        },
+        {
+          "key": "body_height_max",
+          "label": "Maximum body height (radial, DIP, TO)",
+          "help": "Maximum body height from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 100000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "not_equals",
+            "param": "construction",
+            "values": [
+              "axial"
+            ]
+          }
         },
         {
           "key": "symbol",
@@ -38651,7 +39516,9 @@
           "params": {
             "body_height": 3300000,
             "body_length": 9270000,
+            "body_length_max": 10160000,
             "body_width": 6350000,
+            "body_width_max": 7110000,
             "construction": "dip",
             "lead_below": 3300000,
             "lead_diameter": 460000,
@@ -39217,11 +40084,16 @@
       "generator/tht#bend_radius",
       "generator/tht#standoff_basis",
       "generator/tht#standoff",
+      "generator/tht#min_standoff",
       "generator/tht#row_pitch",
       "generator/tht#body_length",
       "generator/tht#body_width",
       "generator/tht#body_height",
       "generator/tht#body_diameter",
+      "generator/tht#body_length_max",
+      "generator/tht#body_width_max",
+      "generator/tht#body_diameter_max",
+      "generator/tht#body_height_max",
       "generator/tht#symbol",
       "generator/tht#resistor_style",
       "generator/tht#marking_height",
@@ -39332,6 +40204,47 @@
     ]
   },
   {
+    "id": "generator/tht#body_diameter_max",
+    "title": "Maximum body diameter (axial, radial)",
+    "summary": "Maximum body diameter from the drawing's tolerance; 0 uses body_diameter. The courtyard encloses this.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_diameter_max",
+          "label": "Maximum body diameter (axial, radial)",
+          "help": "Maximum body diameter from the drawing's tolerance; 0 uses body_diameter. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 50000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "construction",
+            "values": [
+              "axial",
+              "radial"
+            ]
+          },
+          "derived_from": [
+            "construction",
+            "lead_pitch"
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/tht"
+    ]
+  },
+  {
     "id": "generator/tht#body_height",
     "title": "Body height (radial, DIP, TO)",
     "summary": "Body height (radial, DIP, TO)",
@@ -39349,6 +40262,42 @@
             }
           },
           "default": 3300000,
+          "group": "body",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "not_equals",
+            "param": "construction",
+            "values": [
+              "axial"
+            ]
+          }
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/tht"
+    ]
+  },
+  {
+    "id": "generator/tht#body_height_max",
+    "title": "Maximum body height (radial, DIP, TO)",
+    "summary": "Maximum body height from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_height_max",
+          "label": "Maximum body height (radial, DIP, TO)",
+          "help": "Maximum body height from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 100000000
+            }
+          },
+          "default": 0,
           "group": "body",
           "tier": "advanced",
           "visible_when": {
@@ -39385,6 +40334,47 @@
           },
           "default": 9270000,
           "group": "body",
+          "visible_when": {
+            "kind": "not_equals",
+            "param": "construction",
+            "values": [
+              "radial"
+            ]
+          },
+          "derived_from": [
+            "construction",
+            "pins",
+            "lead_pitch"
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/tht"
+    ]
+  },
+  {
+    "id": "generator/tht#body_length_max",
+    "title": "Maximum body length",
+    "summary": "Maximum body length from the drawing's tolerance; 0 uses body_length. The courtyard encloses this.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_length_max",
+          "label": "Maximum body length",
+          "help": "Maximum body length from the drawing's tolerance; 0 uses body_length. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 100000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced",
           "visible_when": {
             "kind": "not_equals",
             "param": "construction",
@@ -39456,6 +40446,47 @@
             }
           },
           "default": 6350000,
+          "group": "body",
+          "tier": "advanced",
+          "visible_when": {
+            "kind": "equals",
+            "param": "construction",
+            "values": [
+              "dip",
+              "to"
+            ]
+          },
+          "derived_from": [
+            "construction",
+            "row_pitch"
+          ]
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/tht"
+    ]
+  },
+  {
+    "id": "generator/tht#body_width_max",
+    "title": "Maximum body width (DIP, TO)",
+    "summary": "Maximum body width from the drawing's tolerance; 0 uses body_width. The courtyard encloses this.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "body_width_max",
+          "label": "Maximum body width (DIP, TO)",
+          "help": "Maximum body width from the drawing's tolerance; 0 uses body_width. The courtyard encloses this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 50000000
+            }
+          },
+          "default": 0,
           "group": "body",
           "tier": "advanced",
           "visible_when": {
@@ -39667,6 +40698,35 @@
           },
           "default": 0,
           "group": "marking",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/tht"
+    ]
+  },
+  {
+    "id": "generator/tht#min_standoff",
+    "title": "Minimum standoff",
+    "summary": "The drawing's minimum body standoff above the board; 0 when not specified. The modelled standoff must be at least this.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "min_standoff",
+          "label": "Minimum standoff",
+          "help": "The drawing's minimum body standoff above the board; 0 when not specified. The modelled standoff must be at least this.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 20000000
+            }
+          },
+          "default": 0,
+          "group": "body",
           "tier": "advanced"
         }
       ],
@@ -39896,7 +40956,7 @@
   {
     "id": "generator/tht#standoff_basis",
     "title": "Standoff",
-    "summary": "Estimated: an axial or radial body on the board, a DIP 0.5 mm and a TO body 1 mm above it.",
+    "summary": "Estimated: an axial or radial body on the board, a DIP 0.51 mm and a TO body 1 mm above it.",
     "since": "0.1.0",
     "facts": {
       "kind": "generator",
@@ -39904,7 +40964,7 @@
         {
           "key": "standoff_basis",
           "label": "Standoff",
-          "help": "Estimated: an axial or radial body on the board, a DIP 0.5 mm and a TO body 1 mm above it.",
+          "help": "Estimated: an axial or radial body on the board, a DIP 0.51 mm and a TO body 1 mm above it.",
           "type": {
             "enum": {
               "choices": [

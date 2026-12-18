@@ -336,6 +336,8 @@ pub fn meaning_label(meaning: SpecMeaning) -> &'static str {
         SpecMeaning::ExactNominal => "Exact value",
         SpecMeaning::MinimumRating => "Rated at least",
         SpecMeaning::MaximumTolerance => "No wider than",
+        SpecMeaning::MaximumLimit => "Maximum limit",
+        SpecMeaning::Typical => "Typical",
     }
 }
 
@@ -403,6 +405,9 @@ pub fn new_part(set: &WorkingSet, pins: &Pins) -> PartDefinition {
             },
             field,
             value,
+            kind: None,
+            conditions: Vec::new(),
+            citation: None,
         })
         .collect();
     part
@@ -448,6 +453,9 @@ fn prefilled(
                 field: selection.field,
                 value: value.clone(),
                 meaning,
+                kind: None,
+                conditions: Vec::new(),
+                citation: None,
             }),
             None => {}
         }
@@ -1361,6 +1369,9 @@ impl PartProps {
                     field,
                     value,
                     meaning,
+                    kind: None,
+                    conditions: Vec::new(),
+                    citation: None,
                 });
             } else if let Some(index) = drop
                 && index < pending.len()
@@ -1409,6 +1420,9 @@ impl PartProps {
                         field,
                         value,
                         meaning,
+                        kind: None,
+                        conditions: Vec::new(),
+                        citation: None,
                     }),
                     // No default to start from: an empty row to type into.
                     Some((field, None, meaning)) => pending.push((field, meaning)),
@@ -2475,6 +2489,9 @@ mod tests {
                 display_unit: None,
             },
             meaning: SpecMeaning::ExactNominal,
+            kind: None,
+            conditions: Vec::new(),
+            citation: None,
         });
         editor.parts.creating = true;
         editor.parts.awaiting = true;

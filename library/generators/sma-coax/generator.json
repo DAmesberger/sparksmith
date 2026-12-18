@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "sma-coax.wasm",
-    "sha256": "f1ddffe2ede27d2ecdc20ffc88fedb53dcb0e3c170dbbea8f70698aae5ee6f91"
+    "sha256": "5a090a08000c7eb00bf80b85870b0cce8d996c050a52e31a99dad55d82f9d860"
   },
   "name": "sma-coax",
   "parts": [
