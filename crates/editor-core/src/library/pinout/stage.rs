@@ -2,24 +2,26 @@
 //! planned changes and the review items. Pure over the library and the
 //! drafts; the command layer allocates lineages and stores the result.
 use super::{
-    ChangeKind, MAX_PINOUT_NOTE, MAX_PINOUT_PERIPHERALS, MAX_PINOUT_PINS, MAX_PINOUT_RULES,
-    MAX_PINOUT_VARIANTS, MAX_ROW_NUMBERS, PINOUT_FORMAT, PinoutAccept, PinoutChange, PinoutClass,
-    PinoutDocument, PinoutPin, PinoutTarget, RULE_ROW_PREFIX, ReviewItem, ReviewReason,
+    ChangeKind, ClockEdge, MAX_PINOUT_NOTE, MAX_PINOUT_PERIPHERALS, MAX_PINOUT_PINS,
+    MAX_PINOUT_RULES, MAX_PINOUT_VARIANTS, MAX_ROW_NUMBERS, PINOUT_FORMAT, PinPolarity,
+    PinoutAccept, PinoutChange, PinoutClass, PinoutDocument, PinoutPin, PinoutTarget,
+    RULE_ROW_PREFIX, ReviewItem, ReviewReason,
 };
 use crate::diagnostics::FindingCode;
 use crate::diagnostics::{Error, Finding, ObjectRef, Result, Stage};
 use crate::functions::rules::{MAX_RULE_SOURCE, PinRule, PinRuleScript};
 use crate::functions::{
-    Drive, Function, MAX_FUNCTIONS, MAX_INTERFACE_ID, MAX_ROLES, MuxCode, OutputEnable,
-    PinElectrical, PinOption, Resource, ResourceRole, Role, TerminalFunctions,
+    Drive, EnablePolarity, Function, MAX_FUNCTIONS, MAX_INTERFACE_ID, MAX_ROLES, MuxCode,
+    OutputEnable, PinElectrical, PinOption, Resource, ResourceRole, Role, TerminalFunctions,
 };
 use crate::ids::{
     BindingRef, DefinitionId, FunctionId, MAX_LABEL, PackageRef, PackageTerminalId, ResourceId,
     Revision, RoleId, RuleId, SymbolRef, TerminalId,
 };
 use crate::library::{
-    BindingDefinition, ComponentDefinition, Definition, DefinitionMeta, Drafts, Library, MAX_NOTE,
-    PackageDefinition, PackageTerminal, SymbolDefinition, Terminal, TerminalClass, TerminalMap,
+    BindingDefinition, ComponentDefinition, Decorations, Definition, DefinitionMeta, Drafts,
+    Library, MAX_NOTE, PackageDefinition, PackageTerminal, SymbolDefinition, Terminal,
+    TerminalClass, TerminalMap,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1166,11 +1168,204 @@ fn provenance(document: &PinoutDocument) -> String {
     text.chars().take(MAX_NOTE / 4).collect()
 }
 
+/// Whether a pin name uses standard active-low notation (leading `/`, `~`, `!`;
+/// trailing `#`, `/`, `\`, `_N`, `_B`; combining overbar `\u{0304}`/`\u{0305}`;
+/// or leading lowercase `n` followed by an ASCII uppercase letter such as `nCS`).
+fn name_looks_active_low(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('\u{0304}') || trimmed.contains('\u{0305}') {
+        return true;
+    }
+    if trimmed.starts_with(['/', '~', '!']) || trimmed.ends_with(['#', '/', '\\']) {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'n' && bytes[1].is_ascii_uppercase() {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    (upper.ends_with("_N") && upper.len() > 2) || (upper.ends_with("_B") && upper.len() > 2)
+}
+
+/// Whether a pin note describes active-low polarity in prose.
+fn note_hints_active_low(note: &str) -> bool {
+    let lower = note.to_ascii_lowercase();
+    [
+        "active-low",
+        "active low",
+        "low-active",
+        "active when low",
+        "inverted",
+        "overbar",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Whether a peripheral role label designates a clock signal.
+fn role_is_clock(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "clk"
+            | "sclk"
+            | "sck"
+            | "scl"
+            | "bclk"
+            | "mclk"
+            | "lrclk"
+            | "pclk"
+            | "xclk"
+            | "rclk"
+            | "srclk"
+            | "clock"
+            | "tck"
+            | "swclk"
+            | "refclk"
+            | "lclk"
+    )
+}
+
+/// Whether a pin name clearly looks like a clock pin (token-level check).
+fn name_looks_clock(name: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            let up = tok.to_ascii_uppercase();
+            matches!(
+                up.as_str(),
+                "CLK"
+                    | "CLOCK"
+                    | "SCK"
+                    | "SCLK"
+                    | "SCL"
+                    | "TCK"
+                    | "SWCLK"
+                    | "RCLK"
+                    | "SRCLK"
+                    | "BCLK"
+                    | "MCLK"
+                    | "PCLK"
+                    | "XCLK"
+                    | "LRCLK"
+                    | "REFCLK"
+                    | "LCLK"
+                    | "CP"
+                    | "SHCP"
+                    | "STCP"
+            ) || (up.len() > 3 && up.ends_with("CLK"))
+        })
+}
+
+/// Derive symbol [`Decorations`] (`inverted`, `clock`) for each mapped terminal
+/// from structured pinout metadata (`polarity`, `clock_edge`, `output_enable`,
+/// naming conventions, and clock roles), and emit explicit
+/// [`ReviewReason::AmbiguousDecoration`] items when decoration semantics are
+/// conflicting or underspecified.
+fn derive_pin_decorations(
+    document: &PinoutDocument,
+    rows: &[(&PinoutPin, TerminalId)],
+    out_review: &mut Vec<ReviewItem>,
+) -> BTreeMap<TerminalId, Decorations> {
+    let mut oe_active_low: BTreeSet<&str> = BTreeSet::new();
+    for pin in &document.pins {
+        for func in &pin.functions {
+            if let Some(oe) = &func.output_enable
+                && oe.polarity == EnablePolarity::ActiveLow
+            {
+                oe_active_low.insert(oe.control.trim());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (pin, terminal) in rows {
+        let name_low = name_looks_active_low(&pin.name);
+        let oe_low = oe_active_low.contains(pin.name.trim());
+        let falling = pin.clock_edge == Some(ClockEdge::Falling);
+        let role_clock = pin
+            .functions
+            .iter()
+            .filter_map(|f| f.role.as_deref())
+            .any(role_is_clock);
+        let inverted = match pin.polarity {
+            Some(PinPolarity::ActiveLow) => true,
+            Some(PinPolarity::ActiveHigh) => false,
+            None => falling || oe_low || name_low,
+        };
+        let clock = pin.clock_edge.is_some() || role_clock;
+
+        if pin.polarity == Some(PinPolarity::ActiveHigh) && (name_low || oe_low || falling) {
+            out_review.push(ReviewItem {
+                row: pin.row.clone(),
+                reason: ReviewReason::Uncertain,
+                message: format!(
+                    "Ambiguous decoration: ‘{}’ declares polarity active_high, which conflicts with its active-low name, falling clock edge, or active-low output_enable reference; confirm symbol inversion bubble.",
+                    pin.name
+                ),
+            });
+        } else if pin.polarity.is_none()
+            && !inverted
+            && pin.note.as_deref().is_some_and(note_hints_active_low)
+        {
+            out_review.push(ReviewItem {
+                row: pin.row.clone(),
+                reason: ReviewReason::Uncertain,
+                message: format!(
+                    "Ambiguous decoration: ‘{}’ mentions active-low/inverted behavior in its note without an explicit polarity field; confirm whether the symbol pin should have an inversion bubble.",
+                    pin.name
+                ),
+            });
+        }
+        if pin.clock_edge.is_none() && !clock && name_looks_clock(&pin.name) {
+            out_review.push(ReviewItem {
+                row: pin.row.clone(),
+                reason: ReviewReason::Uncertain,
+                message: format!(
+                    "Ambiguous decoration: ‘{}’ looks like a clock pin without an explicit clock_edge or clock peripheral role; confirm whether the symbol pin should have a clock triangle.",
+                    pin.name
+                ),
+            });
+        }
+
+        if inverted || clock {
+            out.insert(*terminal, Decorations { inverted, clock });
+        }
+    }
+    out
+}
+
+/// Apply derived pin [`Decorations`] to every matching pin in `symbol`.
+/// Returns `true` if any pin decoration changed.
+fn apply_pin_decorations(
+    symbol: &mut SymbolDefinition,
+    decorations: &BTreeMap<TerminalId, Decorations>,
+) -> bool {
+    let mut changed = false;
+    for unit in &mut symbol.units {
+        for pin in &mut unit.pins {
+            let want = decorations.get(&pin.terminal).copied().unwrap_or_default();
+            if pin.decorations != want {
+                pin.decorations = want;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// The generated block symbol, wide enough for the pin names.
-fn block_symbol(component: DefinitionId, terminals: &[Terminal]) -> Result<SymbolDefinition> {
+fn block_symbol(
+    component: DefinitionId,
+    terminals: &[Terminal],
+    decorations: &BTreeMap<TerminalId, Decorations>,
+) -> Result<SymbolDefinition> {
     let named: Vec<(TerminalId, &str)> =
         terminals.iter().map(|t| (t.id, t.name.as_str())).collect();
-    crate::library::symbol_blocks::named_block_symbol(component, &named)
+    let mut symbol = crate::library::symbol_blocks::named_block_symbol(component, &named)?;
+    apply_pin_decorations(&mut symbol, decorations);
+    Ok(symbol)
 }
 
 /// Stage an import. `allocate` reserves a new lineage; it is called only
@@ -1236,6 +1431,31 @@ pub fn stage(
             if meta.provenance.trim().is_empty() {
                 meta.provenance = provenance(document);
             }
+            let present_ids: BTreeSet<TerminalId> =
+                component.terminals.iter().map(|t| t.id).collect();
+            let draft_rows: Vec<(&PinoutPin, TerminalId)> = document
+                .pins
+                .iter()
+                .filter(|p| accepted(accept, &p.row))
+                .filter_map(|p| {
+                    let tid = matched
+                        .matched
+                        .get(&p.row)
+                        .copied()
+                        .or_else(|| matched.split.get(&p.row).map(|(_, t)| *t))
+                        .or_else(|| {
+                            out.changes
+                                .iter()
+                                .find(|c| {
+                                    c.object == "terminal" && c.row.as_deref() == Some(&p.row)
+                                })
+                                .and_then(|c| c.terminal)
+                        })
+                        .filter(|t| present_ids.contains(t))?;
+                    Some((p, tid))
+                })
+                .collect();
+            let decorations = derive_pin_decorations(document, &draft_rows, &mut out.review);
             // Renamed pins may no longer fit a box drawn for the old
             // names ("RESET" over "USB_DM"): the component's symbol drafts
             // widen to fit them, in the same import.
@@ -1257,6 +1477,7 @@ pub fn stage(
                         definition: Definition::Symbol(block_symbol(
                             symbol.component,
                             &component.terminals,
+                            &decorations,
                         )?),
                     });
                     continue;
@@ -1292,6 +1513,7 @@ pub fn stage(
                         definition: Definition::Symbol(block_symbol(
                             symbol.component,
                             &component.terminals,
+                            &decorations,
                         )?),
                     });
                     continue;
@@ -1304,7 +1526,9 @@ pub fn stage(
                         .find(|t| t.id == terminal)
                         .map(|t| t.name.clone())
                 };
-                if crate::library::symbol_blocks::fit_pin_names(&mut symbol, name) {
+                let resized = crate::library::symbol_blocks::fit_pin_names(&mut symbol, name);
+                let decorated = apply_pin_decorations(&mut symbol, &decorations);
+                if resized || decorated {
                     symbols.push(StagedDraft {
                         id: representation.id,
                         create: false,
@@ -1356,6 +1580,17 @@ pub fn stage(
                 description: document.device.name.clone(),
                 provenance: provenance(document),
             };
+            // Rows map to terminals in document order; an excluded row has
+            // no terminal and so no package terminal.
+            let rows: Vec<(&PinoutPin, &Terminal)> = document
+                .pins
+                .iter()
+                .filter(|p| accepted(accept, &p.row))
+                .zip(&component.terminals)
+                .collect();
+            let row_ids: Vec<(&PinoutPin, TerminalId)> =
+                rows.iter().map(|(p, t)| (*p, t.id)).collect();
+            let decorations = derive_pin_decorations(document, &row_ids, &mut out.review);
             let mut staged = vec![
                 StagedDraft {
                     id,
@@ -1367,17 +1602,13 @@ pub fn stage(
                     id: symbol_id,
                     create: true,
                     meta: meta(format!("{name} symbol")),
-                    definition: Definition::Symbol(block_symbol(id, &component.terminals)?),
+                    definition: Definition::Symbol(block_symbol(
+                        id,
+                        &component.terminals,
+                        &decorations,
+                    )?),
                 },
             ];
-            // Rows map to terminals in document order; an excluded row has
-            // no terminal and so no package terminal.
-            let rows: Vec<(&PinoutPin, &Terminal)> = document
-                .pins
-                .iter()
-                .filter(|p| accepted(accept, &p.row))
-                .zip(&component.terminals)
-                .collect();
             for (variant, (package_id, binding_id)) in document.variants.iter().zip(&lineages) {
                 let mut terminals = Vec::new();
                 let mut mappings = Vec::new();

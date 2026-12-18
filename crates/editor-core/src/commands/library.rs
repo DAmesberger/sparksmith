@@ -22,6 +22,7 @@ use crate::model::PhysicalChoice;
 use crate::units::PointNm;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// A datasheet cited by a new Part. Its source is recorded even if
@@ -778,7 +779,9 @@ pub(crate) fn publish_orderable(
     let mut ids = Vec::new();
     for part in orderable {
         let (manufacturer, mpn) = (part.manufacturer.trim(), part.mpn.trim());
-        if held.iter().any(|(m, n)| m == manufacturer && n == mpn) {
+        if held.iter().any(|(m, n)| {
+            m.trim().eq_ignore_ascii_case(manufacturer) && n.trim().eq_ignore_ascii_case(mpn)
+        }) {
             continue;
         }
         ids.push(draft_part_id(
@@ -951,19 +954,28 @@ fn apply_datasheet(
             "Give the datasheet title and at most 64 ratings".into(),
         ));
     }
-    let id = part.next_local;
-    part.next_local += 1;
-    part.references.push(library::Reference {
-        id,
-        kind: library::ReferenceKind::Datasheet,
-        title: sheet.title.clone(),
-        url: None,
-        document_revision: None,
-        asset: None,
-        licence: None,
-        provenance: Default::default(),
-    });
-    part.provenance.basis = library::Basis::FromReference(id);
+    let ref_id = if let Some(existing) = part
+        .references
+        .iter()
+        .find(|r| r.kind == library::ReferenceKind::Datasheet && r.title == sheet.title)
+    {
+        existing.id
+    } else {
+        let id = part.next_local;
+        part.next_local += 1;
+        part.references.push(library::Reference {
+            id,
+            kind: library::ReferenceKind::Datasheet,
+            title: sheet.title.clone(),
+            url: None,
+            document_revision: None,
+            asset: None,
+            licence: None,
+            provenance: Default::default(),
+        });
+        id
+    };
+    part.provenance.basis = library::Basis::FromReference(ref_id);
     if sheet.ratings.is_empty() {
         return Ok(());
     }
@@ -981,6 +993,7 @@ fn apply_datasheet(
     let draft = document.drafts.get(component).ok_or_else(|| {
         Error::Invalid("Draft the component before adding datasheet ratings".into())
     })?;
+    let mut seen_fields = BTreeSet::new();
     for rating in &sheet.ratings {
         let field = fields
             .local(library, &rating.field)
@@ -1005,17 +1018,22 @@ fn apply_datasheet(
             )));
         }
         let value = fields::parse_value(&rating.value, ty, kind)?;
-        if part.specs.iter().any(|s| s.field.id == field.id) {
+        if !seen_fields.insert(field.id) {
             return Err(Error::Invalid(format!(
                 "Repeated rating ‘{}’",
                 rating.field
             )));
         }
-        part.specs.push(RatedSpec {
+        let spec = RatedSpec {
             field,
             value,
             meaning: rating.meaning,
-        });
+        };
+        if let Some(existing) = part.specs.iter_mut().find(|s| s.field.id == field.id) {
+            *existing = spec;
+        } else {
+            part.specs.push(spec);
+        }
         if let Some(old) = body.field(field.id) {
             if old.field != field {
                 return Err(Error::Invalid(
@@ -1108,23 +1126,80 @@ fn draft_part_id(
             )));
         }
     };
-    let meta = DefinitionMeta {
-        name: format!("{manufacturer} {mpn}"),
-        description: String::new(),
-        provenance: String::new(),
+    let same_part = |existing: &library::PartDefinition| {
+        existing.component.id == component
+            && existing.manufacturer.trim().eq_ignore_ascii_case(manufacturer)
+            && existing.mpn.trim().eq_ignore_ascii_case(mpn)
     };
-    let mut part = library::PartDefinition {
-        manufacturer: manufacturer.to_owned(),
-        mpn: mpn.to_owned(),
-        component: pinned,
-        binding,
-        ..library::PartDefinition::default()
+    let existing_draft = document.drafts.items.iter().find_map(|draft| {
+        if let Definition::Part(existing) = &draft.definition
+            && same_part(existing)
+        {
+            Some((draft.id, draft.meta.clone(), (**existing).clone()))
+        } else {
+            None
+        }
+    });
+    let existing_published = if existing_draft.is_none() {
+        document
+            .project
+            .library
+            .latest_parts()
+            .into_iter()
+            .find(|p| same_part(&p.definition) && document.drafts.get(p.id).is_none())
+            .map(|p| (p.id, p.revision, p.meta.clone(), p.definition.clone()))
+    } else {
+        None
+    };
+
+    let (meta, mut part) = match (&existing_draft, &existing_published) {
+        (Some((_, meta, existing)), _) | (_, Some((_, _, meta, existing))) => {
+            let mut meta = meta.clone();
+            meta.name = format!("{manufacturer} {mpn}");
+            let mut part = existing.clone();
+            part.manufacturer = manufacturer.to_owned();
+            part.mpn = mpn.to_owned();
+            part.component = pinned;
+            part.binding = binding;
+            (meta, part)
+        }
+        (None, None) => (
+            DefinitionMeta {
+                name: format!("{manufacturer} {mpn}"),
+                description: String::new(),
+                provenance: String::new(),
+            },
+            library::PartDefinition {
+                manufacturer: manufacturer.to_owned(),
+                mpn: mpn.to_owned(),
+                component: pinned,
+                binding,
+                ..library::PartDefinition::default()
+            },
+        ),
     };
     if let Some(sheet) = datasheet {
         apply_datasheet(document, &mut part, body, sheet)?;
     }
     let definition = Definition::Part(Box::new(part));
     library::check_bounds(&meta, &definition)?;
+    if let Some((id, _, _)) = existing_draft {
+        let drafts = Arc::make_mut(&mut document.drafts);
+        drafts::edit(drafts, vec![DraftEdit { id, meta, definition }])?;
+        return Ok(id);
+    }
+    if let Some((id, base, _, _)) = existing_published {
+        let drafts = Arc::make_mut(&mut document.drafts);
+        drafts::create(
+            drafts,
+            &document.project.library,
+            id,
+            Some(base),
+            meta,
+            definition,
+        )?;
+        return Ok(id);
+    }
     let project = Arc::make_mut(&mut document.project);
     let id = project.allocate_definition()?;
     let drafts = Arc::make_mut(&mut document.drafts);

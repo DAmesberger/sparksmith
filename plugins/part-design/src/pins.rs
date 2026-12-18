@@ -76,6 +76,10 @@ struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     options: Option<Options>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    polarity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clock_edge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
 }
 
@@ -316,6 +320,340 @@ struct Chunk {
 /// it is out, beside the rest of the state, within the step's bound.
 pub const EDIT_BYTES: usize = limits::TEXT_BYTES / 2;
 
+/// Largest edit kept inline in State while waiting for `pin-cite`: larger
+/// edits are rebuilt from the host-stored chunk answer (`pin-reread`) once
+/// `pin-cite` clears `chunk_rows`, keeping State bounded.
+pub const INLINE_EDIT_BYTES: usize = 6 * 1024;
+
+/// Most bytes of `Seen` rows kept in State for one `pin-vote` batch.
+pub const VOTE_BATCH_BYTES: usize = 4 * 1024;
+
+/// Most bytes of `Request::Item` (`pin-check`) data for one review card batch,
+/// leaving headroom below `limits::TEXT_BYTES`.
+pub const CHECK_DATA_BYTES: usize = limits::TEXT_BYTES * 3 / 4;
+
+/// Maximum pin rows one `assist.pinout_edit` call accepts (`MAX_EDIT_PINS`).
+const MAX_EDIT_ROWS: usize = 40;
+
+/// FNV-1a 64-bit hash used to deduplicate unchanged peripheral definitions
+/// across chunks without storing full peripheral bodies in State.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Unsettled pin rows from one extraction chunk, held by host blob handle so
+/// State stays O(1) regardless of pin count or function richness.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct DoubtBatch {
+    /// Host blob handle of the extraction chunk answer.
+    pub handle: String,
+    /// Printed pin numbers in that chunk whose directions need voting.
+    pub numbers: Vec<String>,
+}
+
+/// Split rows from one vote batch, held by host blob handles so State stays O(1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct SplitBatch {
+    /// Host blob handle of the original extraction chunk answer.
+    pub handle: String,
+    /// Host blob handles of the vote samples for this batch.
+    pub vote_handles: Vec<String>,
+    /// Printed pin numbers in this batch that split and need person review.
+    pub numbers: Vec<String>,
+}
+
+/// One vote sample's parsed directions per pin number (used when reading
+/// oversized single-row vote samples one handle at a time via `Request::Data`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct SampleReading {
+    #[serde(default)]
+    pub directions: BTreeMap<String, Vec<String>>,
+}
+
+/// Accumulated progress across chunked `pin-vote` batches.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct VoteProgress {
+    #[serde(default)]
+    pub batches: u32,
+    #[serde(default)]
+    pub agreed: u32,
+    #[serde(default)]
+    pub split: u32,
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default)]
+    pub samples: Vec<Usage>,
+}
+
+impl VoteProgress {
+    pub fn is_empty(&self) -> bool {
+        self.batches == 0
+            && self.agreed == 0
+            && self.split == 0
+            && self.total == 0
+            && self.usage == Usage::default()
+            && self.samples.is_empty()
+    }
+
+    fn add_usage(&mut self, usage: Usage, samples: &[Usage]) {
+        self.usage.requests = self.usage.requests.saturating_add(usage.requests);
+        self.usage.input_tokens = self.usage.input_tokens.saturating_add(usage.input_tokens);
+        self.usage.output_tokens = self.usage.output_tokens.saturating_add(usage.output_tokens);
+        if self.samples.len() < samples.len() {
+            self.samples.resize(samples.len(), Usage::default());
+        }
+        for (acc, one) in self.samples.iter_mut().zip(samples) {
+            acc.requests = acc.requests.saturating_add(one.requests);
+            acc.input_tokens = acc.input_tokens.saturating_add(one.input_tokens);
+            acc.output_tokens = acc.output_tokens.saturating_add(one.output_tokens);
+        }
+    }
+}
+
+/// In-flight hydration of one `SplitBatch` from host blobs into `state.split`
+/// for the next `pin-check` review card.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct CheckLoading {
+    pub batch: SplitBatch,
+    #[serde(default)]
+    pub sample_idx: u32,
+    #[serde(default)]
+    pub sample_dirs: Vec<BTreeMap<String, Vec<String>>>,
+}
+
+/// Strip heavy function/pin metadata from `chunk_rows` once the full chunk
+/// payload is safely stored on the host under `state.pin_answer`.
+/// `PinCite` only inspects `number`, `name`, `code`, `page`, `labels`, `codes`,
+/// `pages`, and `directions`.
+pub fn strip_for_cite(rows: &mut [Seen]) {
+    for row in rows {
+        row.functions.clear();
+        row.gpio = None;
+        row.options = None;
+        row.polarity = None;
+        row.clock_edge = None;
+        row.note = None;
+    }
+}
+
+/// Validate and normalize optional pin polarity (`active_low` / `active_high`).
+fn clean_polarity(value: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "active_low" | "active_high" => Ok(Some(lower)),
+        _ => Err(format!(
+            "polarity must be active_low or active_high, not \"{raw}\"."
+        )),
+    }
+}
+
+/// Validate and normalize optional clock-edge sensitivity (`rising` / `falling` / `both`).
+fn clean_clock_edge(value: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "rising" | "falling" | "both" => Ok(Some(lower)),
+        _ => Err(format!(
+            "clock_edge must be rising, falling or both, not \"{raw}\"."
+        )),
+    }
+}
+
+fn pin_name_looks_active_low(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('\u{0304}') || trimmed.contains('\u{0305}') {
+        return true;
+    }
+    if trimmed.starts_with(['/', '~', '!']) || trimmed.ends_with(['#', '/', '\\']) {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'n' && bytes[1].is_ascii_uppercase() {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    (upper.ends_with("_N") && upper.len() > 2) || (upper.ends_with("_B") && upper.len() > 2)
+}
+
+fn pin_note_hints_active_low(note: &str) -> bool {
+    let lower = note.to_ascii_lowercase();
+    [
+        "active-low",
+        "active low",
+        "low-active",
+        "active when low",
+        "inverted",
+        "overbar",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn pin_name_looks_clock(name: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            let up = tok.to_ascii_uppercase();
+            matches!(
+                up.as_str(),
+                "CLK"
+                    | "CLOCK"
+                    | "SCK"
+                    | "SCLK"
+                    | "SCL"
+                    | "TCK"
+                    | "SWCLK"
+                    | "RCLK"
+                    | "SRCLK"
+                    | "BCLK"
+                    | "MCLK"
+                    | "PCLK"
+                    | "XCLK"
+                    | "LRCLK"
+                    | "REFCLK"
+                    | "LCLK"
+                    | "CP"
+                    | "SHCP"
+                    | "STCP"
+            ) || (up.len() > 3 && up.ends_with("CLK"))
+        })
+}
+
+fn role_looks_clock(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "clk"
+            | "sclk"
+            | "sck"
+            | "scl"
+            | "bclk"
+            | "mclk"
+            | "lrclk"
+            | "pclk"
+            | "xclk"
+            | "rclk"
+            | "srclk"
+            | "clock"
+            | "tck"
+            | "swclk"
+            | "refclk"
+            | "lclk"
+    )
+}
+
+/// Collect bounded review messages for pins in `chunk` whose polarity or
+/// clock-edge symbol decoration is ambiguous or conflicting.
+fn ambiguous_decorations(chunk: &Chunk) -> Vec<(String, String)> {
+    let mut oe_active_low: Vec<&str> = Vec::new();
+    for row in &chunk.pins {
+        for func in &row.functions {
+            if let Some(oe) = &func.output_enable
+                && oe.polarity.trim().eq_ignore_ascii_case("active_low")
+            {
+                oe_active_low.push(oe.control.trim());
+            }
+        }
+    }
+    let mut notes = Vec::new();
+    for row in &chunk.pins {
+        let number = row.number.text();
+        let name = row.name.trim();
+        let name_low = pin_name_looks_active_low(name);
+        let oe_low = oe_active_low.contains(&name);
+        let pol = clean_polarity(row.polarity.as_deref()).ok().flatten();
+        let edge = clean_clock_edge(row.clock_edge.as_deref()).ok().flatten();
+        let falling = edge.as_deref() == Some("falling");
+        let role_clock = row.functions.iter().any(|f| role_looks_clock(&f.role));
+        if pol.as_deref() == Some("active_high") && (name_low || oe_low || falling) {
+            notes.push((
+                number.clone(),
+                format!(
+                    "Pin {number} ({name}) declares polarity active_high despite active-low naming, output_enable, or falling clock edge; confirm symbol inversion bubble."
+                ),
+            ));
+        } else if pol.is_none()
+            && !name_low
+            && !oe_low
+            && !falling
+            && row.note.as_deref().is_some_and(pin_note_hints_active_low)
+        {
+            notes.push((
+                number.clone(),
+                format!(
+                    "Pin {number} ({name}) mentions active-low behavior in its note without explicit polarity; confirm symbol inversion bubble."
+                ),
+            ));
+        }
+        if edge.is_none() && !role_clock && pin_name_looks_clock(name) {
+            notes.push((
+                number,
+                format!(
+                    "Pin ({name}) looks like a clock pin without clock_edge or clock role; confirm symbol clock triangle."
+                ),
+            ));
+        }
+    }
+    notes
+}
+
+/// Compact per-peripheral summary of metadata and role hashes already sent to
+/// the working pinout document, so later chunks union new roles, skip identical
+/// repeats, and reject conflicting role definitions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct PeripheralTrack {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    /// Role label -> FNV-1a 64-bit hash of the canonical `Role` JSON.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<String, u64>,
+}
+
+/// Commit a completed chunk's newly sent peripheral metadata and role hashes
+/// so later chunks union new roles and skip identical repeats.
+pub fn commit_peripherals(state: &mut State) {
+    for (label, delta) in core::mem::take(&mut state.peripherals_pending) {
+        let entry = state.peripherals_sent.entry(label).or_default();
+        if entry.kind.is_empty() && !delta.kind.is_empty() {
+            entry.kind = delta.kind;
+        }
+        if entry.interface.is_none() && delta.interface.is_some() {
+            entry.interface = delta.interface;
+        }
+        for (role_label, hash) in delta.roles {
+            entry.roles.insert(role_label, hash);
+        }
+    }
+}
+
+/// Whether any unsettled pin rows still await voting (either by host blob
+/// handle or legacy inline `state.doubt`).
+pub fn has_doubt(state: &State) -> bool {
+    !state.doubt_batches.is_empty() || !state.doubt.is_empty()
+}
+
 /// Rows a chunk asks for now: [`CHUNK`] at first, then as many as the
 /// last chunk's encoded size says fit, halved when one did not.
 fn per(state: &State) -> u32 {
@@ -479,6 +817,10 @@ struct EditPin<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     options: Option<Options>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    polarity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clock_edge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
 
     /// The pin table's page, which every function of the row is read off:
@@ -594,6 +936,10 @@ pub struct Seen {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     options: Option<Options>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    polarity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clock_edge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
 }
 
@@ -689,6 +1035,30 @@ fn lookup_type<'a>(map: &'a BTreeMap<String, Vec<String>>, code: &str) -> Option
     })
 }
 
+/// Whether the cited pinout page(s) are a diagram-only / sparse-text figure
+/// whose extracted text contains only headings or captions (no pin labels), so
+/// rejecting every pin name against empty text would loop and fail.
+///
+/// Requires at least 2 extracted rows, ZERO pin names matching the page text,
+/// and sparse page text (< 320 non-whitespace chars per cited page).
+pub fn is_diagram_only(state: &State, text: &str) -> bool {
+    if state.chunk_rows.len() < 2 {
+        return false;
+    }
+    let pages = crate::rules::sections(text);
+    let page_count = pages.len().max(1);
+    if crate::non_marker_chars(text) >= 320 * page_count {
+        return false;
+    }
+    state.chunk_rows.iter().all(|row| {
+        let page_text = match row.page {
+            Some(p) if !pages.is_empty() => pages.get(&p).map(String::as_str).unwrap_or_default(),
+            _ => text,
+        };
+        !printed(page_text, &row.name)
+    })
+}
+
 /// Why the rows of a chunk are not as the page prints them: each name and
 /// type that is not on the pin table's page. None when every one is.
 pub fn not_on_page(state: &State, text: &str) -> Option<String> {
@@ -773,7 +1143,9 @@ pub fn type_check(state: &State, row: &Seen) -> (bool, String) {
 fn printed_evidence(state: &State, row: &Seen) -> Evidence {
     let mut evidence = page(state, &row.name);
     evidence.page = row.page.unwrap_or(evidence.page);
-    if !no_type(&row.code) {
+    if state.pin_page_diagram {
+        evidence.location = "pin diagram (visual)".into();
+    } else if !no_type(&row.code) {
         evidence.location = "pin table, type".into();
         evidence.quote = row.code.clone();
     }
@@ -790,6 +1162,19 @@ fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
                 false,
                 &cut(format!(
                     "{} has no text to hold the rows to",
+                    state.pages.pin_pages_words()
+                )),
+            )],
+            Confidence::Low,
+            Status::Unverified,
+        )
+    } else if state.pin_page_diagram {
+        (
+            vec![verified(
+                "on-page",
+                false,
+                &cut(format!(
+                    "{} is a pin diagram without searchable pin labels; verified visually",
                     state.pages.pin_pages_words()
                 )),
             )],
@@ -921,15 +1306,31 @@ pub fn records(decisions: Vec<crate::Decision>) -> Vec<Request> {
         .collect()
 }
 
+/// Follow-up `assist.pinout_edit` payload for a single chunk whose peripherals
+/// or functions exceed `EDIT_BYTES`.
+enum MoreEdit {
+    Peripherals(String),
+    Functions(String),
+}
+
 /// A chunk's rows as `assist.pinout_edit` takes them.
 pub struct Edited {
     /// The first edit's parameters.
     pub params: String,
+    /// Encoded edit bytes of the pin rows alone (excluding one-time new
+    /// peripherals), used to size the next chunk accurately once peripherals
+    /// are deduplicated.
+    pub pin_bytes: usize,
     /// How many of a too-large row's functions the first edit carries
     /// (all of them when the row fits).
     pub kept: u32,
-    /// How many edits add the row's other functions after it.
+    /// How many edits add the row's other peripherals/functions after it.
     pub more: u32,
+    /// New or updated peripheral deltas included in this chunk, committed into
+    /// `state.peripherals_sent` once the chunk finishes.
+    pub pending_peripherals: Vec<(String, PeripheralTrack)>,
+    /// Ambiguous polarity/clock-edge review prompts `(pin_number, message)`.
+    pub decoration_notes: Vec<(String, String)>,
     pub seen: Vec<Seen>,
 }
 
@@ -938,19 +1339,23 @@ pub struct Edited {
 pub fn edit_params(state: &State, answer: &str) -> Result<Edited, String> {
     let chunk: Chunk = codec::read(answer.as_bytes(), limits::EVENT_BYTES)
         .map_err(|e| format!("The answer does not read as rows: {e}."))?;
-    let (params, kept, more, seen) = chunk_edit(state, &chunk, None)?;
+    let (params, pin_bytes, kept, more, pending_peripherals, seen) =
+        chunk_edit(state, &chunk, None)?;
+    let decoration_notes = ambiguous_decorations(&chunk);
     Ok(Edited {
         params,
+        pin_bytes,
         kept,
         more: u32::try_from(more.len()).unwrap_or(u32::MAX),
+        pending_peripherals,
+        decoration_notes,
         seen,
     })
 }
 
-/// The next edit of a row too large for one, from its answer read again
-/// (`view`, the reply to `pin-reread`): the first edit with the functions
-/// that fit, then each that adds more. The row is split where it was when
-/// the answer came, so each edit carries the functions it did then.
+/// The next edit of a chunk whose edit was deferred or split, from its answer
+/// read again (`view`, the reply to `pin-reread`): the first edit with the
+/// peripherals/functions that fit, then each follow-up edit.
 pub fn more_params(state: &State, view: &str, cut: bool) -> Result<String, String> {
     #[derive(Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -963,28 +1368,306 @@ pub fn more_params(state: &State, view: &str, cut: bool) -> Result<String, Strin
     }
     let again: Again = codec::read(view.as_bytes(), limits::EVENT_BYTES)
         .map_err(|e| format!("The rows' answer does not read again as rows: {e}."))?;
-    let (first, _, more, _) = chunk_edit(state, &again.chunk, Some(state.pin_kept))?;
+    let kept = (state.pin_more > 0).then_some(state.pin_kept);
+    let (first, _, _, more, _, _) = chunk_edit(state, &again.chunk, kept)?;
     let Some(at) = state.pin_more_sent.checked_sub(1) else {
         return Ok(first);
     };
-    let functions = more
+    let next = more
         .get(usize::try_from(at).unwrap_or(usize::MAX))
-        .ok_or("The rows' answer read again has fewer functions than it had.")?;
-    // Keys in canonical order: doc, then pins.
-    Ok(format!(
-        "{{\"doc\":{{\"handle\":{}}},\"pins\":{{\"add_functions\":{functions}}}}}",
-        json(&state.pin_doc)
-    ))
+        .ok_or("The rows' answer read again has fewer follow-up edits than it had.")?;
+    // Keys in canonical order: doc, then header/pins.
+    Ok(match next {
+        MoreEdit::Peripherals(peripherals) => format!(
+            "{{\"doc\":{{\"handle\":{}}},\"header\":{{\"peripherals\":{peripherals}}}}}",
+            json(&state.pin_doc)
+        ),
+        MoreEdit::Functions(functions) => format!(
+            "{{\"doc\":{{\"handle\":{}}},\"pins\":{{\"add_functions\":{functions}}}}}",
+            json(&state.pin_doc)
+        ),
+    })
 }
 
-/// A chunk's first edit, how many of a too-large row's functions it keeps,
-/// the edits (function lists) that add the rest, and the rows seen. With
-/// `kept`, the row is split there, as it was when the answer first came.
+/// Canonical hash of a normalized `Role` (trimmed strings).
+fn role_hash(role: &Role) -> u64 {
+    fnv1a_64(json(role).as_bytes())
+}
+
+/// Normalize a `Role` by trimming its text fields so comparisons are stable.
+fn normalize_role(role: &Role) -> Role {
+    Role {
+        label: role.label.trim().to_string(),
+        capacity: role.capacity,
+        signal: role
+            .signal
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        interface_role: role
+            .interface_role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        required_when_used: role.required_when_used,
+    }
+}
+
+/// Merge two definitions of the same `(peripheral, role)` within a chunk,
+/// filling omitted optional fields and returning an explicit error on conflict.
+fn merge_chunk_role(peripheral: &str, existing: &mut Role, incoming: Role) -> Result<(), String> {
+    if existing.capacity != incoming.capacity {
+        return Err(format!(
+            "Peripheral {peripheral} role {} has conflicting capacities ({} vs {}).",
+            existing.label, existing.capacity, incoming.capacity
+        ));
+    }
+    match (&existing.signal, incoming.signal) {
+        (None, Some(s)) => existing.signal = Some(s),
+        (Some(a), Some(b)) if a != &b => {
+            return Err(format!(
+                "Peripheral {peripheral} role {} has conflicting signals ({a} vs {b}).",
+                existing.label
+            ));
+        }
+        _ => {}
+    }
+    match (&existing.interface_role, incoming.interface_role) {
+        (None, Some(r)) => existing.interface_role = Some(r),
+        (Some(a), Some(b)) if a != &b => {
+            return Err(format!(
+                "Peripheral {peripheral} role {} has conflicting interface roles ({a} vs {b}).",
+                existing.label
+            ));
+        }
+        _ => {}
+    }
+    match (existing.required_when_used, incoming.required_when_used) {
+        (None, Some(req)) => existing.required_when_used = Some(req),
+        (Some(a), Some(b)) if a != b => {
+            return Err(format!(
+                "Peripheral {peripheral} role {} has conflicting required_when_used ({a} vs {b}).",
+                existing.label
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Union peripheral roles within a chunk and against previously sent chunks:
+/// - New peripherals and new roles on existing peripherals are sent so
+///   `assist.pinout_edit` unions them without ever losing earlier chunks' roles.
+/// - Identical previously sent peripherals/roles are skipped (0 wire bytes).
+/// - Conflicting `kind`, `interface`, or `(peripheral, role)` definitions
+///   return an explicit error.
+#[allow(clippy::type_complexity)]
+fn dedup_peripherals(
+    state: &State,
+    peripherals: &[Peripheral],
+) -> Result<(Vec<Peripheral>, Vec<(String, PeripheralTrack)>), String> {
+    let mut order: Vec<String> = Vec::new();
+    let mut merged: BTreeMap<String, Peripheral> = BTreeMap::new();
+    for raw in peripherals {
+        let key = raw.label.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let kind = raw.kind.trim().to_string();
+        let interface = raw
+            .interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if !merged.contains_key(&key) {
+            order.push(key.clone());
+        }
+        let slot = merged.entry(key.clone()).or_insert_with(|| Peripheral {
+            label: key.clone(),
+            kind: String::new(),
+            interface: None,
+            roles: Vec::new(),
+        });
+        if !kind.is_empty() {
+            if !slot.kind.is_empty() && slot.kind != kind {
+                return Err(format!(
+                    "Peripheral {key} has conflicting kinds ({} vs {kind}).",
+                    slot.kind
+                ));
+            }
+            slot.kind = kind;
+        }
+        if let Some(iface) = interface {
+            if let Some(prev) = &slot.interface
+                && prev != &iface
+            {
+                return Err(format!(
+                    "Peripheral {key} has conflicting interfaces ({prev} vs {iface})."
+                ));
+            }
+            slot.interface = Some(iface);
+        }
+        for role in &raw.roles {
+            let norm = normalize_role(role);
+            if norm.label.is_empty() {
+                continue;
+            }
+            if let Some(existing) = slot.roles.iter_mut().find(|r| r.label == norm.label) {
+                merge_chunk_role(&key, existing, norm)?;
+            } else {
+                slot.roles.push(norm);
+            }
+        }
+    }
+
+    let mut fresh = Vec::new();
+    let mut pending = Vec::new();
+    for key in order {
+        let Some(peripheral) = merged.remove(&key) else {
+            continue;
+        };
+        let prev = state.peripherals_sent.get(&key);
+        let mut kind_changed = false;
+        let mut iface_changed = false;
+        if let Some(sent) = prev {
+            if !peripheral.kind.is_empty() {
+                if !sent.kind.is_empty() && sent.kind != peripheral.kind {
+                    return Err(format!(
+                        "Peripheral {key} conflicts with an earlier chunk on kind ({} vs {}).",
+                        sent.kind, peripheral.kind
+                    ));
+                }
+                if sent.kind.is_empty() {
+                    kind_changed = true;
+                }
+            }
+            if let Some(iface) = &peripheral.interface {
+                if let Some(sent_iface) = &sent.interface
+                    && sent_iface != iface
+                {
+                    return Err(format!(
+                        "Peripheral {key} conflicts with an earlier chunk on interface ({sent_iface} vs {iface})."
+                    ));
+                }
+                if sent.interface.is_none() {
+                    iface_changed = true;
+                }
+            }
+        }
+        let mut new_roles = Vec::new();
+        let mut delta_roles = BTreeMap::new();
+        for role in peripheral.roles {
+            let hash = role_hash(&role);
+            if let Some(sent) = prev
+                && let Some(&prev_hash) = sent.roles.get(&role.label)
+            {
+                if prev_hash != hash {
+                    return Err(format!(
+                        "Peripheral {key} role {} conflicts with an earlier chunk; keep role definitions consistent across chunks.",
+                        role.label
+                    ));
+                }
+                continue;
+            }
+            delta_roles.insert(role.label.clone(), hash);
+            new_roles.push(role);
+        }
+        if prev.is_none() || kind_changed || iface_changed || !new_roles.is_empty() {
+            let delta = PeripheralTrack {
+                kind: peripheral.kind.clone(),
+                interface: peripheral.interface.clone(),
+                roles: delta_roles,
+            };
+            fresh.push(Peripheral {
+                label: peripheral.label,
+                kind: peripheral.kind,
+                interface: peripheral.interface,
+                roles: new_roles,
+            });
+            pending.push((key, delta));
+        }
+    }
+    Ok((fresh, pending))
+}
+
+/// Reconstruct normalized `Seen` rows (with full `Function`, `gpio`, `options`,
+/// and `note` metadata) for `wanted_numbers` from a host-stored `Chunk`.
+fn rows_from_chunk(chunk: &Chunk, wanted_numbers: &[String]) -> Vec<Seen> {
+    let mut by_number: BTreeMap<String, Seen> = BTreeMap::new();
+    for row in &chunk.pins {
+        let number = row.number.text();
+        if !wanted_numbers.iter().any(|w| w == &number) {
+            continue;
+        }
+        let mut functions = Vec::new();
+        let mut codes: Vec<String> = Vec::new();
+        let mut cited: Vec<u32> = Vec::new();
+        let code = row.code.trim();
+        for function in &row.functions {
+            let direction = function.direction.trim();
+            let own = function.code.trim();
+            let mut written = function.clone();
+            written.label = function.label.trim().into();
+            written.direction = direction.into();
+            written.peripheral = function.peripheral.trim().into();
+            written.role = function.role.trim().into();
+            written.mux = function.mux.trim().into();
+            written.mux_table = function.mux_table.trim().into();
+            let printed = if own.is_empty() { code } else { own };
+            let _ = electrical(&mut written, printed);
+            written.code.clear();
+            written.page = 0;
+            functions.push(written);
+            codes.push(own.to_string());
+            cited.push(if own.is_empty() { 0 } else { function.page });
+        }
+        let seen = Seen {
+            number: number.clone(),
+            name: row.name.trim().to_string(),
+            code: code.to_string(),
+            labels: functions.iter().map(|f| f.label.clone()).collect(),
+            codes,
+            pages: cited,
+            directions: functions.iter().map(|f| f.direction.clone()).collect(),
+            functions,
+            page: row.page,
+            gpio: row.gpio.clone(),
+            options: row.options.clone(),
+            polarity: clean_polarity(row.polarity.as_deref()).ok().flatten(),
+            clock_edge: clean_clock_edge(row.clock_edge.as_deref()).ok().flatten(),
+            note: row.note.clone(),
+        };
+        by_number.insert(number, seen);
+    }
+    wanted_numbers
+        .iter()
+        .filter_map(|num| by_number.remove(num))
+        .collect()
+}
+
+/// A chunk's first edit, pin-only edit bytes, how many of a too-large row's
+/// functions it keeps, follow-up edits for excess peripherals/functions,
+/// newly sent peripheral hashes, and the rows seen. With `kept`, the row is
+/// split there, as it was when the answer first came.
+#[allow(clippy::type_complexity)]
 fn chunk_edit(
     state: &State,
     chunk: &Chunk,
     kept: Option<u32>,
-) -> Result<(String, u32, Vec<String>, Vec<Seen>), String> {
+) -> Result<
+    (
+        String,
+        usize,
+        u32,
+        Vec<MoreEdit>,
+        Vec<(String, PeripheralTrack)>,
+        Vec<Seen>,
+    ),
+    String,
+> {
     let (from, to) = rows_span(state);
     if chunk.pins.is_empty() {
         return Err(format!("Give the rows {from} to {to} of the pin table."));
@@ -1125,6 +1808,10 @@ fn chunk_edit(
                 ));
             }
         };
+        let polarity = clean_polarity(row.polarity.as_deref())
+            .map_err(|why| format!("Pin {number}: {why}"))?;
+        let clock_edge = clean_clock_edge(row.clock_edge.as_deref())
+            .map_err(|why| format!("Pin {number}: {why}"))?;
         if class != "electrical" && (row.gpio.is_some() || row.options.is_some()) {
             return Err(format!(
                 "Pin {number}: only electrical pins take GPIO or options."
@@ -1139,6 +1826,8 @@ fn chunk_edit(
             pages: cited,
             directions: functions.iter().map(|f| f.direction.clone()).collect(),
             page: row.page,
+            polarity: polarity.clone(),
+            clock_edge: clock_edge.clone(),
             ..Seen::default()
         };
         if !type_check(state, &read).0 {
@@ -1156,6 +1845,8 @@ fn chunk_edit(
             functions,
             gpio: row.gpio.clone(),
             options: row.options.clone(),
+            polarity,
+            clock_edge,
             note: row.note.clone(),
             source: span(state, row.page),
         });
@@ -1192,40 +1883,66 @@ fn chunk_edit(
             pins: EditPins { upsert: pins },
         })
     };
-    let mut params = edit_of(pins.clone(), &chunk.peripherals);
-    // One row whose edit passes what a request carries keeps the functions
-    // that fit; the rest follow in edits that add them to it, each sized by
-    // the wire. A row is never refused for its size.
-    let mut more = Vec::new();
+    let (mut fresh_peripherals, pending_peripherals) = dedup_peripherals(state, &chunk.peripherals)?;
+    let pin_bytes = edit_of(pins.clone(), &[]).len();
+    let mut params = edit_of(pins.clone(), &fresh_peripherals);
+    // One row whose edit passes what a request carries splits excess peripherals
+    // and functions into follow-up edits, each sized by the wire. A single row
+    // is never refused for its size.
+    let mut more: Vec<MoreEdit> = Vec::new();
     let all = pins.first().map_or(0, |pin| pin.functions.len());
     let split = match kept {
-        Some(kept) => usize::try_from(kept).unwrap_or(usize::MAX) < all,
+        Some(kept) => {
+            usize::try_from(kept).unwrap_or(usize::MAX) < all || params.len() > EDIT_BYTES
+        }
         None => params.len() > EDIT_BYTES && rows == 1,
     };
     let mut kept_now = all;
-    if split && let Some(first) = pins.first_mut() {
+    if split && let Some(first_pin) = pins.first_mut() {
+        let mut extra_peripherals: Vec<Peripheral> = Vec::new();
+        while params.len() > EDIT_BYTES {
+            let Some(peripheral) = fresh_peripherals.pop() else {
+                break;
+            };
+            extra_peripherals.insert(0, peripheral);
+            params = edit_of(vec![first_pin.clone()], &fresh_peripherals);
+        }
         let rest = match kept {
             Some(kept) => {
-                let rest = first
+                let rest = first_pin
                     .functions
                     .split_off(usize::try_from(kept).unwrap_or(usize::MAX).min(all));
-                params = edit_of(vec![first.clone()], &chunk.peripherals);
+                params = edit_of(vec![first_pin.clone()], &fresh_peripherals);
                 rest
             }
             None => {
                 let mut rest = Vec::new();
                 while params.len() > EDIT_BYTES {
-                    let Some(function) = first.functions.pop() else {
+                    let Some(function) = first_pin.functions.pop() else {
                         break;
                     };
                     rest.insert(0, function);
-                    params = edit_of(vec![first.clone()], &chunk.peripherals);
+                    params = edit_of(vec![first_pin.clone()], &fresh_peripherals);
                 }
                 rest
             }
         };
-        kept_now = first.functions.len();
-        let row = first.row.clone();
+        kept_now = first_pin.functions.len();
+        if !extra_peripherals.is_empty() {
+            let mut batch: Vec<Peripheral> = Vec::new();
+            for peripheral in extra_peripherals {
+                batch.push(peripheral);
+                if json(&batch).len() > EDIT_BYTES && batch.len() > 1 {
+                    let last = batch.pop();
+                    more.push(MoreEdit::Peripherals(json(&batch)));
+                    batch = last.into_iter().collect();
+                }
+            }
+            if !batch.is_empty() {
+                more.push(MoreEdit::Peripherals(json(&batch)));
+            }
+        }
+        let row = first_pin.row.clone();
         let mut batch: Vec<Patch> = Vec::new();
         for function in rest {
             batch.push(Patch {
@@ -1234,18 +1951,20 @@ fn chunk_edit(
             });
             if json(&batch).len() > EDIT_BYTES && batch.len() > 1 {
                 let last = batch.pop();
-                more.push(json(&batch));
+                more.push(MoreEdit::Functions(json(&batch)));
                 batch = last.into_iter().collect();
             }
         }
         if !batch.is_empty() {
-            more.push(json(&batch));
+            more.push(MoreEdit::Functions(json(&batch)));
         }
     }
     Ok((
         params,
+        pin_bytes,
         u32::try_from(kept_now).unwrap_or(u32::MAX),
         more,
+        pending_peripherals,
         seen,
     ))
 }
@@ -1430,27 +2149,73 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 &[],
             )
         }
-        "pin-vote" => Request::Model {
+        "pin-vote-read" => Request::Data {
             id,
-            prompt: VOTE_PROMPT.into(),
-            values: crate::text_map(&[
-                (
-                    "numbers",
-                    state
-                        .doubt
-                        .iter()
-                        .map(|row| row.number.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                ),
-                ("package", state.code.clone()),
-                ("part", state.part.clone()),
-            ]),
-            context: pin_context(state),
-            schema: "pin-table".into(),
-            tools: Vec::new(),
-            samples: state.vote_samples,
+            file: state
+                .doubt_batches
+                .first()
+                .map(|b| b.handle.clone())
+                .unwrap_or_default(),
+            want: vec![String::new()],
         },
+        "pin-vote-sample" => Request::Data {
+            id,
+            file: state
+                .vote_sample_handles
+                .get(state.vote_sample_readings.len())
+                .cloned()
+                .unwrap_or_default(),
+            want: vec![String::new()],
+        },
+        "pin-check-vote" => Request::Data {
+            id,
+            file: state
+                .check_loading
+                .as_ref()
+                .and_then(|l| {
+                    l.batch
+                        .vote_handles
+                        .get(usize::try_from(l.sample_idx).unwrap_or(usize::MAX))
+                })
+                .cloned()
+                .unwrap_or_default(),
+            want: vec![String::new()],
+        },
+        "pin-check-orig" => Request::Data {
+            id,
+            file: state
+                .check_loading
+                .as_ref()
+                .map(|l| l.batch.handle.clone())
+                .unwrap_or_default(),
+            want: vec![String::new()],
+        },
+        "pin-vote" => {
+            let rows = if !state.vote_rows.is_empty() {
+                &state.vote_rows
+            } else {
+                &state.doubt
+            };
+            Request::Model {
+                id,
+                prompt: VOTE_PROMPT.into(),
+                values: crate::text_map(&[
+                    (
+                        "numbers",
+                        rows.iter()
+                            .map(|row| row.number.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ),
+                    ("package", state.code.clone()),
+                    ("part", state.part.clone()),
+                ]),
+                context: pin_context(state),
+                schema: "pin-table".into(),
+                tools: Vec::new(),
+                samples: state.vote_samples,
+            }
+        }
         "pin-map" => Request::Data {
             id,
             file: TYPE_MAP.into(),
@@ -1801,11 +2566,21 @@ pub fn recount(state: &mut State, why: String) -> Vec<Request> {
         state.conflicts.clear();
         // The rows are read again from the first: what was in doubt too.
         state.doubt.clear();
+        state.doubt_batches.clear();
+        state.vote_handle.clear();
+        state.vote_rows.clear();
+        state.vote_progress = VoteProgress::default();
+        state.vote_sample_handles.clear();
+        state.vote_sample_readings.clear();
+        state.peripherals_sent.clear();
+        state.peripherals_pending.clear();
         state
             .review_notes
             .retain(|flag| flag.code != "pin.electrical_conflict");
         state.split.clear();
         state.said.clear();
+        state.split_batches.clear();
+        state.check_loading = None;
         return ask(state, "pins", Phase::Pins);
     }
     // What is open (the count's missing terminals) leads, then why the
@@ -1842,6 +2617,8 @@ pub fn past_the_end(state: &State, answer: &str) -> bool {
 /// A chunk was written: the next chunk, filled as the last one measured,
 /// or the count once every row is in.
 pub fn written(state: &mut State) -> Vec<Request> {
+    commit_peripherals(state);
+    state.pin_answer.clear();
     let (_, to) = rows_span(state);
     state.chunk = to;
     state.rows_per = state.next_per;
@@ -1925,15 +2702,18 @@ pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
 }
 
 /// The count held: the table is settled. Rows the vote split go to the
-/// person; then the pinout is applied to the made part's draft.
+/// person (in wire-bounded batches when many rows split); then the pinout
+/// is applied to the made part's draft.
 pub fn counted(state: &mut State) -> Vec<Request> {
     let mut requests = vec![Request::Record {
         decisions: vec![pins_decision(state, true, "")],
     }];
-    requests.extend(if state.split.is_empty() {
-        crate::ask(state, "pin-apply", Phase::PinApply)
-    } else {
+    requests.extend(if !state.split.is_empty() {
         crate::ask(state, "pin-check", Phase::PinCheck)
+    } else if !state.split_batches.is_empty() {
+        start_check_batch(state)
+    } else {
+        crate::ask(state, "pin-apply", Phase::PinApply)
     });
     requests
 }
@@ -2071,59 +2851,213 @@ fn conflicting_electrical(row: &Seen, sample: &Row) -> bool {
     })
 }
 
-/// The vote's answers: a row is settled when every sample gives its
-/// functions the directions written; any other row stays unverified, for
-/// the person. Records each row and the vote's tally, then ends the pins.
+/// Begin voting on all unsettled rows (by host blob batch or legacy inline
+/// `state.doubt`).
+pub fn start_vote(state: &mut State) -> Vec<Request> {
+    state.vote_progress = VoteProgress::default();
+    state.vote_rows.clear();
+    state.vote_handle.clear();
+    state.vote_sample_handles.clear();
+    state.vote_sample_readings.clear();
+    state.split_batches.clear();
+    state.check_loading = None;
+    if !state.doubt.is_empty() {
+        state.vote_rows = core::mem::take(&mut state.doubt);
+        return ask(state, "pin-vote", Phase::PinVote);
+    }
+    if !state.doubt_batches.is_empty() {
+        return ask(state, "pin-vote-read", Phase::PinVote);
+    }
+    counted(state)
+}
+
+/// Extract one vote sample's directions per pin number from a decoded `Chunk`,
+/// flagging electrical conflicts against `vote_rows`.
+fn read_sample_chunk(state: &mut State, chunk: &Chunk, vote_rows: &[Seen]) -> SampleReading {
+    let mut directions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in &chunk.pins {
+        let number = row.number.text();
+        if vote_rows
+            .iter()
+            .any(|seen| seen.number == number && conflicting_electrical(seen, row))
+        {
+            let note = format!(
+                "Pin {number} has conflicting readings for signal, drive, output enable or operating limits."
+            );
+            state.flag("pin.electrical_conflict", Some(number.clone()), note);
+        }
+        let mut dirs: Vec<String> = row
+            .functions
+            .iter()
+            .map(|f| f.direction.trim().to_string())
+            .collect();
+        dirs.sort();
+        directions.insert(number, dirs);
+    }
+    SampleReading { directions }
+}
+
+/// Reply to `"pin-vote-read"`: hydrate a wire-bounded slice of the next
+/// `DoubtBatch` from its host blob handle and ask the model to vote on it.
+pub fn vote_chunk_loaded(state: &mut State, view: &str, cut: bool) -> Vec<Request> {
+    #[derive(Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Again {
+        #[serde(rename = "")]
+        chunk: Chunk,
+    }
+    if state.doubt_batches.is_empty() {
+        return finalize_vote(state, Vec::new(), Vec::new());
+    }
+    let batch = state.doubt_batches.remove(0);
+    let rows = if cut {
+        Vec::new()
+    } else {
+        codec::read::<Again>(view.as_bytes(), limits::EVENT_BYTES)
+            .map(|again| rows_from_chunk(&again.chunk, &batch.numbers))
+            .unwrap_or_default()
+    };
+    if rows.is_empty() {
+        return if !state.doubt_batches.is_empty() {
+            ask(state, "pin-vote-read", Phase::PinVote)
+        } else {
+            finalize_vote(state, Vec::new(), Vec::new())
+        };
+    }
+    // Keep the active vote batch within VOTE_BATCH_BYTES in State and sized
+    // so `vote_samples` copies of the vote answer fit comfortably inside EVENT_BYTES.
+    let samples_budget = usize::try_from(state.vote_samples.max(1)).unwrap_or(1);
+    let per_sample_budget = (limits::EVENT_BYTES * 3 / 4) / samples_budget;
+    let mut taken: Vec<Seen> = Vec::new();
+    let mut remaining_numbers: Vec<String> = Vec::new();
+    for row in rows {
+        if !taken.is_empty() {
+            let mut probe = taken.clone();
+            probe.push(row.clone());
+            let probe_bytes = json(&probe).len();
+            if probe_bytes > VOTE_BATCH_BYTES || probe_bytes > per_sample_budget {
+                remaining_numbers.push(row.number);
+                continue;
+            }
+        }
+        taken.push(row);
+    }
+    if !remaining_numbers.is_empty() {
+        state.doubt_batches.insert(
+            0,
+            DoubtBatch {
+                handle: batch.handle.clone(),
+                numbers: remaining_numbers,
+            },
+        );
+    }
+    state.vote_handle = batch.handle;
+    state.vote_rows = taken;
+    ask(state, "pin-vote", Phase::PinVote)
+}
+
+/// Reply to `"pin-vote-sample"`: read one oversized single-row vote sample
+/// from its host blob handle, then score once all samples are collected.
+pub fn vote_sample_loaded(state: &mut State, view: &str, cut: bool) -> Vec<Request> {
+    #[derive(Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Again {
+        #[serde(rename = "")]
+        chunk: Chunk,
+    }
+    let vote_rows = state.vote_rows.clone();
+    let reading = if cut {
+        SampleReading::default()
+    } else {
+        codec::read::<Again>(view.as_bytes(), limits::EVENT_BYTES)
+            .map(|again| read_sample_chunk(state, &again.chunk, &vote_rows))
+            .unwrap_or_default()
+    };
+    state.vote_sample_readings.push(reading);
+    if state.vote_sample_readings.len() < state.vote_sample_handles.len() {
+        return ask(state, "pin-vote-sample", Phase::PinVote);
+    }
+    let handles = core::mem::take(&mut state.vote_sample_handles);
+    let readings = core::mem::take(&mut state.vote_sample_readings);
+    // Usage was already accumulated when `Event::Model` arrived.
+    score_vote_batch(state, &readings, &handles, Usage::default(), &[])
+}
+
+/// The vote's answers for the active batch: a row is settled when every sample
+/// gives its functions the directions written; any other row stays unverified,
+/// for the person. Handles oversized multi-sample answers by halving the batch
+/// or reading each sample handle sequentially via `Request::Data`.
 pub fn voted(
     state: &mut State,
     answers: &[String],
+    handles: &[String],
     usage: Usage,
     samples: &[Usage],
 ) -> Vec<Request> {
-    // Each sample's directions by pin number; a sample whose answer does
-    // not read gives no rows.
-    let doubt = core::mem::take(&mut state.doubt);
-    let read: Vec<BTreeMap<String, Vec<String>>> = answers
+    // Support direct unit tests that populate `state.doubt` without `start_vote`.
+    if state.vote_rows.is_empty() && !state.doubt.is_empty() {
+        state.vote_rows = core::mem::take(&mut state.doubt);
+    }
+    // If the host omitted any sample's inline text because it exceeded
+    // `EVENT_BYTES / samples`, halve the batch (or read handles one by one for 1 row).
+    let truncated = answers.iter().any(String::is_empty) && handles.len() == answers.len() && !handles.is_empty();
+    if truncated {
+        if state.vote_rows.len() > 1 {
+            state.vote_progress.add_usage(usage, samples);
+            let mid = state.vote_rows.len() / 2;
+            let rest = state.vote_rows.split_off(mid);
+            state.doubt_batches.insert(
+                0,
+                DoubtBatch {
+                    handle: state.vote_handle.clone(),
+                    numbers: rest.into_iter().map(|r| r.number).collect(),
+                },
+            );
+            return ask(state, "pin-vote", Phase::PinVote);
+        }
+        state.vote_progress.add_usage(usage, samples);
+        state.vote_sample_handles = handles.to_vec();
+        state.vote_sample_readings.clear();
+        return ask(state, "pin-vote-sample", Phase::PinVote);
+    }
+
+    let vote_rows = state.vote_rows.clone();
+    let readings: Vec<SampleReading> = answers
         .iter()
         .map(|answer| {
             codec::read::<Chunk>(answer.as_bytes(), limits::EVENT_BYTES)
-                .map(|chunk| {
-                    chunk
-                        .pins
-                        .iter()
-                        .map(|row| {
-                            let number = row.number.text();
-                            if doubt.iter().any(|seen| {
-                                seen.number == number && conflicting_electrical(seen, row)
-                            }) {
-                                let note = format!("Pin {number} has conflicting readings for signal, drive, output enable or operating limits.");
-                                state.flag("pin.electrical_conflict", Some(number.clone()), note);
-                            }
-                            let mut directions: Vec<String> = row
-                                .functions
-                                .iter()
-                                .map(|f| f.direction.trim().to_string())
-                                .collect();
-                            directions.sort();
-                            (number, directions)
-                        })
-                        .collect()
-                })
+                .map(|chunk| read_sample_chunk(state, &chunk, &vote_rows))
                 .unwrap_or_default()
         })
         .collect();
+    score_vote_batch(state, &readings, handles, usage, samples)
+}
+
+fn score_vote_batch(
+    state: &mut State,
+    readings: &[SampleReading],
+    handles: &[String],
+    usage: Usage,
+    samples: &[Usage],
+) -> Vec<Request> {
+    let batch_rows = core::mem::take(&mut state.vote_rows);
+    let batch_handle = core::mem::take(&mut state.vote_handle);
+    state.vote_progress.add_usage(usage, samples);
+    state.vote_progress.batches = state.vote_progress.batches.saturating_add(1);
+
     let asked = usize::try_from(state.vote_samples).unwrap_or(usize::MAX);
     let mut rows = Vec::new();
     let mut decisions = Vec::new();
-    for row in &doubt {
+    let mut split_nums = Vec::new();
+    for row in &batch_rows {
         let mut written = row.directions.clone();
         written.sort();
-        let given: Vec<Vec<String>> = read
+        let given: Vec<Vec<String>> = readings
             .iter()
-            .map(|sample| sample.get(&row.number).cloned().unwrap_or_default())
+            .map(|sample| sample.directions.get(&row.number).cloned().unwrap_or_default())
             .collect();
         // Every sample asked answered, and each gives what was written.
-        let agree = read.len() == asked && given.iter().all(|g| *g == written);
+        let agree = readings.len() == asked && given.iter().all(|g| *g == written);
         let said = given
             .iter()
             .map(|g| {
@@ -2138,7 +3072,7 @@ pub fn voted(
         let note = if agree {
             format!(
                 "{} of {} samples give {}",
-                read.len(),
+                readings.len(),
                 asked,
                 written.join(", ")
             )
@@ -2157,8 +3091,12 @@ pub fn voted(
             ],
         ));
         if !agree {
-            state.split.push(row.clone());
-            state.said.push(said);
+            if !batch_handle.is_empty() && !handles.is_empty() {
+                split_nums.push(row.number.clone());
+            } else {
+                state.split.push(row.clone());
+                state.said.push(said);
+            }
         }
         rows.push(Vote {
             number: &row.number,
@@ -2167,11 +3105,125 @@ pub fn voted(
             agree,
         });
     }
+    if !split_nums.is_empty() {
+        state.split_batches.push(SplitBatch {
+            handle: batch_handle,
+            vote_handles: handles.to_vec(),
+            numbers: split_nums,
+        });
+    }
     let agreed = rows.iter().filter(|r| r.agree).count();
     let split = rows.len() - agreed;
+    state.vote_progress.agreed = state
+        .vote_progress
+        .agreed
+        .saturating_add(u32::try_from(agreed).unwrap_or(u32::MAX));
+    state.vote_progress.split = state
+        .vote_progress
+        .split
+        .saturating_add(u32::try_from(split).unwrap_or(u32::MAX));
+    state.vote_progress.total = state
+        .vote_progress
+        .total
+        .saturating_add(u32::try_from(rows.len()).unwrap_or(u32::MAX));
+
+    if !state.doubt_batches.is_empty() {
+        let batch_no = state.vote_progress.batches;
+        let tally = json(&Tally {
+            rows,
+            samples,
+            agreed,
+            split,
+        });
+        decisions.push(decision(
+            &format!("pins/vote/batch/{batch_no}"),
+            KIND_PINS,
+            cut(format!(
+                "Do {asked} samples agree on batch {batch_no} ({} pins)?",
+                batch_rows.len()
+            )),
+            Answer {
+                value: tally,
+                by: "vote".into(),
+                why: cut(format!("{agreed} agree, {split} split.")),
+                verified: Vec::new(),
+                confidence: if split == 0 {
+                    Confidence::Medium
+                } else {
+                    Confidence::Low
+                },
+                usage,
+                revision: 0,
+            },
+            if split == 0 {
+                Status::Settled
+            } else {
+                Status::Unverified
+            },
+        ));
+        let mut requests = records(decisions);
+        requests.extend(ask(state, "pin-vote-read", Phase::PinVote));
+        return requests;
+    }
+
+    finalize_vote(state, decisions, rows)
+}
+
+fn finalize_vote(
+    state: &mut State,
+    mut decisions: Vec<crate::Decision>,
+    last_rows: Vec<Vote<'_>>,
+) -> Vec<Request> {
+    let progress = core::mem::take(&mut state.vote_progress);
+    let asked = usize::try_from(state.vote_samples).unwrap_or(usize::MAX);
+    let agreed = usize::try_from(progress.agreed).unwrap_or(usize::MAX);
+    let split = usize::try_from(progress.split).unwrap_or(usize::MAX);
+    let total = usize::try_from(progress.total).unwrap_or(usize::MAX);
+    let rows_for_summary = if progress.batches <= 1 {
+        last_rows
+    } else {
+        if !last_rows.is_empty() {
+            let batch_no = progress.batches;
+            let batch_agreed = last_rows.iter().filter(|r| r.agree).count();
+            let batch_split = last_rows.len() - batch_agreed;
+            let batch_tally = json(&Tally {
+                rows: last_rows,
+                samples: &[],
+                agreed: batch_agreed,
+                split: batch_split,
+            });
+            decisions.push(decision(
+                &format!("pins/vote/batch/{batch_no}"),
+                KIND_PINS,
+                cut(format!(
+                    "Do {asked} samples agree on batch {batch_no} ({} pins)?",
+                    batch_agreed + batch_split
+                )),
+                Answer {
+                    value: batch_tally,
+                    by: "vote".into(),
+                    why: cut(format!("{batch_agreed} agree, {batch_split} split.")),
+                    verified: Vec::new(),
+                    confidence: if batch_split == 0 {
+                        Confidence::Medium
+                    } else {
+                        Confidence::Low
+                    },
+                    usage: Usage::default(),
+                    revision: 0,
+                },
+                if batch_split == 0 {
+                    Status::Settled
+                } else {
+                    Status::Unverified
+                },
+            ));
+        }
+        Vec::new()
+    };
     let tally = json(&Tally {
-        rows,
-        samples,
+        rows: rows_for_summary,
+        samples: &progress.samples,
         agreed,
         split,
     });
@@ -2179,9 +3231,7 @@ pub fn voted(
         "pins/vote",
         KIND_PINS,
         cut(format!(
-            "Do {} samples agree on the {} pins the rules left open?",
-            asked,
-            doubt.len()
+            "Do {asked} samples agree on the {total} pins the rules left open?"
         )),
         Answer {
             value: tally,
@@ -2193,7 +3243,7 @@ pub fn voted(
             } else {
                 Confidence::Low
             },
-            usage,
+            usage: progress.usage,
             revision: 0,
         },
         if split == 0 {
@@ -2205,6 +3255,138 @@ pub fn voted(
     let mut requests = records(decisions);
     requests.extend(counted(state));
     requests
+}
+
+/// Start loading the next `SplitBatch` from host blobs into `state.split` for
+/// a wire-bounded `pin-check` review card.
+pub fn start_check_batch(state: &mut State) -> Vec<Request> {
+    if state.split_batches.is_empty() {
+        return ask(state, "pin-preview", Phase::PinPreview);
+    }
+    let batch = state.split_batches.remove(0);
+    let has_votes = !batch.vote_handles.is_empty();
+    state.check_loading = Some(CheckLoading {
+        batch,
+        sample_idx: 0,
+        sample_dirs: Vec::new(),
+    });
+    if has_votes {
+        ask(state, "pin-check-vote", Phase::PinCheck)
+    } else {
+        ask(state, "pin-check-orig", Phase::PinCheck)
+    }
+}
+
+/// Reply to `"pin-check-vote"`: collect one vote sample's directions for the
+/// current `SplitBatch` being hydrated for `pin-check`.
+pub fn check_vote_loaded(state: &mut State, view: &str, cut: bool) -> Vec<Request> {
+    #[derive(Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Again {
+        #[serde(rename = "")]
+        chunk: Chunk,
+    }
+    let Some(loading) = state.check_loading.as_mut() else {
+        return start_check_batch(state);
+    };
+    let mut dirs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if !cut
+        && let Ok(again) = codec::read::<Again>(view.as_bytes(), limits::EVENT_BYTES)
+    {
+        for row in &again.chunk.pins {
+            let number = row.number.text();
+            if loading.batch.numbers.iter().any(|n| n == &number) {
+                let mut d: Vec<String> = row
+                    .functions
+                    .iter()
+                    .map(|f| f.direction.trim().to_string())
+                    .collect();
+                d.sort();
+                dirs.insert(number, d);
+            }
+        }
+    }
+    loading.sample_dirs.push(dirs);
+    loading.sample_idx = loading.sample_idx.saturating_add(1);
+    let idx = usize::try_from(loading.sample_idx).unwrap_or(usize::MAX);
+    if idx < loading.batch.vote_handles.len() {
+        ask(state, "pin-check-vote", Phase::PinCheck)
+    } else {
+        ask(state, "pin-check-orig", Phase::PinCheck)
+    }
+}
+
+/// Reply to `"pin-check-orig"`: hydrate a wire-bounded slice of split rows into
+/// `state.split` + `state.said` so both `pin-check` (`Request::Item` <= `TEXT_BYTES`)
+/// and `pin-fix` (`assist.pinout_edit` <= `EDIT_BYTES` and <= 40 rows) stay within
+/// wire bounds, returning any overflow rows back to `state.split_batches`.
+pub fn check_orig_loaded(state: &mut State, view: &str, cut: bool) -> Vec<Request> {
+    #[derive(Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Again {
+        #[serde(rename = "")]
+        chunk: Chunk,
+    }
+    let Some(loading) = state.check_loading.take() else {
+        return start_check_batch(state);
+    };
+    let rows = if cut {
+        Vec::new()
+    } else {
+        codec::read::<Again>(view.as_bytes(), limits::EVENT_BYTES)
+            .map(|again| rows_from_chunk(&again.chunk, &loading.batch.numbers))
+            .unwrap_or_default()
+    };
+    if rows.is_empty() {
+        return start_check_batch(state);
+    }
+    state.split.clear();
+    state.said.clear();
+    let mut remaining_numbers = Vec::new();
+    for row in rows {
+        let said = loading
+            .sample_dirs
+            .iter()
+            .map(|sample| {
+                sample
+                    .get(&row.number)
+                    .filter(|g| !g.is_empty())
+                    .map(|g| g.join(", "))
+                    .unwrap_or_else(|| "nothing".into())
+            })
+            .collect::<Vec<String>>()
+            .join(" / ");
+        if !state.split.is_empty() {
+            if state.split.len() >= MAX_EDIT_ROWS {
+                remaining_numbers.push(row.number);
+                continue;
+            }
+            state.split.push(row.clone());
+            state.said.push(said.clone());
+            let card_bytes = check_data(state).len();
+            let fix_bytes = fix_params(state, &state.split).len();
+            if card_bytes > CHECK_DATA_BYTES || fix_bytes > EDIT_BYTES {
+                state.split.pop();
+                state.said.pop();
+                remaining_numbers.push(row.number);
+                continue;
+            }
+        } else {
+            state.split.push(row);
+            state.said.push(said);
+        }
+    }
+    if !remaining_numbers.is_empty() {
+        state.split_batches.insert(
+            0,
+            SplitBatch {
+                handle: loading.batch.handle,
+                vote_handles: loading.batch.vote_handles,
+                numbers: remaining_numbers,
+            },
+        );
+    }
+    ask(state, "pin-check", Phase::PinCheck)
 }
 
 /// The layout of the item that asks the person about the rows the vote
@@ -2260,6 +3442,7 @@ fn page(state: &State, quote: &str) -> Evidence {
 fn check_data(state: &State) -> String {
     let mut rows = Vec::new();
     for (row, said) in state.split.iter().zip(&state.said) {
+        let shown_said = crate::cut_to(said, 120);
         for (n, function) in row.functions.iter().enumerate() {
             rows.push(CheckRow {
                 pin: if n == 0 {
@@ -2271,7 +3454,7 @@ fn check_data(state: &State) -> String {
                 name: &row.name,
                 code: &row.code,
                 function: &function.label,
-                samples: said.clone(),
+                samples: shown_said.clone(),
                 direction: &function.direction,
                 state: "check",
                 detail: page(state, &row.name),
@@ -2279,13 +3462,28 @@ fn check_data(state: &State) -> String {
         }
     }
     let first = state.split.first().map_or("", |row| row.name.as_str());
-    json(&Check {
-        title: cut(format!("Pins of {} to check", state.part)),
-        summary: cut(format!(
+    let remaining: usize = state
+        .split_batches
+        .iter()
+        .map(|b| b.numbers.len())
+        .sum();
+    let summary = if remaining == 0 {
+        format!(
             "The table's type does not settle {} of the pins, and the model's samples disagree on them. Set each direction as {} gives it, then apply the pins to the made part.",
             state.split.len(),
             state.pages.pin_pages_words()
-        )),
+        )
+    } else {
+        format!(
+            "Showing {} unsettled pins ({} more to review next). Set each direction as {} gives it, then apply.",
+            state.split.len(),
+            remaining,
+            state.pages.pin_pages_words()
+        )
+    };
+    json(&Check {
+        title: cut(format!("Pins of {} to check", state.part)),
+        summary: cut(summary),
         package: format!("draft:{}", state.component_draft),
         rows,
         source: page(state, first),
@@ -2316,6 +3514,8 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
     if action != "apply" {
         state.split.clear();
         state.said.clear();
+        state.split_batches.clear();
+        state.check_loading = None;
         return finish(state, "read", "the person left them unapplied.");
     }
     let answer: Answered = decode!(state, values, "the person's answer");
@@ -2399,6 +3599,8 @@ fn fix_params(state: &State, rows: &[Seen]) -> String {
                 functions,
                 gpio: row.gpio.clone(),
                 options: row.options.clone(),
+                polarity: row.polarity.clone(),
+                clock_edge: row.clock_edge.clone(),
                 note: row.note.clone(),
                 source: span(state, row.page),
             }
@@ -2501,19 +3703,32 @@ pub fn fcited(state: &mut State, text: &str) -> Vec<Request> {
 }
 
 /// The chunk's rows are as their pages print them: each recorded, the
-/// ones the rules leave open kept for the vote, and the chunk written.
+/// ones the rules leave open kept by host blob handle for the vote, and the
+/// chunk written.
 pub fn cited(state: &mut State) -> Vec<Request> {
     let decisions = row_decisions(state);
-    for row in state.chunk_rows.clone() {
-        if !type_check(state, &row).0 {
-            state.doubt.push(row);
+    let mut doubt_numbers = Vec::new();
+    for row in &state.chunk_rows {
+        if !type_check(state, row).0 {
+            if state.pin_answer.is_empty() {
+                state.doubt.push(row.clone());
+            } else {
+                doubt_numbers.push(row.number.clone());
+            }
         }
+    }
+    if !doubt_numbers.is_empty() {
+        state.doubt_batches.push(DoubtBatch {
+            handle: state.pin_answer.clone(),
+            numbers: doubt_numbers,
+        });
     }
     let mut requests = records(decisions);
     state.chunk_rows.clear();
-    // A row too large for one edit: its edits are made from its answer,
-    // read again, one at a time.
-    let next = if state.pin_more > 0 {
+    // A deferred or split edit is built from the host-stored chunk answer
+    // once `chunk_rows` is cleared, keeping State small.
+    let next = if state.pin_more > 0 || (state.pin_edit.is_empty() && !state.pin_answer.is_empty())
+    {
         "pin-reread"
     } else {
         "pin-edit"
@@ -2757,6 +3972,7 @@ mod nc_tests {
         let _ = voted(
             &mut state,
             &[answer.replace("active_low", "active_high"),r#"{"pins":[{"number":"1","name":"Q","functions":[{"label":"Q","direction":"input"}]}]}"#.into()],
+            &[],
             Usage::default(),
             &[],
         );
@@ -2861,6 +4077,761 @@ mod nc_tests {
         );
         assert!(fixed.contains(r#""doc":{"handle":"pin_1"}"#), "{fixed}");
         assert!(fixed.contains(r#""pins":{"upsert":["#), "{fixed}");
+        Ok(())
+    }
+
+    #[test]
+    fn dedup_peripherals_unions_roles_across_chunks_and_rejects_conflicts() -> Result<(), String> {
+        let mut state = crate::tests::started("GEN-MCU")?;
+        state.code = "QFN-16".into();
+        state.terminals = 16;
+        state.pages.pin_table = 2;
+
+        // Chunk 1 defines UART0 with RTS and CTS.
+        let chunk1 = r#"{
+            "peripherals":[{"label":"UART0","kind":"uart","interface":"uart","roles":[
+                {"label":"RTS","capacity":1,"signal":"U0RTS","interface_role":"rts"},
+                {"label":"CTS","capacity":1,"signal":"U0CTS","interface_role":"cts"}
+            ]}],
+            "pins":[{"number":"1","name":"P1","type":"I/O","functions":[
+                {"label":"U0RTS","direction":"output","signal":"digital","drive":"push_pull","peripheral":"UART0","role":"RTS"}
+            ]}]
+        }"#;
+        let e1 = edit_params(&state, chunk1)?;
+        assert!(e1.params.contains(r#""label":"RTS""#));
+        assert!(e1.params.contains(r#""label":"CTS""#));
+        state.peripherals_pending = e1.pending_peripherals;
+        commit_peripherals(&mut state);
+        state.chunk = 1;
+
+        // Chunk 2 sends UART0 with RTS (identical repeat) + new RX and TX roles.
+        let chunk2 = r#"{
+            "peripherals":[{"label":"UART0","kind":"uart","roles":[
+                {"label":"RTS","capacity":1,"signal":"U0RTS","interface_role":"rts"},
+                {"label":"RX","capacity":1,"signal":"U0RXD","interface_role":"rx"},
+                {"label":"TX","capacity":1,"signal":"U0TXD","interface_role":"tx"}
+            ]}],
+            "pins":[{"number":"2","name":"P2","type":"I/O","functions":[
+                {"label":"U0TXD","direction":"output","signal":"digital","drive":"push_pull","peripheral":"UART0","role":"TX"}
+            ]}]
+        }"#;
+        let e2 = edit_params(&state, chunk2)?;
+        // Only the NEW roles RX and TX are transmitted; RTS is skipped as already sent.
+        assert!(e2.params.contains(r#""label":"RX""#), "{}", e2.params);
+        assert!(e2.params.contains(r#""label":"TX""#), "{}", e2.params);
+        assert!(!e2.params.contains(r#""label":"RTS""#), "{}", e2.params);
+        state.peripherals_pending = e2.pending_peripherals;
+        commit_peripherals(&mut state);
+
+        let track = state
+            .peripherals_sent
+            .get("UART0")
+            .ok_or("UART0 tracked")?;
+        assert_eq!(track.roles.len(), 4, "all 4 unioned roles tracked");
+
+        // Chunk 3 sends conflicting role definition for UART0.RTS -> rejected!
+        let chunk3 = r#"{
+            "peripherals":[{"label":"UART0","kind":"uart","roles":[
+                {"label":"RTS","capacity":2,"signal":"U0RTS"}
+            ]}],
+            "pins":[{"number":"3","name":"P3","type":"I/O","functions":[
+                {"label":"U0RTS","direction":"output","signal":"digital","drive":"push_pull","peripheral":"UART0","role":"RTS"}
+            ]}]
+        }"#;
+        let err = edit_params(&state, chunk3).err().ok_or("expected conflict error")?;
+        assert!(err.contains("conflicts"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn diagram_only_pinout_page_is_detected_without_masking_dense_hallucinations()
+    -> Result<(), String> {
+        let mut state = crate::tests::started("GEN-DRV")?;
+        state.chunk_rows = vec![
+            Seen {
+                number: "1".into(),
+                name: "IN1".into(),
+                ..Seen::default()
+            },
+            Seen {
+                number: "2".into(),
+                name: "IN2".into(),
+                ..Seen::default()
+            },
+        ];
+        // Heading-only diagram page (searchable >= 40 chars, < 320 chars, 0 matching pin names).
+        let diagram_text =
+            "=== page 3 ===\n5. Pin Configuration and Functions\nFigure 5-1. Package Top View Diagram\nSee mechanical drawing for dimensions.\n";
+        assert!(crate::searchable(diagram_text));
+        assert!(is_diagram_only(&state, diagram_text));
+
+        // If even one pin name matches, it is a real text table, NOT diagram-only.
+        let partial_text =
+            "=== page 3 ===\n5. Pin Configuration and Functions\nPin 1 IN1 Input channel one.\n";
+        assert!(!is_diagram_only(&state, partial_text));
+
+        // If the page is dense text (>= 320 non-whitespace chars), 0 matches is a real hallucination.
+        let dense_text = format!(
+            "=== page 3 ===\n{}",
+            "This datasheet page contains a complete table of pin descriptions. ".repeat(10)
+        );
+        assert!(!is_diagram_only(&state, &dense_text));
+        Ok(())
+    }
+
+    #[test]
+    fn polarity_and_clock_edge_validate_forward_and_flag_ambiguity() -> Result<(), String> {
+        let mut state = crate::tests::started("GEN-SR8")?;
+        state.code = "SOIC-8".into();
+        state.terminals = 8;
+        state.pages.pin_table = 2;
+        state.pin_doc = "pin_1".into();
+
+        let chunk = r#"{
+            "peripherals":[],
+            "pins":[
+                {"number":"1","name":"CLR","type":"I","polarity":"active_low","note":"Active-low clear","functions":[{"label":"CLR","direction":"input","signal":"digital"}]},
+                {"number":"2","name":"SRCLK","type":"I","clock_edge":"rising","functions":[{"label":"SRCLK","direction":"input","signal":"digital"}]},
+                {"number":"3","name":"ENABLE","type":"I","note":"Active low enable","functions":[{"label":"ENABLE","direction":"input","signal":"digital"}]},
+                {"number":"4","name":"RCLK","type":"I","functions":[{"label":"RCLK","direction":"input","signal":"digital"}]}
+            ]
+        }"#;
+        let edited = edit_params(&state, chunk)?;
+        assert!(edited.params.contains(r#""polarity":"active_low""#), "{}", edited.params);
+        assert!(edited.params.contains(r#""clock_edge":"rising""#), "{}", edited.params);
+        let flagged_pins: Vec<&str> = edited
+            .decoration_notes
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect();
+        assert_eq!(flagged_pins, vec!["3", "4"], "{:?}", edited.decoration_notes);
+
+        // Invalid polarity or clock_edge is cleanly refused.
+        let bad_pol = r#"{"peripherals":[],"pins":[{"number":"1","name":"CLR","type":"I","polarity":"negative","functions":[{"label":"CLR","direction":"input","signal":"digital"}]}]}"#;
+        assert!(edit_params(&state, bad_pol).is_err());
+        let bad_edge = r#"{"peripherals":[],"pins":[{"number":"1","name":"CLK","type":"I","clock_edge":"level","functions":[{"label":"CLK","direction":"input","signal":"digital"}]}]}"#;
+        assert!(edit_params(&state, bad_edge).is_err());
+        Ok(())
+    }
+
+    /// Build a generic 51-row / 57-terminal / 277-function / 19-peripheral MCU
+    /// pinout dataset matching the scale and mux density of a complex 56-pin QFN
+    /// microcontroller, with descriptive non-type-map types so every row enters
+    /// the doubt/vote/check/fix pipeline.
+    fn large_mux_fixture() -> (Vec<String>, String, String) {
+        let peripherals_json = concat!(
+            r#"[{"label":"SPI0","kind":"spi","interface":"spi","roles":[{"label":"RX","capacity":1,"signal":"RX","interface_role":"miso"},{"label":"CSN","capacity":1,"signal":"CSN","interface_role":"cs"},{"label":"SCK","capacity":1,"signal":"SCK","interface_role":"sck"},{"label":"TX","capacity":1,"signal":"TX","interface_role":"mosi"}]},"#,
+            r#"{"label":"SPI1","kind":"spi","interface":"spi","roles":[{"label":"RX","capacity":1,"signal":"RX","interface_role":"miso"},{"label":"CSN","capacity":1,"signal":"CSN","interface_role":"cs"},{"label":"SCK","capacity":1,"signal":"SCK","interface_role":"sck"},{"label":"TX","capacity":1,"signal":"TX","interface_role":"mosi"}]},"#,
+            r#"{"label":"UART0","kind":"uart","interface":"uart","roles":[{"label":"TX","capacity":1,"signal":"TX","interface_role":"tx"},{"label":"RX","capacity":1,"signal":"RX","interface_role":"rx"},{"label":"CTS","capacity":1,"signal":"CTS","interface_role":"cts"},{"label":"RTS","capacity":1,"signal":"RTS","interface_role":"rts"}]},"#,
+            r#"{"label":"UART1","kind":"uart","interface":"uart","roles":[{"label":"TX","capacity":1,"signal":"TX","interface_role":"tx"},{"label":"RX","capacity":1,"signal":"RX","interface_role":"rx"},{"label":"CTS","capacity":1,"signal":"CTS","interface_role":"cts"},{"label":"RTS","capacity":1,"signal":"RTS","interface_role":"rts"}]},"#,
+            r#"{"label":"I2C0","kind":"i2c","interface":"i2c","roles":[{"label":"SDA","capacity":1,"signal":"SDA","interface_role":"sda"},{"label":"SCL","capacity":1,"signal":"SCL","interface_role":"scl"}]},"#,
+            r#"{"label":"I2C1","kind":"i2c","interface":"i2c","roles":[{"label":"SDA","capacity":1,"signal":"SDA","interface_role":"sda"},{"label":"SCL","capacity":1,"signal":"SCL","interface_role":"scl"}]},"#,
+            r#"{"label":"PWM0","kind":"pwm","roles":[{"label":"A","capacity":1},{"label":"B","capacity":1}]},"#,
+            r#"{"label":"PWM1","kind":"pwm","roles":[{"label":"A","capacity":1},{"label":"B","capacity":1}]},"#,
+            r#"{"label":"PWM2","kind":"pwm","roles":[{"label":"A","capacity":1},{"label":"B","capacity":1}]},"#,
+            r#"{"label":"PWM3","kind":"pwm","roles":[{"label":"A","capacity":1},{"label":"B","capacity":1}]},"#,
+            r#"{"label":"PWM4","kind":"pwm","roles":[{"label":"A","capacity":1},{"label":"B","capacity":1}]},"#,
+            r#"{"label":"PWM5","kind":"pwm","roles":[{"label":"A","capacity":1},{"label":"B","capacity":1}]},"#,
+            r#"{"label":"PWM6","kind":"pwm","roles":[{"label":"A","capacity":1},{"label":"B","capacity":1}]},"#,
+            r#"{"label":"PWM7","kind":"pwm","roles":[{"label":"A","capacity":1},{"label":"B","capacity":1}]},"#,
+            r#"{"label":"USB","kind":"usb","interface":"usb2","roles":[{"label":"DP","capacity":1,"signal":"DP","interface_role":"dp"},{"label":"DM","capacity":1,"signal":"DM","interface_role":"dn"}]},"#,
+            r#"{"label":"CLOCK","kind":"clock","roles":[{"label":"GPIN0","capacity":1},{"label":"GPIN1","capacity":1},{"label":"GPOUT0","capacity":1},{"label":"GPOUT1","capacity":1}]},"#,
+            r#"{"label":"ADC","kind":"adc","roles":[{"label":"CH0","capacity":1},{"label":"CH1","capacity":1},{"label":"CH2","capacity":1},{"label":"CH3","capacity":1}]},"#,
+            r#"{"label":"XIP","kind":"spi","roles":[{"label":"SCLK","capacity":1},{"label":"SS","capacity":1},{"label":"SD0","capacity":1},{"label":"SD1","capacity":1},{"label":"SD2","capacity":1},{"label":"SD3","capacity":1}]},"#,
+            r#"{"label":"SWD","kind":"debug","roles":[{"label":"SWCLK","capacity":1},{"label":"SWDIO","capacity":1}]}]"#
+        );
+
+        let multi_pads: [u32; 8] = [1, 10, 22, 23, 33, 42, 49, 50];
+        let single_pads: Vec<u32> = (1..=57).filter(|p| !multi_pads.contains(p)).collect();
+        assert_eq!(single_pads.len(), 49);
+
+        let mut rows: Vec<String> = Vec::with_capacity(51);
+        let mut page_text = String::from(
+            "=== page 12 ===\nGEN-MCU56 PIN DESCRIPTIONS Digital IO (FT) Digital IO Digital IO / Analogue Analogue (XOSC) USB IO Digital In\n",
+        );
+
+        // 2 multi-pad power rows (8 pads total, 2 functions).
+        rows.push(
+            r#"{"number":"1, 10, 22, 33, 42, 49","name":"IOVDD","type":"","class":"electrical","functions":[{"label":"IOVDD","direction":"power_input","signal":"power","drive":"none"}]}"#.into(),
+        );
+        page_text.push_str("1, 10, 22, 33, 42, 49 IOVDD Digital IO supply\n");
+        rows.push(
+            r#"{"number":"23, 50","name":"DVDD","type":"","class":"electrical","functions":[{"label":"DVDD","direction":"power_input","signal":"power","drive":"none"}]}"#.into(),
+        );
+        page_text.push_str("23, 50 DVDD Digital core supply\n");
+
+        let spi_roles = ["RX", "CSN", "SCK", "TX"];
+        let uart_roles = ["TX", "RX", "CTS", "RTS"];
+        let i2c_roles = ["SDA", "SCL"];
+        let clk_roles = ["GPIN0", "GPIN1", "GPOUT0", "GPOUT1"];
+        let adc_roles = ["CH0", "CH1", "CH2", "CH3"];
+        let xip_roles = ["SCLK", "SS", "SD0", "SD1", "SD2", "SD3"];
+
+        let mut total_fns = 2usize;
+
+        // 30 GPIO rows: first 17 have 8 mux functions, last 13 have 9 mux functions (253 functions).
+        for g in 0..30usize {
+            let pad = single_pads[g];
+            let name = format!("GPIO{g}");
+            let pin_type = if g >= 26 {
+                "Digital IO / Analogue"
+            } else {
+                "Digital IO (FT)"
+            };
+            page_text.push_str(&format!("{pad} {name} {pin_type}\n"));
+
+            let spi_p = if (g / 4) % 2 == 0 { "SPI0" } else { "SPI1" };
+            let spi_r = spi_roles[g % 4];
+            let uart_p = if (g / 4) % 2 == 0 { "UART0" } else { "UART1" };
+            let uart_r = uart_roles[g % 4];
+            let i2c_p = if (g / 2) % 2 == 0 { "I2C0" } else { "I2C1" };
+            let i2c_r = i2c_roles[g % 2];
+            let pwm_p = format!("PWM{}", (g / 2) % 8);
+            let pwm_r = if g % 2 == 0 { "A" } else { "B" };
+            let clk_r = clk_roles[g % 4];
+
+            let mut fns = vec![
+                format!(
+                    r#"{{"label":"{spi_p}_{spi_r}","direction":"bidirectional","signal":"digital","drive":"push_pull","peripheral":"{spi_p}","role":"{spi_r}","mux":"F1"}}"#
+                ),
+                format!(
+                    r#"{{"label":"{uart_p}_{uart_r}","direction":"bidirectional","signal":"digital","drive":"push_pull","peripheral":"{uart_p}","role":"{uart_r}","mux":"F2"}}"#
+                ),
+                format!(
+                    r#"{{"label":"{i2c_p}_{i2c_r}","direction":"bidirectional","signal":"digital","drive":"open_drain","peripheral":"{i2c_p}","role":"{i2c_r}","mux":"F3"}}"#
+                ),
+                format!(
+                    r#"{{"label":"{pwm_p}_{pwm_r}","direction":"bidirectional","signal":"digital","drive":"push_pull","peripheral":"{pwm_p}","role":"{pwm_r}","mux":"F4"}}"#
+                ),
+                format!(
+                    r#"{{"label":"SIO_GPIO{g}","direction":"bidirectional","signal":"digital","drive":"push_pull","mux":"F5"}}"#
+                ),
+                format!(
+                    r#"{{"label":"PIO0_GPIO{g}","direction":"bidirectional","signal":"digital","drive":"push_pull","mux":"F6"}}"#
+                ),
+                format!(
+                    r#"{{"label":"PIO1_GPIO{g}","direction":"bidirectional","signal":"digital","drive":"push_pull","mux":"F7"}}"#
+                ),
+                format!(
+                    r#"{{"label":"USB_OVCUR{g}","direction":"input","signal":"digital","drive":"none","mux":"F9"}}"#
+                ),
+            ];
+            if g >= 17 {
+                if g >= 26 {
+                    let adc_r = adc_roles[g - 26];
+                    fns.push(format!(
+                        r#"{{"label":"ADC_{adc_r}","direction":"input","signal":"analog","drive":"none","peripheral":"ADC","role":"{adc_r}","mux":"F8"}}"#
+                    ));
+                } else {
+                    fns.push(format!(
+                        r#"{{"label":"CLK_{clk_r}_{g}","direction":"bidirectional","signal":"digital","drive":"push_pull","peripheral":"CLOCK","role":"{clk_r}","mux":"F8"}}"#
+                    ));
+                }
+            }
+            total_fns += fns.len();
+            rows.push(format!(
+                r#"{{"number":"{pad}","name":"{name}","type":"{pin_type}","class":"electrical","gpio":{{"port":"GPIO","index":{g}}},"options":{{"pull":["up","down","none"],"speed":["slow","fast"],"initial_level":false,"schmitt":true}},"functions":[{}]}}"#,
+                fns.join(",")
+            ));
+        }
+
+        type DedicatedPin<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            Option<(&'a str, &'a str)>,
+            Option<&'a str>,
+        );
+        // Remaining 19 single-pad dedicated rows: 16 with 1 function + 3 with 2 functions (22 functions).
+        let dedicated: [DedicatedPin<'_>; 19] = [
+            ("XIN", "Analogue (XOSC)", "input", None, None),
+            ("XOUT", "Analogue (XOSC)", "passive", None, None),
+            ("SWCLK", "Digital In", "input", Some(("SWD", "SWCLK")), None),
+            ("SWD", "Digital IO", "bidirectional", Some(("SWD", "SWDIO")), None),
+            ("RUN", "Digital In (FT)", "input", None, Some("RUN_ALT")),
+            ("USB_DM", "USB IO", "bidirectional", Some(("USB", "DM")), None),
+            ("USB_DP", "USB IO", "bidirectional", Some(("USB", "DP")), None),
+            ("USB_VDD", "", "power_input", None, None),
+            ("ADC_AVDD", "", "power_input", None, None),
+            ("VREG_IN", "", "power_input", None, None),
+            ("VREG_VOUT", "", "power_output", None, None),
+            ("TESTEN", "Digital In", "input", None, None),
+            ("QSPI_SCLK", "Digital IO", "output", Some(("XIP", "SCLK")), None),
+            ("QSPI_SS", "Digital IO", "bidirectional", Some(("XIP", "SS")), Some("BOOTSEL")),
+            ("QSPI_SD0", "Digital IO", "bidirectional", Some(("XIP", "SD0")), None),
+            ("QSPI_SD1", "Digital IO", "bidirectional", Some(("XIP", "SD1")), None),
+            ("QSPI_SD2", "Digital IO", "bidirectional", Some(("XIP", "SD2")), Some("WP_N")),
+            ("QSPI_SD3", "Digital IO", "bidirectional", Some(("XIP", "SD3")), None),
+            ("GND", "", "power_input", None, None),
+        ];
+        for (idx, (name, pin_type, dir, periph, extra_fn)) in dedicated.iter().enumerate() {
+            let pad = single_pads[30 + idx];
+            let _ = xip_roles;
+            page_text.push_str(&format!("{pad} {name} {pin_type}\n"));
+            let (sig, drv) = match *dir {
+                "power_input" | "power_output" => ("power", "none"),
+                "passive" => ("analog", "none"),
+                "input" if pin_type.contains("Analogue") => ("analog", "none"),
+                "input" => ("digital", "none"),
+                _ => ("digital", "push_pull"),
+            };
+            let p_fields = match periph {
+                Some((p, r)) => format!(r#","peripheral":"{p}","role":"{r}""#),
+                None => String::new(),
+            };
+            let mut fns = vec![format!(
+                r#"{{"label":"{name}","direction":"{dir}","signal":"{sig}","drive":"{drv}"{p_fields}}}"#
+            )];
+            if let Some(alt) = extra_fn {
+                fns.push(format!(
+                    r#"{{"label":"{alt}","direction":"input","signal":"digital","drive":"none"}}"#
+                ));
+            }
+            total_fns += fns.len();
+            rows.push(format!(
+                r#"{{"number":"{pad}","name":"{name}","type":"{pin_type}","class":"electrical","functions":[{}]}}"#,
+                fns.join(",")
+            ));
+        }
+
+        assert_eq!(rows.len(), 51);
+        assert_eq!(total_fns, 277);
+        (rows, peripherals_json.to_string(), page_text)
+    }
+
+    #[test]
+    fn full_mux_table_57_terminals_277_functions_19_peripherals_stays_within_all_wire_limits()
+    -> Result<(), String> {
+        use sparksmith_generator_sdk::step::wire::{Event, Output, Request};
+
+        let (all_rows, peripherals_json, page_text) = large_mux_fixture();
+
+        // Run BOTH Scenario A (all 51 vote rows agree) and Scenario B (worst-case:
+        // ALL 51 rows split -> paginated ShowCard + paginated pin-fix).
+        for split_all in [false, true] {
+            let mut state = crate::tests::started("GenericCorp GEN-MCU56")?;
+            state.open.clear();
+            state.code = "QFN-56".into();
+            state.terminals = 57;
+            state.attempts_pins = 3;
+            state.vote_samples = 2;
+            state.component_draft = 10;
+            state.package_id = 11;
+            state.package_revision = 1;
+            state.pages.document = "gen-mcu56.pdf".into();
+            state.pages.pin_table = 12;
+            state.pages.pin_table_last = 12;
+            state.pin_text = "blob:pin_text".into();
+            state.phase = Phase::Pins;
+
+            let mut blobs: BTreeMap<String, String> = BTreeMap::new();
+            blobs.insert(
+                "blob:pin_text".into(),
+                format!(r#"{{"/text":{}}}"#, json(&page_text)),
+            );
+
+            // Track simulated working pinout document (rows + unioned peripherals).
+            let mut doc_rows: BTreeMap<String, usize> = BTreeMap::new();
+            let mut doc_peripherals: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
+
+            let mut peak_state = 0usize;
+            let mut peak_event = 0usize;
+            let mut peak_call_params = 0usize;
+            let mut peak_show_card = 0usize;
+            let mut peak_envelope = 0usize;
+            let mut show_cards_seen = 0usize;
+            let mut pin_edits_seen = 0usize;
+            let mut vote_batches_seen = 0usize;
+            let mut blob_seq = 1u32;
+
+            let mut pending: Vec<Request> = crate::ask(&mut state, "pins", Phase::Pins);
+            let mut state_text = json(&state);
+            peak_state = peak_state.max(state_text.len());
+
+            let mut steps = 0usize;
+            let mut reached_apply = false;
+
+            while !pending.is_empty() && steps < 400 {
+                steps += 1;
+                let mut next_events: Vec<Event> = Vec::new();
+                for req in pending.drain(..) {
+                    match &req {
+                        Request::Call { params, .. } => {
+                            peak_call_params = peak_call_params.max(params.len());
+                        }
+                        Request::Item { data, .. } => {
+                            peak_show_card = peak_show_card.max(data.len());
+                        }
+                        _ => {}
+                    }
+                    match req {
+                        Request::Record { .. } => {}
+                        Request::Model {
+                            id,
+                            prompt,
+                            values,
+                            samples,
+                            ..
+                        } => {
+                            if prompt == "pin-table" {
+                                #[derive(Deserialize)]
+                                #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                                struct Vals {
+                                    from: String,
+                                    to: String,
+                                }
+                                let v: Vals = codec::read(values.as_bytes(), limits::EVENT_BYTES)
+                                    .map_err(|e| format!("values: {e}"))?;
+                                let from: usize = v.from.parse().unwrap_or(1);
+                                let to: usize = v.to.parse().unwrap_or(from);
+                                let slice: Vec<&str> = all_rows
+                                    .iter()
+                                    .skip(from.saturating_sub(1))
+                                    .take(to.saturating_sub(from).saturating_add(1))
+                                    .map(String::as_str)
+                                    .collect();
+                                let body = format!(
+                                    r#"{{"peripherals":{peripherals_json},"pins":[{}]}}"#,
+                                    slice.join(",")
+                                );
+                                let h = format!("blob:ans_{blob_seq}");
+                                blob_seq += 1;
+                                blobs.insert(h.clone(), format!(r#"{{"":{body}}}"#));
+                                // Mirror Engine::drive: each sample carries inline text iff its
+                                // JSON-escaped size fits `(EVENT_BYTES - 1024) / samples`, else `""`.
+                                let room = limits::EVENT_BYTES - 1024;
+                                let answers = if json(&body).len() <= room {
+                                    vec![body]
+                                } else {
+                                    vec![String::new()]
+                                };
+                                next_events.push(Event::Model {
+                                    id,
+                                    answers,
+                                    handles: vec![h],
+                                    refusals: Vec::new(),
+                                    usage: Usage::default(),
+                                    samples: Vec::new(),
+                                });
+                            } else if prompt == VOTE_PROMPT {
+                                vote_batches_seen += 1;
+                                #[derive(Deserialize)]
+                                #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                                struct Vals {
+                                    numbers: String,
+                                }
+                                let v: Vals = codec::read(values.as_bytes(), limits::EVENT_BYTES)
+                                    .map_err(|e| format!("vote values: {e}"))?;
+                                // Match rows whose number appears in `numbers`.
+                                let selected: Vec<&str> = all_rows
+                                    .iter()
+                                    .filter(|r| {
+                                        let parsed: Row =
+                                            codec::read(r.as_bytes(), limits::EVENT_BYTES)
+                                                .ok()
+                                                .unwrap_or(Row {
+                                                    number: Number::Whole(0),
+                                                    name: String::new(),
+                                                    code: String::new(),
+                                                    functions: Vec::new(),
+                                                    class: String::new(),
+                                                    page: None,
+                                                    gpio: None,
+                                                    options: None,
+                                                    polarity: None,
+                                                    clock_edge: None,
+                                                    note: None,
+                                                });
+                                        let num = parsed.number.text();
+                                        v.numbers.split(", ").any(|tok| tok == num)
+                                            || v.numbers.contains(&num)
+                                    })
+                                    .map(String::as_str)
+                                    .collect();
+                                let mut handles = Vec::new();
+                                let mut answers = Vec::new();
+                                for s_idx in 0..samples {
+                                    let sample_rows: Vec<String> = selected
+                                        .iter()
+                                        .map(|r| {
+                                            if split_all && s_idx == 1 {
+                                                // Flip first direction on sample 2 to force every row to split.
+                                                if r.contains(r#""direction":"bidirectional""#) {
+                                                    r.replacen(
+                                                        r#""direction":"bidirectional""#,
+                                                        r#""direction":"input""#,
+                                                        1,
+                                                    )
+                                                } else if r.contains(r#""direction":"input""#) {
+                                                    r.replacen(
+                                                        r#""direction":"input""#,
+                                                        r#""direction":"output""#,
+                                                        1,
+                                                    )
+                                                } else if r.contains(r#""direction":"power_input""#) {
+                                                    r.replacen(
+                                                        r#""direction":"power_input""#,
+                                                        r#""direction":"power_output""#,
+                                                        1,
+                                                    )
+                                                } else if r.contains(r#""direction":"output""#) {
+                                                    r.replacen(
+                                                        r#""direction":"output""#,
+                                                        r#""direction":"input""#,
+                                                        1,
+                                                    )
+                                                } else if r.contains(r#""direction":"passive""#) {
+                                                    r.replacen(
+                                                        r#""direction":"passive""#,
+                                                        r#""direction":"input""#,
+                                                        1,
+                                                    )
+                                                } else {
+                                                    r.replacen(
+                                                        r#""direction":"power_output""#,
+                                                        r#""direction":"power_input""#,
+                                                        1,
+                                                    )
+                                                }
+                                            } else {
+                                                (*r).to_string()
+                                            }
+                                        })
+                                        .collect();
+                                    let body = format!(
+                                        r#"{{"peripherals":[],"pins":[{}]}}"#,
+                                        sample_rows.join(",")
+                                    );
+                                    let h = format!("blob:vote_{blob_seq}");
+                                    blob_seq += 1;
+                                    blobs.insert(h.clone(), format!(r#"{{"":{body}}}"#));
+                                    handles.push(h);
+                                    answers.push(body);
+                                }
+                                let room = (limits::EVENT_BYTES - 1024) / answers.len().max(1);
+                                let inline: Vec<String> = answers
+                                    .into_iter()
+                                    .map(|a| {
+                                        if json(&a).len() <= room {
+                                            a
+                                        } else {
+                                            String::new()
+                                        }
+                                    })
+                                    .collect();
+                                next_events.push(Event::Model {
+                                    id,
+                                    answers: inline,
+                                    handles,
+                                    refusals: Vec::new(),
+                                    usage: Usage::default(),
+                                    samples: Vec::new(),
+                                });
+                            } else {
+                                return Err(format!("unexpected prompt {prompt}"));
+                            }
+                        }
+                        Request::Data { id, file, .. } => {
+                            let view = blobs
+                                .get(&file)
+                                .cloned()
+                                .ok_or_else(|| format!("missing blob {file}"))?;
+                            next_events.push(Event::Reply {
+                                id,
+                                handle: String::new(),
+                                view,
+                                refusal: None,
+                                revision: None,
+                                cut: false,
+                            });
+                        }
+                        Request::Call {
+                            id, entry, params, ..
+                        } => {
+                            if entry == "assist.pinout_edit" {
+                                pin_edits_seen += 1;
+                                // Parse written pins & peripherals to verify zero lost data.
+                                #[derive(Default, Deserialize)]
+                                #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                                struct EditHeaderIn {
+                                    #[serde(default)]
+                                    peripherals: Vec<Peripheral>,
+                                }
+                                #[derive(Default, Deserialize)]
+                                #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                                struct EditPinIn {
+                                    row: String,
+                                    #[serde(default)]
+                                    functions: Vec<Function>,
+                                }
+                                #[derive(Default, Deserialize)]
+                                #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                                struct EditPatchIn {
+                                    row: String,
+                                }
+                                #[derive(Default, Deserialize)]
+                                #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                                struct EditPinsIn {
+                                    #[serde(default)]
+                                    upsert: Vec<EditPinIn>,
+                                    #[serde(default)]
+                                    add_functions: Vec<EditPatchIn>,
+                                }
+                                #[derive(Default, Deserialize)]
+                                #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                                struct EditIn {
+                                    #[serde(default)]
+                                    header: EditHeaderIn,
+                                    #[serde(default)]
+                                    pins: EditPinsIn,
+                                }
+                                let parsed: EditIn = codec::read(
+                                    params.as_bytes(),
+                                    limits::TEXT_BYTES,
+                                )
+                                .map_err(|e| format!("pinout_edit parse: {e}"))?;
+                                for p in parsed.header.peripherals {
+                                    let entry = doc_peripherals.entry(p.label).or_default();
+                                    for r in p.roles {
+                                        entry.insert(r.label, true);
+                                    }
+                                }
+                                for pin in parsed.pins.upsert {
+                                    doc_rows.insert(pin.row, pin.functions.len());
+                                }
+                                for add in parsed.pins.add_functions {
+                                    *doc_rows.entry(add.row).or_insert(0) += 1;
+                                }
+                                next_events.push(Event::Reply {
+                                    id,
+                                    handle: "pin_doc_1".into(),
+                                    view: format!(
+                                        r#"{{"/handle":"pin_doc_1","/summary/variants/0/numbered":{}}}"#,
+                                        doc_rows.len()
+                                    ),
+                                    refusal: None,
+                                    revision: Some(1),
+                                    cut: false,
+                                });
+                            } else if entry == "library.compare_pins" {
+                                next_events.push(Event::Reply {
+                                    id,
+                                    handle: String::new(),
+                                    view: r#"{"/duplicated":[],"/missing":[],"/ok":true,"/terminals":57,"/words":["57 terminals matched"]}"#.into(),
+                                    refusal: None,
+                                    revision: Some(1),
+                                    cut: false,
+                                });
+                            } else if entry == "library.draft_closure" {
+                                next_events.push(Event::Reply {
+                                    id,
+                                    handle: String::new(),
+                                    view: r#"{"/outcome/ids":[10,11],"/outcome/kept":[]}"#.into(),
+                                    refusal: None,
+                                    revision: Some(1),
+                                    cut: false,
+                                });
+                            } else if entry == "assist.pinout_preview" {
+                                next_events.push(Event::Reply {
+                                    id,
+                                    handle: String::new(),
+                                    view: r#"{"/findings":[]}"#.into(),
+                                    refusal: None,
+                                    revision: Some(1),
+                                    cut: false,
+                                });
+                            } else if entry == "assist.pinout_apply" {
+                                reached_apply = true;
+                                break;
+                            } else {
+                                return Err(format!("unexpected call {entry}"));
+                            }
+                        }
+                        Request::Item { id, layout, .. } => {
+                            assert_eq!(layout, PINS_LAYOUT);
+                            show_cards_seen += 1;
+                            next_events.push(Event::Answer {
+                                id,
+                                action: "apply".into(),
+                                values: r#"{"cells":[]}"#.into(),
+                            });
+                        }
+                        other => return Err(format!("unexpected request {other:?}")),
+                    }
+                }
+                if reached_apply {
+                    break;
+                }
+                for ev in next_events {
+                    let ev_bytes = json(&ev).len();
+                    peak_event = peak_event.max(ev_bytes);
+                    assert!(
+                        ev_bytes <= limits::EVENT_BYTES,
+                        "event exceeded EVENT_BYTES: {ev_bytes} > {}",
+                        limits::EVENT_BYTES
+                    );
+                    let cur_state: State = codec::read(state_text.as_bytes(), limits::STATE_BYTES)
+                        .map_err(|e| format!("state decode: {e}"))?;
+                    let (next_state, requests) = crate::step(Some(cur_state), ev)?;
+                    let output = Output {
+                        state: json(&next_state),
+                        requests,
+                    };
+                    output.check().map_err(|p| {
+                        format!(
+                            "wire check failed (split_all={split_all}, step={steps}): {}",
+                            p.message
+                        )
+                    })?;
+                    let env_bytes = json(&output).len();
+                    peak_envelope = peak_envelope.max(env_bytes);
+                    peak_state = peak_state.max(output.state.len());
+                    state_text = output.state;
+                    pending.extend(output.requests);
+                }
+            }
+
+            assert!(
+                reached_apply,
+                "did not reach assist.pinout_apply (split_all={split_all}, steps={steps})"
+            );
+            assert_eq!(doc_rows.len(), 51, "all 51 pin rows must survive");
+            let total_written_fns: usize = doc_rows.values().sum();
+            assert_eq!(
+                total_written_fns, 277,
+                "all 277 functions must survive (split_all={split_all})"
+            );
+            assert_eq!(
+                doc_peripherals.len(),
+                19,
+                "all 19 peripherals must survive (split_all={split_all})"
+            );
+            assert!(
+                vote_batches_seen >= 2,
+                "51 non-type-map rows must run across multiple chunked pin-vote batches (saw {vote_batches_seen})"
+            );
+            if split_all {
+                assert!(
+                    show_cards_seen >= 2,
+                    "51 split rows must paginate across ShowCards within TEXT_BYTES (saw {show_cards_seen})"
+                );
+            }
+            assert!(peak_state <= limits::STATE_BYTES);
+            assert!(peak_event <= limits::EVENT_BYTES);
+            assert!(peak_call_params <= limits::TEXT_BYTES);
+            assert!(peak_show_card <= limits::TEXT_BYTES);
+            assert!(
+                peak_envelope <= sparksmith_generator_sdk::abi::v1::limits::REQUEST_BYTES
+            );
+            eprintln!(
+                "RP2040-SCALE METRICS (split_all={split_all}): peak_state={peak_state}/{} peak_event={peak_event}/{} peak_call_params={peak_call_params}/{} peak_show_card={peak_show_card}/{} peak_envelope={peak_envelope}/{} vote_batches={vote_batches_seen} pin_edits={pin_edits_seen} show_cards={show_cards_seen}",
+                limits::STATE_BYTES,
+                limits::EVENT_BYTES,
+                limits::TEXT_BYTES,
+                limits::TEXT_BYTES,
+                sparksmith_generator_sdk::abi::v1::limits::REQUEST_BYTES
+            );
+        }
         Ok(())
     }
 }

@@ -1225,10 +1225,8 @@ fn edit(
             Value::Array(variants.into_iter().map(Value::Object).collect()),
         );
     }
-    let (a, r) = upsert(
+    let (a, r) = upsert_peripherals(
         doc,
-        "peripherals",
-        "label",
         params.header.peripherals,
         MAX_PINOUT_PERIPHERALS,
     )?;
@@ -1493,6 +1491,194 @@ fn set_defaults(
 }
 
 /// Upsert `items` into the array `key` of `doc`, matching on `field`.
+/// Upsert peripherals by `label`, unioning their `roles` lists by role `label`
+/// so later chunks never wipe out role links declared by earlier chunks.
+/// Disagreements on peripheral `kind`/`interface` or on the same `(peripheral, role)`
+/// return an explicit conflict error.
+fn upsert_peripherals(
+    doc: &mut Map<String, Value>,
+    items: Vec<Map<String, Value>>,
+    limit: usize,
+) -> std::result::Result<(usize, usize), String> {
+    fn non_empty_str<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+        map.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    fn merge_role(
+        peripheral: &str,
+        existing: &mut Map<String, Value>,
+        incoming: Map<String, Value>,
+    ) -> std::result::Result<bool, String> {
+        let role_label = incoming
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let old_cap = existing
+            .get("capacity")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let new_cap = incoming
+            .get("capacity")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        if old_cap != new_cap {
+            return Err(format!(
+                "peripheral {peripheral} role {role_label} conflicts on capacity: was {old_cap}, now {new_cap}"
+            ));
+        }
+        let mut changed = false;
+        if !existing.contains_key("capacity")
+            && let Some(v) = incoming.get("capacity")
+        {
+            existing.insert("capacity".into(), v.clone());
+            changed = true;
+        }
+        for (k, v) in incoming {
+            if k == "label" || k == "capacity" || v.is_null() {
+                continue;
+            }
+            if let Some(s) = v.as_str()
+                && s.trim().is_empty()
+            {
+                continue;
+            }
+            match existing.get(&k) {
+                None | Some(Value::Null) => {
+                    existing.insert(k, v);
+                    changed = true;
+                }
+                Some(Value::String(old)) if old.trim().is_empty() => {
+                    existing.insert(k, v);
+                    changed = true;
+                }
+                Some(old) if *old == v => {}
+                Some(old) => {
+                    return Err(format!(
+                        "peripheral {peripheral} role {role_label} conflicts on {k}: was {old}, now {v}"
+                    ));
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    fn merge_roles(
+        peripheral: &str,
+        existing_roles: &mut Vec<Value>,
+        incoming_roles: Vec<Value>,
+    ) -> std::result::Result<bool, String> {
+        let mut changed = false;
+        for role_val in incoming_roles {
+            let Value::Object(role_map) = role_val else {
+                return Err(format!("peripheral {peripheral} has a non-object role"));
+            };
+            let Some(role_label) = non_empty_str(&role_map, "label").map(str::to_owned) else {
+                return Err(format!(
+                    "each role of peripheral {peripheral} needs a text label"
+                ));
+            };
+            match existing_roles
+                .iter_mut()
+                .find(|r| r.get("label").and_then(Value::as_str).map(str::trim) == Some(role_label.as_str()))
+            {
+                Some(Value::Object(slot)) => {
+                    if merge_role(peripheral, slot, role_map)? {
+                        changed = true;
+                    }
+                }
+                Some(_) => {
+                    return Err(format!("peripheral {peripheral} has a non-object role"));
+                }
+                None => {
+                    existing_roles.push(Value::Object(role_map));
+                    changed = true;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    let list = doc
+        .entry("peripherals".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Value::Array(list) = list else {
+        return Err("peripherals is not a list".into());
+    };
+    let (mut added, mut replaced) = (0, 0);
+    for mut item in items {
+        let Some(id) = non_empty_str(&item, "label").map(str::to_owned) else {
+            return Err("each of peripherals needs a text label".into());
+        };
+        let incoming_roles = match item.remove("roles") {
+            Some(Value::Array(roles)) => roles,
+            Some(Value::Null) | None => Vec::new(),
+            Some(_) => return Err(format!("peripheral {id} roles is not a list")),
+        };
+        match list
+            .iter_mut()
+            .find(|x| x.get("label").and_then(Value::as_str).map(str::trim) == Some(id.as_str()))
+        {
+            Some(Value::Object(slot)) => {
+                let mut changed = false;
+                for (k, v) in item {
+                    if k == "label" || v.is_null() {
+                        continue;
+                    }
+                    if let Some(s) = v.as_str()
+                        && s.trim().is_empty()
+                    {
+                        continue;
+                    }
+                    match slot.get(&k) {
+                        None | Some(Value::Null) => {
+                            slot.insert(k, v);
+                            changed = true;
+                        }
+                        Some(Value::String(old)) if old.trim().is_empty() => {
+                            slot.insert(k, v);
+                            changed = true;
+                        }
+                        Some(old) if *old == v => {}
+                        Some(old) => {
+                            return Err(format!(
+                                "peripheral {id} conflicts on {k}: was {old}, now {v}"
+                            ));
+                        }
+                    }
+                }
+                let roles_val = slot
+                    .entry("roles".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                let Value::Array(existing_roles) = roles_val else {
+                    return Err(format!("peripheral {id} roles is not a list"));
+                };
+                if merge_roles(&id, existing_roles, incoming_roles)? {
+                    changed = true;
+                }
+                if changed {
+                    replaced += 1;
+                }
+            }
+            Some(_) => return Err("peripherals entry is not an object".into()),
+            None => {
+                let mut deduped_roles = Vec::new();
+                merge_roles(&id, &mut deduped_roles, incoming_roles)?;
+                item.insert("roles".into(), Value::Array(deduped_roles));
+                list.push(Value::Object(item));
+                added += 1;
+            }
+        }
+    }
+    if list.len() > limit {
+        return Err(format!("a pinout lists at most {limit} peripherals"));
+    }
+    Ok((added, replaced))
+}
+
 fn upsert(
     doc: &mut Map<String, Value>,
     key: &str,
@@ -1849,7 +2035,7 @@ mod tests {
             example: None,
         };
 
-        let mut session = Session::new(Engine::default());
+        let mut session = Session::new(sparksmith_core::Engine::default());
         session.open_step(Some(OpenStep {
             step: "schematic_and_erc".into(),
             output: output.clone(),
@@ -1950,6 +2136,116 @@ mod tests {
                 .contains("0 routed copper tracks"),
             "{unrouted}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pinout_edit_unions_peripheral_roles_across_chunks_and_rejects_conflicts()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut session = Session::new(sparksmith_core::Engine::default());
+        // Chunk 1 adds UART0 with RTS and CTS.
+        let first = session.pinout_edit(serde_json::from_value(json!({
+            "doc": { "new": true },
+            "header": {
+                "format": 1,
+                "device": { "name": "GEN-MCU", "reference": { "title": "GEN-MCU DS" } },
+                "variants": [{ "name": "QFN-16", "terminal_count": 2 }],
+                "peripherals": [{
+                    "label": "UART0",
+                    "kind": "uart",
+                    "interface": "uart",
+                    "roles": [
+                        { "label": "RTS", "capacity": 1, "signal": "U0RTS", "interface_role": "rts" },
+                        { "label": "CTS", "capacity": 1, "signal": "U0CTS", "interface_role": "cts" }
+                    ]
+                }]
+            },
+            "pins": {
+                "upsert": [{
+                    "row": "r1",
+                    "number": { "QFN-16": "1" },
+                    "name": "P1",
+                    "class": "electrical",
+                    "functions": [{
+                        "label": "U0RTS",
+                        "direction": "output",
+                        "signal": "digital",
+                        "drive": "push_pull",
+                        "peripheral": "UART0",
+                        "role": "RTS"
+                    }]
+                }]
+            }
+        }))?)?;
+        let handle = first["handle"]
+            .as_str()
+            .ok_or("missing pinout handle")?
+            .to_string();
+
+        // Chunk 2 sends UART0 again with ONLY RX and TX (simulating later chunk extraction).
+        let _second = session.pinout_edit(serde_json::from_value(json!({
+            "doc": { "handle": handle },
+            "header": {
+                "peripherals": [{
+                    "label": "UART0",
+                    "kind": "uart",
+                    "roles": [
+                        { "label": "RX", "capacity": 1, "signal": "U0RXD", "interface_role": "rx" },
+                        { "label": "TX", "capacity": 1, "signal": "U0TXD", "interface_role": "tx" }
+                    ]
+                }]
+            },
+            "pins": {
+                "upsert": [{
+                    "row": "r2",
+                    "number": { "QFN-16": "2" },
+                    "name": "P2",
+                    "class": "electrical",
+                    "functions": [{
+                        "label": "U0TXD",
+                        "direction": "output",
+                        "signal": "digital",
+                        "drive": "push_pull",
+                        "peripheral": "UART0",
+                        "role": "TX"
+                    }]
+                }]
+            }
+        }))?)?;
+
+        let doc = &session
+            .assist
+            .working
+            .get(&handle)
+            .ok_or("missing pinout doc")?
+            .pinout;
+        let uart = doc["peripherals"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|p| p["label"] == "UART0"))
+            .ok_or("missing UART0")?;
+        let roles: Vec<&str> = uart["roles"]
+            .as_array()
+            .ok_or("missing UART0 roles")?
+            .iter()
+            .filter_map(|r| r["label"].as_str())
+            .collect();
+        assert_eq!(roles, vec!["RTS", "CTS", "RX", "TX"], "must union roles across chunks");
+        assert_eq!(uart["interface"], json!("uart"), "must preserve earlier interface");
+
+        // Chunk 3 sends a conflicting role definition for UART0.RTS -> explicit conflict error!
+        let conflict = session.pinout_edit(serde_json::from_value(json!({
+            "doc": { "handle": handle },
+            "header": {
+                "peripherals": [{
+                    "label": "UART0",
+                    "kind": "uart",
+                    "roles": [
+                        { "label": "RTS", "capacity": 2, "signal": "U0RTS" }
+                    ]
+                }]
+            }
+        }))?);
+        assert!(conflict.is_err(), "conflicting peripheral role capacity must be rejected");
         Ok(())
     }
 }

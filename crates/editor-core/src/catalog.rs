@@ -199,7 +199,13 @@ pub fn source_catalog(
         .latest_components()
         .into_iter()
         .map(|c| {
-            let mut entry = entry_of(held, c.id, Some(c.revision), &c.meta, &c.definition);
+            let mut entry = entry_of(
+                CatalogLookup::published(held),
+                c.id,
+                Some(c.revision),
+                &c.meta,
+                &c.definition,
+            );
             entry.badges.mpn = implemented.contains(&c.id);
             // The recipe its newest record carries (a generated part's).
             let recipe = source_of(c.id).and_then(|lineage| {
@@ -215,7 +221,13 @@ pub fn source_catalog(
         })
         .collect();
     entries.extend(held.latest_parts().into_iter().map(|p| {
-        let mut entry = part_entry(held, p.id, Some(p.revision), &p.meta, &p.definition);
+        let mut entry = part_entry(
+            CatalogLookup::published(held),
+            p.id,
+            Some(p.revision),
+            &p.meta,
+            &p.definition,
+        );
         // The recipe of the generated component the Part pins.
         let component = p.definition.component;
         entry.recipe = source_of(component.id).and_then(|lineage| {
@@ -735,9 +747,139 @@ impl CatalogEntry {
     }
 }
 
+/// Read definitions from the published library, falling back to pending drafts
+/// when indexing project entries that reference unpublished draft revisions.
+#[derive(Clone, Copy)]
+struct CatalogLookup<'a> {
+    library: &'a Library,
+    drafts: Option<&'a Drafts>,
+}
+
+struct ResolvedField<'a> {
+    meta: &'a DefinitionMeta,
+    definition: &'a crate::fields::FieldDefinition,
+    kind: Option<&'a crate::fields::QuantityKind>,
+}
+
+impl<'a> CatalogLookup<'a> {
+    fn published(library: &'a Library) -> Self {
+        Self {
+            library,
+            drafts: None,
+        }
+    }
+
+    fn with_drafts(library: &'a Library, drafts: &'a Drafts) -> Self {
+        Self {
+            library,
+            drafts: Some(drafts),
+        }
+    }
+
+    fn pending_draft(
+        &self,
+        id: DefinitionId,
+        revision: Revision,
+    ) -> Option<&'a crate::library::Draft> {
+        self.drafts?
+            .get(id)
+            .filter(|draft| draft.pending() == Some(revision))
+    }
+
+    fn component(&self, r: ComponentRef) -> Option<&'a ComponentDefinition> {
+        if let Some(published) = self.library.component(r) {
+            return Some(&published.definition);
+        }
+        match &self.pending_draft(r.id, r.revision)?.definition {
+            crate::library::Definition::Component(component) => Some(component),
+            _ => None,
+        }
+    }
+
+    fn symbol(&self, r: SymbolRef) -> Option<&'a crate::library::SymbolDefinition> {
+        if let Some(published) = self.library.symbol(r) {
+            return Some(&published.definition);
+        }
+        match &self.pending_draft(r.id, r.revision)?.definition {
+            crate::library::Definition::Symbol(symbol) => Some(symbol),
+            _ => None,
+        }
+    }
+
+    fn binding(&self, r: BindingRef) -> Option<&'a crate::library::BindingDefinition> {
+        if let Some(published) = self.library.binding(r) {
+            return Some(&published.definition);
+        }
+        match &self.pending_draft(r.id, r.revision)?.definition {
+            crate::library::Definition::Binding(binding) => Some(binding),
+            _ => None,
+        }
+    }
+
+    fn package(
+        &self,
+        r: PackageRef,
+    ) -> Option<(&'a DefinitionMeta, &'a crate::library::PackageDefinition)> {
+        if let Some(published) = self.library.package(r) {
+            return Some((&published.meta, &published.definition));
+        }
+        let draft = self.pending_draft(r.id, r.revision)?;
+        match &draft.definition {
+            crate::library::Definition::Package(package) => Some((&draft.meta, package)),
+            _ => None,
+        }
+    }
+
+    fn footprint(&self, r: FootprintRef) -> Option<&'a crate::library::FootprintDefinition> {
+        if let Some(published) = self.library.footprint(r) {
+            return Some(&published.definition);
+        }
+        match &self.pending_draft(r.id, r.revision)?.definition {
+            crate::library::Definition::Footprint(footprint) => Some(footprint),
+            _ => None,
+        }
+    }
+
+    fn quantity_kind(
+        &self,
+        r: crate::ids::QuantityKindRef,
+    ) -> Option<&'a crate::fields::QuantityKind> {
+        if let Some(published) = self.library.quantity_kind(r) {
+            return Some(&published.definition);
+        }
+        match &self.pending_draft(r.id, r.revision)?.definition {
+            crate::library::Definition::QuantityKind(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    fn field(&self, r: crate::ids::FieldRef) -> Option<ResolvedField<'a>> {
+        if let Some(view) = self.library.field_view(r) {
+            return Some(ResolvedField {
+                meta: &view.field.meta,
+                definition: &view.field.definition,
+                kind: view.kind.map(|k| &k.definition),
+            });
+        }
+        let draft = self.pending_draft(r.id, r.revision)?;
+        let crate::library::Definition::Field(definition) = &draft.definition else {
+            return None;
+        };
+        let kind = match definition.value_type.kind() {
+            Some(k) => Some(self.quantity_kind(k)?),
+            None => None,
+        };
+        Some(ResolvedField {
+            meta: &draft.meta,
+            definition,
+            kind,
+        })
+    }
+}
+
 /// Build the entry of one component body. `meta` names it.
 fn entry_of(
-    library: &Library,
+    lookup: CatalogLookup<'_>,
     lineage: DefinitionId,
     revision: Option<Revision>,
     meta: &DefinitionMeta,
@@ -746,7 +888,7 @@ fn entry_of(
     let fields: Vec<EntryField> = component
         .fields
         .iter()
-        .filter_map(|selection| entry_field(library, selection))
+        .filter_map(|selection| entry_field(lookup, selection))
         .collect();
     let takes = unset_fields(component, &fields);
     let mut packages = Vec::new();
@@ -755,30 +897,29 @@ fn entry_of(
         symbol: component
             .representations
             .iter()
-            .any(|s| library.symbol(*s).is_some()),
+            .any(|s| lookup.symbol(*s).is_some()),
         ..Badges::default()
     };
     populate_component_badges(&mut badges, component);
     for binding in component
         .implementations
         .iter()
-        .filter_map(|b| library.binding(*b))
+        .filter_map(|b| lookup.binding(*b))
     {
         if binding
-            .definition
             .footprints
             .iter()
-            .any(|f| library.footprint(*f).is_some())
+            .any(|f| lookup.footprint(*f).is_some())
         {
             badges.footprint = true;
         }
-        if let Some(package) = library.package(binding.definition.package) {
-            badges.model |= package.definition.envelope_valid();
-            badges.mating_ports |= !package.definition.ports.is_empty();
-            if !packages.contains(&package.meta.name) {
-                packages.push(package.meta.name.clone());
+        if let Some((pkg_meta, package)) = lookup.package(binding.package) {
+            badges.model |= package.envelope_valid();
+            badges.mating_ports |= !package.ports.is_empty();
+            if !packages.contains(&pkg_meta.name) {
+                packages.push(pkg_meta.name.clone());
             }
-            if let Some(shape) = PackageShape::of(&package.definition)
+            if let Some(shape) = PackageShape::of(package)
                 && !shapes.contains(&shape)
             {
                 shapes.push(shape);
@@ -813,7 +954,7 @@ fn entry_of(
     };
     let recipe = revision.and_then(|revision| {
         crate::library::generated::recipe(
-            library,
+            lookup.library,
             DefinitionRef {
                 kind: DefinitionKind::Component,
                 id: lineage,
@@ -840,30 +981,30 @@ fn unset_fields(component: &ComponentDefinition, valued: &[EntryField]) -> Vec<D
 /// Build the entry of one Part body: its rated values as fields, badges
 /// and packages from the pinned component and binding.
 fn part_entry(
-    library: &Library,
+    lookup: CatalogLookup<'_>,
     lineage: DefinitionId,
     revision: Option<Revision>,
     meta: &DefinitionMeta,
     part: &PartDefinition,
 ) -> CatalogEntry {
-    let component = library.component(part.component).map(|c| &c.definition);
+    let component = lookup.component(part.component);
     let fields = part
         .specs
         .iter()
         .filter_map(|spec| {
-            let view = library.field_view(spec.field)?;
-            let value_type = view.field.definition.value_type.clone();
+            let view = lookup.field(spec.field)?;
+            let value_type = view.definition.value_type.clone();
             Some(EntryField {
                 field: spec.field.id,
-                label: view.field.meta.name.clone(),
-                text: fields::display(&spec.value, &value_type, view.kind_body()),
+                label: view.meta.name.clone(),
+                text: fields::display(&spec.value, &value_type, view.kind),
                 value: spec.value.clone(),
                 shown: component
                     .and_then(|c| c.field(spec.field.id))
                     .is_some_and(|s| s.show_on_symbol),
                 meaning: Some(spec.meaning),
                 rated: Some(RatedReading {
-                    nominal: rated_nominal(library, part, spec, &value_type),
+                    nominal: rated_nominal(lookup, part, spec, &value_type),
                     spec: spec.clone(),
                     value_type,
                 }),
@@ -874,7 +1015,7 @@ fn part_entry(
         symbol: component.is_some_and(|c| {
             c.representations
                 .iter()
-                .any(|s| library.symbol(*s).is_some())
+                .any(|s| lookup.symbol(*s).is_some())
         }),
         mpn: true,
         ..Badges::default()
@@ -884,17 +1025,16 @@ fn part_entry(
     }
     let mut packages = Vec::new();
     let mut shapes = Vec::new();
-    if let Some(binding) = library.binding(part.binding) {
+    if let Some(binding) = lookup.binding(part.binding) {
         badges.footprint = binding
-            .definition
             .footprints
             .iter()
-            .any(|f| library.footprint(*f).is_some());
-        if let Some(package) = library.package(binding.definition.package) {
-            badges.model = package.definition.envelope_valid();
-            badges.mating_ports = !package.definition.ports.is_empty();
-            packages.push(package.meta.name.clone());
-            shapes.extend(PackageShape::of(&package.definition));
+            .any(|f| lookup.footprint(*f).is_some());
+        if let Some((pkg_meta, package)) = lookup.package(binding.package) {
+            badges.model = package.envelope_valid();
+            badges.mating_ports = !package.ports.is_empty();
+            packages.push(pkg_meta.name.clone());
+            shapes.extend(PackageShape::of(package));
         }
     }
     CatalogEntry {
@@ -925,16 +1065,16 @@ fn part_entry(
     }
 }
 
-fn entry_field(library: &Library, selection: &FieldSelection) -> Option<EntryField> {
-    let view = library.field_view(selection.field)?;
+fn entry_field(lookup: CatalogLookup<'_>, selection: &FieldSelection) -> Option<EntryField> {
+    let view = lookup.field(selection.field)?;
     let value = selection
         .default
         .clone()
-        .or_else(|| view.field.definition.default.clone())?;
+        .or_else(|| view.definition.default.clone())?;
     Some(EntryField {
         field: selection.field.id,
-        label: view.field.meta.name.clone(),
-        text: fields::display(&value, &view.field.definition.value_type, view.kind_body()),
+        label: view.meta.name.clone(),
+        text: fields::display(&value, &view.definition.value_type, view.kind),
         value,
         shown: selection.show_on_symbol,
         meaning: None,
@@ -946,7 +1086,7 @@ fn entry_field(library: &Library, selection: &FieldSelection) -> Option<EntryFie
 /// measured in the absolute basis's quantity kind (the spec's own basis or
 /// that of the field's latest revision).
 fn rated_nominal(
-    library: &Library,
+    lookup: CatalogLookup<'_>,
     part: &PartDefinition,
     spec: &RatedSpec,
     value_type: &ValueType,
@@ -957,16 +1097,17 @@ fn rated_nominal(
         } => Some(kind.id),
         _ => None,
     };
-    let latest = library
+    let latest = lookup
+        .library
         .latest(spec.field.id)
         .and_then(|(_, revision)| {
-            library.field_view(crate::ids::FieldRef::new(spec.field.id, revision))
+            lookup.field(crate::ids::FieldRef::new(spec.field.id, revision))
         })
-        .and_then(|v| absolute(&v.field.definition.value_type));
+        .and_then(|v| absolute(&v.definition.value_type));
     let kind = absolute(value_type).or(latest)?;
     let mut measured = part.specs.iter().filter_map(|s| {
-        let view = library.field_view(s.field)?;
-        match (&view.field.definition.value_type, &s.value) {
+        let view = lookup.field(s.field)?;
+        match (&view.definition.value_type, &s.value) {
             (ValueType::Quantity { kind: k, .. }, FieldValue::Quantity { si, .. })
                 if k.id == kind && s.meaning == SpecMeaning::ExactNominal =>
             {
@@ -1016,11 +1157,12 @@ pub fn entries(project: &Project, drafts: &Drafts) -> Vec<CatalogEntry> {
         .iter()
         .map(|p| p.definition.component.id)
         .collect();
+    let lookup = CatalogLookup::with_drafts(library, drafts);
     let mut out: Vec<CatalogEntry> = library
         .latest_components()
         .into_iter()
         .map(|c| {
-            let mut entry = entry_of(library, c.id, Some(c.revision), &c.meta, &c.definition);
+            let mut entry = entry_of(lookup, c.id, Some(c.revision), &c.meta, &c.definition);
             entry.draft = unpublished(library, drafts, c.id);
             entry.used = used.get(&c.id).copied().unwrap_or(0);
             entry.badges.mpn = implemented.contains(&c.id);
@@ -1032,13 +1174,13 @@ pub fn entries(project: &Project, drafts: &Drafts) -> Vec<CatalogEntry> {
         if let crate::library::Definition::Component(component) = &draft.definition
             && !published.contains(&draft.id)
         {
-            let mut entry = entry_of(library, draft.id, None, &draft.meta, component);
+            let mut entry = entry_of(lookup, draft.id, None, &draft.meta, component);
             entry.draft = true;
             out.push(entry);
         }
     }
     for p in latest_parts {
-        let mut entry = part_entry(library, p.id, Some(p.revision), &p.meta, &p.definition);
+        let mut entry = part_entry(lookup, p.id, Some(p.revision), &p.meta, &p.definition);
         entry.draft = unpublished(library, drafts, p.id);
         entry.used = used.get(&p.id).copied().unwrap_or(0);
         out.push(entry);
@@ -1048,7 +1190,7 @@ pub fn entries(project: &Project, drafts: &Drafts) -> Vec<CatalogEntry> {
         if let crate::library::Definition::Part(part) = &draft.definition
             && !published.contains(&draft.id)
         {
-            let mut entry = part_entry(library, draft.id, None, &draft.meta, part);
+            let mut entry = part_entry(lookup, draft.id, None, &draft.meta, part);
             entry.draft = true;
             out.push(entry);
         }
@@ -1581,25 +1723,29 @@ fn evaluate(
                 }
             }
             Term::Mpn { text } => {
+                // Explicit `mpn:<value>` only matches entries that actually carry an
+                // MPN (never a generic Component with `mpn: None` whose name happens
+                // to resemble the query).
+                let Some(mpn) = &entry.mpn else {
+                    return None;
+                };
                 let compact_q = package_norm::compact(text);
                 let direct = folded
                     .mpn
                     .as_ref()
                     .is_some_and(|m| m.contains(text.as_str()));
-                let compact_hit = !direct && rank.compact_mpn_matches(doc_idx, &compact_q);
+                let compact_hit = !direct && rank.compact_mpn_only_matches(doc_idx, &compact_q);
                 if !direct && !compact_hit {
                     return None;
                 }
                 score += 6.0;
-                if let Some(mpn) = &entry.mpn {
-                    rank::push_chip(
-                        &mut chips,
-                        MatchChip {
-                            label: format!("{mpn} ✓"),
-                            kind: MatchChipKind::Mpn,
-                        },
-                    );
-                }
+                rank::push_chip(
+                    &mut chips,
+                    MatchChip {
+                        label: format!("{mpn} ✓"),
+                        kind: MatchChipKind::Mpn,
+                    },
+                );
             }
             Term::Implements {
                 component,
@@ -2387,7 +2533,13 @@ pub fn inspect(
             ))
         })?;
     let definition = &published.definition;
-    let mut entry = entry_of(library, lineage, Some(wanted), &published.meta, definition);
+    let mut entry = entry_of(
+        CatalogLookup::with_drafts(library, drafts),
+        lineage,
+        Some(wanted),
+        &published.meta,
+        definition,
+    );
     entry.draft = unpublished(library, drafts, lineage);
     entry.used = project
         .instances

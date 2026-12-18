@@ -305,63 +305,117 @@ fn offered(templates: &BTreeMap<String, Template>) -> BTreeMap<String, Template>
         .collect()
 }
 
-/// The strapping and debug rules, one per `pin.mode` decision the device
-/// modes held, citing its page. With nothing selected a pin takes its
-/// default ([`devmodes::default_of`]), so a rule names the default, or it
-/// would warn on every design: a strapping rule (a level) keeps the pin at
-/// its default (with none, any function sets it off); a debug rule is made
-/// only where the debug function is the pin's default. A level is not a
-/// function, and a don't-care gives no rule.
+/// Strapping condition on a pin's configured pull/initial options for a
+/// required reset level (`low` or `high`), or any explicit level when the
+/// pin's required reset level depends on the chosen mode.
+fn strap_level_guard(level: Option<&str>) -> &'static str {
+    match level {
+        Some(devmodes::LOW) => r#"p == "up" || i == "high""#,
+        Some(devmodes::HIGH) => r#"p == "down" || i == "low""#,
+        _ => r#"p != "" || i != """#,
+    }
+}
+
+/// Build the Rhai script for a strapping rule on `pin`.
+///
+/// - When the pin has an alternate function (`has_trigger`), warn if the pin
+///   is reassigned away from `default` OR if its pull/initial option conflicts
+///   with the strapping requirement. Preserves `f != "" && f != "{default}"`.
+/// - When the pin has only a single function (no alternate function), still
+///   retain the strapping rule by checking its pull/initial options so accepted
+///   strap rules are never silently dropped.
+fn strapping_script(
+    pin: &str,
+    default: &str,
+    has_trigger: bool,
+    level: Option<&str>,
+    message: &str,
+) -> String {
+    let pin = pin.trim();
+    let msg = literal(message.trim());
+    let guard = strap_level_guard(level);
+    if has_trigger {
+        format!(
+            "let f = function(\"{pin}\"); let p = option(\"{pin}\", \"pull\"); let i = option(\"{pin}\", \"initial\"); if (f != \"\" && f != \"{default}\") || ({guard}) {{ warn(\"{msg}\", [\"{pin}\"]) }} else {{ ok() }}"
+        )
+    } else {
+        format!(
+            "let p = option(\"{pin}\", \"pull\"); let i = option(\"{pin}\", \"initial\"); if {guard} {{ warn(\"{msg}\", [\"{pin}\"]) }} else {{ ok() }}"
+        )
+    }
+}
+
+/// Whether `rule` expects a function-selection positive case in `explain_rules`.
+/// Option-only strapping rules (on single-function pins with no alternate
+/// function) cannot be triggered by selecting another function, so their
+/// verification relies on `negative == "ok"`, compile check, and `rule_sweep`.
+fn needs_positive_case(rule: &Rule) -> bool {
+    match rule.row.template.as_str() {
+        "exclusion" | "requirement" => true,
+        _ => !rule.row.trigger.is_empty(),
+    }
+}
+
+/// The strapping and debug rules from the `pin.mode` decisions held in this
+/// chunk, citing their pages.
+///
+/// - Strapping modes for the same pin are grouped so a pin participating in
+///   multiple mutually exclusive modes (e.g. high in one mode, low in another)
+///   produces ONE mode-dependent strapping rule instead of contradictory
+///   unconditional warnings.
+/// - Single-function strapping pins (no alternate function besides their only
+///   function) are retained via pull/initial option checks rather than dropped.
+/// - A don't-care gives no rule; a debug rule is made where the debug function
+///   is the pin's default and another function can replace it.
 fn from_modes(state: &State) -> Vec<Rule> {
     let devices = &state.devices;
     if !devices.held {
         return Vec::new();
     }
     let mut rules: Vec<Rule> = Vec::new();
+    let mut strap_order: Vec<String> = Vec::new();
+    let mut strap_by_pin: BTreeMap<String, Vec<&devmodes::Mode>> = BTreeMap::new();
+
     for mode in &devices.modes {
         let pin = mode.pin.trim();
         let taken = mode.state.trim();
         let Some(held) = devices.pins.iter().find(|p| p.name == pin) else {
             continue;
         };
+        if mode.kind == devmodes::STRAPPING {
+            if taken != devmodes::DONT_CARE {
+                if !strap_by_pin.contains_key(pin) {
+                    strap_order.push(pin.to_string());
+                }
+                strap_by_pin.entry(pin.to_string()).or_default().push(mode);
+            }
+            continue;
+        }
+        if mode.kind != devmodes::DEBUG {
+            continue;
+        }
         let default = devmodes::default_of(state, pin);
-        let (function, message) = match (mode.kind.as_str(), default) {
-            // A level is not a function: the rule keeps the pin at its
-            // default, the function it has with nothing selected; with no
-            // default it names none, so any function sets it off. A
-            // don't-care gives no rule.
-            (devmodes::STRAPPING, default) if taken != devmodes::DONT_CARE => (
-                default.unwrap_or(""),
-                format!(
-                    "{pin} is read at reset: the {} mode needs it {taken} ({} as printed).",
-                    mode.mode,
-                    mode.printed.trim()
-                ),
-            ),
-            (devmodes::DEBUG, Some(default)) if default == taken => (
-                taken,
-                format!(
-                    "{pin} is {taken} in the {} mode: another function takes it away.",
-                    mode.mode
-                ),
-            ),
-            _ => continue,
+        let Some(default) = default.filter(|d| *d == taken) else {
+            continue;
         };
-        // What sets it off: another of the pin's own functions.
         let trigger = held
             .functions
             .iter()
             .map(String::as_str)
-            .find(|l| *l != function);
+            .find(|l| *l != default);
         let (Some(trigger), Some(template)) =
             (trigger, state.rules.templates.get(mode.kind.as_str()))
         else {
             continue;
         };
+        let message = format!(
+            "{pin} is {taken} in the {} mode: another function takes it away.",
+            mode.mode
+        );
         let row = Row {
             template: mode.kind.clone(),
             pins: vec![pin.to_string()],
-            functions: vec![function.to_string()],
+            functions: vec![default.to_string()],
             trigger: trigger.to_string(),
             message,
             quote: mode.quote.text(),
@@ -374,6 +428,93 @@ fn from_modes(state: &State) -> Vec<Rule> {
             row,
             script,
             mode: mode.id(),
+            ..Rule::default()
+        });
+    }
+
+    if !state.rules.templates.contains_key(devmodes::STRAPPING) {
+        return rules;
+    }
+
+    for pin in strap_order {
+        let Some(modes) = strap_by_pin.remove(&pin) else {
+            continue;
+        };
+        let Some(held) = devices.pins.iter().find(|p| p.name == pin) else {
+            continue;
+        };
+        let Some(first) = modes.first().copied() else {
+            continue;
+        };
+        let default = devmodes::default_of(state, &pin).unwrap_or("");
+        let trigger = held
+            .functions
+            .iter()
+            .map(String::as_str)
+            .find(|l| *l != default);
+        let first_state = first.state.trim();
+        let uniform_level = modes
+            .iter()
+            .all(|m| m.state.trim() == first_state)
+            .then_some(first_state);
+        let raw_message = if modes.len() == 1 {
+            format!(
+                "{pin} is read at reset: the {} mode needs it {first_state} ({} as printed).",
+                first.mode,
+                first.printed.trim()
+            )
+        } else {
+            let clauses: Vec<String> = modes
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{} needs {} ({} as printed)",
+                        m.mode,
+                        m.state.trim(),
+                        m.printed.trim()
+                    )
+                })
+                .collect();
+            if uniform_level.is_some() {
+                format!("{pin} is read at reset: {}.", clauses.join("; "))
+            } else {
+                format!(
+                    "{pin} is read at reset (mode-dependent): {}. Verify reset level for the selected mode.",
+                    clauses.join("; ")
+                )
+            }
+        };
+        let message = crate::cut_to(&raw_message, MAX_MESSAGE);
+        let quote = if modes.len() == 1 {
+            first.quote.text()
+        } else {
+            modes
+                .iter()
+                .map(|m| m.quote.text())
+                .collect::<Vec<_>>()
+                .join(" \u{2026} ")
+        };
+        let script = strapping_script(&pin, default, trigger.is_some(), uniform_level, &message);
+        let row = Row {
+            template: devmodes::STRAPPING.into(),
+            pins: vec![pin.clone()],
+            functions: vec![default.to_string()],
+            trigger: trigger.unwrap_or_default().to_string(),
+            message,
+            quote,
+            page: first.page,
+        };
+        let label = label(&row, &rules);
+        let mode_ids = modes
+            .iter()
+            .map(|m| m.id())
+            .collect::<Vec<_>>()
+            .join(", ");
+        rules.push(Rule {
+            label,
+            row,
+            script,
+            mode: mode_ids,
             ..Rule::default()
         });
     }
@@ -1425,13 +1566,21 @@ pub fn replied(
 }
 
 /// The verdict cases of every written rule: nothing selected, then each
-/// rule's positive case, a parallel group.
+/// rule's positive case (when it has a function-selection trigger), a parallel group.
 fn explain(state: &mut State) -> Vec<Request> {
     state.phase = Phase::Rules;
-    let count = written_rules(&state.rules).count();
     let mut requests = Vec::new();
-    for sheet in 0..=count {
-        let entry = open(state, "rule-explain", u32::try_from(sheet).unwrap_or(0));
+    let zero = open(state, "rule-explain", 0);
+    if let Some(request) = request(state, &zero.what, zero.id, zero.sheet) {
+        requests.push(request);
+    }
+    let positive_sheets: Vec<u32> = written_rules(&state.rules)
+        .enumerate()
+        .filter(|(_, rule)| needs_positive_case(rule))
+        .map(|(idx, _)| u32::try_from(idx + 1).unwrap_or(0))
+        .collect();
+    for sheet in positive_sheets {
+        let entry = open(state, "rule-explain", sheet);
         if let Some(request) = request(state, &entry.what, entry.id, entry.sheet) {
             requests.push(request);
         }
@@ -1453,7 +1602,7 @@ fn cases_wrong(state: &State, rule: &Rule) -> Option<String> {
             rule.label, rule.negative
         ));
     }
-    if rule.positive != verdict {
+    if needs_positive_case(rule) && rule.positive != verdict {
         return Some(format!(
             "{} gives {} when {} is active, not {verdict}.",
             rule.label,
@@ -1953,6 +2102,107 @@ mod tests {
         assert!(
             params.contains(r#""rules":{"remove":["old_rule"],"upsert":[]}"#),
             "{params}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn from_modes_retains_single_function_strap_and_consolidates_multi_mode_strapping()
+    -> Result<(), String> {
+        use crate::devmodes::{Mode, Passages};
+        use crate::pins::Pin;
+        let mut state = crate::tests::started("GEN-MCU")?;
+        state.rules.templates = templates();
+        state.devices.held = true;
+        state.devices.modes = vec![
+            // Single-function strapping pin (only GPIO46, no alternate functions):
+            // must be RETAINED (never silently dropped!).
+            Mode {
+                mode: "SPI Boot".into(),
+                kind: crate::devmodes::STRAPPING.into(),
+                pin: "IO46".into(),
+                state: crate::devmodes::LOW.into(),
+                printed: "0".into(),
+                quote: Passages(vec!["SPI Boot: IO46 0".into()]),
+                page: 10,
+            },
+            Mode {
+                mode: "SPI Boot".into(),
+                kind: crate::devmodes::STRAPPING.into(),
+                pin: "IO0".into(),
+                state: crate::devmodes::HIGH.into(),
+                printed: "1".into(),
+                quote: Passages(vec!["SPI Boot: IO0 1".into()]),
+                page: 10,
+            },
+            // Second mutually exclusive mode on IO0 (low instead of high):
+            // must consolidate into ONE mode-dependent rule on IO0, NOT two conflicting rules!
+            Mode {
+                mode: "Download Boot".into(),
+                kind: crate::devmodes::STRAPPING.into(),
+                pin: "IO0".into(),
+                state: crate::devmodes::LOW.into(),
+                printed: "0".into(),
+                quote: Passages(vec!["Download Boot: IO0 0".into()]),
+                page: 10,
+            },
+        ];
+        // IO46 has 1 function; IO0 has 2 functions.
+        state.devices.pins = vec![
+            Pin {
+                at: 1,
+                row: "r46".into(),
+                name: "IO46".into(),
+                functions: vec!["GPIO46".into()],
+                default: Some("GPIO46".into()),
+            },
+            Pin {
+                at: 2,
+                row: "r0".into(),
+                name: "IO0".into(),
+                functions: vec!["GPIO0".into(), "CLK_OUT".into()],
+                default: Some("GPIO0".into()),
+            },
+        ];
+
+        let built = from_modes(&state);
+        assert_eq!(
+            built.len(),
+            2,
+            "expected 1 rule for IO46 + 1 consolidated rule for IO0: {built:?}"
+        );
+
+        let io46 = built
+            .iter()
+            .find(|r| r.row.pins == vec!["IO46".to_string()])
+            .ok_or("single-function strapping pin IO46 must be retained")?;
+        assert!(
+            io46.script.contains(r#"option("IO46", "pull")"#)
+                && io46.script.contains(r#"option("IO46", "initial")"#),
+            "single-function strapping pin should check pull/initial options: {}",
+            io46.script
+        );
+        assert!(!needs_positive_case(io46));
+
+        let io0_rules: Vec<&Rule> = built
+            .iter()
+            .filter(|r| r.row.pins == vec!["IO0".to_string()])
+            .collect();
+        assert_eq!(
+            io0_rules.len(),
+            1,
+            "mutually exclusive boot modes on IO0 must consolidate into 1 mode-dependent rule: {io0_rules:?}"
+        );
+        assert!(
+            io0_rules[0].row.message.contains("SPI Boot")
+                && io0_rules[0].row.message.contains("Download Boot"),
+            "consolidated message must name all boot modes: {}",
+            io0_rules[0].row.message
+        );
+        assert!(
+            io0_rules[0].row.message.contains("mode-dependent"),
+            "consolidated message should note mode-dependent semantics: {}",
+            io0_rules[0].row.message
         );
         Ok(())
     }

@@ -553,9 +553,11 @@ fn a_boot_table_gives_levels_and_a_dont_care_and_adds_no_function() -> Fallible 
         stage(&ran, "modes")?,
         ("done".into(), "4 pin state(s) read.".into())
     );
-    // The don't-care gives no rule; nor does IO60's level, as nothing
-    // but GPIO60 can take the pin. IO61's two levels each give one.
-    let from = |mode: &str| {
+    // The don't-care gives no rule. IO60's non-dont-care strapping level is
+    // retained even though IO60 only has one function (GPIO60). IO61's two
+    // mutually exclusive boot modes consolidate into ONE mode-dependent
+    // strapping rule citing both modes instead of two conflicting warnings.
+    let citing = |mode: &str| {
         ran.outcome
             .ledger
             .decisions()
@@ -564,13 +566,39 @@ fn a_boot_table_gives_levels_and_a_dont_care_and_adds_no_function() -> Fallible 
             .filter(|d| {
                 d.answer
                     .as_ref()
-                    .is_some_and(|a| a.why.starts_with(&format!("From {mode},")))
+                    .is_some_and(|a| a.why.contains(mode))
             })
             .count()
     };
-    assert_eq!(from("pin/IO60/mode/spi_boot"), 0, "{}", ran.record);
-    assert_eq!(from("pin/IO60/mode/joint_download_boot"), 0);
-    assert_eq!(from("pin/IO61/mode/spi_boot"), 1, "{}", ran.record);
-    assert_eq!(from("pin/IO61/mode/joint_download_boot"), 1);
+    assert_eq!(citing("pin/IO60/mode/spi_boot"), 0, "{}", ran.record);
+    assert_eq!(
+        citing("pin/IO60/mode/joint_download_boot"),
+        1,
+        "{}",
+        ran.record
+    );
+    assert_eq!(citing("pin/IO61/mode/spi_boot"), 1, "{}", ran.record);
+    assert_eq!(
+        citing("pin/IO61/mode/joint_download_boot"),
+        1,
+        "{}",
+        ran.record
+    );
+    let io61_rules = ran
+        .outcome
+        .ledger
+        .decisions()
+        .iter()
+        .filter(|d| d.id.starts_with("rules/"))
+        .filter(|d| {
+            d.answer
+                .as_ref()
+                .is_some_and(|a| a.why.contains("pin/IO61/mode/"))
+        })
+        .count();
+    assert_eq!(
+        io61_rules, 1,
+        "IO61's mutually exclusive boot modes must consolidate into 1 mode-dependent rule"
+    );
     Ok(())
 }

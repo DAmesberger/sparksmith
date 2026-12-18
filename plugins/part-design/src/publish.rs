@@ -65,6 +65,10 @@ pub struct MakerRead {
     pub page: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub quote: String,
+    /// Rendered title/ordering page image handle when `pub-read` returned
+    /// no searchable text (image-only PDF).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image: String,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -345,6 +349,48 @@ fn on_page(state: &State, page: u32, location: &str, quote: &str) -> Evidence {
     }
 }
 
+/// Part number candidates when the title/ordering page has no searchable text
+/// (image-only / scanned PDF): offer the digit-bearing part-number token(s)
+/// from `state.part` for explicit visual confirmation rather than silently
+/// dropping the Part.
+fn visual_number_decision(state: &State, page: u32) -> Decision {
+    let words: Vec<&str> = state.part.split_whitespace().collect();
+    let mut runs: Vec<String> = Vec::new();
+    for token in &words {
+        if token.chars().any(|c| c.is_ascii_digit()) && !runs.iter().any(|r| r == token) {
+            runs.push((*token).to_string());
+        }
+    }
+    let whole = state.part.trim();
+    if !whole.is_empty() && !runs.iter().any(|r| r == whole) {
+        runs.push(whole.to_string());
+    }
+    runs.truncate(MAX_CANDIDATES);
+    let location = if state.pages.ordering > 0 {
+        "ordering table (image-only, visual review)"
+    } else {
+        "title page (image-only, visual review)"
+    };
+    Decision {
+        id: "part/number".into(),
+        kind: KIND_NUMBER.into(),
+        question: crate::pins::cut(format!(
+            "Page {page} has no searchable text. Confirm which words of \"{}\" are the manufacturer's part number visually from the datasheet:",
+            state.part
+        )),
+        candidates: runs
+            .into_iter()
+            .map(|run| Candidate {
+                title: crate::pins::cut(format!("{run} (verify visually on page {page})")),
+                evidence: vec![on_page(state, page, location, &run)],
+                value: run,
+            })
+            .collect(),
+        answer: None,
+        status: Status::Person,
+    }
+}
+
 /// The part number's decision: each run of the name the ordering table
 /// (else the title page) prints, one with a digit first.
 fn number_decision(state: &State, text: &str, page: u32) -> Decision {
@@ -518,8 +564,39 @@ pub fn maker_unborne(state: &State, text: &str) -> Option<String> {
 
 /// The model's maker held to its page: borne out, it is recorded with its
 /// page citation and settled without pausing on a 1-option confirmation;
+/// on an image-only page with no searchable text, it is offered for explicit
+/// visual confirmation rather than rejected against empty text;
 /// else back to the model while the attempts last.
 fn maker_cited(state: &mut State, text: &str) -> Vec<Request> {
+    if !crate::searchable(text) {
+        let maker = state.maker.clone();
+        state.flag(
+            "part.manufacturer.visual_only",
+            None,
+            format!(
+                "Page {} has no searchable text; verify the manufacturer \"{}\" visually.",
+                maker.page, maker.name
+            ),
+        );
+        let mut decision = state
+            .asking
+            .take()
+            .unwrap_or_else(|| maker_decision(state, ""));
+        decision.candidates = vec![Candidate {
+            title: crate::pins::cut(format!(
+                "{} (verify visually on page {})",
+                maker.name, maker.page
+            )),
+            evidence: vec![on_page(
+                state,
+                maker.page,
+                "the maker's name (image-only, visual review)",
+                &maker.quote,
+            )],
+            value: maker.name,
+        }];
+        return put(state, "pub-maker", Phase::Manufacturer, decision, "");
+    }
     if let Some(why) = maker_unborne(state, text) {
         return maker_refused(state, why);
     }
@@ -938,6 +1015,23 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.name_text.clone(),
             want: vec!["/text".into()],
         },
+        "pub-maker-image" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Image<'a> {
+                document: &'a str,
+                page: u32,
+            }
+            call(
+                "assist.document_page",
+                json(&Image {
+                    document: &state.pages.document,
+                    page: 1,
+                }),
+                &[],
+                false,
+            )
+        }
         "pub-maker-read" => Request::Model {
             id,
             prompt: MAKER_PROMPT.into(),
@@ -948,7 +1042,10 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 ("number", state.mpn.clone()),
                 ("pages", name_pages(state)),
             ]),
-            context: vec![state.name_text.clone()],
+            context: [state.name_text.clone(), state.maker.image.clone()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect(),
             schema: MAKER_PROMPT.into(),
             tools: Vec::new(),
             samples: 1,
@@ -1399,6 +1496,8 @@ pub fn replied(
         let why = match what {
             // A following page that cannot be read ends the search there.
             "pub-more" => return number_none(state),
+            // Rendered image unavailable: still ask the model with what text we have.
+            "pub-maker-image" => return ask(state, "pub-maker-read", Phase::Manufacturer),
             // A folder already where their own library goes: added back.
             "pub-create" => {
                 return finished(
@@ -1437,11 +1536,14 @@ pub fn replied(
     }
     match what {
         "pub-read" | "pub-more" => {
+            let text: Text = decode!(state, view, "the engine's reply");
             if what == "pub-read" {
                 state.name_text = handle;
                 state.number_page = number_page(state);
+                state.number_page_blind = !crate::searchable(&text.text);
+            } else if crate::searchable(&text.text) {
+                state.number_page_blind = false;
             }
-            let text: Text = decode!(state, view, "the engine's reply");
             let page = state.number_page;
             let lines = lines_of(&text.text, page);
             let decision = number_decision(state, &text.text, page);
@@ -1467,9 +1569,21 @@ pub fn replied(
                         state.number_page = next;
                         return ask(state, "pub-more", Phase::PartNumber);
                     }
-                    // Not in the table as followed (or its structure could
-                    // not be read): the whole document is searched.
+                    // Image-only title page (no searchable text and no ordering
+                    // table): offer visual-review MPN confirmation so the Part
+                    // is preserved for human confirmation rather than dropped.
                     if state.pages.ordering == 0 {
+                        if state.number_page_blind {
+                            state.flag(
+                                "part.number.visual_only",
+                                None,
+                                format!(
+                                    "Page {page} has no searchable text; verify the part number visually."
+                                ),
+                            );
+                            let visual = visual_number_decision(state, page);
+                            return put(state, "pub-number", Phase::PartNumber, visual, "");
+                        }
                         return number_none(state);
                     }
                     state.number_search = 1;
@@ -1492,6 +1606,18 @@ pub fn replied(
                         return ask(state, "pub-more", Phase::PartNumber);
                     }
                     if state.number_best[0] == 0 {
+                        if state.number_page_blind {
+                            let first = number_page(state);
+                            state.flag(
+                                "part.number.visual_only",
+                                None,
+                                format!(
+                                    "Page {first} has no searchable text; verify the part number visually."
+                                ),
+                            );
+                            let visual = visual_number_decision(state, first);
+                            return put(state, "pub-number", Phase::PartNumber, visual, "");
+                        }
                         return number_none(state);
                     }
                     state.number_search = 2;
@@ -1510,9 +1636,16 @@ pub fn replied(
                 state.asking = Some(decision);
                 state.maker.attempt = 1;
                 state.maker.note.clear();
+                if state.number_page_blind && state.host_vision && state.maker.image.is_empty() {
+                    return ask(state, "pub-maker-image", Phase::Manufacturer);
+                }
                 return ask(state, "pub-maker-read", Phase::Manufacturer);
             }
             settle_maker(state, decision, "rule:printed-on-page")
+        }
+        "pub-maker-image" => {
+            state.maker.image = handle;
+            ask(state, "pub-maker-read", Phase::Manufacturer)
         }
         // The pages again, for the model's quote.
         "pub-maker-cite" => {
@@ -2028,6 +2161,69 @@ mod review_tests {
             "Check drive".into(),
         );
         assert_eq!(publish_decision(&state).candidates[0].value, KEEP);
+        Ok(())
+    }
+
+    #[test]
+    fn image_only_title_page_offers_visual_mpn_and_maker_confirmation_instead_of_dropping_part()
+    -> Result<(), String> {
+        let mut state = crate::tests::started("GenericCorp LED-2812V")?;
+        state.pages.document = "scanned.pdf".into();
+        state.pages.ordering = 0;
+
+        // 1. Image-only title page (`=== page 1 ===\n\n`) must offer visual MPN confirmation
+        // instead of ending unpublished with 0 Parts via `number_none`.
+        let reqs = replied(
+            &mut state,
+            "pub-read",
+            "blob:p1".into(),
+            r#"{"/text":"=== page 1 ===\n\n"}"#,
+            None,
+        );
+        assert!(state.number_page_blind);
+        assert!(
+            state
+                .review_notes
+                .iter()
+                .any(|n| n.code == "part.number.visual_only"),
+            "{:?}",
+            state.review_notes
+        );
+        let Some(Request::Decide { decision, .. }) = reqs.first() else {
+            return Err(format!("expected Request::Decide for visual MPN, got {reqs:?}"));
+        };
+        assert_eq!(decision.id, "part/number");
+        assert_eq!(decision.candidates[0].value, "LED-2812V");
+        assert_eq!(decision.status, Status::Person);
+
+        // 2. Model-read maker on an image-only page is offered for visual confirmation
+        // rather than rejected against empty text.
+        state.asking = None;
+        state.mpn = "LED-2812V".into();
+        state.maker.name = "GenericCorp".into();
+        state.maker.page = 1;
+        state.maker.quote = "GenericCorp Optoelectronics".into();
+        let maker_reqs = maker_cited(&mut state, "=== page 1 ===\n\n");
+        assert!(
+            state
+                .review_notes
+                .iter()
+                .any(|n| n.code == "part.manufacturer.visual_only"),
+            "{:?}",
+            state.review_notes
+        );
+        let Some(Request::Decide {
+            decision: maker_dec,
+            ..
+        }) = maker_reqs.first()
+        else {
+            return Err(format!(
+                "expected Request::Decide for visual maker, got {maker_reqs:?}"
+            ));
+        };
+        assert_eq!(maker_dec.id, "part/manufacturer");
+        assert_eq!(maker_dec.candidates[0].value, "GenericCorp");
+        assert_eq!(maker_dec.status, Status::Person);
         Ok(())
     }
 }

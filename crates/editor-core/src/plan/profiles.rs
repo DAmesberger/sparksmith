@@ -2923,6 +2923,8 @@ mod tests {
                     class: PinoutClass::Electrical,
                     gpio: None,
                     options: Default::default(),
+                    polarity: None,
+                    clock_edge: None,
                     functions: vec![PinoutFunction {
                         label: "vdd".into(),
                         direction: Direction::PowerInput,
@@ -2954,6 +2956,8 @@ mod tests {
                     class: PinoutClass::Electrical,
                     gpio: None,
                     options: Default::default(),
+                    polarity: None,
+                    clock_edge: None,
                     functions: vec![PinoutFunction {
                         label: "i2c_sda".into(),
                         direction: Direction::Bidirectional,
