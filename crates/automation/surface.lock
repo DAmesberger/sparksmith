@@ -367,8 +367,8 @@
   {"name":"library.use_part_file","class":"edit","schema":"0c9c07c7bf83b70d","reply":"74949457c52c5262","fields":[["builtin","428293de17850c2e"],["expected_revision","9295ea67127970c6"],["licence","428293de17850c2e"],["name","428293de17850c2e"],["package","dd016f7f1c3e2ab4"],["path","428293de17850c2e"],["redistribution","f8cdd37b92f07225"],["values","2905ffaa50c97ef9"]],"required":["expected_revision","package"]},
   {"name":"project.export_native","class":"ask","schema":"3c4118edd2eac5dd","reply":"38e817f41f6f0f33","fields":[["format","06e469d6229862e1"],["path","f186891b5656c9ae"],["tier","f68f07ffbe12713d"],["write_anyway","e3ce44acd037492c"]],"required":["path"]}
  ]},
- {"id": "assist", "version": "1.0", "digest": "sha256:9feb7a4f3abf3cd2e22669c5679033dd23df5a15979e6549ed0899bb1855ec8e", "entries": [
-  {"name":"assist.ask","class":"show","schema":"1e55c84494331d45","reply":"58cd53a0bb1ef171","fields":[["questions","3cbc3ab2a32b7ee2"],["title","428293de17850c2e"],["why","428293de17850c2e"]],"required":["questions"]},
+ {"id": "assist", "version": "1.1", "digest": "sha256:fb2d7211b44f271600bf5448ac9cf75084b0160948c252339d43aac0e4128e94", "entries": [
+  {"name":"assist.ask","class":"show","schema":"353ad62657071798","reply":"58cd53a0bb1ef171","fields":[["questions","454fc1d9275475c3"],["title","428293de17850c2e"],["why","428293de17850c2e"]],"required":["questions"]},
   {"name":"assist.document_page","class":"read","schema":"f4a74bbffa04b3c9","reply":"385a3732a57542f8","fields":[["document","40bd5b57f4261fe2"],["page","bb9a2e7fd64c1bc0"]],"required":["page"]},
   {"name":"assist.document_text","class":"read","schema":"e25142077f5a6f5b","reply":"d32421fd9a61009c","fields":[["document","40bd5b57f4261fe2"],["outline","e3ce44acd037492c"],["pages","40bd5b57f4261fe2"]],"required":[]},
   {"name":"assist.offer","class":"show","schema":"6c7f56cbbf2d7f25","reply":"085eec6e84039275","fields":[["inputs","d66f35905a5179c5"],["why","f186891b5656c9ae"],["workflow","f186891b5656c9ae"]],"required":["why","workflow"]},

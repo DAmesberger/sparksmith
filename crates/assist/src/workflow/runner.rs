@@ -89,6 +89,11 @@ pub trait Person {
     fn guided_checkpoints(&self) -> bool {
         false
     }
+    /// Live run-mode override (`Some(true)` = Guided, `Some(false)` = Full auto).
+    /// When `None`, the runner falls back to `guided_checkpoints()` and `RunConfig::is_guided()`.
+    fn guided_mode(&self) -> Option<bool> {
+        None
+    }
     /// Block at an interactive checkpoint in `Guided` mode after `step` finishes,
     /// returning the person's decision (`Resume`, `CheckpointDecision`, `Steer`, or `Stop`).
     fn wait_checkpoint(&mut self, _step: &str, _summary: &str) -> Option<ControlAnswer> {
@@ -1033,13 +1038,15 @@ impl Runner<'_, '_> {
     }
 
     /// The first message of a model step.
-    fn brief(&self, step: &Step, note: Option<&str>) -> String {
+    fn brief(&self, step: &Step, note: Option<&str>, guided: bool) -> String {
         let workflow = &self.loaded.workflow;
+        let stage_one = step.id == "requirements_and_parts";
         let mut text = format!(
-            "You are doing one step of the workflow \"{}\": {}.\n\nGoal: {}\n",
+            "You are doing one step of the workflow \"{}\": {}.\n\nGoal: {}\n\n{}\n",
             workflow.title,
             step.title,
-            step.goal.as_deref().unwrap_or_default()
+            step.goal.as_deref().unwrap_or_default(),
+            run::run_mode_context(guided, stage_one),
         );
         if let Some(output) = step.output.as_ref().and_then(|o| workflow.outputs.get(o)) {
             text.push_str(&format!(
@@ -1125,7 +1132,10 @@ impl Runner<'_, '_> {
                 why: "a model step without its output".into(),
             });
         };
-        let brief = self.brief(step, note);
+        let guided = person
+            .guided_mode()
+            .unwrap_or_else(|| person.guided_checkpoints() || self.config.is_guided());
+        let brief = self.brief(step, note, guided);
         let budget = &self.config.budget;
         let max_requests = match step.requests {
             Some(cap) => {
@@ -1645,7 +1655,7 @@ mod build_board_tests {
             Need {
                 module: "assist".into(),
                 major: 1,
-                minor: 0,
+                minor: 1,
             },
             Need {
                 module: "view".into(),

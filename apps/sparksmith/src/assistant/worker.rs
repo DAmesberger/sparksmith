@@ -455,6 +455,10 @@ impl Person for ChatPerson<'_> {
         self.guided.load(Ordering::Relaxed)
     }
 
+    fn guided_mode(&self) -> Option<bool> {
+        Some(self.guided.load(Ordering::Relaxed))
+    }
+
     fn wait_checkpoint(&mut self, step: &str, summary: &str) -> Option<ControlAnswer> {
         if !self.guided.load(Ordering::Relaxed) {
             return Some(ControlAnswer::Resume);

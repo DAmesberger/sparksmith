@@ -162,17 +162,32 @@ pub fn card_frame<R>(ui: &mut Ui, variant: CardVariant, body: impl FnOnce(&mut U
 /// The card's outer chrome with an explicit [`CardVariant`], holding an optional header
 /// (`title`, and `aside` on the right, such as the workflow's version) and the body.
 pub fn card_with_variant<R>(ui: &mut Ui, variant: CardVariant, title: &str, aside: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
+    card_with_expand(ui, variant, title, aside, false, body).0
+}
+
+/// The card's outer chrome with an optional top-right **Expand (`⤢`)** button that lets the
+/// host pop the card out into a spacious desktop window. Returns `(body_result, expand_clicked)`.
+pub fn card_with_expand<R>(
+    ui: &mut Ui,
+    variant: CardVariant,
+    title: &str,
+    aside: &str,
+    show_expand: bool,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
     let t = Tokens::get();
-    card_frame(ui, variant, |ui| {
+    let mut expanded = false;
+    let inner = card_frame(ui, variant, |ui| {
         scope(ui, |ui| {
             ui.spacing_mut().item_spacing.y = t.space_6;
-            if !title.is_empty() || !aside.is_empty() {
-                header(ui, title, aside);
+            if !title.is_empty() || !aside.is_empty() || show_expand {
+                expanded = header_with_expand(ui, title, aside, show_expand);
             }
             body(ui)
         })
     })
-    .inner
+    .inner;
+    (inner, expanded)
 }
 
 /// The card's outer chrome: the kit container's panel frame without its shadow, holding a header
@@ -320,16 +335,43 @@ pub fn metric_chip(ui: &mut Ui, label: &str, value: &str, tone: ChipTone) -> Res
     .inner
 }
 
-fn header(ui: &mut Ui, title: &str, aside: &str) {
+fn header_with_expand(ui: &mut Ui, title: &str, aside: &str, show_expand: bool) -> bool {
     let t = Tokens::get();
-    ui.horizontal(|ui| {
-        ui.add(egui::Label::new(RichText::new(title).font(type_face::semibold(t.font_button)).color(t.form_ink)).truncate());
-        if !aside.is_empty() {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(aside).size(t.font_small).color(t.form_dim)));
-            });
+    let mut expanded = false;
+    if !show_expand {
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(RichText::new(title).font(type_face::semibold(t.font_button)).color(t.form_ink)).truncate());
+            if !aside.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(aside).size(t.font_small).color(t.form_dim)));
+                });
+            }
+        });
+        return false;
+    }
+    let row_h = (t.font_button + 3.0).max(16.0);
+    let width = dimension(ui.available_width());
+    ui.allocate_ui_with_layout(vec2(width, row_h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().interact_size.y = row_h;
+        let (rect, resp) = ui.allocate_exact_size(vec2(row_h, row_h), egui::Sense::click());
+        let hovered = resp.hovered();
+        let fill = if hovered { t.selected_bg } else { t.input_fill() };
+        let border = if hovered { t.form_primary } else { t.border };
+        let ink = if hovered { t.selected_ink } else { t.form_dim };
+        ui.painter().rect(rect, t.radius_sm, fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        crate::kit::text::paint_text(ui, rect, "\u{2922}", egui::FontId::proportional(t.font_small), ink, true);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Open in larger window"));
+        if resp.on_hover_text("Open in larger window").clicked() {
+            expanded = true;
         }
+        if !aside.is_empty() {
+            ui.add(egui::Label::new(RichText::new(aside).size(t.font_small).color(t.form_dim)));
+        }
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(title).font(type_face::semibold(t.font_button)).color(t.form_ink)).truncate());
+        });
     });
+    expanded
 }
 
 /// A dim line of text that wraps.
@@ -1059,21 +1101,230 @@ pub fn question_row<R>(ui: &mut Ui, title: &str, error: Option<&str>, control: i
     inner
 }
 
+/// Semantic provenance pill badge for a part-selection [`QuestionOption`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionSourceBadge {
+    LocalLibrary,
+    SparksmithHub,
+    ShippedLibrary,
+    NewPart,
+}
+
+impl OptionSourceBadge {
+    /// Human-readable pill label shown on the option card.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LocalLibrary => "In your library",
+            Self::SparksmithHub => "On Hub",
+            Self::ShippedLibrary => "Shipped",
+            Self::NewPart => "New part",
+        }
+    }
+
+    /// Theme-aware semantic [`ChipTone`] for this provenance source.
+    pub const fn tone(self) -> ChipTone {
+        match self {
+            Self::LocalLibrary => ChipTone::Success,
+            Self::SparksmithHub => ChipTone::Accent,
+            Self::ShippedLibrary => ChipTone::Muted,
+            Self::NewPart => ChipTone::Warning,
+        }
+    }
+}
+
 /// An option of a question on the chat's question card (§3.4): its title, a short plain
-/// explanation, and whether the model recommends it.
-#[derive(Clone, Copy, Debug)]
+/// explanation, optional rich part-comparison metadata (`specs`, `pros`, `cons`, `source`),
+/// and whether the model recommends it.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct QuestionOption<'a> {
     pub value: &'a str,
     pub title: &'a str,
     pub about: &'a str,
+    pub specs: Option<&'a str>,
+    pub pros: &'a [String],
+    pub cons: &'a [String],
+    pub source: Option<OptionSourceBadge>,
     pub recommended: bool,
 }
 
-/// A question's options, one row each: a mark (◉ ○ for a single choice, ☑ ☐ for several), the
-/// title, then "recommended" and the explanation dimmed, cut with "…" and shown whole on the
-/// row's hover. `highlighted` is the row the keys stand on. Answers the row clicked.
+impl QuestionOption<'_> {
+    /// Whether this option carries rich part-comparison metadata beyond title and plain `about`.
+    pub fn is_rich(&self) -> bool {
+        self.specs.is_some_and(|s| !s.trim().is_empty()) || !self.pros.is_empty() || !self.cons.is_empty() || self.source.is_some()
+    }
+}
+
+/// A question's options, one row each (or rich comparison cards when options carry
+/// `specs` / `pros` / `cons` / `source`): a mark (◉ ○ for a single choice, ☑ ☐ for several), the
+/// title, badges, specs, pros/cons, and explanation. `highlighted` is the row the keys stand on.
+/// Answers the row clicked.
 pub fn question_options(ui: &mut Ui, options: &[QuestionOption<'_>], chosen: &[String], multiple: bool, highlighted: Option<usize>) -> Option<usize> {
-    ui.vertical(|ui| option_rows(ui, options, chosen, multiple, highlighted)).inner
+    if options.iter().any(QuestionOption::is_rich) {
+        rich_option_stack(ui, options, chosen, multiple, highlighted)
+    } else {
+        ui.vertical(|ui| option_rows(ui, options, chosen, multiple, highlighted)).inner
+    }
+}
+
+/// Wide-window variant of [`question_options`]: renders rich part alternatives in a roomy
+/// side-by-side comparison grid (2–3 columns when `available_width >= 540 pt`), falling back
+/// to stacked cards when narrow or for plain text choices.
+pub fn question_options_wide(
+    ui: &mut Ui,
+    options: &[QuestionOption<'_>],
+    chosen: &[String],
+    multiple: bool,
+    highlighted: Option<usize>,
+) -> Option<usize> {
+    if !options.iter().any(QuestionOption::is_rich) {
+        return ui.vertical(|ui| option_rows(ui, options, chosen, multiple, highlighted)).inner;
+    }
+    let avail = dimension(ui.available_width());
+    if options.len() < 2 || avail < 540.0 {
+        return rich_option_stack(ui, options, chosen, multiple, highlighted);
+    }
+    let t = Tokens::get();
+    let cols = if options.len() == 2 { 2 } else { 3 };
+    let gap = t.space_8;
+    let col_w = dimension((avail - gap * (cols as f32 - 1.0)) / cols as f32);
+    let mut clicked = None;
+    for chunk_start in (0..options.len()).step_by(cols) {
+        let chunk_end = (chunk_start + cols).min(options.len());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (offset, option) in options[chunk_start..chunk_end].iter().enumerate() {
+                let index = chunk_start + offset;
+                let on = chosen.iter().any(|c| c == option.value);
+                ui.allocate_ui(vec2(col_w, 0.0), |ui| {
+                    ui.set_width(col_w);
+                    ui.set_max_width(col_w);
+                    if rich_option_card(ui, index, option, on, multiple, highlighted == Some(index), true) {
+                        clicked = Some(index);
+                    }
+                });
+            }
+        });
+        if chunk_end < options.len() {
+            ui.add_space(t.space_6);
+        }
+    }
+    clicked
+}
+
+fn rich_option_stack(ui: &mut Ui, options: &[QuestionOption<'_>], chosen: &[String], multiple: bool, highlighted: Option<usize>) -> Option<usize> {
+    let t = Tokens::get();
+    let mut clicked = None;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = t.space_6;
+        for (index, option) in options.iter().enumerate() {
+            let on = chosen.iter().any(|c| c == option.value);
+            if rich_option_card(ui, index, option, on, multiple, highlighted == Some(index), false) {
+                clicked = Some(index);
+            }
+        }
+    });
+    clicked
+}
+
+fn rich_option_card(
+    ui: &mut Ui,
+    index: usize,
+    option: &QuestionOption<'_>,
+    on: bool,
+    multiple: bool,
+    lit: bool,
+    wide: bool,
+) -> bool {
+    let t = Tokens::get();
+    let tone = if on || lit { CardRowTone::Accent } else { CardRowTone::Neutral };
+    let pad = if wide { t.space_8 } else { t.space_6 };
+    let fill = if on { t.selected_bg } else { t.input_fill() };
+    let border = if on { Stroke::new(1.5, t.form_primary) } else { Stroke::new(1.0, tone.border_color(&t)) };
+    let frame = egui::Frame::NONE
+        .fill(fill)
+        .stroke(border)
+        .corner_radius(t.radius_sm)
+        .inner_margin(egui::Margin::same(pad as i8));
+    let width = dimension(ui.available_width() - 2.0 * pad - 3.0);
+    let scoped = Container::show_backing(ui, frame, |ui| {
+        ui.set_width(width);
+        ui.set_max_width(width);
+        ui.spacing_mut().item_spacing.y = t.space_4;
+        let mark = match (multiple, on) {
+            (false, true) => "◉",
+            (false, false) => "○",
+            (true, true) => "☑",
+            (true, false) => "☐",
+        };
+        let mark_ink = if on { t.form_primary } else { t.form_dim };
+        let title_ink = if on { t.selected_ink } else { t.form_ink };
+
+        // Header row: radio/checkbox mark + bold title/MPN + source & recommended pills.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_4;
+            ui.add(egui::Label::new(RichText::new(mark).size(t.font_small).color(mark_ink)).selectable(false));
+            ui.add(egui::Label::new(RichText::new(option.title).font(type_face::semibold(t.font_label)).color(title_ink)).selectable(false).wrap());
+            if let Some(badge) = option.source {
+                let _ = chip(ui, badge.label(), badge.tone());
+            }
+            if option.recommended {
+                let _ = chip(ui, "Recommended", ChipTone::Accent);
+            }
+        });
+
+        // Compact monospace specs line.
+        if let Some(specs) = option.specs.map(str::trim).filter(|s| !s.is_empty()) {
+            ui.add(
+                egui::Label::new(RichText::new(specs).font(egui::FontId::monospace(t.font_small)).color(t.form_dim))
+                    .selectable(false)
+                    .wrap(),
+            );
+        }
+
+        // Plain summary line if present.
+        if !option.about.trim().is_empty() {
+            ui.add(egui::Label::new(RichText::new(option.about.trim()).size(t.font_small).color(t.form_dim)).selectable(false).wrap());
+        }
+
+        // Pros (+ green) and cons (− amber).
+        if !option.pros.is_empty() || !option.cons.is_empty() {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = t.space_2;
+                for pro in option.pros {
+                    let trimmed = pro.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append("+ ", 0.0, egui::TextFormat::simple(type_face::semibold(t.font_small), t.form_success));
+                    job.append(trimmed, 0.0, egui::TextFormat::simple(egui::FontId::proportional(t.font_small), t.form_ink));
+                    ui.add(egui::Label::new(job).selectable(false).wrap());
+                }
+                for con in option.cons {
+                    let trimmed = con.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append("\u{2212} ", 0.0, egui::TextFormat::simple(type_face::semibold(t.font_small), t.pref_note));
+                    job.append(trimmed, 0.0, egui::TextFormat::simple(egui::FontId::proportional(t.font_small), t.form_ink));
+                    ui.add(egui::Label::new(job).selectable(false).wrap());
+                }
+            });
+        }
+    });
+    let response = ui.interact(scoped.response.rect, ui.scope_id().with(("rich-option", index, option.value)), egui::Sense::click());
+    if response.hovered() && !on {
+        ui.painter().rect_stroke(response.rect, t.radius_sm, Stroke::new(1.2, t.form_primary), egui::StrokeKind::Inside);
+    }
+    let label = option.title;
+    response.widget_info(|| {
+        let role = if multiple { egui::Role::CheckBox } else { egui::Role::RadioButton };
+        let mut info = egui::WidgetInfo::labeled(role, true, label);
+        info.selected = Some(on);
+        info
+    });
+    response.clicked()
 }
 
 fn option_rows(ui: &mut Ui, options: &[QuestionOption<'_>], chosen: &[String], multiple: bool, highlighted: Option<usize>) -> Option<usize> {

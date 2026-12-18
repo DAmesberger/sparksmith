@@ -19,6 +19,7 @@
 //! a chip, as does a path typed or pasted; the chat attaches it, and a
 //! workflow's files input is filled from it.
 mod conversation;
+pub mod expanded_card;
 pub mod labels;
 mod markdown;
 pub mod mentions;
@@ -33,6 +34,7 @@ pub use conversation::{
     PlacementOption, PlacementPickerCard, RowState, State, TurnSummary, VisualCritiqueFabCard,
     context_line,
 };
+pub use expanded_card::{ExpandedCardHost, ExpandedCardId};
 pub use threads::{ChatView, ProjectThreadWorkspace, QuickAskState};
 
 use crate::kit;
@@ -484,6 +486,9 @@ pub struct Assistant {
     pub quick_ask_summary_job: Option<worker::QuickAskJob>,
     /// Active inline thread rename editor: `(thread_id, draft_title)`.
     pub renaming_thread: Option<(String, String)>,
+    /// Reusable host for whichever rich chat card (if any) is popped out into
+    /// a spacious desktop [`ui_kit::Window`].
+    pub expanded_card: ExpandedCardHost,
 }
 
 impl Default for Assistant {
@@ -573,11 +578,25 @@ impl Default for Assistant {
             quick_ask_job: None,
             quick_ask_summary_job: None,
             renaming_thread: None,
+            expanded_card: ExpandedCardHost::default(),
         }
     }
 }
 
 impl Assistant {
+    /// Render the spacious expanded card window if a chat card is currently
+    /// popped out, mutating its live state and returning any emitted [`Action`]s.
+    pub fn show_expanded_card_window(&mut self, ctx: &egui::Context) -> Vec<Action> {
+        let asking_card = self.asking.as_ref().map(|a| a.card.clone());
+        expanded_card::show_window(
+            &mut self.expanded_card,
+            ctx,
+            &mut self.conversation,
+            asking_card.as_deref(),
+            &mut self.placement_option_hovered,
+        )
+    }
+
     /// ⇧⌘A: open the column (unfolded), or close it when it shows.
     pub fn toggle(&mut self) {
         if self.open && !self.folded {
@@ -716,6 +735,7 @@ impl Assistant {
     /// calls, a run at its next step boundary, and a call waiting for the
     /// person is given up.
     pub fn stop(&mut self) {
+        self.expanded_card.close();
         if let Some(job) = &self.job {
             job.stop();
         }
@@ -2043,6 +2063,9 @@ impl Assistant {
         let t = Tokens::get();
         let mut toggled = None;
         let mut toggled_group = None;
+        let current_expanded = self.expanded_card.active().cloned();
+        let mut open_expanded: Option<ExpandedCardId> = None;
+        let mut close_expanded = false;
         let mut rendered_proposals = HashSet::new();
         let asking = self.asking.as_ref().map(|a| a.card.clone());
         let last_open_proposal = (!self.conversation.state.busy())
@@ -2193,11 +2216,22 @@ impl Assistant {
                 Item::Ask(card) => ask(ui, card, actions),
                 Item::Question(card) => {
                     let active = asking.as_deref() == Some(card.card.as_str());
-                    if let Some(choice) = questions::show(ui, card, active) {
-                        actions.push(Action::Question {
-                            card: card.card.clone(),
-                            choice,
-                        });
+                    let card_key = ExpandedCardId::Question(card.card.clone());
+                    if card.answer.is_none() && current_expanded.as_ref() == Some(&card_key) {
+                        if expanded_card::inline_placeholder(ui, &card.title) {
+                            close_expanded = true;
+                        }
+                    } else {
+                        let (choice, expand_clicked) = questions::show_inline(ui, card, active);
+                        if expand_clicked {
+                            open_expanded = Some(card_key);
+                        }
+                        if let Some(choice) = choice {
+                            actions.push(Action::Question {
+                                card: card.card.clone(),
+                                choice,
+                            });
+                        }
                     }
                 }
                 Item::Summary(card) => summary(ui, card, now, last == Some(card.id), actions),
@@ -2209,153 +2243,196 @@ impl Assistant {
                 Item::Run(key) => self.blocks.show_key(ui, *key, engine),
                 Item::Proposal(_) => {}
                 Item::AnchorLock(card) => {
-                    let rows: Vec<mission_cards::AnchorRow<'_>> = card
-                        .anchors
-                        .iter()
-                        .map(|a| mission_cards::AnchorRow {
-                            id: &a.id,
-                            label: &a.label,
-                            kind: match a.kind {
-                                AnchorKind::Connector => mission_cards::AnchorKind::Connector,
-                                AnchorKind::MountingHole => mission_cards::AnchorKind::MountingHole,
-                                AnchorKind::BoardEdge => mission_cards::AnchorKind::BoardEdge,
-                                AnchorKind::Keepout => mission_cards::AnchorKind::Keepout,
-                            },
-                            detail: &a.detail,
-                            already_locked: a.already_locked,
-                        })
-                        .collect();
-                    let view = mission_cards::AnchorLockView {
-                        title: &card.title,
-                        summary: &card.summary,
-                        anchors: &rows,
-                        status_note: card.status_note.as_deref(),
-                    };
-                    let id = egui::Id::unique(("mission-anchor-lock", card.id));
-                    match mission_cards::anchor_lock_card(
-                        ui,
-                        id,
-                        &view,
-                        &mut card.selected,
-                        card.status_note.is_none(),
-                    ) {
-                        Some(mission_cards::AnchorLockAction::LockSelected) => {
-                            let refdes = card
-                                .anchors
-                                .iter()
-                                .filter(|a| card.selected.contains(&a.id))
-                                .filter_map(|a| a.refdes.clone())
-                                .collect();
-                            let edge_ids = card
-                                .anchors
-                                .iter()
-                                .filter(|a| card.selected.contains(&a.id))
-                                .filter_map(|a| a.edge_id)
-                                .collect();
-                            actions.push(Action::MissionAnchorLock {
-                                card_id: card.id,
-                                refdes,
-                                edge_ids,
-                                skip: false,
-                            });
+                    let card_key = ExpandedCardId::AnchorLock(card.id);
+                    if card.status_note.is_none() && current_expanded.as_ref() == Some(&card_key) {
+                        if expanded_card::inline_placeholder(ui, &card.title) {
+                            close_expanded = true;
                         }
-                        Some(mission_cards::AnchorLockAction::Skip) => {
-                            actions.push(Action::MissionAnchorLock {
-                                card_id: card.id,
-                                refdes: Vec::new(),
-                                edge_ids: Vec::new(),
-                                skip: true,
-                            });
+                    } else {
+                        let rows: Vec<mission_cards::AnchorRow<'_>> = card
+                            .anchors
+                            .iter()
+                            .map(|a| mission_cards::AnchorRow {
+                                id: &a.id,
+                                label: &a.label,
+                                kind: match a.kind {
+                                    AnchorKind::Connector => mission_cards::AnchorKind::Connector,
+                                    AnchorKind::MountingHole => {
+                                        mission_cards::AnchorKind::MountingHole
+                                    }
+                                    AnchorKind::BoardEdge => mission_cards::AnchorKind::BoardEdge,
+                                    AnchorKind::Keepout => mission_cards::AnchorKind::Keepout,
+                                },
+                                detail: &a.detail,
+                                already_locked: a.already_locked,
+                            })
+                            .collect();
+                        let view = mission_cards::AnchorLockView {
+                            title: &card.title,
+                            summary: &card.summary,
+                            anchors: &rows,
+                            status_note: card.status_note.as_deref(),
+                        };
+                        let id = egui::Id::unique(("mission-anchor-lock", card.id));
+                        let (choice, expand_clicked) = mission_cards::anchor_lock_card_expandable(
+                            ui,
+                            id,
+                            &view,
+                            &mut card.selected,
+                            card.status_note.is_none(),
+                            true,
+                        );
+                        if expand_clicked {
+                            open_expanded = Some(card_key);
                         }
-                        None => {}
+                        match choice {
+                            Some(mission_cards::AnchorLockAction::LockSelected) => {
+                                let refdes = card
+                                    .anchors
+                                    .iter()
+                                    .filter(|a| card.selected.contains(&a.id))
+                                    .filter_map(|a| a.refdes.clone())
+                                    .collect();
+                                let edge_ids = card
+                                    .anchors
+                                    .iter()
+                                    .filter(|a| card.selected.contains(&a.id))
+                                    .filter_map(|a| a.edge_id)
+                                    .collect();
+                                actions.push(Action::MissionAnchorLock {
+                                    card_id: card.id,
+                                    refdes,
+                                    edge_ids,
+                                    skip: false,
+                                });
+                            }
+                            Some(mission_cards::AnchorLockAction::Skip) => {
+                                actions.push(Action::MissionAnchorLock {
+                                    card_id: card.id,
+                                    refdes: Vec::new(),
+                                    edge_ids: Vec::new(),
+                                    skip: true,
+                                });
+                            }
+                            None => {}
+                        }
                     }
                 }
                 Item::PlacementPicker(card) => {
-                    let options: Vec<mission_cards::PlacementOptionView<'_>> = card
-                        .options
-                        .iter()
-                        .map(|opt| mission_cards::PlacementOptionView {
-                            label: &opt.label,
-                            title: &opt.title,
-                            hpwl_mm: opt.hpwl_mm,
-                            airwire_crossings: opt.airwire_crossings,
-                            routability_pct: opt.routability_pct,
-                            plan_notes_short: opt.plan_notes_short,
-                            plan_notes_label: &opt.plan_notes_label,
-                            rationale: &opt.rationale,
-                            recommended: opt.recommended,
-                        })
-                        .collect();
-                    let view = mission_cards::PlacementPickerView {
-                        title: &card.title,
-                        summary: &card.summary,
-                        options: &options,
-                        status_note: card.status_note.as_deref(),
-                    };
-                    let (choice, hovered) =
-                        mission_cards::placement_picker_card(ui, &view, card.status_note.is_none());
-                    if let Some(opt_idx) = hovered {
-                        self.placement_option_hovered = Some((card.id, opt_idx));
-                    }
-                    if let Some(mission_cards::PlacementPickerAction::Apply(option_index)) = choice
-                    {
-                        actions.push(Action::MissionPlacementApply {
-                            card_id: card.id,
-                            option_index,
-                        });
+                    let card_key = ExpandedCardId::PlacementPicker(card.id);
+                    if card.status_note.is_none() && current_expanded.as_ref() == Some(&card_key) {
+                        if expanded_card::inline_placeholder(ui, &card.title) {
+                            close_expanded = true;
+                        }
+                    } else {
+                        let options: Vec<mission_cards::PlacementOptionView<'_>> = card
+                            .options
+                            .iter()
+                            .map(|opt| mission_cards::PlacementOptionView {
+                                label: &opt.label,
+                                title: &opt.title,
+                                hpwl_mm: opt.hpwl_mm,
+                                airwire_crossings: opt.airwire_crossings,
+                                routability_pct: opt.routability_pct,
+                                plan_notes_short: opt.plan_notes_short,
+                                plan_notes_label: &opt.plan_notes_label,
+                                rationale: &opt.rationale,
+                                recommended: opt.recommended,
+                            })
+                            .collect();
+                        let view = mission_cards::PlacementPickerView {
+                            title: &card.title,
+                            summary: &card.summary,
+                            options: &options,
+                            status_note: card.status_note.as_deref(),
+                        };
+                        let ((choice, hovered), expand_clicked) =
+                            mission_cards::placement_picker_card_expandable(
+                                ui,
+                                &view,
+                                card.status_note.is_none(),
+                                true,
+                            );
+                        if expand_clicked {
+                            open_expanded = Some(card_key);
+                        }
+                        if let Some(opt_idx) = hovered {
+                            self.placement_option_hovered = Some((card.id, opt_idx));
+                        }
+                        if let Some(mission_cards::PlacementPickerAction::Apply(option_index)) =
+                            choice
+                        {
+                            actions.push(Action::MissionPlacementApply {
+                                card_id: card.id,
+                                option_index,
+                            });
+                        }
                     }
                 }
                 Item::AutorouteRepair(card) => {
-                    let cores: Vec<mission_cards::ConflictCoreRow<'_>> = card
-                        .conflict_cores
-                        .iter()
-                        .map(|c| mission_cards::ConflictCoreRow {
-                            id: &c.id,
-                            nets: &c.nets,
-                            region: &c.region,
-                            detail: &c.detail,
-                        })
-                        .collect();
-                    let stuck_blocked = if self.conversation.locked_sovereign {
-                        Some("Disabled: Hub project is locked to EU Sovereign / NDA mode.")
-                    } else if self.conversation.ai_privacy_mode
-                        == sparksmith_assist::model::AiPrivacyMode::EuSovereign
-                    {
-                        Some("Disabled while EU Sovereign privacy mode is active.")
+                    let card_key = ExpandedCardId::AutorouteRepair(card.id);
+                    if card.status_note.is_none() && current_expanded.as_ref() == Some(&card_key) {
+                        if expanded_card::inline_placeholder(ui, &card.title) {
+                            close_expanded = true;
+                        }
                     } else {
-                        None
-                    };
-                    let view = mission_cards::AutorouteRepairView {
-                        title: &card.title,
-                        open_nets: card.open_nets,
-                        portal_overflows: card.portal_overflows,
-                        return_path_breaks: card.return_path_breaks,
-                        drc_errors: card.drc_errors,
-                        conflict_cores: &cores,
-                        repair_summary: card.repair_summary.as_deref(),
-                        can_apply_repair: card.proposal_id.is_some()
-                            || card.repair_summary.is_some(),
-                        report_stuck_route_blocked: stuck_blocked,
-                        status_note: card.status_note.as_deref(),
-                    };
-                    match mission_cards::autoroute_repair_card(
-                        ui,
-                        &view,
-                        card.status_note.is_none(),
-                    ) {
-                        Some(mission_cards::AutorouteRepairAction::SuggestFixes) => {
-                            actions.push(Action::MissionAutorouteSuggest { card_id: card.id });
+                        let cores: Vec<mission_cards::ConflictCoreRow<'_>> = card
+                            .conflict_cores
+                            .iter()
+                            .map(|c| mission_cards::ConflictCoreRow {
+                                id: &c.id,
+                                nets: &c.nets,
+                                region: &c.region,
+                                detail: &c.detail,
+                            })
+                            .collect();
+                        let stuck_blocked = if self.conversation.locked_sovereign {
+                            Some("Disabled: Hub project is locked to EU Sovereign / NDA mode.")
+                        } else if self.conversation.ai_privacy_mode
+                            == sparksmith_assist::model::AiPrivacyMode::EuSovereign
+                        {
+                            Some("Disabled while EU Sovereign privacy mode is active.")
+                        } else {
+                            None
+                        };
+                        let view = mission_cards::AutorouteRepairView {
+                            title: &card.title,
+                            open_nets: card.open_nets,
+                            portal_overflows: card.portal_overflows,
+                            return_path_breaks: card.return_path_breaks,
+                            drc_errors: card.drc_errors,
+                            conflict_cores: &cores,
+                            repair_summary: card.repair_summary.as_deref(),
+                            can_apply_repair: card.proposal_id.is_some()
+                                || card.repair_summary.is_some(),
+                            report_stuck_route_blocked: stuck_blocked,
+                            status_note: card.status_note.as_deref(),
+                        };
+                        let (choice, expand_clicked) =
+                            mission_cards::autoroute_repair_card_expandable(
+                                ui,
+                                &view,
+                                card.status_note.is_none(),
+                                true,
+                            );
+                        if expand_clicked {
+                            open_expanded = Some(card_key);
                         }
-                        Some(mission_cards::AutorouteRepairAction::ApplyRepair) => {
-                            actions.push(Action::MissionAutorouteApplyRepair {
-                                card_id: card.id,
-                                proposal_id: card.proposal_id,
-                            });
+                        match choice {
+                            Some(mission_cards::AutorouteRepairAction::SuggestFixes) => {
+                                actions.push(Action::MissionAutorouteSuggest { card_id: card.id });
+                            }
+                            Some(mission_cards::AutorouteRepairAction::ApplyRepair) => {
+                                actions.push(Action::MissionAutorouteApplyRepair {
+                                    card_id: card.id,
+                                    proposal_id: card.proposal_id,
+                                });
+                            }
+                            Some(mission_cards::AutorouteRepairAction::ReportStuckRoute) => {
+                                actions.push(Action::MissionAutorouteReportStuck);
+                            }
+                            None => {}
                         }
-                        Some(mission_cards::AutorouteRepairAction::ReportStuckRoute) => {
-                            actions.push(Action::MissionAutorouteReportStuck);
-                        }
-                        None => {}
                     }
                 }
                 Item::VisualCritiqueFab(card) => {
@@ -2555,6 +2632,12 @@ impl Assistant {
                     actions,
                 );
             });
+        }
+        if close_expanded {
+            self.expanded_card.close();
+        }
+        if let Some(id) = open_expanded {
+            self.expanded_card.open(id);
         }
         if let Some(index) = toggled
             && !self.expanded.remove(&index)

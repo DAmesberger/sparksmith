@@ -22,7 +22,7 @@
     {"module": "model3d", "major": 3, "minor": 1},
     {"module": "checks", "major": 2, "minor": 0},
     {"module": "fab", "major": 2, "minor": 0},
-    {"module": "assist", "major": 1, "minor": 0},
+    {"module": "assist", "major": 1, "minor": 1},
     {"module": "view", "major": 1, "minor": 1}
   ],
   "reach": {

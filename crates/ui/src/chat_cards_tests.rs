@@ -458,8 +458,8 @@ fn the_slash_menu_lists_workflows_and_skips_those_that_cannot_run() {
 #[test]
 fn question_options_are_radios_with_their_explanations() {
     let options = [
-        QuestionOption { value: "usb", title: "USB", about: "plugs into a phone charger", recommended: true },
-        QuestionOption { value: "battery", title: "Batteries", about: "no cable, change them now and then", recommended: false },
+        QuestionOption { value: "usb", title: "USB", about: "plugs into a phone charger", recommended: true, ..Default::default() },
+        QuestionOption { value: "battery", title: "Batteries", about: "no cable, change them now and then", recommended: false, ..Default::default() },
     ];
     every_size(|h| {
         let chosen = vec!["usb".to_owned()];
@@ -488,8 +488,8 @@ fn question_options_are_radios_with_their_explanations() {
 #[test]
 fn several_choices_are_check_boxes() {
     let options = [
-        QuestionOption { value: "in", title: "Indoors", about: "", recommended: false },
-        QuestionOption { value: "out", title: "Outdoors", about: "", recommended: true },
+        QuestionOption { value: "in", title: "Indoors", about: "", recommended: false, ..Default::default() },
+        QuestionOption { value: "out", title: "Outdoors", about: "", recommended: true, ..Default::default() },
     ];
     let mut h = Harness::new(SIZES[0], COLUMNS[0]);
     let chosen = vec!["out".to_owned()];
@@ -499,6 +499,77 @@ fn several_choices_are_check_boxes() {
     h.settle(&mut draw);
     h.find(Role::CheckBox, "Indoors");
     h.find(Role::CheckBox, "Outdoors");
+}
+
+#[test]
+fn rich_part_options_render_badges_specs_pros_cons_and_expand_button() {
+    let pros_a = vec!["60 nA Iq".to_owned(), "Verified footprint".to_owned()];
+    let cons_a = vec!["Higher unit cost".to_owned()];
+    let pros_b = vec!["Low BOM cost".to_owned()];
+    let cons_b = vec!["Needs new part generation".to_owned()];
+    let options = [
+        QuestionOption {
+            value: "tps62840",
+            title: "TPS62840DLCR",
+            about: "Ultra-low Iq buck",
+            specs: Some("SOT-23-5 · 5.5V/2A · 95% eff"),
+            pros: &pros_a,
+            cons: &cons_a,
+            source: Some(OptionSourceBadge::LocalLibrary),
+            recommended: true,
+        },
+        QuestionOption {
+            value: "ap63203",
+            title: "AP63203WU-7",
+            about: "Wide-input synchronous buck",
+            specs: Some("TSOT-26 · 32V/2A · 1.1 MHz"),
+            pros: &pros_b,
+            cons: &cons_b,
+            source: Some(OptionSourceBadge::NewPart),
+            recommended: false,
+        },
+    ];
+    // Narrow inline card with Expand button.
+    let mut h = Harness::new(SIZES[0], COLUMNS[0]);
+    let chosen = vec!["tps62840".to_owned()];
+    let clicked = Cell::new(None);
+    let expanded = Cell::new(false);
+    let mut draw = |ui: &mut Ui| {
+        let (_, exp) = card_with_expand(ui, CardVariant::Plain, "Select key parts", "", true, |ui| {
+            if let Some(row) = question_options(ui, &options, &chosen, false, Some(0)) {
+                clicked.set(Some(row));
+            }
+            footer(ui, &[FooterButton::new("Skip"), FooterButton::primary("Answer")]);
+        });
+        if exp {
+            expanded.set(true);
+        }
+    };
+    h.settle(&mut draw);
+    h.find(Role::RadioButton, "TPS62840DLCR");
+    h.find(Role::RadioButton, "AP63203WU-7");
+    h.find(Role::Label, "In your library");
+    h.find(Role::Label, "New part");
+    h.find(Role::Button, "Open in larger window");
+    h.click(Role::RadioButton, "AP63203WU-7", &mut draw);
+    assert_eq!(clicked.get(), Some(1));
+    h.click(Role::Button, "Open in larger window", &mut draw);
+    assert!(expanded.get());
+
+    // Wide layout places the two rich option cards side by side.
+    let mut wide = Harness::new(SIZES[1], 840.0);
+    let wide_clicked = Cell::new(None);
+    let mut draw_wide = |ui: &mut Ui| {
+        if let Some(row) = question_options_wide(ui, &options, &chosen, false, None) {
+            wide_clicked.set(Some(row));
+        }
+    };
+    wide.settle(&mut draw_wide);
+    let left = wide.find(Role::RadioButton, "TPS62840DLCR");
+    let right = wide.find(Role::RadioButton, "AP63203WU-7");
+    assert!(right.rect.left() >= left.rect.right() - 1.0, "expected side-by-side layout: {left:?} vs {right:?}");
+    wide.click(Role::RadioButton, "AP63203WU-7", &mut draw_wide);
+    assert_eq!(wide_clicked.get(), Some(1));
 }
 
 /// Warning callout uses WCAG-AA contrast (>= 4.5:1) in both Dark and Light themes,

@@ -220,6 +220,11 @@ impl RunConfig {
         self
     }
 
+    /// Whether this run is configured in interactive `Guided` mode (`autonomy == "guided"`).
+    pub fn is_guided(&self) -> bool {
+        self.harness.autonomy.as_deref() == Some("guided")
+    }
+
     /// The limits plugin `id`'s runs are held to.
     pub fn plugin_limits(&self, id: &str) -> PluginLimits {
         self.plugins.get(id).copied().unwrap_or_default()
@@ -516,6 +521,22 @@ pub(crate) fn summary(outcome: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Null => "changed".into(),
         other => other.to_string().chars().take(80).collect(),
+    }
+}
+
+/// Explicit run-mode context injected into workflow model step briefs so the
+/// model knows whether to pause with rich part-selection cards (`Guided`) or
+/// pick verified parts directly (`Full auto`).
+pub fn run_mode_context(guided: bool, stage_one: bool) -> &'static str {
+    match (guided, stage_one) {
+        (true, true) => {
+            "Run mode: Guided — after searching local libraries and Sparksmith Hub in parallel, present one grouped `show assist.ask` card with 2–3 real alternatives (`specs`, `pros`, `cons`, `source`, `recommended`) for each key unspecified active/architectural part (MCU/SoC, voltage regulators/PMICs, ESD/protection, sensors, wireless/transceivers, specialized connectors — skipping generic passives like resistors, decoupling caps, indicator LEDs, tactile switches) and wait for the engineer's selection before generating or placing parts."
+        }
+        (false, true) => {
+            "Run mode: Full auto — pick the best verified local library or Sparksmith Hub part directly and proceed without pausing for part selection."
+        }
+        (true, false) => "Run mode: Guided",
+        (false, false) => "Run mode: Full auto",
     }
 }
 
@@ -1740,6 +1761,32 @@ mod control_tests {
             facts.kv_cache.is_some(),
             "expected kv_cache summary on RunFacts"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn run_mode_context_distinguishes_guided_and_full_auto_stage_one() -> Result<()> {
+        let shipped = AssistLibrary::locate()?;
+        let mut config = RunConfig::shipped_default(&shipped)?;
+        assert!(!config.is_guided());
+        config.harness.autonomy = Some("guided".to_owned());
+        assert!(config.is_guided());
+        config.harness.autonomy = Some("autonomous".to_owned());
+        assert!(!config.is_guided());
+
+        let guided_s1 = run_mode_context(true, true);
+        assert!(guided_s1.contains("Run mode: Guided"));
+        assert!(guided_s1.contains("show assist.ask"));
+        assert!(guided_s1.contains("specs"));
+        assert!(guided_s1.contains("pros"));
+        assert!(guided_s1.contains("cons"));
+
+        let auto_s1 = run_mode_context(false, true);
+        assert!(auto_s1.contains("Run mode: Full auto"));
+        assert!(auto_s1.contains("without pausing"));
+
+        assert_eq!(run_mode_context(true, false), "Run mode: Guided");
+        assert_eq!(run_mode_context(false, false), "Run mode: Full auto");
         Ok(())
     }
 }
