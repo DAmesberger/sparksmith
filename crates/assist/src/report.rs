@@ -284,6 +284,22 @@ pub fn markdown(report: Option<&ReviewReport>, facts: &RunFacts) -> String {
             if !d.pages_viewed.is_empty() {
                 let _ = write!(s, "; it viewed pages {:?}", d.pages_viewed);
             }
+            if let Some(prov) = &d.provenance {
+                let _ = write!(
+                    s,
+                    "; excerpt ({} physical pages) verified against original SHA-256 `{}`",
+                    prov.excerpt_pages, prov.original_sha256
+                );
+                if let Some(url) = &prov.source_url {
+                    let _ = write!(s, " (source: {url})");
+                }
+                if let Some(excluded) = &prov.excluded {
+                    let _ = write!(s, "; excluded: {excluded}");
+                }
+            }
+            for diag in &d.diagnostics {
+                let _ = write!(s, "; diagnostic: {diag}");
+            }
             let _ = writeln!(s, ".");
         }
         let _ = writeln!(s);

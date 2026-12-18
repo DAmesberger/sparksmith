@@ -34,7 +34,7 @@ use sparksmith_generator_abi::step::{
     Decision, Event, Host as HostFacts, Outcome, Refusal, Request, Status, Usage, Waits, limits,
 };
 use sparksmith_generators::{Limits, WasmiRuntime};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -278,6 +278,10 @@ struct DriverState {
     project_path: Option<String>,
     inputs: Map<String, Value>,
     attached_files: Vec<String>,
+    /// Pinned PDF SHA-256 and verified `page-map.json` provenance for every
+    /// attached datasheet, re-verified before reopen/submit advances the run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pinned_documents: Vec<documents::PinnedDocument>,
     accept_recommended: bool,
     vision: bool,
     label: String,
@@ -407,6 +411,8 @@ impl ExternalDriver {
             .iter()
             .map(|(_, path)| path.clone())
             .collect();
+        let pinned_documents =
+            documents::pin_documents(&attached.documents, attached.pages.as_ref());
         let projects = collect_projects(workflow, &mut resolved_inputs)?;
         let renderer = attached.pages.as_ref().map(PageStore::renderer);
         let pages = attached.pages;
@@ -431,6 +437,7 @@ impl ExternalDriver {
                 .map(|p| p.to_string_lossy().into_owned()),
             inputs: raw_inputs,
             attached_files,
+            pinned_documents,
             accept_recommended: config.accept_recommended,
             vision: config.vision,
             label: initial_label,
@@ -538,11 +545,23 @@ impl ExternalDriver {
             ));
         }
 
+        // Verify pinned input documents BEFORE re-reading PDFs or touching the session.
+        if !state.pinned_documents.is_empty() {
+            documents::verify_pinned_documents_on_disk(&state.pinned_documents)?;
+        }
+
         // Re-attach PDF documents and KiCad project handles without duplicating blobs.
         let mut inputs = state.inputs.clone();
         add_project_documents(workflow, &mut inputs);
         let capabilities = external_capabilities(state.vision);
         let attached = prepare_files(workflow, &mut inputs, None, &capabilities)?;
+        if !state.pinned_documents.is_empty() {
+            documents::verify_pinned_documents(
+                &state.pinned_documents,
+                &attached.documents,
+                attached.pages.as_ref(),
+            )?;
+        }
         let projects = collect_projects(workflow, &mut inputs)?;
         let renderer = attached.pages.as_ref().map(PageStore::renderer);
         let pages = attached.pages;
@@ -633,6 +652,12 @@ impl ExternalDriver {
                 _ => format!("run {} has no pending step to submit to", self.state.run_id),
             });
         };
+
+        // Verify pinned input documents BEFORE mutating any state, running
+        // WASM, or touching project revision.
+        if !self.state.pinned_documents.is_empty() {
+            documents::verify_pinned_documents_on_disk(&self.state.pinned_documents)?;
+        }
 
         // Validate BEFORE mutating any state or running WASM.
         let prepared = match pending {
@@ -1593,6 +1618,8 @@ impl ExternalDriver {
             .map_err(|why| refused("malformed_request", why))?;
         let mut context = Vec::with_capacity(context_handles.len());
         let mut image_paths = Vec::new();
+        let mut attached_pages: BTreeSet<(String, u32)> = BTreeSet::new();
+        let mut extracted_from_blob = Vec::with_capacity(context_handles.len());
         for (idx, handle) in context_handles.iter().enumerate() {
             let held = self.run.blobs.get(handle).ok_or_else(|| {
                 refused(
@@ -1601,10 +1628,38 @@ impl ExternalDriver {
                 )
             })?;
             let mut view_blob = held.clone();
-            if let Some(dir) = &self.images_dir {
-                extract_png_from_blob(dir, request_id, idx, &mut view_blob, &mut image_paths);
-            }
+            let extracted = if let Some(dir) = &self.images_dir {
+                extract_png_from_blob(
+                    dir,
+                    request_id,
+                    idx,
+                    &mut view_blob,
+                    &mut image_paths,
+                    &mut attached_pages,
+                )
+            } else {
+                false
+            };
+            extracted_from_blob.push(extracted);
             context.push(view_blob);
+        }
+        if let (Some(dir), Some(pages)) = (&self.images_dir, &self.pages) {
+            for (idx, (view_blob, already_extracted)) in
+                context.iter_mut().zip(extracted_from_blob).enumerate()
+            {
+                if already_extracted {
+                    continue;
+                }
+                attach_sparse_page_images(
+                    pages,
+                    dir,
+                    request_id,
+                    idx,
+                    view_blob,
+                    &mut image_paths,
+                    &mut attached_pages,
+                );
+            }
         }
 
         let rendered_prompt = fill(prompt_template, &values, prompt_name, &output);
@@ -1905,17 +1960,27 @@ fn collect_layout_controls(
     }
 }
 
+/// Maximum sparse/diagram-only PDF pages automatically rendered into
+/// `image_paths` for a single `document_text` context blob.
+const MAX_AUTO_SPARSE_IMAGES: usize = 8;
+
 /// Extract base64-encoded PNG data from a context blob (either a rendered
 /// `assist.document_page` reply or a held PNG blob), write it as a real `.png`
 /// file in `images_dir`, append its path to `image_paths`, and replace the raw
 /// base64 field in `blob` with a compact reference to the written file.
+/// Returns `true` when an image was extracted from `blob`.
 fn extract_png_from_blob(
     images_dir: &Path,
     request_id: u32,
     ctx_idx: usize,
     blob: &mut Value,
     image_paths: &mut Vec<String>,
-) {
+    attached_pages: &mut BTreeSet<(String, u32)>,
+) -> bool {
+    let document = blob
+        .get("document")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let page = blob.get("page").and_then(Value::as_u64);
     let target = if blob
         .get("image")
@@ -1931,16 +1996,16 @@ fn extract_png_from_blob(
     };
 
     let Some(img_obj) = target else {
-        return;
+        return false;
     };
     let Some(b64) = img_obj.get("data").and_then(Value::as_str) else {
-        return;
+        return false;
     };
     let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
-        return;
+        return false;
     };
     if std::fs::create_dir_all(images_dir).is_err() {
-        return;
+        return false;
     }
     let filename = match page {
         Some(p) => format!("req-{request_id}-ctx-{ctx_idx}-page-{p}.png"),
@@ -1948,7 +2013,7 @@ fn extract_png_from_blob(
     };
     let path = images_dir.join(filename);
     if std::fs::write(&path, &bytes).is_err() {
-        return;
+        return false;
     }
     let path_str = path.to_string_lossy().into_owned();
     if let Some(map) = img_obj.as_object_mut() {
@@ -1961,7 +2026,72 @@ fn extract_png_from_blob(
         );
         map.insert("image_path".into(), Value::String(path_str.clone()));
     }
+    if let (Some(doc), Some(p)) = (document, page.and_then(|p| u32::try_from(p).ok())) {
+        attached_pages.insert((doc, p));
+    }
     image_paths.push(path_str);
+    true
+}
+
+/// When a `document_text` context blob contains sparse/diagram-only pages
+/// (fewer than [`documents::SPARSE_PAGE_CHARS`] characters of extracted text),
+/// render each such page to a `.png` file in `images_dir` and append its path
+/// to `image_paths` so vision models receive diagram evidence even when the
+/// workflow only called `assist.document_text`.
+fn attach_sparse_page_images(
+    pages: &PageStore,
+    images_dir: &Path,
+    request_id: u32,
+    ctx_idx: usize,
+    blob: &mut Value,
+    image_paths: &mut Vec<String>,
+    attached_pages: &mut BTreeSet<(String, u32)>,
+) {
+    if !pages.available() {
+        return;
+    }
+    let Some(doc_title) = blob
+        .get("document")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let Some(text) = blob.get("text").and_then(Value::as_str) else {
+        return;
+    };
+    let sparse = documents::sparse_pages_in_text(text);
+    if sparse.is_empty() {
+        return;
+    }
+    if std::fs::create_dir_all(images_dir).is_err() {
+        return;
+    }
+    let mut rendered_refs = Vec::new();
+    for page in sparse.into_iter().take(MAX_AUTO_SPARSE_IMAGES) {
+        if !attached_pages.insert((doc_title.clone(), page)) {
+            continue;
+        }
+        let Ok(png_bytes) = pages.render_page_png(&doc_title, page) else {
+            continue;
+        };
+        let filename = format!("req-{request_id}-ctx-{ctx_idx}-page-{page}.png");
+        let path = images_dir.join(filename);
+        if std::fs::write(&path, &png_bytes).is_err() {
+            continue;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        rendered_refs.push(json!({
+            "page": page,
+            "image_path": path_str,
+        }));
+        image_paths.push(path_str);
+    }
+    if !rendered_refs.is_empty()
+        && let Some(map) = blob.as_object_mut()
+    {
+        map.insert("rendered_sparse_pages".into(), Value::Array(rendered_refs));
+    }
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
