@@ -36,7 +36,7 @@ pub struct PartDefinition {
     pub component: ComponentRef,
     /// The physical implementation, listed by `component`.
     pub binding: BindingRef,
-    /// Rated values, at most one per field lineage, each with its meaning.
+    /// Rated values, at most one per (field lineage, normalized operating conditions), each with its meaning.
     pub specs: Vec<RatedSpec>,
     pub references: Vec<Reference>,
     /// D3: offers are part of the revision.
@@ -263,19 +263,28 @@ impl PartDefinition {
         library: &Library,
         out: &mut Vec<Finding>,
     ) {
-        let mut lineages = BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for spec in &self.specs {
             let objects = vec![
                 ObjectRef::Definition { id },
                 ObjectRef::Definition { id: spec.field.id },
             ];
-            if !lineages.insert(spec.field.id) {
-                out.push(issue(
-                    FindingCode::PartSpecDuplicate,
+            let cond_key = normalized_spec_conditions(&spec.conditions);
+            if !seen.insert((spec.field.id, cond_key)) {
+                let detail = if spec.conditions.is_empty() {
                     format!(
                         "{} has more than one rated value.",
                         super::names::capitalised(&library.describe(spec.field.erased()))
-                    ),
+                    )
+                } else {
+                    format!(
+                        "{} has more than one rated value for the same operating conditions.",
+                        super::names::capitalised(&library.describe(spec.field.erased()))
+                    )
+                };
+                out.push(issue(
+                    FindingCode::PartSpecDuplicate,
+                    detail,
                     objects.clone(),
                 ));
             }
@@ -403,6 +412,26 @@ impl PartDefinition {
             }
         }
     }
+}
+
+fn normalized_spec_conditions(conditions: &[String]) -> Vec<String> {
+    let mut keys: Vec<String> = conditions
+        .iter()
+        .map(|c| {
+            c.trim()
+                .trim_start_matches('@')
+                .trim()
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .map(|ch| if matches!(ch, '\u{2212}' | '\u{2013}') { '-' } else { ch })
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|c| !c.is_empty())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 fn optional_label(text: &Option<String>) -> bool {

@@ -896,6 +896,8 @@ pub struct State {
     pub review_findings: Vec<publish::ReviewFinding>,
     #[serde(default)]
     pub review_cursor: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_scan: Option<publish::CheckScan>,
     #[serde(default)]
     pub blocked: Vec<u64>,
     /// What one publish makes: each lineage with the revision it gets.
@@ -2762,6 +2764,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             state.blueprint = Default::default();
             state.review_notes.clear();
             state.review_findings.clear();
+            state.check_scan = None;
             state.ending = Some(Ending {
                 made: matches!(outcome, Outcome::Made),
                 result,
@@ -2952,6 +2955,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 review_notes: Vec::new(),
                 review_findings: Vec::new(),
                 review_cursor: 0,
+                check_scan: None,
                 blocked: Vec::new(),
                 publishing: String::new(),
                 report: String::new(),
@@ -3039,7 +3043,6 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 (what, refusal) if what.starts_with("mark-") => {
                     marking::replied(&mut state, what, entry.sheet, handle, &view, refusal)
                 }
-                ("pub-check" | "pub-dependency", _) if cut => publish::incomplete_check(&mut state),
                 ("ratings-cite", _) if cut => {
                     ratings::omit(&mut state, "The source text was truncated.")
                 }
@@ -3050,7 +3053,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     blueprints::replied(&mut state, what, handle, &view, refusal.as_ref(), cut)
                 }
                 (what, refusal) if what.starts_with("pub-") => {
-                    publish::replied(&mut state, what, handle, &view, refusal.as_ref())
+                    publish::replied(&mut state, what, handle, &view, refusal.as_ref(), cut)
                 }
                 (what, refusal) if what.starts_with("rule-") => {
                     rules::replied(&mut state, what, entry.sheet, handle, &view, refusal)
