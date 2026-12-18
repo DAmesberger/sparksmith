@@ -1580,13 +1580,25 @@ pub struct MenuRow<'a> {
     pub enabled: bool,
 }
 
+/// A row of a composer's list with an optional compact right-aligned badge (`PDF`, `IMG`,
+/// `FOLDER`, `TEAM`, `TEXT`, `CAD`, `BROWSE`).
+#[derive(Clone, Copy, Debug)]
+pub struct BadgedMenuRow<'a> {
+    pub title: &'a str,
+    pub summary: &'a str,
+    pub badge: &'a str,
+    pub enabled: bool,
+}
+
 /// The list keys of one frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MenuNav {
     pub up: bool,
     pub down: bool,
-    /// Enter, or Tab.
+    /// Enter.
     pub enter: bool,
+    /// Tab (used to navigate into folders or accept a completion).
+    pub tab: bool,
 }
 
 impl MenuNav {
@@ -1596,6 +1608,7 @@ impl MenuNav {
             up: i.key_pressed(egui::Key::ArrowUp),
             down: i.key_pressed(egui::Key::ArrowDown),
             enter: i.key_pressed(egui::Key::Enter),
+            tab: false,
         })
     }
 
@@ -1607,7 +1620,8 @@ impl MenuNav {
             Self {
                 up: i.consume_key(none, egui::Key::ArrowUp),
                 down: i.consume_key(none, egui::Key::ArrowDown),
-                enter: i.consume_key(none, egui::Key::Enter) | i.consume_key(none, egui::Key::Tab),
+                enter: i.consume_key(none, egui::Key::Enter),
+                tab: i.consume_key(none, egui::Key::Tab),
             }
         })
     }
@@ -1626,9 +1640,28 @@ pub fn workflow_menu(ui: &mut Ui, rows: &[MenuRow<'_>], highlighted: &mut usize,
 }
 
 /// A composer's list: `rows`, `highlighted` lit. With `nav` (the composer holds the keyboard), ↑↓
-/// move the highlight over the rows that can be chosen and Enter chooses it; a click chooses
+/// move the highlight over the rows that can be chosen and Enter or Tab chooses it; a click chooses
 /// too. Answers the row chosen.
 pub fn menu(ui: &mut Ui, rows: &[MenuRow<'_>], highlighted: &mut usize, nav: Option<MenuNav>) -> Option<usize> {
+    let badged: Vec<BadgedMenuRow<'_>> = rows
+        .iter()
+        .map(|row| BadgedMenuRow {
+            title: row.title,
+            summary: row.summary,
+            badge: "",
+            enabled: row.enabled,
+        })
+        .collect();
+    menu_badged(ui, &badged, highlighted, nav)
+}
+
+/// Like [`menu`], rendering an optional compact type badge pill on the right edge of each row.
+pub fn menu_badged(
+    ui: &mut Ui,
+    rows: &[BadgedMenuRow<'_>],
+    highlighted: &mut usize,
+    nav: Option<MenuNav>,
+) -> Option<usize> {
     let t = Tokens::get();
     let mut chosen = None;
     if rows.is_empty() {
@@ -1650,7 +1683,7 @@ pub fn menu(ui: &mut Ui, rows: &[MenuRow<'_>], highlighted: &mut usize, nav: Opt
         if !enabled(*highlighted) {
             *highlighted = (0..len).find(|i| enabled(*i)).unwrap_or(0);
         }
-        if nav.enter && enabled(*highlighted) {
+        if (nav.enter || nav.tab) && enabled(*highlighted) {
             chosen = Some(*highlighted);
         }
     }
@@ -1666,15 +1699,40 @@ pub fn menu(ui: &mut Ui, rows: &[MenuRow<'_>], highlighted: &mut usize, nav: Opt
         }
         let ink = if row.enabled { if lit { t.selected_ink } else { t.form_ink } } else { t.form_dim };
         let inner = rect.shrink2(vec2(t.space_8, t.space_2));
+        let title_h = row_height() - t.space_4;
+        let badge_reserve = if row.badge.is_empty() {
+            0.0
+        } else {
+            let badge_font = type_face::semibold((t.font_small - 1.0).max(9.0));
+            let galley = ui.painter().layout_no_wrap(row.badge.to_owned(), badge_font, t.form_dim);
+            let pill_w = (galley.size().x + t.space_6 * 2.0).min(inner.width() * 0.4);
+            let pill_h = (galley.size().y + t.space_2).min(title_h);
+            let pill_min = egui::pos2(inner.right() - pill_w, inner.top() + (title_h - pill_h) * 0.5);
+            let pill_rect = egui::Rect::from_min_size(pill_min, vec2(pill_w, pill_h));
+            let tone = if row.badge == "TEAM" || row.badge == "FOLDER" {
+                ChipTone::Accent
+            } else {
+                ChipTone::Neutral
+            };
+            let style = tone.style(&t);
+            ui.painter().rect_filled(pill_rect, t.radius_sm, style.fill);
+            let text_pos = egui::pos2(
+                pill_rect.center().x - galley.size().x * 0.5,
+                pill_rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, style.ink);
+            pill_w + t.space_6
+        };
+        let title_w = (inner.width() - badge_reserve).max(16.0);
         crate::kit::text::paint_text(
             ui,
-            egui::Rect::from_min_size(inner.min, vec2(inner.width(), row_height() - t.space_4)),
+            egui::Rect::from_min_size(inner.min, vec2(title_w, title_h)),
             row.title,
             type_face::medium(t.font_label),
             ink,
             false,
         );
-        let below = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.top() + row_height() - t.space_4), inner.max);
+        let below = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.top() + title_h), inner.max);
         crate::kit::text::paint_text(ui, below, row.summary, egui::FontId::proportional(t.font_small), t.form_dim, false);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, row.enabled, row.title));
         if row.enabled && response.clicked() {

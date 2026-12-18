@@ -532,12 +532,21 @@ impl App {
         redactor
     }
 
-    /// The chat's grant and reach: the shipped reach profile, with the
-    /// open project's folder the only one a path may name.
+    /// The chat's grant and reach: the shipped reach profile, with the open
+    /// project's folder plus any files and folders explicitly attached in this
+    /// session.
     pub(super) fn chat_grant(&mut self) -> Result<(Grant, ReachProfile), String> {
         let reach = self.assistant.library()?.reach.clone();
         let mut grant = reach.grant();
         grant.folders = self.project_folder().into_iter().collect();
+        sparksmith_assist::attachments::merge_grant_paths(
+            &mut grant.folders,
+            self.workflow_cards.attached(),
+        );
+        sparksmith_assist::attachments::merge_grant_paths(
+            &mut grant.folders,
+            &self.assistant.files,
+        );
         Ok((grant, reach))
     }
 
@@ -2316,31 +2325,26 @@ impl App {
         self.workflow_cards.attach(&files);
         let names: Vec<String> = files
             .iter()
-            .map(|p| assistant::mentions::file_name(p))
+            .map(|p| assistant::mentions::chip_name(p))
             .collect();
         self.assistant.threads.maybe_auto_title_active(&text);
         self.assistant.conversation.sent_with_snapshots(
             text.clone(),
             context_summary,
-            names.clone(),
+            names,
             snapshots.clone(),
         );
         self.assistant.composer.clear();
-        let attached: String = files
-            .iter()
-            .zip(&names)
-            .map(|(path, name)| format!("\n- @{name}: {}", path.display()))
-            .collect();
-        let text = if attached.is_empty() {
-            text
-        } else {
-            format!("{text}\n\nFiles attached to this message:{attached}")
-        };
         // What happened in the chat since the last message: a workflow card
         // declined, a run's result.
         let mut said = std::mem::take(&mut self.assistant.notes);
         said.push(format!("The window shows: {context}\n\n{text}"));
         let mut message = vec![Part::text(said.join("\n\n"))];
+        sparksmith_assist::attachments::append_attachments_to_parts(
+            &mut message,
+            &files,
+            model.profile.capabilities.vision,
+        );
         sparksmith_assist::chat_snapshot::append_snapshots_to_parts(&mut message, &snapshots);
         let history = std::mem::take(&mut self.assistant.history);
         let wake = ctx.clone();

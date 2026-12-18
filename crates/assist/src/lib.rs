@@ -29,6 +29,7 @@
 //! (`cargo xtask layers`); the HTTP client stays out of the core.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod board_script;
+pub mod attachments;
 pub mod chat;
 pub mod chat_snapshot;
 pub mod collab_client;

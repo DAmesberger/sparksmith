@@ -1404,3 +1404,116 @@ fn quick_ask_answers_grounded_with_zero_design_history_or_engine_pollution_even_
     assert!(ax.app.assistant.delete_thread(&t2));
     Ok(())
 }
+
+#[test]
+fn universal_attachments_flow_pdf_png_markdown_and_folder_into_turn_and_grant() -> Fallible {
+    struct CapturingModel {
+        captured_parts: Arc<Mutex<Vec<Part>>>,
+    }
+    impl ModelBackend for CapturingModel {
+        fn label(&self) -> String {
+            "capturing-attachments".into()
+        }
+        fn send(&mut self, req: &ModelRequest<'_>) -> sparksmith_assist::Result<ModelReply> {
+            if let Some(last_user) = req.messages.last()
+                && let Ok(mut guard) = self.captured_parts.lock()
+            {
+                guard.extend(last_user.content.clone());
+            }
+            Ok(text("Received all attachments."))
+        }
+        fn count_prompt_tokens(
+            &mut self,
+            _: &ModelRequest<'_>,
+        ) -> sparksmith_assist::Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let pdf = dir.path().join("esp32-s3.pdf");
+    std::fs::write(&pdf, b"%PDF-1.7\n")?;
+    let png = dir.path().join("schematic.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0d")?;
+    let md = dir.path().join("spec.md");
+    std::fs::write(&md, "# Specs\n- Input 5V USB-C\n")?;
+    let folder = dir.path().join("datasheets");
+    std::fs::create_dir_all(&folder)?;
+    std::fs::write(folder.join("bom.csv"), "Ref,Val\nU1,ESP32-S3\n")?;
+
+    let captured_parts = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_parts);
+
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    ax.window = LARGE;
+    let mut profile = ModelProfile::openai_compatible("scripted-vision", 32_768);
+    profile.capabilities.vision = true;
+    ax.app.assistant.model = Some(ChatModel {
+        profile,
+        connect: Arc::new(move || {
+            Ok(Box::new(CapturingModel {
+                captured_parts: Arc::clone(&cap_clone),
+            }) as Box<dyn ModelBackend>)
+        }),
+    });
+    ax.settle();
+
+    // Stage PDF, PNG, Markdown, and Folder attachments (simulating `@` mentions / picker).
+    ax.app.assistant.files = vec![pdf.clone(), png.clone(), md.clone(), folder.clone()];
+    ax.app.assistant.composer =
+        "Review @esp32-s3.pdf @schematic.png @spec.md @datasheets/ please".into();
+
+    // Before sending, chat_grant() already grants the staged files and folder.
+    let (grant_before, _) = ax.app.chat_grant()?;
+    let canon_folder = std::fs::canonicalize(&folder)?;
+    let canon_pdf = std::fs::canonicalize(&pdf)?;
+    let canon_png = std::fs::canonicalize(&png)?;
+    let canon_md = std::fs::canonicalize(&md)?;
+    assert!(grant_before.folders.contains(&canon_folder));
+    assert!(grant_before.folders.contains(&canon_pdf));
+    assert!(grant_before.folders.contains(&canon_png));
+    assert!(grant_before.folders.contains(&canon_md));
+
+    ax.app.assistant_send(&ax.ctx);
+    ax.until("attachments turn finishes", idle)?;
+
+    // After sending, workflow_cards.attached() retains them so chat_grant() keeps granting access.
+    let (grant_after, _) = ax.app.chat_grant()?;
+    assert!(grant_after.folders.contains(&canon_folder));
+    assert!(grant_after.folders.contains(&canon_pdf));
+
+    let parts = captured_parts.lock().map_err(|_| "lock poisoned")?;
+    let all_text: String = parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all_text.contains("@esp32-s3.pdf (PDF"),
+        "missing PDF attachment entry: {all_text}"
+    );
+    assert!(
+        all_text.contains("@schematic.png (Image image/png"),
+        "missing PNG attachment entry: {all_text}"
+    );
+    assert!(
+        all_text.contains("# Specs") && all_text.contains("Input 5V USB-C"),
+        "missing inline Markdown content: {all_text}"
+    );
+    assert!(
+        all_text.contains("@datasheets/ (Folder") && all_text.contains("bom.csv"),
+        "missing attached folder manifest: {all_text}"
+    );
+    assert!(
+        parts.iter().any(|p| matches!(
+            p,
+            Part::Image { image } if image.media_type == "image/png" && !image.data.is_empty()
+        )),
+        "expected multimodal Part::Image for attached PNG: {:?}",
+        *parts
+    );
+    Ok(())
+}

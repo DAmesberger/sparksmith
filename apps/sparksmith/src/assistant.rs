@@ -351,20 +351,35 @@ pub struct Now {
     pub folder: Option<std::path::PathBuf>,
 }
 
+/// A pending native file or folder picker launched from the `@` mention menu.
+struct PendingMentionPick {
+    rx: std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
+    start: usize,
+    end: usize,
+}
+
 /// The chat: its column and its one conversation.
 pub struct Assistant {
     pub open: bool,
     pub folded: bool,
     pub dock: Dock,
     pub composer: String,
-    /// The files the message being written carries, as chips.
+    /// The files and folders the message being written carries, as chips.
     pub files: Vec<std::path::PathBuf>,
     /// Ephemeral spatial spot snapshots queued for the next chat turn (session-only;
     /// cleared on send and never written into `.sparksmith`).
     pub snapshots: Vec<sparksmith_assist::chat_snapshot::ChatSnapshotAttachment>,
-    /// The `@` list's highlighted row, and its candidates while it shows.
+    /// The `@` list's highlighted row, its candidates while it shows, and its
+    /// last-frame screen rect so clicks inside the menu do not lose focus and
+    /// dismiss before registering.
     mention: usize,
     mention_search: mentions::search::Search,
+    mention_menu_rect: Option<egui::Rect>,
+    mention_picker: Option<PendingMentionPick>,
+    refocus_composer: bool,
+    /// Optional Team Shared Folder candidates (`@team/<path>`) injected into
+    /// `@` autocompletion (Track F integration seam).
+    pub team_mention_candidates: Vec<mentions::Candidate>,
     pub conversation: Conversation,
     /// What the model has been sent and answered, for the next turn.
     pub history: Vec<Message>,
@@ -482,6 +497,10 @@ impl Default for Assistant {
             snapshots: Vec::new(),
             mention: 0,
             mention_search: mentions::search::Search::default(),
+            mention_menu_rect: None,
+            mention_picker: None,
+            refocus_composer: false,
+            team_mention_candidates: Vec::new(),
             conversation: {
                 #[cfg_attr(test, allow(unused_mut))]
                 let mut conv = Conversation::default();
@@ -905,7 +924,7 @@ impl Assistant {
                 &mut actions,
             );
             self.slash_menu(ui, cards, engine, &mut actions);
-            self.mention_menu(ui);
+            self.mention_menu(ui, now);
             self.composer(ui, now, edit_rows, &mut actions);
         });
 
@@ -2694,15 +2713,97 @@ impl Assistant {
         state.store(ctx, id);
     }
 
-    /// The `@` list while an `@` is typed before the cursor: the files that
-    /// match what follows it, best first; ↑↓ and Enter (or a click) put the
-    /// one chosen in the message as a chip. `known`: the files attached in
-    /// this session.
+    /// Poll an in-flight native file/folder picker started from the `@` menu.
+    fn poll_mention_picker(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.mention_picker.as_ref() else {
+            return;
+        };
+        let picked = match pending.rx.try_recv() {
+            Ok(picked) => picked,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        let Some(pending) = self.mention_picker.take() else {
+            return;
+        };
+        if let Some(path) = picked {
+            let label = mentions::chip_name(&path);
+            let insert = format!("@{label} ");
+            let valid_at_range = pending.start <= pending.end
+                && pending.end <= self.composer.len()
+                && self.composer.is_char_boundary(pending.start)
+                && self.composer.is_char_boundary(pending.end)
+                && self
+                    .composer
+                    .get(pending.start..pending.end)
+                    .is_some_and(|slice| slice.starts_with('@'));
+            if valid_at_range
+                && self.composer.len() - (pending.end - pending.start) + insert.len()
+                    <= MAX_MESSAGE_BYTES
+            {
+                let at = self
+                    .composer
+                    .get(..pending.start)
+                    .map_or(0, |b| b.chars().count());
+                self.composer.replace_range(pending.start..pending.end, &insert);
+                Self::set_cursor(ctx, at + insert.chars().count());
+                self.add_file(path);
+            } else {
+                let needs_space = !self.composer.is_empty()
+                    && !self
+                        .composer
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace);
+                let extra = usize::from(needs_space) + insert.len();
+                if self.composer.len() + extra <= MAX_MESSAGE_BYTES {
+                    if needs_space {
+                        self.composer.push(' ');
+                    }
+                    self.composer.push_str(&insert);
+                    Self::set_cursor(ctx, self.composer.chars().count());
+                    self.add_file(path);
+                }
+            }
+        }
+        self.refocus_composer = true;
+        ctx.memory_mut(|m| m.request_focus(Self::composer_id()));
+    }
+
+    fn pointer_interacting_in_mention_menu(&self, ctx: &egui::Context) -> bool {
+        let Some(rect) = self.mention_menu_rect else {
+            return false;
+        };
+        ctx.input(|i| {
+            let interacting =
+                i.pointer.any_pressed() || i.pointer.primary_down() || i.pointer.any_released();
+            if !interacting {
+                return false;
+            }
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.hover_pos())
+                .is_some_and(|pos| rect.contains(pos))
+                || i.pointer
+                    .press_origin()
+                    .is_some_and(|pos| rect.contains(pos))
+        })
+    }
+
+    /// The `@` list while an `@` is typed before the cursor: the files and
+    /// folders that match what follows it, best first; ↑↓ and Enter (or a
+    /// click) put the one chosen in the message as a chip, while Tab on a
+    /// folder navigates inside it. `known`: the files/folders attached in this
+    /// session.
     fn refresh_mentions(&mut self, ctx: &egui::Context, now: &Now, known: &[std::path::PathBuf]) {
+        self.poll_mention_picker(ctx);
         let focused = ctx.memory(|m| m.has_focus(Self::composer_id()));
+        let pointer_in_menu = self.pointer_interacting_in_mention_menu(ctx);
         let typed = mentions::active(&self.composer, self.cursor(ctx));
-        let Some((_, query)) = typed.filter(|_| focused) else {
+        let keep_open = focused || (self.mention_search.visible() && pointer_in_menu);
+        let Some((_, query)) = typed.filter(|_| keep_open) else {
             self.mention_search.clear();
+            self.mention_menu_rect = None;
             self.mention = 0;
             return;
         };
@@ -2712,6 +2813,7 @@ impl Assistant {
                 revision: now.revision,
                 folder: now.folder.clone(),
                 known: known.to_vec(),
+                team_candidates: self.team_mention_candidates.clone(),
             },
             ctx,
         ) {
@@ -2719,76 +2821,176 @@ impl Assistant {
         }
     }
 
-    fn mention_menu(&mut self, ui: &mut Ui) {
+    fn mention_menu(&mut self, ui: &mut Ui, now: &Now) {
         if !self.mention_search.visible() {
+            self.mention_menu_rect = None;
             return;
         }
         let ctx = ui.ctx().clone();
         let Some((start, query)) = mentions::active(&self.composer, self.cursor(&ctx)) else {
+            self.mention_menu_rect = None;
             return;
         };
         let height = Self::menu_list_height();
         let ready = self.mention_search.result();
-        let ranked = ready
-            .and_then(|found| found.as_ref().ok())
-            .map(|found| &found.ranked);
-        let nav = ranked
-            .filter(|rows| !rows.is_empty())
-            .map(|_| chat_cards::MenuNav::take(ui));
+        let (ranked, path_prefix) = match ready {
+            Some(Ok(found)) => (found.ranked.clone(), found.path_prefix.clone()),
+            _ => (Vec::new(), None),
+        };
+        let nav = Some(chat_cards::MenuNav::take(ui));
+        let nav_tab = nav.is_some_and(|n| n.tab);
+        let pointer_released_in_menu = self.mention_menu_rect.is_some_and(|rect| {
+            ctx.input(|i| {
+                i.pointer.any_released()
+                    && i.pointer
+                        .interact_pos()
+                        .or_else(|| i.pointer.press_origin())
+                        .is_some_and(|pos| rect.contains(pos))
+            })
+        });
+
+        let titles: Vec<String> = ranked.iter().map(mentions::Candidate::menu_title).collect();
+        let mut rows: Vec<chat_cards::BadgedMenuRow<'_>> = ranked
+            .iter()
+            .zip(&titles)
+            .map(|(candidate, title)| chat_cards::BadgedMenuRow {
+                title: title.as_str(),
+                summary: candidate.detail.as_str(),
+                badge: candidate.badge.as_str(),
+                enabled: true,
+            })
+            .collect();
+        let browse_file_idx = rows.len();
+        rows.push(chat_cards::BadgedMenuRow {
+            title: "Browse file…",
+            summary: "Choose any file from this computer",
+            badge: "BROWSE",
+            enabled: true,
+        });
+        let browse_folder_idx = rows.len();
+        rows.push(chat_cards::BadgedMenuRow {
+            title: "Browse folder…",
+            summary: "Attach a local folder so the assistant can read its files",
+            badge: "BROWSE",
+            enabled: true,
+        });
+
         // Keep the composer's place while the search changes from loading
         // to results, including empty or truncated results.
-        let chosen = egui::ScrollArea::vertical()
-            .id_salt("assistant-mention-menu")
-            .max_height(height)
-            .min_scrolled_height(height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| match ready {
-                None => {
-                    kit::note(ui, "Searching files…");
-                    None
-                }
-                Some(Err(error)) => {
-                    kit::note(ui, error);
-                    None
-                }
-                Some(Ok(found)) => {
-                    if found.limited {
-                        kit::note(
-                            ui,
-                            "Folder search limited; type a path to attach another file",
-                        );
+        let container = ui.vertical(|ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("assistant-mention-menu")
+                .max_height(height)
+                .min_scrolled_height(height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    match ready {
+                        None => {
+                            kit::note(ui, "Searching files…");
+                        }
+                        Some(Err(error)) => {
+                            kit::note(ui, error);
+                        }
+                        Some(Ok(found)) => {
+                            if found.limited {
+                                kit::note(
+                                    ui,
+                                    "Folder search limited; type @/ or @~/ to browse paths",
+                                );
+                            }
+                            if found.ranked.is_empty() {
+                                if now.folder.is_none() && !mentions::is_path_query(&query) {
+                                    kit::note(
+                                        ui,
+                                        "Unsaved project — type @/ or @~/ to browse paths, or pick below",
+                                    );
+                                } else {
+                                    kit::note(ui, "No matches — browse from this computer below");
+                                }
+                            }
+                        }
                     }
-                    if found.ranked.is_empty() {
-                        kit::note(ui, "No file matches");
-                    }
-                    let rows: Vec<chat_cards::MenuRow<'_>> = found
-                        .ranked
-                        .iter()
-                        .map(|candidate| chat_cards::MenuRow {
-                            title: &candidate.name,
-                            summary: &candidate.detail,
-                            enabled: true,
-                        })
-                        .collect();
-                    chat_cards::menu(ui, &rows, &mut self.mention, nav)
-                }
-            })
-            .inner;
+                    chat_cards::menu_badged(ui, &rows, &mut self.mention, nav)
+                })
+                .inner
+        });
+        self.mention_menu_rect = Some(container.response.rect);
+        let chosen = container.inner;
         kit::rule(ui);
-        if let Some(candidate) = chosen
-            .and_then(|i| ranked.and_then(|rows| rows.get(i)))
-            .cloned()
-        {
-            let end = start + 1 + query.len();
-            let name = format!("@{} ", candidate.name);
-            let at = self.composer.get(..start).map_or(0, |b| b.chars().count());
-            if end <= self.composer.len() && self.composer.len() + name.len() <= MAX_MESSAGE_BYTES {
-                self.composer.replace_range(start..end, &name);
-                Self::set_cursor(&ctx, at + name.chars().count());
-                self.add_file(candidate.path);
+
+        let end = start + 1 + query.len();
+        if let Some(chosen_idx) = chosen {
+            if let Some(candidate) = ranked.get(chosen_idx).cloned() {
+                if candidate.kind.is_folder() && nav_tab {
+                    let next_prefix = if let Some(prefix) = path_prefix {
+                        format!("@{prefix}{}/", candidate.name)
+                    } else if let Some(rel) = now
+                        .folder
+                        .as_deref()
+                        .and_then(|root| candidate.path.strip_prefix(root).ok())
+                    {
+                        format!("@./{}/", rel.to_string_lossy().replace('\\', "/"))
+                    } else {
+                        format!("@{}/", candidate.path.display())
+                    };
+                    let at = self.composer.get(..start).map_or(0, |b| b.chars().count());
+                    if end <= self.composer.len()
+                        && self.composer.len() - (end - start) + next_prefix.len()
+                            <= MAX_MESSAGE_BYTES
+                    {
+                        self.composer.replace_range(start..end, &next_prefix);
+                        Self::set_cursor(&ctx, at + next_prefix.chars().count());
+                    }
+                    self.mention = 0;
+                    self.refocus_composer = true;
+                    ctx.memory_mut(|m| m.request_focus(Self::composer_id()));
+                    return;
+                }
+                let name = format!("@{} ", candidate.chip_label());
+                let at = self.composer.get(..start).map_or(0, |b| b.chars().count());
+                if end <= self.composer.len()
+                    && self.composer.len() + name.len() <= MAX_MESSAGE_BYTES
+                {
+                    self.composer.replace_range(start..end, &name);
+                    Self::set_cursor(&ctx, at + name.chars().count());
+                    self.add_file(candidate.path);
+                }
+                self.mention_search.clear();
+                self.mention_menu_rect = None;
+                self.mention = 0;
+                self.refocus_composer = true;
+                ctx.memory_mut(|m| m.request_focus(Self::composer_id()));
+            } else if chosen_idx == browse_file_idx || chosen_idx == browse_folder_idx {
+                let is_folder = chosen_idx == browse_folder_idx;
+                let mut dialog = crate::file_picker::dialog(&ctx).set_title(if is_folder {
+                    "Attach folder to chat"
+                } else {
+                    "Attach file to chat"
+                });
+                let start_dir = mentions::parse_path_query(&query, now.folder.as_deref())
+                    .map(|pq| pq.parent_dir)
+                    .filter(|p| p.is_dir())
+                    .or_else(|| now.folder.clone().filter(|p| p.is_dir()));
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                let picked = if is_folder {
+                    crate::file_picker::pick_folder(&ctx, dialog, "sparksmith-mention-folder")
+                } else {
+                    crate::file_picker::pick_file(&ctx, dialog, "sparksmith-mention-file")
+                };
+                if let Ok(rx) = picked {
+                    self.mention_picker = Some(PendingMentionPick { rx, start, end });
+                }
+                self.mention_search.clear();
+                self.mention_menu_rect = None;
+                self.mention = 0;
             }
-            self.mention_search.clear();
-            self.mention = 0;
+        } else if pointer_released_in_menu {
+            // Refocus composer after interacting with the menu scrollbar so the
+            // menu remains open without requiring an extra click.
+            self.refocus_composer = true;
+            ctx.memory_mut(|m| m.request_focus(Self::composer_id()));
         }
     }
 
@@ -2798,15 +3000,15 @@ impl Assistant {
         }
     }
 
-    /// Paths typed in the composer that name a file become chips (`@` and
-    /// the file's name); with `all`, the one still being typed too. A chip
-    /// whose `@` name left the text goes.
+    /// Paths typed in the composer that name a file or folder become chips
+    /// (`@` and the file/folder name); with `all`, the one still being typed
+    /// too. A chip whose `@` name left the text goes.
     pub fn chip_paths(&mut self, ctx: &egui::Context, all: bool) {
         let found = mentions::typed_paths(&self.composer, all);
         if !found.is_empty() {
             let mut cursor = self.cursor(ctx);
             for (range, path) in found.into_iter().rev() {
-                let name = format!("@{}", mentions::file_name(&path));
+                let name = format!("@{}", mentions::chip_name(&path));
                 let Some(old) = self.composer.get(range.clone()) else {
                     continue;
                 };
@@ -2824,8 +3026,10 @@ impl Assistant {
             Self::set_cursor(ctx, cursor);
         }
         let text = &self.composer;
-        self.files
-            .retain(|p| text.contains(&format!("@{}", mentions::file_name(p))));
+        self.files.retain(|p| {
+            text.contains(&format!("@{}", mentions::chip_name(p)))
+                || text.contains(&format!("@{}", mentions::file_name(p)))
+        });
     }
 
     /// Visible rows for the composer input, growing smoothly with content up
@@ -2900,16 +3104,22 @@ impl Assistant {
             let mut removed = None;
             ui.horizontal_wrapped(|ui| {
                 for (index, path) in self.files.iter().enumerate() {
-                    if chat_cards::file_chip(ui, &mentions::file_name(path), true) {
+                    if chat_cards::file_chip(ui, &mentions::chip_name(path), true) {
                         removed = Some(index);
                     }
                 }
             });
             if let Some(index) = removed {
                 let path = self.files.remove(index);
-                let name = format!("@{}", mentions::file_name(&path));
-                if let Some(at) = self.composer.find(&name) {
-                    let mut end = at + name.len();
+                let chip = format!("@{}", mentions::chip_name(&path));
+                let plain = format!("@{}", mentions::file_name(&path));
+                let matched = self
+                    .composer
+                    .find(&chip)
+                    .map(|at| (at, chip.len()))
+                    .or_else(|| self.composer.find(&plain).map(|at| (at, plain.len())));
+                if let Some((at, len)) = matched {
+                    let mut end = at + len;
                     if self
                         .composer
                         .get(end..)
@@ -2947,18 +3157,22 @@ impl Assistant {
                     let edit = egui::TextEdit::multiline(&mut self.composer)
                         .id(id)
                         .frame(egui::Frame::NONE)
+                        .lock_focus(self.mention_search.visible())
                         .hint_text(if answering {
                             "Answer the card, or in your own words here"
                         } else if busy && !stopping {
                             "Steer the run…"
                         } else {
-                            "Ask about this board, or describe a change. @ adds a file"
+                            "Ask about this board, or describe a change. @ adds a file or folder"
                         })
                         .desired_rows(edit_rows)
                         .desired_width(ui.available_width())
                         .char_limit(MAX_MESSAGE_BYTES);
                     if ui.add(edit).changed() {
                         self.chip_paths(ui.ctx(), false);
+                    }
+                    if std::mem::take(&mut self.refocus_composer) {
+                        ui.ctx().memory_mut(|m| m.request_focus(id));
                     }
                 });
             ui.add_space(t.space_4);
@@ -5297,5 +5511,307 @@ mod tests {
                 .any(|t| t.to_ascii_lowercase().contains("drag parts on canvas")),
             "Stage 1 checkpoint on blank canvas must NEVER say 'drag parts on canvas': {texts:?}"
         );
+    }
+
+    #[test]
+    fn unsaved_project_at_menu_shows_browse_file_and_browse_folder_actions() {
+        let mut assistant = Assistant {
+            composer: "@".into(),
+            ..Assistant::default()
+        };
+        let ctx = egui::Context::default();
+        let now = Now {
+            content_revision: 1,
+            revision: 1,
+            undo_label: None,
+            context: "Untitled".into(),
+            folder: None,
+        };
+        // Focus composer and run frames until background mention search settles.
+        ctx.memory_mut(|m| m.request_focus(Assistant::composer_id()));
+        let mut texts = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let out = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+                egui::Frame::NONE.show(ui, |ui| {
+                    ui.set_width(360.0);
+                    assistant.refresh_mentions(ui.ctx(), &now, &[]);
+                    assistant.mention_menu(ui, &now);
+                    let mut actions = Vec::new();
+                    assistant.composer(ui, &now, 3, &mut actions);
+                });
+            });
+            texts = extract_texts(&out.shapes);
+            if assistant.mention_search.result().is_some() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            texts.iter().any(|t| t == "Browse file…"),
+            "unsaved project @ menu must show Browse file…: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Browse folder…"),
+            "unsaved project @ menu must show Browse folder…: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "No file matches"),
+            "unsaved project @ menu must not strand the user with 'No file matches': {texts:?}"
+        );
+    }
+
+    #[test]
+    fn clicking_mention_menu_row_survives_focus_loss_on_pointer_down_and_refocuses_composer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let pdf = dir.path().join("tlv757p.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7")?;
+
+        let mut assistant = Assistant {
+            composer: "check @tlv".into(),
+            ..Assistant::default()
+        };
+        let ctx = egui::Context::default();
+        let now = Now {
+            content_revision: 1,
+            revision: 1,
+            undo_label: None,
+            context: "Board".into(),
+            folder: Some(dir.path().to_path_buf()),
+        };
+        ctx.memory_mut(|m| m.request_focus(Assistant::composer_id()));
+        Assistant::set_cursor(&ctx, assistant.composer.chars().count());
+
+        let mut row_rect = egui::Rect::NOTHING;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let out = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+                egui::Frame::NONE.show(ui, |ui| {
+                    ui.set_width(360.0);
+                    assistant.refresh_mentions(ui.ctx(), &now, &[]);
+                    assistant.mention_menu(ui, &now);
+                    let mut actions = Vec::new();
+                    assistant.composer(ui, &now, 3, &mut actions);
+                });
+            });
+            for clipped in &out.shapes {
+                if let egui::Shape::Text(t) = &clipped.shape
+                    && t.galley.text() == "tlv757p.pdf"
+                {
+                    row_rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                }
+            }
+            if row_rect.width() > 0.0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            row_rect.width() > 0.0,
+            "tlv757p.pdf row must appear in mention_menu"
+        );
+        let click_pos = row_rect.center();
+
+        // Frame A: pointer-down on the mention row (surrenders focus from composer).
+        let mut press_input = egui::RawInput::default();
+        press_input.events.push(egui::Event::PointerMoved(click_pos));
+        press_input.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = crate::test_frame::run(&ctx, press_input, |ui| {
+            egui::Frame::NONE.show(ui, |ui| {
+                ui.set_width(360.0);
+                assistant.refresh_mentions(ui.ctx(), &now, &[]);
+                assistant.mention_menu(ui, &now);
+                let mut actions = Vec::new();
+                assistant.composer(ui, &now, 3, &mut actions);
+            });
+        });
+        assert!(
+            assistant.mention_search.visible(),
+            "mention menu must stay visible across pointer-down frame"
+        );
+
+        // Frame B: pointer-up on the mention row (even after composer lost focus on Frame A).
+        let mut release_input = egui::RawInput::default();
+        release_input.events.push(egui::Event::PointerMoved(click_pos));
+        release_input.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = crate::test_frame::run(&ctx, release_input, |ui| {
+            egui::Frame::NONE.show(ui, |ui| {
+                ui.set_width(360.0);
+                assistant.refresh_mentions(ui.ctx(), &now, &[]);
+                assistant.mention_menu(ui, &now);
+                let mut actions = Vec::new();
+                assistant.composer(ui, &now, 3, &mut actions);
+            });
+        });
+
+        assert_eq!(assistant.composer, "check @tlv757p.pdf ");
+        assert_eq!(assistant.files, vec![pdf]);
+        assert!(!assistant.mention_search.visible());
+        assert!(
+            ctx.memory(|m| m.has_focus(Assistant::composer_id())),
+            "composer must be refocused after selecting a mention row"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tab_on_folder_navigates_into_it_and_enter_attaches_folder_chip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let sub = dir.path().join("datasheets");
+        std::fs::create_dir_all(&sub)?;
+        std::fs::write(sub.join("esp32.pdf"), b"%PDF-1.7")?;
+
+        let mut assistant = Assistant {
+            composer: "@data".into(),
+            ..Assistant::default()
+        };
+        let ctx = egui::Context::default();
+        let now = Now {
+            content_revision: 1,
+            revision: 1,
+            undo_label: None,
+            context: "Board".into(),
+            folder: Some(dir.path().to_path_buf()),
+        };
+        ctx.memory_mut(|m| m.request_focus(Assistant::composer_id()));
+        Assistant::set_cursor(&ctx, assistant.composer.chars().count());
+
+        // Wait for `datasheets` folder candidate to load.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+                egui::Frame::NONE.show(ui, |ui| {
+                    ui.set_width(360.0);
+                    assistant.refresh_mentions(ui.ctx(), &now, &[]);
+                    assistant.mention_menu(ui, &now);
+                    let mut actions = Vec::new();
+                    assistant.composer(ui, &now, 3, &mut actions);
+                });
+            });
+            if assistant
+                .mention_search
+                .result()
+                .and_then(|r| r.as_ref().ok())
+                .is_some_and(|m| !m.ranked.is_empty())
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        // Press Tab -> navigates into `@./datasheets/` instead of attaching & closing.
+        let mut tab_input = egui::RawInput::default();
+        tab_input.events.push(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = crate::test_frame::run(&ctx, tab_input, |ui| {
+            egui::Frame::NONE.show(ui, |ui| {
+                ui.set_width(360.0);
+                assistant.refresh_mentions(ui.ctx(), &now, &[]);
+                assistant.mention_menu(ui, &now);
+                let mut actions = Vec::new();
+                assistant.composer(ui, &now, 3, &mut actions);
+            });
+        });
+        assert_eq!(assistant.composer, "@./datasheets/");
+        assert!(assistant.files.is_empty());
+
+        // Now reset to `@data` and press Enter -> attaches the folder as `@datasheets/ ` chip!
+        assistant.composer = "@data".into();
+        Assistant::set_cursor(&ctx, assistant.composer.chars().count());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+                egui::Frame::NONE.show(ui, |ui| {
+                    ui.set_width(360.0);
+                    assistant.refresh_mentions(ui.ctx(), &now, &[]);
+                    assistant.mention_menu(ui, &now);
+                    let mut actions = Vec::new();
+                    assistant.composer(ui, &now, 3, &mut actions);
+                });
+            });
+            if assistant
+                .mention_search
+                .result()
+                .and_then(|r| r.as_ref().ok())
+                .is_some_and(|m| m.ranked.iter().any(|c| c.name == "datasheets"))
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let mut enter_input = egui::RawInput::default();
+        enter_input.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = crate::test_frame::run(&ctx, enter_input, |ui| {
+            egui::Frame::NONE.show(ui, |ui| {
+                ui.set_width(360.0);
+                assistant.refresh_mentions(ui.ctx(), &now, &[]);
+                assistant.mention_menu(ui, &now);
+                let mut actions = Vec::new();
+                assistant.composer(ui, &now, 3, &mut actions);
+            });
+        });
+        assert_eq!(assistant.composer, "@datasheets/ ");
+        assert_eq!(assistant.files, vec![sub]);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_mention_picker_inserts_picked_folder_chip_and_refocuses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("external_specs");
+        std::fs::create_dir_all(&folder)?;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut assistant = Assistant {
+            composer: "review @".into(),
+            mention_picker: Some(PendingMentionPick {
+                rx,
+                start: 7,
+                end: 8,
+            }),
+            ..Assistant::default()
+        };
+        tx.send(Some(folder.clone()))?;
+
+        let ctx = egui::Context::default();
+        let now = Now {
+            content_revision: 1,
+            revision: 1,
+            undo_label: None,
+            context: "Untitled".into(),
+            folder: None,
+        };
+        let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
+            assistant.refresh_mentions(ui.ctx(), &now, &[]);
+        });
+        assert_eq!(assistant.composer, "review @external_specs/ ");
+        assert_eq!(assistant.files, vec![folder]);
+        assert!(assistant.mention_picker.is_none());
+        assert!(ctx.memory(|m| m.has_focus(Assistant::composer_id())));
+        Ok(())
     }
 }
