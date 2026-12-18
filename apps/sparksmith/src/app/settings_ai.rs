@@ -1418,7 +1418,6 @@ fn ai_mode_card_row(
 ) -> Option<sparksmith_assist::model::AiPrivacyMode> {
     use sparksmith_assist::model::AiPrivacyMode;
     let mut chosen = None;
-    let tip_locked = "Requires Personal or Team — manage on hub.sparksmith.io";
     match prefs {
         Some(prefs) => {
             let any_locked = prefs.plan_locked_sovereign
@@ -1434,7 +1433,7 @@ fn ai_mode_card_row(
             sc::setting_row(
                 ui,
                 "AI mode",
-                "Where Sparksmith AI processes requests (EU Sovereign keeps them in the EU)",
+                ai_mode_description(active_mode),
                 None,
                 310.0,
                 |ui| {
@@ -1442,26 +1441,24 @@ fn ai_mode_card_row(
                         .into_iter()
                         .map(|mode| {
                             let allowed = prefs.is_mode_allowed(mode);
-                            (
-                                mode,
-                                ai_mode_label(mode),
-                                (!allowed).then_some(tip_locked),
-                                allowed,
-                            )
+                            let tip = if allowed {
+                                ai_mode_description(mode)
+                            } else {
+                                AI_MODE_PLAN_LOCKED
+                            };
+                            (mode, ai_mode_label(mode), Some(tip), allowed)
                         })
                         .collect();
                     chosen = sc::segmented(ui, "settings-ai-mode-seg", active_mode, &opts);
                 },
             );
+            kit::note(ui, AI_MODE_CREDIT_NOTE);
+            ui.add_space(4.0);
             if any_locked {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("Requires Personal or Team — manage on")
-                            .small()
-                            .weak(),
-                    );
+                    ui.label(egui::RichText::new(AI_MODE_PLAN_LOCKED).small().weak());
                     ui.hyperlink_to(
-                        egui::RichText::new("hub.sparksmith.io").small(),
+                        egui::RichText::new("Manage on hub.sparksmith.io").small(),
                         "https://hub.sparksmith.io/account",
                     );
                 });
@@ -1477,7 +1474,14 @@ fn ai_mode_card_row(
             sc::setting_row(ui, "AI mode", note, None, 310.0, |ui| {
                 let opts: Vec<(AiPrivacyMode, &str, Option<&str>, bool)> = AiPrivacyMode::ALL
                     .into_iter()
-                    .map(|mode| (mode, ai_mode_label(mode), None, false))
+                    .map(|mode| {
+                        (
+                            mode,
+                            ai_mode_label(mode),
+                            Some(ai_mode_description(mode)),
+                            false,
+                        )
+                    })
                     .collect();
                 let _ = sc::segmented(
                     ui,
@@ -1510,9 +1514,17 @@ pub(crate) const AI_MODE_SCOPE: &str = "AI mode chooses where the requests the a
      infrastructure. With your own API key or a local model, requests go straight to that \
      provider and AI mode does not apply.";
 
+/// Relative credit burn across the three hosted AI modes.
+pub(crate) const AI_MODE_CREDIT_NOTE: &str = "EU Sovereign uses the fewest credits. EU Hybrid \
+     escalates selectively (~2–4×); Frontier drains credits much faster (~10–15×).";
+
+/// Generic lock notice when an account plan restricts hosted AI to EU Sovereign.
+pub(crate) const AI_MODE_PLAN_LOCKED: &str = "Your plan restricts hosted AI to EU Sovereign.";
+
 /// Why the modes cannot be chosen yet, signed out or not yet read.
-pub(crate) const AI_MODE_SIGNED_OUT: &str = "Sign in to your Sparksmith account to choose. The \
-     Free plan uses EU Sovereign; EU Hybrid and Frontier require Personal or Team.";
+pub(crate) const AI_MODE_SIGNED_OUT: &str = "Sign in to your Sparksmith account to choose. EU \
+     Sovereign uses the fewest credits; EU Hybrid (~2–4×) and Frontier (~10–15×) drain credits \
+     faster.";
 pub(crate) const AI_MODE_READING: &str = "Reading your account's AI mode…";
 pub(crate) const AI_MODE_UNREAD: &str = "Your account's AI mode could not be read from \
      Sparksmith Hub. Check the connection, then open Settings again.";
@@ -1524,6 +1536,20 @@ fn ai_mode_label(mode: sparksmith_assist::model::AiPrivacyMode) -> &'static str 
         AiPrivacyMode::EuSovereign => "EU Sovereign",
         AiPrivacyMode::EuHybrid => "EU Hybrid",
         AiPrivacyMode::Frontier => "Frontier",
+    }
+}
+
+/// Concise routing and relative credit-usage summary for each AI mode.
+pub(crate) fn ai_mode_description(mode: sparksmith_assist::model::AiPrivacyMode) -> &'static str {
+    use sparksmith_assist::model::AiPrivacyMode;
+    match mode {
+        AiPrivacyMode::EuSovereign => "EU-only infrastructure · lowest credit usage.",
+        AiPrivacyMode::EuHybrid => {
+            "Balanced · EU default with surgical Frontier escalation (~2–4× credit usage)."
+        }
+        AiPrivacyMode::Frontier => {
+            "Highest capability · drains credits much faster (~10–15× vs. EU Sovereign)."
+        }
     }
 }
 

@@ -4,6 +4,7 @@
 use super::Term;
 use super::query::{BODY_TOLERANCE_MM, PITCH_TOLERANCE_MM};
 use crate::library::PackageDefinition;
+use crate::units::NM_PER_MM;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -31,20 +32,26 @@ impl PackageShape {
             package.leads.len()
         };
         let pins = u32::try_from(count).ok().filter(|n| *n > 0)?;
-        let points: Vec<[f64; 2]> = package
-            .leads
-            .iter()
-            .map(|l| l.contact.to_mm_f64())
-            .collect();
-        let mut pitch: Option<f64> = None;
-        for (k, a) in points.iter().enumerate() {
-            for b in &points[k + 1..] {
-                let d = (a[0] - b[0]).hypot(a[1] - b[1]);
-                if d > 1e-6 && pitch.is_none_or(|p| d < p) {
-                    pitch = Some(d);
+        let leads = &package.leads;
+        let mut min_nm: Option<u128> = None;
+        for (k, a) in leads.iter().enumerate() {
+            for b in &leads[k + 1..] {
+                let dx = i128::from(a.contact.x_nm.get()) - i128::from(b.contact.x_nm.get());
+                let dy = i128::from(a.contact.y_nm.get()) - i128::from(b.contact.y_nm.get());
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let dist_nm = if dx == 0 || dy == 0 {
+                    dx.unsigned_abs().max(dy.unsigned_abs())
+                } else {
+                    (dx as f64).hypot(dy as f64).round() as u128
+                };
+                if dist_nm > 0 && min_nm.is_none_or(|p| dist_nm < p) {
+                    min_nm = Some(dist_nm);
                 }
             }
         }
+        let pitch = min_nm.map(|nm| (nm as f64) / (NM_PER_MM as f64));
         let body = package.envelope_valid().then(|| package.envelope());
         Some(Self { pins, pitch, body })
     }
@@ -69,5 +76,58 @@ impl PackageShape {
             }),
             _ => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::PackageTerminalId;
+    use crate::library::{PackageLead, PackageTerminal};
+    use crate::units::{Nm, PointNm};
+
+    fn package_with_leads(coords_nm: &[(i64, i64)]) -> PackageDefinition {
+        let mut package = PackageDefinition::default();
+        for (i, &(x, y)) in coords_nm.iter().enumerate() {
+            let id = PackageTerminalId((i + 1) as u32);
+            package.terminals.push(PackageTerminal {
+                id,
+                designation: (i + 1).to_string(),
+            });
+            package.leads.push(PackageLead {
+                terminal: id,
+                contact: PointNm::new(Nm::const_new(x), Nm::const_new(y)),
+            });
+        }
+        package
+    }
+
+    #[test]
+    fn centered_1x10_header_pitch_is_exact_2_54_mm() {
+        // Centered 1x10 2.54 mm pin header: -11.43 mm .. +11.43 mm in 2.54 mm steps.
+        // Previously, converting to f64 before subtracting yielded
+        // 11.43_f64 - 8.89_f64 = 2.5399999999999991 < 2.54.
+        let coords: Vec<(i64, i64)> = (0..10).map(|i| (-11_430_000 + i * 2_540_000, 0)).collect();
+        assert_eq!(coords.first().copied(), Some((-11_430_000, 0)));
+        assert_eq!(coords.last().copied(), Some((11_430_000, 0)));
+
+        let package = package_with_leads(&coords);
+        let shape = PackageShape::of(&package);
+        assert_eq!(
+            shape,
+            Some(PackageShape {
+                pins: 10,
+                pitch: Some(2.54),
+                body: None,
+            })
+        );
+    }
+
+    #[test]
+    fn coincident_leads_are_skipped_and_diagonal_pitch_rounds_in_nm() {
+        // Duplicate lead at origin is ignored; 3-4-5 diagonal is exact 0.5 mm.
+        let package = package_with_leads(&[(0, 0), (0, 0), (300_000, 400_000)]);
+        let shape = PackageShape::of(&package);
+        assert_eq!(shape.and_then(|s| s.pitch), Some(0.5));
     }
 }
