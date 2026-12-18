@@ -1800,3 +1800,578 @@ fn smart_part_capability_badges_parse_compute_filter_and_count() -> TestResult {
     assert!(facets.badges.mating_ports >= 1);
     Ok(())
 }
+
+/// Build a valid N-pin gull-wing package + footprint + symbol + binding + component set
+/// with leads spaced at `pitch_mm` and an envelope of `body_mm`.
+#[allow(clippy::too_many_arguments)]
+fn build_multi_pin_definitions(
+    component_id: DefinitionId,
+    symbol_id: DefinitionId,
+    package_id: DefinitionId,
+    footprint_id: DefinitionId,
+    binding_id: DefinitionId,
+    revision: Revision,
+    component_name: &str,
+    package_name: &str,
+    pins: u32,
+    pitch_mm: f64,
+    body_mm: [f64; 3],
+) -> Result<Vec<crate::library::DraftEdit>> {
+    use crate::functions::{Direction, TerminalFunctions};
+    use crate::ids::{FunctionId, PackageTerminalId, PadId, TerminalId};
+    use crate::library::{
+        BindingDefinition, ComponentDefinition, Definition, DefinitionMeta, DraftEdit,
+        FootprintDefinition, ModelPlacement, PackageDefinition, PackageLead, PackageModel,
+        PackageTerminal, Pad, Terminal, TerminalClass, TerminalMap,
+    };
+    use crate::units::{Angle, Nm, PointNm};
+
+    let meta = |name: &str| DefinitionMeta {
+        name: name.into(),
+        description: String::new(),
+        provenance: "test fixture".into(),
+    };
+    let nm = |mm: f64| Nm::from_mm_f64_rounded(mm).unwrap_or(Nm::ZERO);
+
+    let half_left = pins.div_ceil(2);
+    let mut pkg_terminals = Vec::new();
+    let mut leads = Vec::new();
+    let mut pads = Vec::new();
+    let mut comp_terminals = Vec::new();
+    let mut mappings = Vec::new();
+
+    for i in 0..pins {
+        let num = i + 1;
+        let ptid = PackageTerminalId(num);
+        let tid = TerminalId(num);
+        let fid = FunctionId(pins + num);
+        let (x, y) = if i < half_left {
+            (-1.2, (f64::from(i) - f64::from(half_left - 1) / 2.0) * pitch_mm)
+        } else {
+            let right_idx = i - half_left;
+            let right_count = pins - half_left;
+            let step = if right_count == 2 && half_left == 3 {
+                pitch_mm * 2.0
+            } else {
+                pitch_mm
+            };
+            (
+                1.2,
+                (f64::from(right_idx) - f64::from(right_count.saturating_sub(1)) / 2.0) * step,
+            )
+        };
+        pkg_terminals.push(PackageTerminal {
+            id: ptid,
+            designation: num.to_string(),
+        });
+        leads.push(PackageLead {
+            terminal: ptid,
+            contact: PointNm::from_mm_f64_rounded([x, y])?,
+        });
+        pads.push(Pad::smd_rect_mm(
+            PadId(num),
+            ptid,
+            num.to_string(),
+            [x, y],
+            [0.55, 0.80],
+        )?);
+        comp_terminals.push(Terminal {
+            id: tid,
+            name: format!("P{num}"),
+            class: TerminalClass::Electrical(TerminalFunctions::fixed(fid, Direction::Passive)),
+        });
+        mappings.push(TerminalMap {
+            package_terminal: ptid,
+            terminal: tid,
+            pin_delay: None,
+        });
+    }
+
+    let package_ref = PackageRef::new(package_id, revision);
+    let footprint_ref = FootprintRef::new(footprint_id, revision);
+    let symbol_ref = SymbolRef::new(symbol_id, revision);
+    let binding_ref = BindingRef::new(binding_id, revision);
+
+    let package = PackageDefinition {
+        next_local: pins + 1,
+        terminals: pkg_terminals,
+        envelope_nm: body_mm.map(nm),
+        model: PackageModel::default(),
+        placement: ModelPlacement {
+            translation_nm: [Nm::ZERO; 3],
+            rotation_mdeg: [Angle::ZERO; 3],
+        },
+        mechanical: None,
+        datums: Vec::new(),
+        ports: Vec::new(),
+        leads,
+        joints: None,
+    };
+
+    let footprint = FootprintDefinition {
+        next_local: pins + 1,
+        package: package_ref,
+        pads,
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        bridges: Vec::new(),
+        polarity: None,
+        datum: Default::default(),
+        defaults: Default::default(),
+        source: None,
+    };
+
+    let named: Vec<(TerminalId, &str)> = comp_terminals
+        .iter()
+        .map(|t| (t.id, t.name.as_str()))
+        .collect();
+    let symbol = crate::library::symbol_blocks::named_block_symbol(component_id, &named)?;
+
+    let binding = BindingDefinition {
+        component: component_id,
+        package: package_ref,
+        mappings,
+        footprints: vec![footprint_ref],
+        unavailable: Vec::new(),
+        swap_groups: Vec::new(),
+    };
+
+    let component = ComponentDefinition {
+        assembly: Default::default(),
+        ties: Default::default(),
+        pin_rules: Vec::new(),
+        marking: None,
+        review: None,
+        value_template: None,
+        sim_models: Vec::new(),
+        thermal: None,
+        next_local: pins * 2 + 1,
+        designator_prefix: "U".into(),
+        terminals: comp_terminals,
+        resources: Vec::new(),
+        constraints: Vec::new(),
+        representations: vec![symbol_ref],
+        implementations: vec![binding_ref],
+        fields: Vec::new(),
+    };
+
+    Ok(vec![
+        DraftEdit {
+            id: package_id,
+            meta: meta(package_name),
+            definition: Definition::Package(package),
+        },
+        DraftEdit {
+            id: footprint_id,
+            meta: meta(&format!("{component_name} footprint")),
+            definition: Definition::Footprint(footprint),
+        },
+        DraftEdit {
+            id: symbol_id,
+            meta: meta(&format!("{component_name} symbol")),
+            definition: Definition::Symbol(symbol),
+        },
+        DraftEdit {
+            id: binding_id,
+            meta: meta(&format!("{component_name} binding")),
+            definition: Definition::Binding(binding),
+        },
+        DraftEdit {
+            id: component_id,
+            meta: meta(component_name),
+            definition: Definition::Component(component),
+        },
+    ])
+}
+
+fn search_with_drafts(
+    index: &Index,
+    text: &str,
+    include_drafts: bool,
+) -> std::result::Result<SearchReport, QueryError> {
+    let query = index.parse(text)?;
+    Ok(index.search(
+        &query,
+        &CatalogContext::default(),
+        SearchOptions {
+            limit: MAX_RESULTS,
+            offset: 0,
+            include_drafts,
+        },
+    ))
+}
+
+/// Regression for jobs/062:
+/// Preset creates published Component + Part (`Diodes Incorporated AP2112K-3.3TRG1`),
+/// component closure is drafted into r2, then `library.draft_part` with the same
+/// manufacturer + MPN (case-insensitive trimmed) reuses the existing Part lineage
+/// instead of allocating a duplicate Part ID. Catalog search resolves packages,
+/// shapes, and badges cleanly with zero duplicate Part entries and undo/redo intact.
+#[test]
+fn draft_part_reuses_existing_lineage_and_populates_catalog_for_jobs_062() -> TestResult {
+    use crate::Operation;
+    use crate::commands::{LibraryCommand, Outcome};
+    use crate::library::{Definition, Published};
+
+    let mut project = crate::model::Project::new(&crate::NewBoard::fixture());
+    let comp_id = project.allocate_definition()?;
+    let sym_id = project.allocate_definition()?;
+    let pkg_id = project.allocate_definition()?;
+    let fp_id = project.allocate_definition()?;
+    let bind_id = project.allocate_definition()?;
+    let part_id = project.allocate_definition()?;
+
+    let defs = build_multi_pin_definitions(
+        comp_id,
+        sym_id,
+        pkg_id,
+        fp_id,
+        bind_id,
+        Revision::FIRST,
+        "AP2112K-3.3TRG1",
+        "SOT25",
+        5,
+        0.95,
+        [3.0, 2.8, 1.1],
+    )?;
+    for edit in defs {
+        match edit.definition {
+            Definition::Component(d) => project.library.components.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            Definition::Symbol(d) => project.library.symbols.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            Definition::Package(d) => project.library.packages.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            Definition::Footprint(d) => project.library.footprints.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            Definition::Binding(d) => project.library.bindings.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            _ => {}
+        }
+    }
+    project.library.parts.push(Published {
+        id: part_id,
+        revision: Revision::FIRST,
+        meta: DefinitionMeta {
+            name: "Diodes Incorporated AP2112K-3.3TRG1".into(),
+            description: String::new(),
+            provenance: "preset".into(),
+        },
+        definition: PartDefinition {
+            manufacturer: "Diodes Incorporated".into(),
+            mpn: "AP2112K-3.3TRG1".into(),
+            component: ComponentRef::new(comp_id, Revision::FIRST),
+            binding: BindingRef::new(bind_id, Revision::FIRST),
+            ..PartDefinition::default()
+        },
+    });
+
+    let mut engine = Engine::from_file(EditorFile {
+        version: FILE_VERSION,
+        project,
+        drafts: Drafts::default(),
+    })?;
+
+    // Draft the component closure into r2 (as part-design does).
+    engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftClosure {
+            component: ComponentRef::new(comp_id, Revision::FIRST),
+        }),
+    )?;
+
+    // Call library.draft_part with case/whitespace variants of the same maker + MPN.
+    let rev_before_draft_part = engine.revision();
+    let outcome = engine.apply(
+        rev_before_draft_part,
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_id,
+            manufacturer: "  diodes incorporated ".into(),
+            mpn: "ap2112k-3.3trg1 ".into(),
+            binding: None,
+            datasheet: None,
+        }),
+    )?;
+    let Outcome::DraftCreated { id: reused_id } = outcome else {
+        return Err("expected DraftCreated".into());
+    };
+    assert_eq!(
+        reused_id, part_id,
+        "library.draft_part must reuse existing published Part lineage instead of allocating a duplicate"
+    );
+    let part_draft = engine
+        .drafts()
+        .get(part_id)
+        .ok_or("reused part draft missing")?;
+    assert_eq!(part_draft.base, Some(Revision::FIRST));
+    let Definition::Part(part_body) = &part_draft.definition else {
+        return Err("expected Part draft".into());
+    };
+    assert_eq!(part_body.component, ComponentRef::new(comp_id, Revision(2)));
+    assert_eq!(part_body.binding, BindingRef::new(bind_id, Revision(2)));
+
+    // Calling library.draft_part again updates the draft in place with zero duplicate lineage.
+    let outcome2 = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_id,
+            manufacturer: "Diodes Incorporated".into(),
+            mpn: "AP2112K-3.3TRG1".into(),
+            binding: None,
+            datasheet: None,
+        }),
+    )?;
+    let Outcome::DraftCreated { id: reused_again } = outcome2 else {
+        return Err("expected DraftCreated".into());
+    };
+    assert_eq!(reused_again, part_id);
+    assert_eq!(
+        engine
+            .drafts()
+            .items
+            .iter()
+            .filter(|d| matches!(d.definition, Definition::Part(_)))
+            .count(),
+        1
+    );
+
+    // Catalog search returns exactly ONE Part entry with populated packages/shapes/badges.
+    let idx = Index::of_project(engine.project(), engine.drafts())?;
+    let all_parts = search_with_drafts(&idx, "kind:part", true)?;
+    assert_eq!(all_parts.total, 1, "must have zero duplicate Part lineages");
+    let entry = &all_parts.results[0].entry;
+    assert_eq!(entry.lineage, part_id);
+    assert!(entry.draft);
+    assert_eq!(entry.packages, vec!["SOT25".to_string()]);
+    assert!(entry.badges.footprint);
+    assert!(entry.badges.symbol);
+    assert!(entry.badges.model);
+    assert!(entry.badges.pinout);
+    assert_eq!(entry.shapes.len(), 1);
+    assert_eq!(entry.shapes[0].pins, 5);
+    assert_eq!(entry.shapes[0].pitch, Some(0.95));
+
+    for query in [
+        "kind:part pins=5",
+        "kind:part pitch=0.95mm",
+        "kind:part pkg:SOT25",
+    ] {
+        let hit = search_with_drafts(&idx, query, true)?;
+        assert_eq!(
+            hit.total, 1,
+            "expected reused Part to match `{query}`: {hit:?}"
+        );
+        assert_eq!(hit.results[0].entry.lineage, part_id);
+    }
+
+    // Undo/redo round-trip preserves draft state cleanly.
+    engine.undo()?;
+    engine.undo()?;
+    assert!(engine.drafts().get(part_id).is_none());
+    engine.redo()?;
+    assert!(engine.drafts().get(part_id).is_some());
+    Ok(())
+}
+
+/// Regression for jobs/003: brand-new unpublished draft Component, draft Binding,
+/// draft Package, draft Footprint, and draft Part (`STMicroelectronics USBLC6-2SC6`):
+/// catalog search with `include_drafts: true` resolves the draft chain so packages,
+/// shapes, badges, and `kind:part pins=6` / `pitch=0.95mm` / `pkg:SOT-23-6` all match
+/// the draft Part.
+#[test]
+fn draft_only_part_resolves_draft_component_package_and_footprint_for_jobs_003() -> TestResult {
+    use crate::Operation;
+    use crate::commands::{LibraryCommand, Outcome};
+    use crate::library::drafts;
+
+    let mut project = crate::model::Project::new(&crate::NewBoard::fixture());
+    let comp_id = project.allocate_definition()?;
+    let sym_id = project.allocate_definition()?;
+    let pkg_id = project.allocate_definition()?;
+    let fp_id = project.allocate_definition()?;
+    let bind_id = project.allocate_definition()?;
+
+    let mut draft_store = Drafts::default();
+    let defs = build_multi_pin_definitions(
+        comp_id,
+        sym_id,
+        pkg_id,
+        fp_id,
+        bind_id,
+        Revision::FIRST,
+        "USBLC6-2SC6",
+        "SOT-23-6",
+        6,
+        0.95,
+        [2.925, 2.8, 1.175],
+    )?;
+    for edit in defs {
+        drafts::create(
+            &mut draft_store,
+            &project.library,
+            edit.id,
+            None,
+            edit.meta,
+            edit.definition,
+        )?;
+    }
+
+    let mut engine = Engine::from_file(EditorFile {
+        version: FILE_VERSION,
+        project,
+        drafts: draft_store,
+    })?;
+
+    let outcome = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_id,
+            manufacturer: "STMicroelectronics".into(),
+            mpn: "USBLC6-2SC6".into(),
+            binding: None,
+            datasheet: None,
+        }),
+    )?;
+    let Outcome::DraftCreated { id: part_id } = outcome else {
+        return Err("expected DraftCreated".into());
+    };
+
+    let idx = Index::of_project(engine.project(), engine.drafts())?;
+    let with_drafts = search_with_drafts(&idx, "kind:part", true)?;
+    assert_eq!(with_drafts.total, 1);
+    let entry = &with_drafts.results[0].entry;
+    assert_eq!(entry.lineage, part_id);
+    assert!(entry.draft);
+    assert_eq!(entry.revision, None);
+    assert_eq!(entry.packages, vec!["SOT-23-6".to_string()]);
+    assert!(entry.badges.footprint);
+    assert!(entry.badges.symbol);
+    assert!(entry.badges.model);
+    assert!(entry.badges.pinout);
+    assert_eq!(entry.shapes.len(), 1);
+    assert_eq!(entry.shapes[0].pins, 6);
+    assert_eq!(entry.shapes[0].pitch, Some(0.95));
+
+    for query in [
+        "kind:part pins=6",
+        "kind:part pitch=0.95mm",
+        "kind:part pkg:SOT-23-6",
+    ] {
+        let hit = search_with_drafts(&idx, query, true)?;
+        assert_eq!(
+            hit.total, 1,
+            "expected draft-only Part to match `{query}`: {hit:?}"
+        );
+        assert_eq!(hit.results[0].entry.lineage, part_id);
+    }
+
+    // Without include_drafts, the draft-only Part stays hidden.
+    let without_drafts = search_with_drafts(&idx, "kind:part pins=6", false)?;
+    assert_eq!(without_drafts.total, 0);
+    assert_eq!(without_drafts.hidden.first().map(|h| h.count), Some(1));
+    Ok(())
+}
+
+#[test]
+fn mpn_filter_excludes_generic_component_without_part_and_matches_real_part() -> TestResult {
+    use crate::library::drafts;
+    use crate::{Engine, LibraryCommand, NewBoard, Operation, Outcome};
+
+    let mut project = Project::new(&NewBoard::fixture());
+    let comp_id = project.allocate_definition()?;
+    let sym_id = project.allocate_definition()?;
+    let pkg_id = project.allocate_definition()?;
+    let fp_id = project.allocate_definition()?;
+    let bind_id = project.allocate_definition()?;
+
+    let mut draft_store = Drafts::default();
+    let defs = build_multi_pin_definitions(
+        comp_id,
+        sym_id,
+        pkg_id,
+        fp_id,
+        bind_id,
+        Revision::FIRST,
+        "ULN2803A",
+        "SOIC-18",
+        18,
+        1.27,
+        [11.55, 7.5, 2.35],
+    )?;
+    for edit in defs {
+        drafts::create(
+            &mut draft_store,
+            &project.library,
+            edit.id,
+            None,
+            edit.meta,
+            edit.definition,
+        )?;
+    }
+
+    let mut engine = Engine::from_file(EditorFile {
+        version: FILE_VERSION,
+        project,
+        drafts: draft_store,
+    })?;
+
+    // Only a generic Component named "ULN2803A" exists (no Part, mpn: None).
+    // Explicit `mpn:ULN2803A` must return 0 matches, while free-text `ULN2803A` finds it.
+    let before = Index::of_project(engine.project(), engine.drafts())?;
+    let mpn_before = search_with_drafts(&before, "mpn:ULN2803A", true)?;
+    assert_eq!(
+        mpn_before.total, 0,
+        "mpn: filter must not match a generic Component without an MPN: {mpn_before:?}"
+    );
+    let text_before = search_with_drafts(&before, "ULN2803A", true)?;
+    assert_eq!(text_before.total, 1);
+    assert_eq!(text_before.results[0].entry.kind, DefinitionKind::Component);
+    assert!(!text_before.results[0].entry.badges.mpn);
+
+    // Once a real Part carrying that MPN exists, `mpn:ULN2803A` matches ONLY the Part.
+    let outcome = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_id,
+            manufacturer: "Texas Instruments".into(),
+            mpn: "ULN2803ADWR".into(),
+            binding: None,
+            datasheet: None,
+        }),
+    )?;
+    let Outcome::DraftCreated { id: part_id } = outcome else {
+        return Err("expected DraftCreated".into());
+    };
+
+    let after = Index::of_project(engine.project(), engine.drafts())?;
+    let mpn_after = search_with_drafts(&after, "mpn:ULN2803A", true)?;
+    assert_eq!(mpn_after.total, 1);
+    assert_eq!(mpn_after.results[0].entry.lineage, part_id);
+    assert_eq!(mpn_after.results[0].entry.kind, DefinitionKind::Part);
+    assert!(mpn_after.results[0].entry.badges.mpn);
+    assert_eq!(
+        mpn_after.results[0].entry.mpn.as_deref(),
+        Some("ULN2803ADWR")
+    );
+    Ok(())
+}

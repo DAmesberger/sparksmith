@@ -698,8 +698,20 @@ pub struct State {
     /// True when the pin-table page returned no searchable text (image-only
     /// datasheet): rows are written with each pin marked unverified rather
     /// than refused as "not printed".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub pin_page_blind: bool,
+    /// True when the pin-table page is a sparse-text diagram (headings/captions
+    /// only, zero matching pin labels) so extracted rows rely on visual review
+    /// rather than hard refusal against empty text.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pin_page_diagram: bool,
+    /// Whether the host supports vision / rendered page images.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub host_vision: bool,
+    /// True when the title/ordering page returned no searchable text (image-only
+    /// datasheet) so MPN and manufacturer confirmation relies on visual review.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub number_page_blind: bool,
     /// The parameters of the next `assist.pinout_edit`, while it is out.
     #[serde(default)]
     pub pin_edit: String,
@@ -802,18 +814,52 @@ pub struct State {
     /// The made component's draft, which the pins are imported onto.
     #[serde(default)]
     pub component_draft: u64,
-    /// Rows the rules could not settle, for the vote.
-    #[serde(default)]
+    /// Rows the rules could not settle, for the vote (legacy inline path;
+    /// live runs store unsettled rows by host blob handle in `doubt_batches`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub doubt: Vec<pins::Seen>,
+    /// Unsettled pin rows kept by host blob handle + pin numbers (O(1) State).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doubt_batches: Vec<pins::DoubtBatch>,
+    /// Host blob handle of the chunk currently being voted on.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vote_handle: String,
+    /// Active vote batch rows currently being voted on (bounded by `VOTE_BATCH_BYTES`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vote_rows: Vec<pins::Seen>,
+    /// Accumulated counts and usage across chunked `pin-vote` batches.
+    #[serde(default, skip_serializing_if = "pins::VoteProgress::is_empty")]
+    pub vote_progress: pins::VoteProgress,
+    /// Host blob handles of oversized single-row vote samples read one by one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vote_sample_handles: Vec<String>,
+    /// Parsed sample directions for an oversized single-row vote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vote_sample_readings: Vec<pins::SampleReading>,
     /// How many samples vote on them (the policy's `pin-vote` method).
     #[serde(default)]
     pub vote_samples: u32,
-    /// Rows the vote did not settle, for the person.
-    #[serde(default)]
+    /// Rows the vote did not settle, for the active `pin-check` review card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub split: Vec<pins::Seen>,
-    /// What the vote's samples gave each split row, in the same order.
-    #[serde(default)]
+    /// What the vote's samples gave each split row on the active card, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub said: Vec<String>,
+    /// Remaining split rows awaiting `pin-check` review, kept by host blob handles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_batches: Vec<pins::SplitBatch>,
+    /// In-flight blob hydration for the next `pin-check` card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_loading: Option<pins::CheckLoading>,
+    /// Already-sent peripheral definitions in the working pinout document,
+    /// keyed by label -> metadata + per-role FNV-1a hashes so later chunks
+    /// union new roles without overwriting earlier ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peripherals_sent: BTreeMap<String, pins::PeripheralTrack>,
+    /// Peripheral role deltas carried by the chunk currently in-flight (`pin-edit`),
+    /// committed into `peripherals_sent` once the chunk finishes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peripherals_pending: Vec<(String, pins::PeripheralTrack)>,
     /// The document's revision after the last call.
     #[serde(default)]
     pub revision: u64,
@@ -1677,7 +1723,23 @@ pub fn summary_line(state: &State, outcome: Outcome, open: usize, more: bool) ->
     let part = cut_to(&state.part, SUMMARY_PART_BYTES);
     let made = match outcome {
         Outcome::Made => format!("Made and published {part}"),
-        _ => format!("Made {part}, not published"),
+        _ if state.part_draft > 0 || state.published_part[0] > 0 => {
+            format!("Made {part}, not published")
+        }
+        _ => {
+            let stopped = state
+                .stages
+                .iter()
+                .rev()
+                .find(|s| s.status != STATUS_DONE)
+                .map(|s| s.stage.as_str());
+            match stopped {
+                Some(stage) => {
+                    format!("Incomplete for {part}: stopped at {stage} (0 Parts created)")
+                }
+                None => format!("Incomplete for {part}: 0 Parts created, not published"),
+            }
+        }
     };
     let line = match (open, more) {
         (0, false) => format!("{made}."),
@@ -1858,16 +1920,24 @@ fn written(text: &str, code: &str) -> bool {
     !code.is_empty() && plain(text).contains(&code)
 }
 
-/// Whether pages' text has enough writing to search: a page that is a
-/// drawing or a scan reads as its heading line and little else, and says
-/// nothing about what is drawn on it.
-fn searchable(text: &str) -> bool {
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Non-whitespace characters in `text` outside `=== page N ===` markers.
+pub(crate) fn non_marker_chars(text: &str) -> usize {
     text.lines()
         .filter(|line| !line.starts_with("=== page "))
         .flat_map(str::chars)
         .filter(|c| !c.is_whitespace())
         .count()
-        >= 40
+}
+
+/// Whether pages' text has enough writing to search: a page that is a
+/// drawing or a scan reads as its heading line and little else, and says
+/// nothing about what is drawn on it.
+pub(crate) fn searchable(text: &str) -> bool {
+    non_marker_chars(text) >= 40
 }
 
 /// The run's result, as the bench and the result item read it.
@@ -2716,7 +2786,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
         (
             None,
             Event::Start {
-                inputs, policies, ..
+                inputs,
+                policies,
+                host,
+                ..
             },
         ) => {
             let inputs: Inputs = codec::read(inputs.as_bytes(), limit)
@@ -2802,6 +2875,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 pin_text: String::new(),
                 pin_doc: String::new(),
                 pin_page_blind: false,
+                pin_page_diagram: false,
+                host_vision: host.vision,
+                number_page_blind: false,
                 pin_edit: String::new(),
                 pin_answer: String::new(),
                 count_said: 0,
@@ -2833,9 +2909,19 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 role_kinds: BTreeMap::new(),
                 component_draft: 0,
                 doubt: Vec::new(),
+                doubt_batches: Vec::new(),
+                vote_handle: String::new(),
+                vote_rows: Vec::new(),
+                vote_progress: pins::VoteProgress::default(),
+                vote_sample_handles: Vec::new(),
+                vote_sample_readings: Vec::new(),
                 vote_samples: vote_samples(&policies),
                 split: Vec::new(),
                 said: Vec::new(),
+                split_batches: Vec::new(),
+                check_loading: None,
+                peripherals_sent: BTreeMap::new(),
+                peripherals_pending: Vec::new(),
                 revision: 0,
                 modes: modes::Work {
                     attempts: attempts(modes::KIND_DEFAULT),
@@ -3254,17 +3340,36 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     requests.extend(pins::finish(&mut state, "unread", &why));
                     requests
                 }
-                // The person's directions are written: previewed again, so the
-                // import applies what was previewed.
-                ("pin-fix", None) => ask(&mut state, "pin-preview", Phase::PinPreview),
-                ("pin-fix", Some(refusal)) => pins::finish(
-                    &mut state,
-                    "read",
-                    &pins::cut(format!(
-                        "the person's directions were refused: {}",
-                        refusal.message
-                    )),
-                ),
+                // The person's directions are written: advance to the next
+                // split batch if any remain, else preview again so the import
+                // applies what was previewed.
+                ("pin-fix", None) => {
+                    state.pin_edit.clear();
+                    if !state.split_batches.is_empty() {
+                        pins::start_check_batch(&mut state)
+                    } else {
+                        ask(&mut state, "pin-preview", Phase::PinPreview)
+                    }
+                }
+                ("pin-fix", Some(refusal)) => {
+                    state.pin_edit.clear();
+                    pins::finish(
+                        &mut state,
+                        "read",
+                        &pins::cut(format!(
+                            "the person's directions were refused: {}",
+                            refusal.message
+                        )),
+                    )
+                }
+                ("pin-vote-read", None) => pins::vote_chunk_loaded(&mut state, &view, cut),
+                ("pin-vote-read", Some(_)) => pins::vote_chunk_loaded(&mut state, "", true),
+                ("pin-vote-sample", None) => pins::vote_sample_loaded(&mut state, &view, cut),
+                ("pin-vote-sample", Some(_)) => pins::vote_sample_loaded(&mut state, "", true),
+                ("pin-check-vote", None) => pins::check_vote_loaded(&mut state, &view, cut),
+                ("pin-check-vote", Some(_)) => pins::check_vote_loaded(&mut state, "", true),
+                ("pin-check-orig", None) => pins::check_orig_loaded(&mut state, &view, cut),
+                ("pin-check-orig", Some(_)) => pins::check_orig_loaded(&mut state, "", true),
                 // The pins are applied: on to step 3. (The stage chain,
                 // `next`, takes this line when the modes and rules arrive.)
                 // The pins applied: the marking, then the publish (P6).
@@ -3301,8 +3406,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     match pins::previewed(&findings) {
                         Some(why) => pins::recount(&mut state, why),
                         // The rows the rules left open go to the vote.
-                        None if !state.doubt.is_empty() && state.vote_samples > 0 => {
-                            ask(&mut state, "pin-vote", Phase::PinVote)
+                        None if pins::has_doubt(&state) && state.vote_samples > 0 => {
+                            pins::start_vote(&mut state)
                         }
                         None => pins::counted(&mut state),
                     }
@@ -3319,7 +3424,28 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         Some(_) => Page::default(),
                     };
                     state.pin_page_blind = !searchable(&page.text);
-                    let check = if state.pin_page_blind {
+                    state.pin_page_diagram =
+                        !state.pin_page_blind && pins::is_diagram_only(&state, &page.text);
+                    if state.pin_page_blind {
+                        state.flag(
+                            "pin.visual_only",
+                            None,
+                            format!(
+                                "{} has no searchable text; pin names rely on visual review.",
+                                state.pages.pin_pages_words()
+                            ),
+                        );
+                    } else if state.pin_page_diagram {
+                        state.flag(
+                            "pin.diagram_only",
+                            None,
+                            format!(
+                                "{} has only diagram headings without searchable pin labels; pin names rely on visual review.",
+                                state.pages.pin_pages_words()
+                            ),
+                        );
+                    }
+                    let check = if state.pin_page_blind || state.pin_page_diagram {
                         None
                     } else {
                         pins::not_on_page(&state, &page.text)
@@ -4658,7 +4784,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 }
                 "pub-maker-read" => publish::maker_modelled(&mut state, &answers, said),
                 "dev-read" => devmodes::modelled(&mut state, &answers, &handles, said),
-                "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
+                "pin-vote" => pins::voted(&mut state, &answers, &handles, usage, &samples),
                 "pins" => match pins::counted_answer(&mut state, &answers) {
                     // No rows past the first chunk: the table has ended.
                     Some(text) if pins::past_the_end(&state, text) => {
@@ -4673,24 +4799,36 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         ),
                         Ok(pins::Edited {
                             params,
+                            pin_bytes,
                             kept,
                             more,
-                            seen,
+                            pending_peripherals,
+                            decoration_notes,
+                            mut seen,
                         }) => {
-                            pins::measured(&mut state, text.len(), params.len(), seen.len());
-                            // A split row's edits are made when they go out,
-                            // from the answer read again: its text would pass
-                            // the state's bound beside the rows' own.
-                            state.pin_edit = if more > 0 { String::new() } else { params };
-                            state.pin_answer = if more > 0 {
-                                handles.first().cloned().unwrap_or_default()
-                            } else {
+                            pins::measured(&mut state, text.len(), pin_bytes, seen.len());
+                            let handle = handles.first().cloned().unwrap_or_default();
+                            // Defer large or multi-part edits to `pin-reread` so State
+                            // never holds both `chunk_rows` and a large `pin_edit` at once.
+                            state.pin_edit = if more > 0
+                                || (!handle.is_empty() && params.len() > pins::INLINE_EDIT_BYTES)
+                            {
                                 String::new()
+                            } else {
+                                params
                             };
+                            state.pin_answer = handle.clone();
+                            state.peripherals_pending = pending_peripherals;
                             state.pin_more_sent = 0;
                             state.pin_kept = kept;
                             state.pin_more = more;
                             state.after_next = pins::row_words(seen.last());
+                            for (pin, msg) in decoration_notes {
+                                state.flag("pin.decoration_ambiguous", Some(pin), msg);
+                            }
+                            if !handle.is_empty() {
+                                pins::strip_for_cite(&mut seen);
+                            }
                             state.chunk_rows = seen;
                             ask(&mut state, "pin-cite", Phase::PinCite)
                         }
@@ -5219,6 +5357,18 @@ mod tests {
     fn the_summary_counts_the_questions_left_open() -> Result<(), String> {
         let mut state = started("Exemplar EXR-6DBVR")?;
         report(&mut state, STAGE_PACKAGE, STATUS_DONE, "Made.");
+        // With 0 Parts created, Partial must never claim "Made ...".
+        assert_eq!(
+            summary_line(&state, Outcome::Partial, 0, false),
+            "Incomplete for Exemplar EXR-6DBVR: 0 Parts created, not published."
+        );
+        report(&mut state, STAGE_PINS, STATUS_OPEN, "Stopped on pins.");
+        assert_eq!(
+            summary_line(&state, Outcome::Partial, 0, false),
+            "Incomplete for Exemplar EXR-6DBVR: stopped at pins (0 Parts created)."
+        );
+        // Once a Part draft actually exists, Partial truthfully reports it.
+        state.part_draft = 42;
         assert_eq!(
             summary_line(&state, Outcome::Partial, 0, false),
             "Made Exemplar EXR-6DBVR, not published."

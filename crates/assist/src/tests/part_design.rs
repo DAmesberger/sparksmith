@@ -5248,6 +5248,398 @@ fn absent_form_never_recommends_unrelated_connectors_and_fails_closed() -> Falli
         ran.person.shown.is_empty(),
         "no unrelated connector choice card should be shown: {:?}",
         ran.person.shown
+/// Full-scale end-to-end test exercising 51 rows / 57 terminals / 277 functions /
+/// 19 peripherals (all with descriptive non-type-map types) through the real
+/// compiled `part-design.wasm` plugin: chunked extraction, chunked voting with
+/// splits, paginated `ShowCard` (`Request::Item`), paginated `pin-fix`
+/// (`assist.pinout_edit`), `assist.pinout_apply`, and full publication.
+/// Asserts zero wire-limit failures and 100% preservation of every terminal,
+/// function, and peripheral.
+#[test]
+fn full_57_terminal_277_function_19_peripheral_mux_table_applies_end_to_end() -> Fallible {
+    let peripherals: Value = json!([
+        {"label": "SPI0", "kind": "spi", "interface": "spi", "roles": [
+            {"label": "RX", "capacity": 1, "signal": "RX", "interface_role": "miso"},
+            {"label": "CSN", "capacity": 1, "signal": "CSN", "interface_role": "cs"},
+            {"label": "SCK", "capacity": 1, "signal": "SCK", "interface_role": "sck"},
+            {"label": "TX", "capacity": 1, "signal": "TX", "interface_role": "mosi"}
+        ]},
+        {"label": "SPI1", "kind": "spi", "interface": "spi", "roles": [
+            {"label": "RX", "capacity": 1, "signal": "RX", "interface_role": "miso"},
+            {"label": "CSN", "capacity": 1, "signal": "CSN", "interface_role": "cs"},
+            {"label": "SCK", "capacity": 1, "signal": "SCK", "interface_role": "sck"},
+            {"label": "TX", "capacity": 1, "signal": "TX", "interface_role": "mosi"}
+        ]},
+        {"label": "UART0", "kind": "uart", "interface": "uart", "roles": [
+            {"label": "TX", "capacity": 1, "signal": "TX", "interface_role": "tx"},
+            {"label": "RX", "capacity": 1, "signal": "RX", "interface_role": "rx"},
+            {"label": "CTS", "capacity": 1, "signal": "CTS", "interface_role": "cts"},
+            {"label": "RTS", "capacity": 1, "signal": "RTS", "interface_role": "rts"}
+        ]},
+        {"label": "UART1", "kind": "uart", "interface": "uart", "roles": [
+            {"label": "TX", "capacity": 1, "signal": "TX", "interface_role": "tx"},
+            {"label": "RX", "capacity": 1, "signal": "RX", "interface_role": "rx"},
+            {"label": "CTS", "capacity": 1, "signal": "CTS", "interface_role": "cts"},
+            {"label": "RTS", "capacity": 1, "signal": "RTS", "interface_role": "rts"}
+        ]},
+        {"label": "I2C0", "kind": "i2c", "interface": "i2c", "roles": [
+            {"label": "SDA", "capacity": 1, "signal": "SDA", "interface_role": "sda"},
+            {"label": "SCL", "capacity": 1, "signal": "SCL", "interface_role": "scl"}
+        ]},
+        {"label": "I2C1", "kind": "i2c", "interface": "i2c", "roles": [
+            {"label": "SDA", "capacity": 1, "signal": "SDA", "interface_role": "sda"},
+            {"label": "SCL", "capacity": 1, "signal": "SCL", "interface_role": "scl"}
+        ]},
+        {"label": "PWM0", "kind": "pwm", "roles": [{"label": "A", "capacity": 1}, {"label": "B", "capacity": 1}]},
+        {"label": "PWM1", "kind": "pwm", "roles": [{"label": "A", "capacity": 1}, {"label": "B", "capacity": 1}]},
+        {"label": "PWM2", "kind": "pwm", "roles": [{"label": "A", "capacity": 1}, {"label": "B", "capacity": 1}]},
+        {"label": "PWM3", "kind": "pwm", "roles": [{"label": "A", "capacity": 1}, {"label": "B", "capacity": 1}]},
+        {"label": "PWM4", "kind": "pwm", "roles": [{"label": "A", "capacity": 1}, {"label": "B", "capacity": 1}]},
+        {"label": "PWM5", "kind": "pwm", "roles": [{"label": "A", "capacity": 1}, {"label": "B", "capacity": 1}]},
+        {"label": "PWM6", "kind": "pwm", "roles": [{"label": "A", "capacity": 1}, {"label": "B", "capacity": 1}]},
+        {"label": "PWM7", "kind": "pwm", "roles": [{"label": "A", "capacity": 1}, {"label": "B", "capacity": 1}]},
+        {"label": "USB", "kind": "usb", "interface": "usb2", "roles": [
+            {"label": "DP", "capacity": 1, "signal": "DP", "interface_role": "dp"},
+            {"label": "DM", "capacity": 1, "signal": "DM", "interface_role": "dn"}
+        ]},
+        {"label": "CLOCK", "kind": "clock", "roles": [
+            {"label": "GPIN0", "capacity": 1}, {"label": "GPIN1", "capacity": 1},
+            {"label": "GPOUT0", "capacity": 1}, {"label": "GPOUT1", "capacity": 1}
+        ]},
+        {"label": "ADC", "kind": "adc", "roles": [
+            {"label": "CH0", "capacity": 1}, {"label": "CH1", "capacity": 1},
+            {"label": "CH2", "capacity": 1}, {"label": "CH3", "capacity": 1}
+        ]},
+        {"label": "XIP", "kind": "spi", "roles": [
+            {"label": "SCLK", "capacity": 1}, {"label": "SS", "capacity": 1},
+            {"label": "SD0", "capacity": 1}, {"label": "SD1", "capacity": 1},
+            {"label": "SD2", "capacity": 1}, {"label": "SD3", "capacity": 1}
+        ]},
+        {"label": "SWD", "kind": "debug", "roles": [
+            {"label": "SWCLK", "capacity": 1}, {"label": "SWDIO", "capacity": 1}
+        ]}
+    ]);
+
+    let multi_pads: [u32; 8] = [1, 10, 22, 23, 33, 42, 49, 50];
+    let mut single_pads: Vec<String> = (1..=56)
+        .filter(|p| !multi_pads.contains(p))
+        .map(|p| p.to_string())
+        .collect();
+    single_pads.push("EP".into());
+    assert_eq!(single_pads.len(), 49);
+
+    let mut rows: Vec<Value> = Vec::with_capacity(51);
+    let mut table = String::from(
+        "GEN-MCU56 PIN TABLE Digital IO (FT) Digital IO Digital IO / Analogue Analogue (XOSC) USB IO Digital In (FT) Digital In ",
+    );
+    rows.push(json!({
+        "number": "1, 10, 22, 33, 42, 49",
+        "name": "IOVDD",
+        "type": "",
+        "class": "electrical",
+        "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power", "drive": "none"}]
+    }));
+    table.push_str("1, 10, 22, 33, 42, 49 IOVDD ");
+    rows.push(json!({
+        "number": "23, 50",
+        "name": "DVDD",
+        "type": "",
+        "class": "electrical",
+        "functions": [{"label": "DVDD", "direction": "power_input", "signal": "power", "drive": "none"}]
+    }));
+    table.push_str("23, 50 DVDD ");
+
+    let spi_roles = ["RX", "CSN", "SCK", "TX"];
+    let uart_roles = ["TX", "RX", "CTS", "RTS"];
+    let i2c_roles = ["SDA", "SCL"];
+    let clk_roles = ["GPIN0", "GPIN1", "GPOUT0", "GPOUT1"];
+    let adc_roles = ["CH0", "CH1", "CH2", "CH3"];
+
+    for (g, pad) in single_pads.iter().take(30).enumerate() {
+        let name = format!("GPIO{g}");
+        let pin_type = if g >= 26 {
+            "Digital IO / Analogue"
+        } else {
+            "Digital IO (FT)"
+        };
+        table.push_str(&format!("{pad} {name} {pin_type} "));
+        let spi_p = if (g / 4) % 2 == 0 { "SPI0" } else { "SPI1" };
+        let spi_r = spi_roles[g % 4];
+        let uart_p = if (g / 4) % 2 == 0 { "UART0" } else { "UART1" };
+        let uart_r = uart_roles[g % 4];
+        let i2c_p = if (g / 2) % 2 == 0 { "I2C0" } else { "I2C1" };
+        let i2c_r = i2c_roles[g % 2];
+        let pwm_p = format!("PWM{}", (g / 2) % 8);
+        let pwm_r = if g % 2 == 0 { "A" } else { "B" };
+        let clk_r = clk_roles[g % 4];
+
+        let mut fns = vec![
+            json!({"label": format!("{spi_p}_{spi_r}"), "direction": "bidirectional", "signal": "digital", "drive": "push_pull", "peripheral": spi_p, "role": spi_r, "mux": "F1"}),
+            json!({"label": format!("{uart_p}_{uart_r}"), "direction": "bidirectional", "signal": "digital", "drive": "push_pull", "peripheral": uart_p, "role": uart_r, "mux": "F2"}),
+            json!({"label": format!("{i2c_p}_{i2c_r}"), "direction": "bidirectional", "signal": "digital", "drive": "open_drain", "peripheral": i2c_p, "role": i2c_r, "mux": "F3"}),
+            json!({"label": format!("{pwm_p}_{pwm_r}"), "direction": "bidirectional", "signal": "digital", "drive": "push_pull", "peripheral": pwm_p, "role": pwm_r, "mux": "F4"}),
+            json!({"label": format!("SIO_GPIO{g}"), "direction": "bidirectional", "signal": "digital", "drive": "push_pull", "mux": "F5"}),
+            json!({"label": format!("PIO0_GPIO{g}"), "direction": "bidirectional", "signal": "digital", "drive": "push_pull", "mux": "F6"}),
+            json!({"label": format!("PIO1_GPIO{g}"), "direction": "bidirectional", "signal": "digital", "drive": "push_pull", "mux": "F7"}),
+            json!({"label": format!("USB_OVCUR{g}"), "direction": "input", "signal": "digital", "drive": "none", "mux": "F9"}),
+        ];
+        if g >= 17 {
+            if g >= 26 {
+                let adc_r = adc_roles[g - 26];
+                fns.push(json!({"label": format!("ADC_{adc_r}"), "direction": "input", "signal": "analog", "drive": "none", "peripheral": "ADC", "role": adc_r, "mux": "F8"}));
+            } else {
+                fns.push(json!({"label": format!("CLK_{clk_r}_{g}"), "direction": "bidirectional", "signal": "digital", "drive": "push_pull", "peripheral": "CLOCK", "role": clk_r, "mux": "F8"}));
+            }
+        }
+        rows.push(json!({
+            "number": pad,
+            "name": name,
+            "type": pin_type,
+            "class": "electrical",
+            "gpio": {"port": "GPIO", "index": g},
+            "options": {"pull": ["up", "down", "none"], "speed": ["slow", "fast"], "initial_level": false, "schmitt": true},
+            "functions": fns
+        }));
+    }
+
+    type DedicatedPin<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        Option<(&'a str, &'a str)>,
+        Option<&'a str>,
+    );
+    let dedicated: [DedicatedPin<'_>; 19] = [
+        ("XIN", "Analogue (XOSC)", "input", None, None),
+        ("XOUT", "Analogue (XOSC)", "passive", None, None),
+        ("SWCLK", "Digital In", "input", Some(("SWD", "SWCLK")), None),
+        ("SWD", "Digital IO", "bidirectional", Some(("SWD", "SWDIO")), None),
+        ("RUN", "Digital In (FT)", "input", None, Some("RUN_ALT")),
+        ("USB_DM", "USB IO", "bidirectional", Some(("USB", "DM")), None),
+        ("USB_DP", "USB IO", "bidirectional", Some(("USB", "DP")), None),
+        ("USB_VDD", "", "power_input", None, None),
+        ("ADC_AVDD", "", "power_input", None, None),
+        ("VREG_IN", "", "power_input", None, None),
+        ("VREG_VOUT", "", "power_output", None, None),
+        ("TESTEN", "Digital In", "input", None, None),
+        ("QSPI_SCLK", "Digital IO", "output", Some(("XIP", "SCLK")), None),
+        ("QSPI_SS", "Digital IO", "bidirectional", Some(("XIP", "SS")), Some("BOOTSEL")),
+        ("QSPI_SD0", "Digital IO", "bidirectional", Some(("XIP", "SD0")), None),
+        ("QSPI_SD1", "Digital IO", "bidirectional", Some(("XIP", "SD1")), None),
+        ("QSPI_SD2", "Digital IO", "bidirectional", Some(("XIP", "SD2")), Some("WP_N")),
+        ("QSPI_SD3", "Digital IO", "bidirectional", Some(("XIP", "SD3")), None),
+        ("GND", "", "power_input", None, None),
+    ];
+    for (idx, (name, pin_type, dir, periph, extra_fn)) in dedicated.iter().enumerate() {
+        let pad = &single_pads[30 + idx];
+        table.push_str(&format!("{pad} {name} {pin_type} "));
+        let (sig, drv) = match *dir {
+            "power_input" | "power_output" => ("power", "none"),
+            "passive" => ("analog", "none"),
+            "input" if pin_type.contains("Analogue") => ("analog", "none"),
+            "input" => ("digital", "none"),
+            _ => ("digital", "push_pull"),
+        };
+        let mut f0 = json!({"label": name, "direction": dir, "signal": sig, "drive": drv});
+        if let Some((p, r)) = periph {
+            f0["peripheral"] = json!(p);
+            f0["role"] = json!(r);
+        }
+        let mut fns = vec![f0];
+        if let Some(alt) = extra_fn {
+            fns.push(json!({"label": alt, "direction": "input", "signal": "digital", "drive": "none"}));
+        }
+        rows.push(json!({
+            "number": pad,
+            "name": name,
+            "type": pin_type,
+            "class": "electrical",
+            "functions": fns
+        }));
+    }
+    assert_eq!(rows.len(), 51);
+    let total_fns: usize = rows
+        .iter()
+        .filter_map(|r| r["functions"].as_array().map(Vec::len))
+        .sum();
+    assert_eq!(total_fns, 277);
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("gen_mcu56.pdf");
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            &table,
+            &format!(
+                "PACKAGE OUTLINE QFN-56 56 LEADS 0.5 MM PITCH BODY 8 MM BY 8 MM EXPOSED PAD 6.0 MM {}",
+                "ALL DIMENSIONS IN MILLIMETRES ".repeat(14)
+            ),
+            &format!(
+                "ORDERING INFORMATION GEN-MCU56Q QFN-56 TAPE AND REEL {}",
+                "ORDERABLE PART NUMBERS ".repeat(14)
+            ),
+        ]),
+    )?;
+    let sheet = path.to_string_lossy().into_owned();
+
+    let mut session = profiled_session();
+    let mut seq = 0usize;
+    let mut vote_sample_calls = 0usize;
+    let rows_for_cb = rows.clone();
+    let periphs_for_cb = peripherals.clone();
+
+    let respond: crate::model::wire::Responder = Box::new(move |body: &Value| {
+        let text = body["messages"].to_string();
+        seq += 1;
+        let id = format!("m{seq}");
+        if let Some((from, to)) = rows_asked(body) {
+            let asked: Vec<Value> = rows_for_cb
+                .iter()
+                .skip(from as usize - 1)
+                .take((to + 1).saturating_sub(from) as usize)
+                .cloned()
+                .collect();
+            return Some(says(
+                &id,
+                "pin-table",
+                json!({"pins": asked, "peripherals": periphs_for_cb}),
+            ));
+        }
+        if let Some(at) = text.rfind("Give the rows of pins ") {
+            vote_sample_calls += 1;
+            let rest = &text[at + 22..];
+            let nums_str = rest
+                .split(" of the pin table")
+                .next()
+                .unwrap_or_default();
+            let split_this_sample = vote_sample_calls.is_multiple_of(2);
+            let matched: Vec<Value> = rows_for_cb
+                .iter()
+                .filter(|r| {
+                    let n = r["number"].as_str().unwrap_or_default();
+                    nums_str.split(", ").any(|tok| tok == n) || nums_str.contains(n)
+                })
+                .map(|r| {
+                    let mut copy = r.clone();
+                    // Force splits across vote samples to exercise paginated ShowCard + pin-fix!
+                    if split_this_sample
+                        && let Some(first_fn) = copy["functions"]
+                            .as_array_mut()
+                            .and_then(|a| a.first_mut())
+                    {
+                        let cur = first_fn["direction"].as_str().unwrap_or_default();
+                        let flipped = match cur {
+                            "bidirectional" => "input",
+                            "input" => "output",
+                            "output" => "input",
+                            "power_input" => "power_output",
+                            "power_output" => "power_input",
+                            _ => "input",
+                        };
+                        first_fn["direction"] = json!(flipped);
+                    }
+                    copy
+                })
+                .collect();
+            return Some(says(
+                &id,
+                "pin-vote",
+                json!({"pins": matched, "peripherals": []}),
+            ));
+        }
+        if text.contains("Find the page that shows the part's marking") {
+            return Some(says(&id, "marking-page", json!({"page": 0})));
+        }
+        later_rows(body)?;
+        if text.contains("default or reset state") {
+            Some(says(&id, "pin-defaults", json!({"defaults": []})))
+        } else if text.contains("in each mode the pages describe") {
+            Some(says(&id, "device-modes", json!({"modes": []})))
+        } else if text.contains("List each restriction the datasheet states") {
+            Some(says(&id, "pin-rules", json!({"rules": []})))
+        } else {
+            None
+        }
+    });
+
+    let ran = run_as(
+        &bundle()?,
+        Chooser {
+            // Apply every paginated pin-check ShowCard (plus any final card).
+            acts: vec!["apply"; 40],
+            respond: Some(respond),
+            ..Chooser::default()
+        },
+        sheet,
+        "GenericCorp GEN-MCU56Q",
+        vec![
+            pages("a1", 2),
+            package_shape("a2", "QFN-56", 57, "0.5mm"),
+            says(
+                "a3",
+                "package-values",
+                json!({"params": {}, "stated": {"count": 56, "pitch": {"value": 0.5}}}),
+            ),
+            says("unused", "pin-table", json!({})),
+            says("unused", "pin-defaults", json!({})),
+            says("unused", "device-modes", json!({})),
+            says("unused", "pin-rules", json!({})),
+            says("unused", "marking-page", json!({})),
+        ],
+        &mut session,
+    )?;
+
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(card["pins"], "applied", "{card}\n{}", ran.record);
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    assert!(
+        !ran.record.contains("step.state_too_large"),
+        "{}",
+        ran.record
+    );
+    let pin_check_cards = ran
+        .person
+        .items
+        .iter()
+        .filter(|(layout, _)| layout == "pins")
+        .count();
+    assert!(
+        pin_check_cards >= 2,
+        "expected paginated pin-check ShowCards, saw {pin_check_cards}"
+    );
+
+    // Verify the final published ComponentDefinition preserves ALL 51 terminals
+    // (mapped to all 57 pads), ALL 277 functions, and ALL 19 peripherals!
+    let library = &session.engine().project().library;
+    let comp = library
+        .latest_components()
+        .into_iter()
+        .max_by_key(|c| c.id)
+        .ok_or("missing published component")?;
+    assert_eq!(comp.definition.terminals.len(), 51, "all 51 pin rows must survive");
+    let fn_count: usize = comp
+        .definition
+        .terminals
+        .iter()
+        .filter_map(|t| t.functions().map(|tf| tf.functions.len()))
+        .sum();
+    assert_eq!(fn_count, 277, "all 277 functions must survive");
+    assert_eq!(
+        comp.definition.resources.len(),
+        19,
+        "all 19 peripherals must survive"
+    );
+    let binding_ref = comp
+        .definition
+        .implementations
+        .first()
+        .copied()
+        .ok_or("missing binding")?;
+    let binding = library.binding(binding_ref).ok_or("binding not found")?;
+    assert_eq!(
+        binding.definition.mappings.len(),
+        57,
+        "all 57 package terminals must be mapped"
     );
     Ok(())
 }

@@ -29,6 +29,8 @@ pub struct Work {
     target: u64,
     revision: u64,
     reviewed: bool,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    visual_only: bool,
 }
 
 impl Work {
@@ -329,16 +331,32 @@ pub fn replied(
             let Ok(page) = decoded::<Page>(view, FORM) else {
                 return finish(state, "Cannot read the reference circuit page.");
             };
-            if !crate::modes::stated(&page.text, &state.blueprint.quote) {
+            let caption_found = crate::modes::stated(&page.text, &state.blueprint.quote);
+            let visual_only = !caption_found
+                && !state.blueprint.image.is_empty()
+                && (!crate::searchable(&page.text) || crate::non_marker_chars(&page.text) < 320);
+            if !caption_found && !visual_only {
                 return finish(state, "Could not verify the circuit caption on its page.");
+            }
+            state.blueprint.visual_only = visual_only;
+            if visual_only {
+                state.flag(
+                    "blueprint.visual_only",
+                    None,
+                    format!(
+                        "Page {} has no searchable circuit text; verify the reference circuit visually.",
+                        state.pages.reference_circuit
+                    ),
+                );
             }
             if let Some(bp) = &mut state.blueprint.blueprint {
                 let number = crate::part_number(&state.part);
                 for slot in &mut bp.slots {
-                    if slot
-                        .package_hint
-                        .as_ref()
-                        .is_some_and(|p| !crate::modes::stated(&page.text, p))
+                    if !visual_only
+                        && slot
+                            .package_hint
+                            .as_ref()
+                            .is_some_and(|p| !crate::modes::stated(&page.text, p))
                     {
                         return finish(state, "The cited page does not confirm a package hint.");
                     }
@@ -431,10 +449,17 @@ fn card(state: &State, bp: &Blueprint) -> String {
     }
     json(&Review {
         title: format!("Review the reference circuit for {}", state.part),
-        summary: format!(
-            "Compare each connection with page {}. The device is {}. An asterisk means either terminal. This blueprint describes connectivity only. Attaching it to a block leaves wiring and placement unchanged.",
-            state.pages.reference_circuit, bp.anchor_slot
-        ),
+        summary: if state.blueprint.visual_only {
+            format!(
+                "Page {} has no searchable text; verify the caption and each connection visually against the rendered datasheet image. The device is {}. An asterisk means either terminal. This blueprint describes connectivity only. Attaching it to a block leaves wiring and placement unchanged.",
+                state.pages.reference_circuit, bp.anchor_slot
+            )
+        } else {
+            format!(
+                "Compare each connection with page {}. The device is {}. An asterisk means either terminal. This blueprint describes connectivity only. Attaching it to a block leaves wiring and placement unchanged.",
+                state.pages.reference_circuit, bp.anchor_slot
+            )
+        },
         source: evidence(state),
         slots: bp
             .slots
@@ -616,11 +641,21 @@ fn record(state: &mut State, applied: Option<u64>, why: &str) -> Vec<Request> {
     } else {
         "none".into()
     };
+    let visual_only = state.blueprint.visual_only;
     d.answer = Some(answer(
         &value,
         if checked { "person" } else { "model" },
         summary,
-        if checked {
+        if checked && visual_only {
+            vec![
+                verified(
+                    "on-page",
+                    false,
+                    "Page has no searchable text; caption relies on visual review.",
+                ),
+                verified("pins-checked", true, "Device pin names checked."),
+            ]
+        } else if checked {
             vec![verified(
                 "on-page",
                 true,
@@ -629,13 +664,15 @@ fn record(state: &mut State, applied: Option<u64>, why: &str) -> Vec<Request> {
         } else {
             Vec::new()
         },
-        if checked {
+        if checked && !visual_only {
             Confidence::High
+        } else if checked {
+            Confidence::Medium
         } else {
             Confidence::Low
         },
     ));
-    d.status = if checked {
+    d.status = if checked && (!visual_only || reviewed) {
         Status::Settled
     } else {
         Status::Unverified
@@ -775,6 +812,42 @@ mod tests {
         let edit = answered(&mut s, "blueprint-target", "", r#"{"value":"5"}"#);
         assert!(matches!(edit.as_slice(),[Request::Call{entry,params,..}]
             if entry == "block.set_blueprint" && params.contains(r#""expected_revision":42"#) && params.contains(r#""id":5"#) && params.contains(r#""anchor_slot":"U1""#)));
+        Ok(())
+    }
+
+    #[test]
+    fn image_only_circuit_page_preserves_blueprint_for_visual_review() -> Result<(), String> {
+        let mut s = proposal(FIGURE)?;
+        s.blueprint.image = "blob:page5_png".into();
+        // Image-only PDF returns empty text on page 5, but rendered image was supplied.
+        let reqs = replied(
+            &mut s,
+            "blueprint-cite",
+            String::new(),
+            r#"{"/text":"=== page 5 ===\n\n"}"#,
+            None,
+            false,
+        );
+        assert!(
+            s.blueprint.blueprint.is_some(),
+            "blueprint must not be dropped on image-only page"
+        );
+        assert!(s.blueprint.visual_only);
+        assert!(
+            s.review_notes
+                .iter()
+                .any(|n| n.code == "blueprint.visual_only"),
+            "{:?}",
+            s.review_notes
+        );
+        assert!(matches!(reqs.as_slice(), [Request::Call { .. }]));
+        // Device pin verification still runs and opens the review card with visual notice.
+        let review_reqs = replied(&mut s, "blueprint-pins", String::new(), ROWS, None, false);
+        assert!(
+            matches!(review_reqs.as_slice(), [Request::Item { layout, data, .. }] if layout == FORM && data.contains("no searchable text"))
+        );
+        answered(&mut s, "blueprint-review", KEEP, "{}");
+        assert!(s.blueprint.result().is_some());
         Ok(())
     }
 }

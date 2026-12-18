@@ -1251,14 +1251,458 @@ fn sn74hc595_pinout_output_enable_staging_roundtrip_and_validation() -> Fallible
                 polarity: EnablePolarity::ActiveLow,
             });
         let plan = preview(&engine, &target, &bad_ctrl)?;
-        assert!(
-            plan.findings.iter().any(|f| {
-                f.code == FindingCode::FunctionOutputEnable && f.blocks_stage(Stage::Publish)
-            }),
-            "control '{bad_name}' should fail: {:?}",
-            plan.findings
-        );
+            assert!(
+                plan.findings.iter().any(|f| {
+                    f.code == FindingCode::FunctionOutputEnable && f.blocks_stage(Stage::Publish)
+                }),
+                "control '{bad_name}' should fail: {:?}",
+                plan.findings
+            );
+        }
+
+        Ok(())
     }
 
+#[test]
+fn pin_decorations_round_trip_and_ambiguity_review() -> Fallible<()> {
+    use crate::functions::{Direction, Drive, EnablePolarity, SignalKind};
+    use crate::library::Decorations;
+    use crate::library::pinout::{
+        ClockEdge, PINOUT_FORMAT, PinNumbers, PinPolarity, PinoutClass, PinoutDevice,
+        PinoutFunction, PinoutPeripheral, PinoutPin, PinoutReference, PinoutRole, PinoutVariant,
+    };
+    use std::collections::BTreeMap;
+
+    let mut engine = Engine::default();
+    let doc = PinoutDocument {
+        format: PINOUT_FORMAT,
+        device: PinoutDevice {
+            name: "GEN-SR8".into(),
+            reference: PinoutReference {
+                title: "GEN-SR8 Datasheet".into(),
+                document_revision: None,
+                url: None,
+            },
+        },
+        variants: vec![PinoutVariant {
+            name: "SOIC-8".into(),
+            terminal_count: 8,
+            package_row: None,
+        }],
+        peripherals: vec![PinoutPeripheral {
+            label: "SPI0".into(),
+            kind: Some("spi".into()),
+            interface: Some("spi".into()),
+            roles: vec![PinoutRole {
+                label: "sck".into(),
+                signal: Some("SCK".into()),
+                capacity: 1,
+                required_when_used: false,
+                interface_role: Some("sck".into()),
+            }],
+        }],
+        pins: vec![
+            // 1. Explicit active_low polarity (plain name, no slash/hash) -> inverted bubble
+            PinoutPin {
+                row: "r1".into(),
+                number: BTreeMap::from([("SOIC-8".into(), PinNumbers::from("1"))]),
+                name: "CLR".into(),
+                class: PinoutClass::Electrical,
+                gpio: None,
+                options: Default::default(),
+                polarity: Some(PinPolarity::ActiveLow),
+                clock_edge: None,
+                functions: vec![PinoutFunction {
+                    label: "CLR".into(),
+                    direction: Direction::Input,
+                    signal: SignalKind::Digital,
+                    drive: Drive::None,
+                    output_enable: None,
+                    peripheral: None,
+                    role: None,
+                    mux: None,
+                    mux_table: None,
+                    voltage_min_mv: None,
+                    voltage_max_mv: None,
+                    current_max_ua: None,
+                    max_rate_khz: None,
+                    min_edge_ps: None,
+                }],
+                default: None,
+                source: None,
+                uncertain: false,
+                note: Some("Active-low shift register clear".into()),
+            },
+            // 2. Explicit rising clock_edge -> clock triangle only
+            PinoutPin {
+                row: "r2".into(),
+                number: BTreeMap::from([("SOIC-8".into(), PinNumbers::from("2"))]),
+                name: "SRCLK".into(),
+                class: PinoutClass::Electrical,
+                gpio: None,
+                options: Default::default(),
+                polarity: None,
+                clock_edge: Some(ClockEdge::Rising),
+                functions: vec![PinoutFunction {
+                    label: "SRCLK".into(),
+                    direction: Direction::Input,
+                    signal: SignalKind::Digital,
+                    drive: Drive::None,
+                    output_enable: None,
+                    peripheral: None,
+                    role: None,
+                    mux: None,
+                    mux_table: None,
+                    voltage_min_mv: None,
+                    voltage_max_mv: None,
+                    current_max_ua: None,
+                    max_rate_khz: None,
+                    min_edge_ps: None,
+                }],
+                default: None,
+                source: None,
+                uncertain: false,
+                note: None,
+            },
+            // 3. Explicit falling clock_edge -> BOTH clock triangle AND inversion bubble
+            PinoutPin {
+                row: "r3".into(),
+                number: BTreeMap::from([("SOIC-8".into(), PinNumbers::from("3"))]),
+                name: "LATCH".into(),
+                class: PinoutClass::Electrical,
+                gpio: None,
+                options: Default::default(),
+                polarity: None,
+                clock_edge: Some(ClockEdge::Falling),
+                functions: vec![PinoutFunction {
+                    label: "LATCH".into(),
+                    direction: Direction::Input,
+                    signal: SignalKind::Digital,
+                    drive: Drive::None,
+                    output_enable: None,
+                    peripheral: None,
+                    role: None,
+                    mux: None,
+                    mux_table: None,
+                    voltage_min_mv: None,
+                    voltage_max_mv: None,
+                    current_max_ua: None,
+                    max_rate_khz: None,
+                    min_edge_ps: None,
+                }],
+                default: None,
+                source: None,
+                uncertain: false,
+                note: None,
+            },
+            // 4. Tri-state output controlled by OE (active_low) -> pin 5 gets inverted bubble
+            PinoutPin {
+                row: "r4".into(),
+                number: BTreeMap::from([("SOIC-8".into(), PinNumbers::from("4"))]),
+                name: "QA".into(),
+                class: PinoutClass::Electrical,
+                gpio: None,
+                options: Default::default(),
+                polarity: None,
+                clock_edge: None,
+                functions: vec![PinoutFunction {
+                    label: "QA".into(),
+                    direction: Direction::Output,
+                    signal: SignalKind::Digital,
+                    drive: Drive::TriState,
+                    output_enable: Some(crate::library::pinout::PinoutOutputEnable {
+                        control: "OE".into(),
+                        polarity: EnablePolarity::ActiveLow,
+                    }),
+                    peripheral: None,
+                    role: None,
+                    mux: None,
+                    mux_table: None,
+                    voltage_min_mv: None,
+                    voltage_max_mv: None,
+                    current_max_ua: None,
+                    max_rate_khz: None,
+                    min_edge_ps: None,
+                }],
+                default: None,
+                source: None,
+                uncertain: false,
+                note: None,
+            },
+            // 5. Plain-named OE referenced as active_low by output_enable -> inverted bubble
+            PinoutPin {
+                row: "r5".into(),
+                number: BTreeMap::from([("SOIC-8".into(), PinNumbers::from("5"))]),
+                name: "OE".into(),
+                class: PinoutClass::Electrical,
+                gpio: None,
+                options: Default::default(),
+                polarity: None,
+                clock_edge: None,
+                functions: vec![PinoutFunction {
+                    label: "OE".into(),
+                    direction: Direction::Input,
+                    signal: SignalKind::Digital,
+                    drive: Drive::None,
+                    output_enable: None,
+                    peripheral: None,
+                    role: None,
+                    mux: None,
+                    mux_table: None,
+                    voltage_min_mv: None,
+                    voltage_max_mv: None,
+                    current_max_ua: None,
+                    max_rate_khz: None,
+                    min_edge_ps: None,
+                }],
+                default: None,
+                source: None,
+                uncertain: false,
+                note: None,
+            },
+            // 6. Clock peripheral role (`sck`) -> clock triangle even without clock_edge
+            PinoutPin {
+                row: "r6".into(),
+                number: BTreeMap::from([("SOIC-8".into(), PinNumbers::from("6"))]),
+                name: "BUS_S".into(),
+                class: PinoutClass::Electrical,
+                gpio: None,
+                options: Default::default(),
+                polarity: None,
+                clock_edge: None,
+                functions: vec![PinoutFunction {
+                    label: "SPI0_SCK".into(),
+                    direction: Direction::Input,
+                    signal: SignalKind::Digital,
+                    drive: Drive::None,
+                    output_enable: None,
+                    peripheral: Some("SPI0".into()),
+                    role: Some("sck".into()),
+                    mux: None,
+                    mux_table: None,
+                    voltage_min_mv: None,
+                    voltage_max_mv: None,
+                    current_max_ua: None,
+                    max_rate_khz: None,
+                    min_edge_ps: None,
+                }],
+                default: None,
+                source: None,
+                uncertain: false,
+                note: None,
+            },
+            // 7. Ambiguous active-low prose note without explicit polarity -> AmbiguousDecoration
+            PinoutPin {
+                row: "r7".into(),
+                number: BTreeMap::from([("SOIC-8".into(), PinNumbers::from("7"))]),
+                name: "ENABLE".into(),
+                class: PinoutClass::Electrical,
+                gpio: None,
+                options: Default::default(),
+                polarity: None,
+                clock_edge: None,
+                functions: vec![PinoutFunction {
+                    label: "ENABLE".into(),
+                    direction: Direction::Input,
+                    signal: SignalKind::Digital,
+                    drive: Drive::None,
+                    output_enable: None,
+                    peripheral: None,
+                    role: None,
+                    mux: None,
+                    mux_table: None,
+                    voltage_min_mv: None,
+                    voltage_max_mv: None,
+                    current_max_ua: None,
+                    max_rate_khz: None,
+                    min_edge_ps: None,
+                }],
+                default: None,
+                source: None,
+                uncertain: false,
+                note: Some("Active low enable input".into()),
+            },
+            // 8. Ambiguous clock-named pin without clock_edge or clock role -> AmbiguousDecoration
+            PinoutPin {
+                row: "r8".into(),
+                number: BTreeMap::from([("SOIC-8".into(), PinNumbers::from("8"))]),
+                name: "RCLK".into(),
+                class: PinoutClass::Electrical,
+                gpio: None,
+                options: Default::default(),
+                polarity: None,
+                clock_edge: None,
+                functions: vec![PinoutFunction {
+                    label: "RCLK".into(),
+                    direction: Direction::Input,
+                    signal: SignalKind::Digital,
+                    drive: Drive::None,
+                    output_enable: None,
+                    peripheral: None,
+                    role: None,
+                    mux: None,
+                    mux_table: None,
+                    voltage_min_mv: None,
+                    voltage_max_mv: None,
+                    current_max_ua: None,
+                    max_rate_khz: None,
+                    min_edge_ps: None,
+                }],
+                default: None,
+                source: None,
+                uncertain: false,
+                note: None,
+            },
+        ],
+        rules: Vec::new(),
+    };
+
+    let target = PinoutTarget::New {
+        name: "GEN-SR8".into(),
+        row: None,
+    };
+    let plan = preview(&engine, &target, &doc)?;
+    let ambig_rows: Vec<&str> = plan
+        .review
+        .iter()
+        .filter(|r| {
+            r.reason == ReviewReason::Uncertain && r.message.starts_with("Ambiguous decoration:")
+        })
+        .map(|r| r.row.as_str())
+        .collect();
+    assert_eq!(ambig_rows, vec!["r7", "r8"], "{:?}", plan.review);
+
+    let applied = apply(&mut engine, &target, &doc, plan.base, PinoutAccept::All)?;
+    let comp_id = *applied.drafts.first().ok_or("component")?;
+    let sym_id = *applied.drafts.get(1).ok_or("symbol")?;
+    let comp = component(&engine, comp_id)?;
+    let sym = match &engine.drafts().get(sym_id).ok_or("symbol draft")?.definition {
+        Definition::Symbol(s) => s,
+        other => return Err(format!("expected symbol, got {other:?}").into()),
+    };
+    let dec_of = |name: &str| -> Result<Decorations, String> {
+        let tid = comp
+            .terminals
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| format!("missing terminal {name}"))?
+            .id;
+        sym.units
+            .iter()
+            .flat_map(|u| u.pins.iter())
+            .find(|p| p.terminal == tid)
+            .map(|p| p.decorations)
+            .ok_or_else(|| format!("missing symbol pin {name}"))
+    };
+    assert_eq!(
+        dec_of("CLR")?,
+        Decorations {
+            inverted: true,
+            clock: false
+        }
+    );
+    assert_eq!(
+        dec_of("SRCLK")?,
+        Decorations {
+            inverted: false,
+            clock: true
+        }
+    );
+    assert_eq!(
+        dec_of("LATCH")?,
+        Decorations {
+            inverted: true,
+            clock: true
+        }
+    );
+    assert_eq!(
+        dec_of("QA")?,
+        Decorations {
+            inverted: false,
+            clock: false
+        }
+    );
+    assert_eq!(
+        dec_of("OE")?,
+        Decorations {
+            inverted: true,
+            clock: false
+        }
+    );
+    assert_eq!(
+        dec_of("BUS_S")?,
+        Decorations {
+            inverted: false,
+            clock: true
+        }
+    );
+    assert_eq!(
+        dec_of("ENABLE")?,
+        Decorations {
+            inverted: false,
+            clock: false
+        }
+    );
+    assert_eq!(
+        dec_of("RCLK")?,
+        Decorations {
+            inverted: false,
+            clock: false
+        }
+    );
+
+    // Re-importing onto the existing draft with ENABLE active_low and RCLK rising
+    // updates the existing symbol draft's Pin.decorations in place and clears the review items.
+    let mut updated = doc.clone();
+    updated.pins[6].polarity = Some(PinPolarity::ActiveLow);
+    updated.pins[7].clock_edge = Some(ClockEdge::Rising);
+    let draft_target = PinoutTarget::Draft { id: comp_id };
+    let plan2 = preview(&engine, &draft_target, &updated)?;
+    assert!(
+        !plan2.review.iter().any(|r| {
+            r.reason == ReviewReason::Uncertain && r.message.starts_with("Ambiguous decoration:")
+        }),
+        "{:?}",
+        plan2.review
+    );
+    apply(
+        &mut engine,
+        &draft_target,
+        &updated,
+        plan2.base,
+        PinoutAccept::All,
+    )?;
+    let sym2 = match &engine.drafts().get(sym_id).ok_or("symbol draft 2")?.definition {
+        Definition::Symbol(s) => s,
+        other => return Err(format!("expected symbol, got {other:?}").into()),
+    };
+    let dec2_of = |name: &str| -> Result<Decorations, String> {
+        let tid = comp
+            .terminals
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| format!("missing terminal {name}"))?
+            .id;
+        sym2.units
+            .iter()
+            .flat_map(|u| u.pins.iter())
+            .find(|p| p.terminal == tid)
+            .map(|p| p.decorations)
+            .ok_or_else(|| format!("missing symbol pin {name}"))
+    };
+    assert_eq!(
+        dec2_of("ENABLE")?,
+        Decorations {
+            inverted: true,
+            clock: false
+        }
+    );
+    assert_eq!(
+        dec2_of("RCLK")?,
+        Decorations {
+            inverted: false,
+            clock: true
+        }
+    );
     Ok(())
 }

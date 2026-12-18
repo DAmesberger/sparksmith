@@ -333,6 +333,7 @@ impl RankIndex {
     }
 
     /// Compact MPN / alphanumeric code prefix match (`"AP2112K33"` -> `"AP2112K-3.3TRG1"`).
+    /// Used for free-text queries where matching a component's alphanumeric name is helpful.
     pub(super) fn compact_mpn_matches(&self, doc_idx: usize, compact_query: &str) -> bool {
         if compact_query.len() < 4
             || !(compact_query.bytes().any(|b| b.is_ascii_digit())
@@ -347,6 +348,23 @@ impl RankIndex {
             .as_deref()
             .is_some_and(|m| m.starts_with(compact_query) || m.contains(compact_query))
             || doc.compact_name.starts_with(compact_query)
+    }
+
+    /// Strict compact MPN match for explicit `mpn:<value>` filters: checks ONLY
+    /// `doc.compact_mpn` and never falls back to a generic component's `name`.
+    pub(super) fn compact_mpn_only_matches(&self, doc_idx: usize, compact_query: &str) -> bool {
+        if compact_query.len() < 4
+            || !(compact_query.bytes().any(|b| b.is_ascii_digit())
+                && compact_query.bytes().any(|b| b.is_ascii_alphabetic()))
+        {
+            return false;
+        }
+        let Some(doc) = self.docs.get(doc_idx) else {
+            return false;
+        };
+        doc.compact_mpn
+            .as_deref()
+            .is_some_and(|m| m.starts_with(compact_query) || m.contains(compact_query))
     }
 
     /// Best typo correction for `word` from the corpus vocabulary using trigrams

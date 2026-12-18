@@ -199,6 +199,26 @@ pub struct PinoutOptions {
     pub schmitt: bool,
 }
 
+/// Structured active-level polarity of a pin (`active_low` drives a schematic
+/// symbol inversion bubble).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PinPolarity {
+    ActiveHigh,
+    ActiveLow,
+}
+
+/// Structured clock-edge sensitivity of a clock pin (`rising`/`falling`/`both`
+/// drives a schematic symbol clock triangle; `falling` also adds an inversion
+/// bubble unless `polarity` explicitly overrides it).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockEdge {
+    Rising,
+    Falling,
+    Both,
+}
+
 /// One pin row.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -220,6 +240,12 @@ pub struct PinoutPin {
     pub gpio: Option<GpioRef>,
     #[serde(default)]
     pub options: PinoutOptions,
+    /// Structured active-level polarity (`active_low` / `active_high`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polarity: Option<PinPolarity>,
+    /// Structured clock-edge sensitivity (`rising` / `falling` / `both`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_edge: Option<ClockEdge>,
     /// An electrical row's 1–32 functions; none for `device_nc` and
     /// `reserved`. A row with one function is fixed: it is always active.
     /// A pin that takes a peripheral in one mode and is tied off in

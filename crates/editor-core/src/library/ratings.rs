@@ -17,6 +17,7 @@ use crate::fields::{
 };
 use crate::model::Document;
 use crate::quantity;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Split an optional inline `@ condition1, condition2` suffix from a printed
@@ -271,19 +272,28 @@ pub(crate) fn apply_datasheet(
             "Give the datasheet title and at most 64 ratings".into(),
         ));
     }
-    let id = part.next_local;
-    part.next_local += 1;
-    part.references.push(Reference {
-        id,
-        kind: ReferenceKind::Datasheet,
-        title: sheet.title.clone(),
-        url: None,
-        document_revision: None,
-        asset: None,
-        licence: None,
-        provenance: Default::default(),
-    });
-    part.provenance.basis = Basis::FromReference(id);
+    let ref_id = if let Some(existing) = part
+        .references
+        .iter()
+        .find(|r| r.kind == ReferenceKind::Datasheet && r.title == sheet.title)
+    {
+        existing.id
+    } else {
+        let id = part.next_local;
+        part.next_local += 1;
+        part.references.push(Reference {
+            id,
+            kind: ReferenceKind::Datasheet,
+            title: sheet.title.clone(),
+            url: None,
+            document_revision: None,
+            asset: None,
+            licence: None,
+            provenance: Default::default(),
+        });
+        id
+    };
+    part.provenance.basis = Basis::FromReference(ref_id);
     if sheet.ratings.is_empty() {
         return Ok(());
     }
@@ -301,6 +311,7 @@ pub(crate) fn apply_datasheet(
     let draft = document.drafts.get(component).ok_or_else(|| {
         Error::Invalid("Draft the component before adding datasheet ratings".into())
     })?;
+    let mut seen_fields = BTreeSet::new();
     for rating in &sheet.ratings {
         let field = std_fields
             .local(library, &rating.field)
@@ -326,20 +337,25 @@ pub(crate) fn apply_datasheet(
         })?;
         let conditions = collect_conditions(&rating.conditions, inline_conditions)?;
         let citation = validate_citation(rating.citation.as_ref())?;
-        if part.specs.iter().any(|s| s.field.id == field.id) {
+        if !seen_fields.insert(field.id) {
             return Err(Error::Invalid(format!(
                 "Repeated rating ‘{}’",
                 rating.field
             )));
         }
-        part.specs.push(RatedSpec {
+        let spec = RatedSpec {
             field,
             value,
             meaning: rating.meaning,
             kind: rating_kind,
             conditions,
             citation,
-        });
+        };
+        if let Some(existing) = part.specs.iter_mut().find(|s| s.field.id == field.id) {
+            *existing = spec;
+        } else {
+            part.specs.push(spec);
+        }
         if let Some(old) = body.field(field.id) {
             if old.field != field {
                 return Err(Error::Invalid(
