@@ -340,6 +340,7 @@ fn a_retired_local_id_is_never_reused() -> Result<()> {
                     crate::functions::Direction::Input,
                 ),
             ),
+            note: None,
         })
     })?;
     with(&mut engine, f.symbol, symbol_body, |s| {
@@ -463,6 +464,7 @@ fn empty_and_contradictory_drafts_persist_but_nan_and_oversize_are_rejected() ->
                 id: TerminalId(i),
                 name: i.to_string(),
                 class: passive(),
+                note: None,
             })
             .collect()
     });

@@ -65,6 +65,7 @@ fn build_ui_pin_swap_engine() -> Result<(Engine, Id), Box<dyn std::error::Error>
             gpio: None,
             options: vec![],
         }),
+        note: None,
     };
     let mk_pad = |i: u32, x: f64, y: f64| -> Result<Pad, sparksmith_core::Error> {
         Ok(Pad {
@@ -220,6 +221,7 @@ fn build_ui_pin_swap_engine() -> Result<(Engine, Id), Box<dyn std::error::Error>
                         FunctionId(10 + i),
                         Direction::Passive,
                     )),
+                    note: None,
                 })
                 .collect(),
             representations: vec![SymbolRef {

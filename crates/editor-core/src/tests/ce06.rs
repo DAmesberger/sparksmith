@@ -249,6 +249,7 @@ fn mcu_component(lineages: &Mcu) -> ComponentDefinition {
                 id: TerminalId(id),
                 name: format!("P{id}"),
                 class,
+                note: None,
             })
             .collect(),
         resources: vec![

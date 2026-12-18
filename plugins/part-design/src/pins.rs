@@ -44,8 +44,20 @@ pub struct RoleKind {
 }
 /// Most rows one model request reads.
 pub const CHUNK: u32 = 40;
+/// Most bytes of a pin note (`editor-core::library::pinout::MAX_PINOUT_NOTE`).
+const MAX_PINOUT_NOTE: usize = 1024;
 /// Most functions one row lists (`library.pinout_preview`'s bound).
 const MAX_FUNCTIONS: usize = 32;
+/// Most operating conditions one function or electrical fact may carry (`editor-core::functions::MAX_ELECTRICAL_CONDITIONS`).
+const MAX_ELECTRICAL_CONDITIONS: usize = 16;
+/// Most per-fact electrical citations one function may carry (`editor-core::functions::MAX_ELECTRICAL_FACTS`).
+const MAX_ELECTRICAL_FACTS: usize = 16;
+/// Most bytes of an electrical source/table/location/condition (`editor-core::functions::MAX_ELECTRICAL_SOURCE`).
+const MAX_ELECTRICAL_SOURCE: usize = 256;
+/// Most bytes of an electrical fact quote (`editor-core::functions::MAX_ELECTRICAL_QUOTE`).
+const MAX_ELECTRICAL_QUOTE: usize = 512;
+/// Most bytes of an electrical fact parameter or value (`editor-core::functions::MAX_INTERFACE_ID`).
+const MAX_INTERFACE_ID: usize = 64;
 /// The directions a pinout function takes.
 const DIRECTIONS: [&str; 6] = [
     "input",
@@ -108,6 +120,31 @@ struct Options {
 struct OutputEnable {
     control: String,
     polarity: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct ElectricalSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    table: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct ElectricalFact {
+    parameter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    conditions: Vec<String>,
 }
 
 /// A pin's number, as text or as a whole number. Read by hand, not as an
@@ -191,9 +228,17 @@ struct Function {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     current_max_ua: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     max_rate_khz: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     min_edge_ps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    electrical_source: Option<ElectricalSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    electrical_conditions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    electrical_facts: Vec<ElectricalFact>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -714,6 +759,23 @@ pub fn too_large(state: &mut State, what: &str) -> Vec<Request> {
     }
 }
 
+/// Normalize a single-line electrical citation/condition string by collapsing
+/// line-wrap whitespace control characters and trimming.
+fn clean_electrical_text(raw: &str) -> String {
+    raw.replace(['\r', '\n', '\t'], " ").trim().to_string()
+}
+
+/// Validate a bounded, single-line electrical text field after normalization.
+fn check_electrical_text(field: &str, text: &str, max_bytes: usize) -> Result<(), String> {
+    if text.len() > max_bytes {
+        return Err(format!("{field} exceeds {max_bytes} bytes"));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(format!("{field} contains control characters"));
+    }
+    Ok(())
+}
+
 /// Keep unknown output drive explicit for the core's
 /// `function.drive_unspecified` finding, including for legacy answers.
 fn electrical(function: &mut Function, code: &str) -> Result<(), String> {
@@ -760,6 +822,109 @@ fn electrical(function: &mut Function, code: &str) -> Result<(), String> {
     {
         return Err("voltage_min_mv exceeds voltage_max_mv".into());
     }
+    if let Some(raw_kind) = function.current_kind.take() {
+        let trimmed = raw_kind.trim();
+        if !trimmed.is_empty() {
+            let lower = trimmed.to_ascii_lowercase();
+            match lower.as_str() {
+                "capability" | "limit" => function.current_kind = Some(lower),
+                _ => {
+                    return Err(format!(
+                        "current_kind must be capability or limit, not \"{trimmed}\""
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(mut source) = function.electrical_source.take() {
+        let table = source
+            .table
+            .take()
+            .map(|t| clean_electrical_text(&t))
+            .filter(|t| !t.is_empty());
+        if let Some(ref t) = table {
+            check_electrical_text("electrical_source.table", t, MAX_ELECTRICAL_SOURCE)?;
+        }
+        let page = source.page.filter(|&p| p > 0);
+        if page.is_some() || table.is_some() {
+            function.electrical_source = Some(ElectricalSource { page, table });
+        }
+    }
+    let mut cleaned_conditions = Vec::new();
+    for raw in core::mem::take(&mut function.electrical_conditions) {
+        let text = clean_electrical_text(&raw);
+        if text.is_empty() {
+            continue;
+        }
+        check_electrical_text("electrical_conditions", &text, MAX_ELECTRICAL_SOURCE)?;
+        cleaned_conditions.push(text);
+    }
+    if cleaned_conditions.len() > MAX_ELECTRICAL_CONDITIONS {
+        return Err(format!(
+            "electrical_conditions lists more than {MAX_ELECTRICAL_CONDITIONS} entries"
+        ));
+    }
+    function.electrical_conditions = cleaned_conditions;
+    let mut cleaned_facts = Vec::new();
+    for mut fact in core::mem::take(&mut function.electrical_facts) {
+        let parameter = clean_electrical_text(&fact.parameter);
+        if parameter.is_empty() {
+            return Err("electrical_facts entry needs a non-empty parameter".into());
+        }
+        check_electrical_text("electrical_facts.parameter", &parameter, MAX_INTERFACE_ID)?;
+        let value = fact
+            .value
+            .take()
+            .map(|v| clean_electrical_text(&v))
+            .filter(|v| !v.is_empty());
+        if let Some(ref v) = value {
+            check_electrical_text("electrical_facts.value", v, MAX_INTERFACE_ID)?;
+        }
+        let location = fact
+            .location
+            .take()
+            .map(|l| clean_electrical_text(&l))
+            .filter(|l| !l.is_empty());
+        if let Some(ref l) = location {
+            check_electrical_text("electrical_facts.location", l, MAX_ELECTRICAL_SOURCE)?;
+        }
+        let quote = fact
+            .quote
+            .take()
+            .map(|q| clean_electrical_text(&q))
+            .filter(|q| !q.is_empty());
+        if let Some(ref q) = quote {
+            check_electrical_text("electrical_facts.quote", q, MAX_ELECTRICAL_QUOTE)?;
+        }
+        let mut conditions = Vec::new();
+        for raw_c in core::mem::take(&mut fact.conditions) {
+            let c = clean_electrical_text(&raw_c);
+            if c.is_empty() {
+                continue;
+            }
+            check_electrical_text("electrical_facts.conditions", &c, MAX_ELECTRICAL_SOURCE)?;
+            conditions.push(c);
+        }
+        if conditions.len() > MAX_ELECTRICAL_CONDITIONS {
+            return Err(format!(
+                "electrical_facts entry lists more than {MAX_ELECTRICAL_CONDITIONS} conditions"
+            ));
+        }
+        cleaned_facts.push(ElectricalFact {
+            parameter,
+            value,
+            page: fact.page.filter(|&p| p > 0),
+            location,
+            quote,
+            conditions,
+        });
+    }
+    if cleaned_facts.len() > MAX_ELECTRICAL_FACTS {
+        return Err(format!(
+            "electrical_facts lists more than {MAX_ELECTRICAL_FACTS} entries"
+        ));
+    }
+    function.electrical_facts = cleaned_facts;
     function.drive = drive.into();
     Ok(())
 }
@@ -837,7 +1002,7 @@ struct Span {
 
 fn span(state: &State, page: Option<u32>) -> Span {
     Span {
-        page: page.unwrap_or(state.pages.pin_table),
+        page: page.filter(|&p| p > 0).unwrap_or(state.pages.pin_table),
         table: "pin table",
     }
 }
@@ -1141,8 +1306,7 @@ pub fn type_check(state: &State, row: &Seen) -> (bool, String) {
 
 /// The printed type (or, without one, the name) on the pin table's page.
 fn printed_evidence(state: &State, row: &Seen) -> Evidence {
-    let mut evidence = page(state, &row.name);
-    evidence.page = row.page.unwrap_or(evidence.page);
+    let mut evidence = row_page(state, row);
     if state.pin_page_diagram {
         evidence.location = "pin diagram (visual)".into();
     } else if !no_type(&row.code) {
@@ -1638,7 +1802,11 @@ fn rows_from_chunk(chunk: &Chunk, wanted_numbers: &[String]) -> Vec<Seen> {
             options: row.options.clone(),
             polarity: clean_polarity(row.polarity.as_deref()).ok().flatten(),
             clock_edge: clean_clock_edge(row.clock_edge.as_deref()).ok().flatten(),
-            note: row.note.clone(),
+            note: row
+                .note
+                .as_deref()
+                .map(clean_electrical_text)
+                .filter(|n| !n.is_empty()),
         };
         by_number.insert(number, seen);
     }
@@ -1812,6 +1980,15 @@ fn chunk_edit(
             .map_err(|why| format!("Pin {number}: {why}"))?;
         let clock_edge = clean_clock_edge(row.clock_edge.as_deref())
             .map_err(|why| format!("Pin {number}: {why}"))?;
+        let note = row
+            .note
+            .as_deref()
+            .map(clean_electrical_text)
+            .filter(|n| !n.is_empty());
+        if let Some(ref n) = note {
+            check_electrical_text("note", n, MAX_PINOUT_NOTE)
+                .map_err(|why| format!("Pin {number}: {why}."))?;
+        }
         if class != "electrical" && (row.gpio.is_some() || row.options.is_some()) {
             return Err(format!(
                 "Pin {number}: only electrical pins take GPIO or options."
@@ -1834,7 +2011,7 @@ fn chunk_edit(
             read.functions = functions.clone();
             read.gpio = row.gpio.clone();
             read.options = row.options.clone();
-            read.note = row.note.clone();
+            read.note = note.clone();
         }
         seen.push(read);
         pins.push(EditPin {
@@ -1847,7 +2024,7 @@ fn chunk_edit(
             options: row.options.clone(),
             polarity,
             clock_edge,
-            note: row.note.clone(),
+            note,
             source: span(state, row.page),
         });
     }
@@ -2846,6 +3023,10 @@ fn conflicting_electrical(row: &Seen, sample: &Row) -> bool {
             || differs(candidate.voltage_min_mv, written.voltage_min_mv)
             || differs(candidate.voltage_max_mv, written.voltage_max_mv)
             || differs(candidate.current_max_ua, written.current_max_ua)
+            || differs(
+                candidate.current_kind.as_deref(),
+                written.current_kind.as_deref(),
+            )
             || differs(candidate.max_rate_khz, written.max_rate_khz)
             || differs(candidate.min_edge_ps, written.min_edge_ps)
     })
@@ -2871,6 +3052,170 @@ pub fn start_vote(state: &mut State) -> Vec<Request> {
     counted(state)
 }
 
+/// Expand a row's printed pin-number expression (`"1, 10, 22"`, `"72~74"`,
+/// `"A1-A3; B2"`, `"EP-1"`) into individual member designations.
+fn row_members(text: &str) -> Vec<String> {
+    const MAX_MEMBERS: usize = 256;
+    fn split_alpha_num(token: &str) -> Option<(&str, u32)> {
+        let at = token.find(|c: char| c.is_ascii_digit())?;
+        let (letters, digits) = token.split_at(at);
+        if letters.chars().any(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Some((letters, digits.parse().ok()?))
+    }
+    let mut out = Vec::new();
+    for token in text
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let ranged = token.split_once('~').or_else(|| {
+            token.split_once('-').filter(|(a, b)| {
+                split_alpha_num(a.trim()).is_some() && split_alpha_num(b.trim()).is_some()
+            })
+        });
+        if let Some((a, b)) = ranged
+            && let (Some((la, from)), Some((lb, to))) =
+                (split_alpha_num(a.trim()), split_alpha_num(b.trim()))
+            && la == lb
+            && to >= from
+        {
+            let count = usize::try_from(to - from + 1).unwrap_or(usize::MAX);
+            if out.len().saturating_add(count) <= MAX_MEMBERS {
+                out.extend((from..=to).map(|n| format!("{la}{n}")));
+                continue;
+            }
+        }
+        if out.len() < MAX_MEMBERS {
+            out.push(token.to_string());
+        }
+    }
+    if out.is_empty() && !text.trim().is_empty() {
+        out.push(text.trim().to_string());
+    }
+    out
+}
+
+/// Whether two pin-number expressions share at least one member designation.
+fn numbers_overlap(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let ma = row_members(a);
+    let mb = row_members(b);
+    ma.iter().any(|x| mb.iter().any(|y| x == y))
+}
+
+/// Look up a single vote sample's directions for `row_number`, expanding
+/// grouped rows (`"1, 10, 22, 33, 42, 49"`) across individual member keys.
+/// Returns `(Some(dirs), summary)` only when EVERY member is present in
+/// `sample` and all members agree on the exact same sorted direction list.
+fn sample_row_vote(
+    sample: &BTreeMap<String, Vec<String>>,
+    row_number: &str,
+) -> (Option<Vec<String>>, String) {
+    let members = row_members(row_number);
+    if members.len() <= 1 {
+        let direct = sample
+            .get(row_number)
+            .or_else(|| members.first().and_then(|m| sample.get(m)));
+        return match direct {
+            Some(dirs) => (
+                Some(dirs.clone()),
+                if dirs.is_empty() {
+                    "nothing".into()
+                } else {
+                    dirs.join(", ")
+                },
+            ),
+            None => (None, "nothing".into()),
+        };
+    }
+    if let Some(dirs) = sample.get(row_number) {
+        return (
+            Some(dirs.clone()),
+            if dirs.is_empty() {
+                "nothing".into()
+            } else {
+                dirs.join(", ")
+            },
+        );
+    }
+    let mut per_member: BTreeMap<&str, Vec<&Vec<String>>> = BTreeMap::new();
+    for member in &members {
+        per_member.insert(member.as_str(), Vec::new());
+    }
+    for (sample_key, dirs) in sample {
+        for sk in row_members(sample_key) {
+            if let Some(slot) = per_member.get_mut(sk.as_str()) {
+                slot.push(dirs);
+            }
+        }
+    }
+    let mut missing: Vec<&str> = Vec::new();
+    let mut unified: Option<&Vec<String>> = None;
+    let mut conflicting = false;
+    let mut present_summary: Vec<String> = Vec::new();
+    for member in &members {
+        let hits = per_member
+            .get(member.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let Some(&first) = hits.first() else {
+            missing.push(member.as_str());
+            continue;
+        };
+        if hits.iter().any(|d| *d != first) {
+            conflicting = true;
+            present_summary.push(format!("{member}: conflict"));
+            continue;
+        }
+        match unified {
+            None => unified = Some(first),
+            Some(prev) if prev != first => conflicting = true,
+            Some(_) => {}
+        }
+        let label = if first.is_empty() {
+            "nothing".to_string()
+        } else {
+            first.join(", ")
+        };
+        present_summary.push(format!("{member}: {label}"));
+    }
+    if missing.is_empty() && !conflicting {
+        if let Some(dirs) = unified {
+            return (
+                Some(dirs.clone()),
+                if dirs.is_empty() {
+                    "nothing".into()
+                } else {
+                    dirs.join(", ")
+                },
+            );
+        }
+        return (None, "nothing".into());
+    }
+    if present_summary.is_empty() {
+        return (None, "nothing".into());
+    }
+    if !conflicting
+        && let Some(dirs) = unified
+    {
+        let label = if dirs.is_empty() {
+            "nothing".to_string()
+        } else {
+            dirs.join(", ")
+        };
+        return (None, format!("{label} (missing {})", missing.join(", ")));
+    }
+    let mut parts = present_summary;
+    if !missing.is_empty() {
+        parts.push(format!("missing {}", missing.join(", ")));
+    }
+    (None, parts.join("; "))
+}
+
 /// Extract one vote sample's directions per pin number from a decoded `Chunk`,
 /// flagging electrical conflicts against `vote_rows`.
 fn read_sample_chunk(state: &mut State, chunk: &Chunk, vote_rows: &[Seen]) -> SampleReading {
@@ -2879,7 +3224,7 @@ fn read_sample_chunk(state: &mut State, chunk: &Chunk, vote_rows: &[Seen]) -> Sa
         let number = row.number.text();
         if vote_rows
             .iter()
-            .any(|seen| seen.number == number && conflicting_electrical(seen, row))
+            .any(|seen| numbers_overlap(&seen.number, &number) && conflicting_electrical(seen, row))
         {
             let note = format!(
                 "Pin {number} has conflicting readings for signal, drive, output enable or operating limits."
@@ -3052,22 +3397,24 @@ fn score_vote_batch(
     for row in &batch_rows {
         let mut written = row.directions.clone();
         written.sort();
-        let given: Vec<Vec<String>> = readings
+        let outcomes: Vec<(Option<Vec<String>>, String)> = readings
             .iter()
-            .map(|sample| sample.directions.get(&row.number).cloned().unwrap_or_default())
+            .map(|sample| sample_row_vote(&sample.directions, &row.number))
             .collect();
-        // Every sample asked answered, and each gives what was written.
-        let agree = readings.len() == asked && given.iter().all(|g| *g == written);
-        let said = given
+        let given: Vec<Vec<String>> = outcomes
             .iter()
-            .map(|g| {
-                if g.is_empty() {
-                    "nothing".into()
-                } else {
-                    g.join(", ")
-                }
-            })
-            .collect::<Vec<String>>()
+            .map(|(dirs, _)| dirs.clone().unwrap_or_default())
+            .collect();
+        // Every sample asked answered, covered every member of the row, and
+        // gave what was written.
+        let agree = readings.len() == asked
+            && outcomes
+                .iter()
+                .all(|(dirs, _)| dirs.as_ref() == Some(&written));
+        let said = outcomes
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<&str>>()
             .join(" / ");
         let note = if agree {
             format!(
@@ -3295,7 +3642,12 @@ pub fn check_vote_loaded(state: &mut State, view: &str, cut: bool) -> Vec<Reques
     {
         for row in &again.chunk.pins {
             let number = row.number.text();
-            if loading.batch.numbers.iter().any(|n| n == &number) {
+            if loading
+                .batch
+                .numbers
+                .iter()
+                .any(|n| numbers_overlap(n, &number))
+            {
                 let mut d: Vec<String> = row
                     .functions
                     .iter()
@@ -3347,13 +3699,7 @@ pub fn check_orig_loaded(state: &mut State, view: &str, cut: bool) -> Vec<Reques
         let said = loading
             .sample_dirs
             .iter()
-            .map(|sample| {
-                sample
-                    .get(&row.number)
-                    .filter(|g| !g.is_empty())
-                    .map(|g| g.join(", "))
-                    .unwrap_or_else(|| "nothing".into())
-            })
+            .map(|sample| sample_row_vote(sample, &row.number).1)
             .collect::<Vec<String>>()
             .join(" / ");
         if !state.split.is_empty() {
@@ -3425,7 +3771,7 @@ struct Check<'a> {
     source: Evidence,
 }
 
-/// The pin table's page as evidence, quoting `quote`.
+/// The pin table's first page as evidence, quoting `quote`.
 fn page(state: &State, quote: &str) -> Evidence {
     Evidence {
         source: Source::Document,
@@ -3434,6 +3780,16 @@ fn page(state: &State, quote: &str) -> Evidence {
         location: "pin table".into(),
         quote: quote.into(),
     }
+}
+
+/// A row's recorded pin-table page as evidence, falling back to the first
+/// pin-table page only when the row has no positive page recorded.
+fn row_page(state: &State, row: &Seen) -> Evidence {
+    let mut ev = page(state, &row.name);
+    if let Some(p) = row.page.filter(|&p| p > 0) {
+        ev.page = p;
+    }
+    ev
 }
 
 /// The pins item's data: each function of each split row, its direction
@@ -3457,11 +3813,10 @@ fn check_data(state: &State) -> String {
                 samples: shown_said.clone(),
                 direction: &function.direction,
                 state: "check",
-                detail: page(state, &row.name),
+                detail: row_page(state, row),
             });
         }
     }
-    let first = state.split.first().map_or("", |row| row.name.as_str());
     let remaining: usize = state
         .split_batches
         .iter()
@@ -3486,7 +3841,10 @@ fn check_data(state: &State) -> String {
         summary: cut(summary),
         package: format!("draft:{}", state.component_draft),
         rows,
-        source: page(state, first),
+        source: state
+            .split
+            .first()
+            .map_or_else(|| page(state, ""), |row| row_page(state, row)),
     })
 }
 
@@ -4832,6 +5190,351 @@ mod nc_tests {
                 sparksmith_generator_sdk::abi::v1::limits::REQUEST_BYTES
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn electrical_citations_and_current_kind_roundtrip_validate_and_detect_conflicts()
+    -> Result<(), String> {
+        let mut state = crate::tests::started("GEN-FLASH")?;
+        state.code = "SOIC-8".into();
+        state.terminals = 8;
+        state.pages.pin_table = 11;
+        state.pin_doc = "pin_1".into();
+
+        // 1. Valid function with all 4 electrical citation fields, including case/whitespace
+        //    normalization and empty condition filtering.
+        let answer = r#"{
+            "pins": [{
+                "number": "1",
+                "name": "IO0",
+                "functions": [{
+                    "label": "IO0",
+                    "direction": "bidirectional",
+                    "signal": "digital",
+                    "drive": "push_pull",
+                    "voltage_min_mv": 2700,
+                    "voltage_max_mv": 3600,
+                    "current_max_ua": 12000,
+                    "current_kind": " Capability ",
+                    "max_rate_khz": 133000,
+                    "min_edge_ps": 1500,
+                    "electrical_source": { "page": 27, "table": " Table 6-2 " },
+                    "electrical_conditions": [" VCC = 3.0–3.6 V ", "", "  ", "CL = 30 pF"],
+                    "electrical_facts": [
+                        {
+                            "parameter": " max_rate ",
+                            "value": " 133 MHz ",
+                            "page": 27,
+                            "location": " Table 6-2 ",
+                            "quote": "Fast Read\n133 MHz",
+                            "conditions": ["VCC = 3.0–3.6 V", "  "]
+                        },
+                        {
+                            "parameter": "max_rate",
+                            "value": "104 MHz",
+                            "page": 27,
+                            "location": "Table 6-2",
+                            "conditions": ["VCC = 2.7–3.0 V"]
+                        }
+                    ]
+                }]
+            }]
+        }"#;
+        let edited = edit_params(&state, answer)?;
+        for expected in [
+            r#""current_kind":"capability""#,
+            r#""electrical_source":{"page":27,"table":"Table 6-2"}"#,
+            r#""electrical_conditions":["VCC = 3.0–3.6 V","CL = 30 pF"]"#,
+            r#""parameter":"max_rate""#,
+            r#""value":"133 MHz""#,
+            r#""quote":"Fast Read 133 MHz""#,
+            r#""value":"104 MHz""#,
+            r#""source":{"page":11,"table":"pin table"}"#,
+        ] {
+            assert!(
+                edited.params.contains(expected),
+                "missing {expected} in {}",
+                edited.params
+            );
+        }
+
+        // 2. Round-trip through Seen serialization & person direction correction (`fix_params`).
+        let saved = json(&edited.seen);
+        state.split =
+            codec::read(saved.as_bytes(), limits::EVENT_BYTES).map_err(|e| format!("{e}"))?;
+        let _ = answered(
+            &mut state,
+            "apply",
+            r#"{"cells":[{"row":"1","column":"direction","value":"output"}]}"#,
+        );
+        for expected in [
+            r#""current_kind":"capability""#,
+            r#""electrical_source":{"page":27,"table":"Table 6-2"}"#,
+            r#""electrical_conditions":["VCC = 3.0–3.6 V","CL = 30 pF"]"#,
+            r#""value":"133 MHz""#,
+            r#""value":"104 MHz""#,
+        ] {
+            assert!(
+                state.pin_edit.contains(expected),
+                "fix_params lost {expected} in {}",
+                state.pin_edit
+            );
+        }
+
+        // 3. Empty electrical_source drops cleanly to None (zero extra JSON keys), and rows
+        //    without electrical citations omit all 4 keys completely.
+        let empty_src = r#"{
+            "pins": [{
+                "number": "2",
+                "name": "GND",
+                "functions": [{
+                    "label": "GND",
+                    "direction": "power_input",
+                    "signal": "power",
+                    "current_kind": "  ",
+                    "electrical_source": { "table": "   " },
+                    "electrical_conditions": ["  "]
+                }]
+            }]
+        }"#;
+        let clean = edit_params(&state, empty_src)?;
+        for omitted in [
+            "current_kind",
+            "electrical_source",
+            "electrical_conditions",
+            "electrical_facts",
+        ] {
+            assert!(
+                !clean.params.contains(omitted),
+                "empty {omitted} should be omitted in {}",
+                clean.params
+            );
+        }
+
+        // 4. Validation rejects invalid current_kind and empty electrical_facts.parameter.
+        let bad_kind = answer.replace(" Capability ", "maximum");
+        let err_kind = edit_params(&state, &bad_kind)
+            .err()
+            .ok_or("expected invalid current_kind error")?;
+        assert!(err_kind.contains("current_kind"), "{err_kind}");
+
+        let bad_fact = r#"{
+            "pins": [{
+                "number": "1",
+                "name": "IO0",
+                "functions": [{
+                    "label": "IO0",
+                    "direction": "input",
+                    "signal": "digital",
+                    "electrical_facts": [{ "parameter": "   ", "value": "3.3 V" }]
+                }]
+            }]
+        }"#;
+        let err_fact = edit_params(&state, bad_fact)
+            .err()
+            .ok_or("expected empty parameter error")?;
+        assert!(err_fact.contains("parameter"), "{err_fact}");
+
+        // 5. conflicting_electrical flags current_kind disagreements on direction votes.
+        let mut vote_state = crate::tests::started("GEN-FLASH")?;
+        vote_state.vote_samples = 2;
+        vote_state.doubt = edited.seen;
+        let sample_conflict = answer.replace(" Capability ", "limit");
+        let _ = voted(
+            &mut vote_state,
+            &[answer.into(), sample_conflict],
+            &[],
+            Usage::default(),
+            &[],
+        );
+        assert!(
+            vote_state
+                .review_notes
+                .iter()
+                .any(|n| n.code == "pin.electrical_conflict" && n.pin.as_deref() == Some("1")),
+            "expected pin.electrical_conflict for current_kind mismatch: {:?}",
+            vote_state.review_notes
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_row_vote_expands_member_keys_and_check_data_uses_row_page() -> Result<(), String> {
+        // 1. Grouped power rows ("1, 10, 22, 33, 42, 49" and "23, 50") printed on page 591
+        //    of a pin table starting on page 589; both vote samples return one object per
+        //    individual pin -> every member matches, so BOTH rows agree and zero rows split!
+        let mut state = crate::tests::started("GEN-MCU56")?;
+        state.code = "QFN-56".into();
+        state.terminals = 57;
+        state.pages.document = "mcu56.pdf".into();
+        state.pages.pin_table = 589;
+        state.pages.pin_table_last = 591;
+        state.vote_samples = 2;
+
+        let extracted = r#"{
+            "pins": [
+                {
+                    "number": "1, 10, 22, 33, 42, 49",
+                    "name": "IOVDD",
+                    "page": 591,
+                    "type": "",
+                    "note": "IO supply domain; decouple each pin.",
+                    "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power", "drive": "none"}]
+                },
+                {
+                    "number": "23, 50",
+                    "name": "DVDD",
+                    "page": 591,
+                    "type": "",
+                    "functions": [{"label": "DVDD", "direction": "power_input", "signal": "power", "drive": "none"}]
+                }
+            ]
+        }"#;
+        let edited = edit_params(&state, extracted)?;
+        assert!(
+            edited
+                .params
+                .contains(r#""note":"IO supply domain; decouple each pin.""#),
+            "{}",
+            edited.params
+        );
+
+        let individual_sample = r#"{
+            "pins": [
+                {"number": "1", "name": "IOVDD", "page": 591, "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "10", "name": "IOVDD", "page": 591, "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "22", "name": "IOVDD", "page": 591, "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "33", "name": "IOVDD", "page": 591, "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "42", "name": "IOVDD", "page": 591, "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "49", "name": "IOVDD", "page": 591, "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "23", "name": "DVDD", "page": 591, "functions": [{"label": "DVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "50", "name": "DVDD", "page": 591, "functions": [{"label": "DVDD", "direction": "power_input", "signal": "power"}]}
+            ]
+        }"#;
+
+        state.doubt = edited.seen.clone();
+        let _ = voted(
+            &mut state,
+            &[individual_sample.into(), individual_sample.into()],
+            &[],
+            Usage::default(),
+            &[],
+        );
+        assert!(
+            state.split.is_empty(),
+            "all grouped-row members agreed across both samples, expected 0 splits: {:?}",
+            state.split
+        );
+
+        // 2. When a member is missing (pin 49 omitted on IOVDD) OR conflicts (pin 50
+        //    changes to power_output on DVDD), both rows MUST split, never falsely agree,
+        //    and `check_data` MUST cite page 591 (the row's actual page), NOT page 589!
+        let sample_with_disagreement = r#"{
+            "pins": [
+                {"number": "1", "name": "IOVDD", "page": 591, "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "10", "name": "IOVDD", "page": 591, "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "22", "name": "IOVDD", "page": 591, "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "33", "name": "IOVDD", "page": 591, "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "42", "name": "IOVDD", "page": 591, "functions": [{"label": "IOVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "23", "name": "DVDD", "page": 591, "functions": [{"label": "DVDD", "direction": "power_input", "signal": "power"}]},
+                {"number": "50", "name": "DVDD", "page": 591, "functions": [{"label": "DVDD", "direction": "power_output", "signal": "power"}]}
+            ]
+        }"#;
+        let mut split_state = crate::tests::started("GEN-MCU56")?;
+        split_state.code = "QFN-56".into();
+        split_state.terminals = 57;
+        split_state.pages.document = "mcu56.pdf".into();
+        split_state.pages.pin_table = 589;
+        split_state.pages.pin_table_last = 591;
+        split_state.vote_samples = 2;
+        split_state.doubt = edited.seen.clone();
+        let _ = voted(
+            &mut split_state,
+            &[individual_sample.into(), sample_with_disagreement.into()],
+            &[],
+            Usage::default(),
+            &[],
+        );
+        assert_eq!(split_state.split.len(), 2);
+        assert!(
+            split_state.said[0].contains("missing 49"),
+            "IOVDD summary should name missing member 49: {}",
+            split_state.said[0]
+        );
+        assert!(
+            split_state.said[1].contains("50: power_output"),
+            "DVDD summary should name conflicting member 50: {}",
+            split_state.said[1]
+        );
+
+        // Add a row with page=Some(0) to verify fallback to pin_table (589) only when page==0.
+        let mut zero_page_row = edited.seen[1].clone();
+        zero_page_row.number = "44".into();
+        zero_page_row.name = "VREG_VIN".into();
+        zero_page_row.page = Some(0);
+        split_state.split.push(zero_page_row);
+        split_state.said.push("power_input / input".into());
+
+        let card = check_data(&split_state);
+        assert!(
+            card.contains(r#""page":591,"quote":"IOVDD""#),
+            "IOVDD detail must cite row page 591: {card}"
+        );
+        assert!(
+            card.contains(r#""page":591,"quote":"DVDD""#),
+            "DVDD detail must cite row page 591: {card}"
+        );
+        assert!(
+            card.contains(r#""page":589,"quote":"VREG_VIN""#),
+            "page=0 row must fall back to pin_table page 589: {card}"
+        );
+
+        // 3. Blob-backed check hydration (`check_vote_loaded` -> `check_orig_loaded`)
+        //    preserves grouped-row sample summaries AND pin notes into `fix_params`.
+        let mut blob_state = crate::tests::started("GEN-MCU56")?;
+        blob_state.code = "QFN-56".into();
+        blob_state.pin_doc = "pin_1".into();
+        blob_state.pages.document = "mcu56.pdf".into();
+        blob_state.pages.pin_table = 589;
+        blob_state.pages.pin_table_last = 591;
+        blob_state.split_batches.push(SplitBatch {
+            handle: "blob:orig".into(),
+            vote_handles: vec!["blob:v1".into(), "blob:v2".into()],
+            numbers: vec!["1, 10, 22, 33, 42, 49".into()],
+        });
+        let _ = start_check_batch(&mut blob_state);
+        let _ = check_vote_loaded(
+            &mut blob_state,
+            &format!(r#"{{"":{individual_sample}}}"#),
+            false,
+        );
+        let _ = check_vote_loaded(
+            &mut blob_state,
+            &format!(r#"{{"":{sample_with_disagreement}}}"#),
+            false,
+        );
+        let _ = check_orig_loaded(&mut blob_state, &format!(r#"{{"":{extracted}}}"#), false);
+        assert_eq!(blob_state.split.len(), 1);
+        assert_eq!(
+            blob_state.split[0].note.as_deref(),
+            Some("IO supply domain; decouple each pin.")
+        );
+        assert!(
+            blob_state.said[0].contains("missing 49")
+                && !blob_state.said[0].contains("nothing / nothing"),
+            "blob-hydrated grouped row summary: {}",
+            blob_state.said[0]
+        );
+        let _ = answered(&mut blob_state, "apply", r#"{"cells":[]}"#);
+        assert!(
+            blob_state
+                .pin_edit
+                .contains(r#""note":"IO supply domain; decouple each pin.""#),
+            "fix_params must preserve pin note: {}",
+            blob_state.pin_edit
+        );
         Ok(())
     }
 }

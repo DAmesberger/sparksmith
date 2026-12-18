@@ -476,6 +476,7 @@ fn schematic_pdf_renders_rich_text_plain_spans_scripts_and_exact_overline_bars()
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             },
             Terminal {
                 id: TerminalId(2),
@@ -486,6 +487,7 @@ fn schematic_pdf_renders_rich_text_plain_spans_scripts_and_exact_overline_bars()
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             },
             Terminal {
                 id: TerminalId(3),
@@ -496,6 +498,7 @@ fn schematic_pdf_renders_rich_text_plain_spans_scripts_and_exact_overline_bars()
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             },
             Terminal {
                 id: TerminalId(4),
@@ -506,6 +509,7 @@ fn schematic_pdf_renders_rich_text_plain_spans_scripts_and_exact_overline_bars()
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             },
             Terminal {
                 id: TerminalId(5),
@@ -516,6 +520,7 @@ fn schematic_pdf_renders_rich_text_plain_spans_scripts_and_exact_overline_bars()
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             },
             Terminal {
                 id: TerminalId(6),
@@ -529,6 +534,7 @@ fn schematic_pdf_renders_rich_text_plain_spans_scripts_and_exact_overline_bars()
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             },
         ],
         ..ComponentDefinition::default()

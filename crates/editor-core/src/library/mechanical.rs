@@ -928,6 +928,7 @@ fn component_definition(
                     FunctionId(count + n),
                     Direction::Passive,
                 )),
+                note: None,
             })
             .collect(),
         resources: vec![],

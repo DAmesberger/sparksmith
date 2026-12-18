@@ -2013,6 +2013,7 @@ fn enrich_preset_pinout_requires_explicit_verified_preset_identity() -> TestResu
                 id: TerminalId(idx + 1),
                 name,
                 class: TerminalClass::DeviceNc,
+                note: None,
             });
         }
         let comp = ComponentDefinition {

@@ -2042,6 +2042,7 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(2),
@@ -2060,6 +2061,7 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 },
             ],
             vec![Resource {
@@ -2153,6 +2155,7 @@ mod tests {
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             }],
             Vec::new(),
         );
@@ -2185,6 +2188,7 @@ mod tests {
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             }],
             Vec::new(),
         );
@@ -2217,6 +2221,7 @@ mod tests {
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             }],
             Vec::new(),
         );
@@ -2231,6 +2236,7 @@ mod tests {
                     FunctionId(10),
                     Direction::Passive,
                 )),
+                note: None,
             }],
             Vec::new(),
         );
@@ -2282,6 +2288,7 @@ mod tests {
                         FunctionId(10),
                         Direction::Passive,
                     )),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(2),
@@ -2290,6 +2297,7 @@ mod tests {
                         FunctionId(11),
                         Direction::Passive,
                     )),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(3),
@@ -2298,6 +2306,7 @@ mod tests {
                         FunctionId(12),
                         Direction::Passive,
                     )),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(4),
@@ -2306,6 +2315,7 @@ mod tests {
                         FunctionId(13),
                         Direction::Passive,
                     )),
+                    note: None,
                 },
             ],
             Vec::new(),
@@ -2383,6 +2393,7 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(2),
@@ -2391,6 +2402,7 @@ mod tests {
                         FunctionId(11),
                         Direction::PowerInput,
                     )),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(3),
@@ -2409,6 +2421,7 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(4),
@@ -2427,6 +2440,7 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 },
             ],
             vec![Resource {
@@ -2468,6 +2482,7 @@ mod tests {
                         FunctionId(10),
                         Direction::PowerInput,
                     )),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(2),
@@ -2494,6 +2509,7 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(3),
@@ -2502,6 +2518,7 @@ mod tests {
                         FunctionId(12),
                         Direction::PowerInput,
                     )),
+                    note: None,
                 },
             ],
             Vec::new(),
@@ -2538,6 +2555,7 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(2),
@@ -2546,6 +2564,7 @@ mod tests {
                         FunctionId(11),
                         Direction::PowerInput,
                     )),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(3),
@@ -2564,6 +2583,7 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 },
                 Terminal {
                     id: TerminalId(4),
@@ -2582,6 +2602,7 @@ mod tests {
                         gpio: None,
                         options: Vec::new(),
                     }),
+                    note: None,
                 },
             ],
             vec![Resource {
@@ -2749,6 +2770,7 @@ mod tests {
                     FunctionId(10),
                     Direction::PowerInput,
                 )),
+                note: None,
             }],
             Vec::new(),
         );
@@ -2833,6 +2855,7 @@ mod tests {
                     FunctionId(10),
                     Direction::Passive,
                 )),
+                note: None,
             }],
             vec![
                 Resource {
@@ -3073,6 +3096,7 @@ mod tests {
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             }],
             vec![Resource {
                 id: ResourceId(20),
@@ -3110,6 +3134,7 @@ mod tests {
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             }],
             vec![Resource {
                 id: ResourceId(20),

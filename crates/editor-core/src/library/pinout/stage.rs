@@ -654,10 +654,17 @@ impl Builder<'_> {
                 })
             }
         };
+        let note = pin
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned);
         Ok(Terminal {
             id,
             name: pin.name.clone(),
             class,
+            note,
         })
     }
 
@@ -812,7 +819,10 @@ fn function_changes(
 
 /// Whether two terminals differ apart from their function lists.
 fn terminal_differs(old: &Terminal, new: &Terminal) -> bool {
-    if old.name != new.name || class_kind(&old.class) != class_kind(&new.class) {
+    if old.name != new.name
+        || old.note != new.note
+        || class_kind(&old.class) != class_kind(&new.class)
+    {
         return true;
     }
     match (old.functions(), new.functions()) {
@@ -2009,11 +2019,359 @@ fn same_typed(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod typed_tests {
+    use super::*;
+    use crate::functions::PinCurrentKind;
+
     /// A name typed with an ASCII hyphen is the draft's minus sign.
     #[test]
     fn a_hyphen_matches_a_minus_sign() {
         assert!(super::same_typed("\u{2212}", "-"));
         assert!(super::same_typed(" V\u{2212} ", "V-"));
         assert!(!super::same_typed("+", "-"));
+    }
+
+    /// Wire JSON matching `plugins/part-design/src/pins.rs` (`EditPin` / `Function`
+    /// with `current_kind`, `electrical_source`, `electrical_conditions`, and
+    /// `electrical_facts`) must deserialize strictly into `PinoutDocument`
+    /// (`deny_unknown_fields`) and stage `PinElectrical` citing page 27 rather
+    /// than the pin table's page 11.
+    #[test]
+    fn plugin_wire_electrical_fields_deserialize_strictly_and_stage_distinct_source()
+    -> Result<()> {
+        let wire_json = r#"{
+            "format": 1,
+            "device": {
+                "name": "GEN-FLASH",
+                "reference": { "title": "GEN-FLASH Datasheet" }
+            },
+            "variants": [
+                { "name": "SOIC-8", "terminal_count": 2 }
+            ],
+            "peripherals": [],
+            "pins": [
+                {
+                    "row": "r1",
+                    "number": { "SOIC-8": "1" },
+                    "name": "IO0",
+                    "class": "electrical",
+                    "source": { "page": 11, "table": "pin table" },
+                    "functions": [
+                        {
+                            "label": "IO0",
+                            "direction": "bidirectional",
+                            "signal": "digital",
+                            "drive": "push_pull",
+                            "voltage_min_mv": 2700,
+                            "voltage_max_mv": 3600,
+                            "current_max_ua": 12000,
+                            "current_kind": "capability",
+                            "max_rate_khz": 133000,
+                            "min_edge_ps": 1500,
+                            "electrical_source": { "page": 27, "table": "Table 6-2" },
+                            "electrical_conditions": ["VCC = 3.0–3.6 V", "CL = 30 pF"],
+                            "electrical_facts": [
+                                {
+                                    "parameter": "max_rate",
+                                    "value": "133 MHz",
+                                    "page": 27,
+                                    "location": "Table 6-2",
+                                    "quote": "Fast Read clock frequency max 133 MHz",
+                                    "conditions": ["VCC = 3.0–3.6 V", "Fast Read 0Bh"]
+                                },
+                                {
+                                    "parameter": "max_rate",
+                                    "value": "104 MHz",
+                                    "page": 27,
+                                    "location": "Table 6-2",
+                                    "quote": "Dual/Quad Read clock frequency max 104 MHz",
+                                    "conditions": ["VCC = 2.7–3.0 V"]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "row": "r2",
+                    "number": { "SOIC-8": "2" },
+                    "name": "VOUT",
+                    "class": "electrical",
+                    "source": { "page": 11, "table": "pin table" },
+                    "functions": [
+                        {
+                            "label": "VOUT",
+                            "direction": "power_output",
+                            "signal": "power",
+                            "drive": "none",
+                            "current_max_ua": 500000,
+                            "current_kind": "limit",
+                            "electrical_source": { "page": 27, "table": "§6.4" },
+                            "electrical_conditions": ["TJ = 25 °C"],
+                            "electrical_facts": [
+                                {
+                                    "parameter": "current",
+                                    "value": "500 mA",
+                                    "page": 27,
+                                    "location": "§6.4",
+                                    "quote": "Short-circuit current limit 500 mA"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ],
+            "rules": []
+        }"#;
+
+        let doc: PinoutDocument = serde_json::from_str(wire_json)?;
+        check_document(&doc, &PinoutAccept::All)?;
+
+        let mut next_id = 100u64;
+        let staged = stage(
+            &Library::default(),
+            &Drafts::default(),
+            &PinoutTarget::New {
+                name: "GEN-FLASH".into(),
+                row: None,
+            },
+            &doc,
+            &PinoutAccept::All,
+            &mut || {
+                next_id += 1;
+                Ok(DefinitionId(next_id))
+            },
+        )?;
+
+        let Definition::Component(comp) = &staged.drafts[0].definition else {
+            return Err(Error::Invalid("expected Component draft".into()));
+        };
+
+        let io0_fn = &comp.terminals[0]
+            .functions()
+            .ok_or_else(|| Error::NotFound("IO0 functions".into()))?
+            .functions[0];
+        assert_eq!(io0_fn.source.as_ref().and_then(|s| s.page), Some(11));
+        let io0_elec = io0_fn
+            .electrical
+            .as_ref()
+            .ok_or_else(|| Error::NotFound("IO0 electrical".into()))?;
+        assert_eq!(io0_elec.current_kind, Some(PinCurrentKind::Capability));
+        assert_eq!(
+            io0_elec.source.as_deref(),
+            Some("GEN-FLASH Datasheet, Table 6-2, p. 27")
+        );
+        assert!(
+            !io0_elec
+                .source
+                .as_deref()
+                .is_some_and(|s| s.contains("p. 11")),
+            "electrical source must cite page 27, not pin table page 11: {:?}",
+            io0_elec.source
+        );
+        assert_eq!(
+            io0_elec.conditions,
+            vec!["VCC = 3.0–3.6 V".to_string(), "CL = 30 pF".to_string()]
+        );
+        assert_eq!(io0_elec.facts.len(), 2);
+        assert_eq!(io0_elec.facts[0].parameter, "max_rate");
+        assert_eq!(io0_elec.facts[0].value.as_deref(), Some("133 MHz"));
+        assert_eq!(io0_elec.facts[0].page, Some(27));
+        assert_eq!(io0_elec.facts[1].value.as_deref(), Some("104 MHz"));
+        assert_eq!(io0_elec.facts[1].conditions, vec!["VCC = 2.7–3.0 V"]);
+
+        let vout_fn = &comp.terminals[1]
+            .functions()
+            .ok_or_else(|| Error::NotFound("VOUT functions".into()))?
+            .functions[0];
+        let vout_elec = vout_fn
+            .electrical
+            .as_ref()
+            .ok_or_else(|| Error::NotFound("VOUT electrical".into()))?;
+        assert_eq!(vout_elec.current_kind, Some(PinCurrentKind::Limit));
+        assert_eq!(
+            vout_elec.source.as_deref(),
+            Some("GEN-FLASH Datasheet, §6.4, p. 27")
+        );
+        assert_eq!(vout_elec.conditions, vec!["TJ = 25 °C".to_string()]);
+        assert_eq!(vout_elec.facts.len(), 1);
+        assert_eq!(vout_elec.facts[0].page, Some(27));
+        Ok(())
+    }
+
+    /// Pin-level `note` on `PinoutPin` survives staging onto `Terminal::note`
+    /// and full `.sparksmith` tree save & reopen (both draft and published).
+    #[test]
+    fn pin_note_survives_stage_and_tree_save_reopen() -> Result<()> {
+        use crate::format::{EditorFile, FILE_VERSION, LoadMode, decode_tree, encode_tree};
+        use crate::library::Published;
+        use crate::model::Project;
+
+        let wire_json = r#"{
+            "format": 1,
+            "device": {
+                "name": "GEN-MOD",
+                "reference": { "title": "GEN-MOD Datasheet" }
+            },
+            "variants": [
+                { "name": "MOD-3", "terminal_count": 3 }
+            ],
+            "peripherals": [],
+            "pins": [
+                {
+                    "row": "r1",
+                    "number": { "MOD-3": "1" },
+                    "name": "EN",
+                    "class": "electrical",
+                    "note": "  Active high chip enable; must not float.  ",
+                    "source": { "page": 11, "table": "pin table" },
+                    "functions": [
+                        {
+                            "label": "EN",
+                            "direction": "input",
+                            "signal": "digital",
+                            "drive": "none"
+                        }
+                    ]
+                },
+                {
+                    "row": "r2",
+                    "number": { "MOD-3": "2" },
+                    "name": "IO1",
+                    "class": "electrical",
+                    "note": "Internally connected to pin 6.",
+                    "source": { "page": 11, "table": "pin table" },
+                    "functions": [
+                        {
+                            "label": "IO1",
+                            "direction": "passive",
+                            "signal": "digital",
+                            "drive": "none"
+                        }
+                    ]
+                },
+                {
+                    "row": "r3",
+                    "number": { "MOD-3": "3" },
+                    "name": "RSVD",
+                    "class": "reserved",
+                    "note": "   ",
+                    "source": { "page": 11, "table": "pin table" },
+                    "functions": []
+                }
+            ],
+            "rules": []
+        }"#;
+
+        let doc: PinoutDocument = serde_json::from_str(wire_json)?;
+        check_document(&doc, &PinoutAccept::All)?;
+
+        let mut project = Project::new(&crate::NewBoard::fixture());
+        let staged = stage(
+            &Library::default(),
+            &Drafts::default(),
+            &PinoutTarget::New {
+                name: "GEN-MOD".into(),
+                row: None,
+            },
+            &doc,
+            &PinoutAccept::All,
+            &mut || project.allocate_definition(),
+        )?;
+
+        let comp_draft = &staged.drafts[0];
+        let pub_id = comp_draft.id;
+        let Definition::Component(comp) = &comp_draft.definition else {
+            return Err(Error::Invalid("expected Component draft".into()));
+        };
+        assert_eq!(
+            comp.terminals[0].note.as_deref(),
+            Some("Active high chip enable; must not float.")
+        );
+        assert_eq!(
+            comp.terminals[1].note.as_deref(),
+            Some("Internally connected to pin 6.")
+        );
+        assert_eq!(comp.terminals[2].note, None);
+
+        // Save & reopen both as a published component (with its staged symbol) and as a draft.
+        for item in &staged.drafts {
+            match &item.definition {
+                Definition::Component(d) => {
+                    let mut published_comp = d.clone();
+                    published_comp.implementations.clear();
+                    project.library.components.push(Published {
+                        id: item.id,
+                        revision: Revision::FIRST,
+                        meta: item.meta.clone(),
+                        definition: published_comp,
+                    });
+                }
+                Definition::Symbol(d) => project.library.symbols.push(Published {
+                    id: item.id,
+                    revision: Revision::FIRST,
+                    meta: item.meta.clone(),
+                    definition: d.clone(),
+                }),
+                _ => {}
+            }
+        }
+        let draft_id = project.allocate_definition()?;
+        let mut drafts = Drafts::default();
+        crate::library::drafts::create(
+            &mut drafts,
+            &project.library,
+            draft_id,
+            None,
+            comp_draft.meta.clone(),
+            Definition::Component(comp.clone()),
+        )?;
+
+        let file = EditorFile {
+            version: FILE_VERSION,
+            project,
+            drafts,
+        };
+        let tree = encode_tree(&file)?;
+        let reopened = decode_tree(&tree, LoadMode::Full)?;
+
+        let reopened_pub = reopened
+            .project
+            .library
+            .components
+            .iter()
+            .find(|c| c.id == pub_id)
+            .ok_or_else(|| Error::NotFound("reopened published component".into()))?;
+        assert_eq!(
+            reopened_pub.definition.terminals[0].note.as_deref(),
+            Some("Active high chip enable; must not float.")
+        );
+        assert_eq!(
+            reopened_pub.definition.terminals[1].note.as_deref(),
+            Some("Internally connected to pin 6.")
+        );
+        assert_eq!(reopened_pub.definition.terminals[2].note, None);
+
+        let reopened_draft = reopened
+            .drafts
+            .get(draft_id)
+            .ok_or_else(|| Error::NotFound("reopened draft component".into()))?;
+        let Definition::Component(reopened_draft_comp) = &reopened_draft.definition else {
+            return Err(Error::Invalid("expected Component draft".into()));
+        };
+        assert_eq!(
+            reopened_draft_comp.terminals[0].note.as_deref(),
+            Some("Active high chip enable; must not float.")
+        );
+        assert_eq!(
+            reopened_draft_comp.terminals[1].note.as_deref(),
+            Some("Internally connected to pin 6.")
+        );
+        assert_eq!(reopened_draft_comp.terminals[2].note, None);
+
+        // Changing a terminal note is detected by `terminal_differs`.
+        let mut modified = comp.terminals[0].clone();
+        assert!(!terminal_differs(&comp.terminals[0], &modified));
+        modified.note = Some("Pull up to 3V3 via 10k.".into());
+        assert!(terminal_differs(&comp.terminals[0], &modified));
+        Ok(())
     }
 }

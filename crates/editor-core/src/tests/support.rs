@@ -367,6 +367,7 @@ pub fn terminals(spec: &[(u32, &str, TerminalClass)]) -> (Vec<Terminal>, u32) {
                 id: TerminalId(*id),
                 name: (*name).into(),
                 class,
+                note: None,
             }
         })
         .collect();

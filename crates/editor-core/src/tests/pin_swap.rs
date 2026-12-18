@@ -199,6 +199,7 @@ fn build_twisted_mcu_project(use_net_label_stubs: bool) -> Result<(Engine, Id, I
             }),
             options: gpio_opts.clone(),
         }),
+        note: None,
     };
 
     let mcu_terminals = vec![
@@ -225,6 +226,7 @@ fn build_twisted_mcu_project(use_net_label_stubs: bool) -> Result<(Engine, Id, I
                 gpio: None,
                 options: vec![],
             }),
+            note: None,
         },
         // Terminal 7: NRST dedicated reset pin
         Terminal {
@@ -253,6 +255,7 @@ fn build_twisted_mcu_project(use_net_label_stubs: bool) -> Result<(Engine, Id, I
                 gpio: None,
                 options: vec![],
             }),
+            note: None,
         },
         // Terminal 8: AIN0 analog-only pin (two analog functions so mux-capable, but not digital!)
         Terminal {
@@ -281,6 +284,7 @@ fn build_twisted_mcu_project(use_net_label_stubs: bool) -> Result<(Engine, Id, I
                 gpio: None,
                 options: vec![],
             }),
+            note: None,
         },
     ];
 
@@ -419,6 +423,7 @@ fn build_twisted_mcu_project(use_net_label_stubs: bool) -> Result<(Engine, Id, I
                     FunctionId(10 + i),
                     Direction::Passive,
                 )),
+                note: None,
             })
             .collect(),
         representations: vec![SymbolRef {

@@ -750,6 +750,7 @@ mod tests {
                             FunctionId(id.0 + 10),
                             Direction::Passive,
                         )),
+                        note: None,
                     })
                     .collect(),
                 ..ComponentDefinition::default()

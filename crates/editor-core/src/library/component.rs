@@ -122,6 +122,10 @@ pub struct Terminal {
     pub id: TerminalId,
     pub name: String,
     pub class: TerminalClass,
+    /// Optional pin-level handling or datasheet note (e.g. active-low behavior,
+    /// must-not-float constraints, internal connections, or reserved/NC guidance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// What a terminal is, as the definition classifies it.
@@ -265,7 +269,11 @@ impl ComponentDefinition {
             && self.implementations.len() <= MAX_COMPONENT_LISTS
             && self.fields.len() <= MAX_FIELDS
             && self.terminals.iter().all(|t| {
-                t.name.len() <= MAX_LABEL && t.functions().is_none_or(|f| f.within_bounds())
+                t.name.len() <= MAX_LABEL
+                    && t.note
+                        .as_ref()
+                        .is_none_or(|n| n.len() <= super::pinout::MAX_PINOUT_NOTE)
+                    && t.functions().is_none_or(|f| f.within_bounds())
             })
             && functions::declarations_within_bounds(&self.resources, &self.constraints)
             && functions::rules::within_bounds(&self.pin_rules)
@@ -665,6 +673,7 @@ mod tests {
             id: TerminalId(id),
             name: name.into(),
             class: TerminalClass::DeviceNc,
+            note: None,
         };
         let component = ComponentDefinition {
             terminals: vec![

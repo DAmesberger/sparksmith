@@ -154,6 +154,7 @@ fn publish_test_mcu(engine: &mut Engine) -> std::result::Result<Id, Box<dyn std:
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             },
             // T2: Open-drain output
             Terminal {
@@ -172,6 +173,7 @@ fn publish_test_mcu(engine: &mut Engine) -> std::result::Result<Id, Box<dyn std:
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             },
             // T3: Open-source output
             Terminal {
@@ -190,6 +192,7 @@ fn publish_test_mcu(engine: &mut Engine) -> std::result::Result<Id, Box<dyn std:
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             },
             // T4: Tri-state output controlled by active-low T5 (`~{OE}`)
             Terminal {
@@ -211,6 +214,7 @@ fn publish_test_mcu(engine: &mut Engine) -> std::result::Result<Id, Box<dyn std:
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             },
             // T5: Active-low ~{OE} enable pin
             Terminal {
@@ -229,6 +233,7 @@ fn publish_test_mcu(engine: &mut Engine) -> std::result::Result<Id, Box<dyn std:
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             },
             // T6: Partial overline R/~{W} (must NOT auto-add inversion bubble)
             Terminal {
@@ -247,6 +252,7 @@ fn publish_test_mcu(engine: &mut Engine) -> std::result::Result<Id, Box<dyn std:
                     gpio: None,
                     options: Vec::new(),
                 }),
+                note: None,
             },
         ],
         ..ComponentDefinition::default()

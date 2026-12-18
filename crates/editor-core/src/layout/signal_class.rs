@@ -767,26 +767,31 @@ mod tests {
                 id: TerminalId(1),
                 name: "1".into(),
                 class: TerminalClass::Electrical(fixed_fn(spi_fn)),
+                note: None,
             },
             Terminal {
                 id: TerminalId(2),
                 name: "2".into(),
                 class: TerminalClass::Electrical(fixed_fn(fast_edge_fn)),
+                note: None,
             },
             Terminal {
                 id: TerminalId(3),
                 name: "3".into(),
                 class: TerminalClass::Electrical(fixed_fn(analog_fn)),
+                note: None,
             },
             Terminal {
                 id: TerminalId(4),
                 name: "4".into(),
                 class: TerminalClass::Electrical(fixed_fn(power_fn)),
+                note: None,
             },
             Terminal {
                 id: TerminalId(5),
                 name: "5".into(),
                 class: TerminalClass::Electrical(fixed_fn(slow_fn)),
+                note: None,
             },
         ];
         let (comp, sym) = add_test_component(&mut p, 10, terminals, vec![spi_res]);

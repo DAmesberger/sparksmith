@@ -788,11 +788,13 @@ mod tests {
                 id: TerminalId(1),
                 name: "1".into(),
                 class: TerminalClass::Electrical(Default::default()),
+                note: None,
             },
             Terminal {
                 id: TerminalId(2),
                 name: "2".into(),
                 class: TerminalClass::Electrical(Default::default()),
+                note: None,
             },
         ];
         proj.library.components.push(comp);

@@ -1453,6 +1453,7 @@ impl PartEditor {
                 FunctionId(function),
                 Direction::Passive,
             )),
+            note: None,
         });
         set.binding.mappings.push(TerminalMap {
             package_terminal: physical,
