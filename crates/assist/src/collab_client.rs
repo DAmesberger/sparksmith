@@ -338,44 +338,76 @@ pub fn extract_operation_assets(
     project: &Project,
 ) -> Result<Vec<(ContentHash, Vec<u8>)>, CollabError> {
     let mut by_hash: BTreeMap<ContentHash, Vec<u8>> = BTreeMap::new();
-    let mut collect_packed =
-        |assets: &[sparksmith_core::library::PackedAsset]| -> Result<(), CollabError> {
-            for asset in assets {
-                let actual = bytes_hash(asset.data.as_ref());
-                if actual != asset.hash {
-                    return Err(CollabError::Integrity(format!(
-                        "operation asset hash mismatch (declared {}, actual {actual})",
-                        asset.hash
-                    )));
-                }
-                by_hash
-                    .entry(asset.hash)
-                    .or_insert_with(|| asset.data.as_ref().to_vec());
-            }
-            Ok(())
-        };
+    fn collect_blob(
+        by_hash: &mut BTreeMap<ContentHash, Vec<u8>>,
+        declared: ContentHash,
+        bytes: &[u8],
+    ) -> Result<(), CollabError> {
+        let actual = bytes_hash(bytes);
+        if actual != declared {
+            return Err(CollabError::Integrity(format!(
+                "operation asset hash mismatch (declared {declared}, actual {actual})"
+            )));
+        }
+        by_hash.entry(declared).or_insert_with(|| bytes.to_vec());
+        Ok(())
+    }
+
+    fn collect_packed(
+        by_hash: &mut BTreeMap<ContentHash, Vec<u8>>,
+        assets: &[sparksmith_core::library::PackedAsset],
+    ) -> Result<(), CollabError> {
+        for asset in assets {
+            collect_blob(by_hash, asset.hash, asset.data.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn collect_generate_assets(
+        by_hash: &mut BTreeMap<ContentHash, Vec<u8>>,
+        generate: &sparksmith_core::commands::Generate,
+    ) -> Result<(), CollabError> {
+        if let Some(data) = &generate.module.data {
+            collect_blob(by_hash, generate.module.hash, data.as_ref())?;
+        }
+        if let Some(model) = &generate.model
+            && let Some(data) = &model.data
+        {
+            collect_blob(by_hash, model.definition.asset.hash, data.as_ref())?;
+        }
+        Ok(())
+    }
 
     match operation {
         Operation::Library(LibraryCommand::Import { bundle })
         | Operation::Library(LibraryCommand::EditCopy { bundle }) => {
-            collect_packed(&bundle.assets)?;
+            collect_packed(&mut by_hash, &bundle.assets)?;
         }
         Operation::Library(LibraryCommand::PlaceFrom {
             source: PlaceSource::Bundle { bundle },
             ..
         }) => {
-            collect_packed(&bundle.assets)?;
+            collect_packed(&mut by_hash, &bundle.assets)?;
         }
         Operation::Library(LibraryCommand::ImportModel(req)) => {
-            collect_packed(&req.assets)?;
+            collect_packed(&mut by_hash, &req.assets)?;
         }
         Operation::Library(LibraryCommand::PackArtwork { artwork, .. }) => {
-            collect_packed(artwork)?;
+            collect_packed(&mut by_hash, artwork)?;
+        }
+        Operation::Library(LibraryCommand::Generate(req)) => {
+            collect_generate_assets(&mut by_hash, req)?;
+        }
+        Operation::Library(LibraryCommand::PackageFromGenerator(req)) => {
+            collect_generate_assets(&mut by_hash, &req.generate)?;
+        }
+        Operation::Library(LibraryCommand::ReplaceBody(req)) => {
+            collect_generate_assets(&mut by_hash, &req.generate)?;
         }
         Operation::Library(
             LibraryCommand::Publish { .. } | LibraryCommand::PublishWithParts { .. },
         ) => {
-            collect_packed(&project.library.assets)?;
+            collect_packed(&mut by_hash, &project.library.assets)?;
         }
         _ => {}
     }
@@ -1480,9 +1512,20 @@ impl CollabRoomClient {
                                 break;
                             }
                             if envelope.seq <= self.applied_server_seq {
-                                let report = self.session.apply_remote(envelope)?;
-                                events.push(CollabEvent::OpApplied(report));
-                                continue;
+                                match self.session.apply_remote(envelope) {
+                                    Ok(report) => {
+                                        events.push(CollabEvent::OpApplied(report));
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        let reason = self.halt_for_resync(&err.to_string());
+                                        events.push(CollabEvent::ResyncRequired {
+                                            message: reason.clone(),
+                                        });
+                                        events.push(CollabEvent::Closed { code: 1008, reason });
+                                        break;
+                                    }
+                                }
                             }
                             let expected = self.applied_server_seq.saturating_add(1);
                             if envelope.seq != expected {
@@ -2972,6 +3015,16 @@ impl CollabReconciler {
         let pre_snapshot = self.session.engine().to_file();
         let pre_engine = self.session.engine().fork();
         let base_seq = self.applied_server_seq;
+        let mut operation = operation;
+        if let Operation::Update(update) = &mut operation {
+            if !visible_engine.still_at(update.expected_revision) {
+                return Err(CollabError::Core(sparksmith_core::Error::Stale {
+                    expected: update.expected_revision,
+                    actual: visible_engine.revision(),
+                }));
+            }
+            update.expected_revision = self.session.engine().revision();
+        }
         let applied = self
             .session
             .apply_local_hosted(operation, uploaded_hashes, now_unix, evaluators)
@@ -3054,6 +3107,16 @@ impl CollabReconciler {
         self.ensure_can_queue_local()?;
         let pre_snapshot = self.session.engine().to_file();
         let base_seq = self.applied_server_seq;
+        let mut operation = operation;
+        if let Operation::Update(update) = &mut operation {
+            if !visible_engine.still_at(update.expected_revision) {
+                return Err(CollabError::Core(sparksmith_core::Error::Stale {
+                    expected: update.expected_revision,
+                    actual: visible_engine.revision(),
+                }));
+            }
+            update.expected_revision = self.session.engine().revision();
+        }
         let applied = self
             .session
             .apply_local_hosted(operation, assets, now_unix, evaluators)
@@ -3413,6 +3476,10 @@ fn map_core_error(err: sparksmith_core::Error) -> CollabError {
     if err.rule() == Some(codes::COLLAB_READ_ONLY) {
         CollabError::ReadOnly {
             message: err.to_string(),
+        }
+    } else if err.rule() == Some(codes::COLLAB_RESYNC_REQUIRED) {
+        CollabError::ResyncRequired {
+            message: format_resync_required_message(&err.to_string()),
         }
     } else {
         CollabError::Core(err)
