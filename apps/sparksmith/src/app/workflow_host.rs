@@ -77,6 +77,7 @@ impl App {
     pub(super) fn workflow_frame(&mut self, ctx: &egui::Context) {
         let folder = self.project_folder();
         self.workflow_cards.set_project(folder);
+        self.workflow_cards.refresh_board_progress(&self.engine);
         self.dropped_files(ctx);
         if std::mem::take(&mut self.part.datasheet_requested) {
             self.offer_datasheet_workflows();
@@ -259,6 +260,80 @@ impl App {
             self.assistant.open = true;
             self.assistant.folded = false;
         }
+    }
+
+    /// Offer `build-board` pre-selected to `start_step` in response to a
+    /// natural-language continuation request in chat. Records the user's
+    /// message before surfacing the workflow card so the card appears right
+    /// below the message. Returns `true` if the card was offered.
+    pub(super) fn offer_build_board_resume(
+        &mut self,
+        user_message: &str,
+        start_step: sparksmith_assist::workflow::resume::StartStep,
+    ) -> bool {
+        let has_build_board = self.workflow_cards.listed().iter().any(|listed| {
+            listed.id == sparksmith_assist::workflow::resume::BUILD_BOARD_WORKFLOW_ID
+                && listed.available()
+        });
+        if !has_build_board {
+            return false;
+        }
+        let why = match &start_step {
+            sparksmith_assist::workflow::resume::StartStep::AutoDetect => {
+                "Board analyzed — ready to continue from the detected stage.".to_owned()
+            }
+            sparksmith_assist::workflow::resume::StartStep::Stage(id) => {
+                let title = sparksmith_assist::workflow::resume::stage_meta(id)
+                    .map_or(id.as_str(), |stage| stage.title);
+                format!("Pre-selected to continue from {title}.")
+            }
+        };
+        let mut inputs = serde_json::Map::new();
+        // Keep the user's message as steering notes when they gave extra
+        // context beyond a short continuation command.
+        if user_message.split_whitespace().count() > 6 {
+            inputs.insert(
+                "brief".to_owned(),
+                serde_json::Value::String(user_message.to_owned()),
+            );
+        }
+        if self
+            .workflow_cards
+            .offer_build_board_with_start(inputs, &why, Some(&self.engine), start_step)
+            .is_err()
+        {
+            return false;
+        }
+        self.assistant.threads.maybe_auto_title_active(user_message);
+        self.assistant
+            .conversation
+            .push(crate::assistant::Item::You {
+                text: user_message.to_owned(),
+                context: String::new(),
+                attachments: Vec::new(),
+                snapshots: Vec::new(),
+            });
+        self.assistant.composer.clear();
+        let mut surfaced = false;
+        for key in self.workflow_cards.take_new() {
+            self.assistant
+                .conversation
+                .push(crate::assistant::Item::Workflow(key));
+            surfaced = true;
+        }
+        for key in self.workflow_cards.take_updated() {
+            self.assistant.conversation.move_workflow_to_end(key);
+            surfaced = true;
+        }
+        if surfaced {
+            self.assistant.follow_end();
+        }
+        if std::mem::take(&mut self.workflow_cards.open_requested) {
+            self.assistant.open = true;
+            self.assistant.folded = false;
+        }
+        self.assistant.conversation.state = crate::assistant::State::Idle;
+        true
     }
 
     /// Create from datasheet…: the chat opens with the card of each

@@ -104,18 +104,20 @@ impl App {
                     card,
                     workflow,
                     inputs,
+                    start_step,
                 } => {
                     if self.assistant.job.is_some() || self.assistant.run.is_some() {
                         waiting.push(CardAction::Start {
                             card,
                             workflow,
                             inputs,
+                            start_step,
                         });
                     } else {
                         self.workflow_cards.attach_from_inputs(&inputs);
                         self.assistant.attached_docs.clear();
                         self.assistant.follow = true;
-                        self.start_run(ctx, &workflow, inputs);
+                        self.start_run_from(ctx, &workflow, inputs, start_step);
                         if self.assistant.run.is_none() {
                             self.run_not_started(&card);
                         }
@@ -199,12 +201,25 @@ impl App {
         );
     }
 
-    /// Start workflow `workflow` with the inputs its card gave.
+    /// Start workflow `workflow` from its beginning with the inputs its card gave.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn start_run(
         &mut self,
         ctx: &egui::Context,
         workflow: &str,
         inputs: serde_json::Map<String, serde_json::Value>,
+    ) {
+        self.start_run_from(ctx, workflow, inputs, None);
+    }
+
+    /// Start workflow `workflow` with the inputs its card gave and an optional
+    /// [`sparksmith_assist::workflow::resume::StartStep`].
+    fn start_run_from(
+        &mut self,
+        ctx: &egui::Context,
+        workflow: &str,
+        inputs: serde_json::Map<String, serde_json::Value>,
+        start_step: Option<sparksmith_assist::workflow::resume::StartStep>,
     ) {
         let loaded = self
             .workflow_cards
@@ -297,6 +312,7 @@ impl App {
                         grant,
                         config,
                         guided,
+                        start_step,
                     },
                     model.connect,
                     wake,

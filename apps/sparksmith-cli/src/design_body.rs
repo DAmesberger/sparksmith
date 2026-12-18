@@ -135,6 +135,7 @@ pub fn run(args: &[String]) -> Result<()> {
         inputs,
         grant: config.reach.grant(),
         config: &config,
+        start_step: None,
     };
     let cancel = interrupt::stop_on_ctrl_c(interrupt::RUN)?;
     let outcome = Cancel::from(Arc::clone(&cancel)).scope(|| {

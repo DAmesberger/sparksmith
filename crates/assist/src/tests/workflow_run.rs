@@ -99,6 +99,7 @@ fn start(
         inputs,
         grant: config.reach.grant(),
         config,
+        start_step: None,
     };
     Ok(runner::run_workflow(
         run,
@@ -751,6 +752,7 @@ fn stop_ends_a_looping_run_without_limits() -> Fallible {
             inputs: inputs(&dir)?,
             grant: config.reach.grant(),
             config: &config,
+            start_step: None,
         },
         &mut backend,
         &mut profiled_session(),

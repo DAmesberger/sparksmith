@@ -2167,6 +2167,14 @@ impl App {
         } else {
             raw_text
         };
+        if self.assistant.snapshots.is_empty()
+            && self.assistant.files.is_empty()
+            && let Some(start_step) =
+                sparksmith_assist::workflow::resume::detect_continue_intent(&text)
+            && self.offer_build_board_resume(&text, start_step)
+        {
+            return;
+        }
         let ChatChoice {
             model,
             limits,

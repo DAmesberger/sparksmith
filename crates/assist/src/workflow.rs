@@ -4,4 +4,5 @@
 //! workflow's steps on a session, its model steps on any backend.
 pub use sparksmith_automation::workflow::*;
 
+pub mod resume;
 pub mod runner;

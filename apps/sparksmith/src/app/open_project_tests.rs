@@ -194,6 +194,7 @@ fn no_background_result_reaches_the_project_opened_next() -> Fallible {
                     card: "card-1".into(),
                     workflow: "test-step-runner".into(),
                     inputs: Default::default(),
+                    start_step: None,
                 });
             Ok(())
         }),

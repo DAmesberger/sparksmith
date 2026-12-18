@@ -33,6 +33,7 @@ use super::control::{
     Action, Choice, ControlAnswer, ControlCard, Count, Field, Finding, Gauge, Item,
 };
 use super::event::{RunEnd, StepRow, WorkflowEvent};
+use super::resume::{self, StartStep};
 use super::{
     Catalog, DEFAULT_RETRIES, HostCatalog, InputType, Loaded, Pointer, Step, StepKind,
     method_section,
@@ -120,6 +121,9 @@ pub struct WorkflowRun<'a> {
     /// The model, its run profile, the base prompt, and the configured
     /// limits as `budget`.
     pub config: &'a RunConfig,
+    /// Optional starting stage (`AutoDetect` or explicit model step ID).
+    /// `None` runs the workflow from the beginning.
+    pub start_step: Option<StartStep>,
 }
 
 /// How a run ended and what it made. What completed stays in the session
@@ -228,7 +232,55 @@ pub fn run_workflow(
             why_not.join("; ")
         )));
     }
-    for (name, value) in &run.inputs {
+    let mut given_inputs = run.inputs;
+    let resume_plan = if let Some(start_step) = run.start_step {
+        let assessment =
+            desk::with(desk, |session| resume::analyze_session_progress(session)).ok_or_else(
+                || Error::Config("could not inspect the open board to resolve start_step".into()),
+            )?;
+        let target_id = match start_step {
+            StartStep::AutoDetect => assessment.recommended_step.clone(),
+            StartStep::Stage(id) => id,
+        };
+        let target_index = workflow
+            .steps
+            .iter()
+            .position(|step| step.id == target_id && step.kind == StepKind::Model)
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "workflow {} has no model step {target_id}",
+                    workflow.id
+                ))
+            })?;
+        let skips_earlier_model_step = workflow
+            .steps
+            .iter()
+            .take(target_index)
+            .any(|step| step.kind == StepKind::Model);
+        if skips_earlier_model_step
+            && workflow
+                .input("brief")
+                .is_some_and(|i| !i.optional && i.ty == InputType::Text)
+        {
+            let brief_blank = given_inputs
+                .get("brief")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty());
+            if brief_blank {
+                given_inputs.insert(
+                    "brief".to_owned(),
+                    Value::String(assessment.synthesized_brief_for(&target_id)),
+                );
+            }
+        }
+        Some(ResumePlan {
+            target_index,
+            synthesized_earlier_steps: assessment.synthesized_earlier_steps,
+        })
+    } else {
+        None
+    };
+    for (name, value) in &given_inputs {
         let input = workflow.input(name).ok_or_else(|| {
             Error::Config(format!("workflow {} has no input {name}", workflow.id))
         })?;
@@ -276,9 +328,10 @@ pub fn run_workflow(
             facts: Vec::new(),
             pages: None,
         },
-        given: run.inputs,
+        given: given_inputs,
         inputs: Map::new(),
         results: Map::new(),
+        resume: resume_plan,
         tally: Tally::default(),
         started: Instant::now(),
         run_id: format!(
@@ -384,6 +437,12 @@ fn resolved(declared: &Value, filled: &Value) -> bool {
     }
 }
 
+/// Resolved resume target and synthesized context for skipped model steps.
+struct ResumePlan {
+    target_index: usize,
+    synthesized_earlier_steps: Map<String, Value>,
+}
+
 /// A run in progress.
 struct Runner<'a, 's> {
     loaded: &'a Loaded,
@@ -397,6 +456,8 @@ struct Runner<'a, 's> {
     /// Inputs asked for so far, as pointers read them.
     inputs: Map<String, Value>,
     results: Map<String, Value>,
+    /// Optional resume plan skipping model steps strictly before `target_index`.
+    resume: Option<ResumePlan>,
     tally: Tally,
     started: Instant,
     run_id: String,
@@ -446,6 +507,34 @@ impl Runner<'_, '_> {
         while let Some(step) = steps.get(k) {
             if cancel.load(Ordering::Relaxed) || !person.wait_if_paused() {
                 return RunEnd::Stopped;
+            }
+            if step.kind == StepKind::Model
+                && let Some(resume) = &self.resume
+                && k < resume.target_index
+            {
+                let synthesized = resume
+                    .synthesized_earlier_steps
+                    .get(&step.id)
+                    .cloned()
+                    .unwrap_or_else(|| json!({"summary": resume::SKIPPED_SUMMARY_PREFIX}));
+                let detail = synthesized
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let summary = if detail.is_empty() || detail == resume::SKIPPED_SUMMARY_PREFIX {
+                    resume::SKIPPED_SUMMARY_PREFIX.to_owned()
+                } else {
+                    format!("{} · {detail}", resume::SKIPPED_SUMMARY_PREFIX)
+                };
+                self.results.insert(step.id.clone(), synthesized);
+                person.event(&WorkflowEvent::StepDone {
+                    run: self.run_id.clone(),
+                    step: step.id.clone(),
+                    summary,
+                });
+                k += 1;
+                continue;
             }
             let pending_steers = person.drain_steer();
             if !pending_steers.is_empty() {

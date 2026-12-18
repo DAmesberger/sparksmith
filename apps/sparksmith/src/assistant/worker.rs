@@ -11,6 +11,7 @@ use sparksmith_assist::model::{Message, ModelBackend, Part};
 use sparksmith_assist::workflow::Loaded;
 use sparksmith_assist::workflow::control::{ControlAnswer, ControlCard};
 use sparksmith_assist::workflow::event::WorkflowEvent;
+use sparksmith_assist::workflow::resume::StartStep;
 use sparksmith_assist::workflow::runner::{self, Person, WorkflowOutcome, WorkflowRun};
 use sparksmith_automation::Grant;
 use sparksmith_automation::cancel::Cancel;
@@ -522,6 +523,8 @@ pub struct RunStart {
     pub config: RunConfig,
     /// Whether Guided checkpoints pause the run (`true` for Guided, `false` for Full Auto).
     pub guided: bool,
+    /// Optional resume starting step (`AutoDetect` or explicit stage step ID).
+    pub start_step: Option<StartStep>,
 }
 
 /// Run a workflow on the model `connect` reaches, on a thread of its own:
@@ -614,6 +617,7 @@ pub fn start_run(
                         inputs: start.inputs,
                         grant: start.grant,
                         config: &config,
+                        start_step: start.start_step,
                     };
                     runner::run_workflow(
                         run,
