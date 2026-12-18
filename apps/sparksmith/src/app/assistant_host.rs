@@ -2501,12 +2501,21 @@ impl App {
 
         let wake_ctx = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
+        let (mirror_dirs, mirror_settings) = self.sources.mirrored();
+        let quick_ask_sources =
+            sparksmith_automation::session::sources::Sources::mirror(mirror_dirs, mirror_settings);
+        let quick_ask_online = self.assistant.session.online_source().or_else(|| {
+            self.sources
+                .online()
+                .map(|o| self.generators.online.source(o.client()))
+        });
         let start = worker::QuickAskStart {
             profile: choice.model.profile,
             ai_mode: Some(self.assistant.conversation.ai_privacy_mode),
             hub_project: self.assistant.conversation.hub_project.clone(),
             engine_snapshot: self.engine.fork(),
-            online: self.assistant.session.online_source(),
+            sources: Some(quick_ask_sources),
+            online: quick_ask_online,
             grant,
             prior_messages,
             prompt,
@@ -2564,6 +2573,7 @@ impl App {
             ai_mode: Some(self.assistant.conversation.ai_privacy_mode),
             hub_project: self.assistant.conversation.hub_project.clone(),
             engine_snapshot: self.engine.fork(),
+            sources: None,
             online: None,
             grant,
             prior_messages: Vec::new(),

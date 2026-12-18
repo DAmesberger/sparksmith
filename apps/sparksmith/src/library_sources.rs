@@ -586,6 +586,10 @@ enum Event {
     Picked(Picked),
     /// The settings writer finished the save with this sequence number.
     Saved(u64, Result<(), String>),
+    /// Background auto-provisioning of `"My Local Library"` finished.
+    DefaultLocalReady(Result<PathBuf, String>),
+    /// Background auto-promotion of a published part finished.
+    AutoPromoted(bool),
 }
 
 /// The open Promote to library… card.
@@ -659,6 +663,10 @@ pub struct LibrarySources {
     online_installed: u64,
     /// Palette searches the registry answered since the last take.
     online_searches: Vec<crate::online_library::OnlineSearch>,
+    /// Resolved path of the auto-provisioned `"My Local Library"` folder.
+    default_local_dir: Option<PathBuf>,
+    /// True while background provisioning of `"My Local Library"` is in flight.
+    provisioning_default: bool,
 }
 
 impl LibrarySources {
@@ -680,6 +688,7 @@ impl LibrarySources {
             }
         };
         sources.repaint = Some(ctx.clone());
+        sources.ensure_default_local_library();
         sources.rescan();
         let config = sources.dirs.as_ref().map(|d| d.config.clone());
         sources.set_network(config.as_deref());
@@ -687,14 +696,88 @@ impl LibrarySources {
         sources
     }
 
-    /// (Re)start the first turned-on registry of the settings; none stops it.
+    /// Lazily provision `<data_dir>/local-library` (`"My Local Library"`) on a
+    /// background thread when no writable local folder is configured and the
+    /// user has not explicitly removed it.
+    pub fn ensure_default_local_library(&mut self) {
+        let Some(dir) = self.dirs.as_ref().map(UserDirs::default_local_library_dir) else {
+            return;
+        };
+        self.ensure_default_local_library_at(dir);
+    }
+
+    /// [`Self::ensure_default_local_library`] targeting an explicit path
+    /// (deterministic in tests).
+    pub fn ensure_default_local_library_at(&mut self, dir: PathBuf) {
+        self.default_local_dir = Some(dir.clone());
+        if self.unreadable
+            || self.provisioning_default
+            || self.settings.library.default_local_library_dismissed
+            || self.settings.sources.iter().any(|s| s.writable)
+            || self.has_source_path(&dir)
+        {
+            return;
+        }
+        self.provisioning_default = true;
+        let sender = self.sender.clone();
+        let repaint = self.repaint.clone();
+        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
+            let result = match folder::inspect_folder(&dir) {
+                Ok(_) => Ok(std::fs::canonicalize(&dir).unwrap_or(dir)),
+                Err(Disabled::PathMissing) => std::fs::create_dir_all(&dir)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| {
+                        folder::create_folder(&dir, settings::DEFAULT_LOCAL_LIBRARY_NAME)
+                            .map_err(|e| e.to_string())
+                    })
+                    .map(|_| std::fs::canonicalize(&dir).unwrap_or(dir)),
+                Err(other) => Err(other.to_string()),
+            };
+            let _ = sender.send(Event::DefaultLocalReady(result));
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        }));
+    }
+
+    fn has_source_path(&self, path: &Path) -> bool {
+        let canonical = std::fs::canonicalize(path).ok();
+        self.settings
+            .sources
+            .iter()
+            .any(|s| s.path == path || canonical.as_ref().is_some_and(|c| s.path == *c))
+    }
+
+    fn is_default_local_path(&self, path: &Path) -> bool {
+        let target = self
+            .default_local_dir
+            .clone()
+            .or_else(|| self.dirs.as_ref().map(UserDirs::default_local_library_dir));
+        let Some(target) = target else {
+            return false;
+        };
+        if path == target {
+            return true;
+        }
+        let canon_path = std::fs::canonicalize(path).ok();
+        let canon_target = std::fs::canonicalize(&target).ok();
+        canon_path.is_some() && canon_path == canon_target
+    }
+
+    /// (Re)start the effective online registry (`SPARKSMITH_HUB_URL`, saved
+    /// setting, or default `hub.sparksmith.io`); disabled or `SPARKSMITH_OFFLINE`
+    /// stops it cleanly.
     pub fn start_online(&mut self) {
         self.online = None;
         self.online_problem = None;
         self.online_generation = self.online_generation.wrapping_add(1);
-        let Some(setting) = self.settings.registries.iter().find(|r| r.enabled).cloned() else {
+        if settings::is_offline_env() {
             return;
-        };
+        }
+        let setting = self.registry_setting();
+        if !setting.enabled {
+            return;
+        }
         let cache = self.dirs.as_ref().map(|d| d.cache.clone());
         match crate::online_library::OnlineLibrary::start(
             &setting.url,
@@ -809,19 +892,84 @@ impl LibrarySources {
     }
 
     /// The registry Settings › Libraries shows: `SPARKSMITH_HUB_URL` override
-    /// when set, else the configured one, else the default URL turned off.
+    /// when set, else the configured one, else the default Hub enabled.
     pub fn registry_setting(&self) -> settings::RegistrySetting {
-        if let Some(url) = settings::hub_url_override() {
-            return settings::RegistrySetting { url, enabled: true };
+        settings::effective_registry_setting(&self.settings)
+    }
+
+    /// Local library preferences (auto-save designed parts, default library dismissal).
+    pub fn library_settings(&self) -> settings::LibrarySettings {
+        self.settings.library
+    }
+
+    /// Keep local library preferences per user and bump generation so mirrored
+    /// assistant sessions pick up changes immediately.
+    pub fn set_library_settings(&mut self, library: settings::LibrarySettings) {
+        if library != self.settings.library {
+            self.settings.library = library;
+            self.changed();
         }
-        self.settings
-            .registries
-            .first()
-            .cloned()
-            .unwrap_or_else(|| settings::RegistrySetting {
-                url: settings::DEFAULT_REGISTRY_URL.into(),
-                enabled: false,
-            })
+    }
+
+    /// Background auto-promotion of published Part Editor / component revisions
+    /// into `"My Local Library"` (reusing the exact same smart filter and
+    /// deduplication logic as `Session::promote_to_default_local_library`).
+    pub fn auto_promote_published(
+        &mut self,
+        engine: &Engine,
+        revisions: &[sparksmith_core::ids::DefinitionRef],
+    ) {
+        if !self.settings.library.auto_save_designed_parts {
+            return;
+        }
+        let target = self.sources.iter().find_map(|s| {
+            if !s.setting.enabled || !s.setting.writable {
+                return None;
+            }
+            match &s.status {
+                Status::Ready {
+                    folder, catalog, ..
+                } if sparksmith_automation::session::sources::is_default_local_folder(folder) => {
+                    Some((folder.clone(), Arc::clone(catalog)))
+                }
+                _ => None,
+            }
+        });
+        let Some((folder, catalog)) = target else {
+            return;
+        };
+        let mut bundles = Vec::new();
+        for id in sparksmith_automation::session::auto_promote::ordered_roots(revisions) {
+            if let Some(prepared) =
+                sparksmith_automation::session::auto_promote::prepare_auto_promote(
+                    engine,
+                    id,
+                    &folder,
+                    catalog.as_ref(),
+                )
+            {
+                bundles.push(prepared.plan.bundle);
+                // Promote the top-most Part/Component closure once per publish batch.
+                break;
+            }
+        }
+        if bundles.is_empty() {
+            return;
+        }
+        let sender = self.sender.clone();
+        let repaint = self.repaint.clone();
+        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
+            let mut wrote_any = false;
+            for bundle in bundles {
+                if folder::write_bundle(&folder, &bundle).is_ok() {
+                    wrote_any = true;
+                }
+            }
+            let _ = sender.send(Event::AutoPromoted(wrote_any));
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        }));
     }
 
     /// Keep `url` as the registry and turn it on or off; it restarts when
@@ -956,6 +1104,8 @@ impl LibrarySources {
             online_generation: 0,
             online_installed: 0,
             online_searches: Vec::new(),
+            default_local_dir: None,
+            provisioning_default: false,
         }
     }
 
@@ -1427,6 +1577,9 @@ impl LibrarySources {
         if self.settings.sources.len() >= MAX_SOURCES {
             return Err(format!("At most {MAX_SOURCES} library sources"));
         }
+        if self.is_default_local_path(&path) {
+            self.settings.library.default_local_library_dismissed = false;
+        }
         self.settings.sources.push(SourceSetting {
             path,
             enabled: true,
@@ -1440,7 +1593,10 @@ impl LibrarySources {
 
     pub fn remove(&mut self, at: usize) {
         if at < self.settings.sources.len() {
-            self.settings.sources.remove(at);
+            let removed = self.settings.sources.remove(at);
+            if self.is_default_local_path(&removed.path) {
+                self.settings.library.default_local_library_dismissed = true;
+            }
             self.persist();
             self.rescan();
         }
@@ -1512,27 +1668,54 @@ impl LibrarySources {
             Event::Bundle(read) => self.bundles.push(*read),
             Event::Picked(picked) => self.picked(picked),
             Event::Saved(sequence, result) => self.saved(sequence, result),
+            Event::DefaultLocalReady(result) => self.default_local_ready(result),
+            Event::AutoPromoted(wrote) => {
+                if wrote {
+                    self.rescan();
+                }
+            }
         }
     }
 
-    /// Block until the current scan and every settings save reported.
+    fn default_local_ready(&mut self, result: Result<PathBuf, String>) {
+        self.provisioning_default = false;
+        let Ok(path) = result else {
+            return;
+        };
+        if self.unreadable
+            || self.settings.library.default_local_library_dismissed
+            || self.settings.sources.iter().any(|s| s.writable)
+            || self.has_source_path(&path)
+            || self.settings.sources.len() >= MAX_SOURCES
+        {
+            return;
+        }
+        self.settings.sources.push(SourceSetting {
+            path,
+            enabled: true,
+            writable: true,
+            name: Some(settings::DEFAULT_LOCAL_LIBRARY_NAME.to_owned()),
+        });
+        self.persist();
+        self.rescan();
+    }
+
+    /// Block until the current scan, default local provisioning, and every
+    /// settings save reported.
     #[cfg(test)]
     pub fn wait(&mut self) -> Result<(), String> {
-        while self
-            .sources
-            .iter()
-            .any(|s| matches!(s.status, Status::Loading))
+        while self.provisioning_default
+            || self
+                .sources
+                .iter()
+                .any(|s| matches!(s.status, Status::Loading))
             || self.saves.1 != self.saves.0
         {
             match self
                 .receiver
                 .recv_timeout(std::time::Duration::from_secs(20))
             {
-                Ok(Event::Scan(scan)) if scan.ticket == self.scan => self.scanned(scan.sources),
-                Ok(Event::Written(written)) => self.written(written),
-                Ok(Event::Saved(sequence, result)) => self.saved(sequence, result),
-                Ok(Event::Bundle(read)) => self.bundles.push(*read),
-                Ok(_) => {}
+                Ok(event) => self.handle(event),
                 Err(error) => return Err(error.to_string()),
             }
         }
@@ -2803,6 +2986,80 @@ mod tests {
         assert_eq!(report.entry.source_lineage, Some(pick.lineage));
         assert_eq!(designer.document(), &before);
         assert!(sources.take_bundles().is_empty(), "nothing was imported");
+        Ok(())
+    }
+
+    /// First launch auto-provisions `"My Local Library"` (`<data>/local-library`),
+    /// indexes it ready and writable; removing it sets `default_local_library_dismissed`
+    /// so the next launch does not recreate or re-add it.
+    #[test]
+    fn default_local_library_auto_provisions_and_respects_removal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let dirs = UserDirs {
+            config: dir.path().join("config"),
+            cache: dir.path().join("cache"),
+        };
+        let local_dir = dir.path().join("data").join(settings::DEFAULT_LOCAL_LIBRARY_DIR);
+
+        let mut sources = LibrarySources::new(Some(dirs.clone()));
+        sources.ensure_default_local_library_at(local_dir.clone());
+        sources.wait()?;
+
+        assert_eq!(sources.sources().len(), 1);
+        assert_eq!(sources.sources()[0].name, settings::DEFAULT_LOCAL_LIBRARY_NAME);
+        assert!(sources.sources()[0].setting.writable);
+        assert!(sources.sources()[0].ready());
+        assert!(local_dir.join(folder::MANIFEST_FILE).is_file());
+
+        let saved = settings::read_settings(&dirs.settings_path())?;
+        assert_eq!(saved.sources.len(), 1);
+        assert!(!saved.library.default_local_library_dismissed);
+        assert!(saved.library.auto_save_designed_parts);
+
+        // User explicitly removes "My Local Library" -> dismissed flag persisted.
+        sources.remove(0);
+        sources.wait()?;
+        assert!(sources.sources().is_empty());
+        let saved = settings::read_settings(&dirs.settings_path())?;
+        assert!(saved.sources.is_empty());
+        assert!(saved.library.default_local_library_dismissed);
+
+        // Next launch: does NOT re-add "My Local Library".
+        let mut next_launch = LibrarySources::new(Some(dirs.clone()));
+        next_launch.ensure_default_local_library_at(local_dir.clone());
+        next_launch.wait()?;
+        assert!(
+            next_launch.sources().is_empty(),
+            "dismissed default local library must not be re-added on next launch"
+        );
+        Ok(())
+    }
+
+    /// Hub online catalog defaults to enabled (`DEFAULT_REGISTRY_URL`), while
+    /// explicit user opt-out (`enabled: false`) persists across launches.
+    #[test]
+    fn hub_registry_defaults_enabled_and_preserves_explicit_opt_out()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let dirs = UserDirs {
+            config: dir.path().join("config"),
+            cache: dir.path().join("cache"),
+        };
+        let mut sources = LibrarySources::new(Some(dirs.clone()));
+        let default_reg = sources.registry_setting();
+        assert_eq!(default_reg.url, settings::DEFAULT_REGISTRY_URL);
+        assert!(default_reg.enabled);
+
+        // User explicitly turns off online search in Settings › Libraries.
+        sources.set_registry(settings::DEFAULT_REGISTRY_URL, false)?;
+        sources.wait()?;
+        assert!(!sources.registry_setting().enabled);
+        assert!(sources.online().is_none());
+
+        // Persisted opt-out survives restart.
+        let reloaded = LibrarySources::new(Some(dirs));
+        assert!(!reloaded.registry_setting().enabled);
         Ok(())
     }
 }

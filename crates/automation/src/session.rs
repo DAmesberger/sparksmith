@@ -2177,6 +2177,7 @@ impl Session {
                 let outcome =
                     self.engine
                         .apply_hosted(params.expected_revision, operation, hosted())?;
+                self.auto_promote_from_outcome(&outcome);
                 let mut reply = self.document_reply();
                 reply["outcome"] = serde_json::to_value(outcome)?;
                 self.add_rerouted(&mut reply)?;
@@ -2200,6 +2201,9 @@ impl Session {
                         })
                     },
                 )?;
+                for outcome in &outcomes {
+                    self.auto_promote_from_outcome(outcome);
+                }
                 let mut reply = self.document_reply();
                 reply["outcomes"] = serde_json::to_value(outcomes)?;
                 self.add_rerouted(&mut reply)?;
@@ -2940,6 +2944,7 @@ impl Session {
         let outcome = self
             .engine
             .apply_hosted(expected_revision, operation, hosted())?;
+        self.auto_promote_from_outcome(&outcome);
         let mut reply = self.document_reply();
         reply["outcome"] = serde_json::to_value(outcome)?;
         self.add_rerouted(&mut reply)?;
@@ -3436,7 +3441,11 @@ pub mod shipped_parts;
 pub mod surface;
 pub mod turns;
 pub(crate) use reply::take_verbose;
+pub mod auto_promote;
 pub mod sources;
+
+#[cfg(test)]
+mod auto_promote_tests;
 
 #[cfg(test)]
 mod assembly_link_tests;
