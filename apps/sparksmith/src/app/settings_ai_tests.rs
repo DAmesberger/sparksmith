@@ -1329,14 +1329,18 @@ fn ai_mode_selector_honors_plan_locked_sovereign_and_allowed_modes() -> Fallible
         "Frontier must be disabled when plan_locked_sovereign is true"
     );
     assert!(
+        ax.texts.iter().any(|t| t == AI_MODE_PLAN_LOCKED),
+        "expected plan lock hint: {:?}",
         ax.texts
-            .iter()
-            .any(|t| t.contains("Requires Personal or Team")),
-        "expected upgrade hint: {:?}",
+    );
+    assert!(
+        ax.texts.iter().any(|t| t == AI_MODE_CREDIT_NOTE),
+        "expected credit-burn note: {:?}",
         ax.texts
     );
 
-    // Unlocked account enables all three modes and hides the lock hint.
+    // Unlocked account enables all three modes, hides the lock hint, and shows
+    // the active mode's credit-usage description.
     ax.app
         .settings_window
         .ai
@@ -1348,21 +1352,24 @@ fn ai_mode_selector_honors_plan_locked_sovereign_and_allowed_modes() -> Fallible
     ax.settle();
     assert!(!ax.find(Role::Button, "EU Sovereign")?.disabled);
     assert!(!ax.find(Role::Button, "Frontier")?.disabled);
+    assert!(!ax.texts.iter().any(|t| t == AI_MODE_PLAN_LOCKED));
     assert!(
-        !ax.texts
+        ax.texts
             .iter()
-            .any(|t| t.contains("Requires Personal or Team"))
+            .any(|t| t == ai_mode_description(AiPrivacyMode::EuHybrid)),
+        "expected EU Hybrid description: {:?}",
+        ax.texts
     );
+    assert!(ax.texts.iter().any(|t| t == AI_MODE_CREDIT_NOTE));
     Ok(())
 }
 
 /// Beta.2 QA BUG-S1-12: Settings had no AI mode to find: the selector sat
 /// in the folded Privacy section and drew nothing until the Hub had sent
 /// the account's preferences. AI mode is now its own open section: signed
-/// out it lists the three modes, none choosable, and says why (the Free
-/// plan's EU Sovereign lock included); signed in it reads, then says when
-/// the Hub did not answer; with a plan lock the GUI-21 lock copy shows
-/// without unfolding anything.
+/// out it lists the three modes, none choosable, and says why; signed in it
+/// reads, then says when the Hub did not answer; with a plan lock the lock
+/// copy shows without unfolding anything.
 #[test]
 fn ai_mode_is_always_shown_and_says_why_it_cannot_be_chosen() -> Fallible {
     use sparksmith_assist::model::AiPrivacyMode;
@@ -1397,7 +1404,7 @@ fn ai_mode_is_always_shown_and_says_why_it_cannot_be_chosen() -> Fallible {
     ax.settle();
     scroll_to_text(&mut ax, AI_MODE_UNREAD)?;
 
-    // A Free plan's lock: EU Sovereign only, and the lock copy, unfolded.
+    // A plan lock: EU Sovereign only, and the generic lock copy, unfolded.
     ax.app
         .settings_window
         .ai
@@ -1410,7 +1417,7 @@ fn ai_mode_is_always_shown_and_says_why_it_cannot_be_chosen() -> Fallible {
     assert!(!scroll_to(&mut ax, Role::Button, "EU Sovereign")?.disabled);
     assert!(ax.find(Role::Button, "EU Hybrid")?.disabled);
     assert!(ax.find(Role::Button, "Frontier")?.disabled);
-    scroll_to_text(&mut ax, "Requires Personal or Team — manage on")?;
+    scroll_to_text(&mut ax, AI_MODE_PLAN_LOCKED)?;
     assert!(
         !ax.has(
             Role::Switch,
