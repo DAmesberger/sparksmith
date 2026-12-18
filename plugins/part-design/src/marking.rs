@@ -115,6 +115,10 @@ pub struct Marking {
     pub text: String,
     /// The lines as read, and those the page does not print.
     pub lines: Vec<Line>,
+    /// A fixed code and its variable suffix form one printed token.
+    /// Derived only from the cited device row and package diagram.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub compact: bool,
     pub missing: Vec<String>,
     /// `marked`, `unmarked`, or empty before the step ends.
     pub status: String,
@@ -133,6 +137,10 @@ pub struct Marking {
 }
 
 impl Marking {
+    fn separator(&self) -> &'static str {
+        if self.compact { "" } else { " " }
+    }
+
     pub fn new(attempts: u32, ask: bool) -> Self {
         Self {
             attempts,
@@ -427,7 +435,7 @@ fn request_for(state: &State, what: &str, id: u32, sheet: u32) -> Request {
                     licence: &artwork.licence,
                 },
                 None => Item::Text {
-                    template: template(&marking.lines),
+                    template: template(&marking.lines, marking.separator()),
                 },
             };
             #[derive(Serialize)]
@@ -452,8 +460,8 @@ fn request_for(state: &State, what: &str, id: u32, sheet: u32) -> Request {
 
 /// The marking's template: literal text with its braces doubled, the part
 /// number as `{mpn}`, a placeholder as `{var:<name>}`; parts separated by
-/// a space, lines by a line break.
-pub fn template(lines: &[Line]) -> String {
+/// the verified separator, lines by a line break.
+pub fn template(lines: &[Line], separator: &str) -> String {
     lines
         .iter()
         .map(|line| {
@@ -465,15 +473,15 @@ pub fn template(lines: &[Line]) -> String {
                     _ => part.text.replace('{', "{{").replace('}', "}}"),
                 })
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(separator)
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// The lines as the page prints them: parts separated by a space, lines
+/// The lines as the page prints them: parts separated by the verified separator, lines
 /// by ` / `.
-fn as_read(lines: &[Line]) -> String {
+fn as_read(lines: &[Line], separator: &str) -> String {
     lines
         .iter()
         .map(|line| {
@@ -481,7 +489,7 @@ fn as_read(lines: &[Line]) -> String {
                 .iter()
                 .map(|part| part.text.trim())
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(separator)
         })
         .collect::<Vec<_>>()
         .join(" / ")
@@ -696,7 +704,7 @@ fn marking_decision(state: &State, by: &str, ok: bool, why: String) -> Decision 
     let value = if none {
         "none".to_string()
     } else {
-        template(&marking.lines)
+        template(&marking.lines, marking.separator())
     };
     let mut checks = Vec::new();
     if !marking.lines.is_empty() && by != "person" {
@@ -1015,11 +1023,25 @@ pub fn replied(
                 None => decode!(state, view, "the engine's reply"),
                 Some(_) => Page::default(),
             };
+            let number = part_number(&state.part);
+            state.marking.compact = false;
             let missing = if state.marking.found_by == "rule:order-table" {
                 // One printed cell cannot substantiate repeated tokens, a
                 // different case, or a placeholder invented from that cell.
-                let expected = order_row(&page.text, part_number(&state.part));
-                missing_from_cell(&state.marking.lines, expected, part_number(&state.part))
+                let expected = order_row(&page.text, number);
+                missing_from_cell(&state.marking.lines, expected, number)
+            } else if let Some(prefix) = trace_code(&page.text, number) {
+                if !matches_trace_code(&state.marking.lines, prefix) {
+                    state.marking.missing = missing_from_cell(&state.marking.lines, None, number);
+                    return refused(
+                        state,
+                        format!(
+                            "Use the exact device row: give {prefix} as text followed by NN as a traceability placeholder, on one line."
+                        ),
+                    );
+                }
+                state.marking.compact = true;
+                Vec::new()
             } else {
                 not_printed(&page.text, &state.marking.lines)
             };
@@ -1210,6 +1232,40 @@ pub fn modelled(state: &mut State, what: &str, answers: &[String], said: String)
     }
 }
 
+/// Some device-code tables print a fixed code immediately followed by
+/// a traceability field. Require the exact row, diagram and legend together.
+/// Neither a nearby variant nor a sample with a real lot number is evidence.
+fn trace_code<'a>(page: &'a str, number: &str) -> Option<&'a str> {
+    if !page.lines().any(|line| line.trim() == "XXNN")
+        || !page.to_ascii_lowercase().contains("traceability code")
+    {
+        return None;
+    }
+    let mut rows = page
+        .lines()
+        .skip_while(|line| !line.trim().eq_ignore_ascii_case("device code"))
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            fields
+                .next()?
+                .eq_ignore_ascii_case(number)
+                .then_some(fields)
+        });
+    let mut row = rows.next()?;
+    let prefix = row.next()?.strip_suffix("NN")?;
+    (row.next().is_none()
+        && rows.next().is_none()
+        && prefix.len() == 2
+        && prefix.bytes().all(|b| b.is_ascii_alphanumeric()))
+    .then_some(prefix)
+}
+
+fn matches_trace_code(lines: &[Line], prefix: &str) -> bool {
+    matches!(lines, [line] if matches!(line.parts.as_slice(), [code, suffix]
+        if code.kind == "text" && code.text == prefix
+            && suffix.kind == "placeholder" && suffix.text == "NN"))
+}
+
 fn missing_from_cell(lines: &[Line], expected: Option<&str>, number: &str) -> Vec<String> {
     if let [line] = lines
         && let [part] = line.parts.as_slice()
@@ -1306,7 +1362,7 @@ fn check_data(state: &State) -> String {
         .iter()
         .enumerate()
         .map(|(at, line)| {
-            let read = as_read(core::slice::from_ref(line));
+            let read = as_read(core::slice::from_ref(line), marking.separator());
             let missing = line.parts.iter().any(|part| {
                 marking
                     .missing
@@ -1327,7 +1383,7 @@ fn check_data(state: &State) -> String {
             reference: marking.document.clone(),
             page: marking.page,
             location: "Marking".into(),
-            quote: as_read(&marking.lines),
+            quote: as_read(&marking.lines, marking.separator()),
         },
         summary: marking.note.clone(),
         title: "The marking against its page",
@@ -1343,7 +1399,7 @@ fn finish(state: &mut State, status: &str, why: &str) -> Vec<Request> {
     } else if status == "marked" {
         format!(
             "Its marking reads {} (page {} of {}).",
-            as_read(&state.marking.lines),
+            as_read(&state.marking.lines, state.marking.separator()),
             state.marking.page,
             state.marking.document
         )
@@ -1382,8 +1438,8 @@ mod tests {
                 parts: vec![part("X6{", "text", ""), part("YYWW", "placeholder", "date")],
             },
         ];
-        assert_eq!(template(&lines), "{mpn}\nX6{{ {var:date}");
-        assert_eq!(as_read(&lines), "EXR-6DBVR / X6{ YYWW");
+        assert_eq!(template(&lines, " "), "{mpn}\nX6{{ {var:date}");
+        assert_eq!(as_read(&lines, " "), "EXR-6DBVR / X6{ YYWW");
     }
 
     #[test]
@@ -1514,6 +1570,29 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn traceability_is_adjacent_only_for_the_exact_device_and_pattern() {
+        let page = "Device Code\nEX4-L ABNN\nEX4-H AENN\nXXNN\nNNN Alphanumeric traceability code";
+        assert_eq!(trace_code(page, "EX4-L"), Some("AB"));
+        assert_eq!(trace_code(page, "EX4"), None);
+        assert_eq!(trace_code(&page.replace("XXNN", "XX"), "EX4-L"), None);
+        assert_eq!(trace_code(&format!("{page}\nEX4-L XYNN"), "EX4-L"), None);
+        let mut m = Marking::new(1, false);
+        m.lines = vec![Line {
+            parts: vec![
+                part("AB", "text", ""),
+                part("NN", "placeholder", "traceability"),
+            ],
+        }];
+        assert!(matches_trace_code(&m.lines, "AB"));
+        assert!(!matches_trace_code(&m.lines, "AE"));
+        m.compact = true;
+        assert_eq!(template(&m.lines, m.separator()), "AB{var:traceability}");
+        assert_eq!(as_read(&m.lines, m.separator()), "ABNN");
+        m.lines[0].parts = vec![part("ABNN", "text", "")];
+        assert!(!matches_trace_code(&m.lines, "AB"));
     }
 
     #[test]
