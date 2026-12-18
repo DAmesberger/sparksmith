@@ -1151,3 +1151,443 @@ fn application_and_rating_are_reviewed_with_the_order_code() -> Fallible {
     assert_eq!(card["published"], false);
     Ok(())
 }
+
+/// End-to-end WASM test: AP2112K-3.3TRG1 recovers BOTH fixed nominal 3.3 V
+/// (from a multi-column table row with operating conditions) AND 600 mA
+/// continuous capability with per-fact citations on the saved Part draft.
+#[test]
+fn ap2112k_ratings_recover_nominal_voltage_and_current_capability_with_citations() -> Fallible {
+    use sparksmith_core::fields::{FieldValue, RatingKind, SpecMeaning};
+    use sparksmith_core::library::Definition;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ap2112.pdf");
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            "AP2112K-3.3TRG1 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I COPYRIGHT DIODES INCORPORATED",
+            "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM ALL DIMENSIONS IN MILLIMETRES",
+            "ORDERING INFORMATION AP2112K-3.3TRG1 SOT-23-6 TAPE AND REEL",
+            "Recommended Operating Conditions\nContinuous Output Current 600 mA VIN = 4.3 V",
+            "Electrical Characteristics\nVOUT Output Voltage AP2112-3.3 VIN = 4.3V, IOUT = 10mA 3.234 3.3 3.366 V\nILIMIT Current Limit VIN = 4.3 V 650 850 mA",
+        ]),
+    )?;
+    let person = Chooser {
+        acts: vec!["keep"],
+        picks: vec![("part/publish", "keep")],
+        ..Chooser::default()
+    };
+    let mut session = profiled_session();
+    let ran = run_as(
+        &bundle()?,
+        person,
+        path.to_string_lossy().into_owned(),
+        "Diodes Incorporated AP2112K-3.3TRG1",
+        vec![
+            says(
+                "a1",
+                "find-pages",
+                json!({"document":"ap2112.pdf","pin_table":1,"drawing":2,"ordering":3,"ratings":[4,5]}),
+            ),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            pin_rows("ap"),
+            says("am", "marking-page", json!({"page":0})),
+            says(
+                "arating",
+                "ratings",
+                json!({
+                    "ratings": [
+                        {
+                            "field": "Output voltage",
+                            "label": "Output Voltage",
+                            "meaning": "exact_nominal",
+                            "kind": "nominal",
+                            "page": 5,
+                            "location": "Electrical Characteristics",
+                            "conditions": ["VIN = 4.3 V", "IOUT = 10 mA"],
+                            "quote": "Output Voltage AP2112-3.3 VIN = 4.3V, IOUT = 10mA 3.234 3.3 3.366 V",
+                            "value": "3.3 V"
+                        },
+                        {
+                            "field": "Rated current",
+                            "label": "Continuous Output Current",
+                            "meaning": "minimum_rating",
+                            "kind": "capability",
+                            "page": 4,
+                            "location": "Recommended Operating Conditions",
+                            "conditions": ["VIN = 4.3 V"],
+                            "quote": "Continuous Output Current 600 mA VIN = 4.3 V",
+                            "value": "600 mA"
+                        },
+                        {
+                            "field": "Current limit",
+                            "label": "Current Limit",
+                            "meaning": "minimum_rating",
+                            "kind": "limit",
+                            "page": 5,
+                            "location": "Electrical Characteristics",
+                            "conditions": ["VIN = 4.3 V"],
+                            "quote": "Current Limit VIN = 4.3 V 650 850 mA",
+                            "value": "650 mA"
+                        }
+                    ]
+                }),
+            ),
+        ],
+        &mut session,
+    )?;
+    let (_, card) = result(&ran.outcome)?;
+    assert_eq!(card["published"], false);
+    assert_eq!(
+        answered(&ran, "part.rating.1"),
+        Some(("3.3 V".into(), "model".into(), true)),
+        "{card}"
+    );
+    assert_eq!(
+        answered(&ran, "part.rating.2"),
+        Some(("600 mA".into(), "model".into(), true)),
+        "{card}"
+    );
+    let part = session
+        .engine()
+        .drafts()
+        .items
+        .iter()
+        .find_map(|d| match &d.definition {
+            Definition::Part(p) => Some(p.as_ref()),
+            _ => None,
+        })
+        .ok_or("missing Part draft")?;
+    assert_eq!(part.specs.len(), 3, "expected Vout + Rated current + Current limit");
+    let lib = &session.engine().project().library;
+    let find_spec = |name: &str| {
+        part.specs.iter().find(|s| {
+            lib.field_view(s.field)
+                .is_some_and(|v| v.field.meta.name == name)
+        })
+    };
+    let vout = find_spec("Output voltage").ok_or("missing Output voltage")?;
+    assert_eq!(vout.meaning, SpecMeaning::ExactNominal);
+    assert_eq!(vout.kind, Some(RatingKind::Nominal));
+    assert_eq!(vout.conditions, vec!["VIN = 4.3 V", "IOUT = 10 mA"]);
+    assert_eq!(vout.citation.as_ref().and_then(|c| c.page), Some(5));
+    assert!(matches!(&vout.value, FieldValue::Quantity { si, .. } if si.to_string() == "3.3"));
+
+    let iout = find_spec("Rated current").ok_or("missing Rated current")?;
+    assert_eq!(iout.kind, Some(RatingKind::Capability));
+    assert_eq!(iout.citation.as_ref().and_then(|c| c.page), Some(4));
+    assert!(matches!(&iout.value, FieldValue::Quantity { si, .. } if si.to_string() == "0.6"));
+
+    let ilim = find_spec("Current limit").ok_or("missing Current limit")?;
+    assert_eq!(ilim.kind, Some(RatingKind::Limit));
+    assert_eq!(ilim.citation.as_ref().and_then(|c| c.page), Some(5));
+    Ok(())
+}
+
+/// Minimal WinAnsi-encoded PDF fixture so `°`, `±`, `µ`, `§` and `–` extract
+/// back as exact Unicode characters from `pdf-extract`.
+fn winansi_text_pdf(pages: &[&str]) -> Vec<u8> {
+    let escape = |line: &str| -> String {
+        let mut out = String::with_capacity(line.len());
+        for ch in line.chars() {
+            match ch {
+                '(' => out.push_str("\\("),
+                ')' => out.push_str("\\)"),
+                '\\' => out.push_str("\\\\"),
+                '§' => out.push_str("\\247"),
+                '°' => out.push_str("\\260"),
+                '±' => out.push_str("\\261"),
+                'µ' => out.push_str("\\265"),
+                '–' => out.push_str("\\226"),
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    let mut objects: Vec<String> = Vec::new();
+    let n = pages.len();
+    let kids: Vec<String> = (0..n).map(|k| format!("{} 0 R", 4 + 2 * k)).collect();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".into());
+    objects.push(format!(
+        "<< /Type /Pages /Kids [{}] /Count {n} >>",
+        kids.join(" ")
+    ));
+    objects.push(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+    );
+    for (k, text) in pages.iter().enumerate() {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R /Resources << /Font << /F1 3 0 R >> >> >>",
+            5 + 2 * k
+        ));
+        let lines: Vec<String> = text
+            .lines()
+            .map(|l| format!("({}) Tj T*", escape(l)))
+            .collect();
+        let stream = format!("BT /F1 10 Tf 14 TL 36 760 Td {} ET", lines.join(" "));
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        ));
+    }
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (k, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", k + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// End-to-end WASM test: LM358DR recovers ranged supply (3–30 V), ranged
+/// ambient temperature (0–70 °C), typical GBW (0.7 MHz) and typical slew rate
+/// (0.3 V/µs) onto the Part draft instead of leaving Part specs empty.
+#[test]
+fn lm358dr_ratings_recover_ranged_supply_ambient_and_typical_specs() -> Fallible {
+    use sparksmith_core::fields::{FieldValue, RatingKind, SpecMeaning};
+    use sparksmith_core::library::Definition;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("lm358.pdf");
+    std::fs::write(
+        &path,
+        winansi_text_pdf(&[
+            "LM358DR PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I COPYRIGHT TEXAS INSTRUMENTS",
+            "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM ALL DIMENSIONS IN MILLIMETRES",
+            "ORDERING INFORMATION LM358DR SOT-23-6 TAPE AND REEL",
+            "Recommended Operating Conditions\nVCC Supply voltage 3 30 V\nTA Operating free-air temperature 0 70 °C",
+            "Electrical Characteristics\nGBW Gain-bandwidth product TA = 25 °C 0.7 MHz\nSR Slew rate TA = 25 °C 0.3 V/µs",
+        ]),
+    )?;
+    let person = Chooser {
+        acts: vec!["keep"],
+        picks: vec![("part/publish", "keep")],
+        ..Chooser::default()
+    };
+    let mut session = profiled_session();
+    let ran = run_as(
+        &bundle()?,
+        person,
+        path.to_string_lossy().into_owned(),
+        "Texas Instruments LM358DR",
+        vec![
+            says(
+                "a1",
+                "find-pages",
+                json!({"document":"lm358.pdf","pin_table":1,"drawing":2,"ordering":3,"ratings":[4,5]}),
+            ),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            pin_rows("ap"),
+            says("am", "marking-page", json!({"page":0})),
+            says(
+                "arating",
+                "ratings",
+                json!({
+                    "ratings": [
+                        {
+                            "field": "Supply voltage",
+                            "label": "Supply voltage",
+                            "meaning": "minimum_rating",
+                            "kind": "operating_range",
+                            "page": 4,
+                            "location": "Recommended Operating Conditions",
+                            "quote": "Supply voltage 3 30 V",
+                            "value": "3–30 V"
+                        },
+                        {
+                            "field": "Operating temperature",
+                            "label": "Operating free-air temperature",
+                            "meaning": "minimum_rating",
+                            "kind": "operating_range",
+                            "page": 4,
+                            "location": "Recommended Operating Conditions",
+                            "quote": "Operating free-air temperature 0 70 °C",
+                            "value": "0–70 °C"
+                        },
+                        {
+                            "field": "Gain-bandwidth product",
+                            "label": "Gain-bandwidth product",
+                            "meaning": "typical",
+                            "kind": "typical",
+                            "page": 5,
+                            "location": "Electrical Characteristics",
+                            "conditions": ["TA = 25 °C"],
+                            "quote": "Gain-bandwidth product TA = 25 °C 0.7 MHz",
+                            "value": "0.7 MHz"
+                        },
+                        {
+                            "field": "Slew rate",
+                            "label": "Slew rate",
+                            "meaning": "typical",
+                            "kind": "typical",
+                            "page": 5,
+                            "location": "Electrical Characteristics",
+                            "conditions": ["TA = 25 °C"],
+                            "quote": "Slew rate TA = 25 °C 0.3 V/µs",
+                            "value": "0.3 V/µs"
+                        }
+                    ]
+                }),
+            ),
+        ],
+        &mut session,
+    )?;
+    let (_, card) = result(&ran.outcome)?;
+    assert_eq!(card["published"], false);
+    let part = session
+        .engine()
+        .drafts()
+        .items
+        .iter()
+        .find_map(|d| match &d.definition {
+            Definition::Part(p) => Some(p.as_ref()),
+            _ => None,
+        })
+        .ok_or("missing Part draft")?;
+    assert_eq!(part.specs.len(), 4);
+    let lib = &session.engine().project().library;
+    let find_spec = |name: &str| {
+        part.specs.iter().find(|s| {
+            lib.field_view(s.field)
+                .is_some_and(|v| v.field.meta.name == name)
+        })
+    };
+    let supply = find_spec("Supply voltage").ok_or("missing Supply voltage")?;
+    assert_eq!(supply.kind, Some(RatingKind::OperatingRange));
+    assert!(matches!(
+        &supply.value,
+        FieldValue::Range { min, max } if min.to_string() == "3" && max.to_string() == "30"
+    ));
+    let temp = find_spec("Operating temperature").ok_or("missing Operating temperature")?;
+    assert!(matches!(
+        &temp.value,
+        FieldValue::Range { min, max } if min.to_string() == "273.15" && max.to_string() == "343.15"
+    ));
+    let gbw = find_spec("Gain-bandwidth product").ok_or("missing Gain-bandwidth product")?;
+    assert_eq!(gbw.meaning, SpecMeaning::Typical);
+    assert_eq!(gbw.conditions, vec!["TA = 25 °C"]);
+    let sr = find_spec("Slew rate").ok_or("missing Slew rate")?;
+    assert_eq!(sr.meaning, SpecMeaning::Typical);
+    assert!(matches!(&sr.value, FieldValue::Quantity { si, .. } if si.to_string() == "300000"));
+    Ok(())
+}
+
+/// End-to-end WASM test: NE555P parses signed ±200 mA output current capability
+/// and 4.5–16 V supply with p4 citations kept distinct from the p1 pin table.
+#[test]
+fn ne555p_ratings_parse_signed_output_current_with_limits_page_distinct_from_pinout() -> Fallible {
+    use sparksmith_core::fields::{FieldValue, RatingKind, SpecMeaning};
+    use sparksmith_core::library::Definition;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ne555.pdf");
+    std::fs::write(
+        &path,
+        winansi_text_pdf(&[
+            "NE555P PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I COPYRIGHT TEXAS INSTRUMENTS",
+            "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM ALL DIMENSIONS IN MILLIMETRES",
+            "ORDERING INFORMATION NE555P SOT-23-6 TUBE",
+            "§5.3 Recommended Operating Conditions\nVCC Supply voltage 4.5 16 V\nIO Output current ±200 mA",
+        ]),
+    )?;
+    let person = Chooser {
+        acts: vec!["keep"],
+        picks: vec![("part/publish", "keep")],
+        ..Chooser::default()
+    };
+    let mut session = profiled_session();
+    let ran = run_as(
+        &bundle()?,
+        person,
+        path.to_string_lossy().into_owned(),
+        "Texas Instruments NE555P",
+        vec![
+            says(
+                "a1",
+                "find-pages",
+                json!({"document":"ne555.pdf","pin_table":1,"drawing":2,"ordering":3,"ratings":[4]}),
+            ),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            pin_rows("ap"),
+            says("am", "marking-page", json!({"page":0})),
+            says(
+                "arating",
+                "ratings",
+                json!({
+                    "ratings": [
+                        {
+                            "field": "Supply voltage",
+                            "label": "Supply voltage",
+                            "meaning": "minimum_rating",
+                            "kind": "operating_range",
+                            "page": 4,
+                            "location": "§5.3",
+                            "quote": "Supply voltage 4.5 16 V",
+                            "value": "4.5–16 V"
+                        },
+                        {
+                            "field": "Output current",
+                            "label": "Output current",
+                            "meaning": "minimum_rating",
+                            "kind": "capability",
+                            "page": 4,
+                            "location": "§5.3",
+                            "quote": "Output current ±200 mA",
+                            "value": "±200 mA"
+                        }
+                    ]
+                }),
+            ),
+        ],
+        &mut session,
+    )?;
+    let (_, card) = result(&ran.outcome)?;
+    assert_eq!(card["published"], false);
+    let part = session
+        .engine()
+        .drafts()
+        .items
+        .iter()
+        .find_map(|d| match &d.definition {
+            Definition::Part(p) => Some(p.as_ref()),
+            _ => None,
+        })
+        .ok_or("missing Part draft")?;
+    assert_eq!(part.specs.len(), 2);
+    let lib = &session.engine().project().library;
+    let out_spec = part
+        .specs
+        .iter()
+        .find(|s| {
+            lib.field_view(s.field)
+                .is_some_and(|v| v.field.meta.name == "Output current")
+        })
+        .ok_or("missing Output current")?;
+    assert_eq!(out_spec.meaning, SpecMeaning::MinimumRating);
+    assert_eq!(out_spec.kind, Some(RatingKind::Capability));
+    assert_eq!(out_spec.citation.as_ref().and_then(|c| c.page), Some(4));
+    assert_eq!(
+        out_spec.citation.as_ref().and_then(|c| c.location.as_deref()),
+        Some("§5.3")
+    );
+    assert!(matches!(
+        &out_spec.value,
+        FieldValue::Range { min, max } if min.to_string() == "-0.2" && max.to_string() == "0.2"
+    ));
+    Ok(())
+}

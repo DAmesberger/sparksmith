@@ -226,6 +226,28 @@ pub fn check_document(document: &PinoutDocument, accept: &PinoutAccept) -> Resul
                     f.label
                 )));
             }
+            if f.electrical_conditions.len() > crate::functions::MAX_ELECTRICAL_CONDITIONS
+                || f.electrical_conditions.iter().any(|c| {
+                    c.trim().is_empty()
+                        || c.len() > crate::functions::MAX_ELECTRICAL_SOURCE
+                        || c.chars().any(char::is_control)
+                })
+            {
+                return Err(invalid(format!(
+                    "row ‘{row}’ function ‘{}’ has invalid electrical_conditions",
+                    f.label
+                )));
+            }
+            if f.electrical_facts.len() > crate::functions::MAX_ELECTRICAL_FACTS
+                || f.electrical_facts
+                    .iter()
+                    .any(|fact| !fact.within_bounds())
+            {
+                return Err(invalid(format!(
+                    "row ‘{row}’ function ‘{}’ has invalid electrical_facts",
+                    f.label
+                )));
+            }
         }
     }
     let mut labels = BTreeSet::new();
@@ -420,6 +442,11 @@ fn options(pin: &PinoutPin) -> Vec<PinOption> {
 
 /// Build [`PinElectrical`] from a [`PinoutFunction`]'s optional columns; `None`
 /// when none of the electrical fields is stated.
+///
+/// Citation priority keeps electrical limits distinct from the pin table page:
+/// 1. Explicit `f.electrical_source` (e.g. §5.3 p. 4, §9.6 p. 65, Table 6-2 p. 27).
+/// 2. Per-fact page/location entries on `f.electrical_facts`.
+/// 3. Fallback to the pin row's `span` only when no electrical citation was given.
 fn pinout_electrical(
     f: &super::PinoutFunction,
     span: Option<&crate::functions::SourceSpan>,
@@ -430,6 +457,8 @@ fn pinout_electrical(
         && f.current_max_ua.is_none()
         && f.max_rate_khz.is_none()
         && f.min_edge_ps.is_none()
+        && f.electrical_conditions.is_empty()
+        && f.electrical_facts.is_empty()
     {
         return None;
     }
@@ -438,8 +467,8 @@ fn pinout_electrical(
     if !title.is_empty() {
         parts.push(title.to_owned());
     }
-    if let Some(span) = span {
-        if let Some(table) = span
+    let mut push_span = |s: &crate::functions::SourceSpan| {
+        if let Some(table) = s
             .table
             .as_deref()
             .map(str::trim)
@@ -447,9 +476,38 @@ fn pinout_electrical(
         {
             parts.push(table.to_owned());
         }
-        if let Some(page) = span.page {
+        if let Some(page) = s.page {
             parts.push(format!("p. {page}"));
         }
+    };
+    if let Some(elec_span) = f.electrical_source.as_ref() {
+        push_span(elec_span);
+    } else if f
+        .electrical_facts
+        .iter()
+        .any(|fact| fact.page.is_some() || fact.location.as_deref().is_some_and(|l| !l.trim().is_empty()))
+    {
+        let mut seen_locs = BTreeSet::new();
+        let mut seen_pages = BTreeSet::new();
+        for fact in &f.electrical_facts {
+            if let Some(loc) = fact
+                .location
+                .as_deref()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                && seen_locs.insert(loc.to_owned())
+            {
+                parts.push(loc.to_owned());
+            }
+            if let Some(page) = fact.page {
+                seen_pages.insert(page);
+            }
+        }
+        for page in seen_pages {
+            parts.push(format!("p. {page}"));
+        }
+    } else if let Some(span) = span {
+        push_span(span);
     }
     let source = if parts.is_empty() {
         None
@@ -469,9 +527,12 @@ fn pinout_electrical(
         voltage_min_mv: f.voltage_min_mv,
         voltage_max_mv: f.voltage_max_mv,
         current_max_ua: f.current_max_ua,
+        current_kind: f.current_kind,
         max_rate_khz: f.max_rate_khz,
         min_edge_ps: f.min_edge_ps,
         source,
+        conditions: f.electrical_conditions.clone(),
+        facts: f.electrical_facts.clone(),
     })
 }
 

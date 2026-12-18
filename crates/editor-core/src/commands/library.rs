@@ -34,14 +34,23 @@ pub struct PartDatasheet {
     pub ratings: Vec<PrintedRating>,
 }
 
-/// A standard field and its printed quantity, including the unit.
-/// The engine resolves field identity and parses with its actual unit set.
+/// A standard field and its printed quantity, signed value or range, including
+/// the unit. The engine resolves field identity and parses with its actual unit set.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PrintedRating {
     pub field: String,
     pub value: String,
     pub meaning: crate::fields::SpecMeaning,
+    /// Optional semantic role distinguishing capability vs protective limit vs nominal/range/typical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::fields::RatingKind>,
+    /// Optional operating or test conditions (e.g. `"VIN = 4.3 V"`, `"TA = 25 °C"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<String>,
+    /// Optional per-fact datasheet citation (page, location/table, quote).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation: Option<crate::fields::SpecCitation>,
 }
 
 // A command is built once and applied once, so `NewDraft`'s inline definition
@@ -942,100 +951,12 @@ pub(super) fn import_bundle(
 fn apply_datasheet(
     document: &mut Document,
     part: &mut library::PartDefinition,
-    mut body: library::ComponentDefinition,
+    body: library::ComponentDefinition,
     sheet: &PartDatasheet,
 ) -> Result<()> {
-    use crate::fields::{self, FieldSelection, RatedSpec, ValueType};
-    if !crate::ids::printable(&sheet.title) || sheet.ratings.len() > fields::MAX_RATED_SPECS {
-        return Err(Error::Invalid(
-            "Give the datasheet title and at most 64 ratings".into(),
-        ));
-    }
-    let id = part.next_local;
-    part.next_local += 1;
-    part.references.push(library::Reference {
-        id,
-        kind: library::ReferenceKind::Datasheet,
-        title: sheet.title.clone(),
-        url: None,
-        document_revision: None,
-        asset: None,
-        licence: None,
-        provenance: Default::default(),
-    });
-    part.provenance.basis = library::Basis::FromReference(id);
-    if sheet.ratings.is_empty() {
-        return Ok(());
-    }
-
-    let fields = &library::standards::get()?.fields;
-    if sheet
-        .ratings
-        .iter()
-        .any(|r| fields.local(&document.project.library, &r.field).is_none())
-    {
-        import_bundle(document, &standard_fields::bundle()?)?;
-    }
-    let library = &document.project.library;
-    let component = part.component.id;
-    let draft = document.drafts.get(component).ok_or_else(|| {
-        Error::Invalid("Draft the component before adding datasheet ratings".into())
-    })?;
-    for rating in &sheet.ratings {
-        let field = fields
-            .local(library, &rating.field)
-            .ok_or_else(|| Error::Invalid(format!("Unknown standard field ‘{}’", rating.field)))?;
-        let view = library
-            .field_view(field)
-            .ok_or_else(|| Error::NotFound(rating.field.clone()))?;
-        let ty = &view.field.definition.value_type;
-        let kind = view.kind_body();
-        if !matches!(ty, ValueType::Quantity { .. })
-            || !rating.meaning.fits(ty)
-            || !kind.is_some_and(|k| {
-                k.units
-                    .units
-                    .iter()
-                    .any(|u| rating.value.trim().ends_with(&u.symbol))
-            })
-        {
-            return Err(Error::Invalid(format!(
-                "Give ‘{}’ as a quantity with its unit and comparison",
-                rating.field
-            )));
-        }
-        let value = fields::parse_value(&rating.value, ty, kind)?;
-        if part.specs.iter().any(|s| s.field.id == field.id) {
-            return Err(Error::Invalid(format!(
-                "Repeated rating ‘{}’",
-                rating.field
-            )));
-        }
-        part.specs.push(RatedSpec {
-            field,
-            value,
-            meaning: rating.meaning,
-        });
-        if let Some(old) = body.field(field.id) {
-            if old.field != field {
-                return Err(Error::Invalid(
-                    "The component uses a different revision of a rated field".into(),
-                ));
-            }
-        } else {
-            body.fields.push(FieldSelection {
-                field,
-                default: None,
-                show_on_symbol: false,
-            });
-        }
-    }
-    let edit = DraftEdit {
-        id: component,
-        meta: draft.meta.clone(),
-        definition: Definition::Component(body),
-    };
-    drafts::edit(Arc::make_mut(&mut document.drafts), vec![edit])
+    library::ratings::apply_datasheet(document, part, body, sheet, |doc, bundle| {
+        import_bundle(doc, bundle).map(|_| ())
+    })
 }
 
 /// `library.draft_part`: a new Part draft named "<manufacturer> <mpn>"

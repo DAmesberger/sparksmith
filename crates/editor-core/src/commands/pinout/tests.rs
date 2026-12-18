@@ -796,6 +796,9 @@ fn datasheet_part_selects_typed_fields_atomically() -> Fallible<()> {
                     field: "Rated current".into(),
                     value: value.into(),
                     meaning: SpecMeaning::MinimumRating,
+                    kind: None,
+                    conditions: Vec::new(),
+                    citation: None,
                 }],
             })),
         })

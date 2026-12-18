@@ -1,6 +1,9 @@
 {
-  "help": "Orderable part ratings supported by cited pages.",
+  "help": "Orderable part ratings supported by cited pages, including signed, ranged, typical and condition-dependent specifications.",
   "fields": {
-    "ratings": {"type": "list", "help": "Up to eight objects with field, meaning (exact_nominal or minimum_rating), page (positive integer), label, value including unit and quote. Empty when none are unambiguous."}
+    "ratings": {
+      "type": "list",
+      "help": "Up to sixteen objects with field, meaning (exact_nominal, minimum_rating, maximum_limit or typical), optional kind (nominal, capability, limit, operating_range or typical), page (positive integer), optional location (table/section), label, value including unit/sign/range, optional conditions (list of strings), and quote. Empty when none are unambiguous."
+    }
   }
 }

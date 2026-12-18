@@ -24,6 +24,7 @@ fn units(dimension: crate::quantity::Dimension, symbol: &str, aliases: &[&str]) 
                 symbol: symbol.into(),
                 aliases: aliases.iter().map(|a| (*a).into()).collect(),
                 scale: 1.0,
+                offset: None,
                 si_prefixes: true,
             }],
         },

@@ -32,6 +32,7 @@ fn units(dimension: crate::quantity::Dimension, symbol: &str) -> QuantityKind {
                 symbol: symbol.into(),
                 aliases: vec![],
                 scale: 1.0,
+                offset: None,
                 si_prefixes: true,
             }],
         },
@@ -138,6 +139,9 @@ fn part_body(
                 field,
                 value,
                 meaning,
+                kind: None,
+                conditions: Vec::new(),
+                citation: None,
             })
             .collect(),
         references: vec![Reference {
@@ -340,6 +344,9 @@ fn part_publication_checks_specs_records_and_pins() -> Result<()> {
                     field: other.resistance,
                     value: quantity(10e3),
                     meaning: SpecMeaning::ExactNominal,
+                    kind: None,
+                    conditions: Vec::new(),
+                    citation: None,
                 }],
                 ..good.clone()
             },
@@ -358,6 +365,9 @@ fn part_publication_checks_specs_records_and_pins() -> Result<()> {
                     field: s.fields.resistance,
                     value: quantity(-1.0),
                     meaning: SpecMeaning::ExactNominal,
+                    kind: None,
+                    conditions: Vec::new(),
+                    citation: None,
                 }],
                 ..good.clone()
             },
@@ -372,6 +382,9 @@ fn part_publication_checks_specs_records_and_pins() -> Result<()> {
                         plus: dec(0.01),
                     },
                     meaning: SpecMeaning::MinimumRating,
+                    kind: None,
+                    conditions: Vec::new(),
+                    citation: None,
                 }],
                 ..good.clone()
             },

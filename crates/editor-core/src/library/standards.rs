@@ -912,6 +912,7 @@ impl GenericGrammar {
                     symbol: u.symbol.clone(),
                     aliases: Vec::new(),
                     scale: u.scale,
+                    offset: None,
                     si_prefixes: false,
                 })
                 .collect(),

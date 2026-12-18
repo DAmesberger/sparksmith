@@ -374,6 +374,7 @@ pub fn resistance_field(kind: QuantityKindRef, field: DefinitionId) -> Vec<Draft
                         symbol: "Ω".into(),
                         aliases: vec!["ohm".into(), "R".into()],
                         scale: 1.0,
+                        offset: None,
                         si_prefixes: true,
                     }],
                 },

@@ -2035,6 +2035,7 @@ mod tests {
                                 max_rate_khz: Some(480_000),
                                 min_edge_ps: Some(500),
                                 source: Some("Datasheet Table 4".into()),
+                                ..Default::default()
                             }),
                         )],
                         design_default: None,
@@ -2145,6 +2146,7 @@ mod tests {
                             max_rate_khz: None,
                             min_edge_ps: None,
                             source: Some("LDO DS p.3".into()),
+                            ..Default::default()
                         }),
                     )],
                     design_default: None,
@@ -2176,6 +2178,7 @@ mod tests {
                             max_rate_khz: None,
                             min_edge_ps: None,
                             source: Some("MCU DS Table 10".into()),
+                            ..Default::default()
                         }),
                     )],
                     design_default: None,
@@ -2207,6 +2210,7 @@ mod tests {
                             max_rate_khz: None,
                             min_edge_ps: None,
                             source: Some("Sensor DS p.2".into()),
+                            ..Default::default()
                         }),
                     )],
                     design_default: None,
@@ -2372,6 +2376,7 @@ mod tests {
                                 max_rate_khz: None,
                                 min_edge_ps: None,
                                 source: Some("USB-C spec".into()),
+                                ..Default::default()
                             }),
                         )],
                         design_default: None,
@@ -2482,6 +2487,7 @@ mod tests {
                                 max_rate_khz: None,
                                 min_edge_ps: None,
                                 source: Some("TLV757P DS Table 6.5".into()),
+                                ..Default::default()
                             }),
                         )],
                         design_default: None,
@@ -2525,6 +2531,7 @@ mod tests {
                                 max_rate_khz: None,
                                 min_edge_ps: None,
                                 source: Some("ESP32-S3 DS §4.2".into()),
+                                ..Default::default()
                             }),
                         )],
                         design_default: None,
@@ -2936,8 +2943,12 @@ mod tests {
                         voltage_min_mv: Some(1800),
                         voltage_max_mv: Some(3600),
                         current_max_ua: Some(12_000),
+                        current_kind: None,
                         max_rate_khz: None,
                         min_edge_ps: None,
+                        electrical_source: None,
+                        electrical_conditions: Vec::new(),
+                        electrical_facts: Vec::new(),
                     }],
                     default: None,
                     source: Some(crate::functions::SourceSpan {
@@ -2967,8 +2978,12 @@ mod tests {
                         voltage_min_mv: None,
                         voltage_max_mv: None,
                         current_max_ua: None,
+                        current_kind: None,
                         max_rate_khz: Some(400),
                         min_edge_ps: None,
+                        electrical_source: None,
+                        electrical_conditions: Vec::new(),
+                        electrical_facts: Vec::new(),
                     }],
                     default: None,
                     source: None,

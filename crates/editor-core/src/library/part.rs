@@ -148,7 +148,7 @@ impl PartDefinition {
         self.manufacturer.len() <= MAX_LABEL
             && self.mpn.len() <= MAX_LABEL
             && self.specs.len() <= MAX_RATED_SPECS
-            && self.specs.iter().all(|s| s.value.within_bounds())
+            && self.specs.iter().all(RatedSpec::within_bounds)
             && self.references.len() <= MAX_REFERENCES
             && self.references.iter().all(|r| {
                 r.title.len() <= MAX_LABEL

@@ -153,8 +153,8 @@ impl Quantity {
     }
 }
 
-/// One linear unit. It has no dimension of its own; its [`UnitSet`]
-/// supplies it.
+/// One linear or affine unit (`si = value * scale + offset`). It has no
+/// dimension of its own; its [`UnitSet`] supplies it.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct UnitOfMeasure {
@@ -164,6 +164,9 @@ pub struct UnitOfMeasure {
     pub aliases: Vec<String>,
     /// Multiply by this positive factor to obtain an SI value.
     pub scale: f64,
+    /// Optional additive SI offset applied after scaling (e.g. `273.15` for `°C`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<f64>,
     /// Whether an SI prefix may precede the symbol or an alias.
     pub si_prefixes: bool,
 }
@@ -183,6 +186,8 @@ pub struct ResolvedUnit {
     pub factor: f64,
     /// `factor` as the exact product of the prefix and the unit scale.
     pub exact: Decimal,
+    /// Additive SI offset (zero for linear units; e.g. `273.15` for `°C`).
+    pub offset: Decimal,
     /// The text in canonical spelling: prefix and unit symbol.
     pub canonical: String,
 }
@@ -238,6 +243,20 @@ impl UnitSet {
                     unit.symbol
                 )));
             }
+            if let Some(offset) = unit.offset {
+                if !offset.is_finite() || offset.abs() > MAX_MAGNITUDE {
+                    return Err(Error::Invalid(format!(
+                        "unit {} needs a finite offset within ±1e100",
+                        unit.symbol
+                    )));
+                }
+                if unit.si_prefixes {
+                    return Err(Error::Invalid(format!(
+                        "offset unit {} cannot accept SI prefixes",
+                        unit.symbol
+                    )));
+                }
+            }
         }
         for text in self.texts() {
             if !symbol_valid(text) {
@@ -263,9 +282,14 @@ impl UnitSet {
     /// prefix followed by the symbol or an alias of a prefix-accepting unit.
     pub fn resolve(&self, text: &str) -> Option<ResolvedUnit> {
         if let Some(unit) = self.unit(text) {
+            let offset = match unit.offset {
+                Some(off) => Decimal::from_f64(off).ok()?,
+                None => Decimal::ZERO,
+            };
             return Some(ResolvedUnit {
                 factor: unit.scale,
                 exact: Decimal::from_f64(unit.scale).ok()?,
+                offset,
                 canonical: unit.symbol.clone(),
             });
         }
@@ -273,11 +297,14 @@ impl UnitSet {
         prefixes.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
         for (prefix, factor) in prefixes {
             if let Some(rest) = text.strip_prefix(prefix)
-                && let Some(unit) = self.unit(rest).filter(|u| u.si_prefixes)
+                && let Some(unit) = self
+                    .unit(rest)
+                    .filter(|u| u.si_prefixes && u.offset.is_none())
             {
                 return Some(ResolvedUnit {
                     factor: factor * unit.scale,
                     exact: prefixed(*factor, unit.scale)?,
+                    offset: Decimal::ZERO,
                     canonical: format!("{}{}", canonical_prefix(*factor), unit.symbol),
                 });
             }
@@ -324,19 +351,25 @@ impl UnitSet {
             && !rest.is_empty()
             && let Some(unit) = self
                 .unit_search(rest, unit_aliases)
-                .filter(|u| u.si_prefixes)
+                .filter(|u| u.si_prefixes && u.offset.is_none())
         {
             return Some(ResolvedUnit {
                 factor: factor * unit.scale,
                 exact: prefixed(factor, unit.scale)?,
+                offset: Decimal::ZERO,
                 canonical: format!("{}{}", canonical_prefix(factor), unit.symbol),
             });
         }
         // Whole-token base unit without prefix (`v` -> `V`, `hz` -> `Hz`, `ohm` -> `Ω`).
         if let Some(unit) = self.unit_search(text, unit_aliases) {
+            let offset = match unit.offset {
+                Some(off) => Decimal::from_f64(off).ok()?,
+                None => Decimal::ZERO,
+            };
             return Some(ResolvedUnit {
                 factor: unit.scale,
                 exact: Decimal::from_f64(unit.scale).ok()?,
+                offset,
                 canonical: unit.symbol.clone(),
             });
         }
@@ -351,7 +384,12 @@ impl UnitSet {
         let unit = self
             .resolve(text)
             .ok_or_else(|| Error::Invalid(format!("unknown unit ‘{text}’")))?;
-        Quantity::new(value, self.dimension)?.scale(unit.factor)
+        let scaled = Quantity::new(value, self.dimension)?.scale(unit.factor)?;
+        if unit.offset.is_zero() {
+            Ok(scaled)
+        } else {
+            scaled.checked_add(Quantity::new(unit.offset.to_f64(), self.dimension)?)
+        }
     }
 
     fn listing(&self) -> String {
@@ -568,6 +606,7 @@ pub(crate) fn parse_in_unit(
                 factor: factor * default.scale,
                 exact: prefixed(*factor, default.scale)
                     .ok_or_else(|| failure("unit scale has no decimal form"))?,
+                offset: Decimal::ZERO,
                 canonical: canonical.clone(),
             },
             Some(canonical),
@@ -578,7 +617,9 @@ pub(crate) fn parse_in_unit(
             units.listing()
         )));
     };
-    let si = number.checked_mul(resolved.exact)?;
+    let si = number
+        .checked_mul(resolved.exact)?
+        .checked_add(resolved.offset)?;
     let quantity = Quantity::new(si.to_f64(), units.dimension)?;
     Ok(Parsed {
         quantity,
@@ -649,6 +690,7 @@ pub(crate) fn parse_search_in_unit(
                 factor: factor * default.scale,
                 exact: prefixed(*factor, default.scale)
                     .ok_or_else(|| failure("unit scale has no decimal form"))?,
+                offset: Decimal::ZERO,
                 canonical: canonical.clone(),
             },
             Some(canonical),
@@ -659,7 +701,9 @@ pub(crate) fn parse_search_in_unit(
             units.listing()
         )));
     };
-    let si = number.checked_mul(resolved.exact)?;
+    let si = number
+        .checked_mul(resolved.exact)?
+        .checked_add(resolved.offset)?;
     let quantity = Quantity::new(si.to_f64(), units.dimension)?;
     Ok(Parsed {
         quantity,
@@ -703,7 +747,16 @@ pub fn format_decimal(
     display_unit: Option<&str>,
 ) -> String {
     if let Some(resolved) = display_unit.and_then(|d| units.resolve(d)) {
-        return format!("{} {}", in_units(si, resolved.exact), resolved.canonical);
+        let shifted = if resolved.offset.is_zero() {
+            si
+        } else {
+            si.checked_sub(resolved.offset).unwrap_or(si)
+        };
+        return format!(
+            "{} {}",
+            in_units(shifted, resolved.exact),
+            resolved.canonical
+        );
     }
     let Some((unit, scale)) = units
         .unit(default_unit)
@@ -711,7 +764,11 @@ pub fn format_decimal(
     else {
         return si.to_string();
     };
-    let value = in_units(si, scale);
+    let shifted = match unit.offset.and_then(|o| Decimal::from_f64(o).ok()) {
+        Some(off) if !off.is_zero() => si.checked_sub(off).unwrap_or(si),
+        _ => si,
+    };
+    let value = in_units(shifted, scale);
     let (prefix, power) = if unit.si_prefixes && !value.is_zero() {
         ENGINEERING
             .iter()

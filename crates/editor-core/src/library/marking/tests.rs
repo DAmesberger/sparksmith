@@ -447,6 +447,7 @@ fn board(value: &str) -> Fallible<Board> {
                     symbol: "Ω".into(),
                     aliases: vec!["ohm".into()],
                     scale: 1.0,
+                    offset: None,
                     si_prefixes: true,
                 }],
             },
@@ -1152,6 +1153,9 @@ fn publish_rated_part(
                 display_unit: None,
             },
             meaning: SpecMeaning::ExactNominal,
+            kind: None,
+            conditions: Vec::new(),
+            citation: None,
         })
         .chain(more)
         .collect(),
@@ -1357,6 +1361,7 @@ fn rated_board() -> Fallible<(Board, FieldRef)> {
                     symbol: "Ω".into(),
                     aliases: vec!["ohm".into()],
                     scale: 1.0,
+                    offset: None,
                     si_prefixes: true,
                 }],
             },
@@ -1429,6 +1434,9 @@ fn publish_rated_resistor(
             plus: dec(fraction),
         },
         meaning: SpecMeaning::MaximumTolerance,
+        kind: None,
+        conditions: Vec::new(),
+        citation: None,
     };
     publish_rated_part(b, mpn, ohms, vec![rated], None, None)
 }

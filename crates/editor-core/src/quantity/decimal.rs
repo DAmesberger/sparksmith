@@ -98,6 +98,48 @@ impl Decimal {
         )
     }
 
+    /// Exact negation.
+    pub fn checked_neg(self) -> Result<Self> {
+        let mantissa = i128::from(self.mantissa)
+            .checked_neg()
+            .ok_or_else(|| limit("a decimal value exceeds 18 significant digits"))?;
+        Self::new(mantissa, i64::from(self.exponent))
+    }
+
+    /// Exact sum when the combined significand fits within [`MAX_DIGITS`].
+    pub fn checked_add(self, other: Self) -> Result<Self> {
+        if self.is_zero() {
+            return Ok(other);
+        }
+        if other.is_zero() {
+            return Ok(self);
+        }
+        let (hi, lo) = if self.exponent >= other.exponent {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let diff = i64::from(hi.exponent) - i64::from(lo.exponent);
+        if diff > MAX_DIGITS as i64 {
+            return Err(limit("a decimal sum exceeds 18 significant digits"));
+        }
+        let scale = 10_i128.checked_pow(diff as u32).ok_or_else(|| {
+            limit("a decimal sum exceeds 18 significant digits")
+        })?;
+        let scaled = i128::from(hi.mantissa)
+            .checked_mul(scale)
+            .ok_or_else(|| limit("a decimal sum exceeds 18 significant digits"))?;
+        let sum = scaled
+            .checked_add(i128::from(lo.mantissa))
+            .ok_or_else(|| limit("a decimal sum exceeds 18 significant digits"))?;
+        Self::new(sum, i64::from(lo.exponent))
+    }
+
+    /// Exact difference (`self - other`).
+    pub fn checked_sub(self, other: Self) -> Result<Self> {
+        self.checked_add(other.checked_neg()?)
+    }
+
     /// `(mantissa, exponent)`: the value is exactly `mantissa × 10^exponent`.
     pub fn parts(self) -> (i64, i32) {
         (self.mantissa, self.exponent)

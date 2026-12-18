@@ -526,6 +526,9 @@ mod tests {
                     },
                     field: r.field,
                     value: r.value,
+                    kind: None,
+                    conditions: Vec::new(),
+                    citation: None,
                 })
                 .collect(),
         };
@@ -706,6 +709,9 @@ mod tests {
                     },
                     field: req.field,
                     value: wrong_val,
+                    kind: None,
+                    conditions: Vec::new(),
+                    citation: None,
                 }
             })
             .collect();
@@ -840,6 +846,9 @@ mod tests {
                 },
                 field: r.field,
                 value: r.value,
+                kind: None,
+                conditions: Vec::new(),
+                citation: None,
             })
             .collect();
         let rev = engine.revision();
