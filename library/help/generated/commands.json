@@ -4034,6 +4034,28 @@
     ]
   },
   {
+    "id": "command/pcb.pin-swap",
+    "title": "Swap pin…",
+    "summary": "PCB › Layout: Swap pin.",
+    "since": "0.3.1",
+    "facts": {
+      "kind": "command",
+      "context": "PCB › Layout",
+      "default_key": "Shift+S",
+      "reaches": "panel/layout"
+    },
+    "keywords": [
+      "pin",
+      "swap",
+      "mux",
+      "alternate",
+      "function",
+      "ratsnest",
+      "untangle",
+      "schematic"
+    ]
+  },
+  {
     "id": "command/pcb.place",
     "title": "Place component",
     "summary": "Place a part without pins (fiducial, mounting hole, logo) on the board",

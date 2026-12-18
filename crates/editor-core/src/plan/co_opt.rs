@@ -29,7 +29,7 @@ use super::mating_edge;
 use super::place::{LocalPartFootprint, PlacedObstacles, is_placement_locked};
 use super::pose_solver::{PoseSolverConfig, optimize_poses_with_config};
 use super::power_flow::{self, hungarian_min_cost};
-use super::propose::{PinSwapPair, PinSwapRequest, apply_pin_swap};
+use super::pin_swap::{PinSwapPair, PinSwapRequest, PinSwapScope, apply_pin_swap};
 use super::route_loop::assert_locked_poses_unchanged;
 use super::silkscreen::{SilkscreenSolveConfig, SilkscreenSolveReport, solve_silkscreen_refdes};
 use crate::diagnostics::{Error, Result};
@@ -1110,8 +1110,9 @@ pub fn apply_hungarian_declared_pin_swaps(
 
             let req = PinSwapRequest {
                 instance: inst_id,
-                group: group.name.clone(),
+                scope: PinSwapScope::DeclaredGroup(group.name.clone()),
                 swaps: swaps.clone(),
+                allow_strapping: false,
             };
             if apply_pin_swap(project, &req).is_ok() {
                 diffs.push(BackAnnotationDiff::PinSwap {

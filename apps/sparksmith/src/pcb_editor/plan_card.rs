@@ -1758,10 +1758,12 @@ impl PcbEditor {
                 {
                     self.floorplan.pending_autoroute = Some(AutorouteBrief {
                         prefer_floorplan: true,
+                        allow_pin_swap: self.allow_pin_swap_autoroute,
                         ..AutorouteBrief::default()
                     });
                 }
             });
+            kit::check_row(ui, "Allow pin-swap", &mut self.allow_pin_swap_autoroute);
             ui.horizontal(|ui| {
                 #[cfg(not(target_arch = "wasm32"))]
                 let sampling = self.floorplan.l5_worker.is_some();

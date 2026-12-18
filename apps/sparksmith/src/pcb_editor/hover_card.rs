@@ -56,7 +56,7 @@ impl PcbEditor {
         metric: TextMetric,
     ) -> Option<(Subject, Place)> {
         let subject = match self.hit_at(project, at, tolerance, metric) {
-            Hit::Pad(instance, _) => {
+            Hit::Pad(instance, _, _) => {
                 let layers = self.seen();
                 match self.pick_pad(at, |p| layers.pad(p)) {
                     Some(pad) => Subject::Pad {

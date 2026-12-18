@@ -273,6 +273,10 @@ pub struct AutorouteBehavior {
     /// When true (the default), steer routing using floorplan hints as soft preferences.
     #[serde(default = "default_true")]
     pub prefer_floorplan: bool,
+    /// When true (the default), allow function-aware pin swaps on unlocked
+    /// non-strapping pins with atomic schematic backpropagation.
+    #[serde(default = "default_true")]
+    pub allow_pin_swap: bool,
 }
 
 impl Default for AutorouteBehavior {
@@ -281,6 +285,7 @@ impl Default for AutorouteBehavior {
             rip_up_existing: false,
             refill_pours: true,
             prefer_floorplan: true,
+            allow_pin_swap: true,
         }
     }
 }
@@ -344,6 +349,7 @@ impl AutorouteParams {
             rip_up_existing: self.behavior.rip_up_existing,
             refill_pours: self.behavior.refill_pours,
             prefer_floorplan: self.behavior.prefer_floorplan,
+            allow_pin_swap: self.behavior.allow_pin_swap,
             mode: self.limits.mode,
             prior_model: self.prior.model.clone(),
             prior_tuning: self.prior.tuning.clone(),
@@ -369,6 +375,7 @@ impl AutorouteParams {
                 rip_up_existing: brief.rip_up_existing,
                 refill_pours: brief.refill_pours,
                 prefer_floorplan: brief.prefer_floorplan,
+                allow_pin_swap: brief.allow_pin_swap,
             },
             stages: AutorouteStages {
                 from_stage: brief.from_stage,
@@ -517,6 +524,9 @@ impl Session {
 
         if !params.dry_run {
             let mut ops: Vec<Operation> = Vec::new();
+            for request in plan.pin_swaps {
+                ops.push(Operation::Layout(LayoutCommand::PinSwap { request }));
+            }
             if !plan.removed_vias.vias.is_empty() || !plan.removed_vias.tracks.is_empty() {
                 ops.push(Operation::Layout(LayoutCommand::DeleteObjects {
                     objects: plan.removed_vias,

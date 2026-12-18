@@ -22,9 +22,9 @@ use super::co_opt::{
 };
 use super::place::PlacedObstacles;
 use super::pose_solver::{PoseSolverConfig, optimize_poses_with_config};
+use super::pin_swap::{PinSwapRequest, PinSwapScope, apply_pin_swap};
 use super::propose::{
-    PinSwapRequest, apply_pin_swap, apply_proposal_ops, suggest_pin_swaps,
-    suggest_proposals_with_diagnostics,
+    apply_proposal_ops, suggest_pin_swaps, suggest_proposals_with_diagnostics,
 };
 use super::sample::{SamplePlacementsRequest, sample_placements};
 use crate::diagnostics::{Error, Result};
@@ -337,8 +337,9 @@ pub fn run_neurosymbolic_route_loop_with_hooks(
             let mut cand = best_project.clone();
             let req = PinSwapRequest {
                 instance: sp.instance,
-                group: sp.group.clone(),
+                scope: PinSwapScope::DeclaredGroup(sp.group.clone()),
                 swaps: sp.swaps.clone(),
+                allow_strapping: false,
             };
             if apply_pin_swap(&mut cand, &req).is_err() {
                 continue;

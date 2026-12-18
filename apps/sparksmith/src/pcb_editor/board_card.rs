@@ -96,6 +96,7 @@ impl PcbEditor {
                 "Rules",
                 &super::rules_panel::rules_summary(&project.rules),
             );
+            kit::check_row(ui, "Allow pin-swap", &mut self.allow_pin_swap_autoroute);
             ui.add_space(Tokens::get().space_6);
             if ui_kit::button(ui, "Board Settings…", ui_kit::Button::Enabled(true))
                 .on_hover_text(

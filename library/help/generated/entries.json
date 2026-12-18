@@ -583,7 +583,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "6e9b2125a789f0e1",
+      "schema_digest": "c9107a92cfd6ea03",
       "examples": []
     }
   },
@@ -1532,7 +1532,7 @@
       "module": "schematic",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "d4bf806106990d69",
+      "schema_digest": "667cb1580a532fa4",
       "examples": []
     }
   },
@@ -1896,7 +1896,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "9d0d831c1f3cfd3c",
+      "schema_digest": "dc16aee374815752",
       "examples": []
     }
   },
@@ -2065,6 +2065,34 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "deaad234cf53d43d",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/layout.pin_swap",
+    "title": "Swap compatible pins on a part",
+    "summary": "Swap compatible pins on a component and backpropagate to schematic and pin config.",
+    "since": "0.3.1",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "eaa26c4f24fd5b75",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/layout.pin_swap_candidates",
+    "title": "List compatible pin-swap targets",
+    "summary": "List compatible pin-swap targets for a terminal, sorted by crossing and wirelength gain.",
+    "since": "0.3.1",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "c646624eb67725d9",
       "examples": []
     }
   },
@@ -4132,7 +4160,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "a36504498dc506e1",
+      "schema_digest": "044bccb0c9b44f5c",
       "examples": []
     }
   },
@@ -4146,7 +4174,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "0062f8aea702fc78",
+      "schema_digest": "b49fc845c8e72bff",
       "examples": []
     }
   },
@@ -4160,7 +4188,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "5313f8a98848b08a",
+      "schema_digest": "92beb75d225fc840",
       "examples": []
     }
   },
@@ -4328,7 +4356,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "90e2887b1f8b3b53",
+      "schema_digest": "7fe98b68921bc8eb",
       "examples": []
     }
   },
@@ -4342,7 +4370,7 @@
       "module": "project",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "e49b678a1d01419e",
+      "schema_digest": "40b8892f878b5f3b",
       "examples": []
     }
   },
@@ -4868,7 +4896,7 @@
       "module": "schematic",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "95b7b1b984fa1387",
+      "schema_digest": "9635d3fec7c67d1e",
       "examples": []
     }
   },

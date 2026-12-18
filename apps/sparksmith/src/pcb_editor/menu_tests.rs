@@ -412,7 +412,11 @@ fn unroute_net_and_unroute_board_remove_unlocked_copper_in_one_undo_step() -> Te
 
     // Track, Via, and Pad all expose `Unroute net` enabled.
     let r1 = engine.project().placements[0].instance;
-    for target in [Target::Track(track), Target::Via(via), Target::Pad(r1, net)] {
+    for target in [
+        Target::Track(track),
+        Target::Via(via),
+        Target::Pad(r1, None, Some(net)),
+    ] {
         let rows = editor.menu_rows(&ctx, &engine, target);
         assert_eq!(
             enabled(&rows, "Unroute net"),

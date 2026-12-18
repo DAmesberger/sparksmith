@@ -1014,6 +1014,7 @@ fn stage_change(
             reviewed: true,
             assembly_command: false,
             sheet_move: false,
+            pin_swap: false,
         },
     )?;
     Ok(next)
@@ -2316,6 +2317,9 @@ fn pin_config_values(config: &crate::functions::PinConfig) -> String {
     }
     if let Some(name) = &config.name {
         parts.push(format!("name {}", clip(name)));
+    }
+    if config.locked {
+        parts.push("locked".into());
     }
     parts.join(", ")
 }

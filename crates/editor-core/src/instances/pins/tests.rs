@@ -627,6 +627,7 @@ fn pin_config_is_validated_against_declared_options() -> Result<()> {
         initial: Some(Level::High),
         schmitt: None,
         name: Some("LED_RED".into()),
+        locked: false,
     };
     set_config(&mut engine, u1, vec![edit(PA0, Some(led.clone()))])?;
     assert_eq!(

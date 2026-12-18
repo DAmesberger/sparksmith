@@ -24,11 +24,10 @@ use super::validate::{
 use super::{CornerTarget, IntentSetMode, PlanCommand};
 use crate::diagnostics::{Error, Result};
 use crate::geometry::{Point, Transform2, distance, polygons_overlap, polyline_polygon_distance};
-use crate::ids::{Endpoint, Id, TerminalId};
+use crate::ids::Id;
 use crate::instances;
 use crate::layout::autoroute::diagnostics::{RepairOption, RouteDiagnostics, diagnose_board};
 use crate::layout::autoroute::profile::RoutingProfile;
-use crate::layout::autoroute::unroute::{self, UnrouteRequest};
 use crate::layout::impedance;
 use crate::layout::limits::{self, BoardRules};
 use crate::layout::{self, LayoutCommand};
@@ -39,7 +38,7 @@ use crate::model::floorplan::{
     PlanArea, PlanCorridor, PlanDecision, PlanProposal, PowerCarrier, ProposalKind, ProposalMetric,
     ProposalOp, ProposalStatus, Rationale, RoughPosition,
 };
-use crate::model::{CopperLayer, Layer, Project, WireEnd};
+use crate::model::{CopperLayer, Layer, Project};
 use crate::rules::{CopperObject, RuleKey};
 use crate::units::{Angle, Length, Nm, PointMm, PointNm};
 use schemars::JsonSchema;
@@ -1584,25 +1583,10 @@ pub fn suggest_proposals_with_diagnostics(
 // Declarative `SwapGroup` Pin-Swap Proposals & Atomic Schematic+Layout Apply
 // ---------------------------------------------------------------------------
 
-/// One pair of electrical terminals to exchange within a library-declared
-/// [`SwapGroup`](crate::library::SwapGroup).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PinSwapPair {
-    pub terminal_a: TerminalId,
-    pub terminal_b: TerminalId,
-}
-
-/// Request to atomically swap terminals within one library-declared `SwapGroup`
-/// on `instance`, updating schematic wires, netlists, pin config/functions, and
-/// affected unlocked layout copper together.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PinSwapRequest {
-    pub instance: Id,
-    pub group: String,
-    pub swaps: Vec<PinSwapPair>,
-}
+pub use crate::layout::pin_swap::{
+    PinSwapCandidate, PinSwapOutcome, PinSwapPair, PinSwapRequest, PinSwapScope, PinSwapSummary,
+    apply_pin_swap, compatible_swap_targets, measure_instance_airwire_metrics,
+};
 
 /// Fork-verified declarative pin-swap proposal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1626,225 +1610,6 @@ pub struct PinSwapProposal {
 pub enum ExtendedProposal {
     Floorplan(ProposeRequest),
     PinSwap(PinSwapProposal),
-}
-
-/// Outcome of atomically applying a [`PinSwapRequest`] to both schematic and layout.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PinSwapOutcome {
-    pub instance: Id,
-    pub group: String,
-    pub swaps_applied: usize,
-    pub wires_updated: usize,
-    pub nets_updated: usize,
-    pub tracks_unrouted: usize,
-    pub vias_unrouted: usize,
-    pub crossings_before: usize,
-    pub crossings_after: usize,
-    pub hpwl_before_mm: f64,
-    pub hpwl_after_mm: f64,
-}
-
-/// Atomically apply a declarative `SwapGroup` pin swap to both schematic
-/// connectivity (wires, nets, pin configs/functions/no-connect, diff-pair
-/// endpoints) and layout copper (cleanly unrouting unlocked tracks/vias on the
-/// swapped nets, refusing if any affected copper is locked).
-///
-/// Strictly requires every swapped terminal pair to belong to the named
-/// `SwapGroupSource::Declared` group on the instance's `BindingDefinition`.
-/// Pin swappability is NEVER inferred from pin names.
-pub fn apply_pin_swap(project: &mut Project, request: &PinSwapRequest) -> Result<PinSwapOutcome> {
-    if request.swaps.is_empty() {
-        return Err(Error::Invalid(
-            "pin_swap: at least one terminal pair is required".into(),
-        ));
-    }
-    let inst = project.instance(request.instance).ok_or_else(|| {
-        Error::NotFound(format!("pin_swap: unknown instance {}", request.instance))
-    })?;
-    let resolved = instances::resolve(&project.library, inst)?;
-    let physical = resolved.physical.ok_or_else(|| {
-        Error::Invalid(format!(
-            "pin_swap: instance {} has no physical binding",
-            inst.designator
-        ))
-    })?;
-    let binding = &physical.binding.definition;
-    let group = binding
-        .swap_groups
-        .iter()
-        .find(|g| g.name == request.group && g.source == SwapGroupSource::Declared)
-        .ok_or_else(|| {
-            Error::Invalid(format!(
-                "pin_swap: binding for {} has no declared swap group named {}",
-                inst.designator, request.group
-            ))
-        })?;
-
-    // Validate every requested swap strictly against the declared swap group
-    // and build the deterministic terminal permutation.
-    let mut perm: BTreeMap<TerminalId, TerminalId> = BTreeMap::new();
-    for pair in &request.swaps {
-        if pair.terminal_a == pair.terminal_b {
-            return Err(Error::Invalid(
-                "pin_swap: cannot swap a terminal with itself".into(),
-            ));
-        }
-        if !group.terminals.contains(&pair.terminal_a)
-            || !group.terminals.contains(&pair.terminal_b)
-        {
-            return Err(Error::Invalid(format!(
-                "pin_swap: terminals ({}, {}) are not both in declared swap group {}",
-                pair.terminal_a.0, pair.terminal_b.0, group.name
-            )));
-        }
-        let img_a = perm
-            .get(&pair.terminal_a)
-            .copied()
-            .unwrap_or(pair.terminal_a);
-        let img_b = perm
-            .get(&pair.terminal_b)
-            .copied()
-            .unwrap_or(pair.terminal_b);
-        perm.insert(pair.terminal_a, img_b);
-        perm.insert(pair.terminal_b, img_a);
-    }
-    perm.retain(|k, v| k != v);
-    if perm.is_empty() {
-        return Err(Error::Invalid("pin_swap: swaps cancel to identity".into()));
-    }
-
-    let (crossings_before, hpwl_before_mm) =
-        measure_instance_airwire_metrics(project, request.instance);
-
-    // Identify affected nets and refuse if any affected net has locked copper.
-    let mut affected_nets: BTreeSet<Id> = BTreeSet::new();
-    for &t in perm.keys() {
-        let ep = Endpoint {
-            instance: request.instance,
-            terminal: t,
-        };
-        if let Some(net) = project.net_of(ep) {
-            affected_nets.insert(net.id);
-        }
-    }
-    for &nid in &affected_nets {
-        let locked_copper = project.tracks.iter().any(|t| t.net == nid && t.locked)
-            || project.vias.iter().any(|v| v.net == nid && v.locked);
-        if locked_copper {
-            return Err(Error::Conflict(format!(
-                "pin_swap: net {} has locked copper and cannot be swapped",
-                project.net_name(nid)
-            )));
-        }
-    }
-
-    // Apply atomically on a forked candidate.
-    let mut candidate = project.clone();
-
-    // 1. Update schematic wires attached to swapped terminals on `request.instance`.
-    let mut wires_updated = 0usize;
-    let map_end = |end: &mut WireEnd| -> bool {
-        if let WireEnd::Terminal(ep) = end
-            && ep.instance == request.instance
-            && let Some(&new_t) = perm.get(&ep.terminal)
-        {
-            ep.terminal = new_t;
-            return true;
-        }
-        false
-    };
-    for wire in &mut candidate.wires {
-        let a = map_end(&mut wire.from);
-        let b = map_end(&mut wire.to);
-        if a || b {
-            wires_updated += 1;
-        }
-    }
-
-    // 2. Update instance per-terminal metadata (`no_connect`, `functions`, `pin_config`).
-    if let Some(ci) = candidate
-        .instances
-        .iter_mut()
-        .find(|i| i.id == request.instance)
-    {
-        let old_nc = ci.no_connect.clone();
-        ci.no_connect.clear();
-        for t in old_nc {
-            ci.no_connect.insert(perm.get(&t).copied().unwrap_or(t));
-        }
-        let old_cfg = std::mem::take(&mut ci.pin_config);
-        for (t, cfg) in old_cfg {
-            ci.pin_config
-                .insert(perm.get(&t).copied().unwrap_or(t), cfg);
-        }
-        let old_fn = std::mem::take(&mut ci.functions);
-        for (t, f) in old_fn {
-            ci.functions.insert(perm.get(&t).copied().unwrap_or(t), f);
-        }
-    }
-
-    // 3. Update schematic/layout net terminal assignments atomically.
-    let mut nets_updated = 0usize;
-    for net in &mut candidate.nets {
-        let mut touched = false;
-        for ep in &mut net.terminals {
-            if ep.instance == request.instance
-                && let Some(&new_t) = perm.get(&ep.terminal)
-            {
-                ep.terminal = new_t;
-                touched = true;
-            }
-        }
-        if touched {
-            nets_updated += 1;
-        }
-    }
-
-    // 4. Update explicit DiffPair endpoints if any reference swapped terminals.
-    for dp in &mut candidate.rules.diff_pairs {
-        if let Some(ref mut ends) = dp.endpoints {
-            for ep in ends.positive.iter_mut().chain(ends.negative.iter_mut()) {
-                if ep.instance == request.instance
-                    && let Some(&new_t) = perm.get(&ep.terminal)
-                {
-                    ep.terminal = new_t;
-                }
-            }
-        }
-    }
-
-    // 5. Unroute unlocked layout copper on the swapped nets so zero shorted
-    //    copper remains after the pads exchange nets.
-    let mut tracks_unrouted = 0usize;
-    let mut vias_unrouted = 0usize;
-    if !affected_nets.is_empty() {
-        let req = UnrouteRequest {
-            nets: affected_nets.into_iter().collect(),
-            ..Default::default()
-        };
-        let un_rep = unroute::apply(&mut candidate, &req)?;
-        tracks_unrouted = un_rep.tracks_removed;
-        vias_unrouted = un_rep.vias_removed;
-    }
-
-    let (crossings_after, hpwl_after_mm) =
-        measure_instance_airwire_metrics(&candidate, request.instance);
-    *project = candidate;
-
-    Ok(PinSwapOutcome {
-        instance: request.instance,
-        group: request.group.clone(),
-        swaps_applied: request.swaps.len(),
-        wires_updated,
-        nets_updated,
-        tracks_unrouted,
-        vias_unrouted,
-        crossings_before,
-        crossings_after,
-        hpwl_before_mm: round3_local(hpwl_before_mm),
-        hpwl_after_mm: round3_local(hpwl_after_mm),
-    })
 }
 
 /// Suggest deterministic, fork-verified [`PinSwapProposal`]s for every placed
@@ -1894,8 +1659,9 @@ pub fn suggest_pin_swaps(project: &Project) -> Vec<PinSwapProposal> {
                         let mut trial = work.clone();
                         let req = PinSwapRequest {
                             instance: pl.instance,
-                            group: group.name.clone(),
+                            scope: PinSwapScope::DeclaredGroup(group.name.clone()),
                             swaps: vec![pair],
+                            allow_strapping: false,
                         };
                         if let Ok(outcome) = apply_pin_swap(&mut trial, &req) {
                             let better = outcome.crossings_after < cur_cr
@@ -1935,8 +1701,9 @@ pub fn suggest_pin_swaps(project: &Project) -> Vec<PinSwapProposal> {
                 let mut verify = project.clone();
                 let req = PinSwapRequest {
                     instance: pl.instance,
-                    group: group.name.clone(),
+                    scope: PinSwapScope::DeclaredGroup(group.name.clone()),
                     swaps: chosen_swaps.clone(),
+                    allow_strapping: false,
                 };
                 if apply_pin_swap(&mut verify, &req).is_ok() {
                     out.push(PinSwapProposal {
@@ -1998,8 +1765,9 @@ pub fn suggest_pin_swaps_hungarian(
             let mut verify = project.clone();
             let req = PinSwapRequest {
                 instance,
-                group: group.clone(),
+                scope: PinSwapScope::DeclaredGroup(group.clone()),
                 swaps: swaps.clone(),
+                allow_strapping: false,
             };
             if let Ok(outcome) = apply_pin_swap(&mut verify, &req) {
                 let reduction = outcome
@@ -2036,54 +1804,6 @@ pub fn suggest_pin_swaps_hungarian(
         }
     }
     out
-}
-
-fn measure_instance_airwire_metrics(project: &Project, instance: Id) -> (usize, f64) {
-    let all_pads = layout::pads(project);
-    let mut segs: Vec<(Id, Point, Point)> = Vec::new();
-    let mut hpwl = 0.0_f64;
-    for pad in &all_pads {
-        if pad.instance != instance {
-            continue;
-        }
-        let nearest = all_pads
-            .iter()
-            .filter(|o| o.net == pad.net && o.instance != instance)
-            .min_by(|a, b| {
-                distance(pad.position, a.position)
-                    .total_cmp(&distance(pad.position, b.position))
-                    .then(a.instance.cmp(&b.instance))
-            });
-        if let Some(other) = nearest {
-            hpwl += (pad.position[0] - other.position[0]).abs()
-                + (pad.position[1] - other.position[1]).abs();
-            segs.push((pad.net, pad.position, other.position));
-        }
-    }
-    let mut crossings = 0usize;
-    for i in 0..segs.len() {
-        for j in (i + 1)..segs.len() {
-            if segs[i].0 != segs[j].0
-                && segs_cross_strict(segs[i].1, segs[i].2, segs[j].1, segs[j].2)
-            {
-                crossings += 1;
-            }
-        }
-    }
-    (crossings, hpwl)
-}
-
-fn segs_cross_strict(a: Point, b: Point, c: Point, d: Point) -> bool {
-    let orient = |p: Point, q: Point, r: Point| -> f64 {
-        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-    };
-    let o1 = orient(a, b, c);
-    let o2 = orient(a, b, d);
-    let o3 = orient(c, d, a);
-    let o4 = orient(c, d, b);
-    const EPS: f64 = 1e-6;
-    ((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS))
-        && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))
 }
 
 fn round3_local(v: f64) -> f64 {
@@ -2389,11 +2109,12 @@ mod closed_loop_tests {
             &mut project,
             &PinSwapRequest {
                 instance: 601,
-                group: "UNDECLARED".into(),
+                scope: PinSwapScope::DeclaredGroup("UNDECLARED".into()),
                 swaps: vec![PinSwapPair {
                     terminal_a: TerminalId(1),
                     terminal_b: TerminalId(4),
                 }],
+                allow_strapping: false,
             },
         );
         assert!(
@@ -2418,8 +2139,9 @@ mod closed_loop_tests {
             &mut project,
             &PinSwapRequest {
                 instance: prop.instance,
-                group: prop.group.clone(),
+                scope: PinSwapScope::DeclaredGroup(prop.group.clone()),
                 swaps: prop.swaps.clone(),
+                allow_strapping: false,
             },
         )?;
         assert_eq!(
