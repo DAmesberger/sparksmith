@@ -94,7 +94,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "view",
-        (1, 0),
+        (1, 1),
         "View",
         "What the window shows: workspace, sheet, Layout, Floorplan or 3D, and the selection.",
     ),

@@ -1,4 +1,4 @@
-//! `render FILE.sparksmith --out OUT.png [--mode 3d|layout|floorplan] [--camera iso|top|bottom] [--width N] [--height N]`
+//! `render FILE.sparksmith --out OUT.png [--mode 3d|layout|floorplan|copper-xray] [--camera iso|top|bottom] [--width N] [--height N]`
 //! and the headless `WindowHost` powering `view.render_snapshot` under `sparksmith stdio`.
 use crate::{Result, open, print};
 use serde_json::json;
@@ -13,7 +13,7 @@ use sparksmith_solidcraft::snapshot::{
 };
 use std::path::PathBuf;
 
-pub const USAGE: &str = "render FILE.sparksmith --out OUT.png [--mode 3d|layout|floorplan] [--camera iso|top|bottom] [--width 1200] [--height 800]
+pub const USAGE: &str = "render FILE.sparksmith --out OUT.png [--mode 3d|layout|floorplan|copper-xray] [--camera iso|top|bottom] [--width 1200] [--height 800]
                                    render an offscreen PNG snapshot of the board natively without a display server";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,9 +48,10 @@ impl RenderOptions {
                         "3d" => RenderMode::ThreeD,
                         "layout" => RenderMode::Layout,
                         "floorplan" => RenderMode::Floorplan,
+                        "copper-xray" | "copper_xray" => RenderMode::CopperXray,
                         other => {
                             return Err(format!(
-                                "render: unknown --mode '{other}' (expected 3d, layout, or floorplan)"
+                                "render: unknown --mode '{other}' (expected 3d, layout, floorplan, or copper-xray)"
                             )
                             .into());
                         }
@@ -99,7 +100,9 @@ impl RenderOptions {
         let mode = mode.unwrap_or(RenderMode::ThreeD);
         let camera = camera.unwrap_or(match mode {
             RenderMode::ThreeD => RenderCamera::Iso,
-            RenderMode::Layout | RenderMode::Floorplan => RenderCamera::Top,
+            RenderMode::Layout | RenderMode::Floorplan | RenderMode::CopperXray => {
+                RenderCamera::Top
+            }
         });
         Ok(Self {
             source,
@@ -132,6 +135,7 @@ pub fn run(args: &[String]) -> Result<()> {
         RenderMode::ThreeD => "3d",
         RenderMode::Layout => "layout",
         RenderMode::Floorplan => "floorplan",
+        RenderMode::CopperXray => "copper-xray",
     };
     let camera_str = match opts.camera {
         RenderCamera::Iso => "iso",
@@ -209,6 +213,7 @@ impl WindowHost for HeadlessRenderHost {
         let mode = match (params.workspace, params.mode) {
             (SnapshotWorkspace::Pcb, Some(SnapshotMode::Layout)) => RenderMode::Layout,
             (SnapshotWorkspace::Pcb, Some(SnapshotMode::Floorplan)) => RenderMode::Floorplan,
+            (SnapshotWorkspace::Pcb, Some(SnapshotMode::CopperXray)) => RenderMode::CopperXray,
             _ => RenderMode::ThreeD,
         };
         let camera = match params.camera {
@@ -216,7 +221,9 @@ impl WindowHost for HeadlessRenderHost {
             Some(SnapshotCamera::Bottom) => RenderCamera::Bottom,
             Some(SnapshotCamera::Iso) => RenderCamera::Iso,
             Some(SnapshotCamera::Current) | None => match params.mode {
-                Some(SnapshotMode::Layout | SnapshotMode::Floorplan) => RenderCamera::Top,
+                Some(
+                    SnapshotMode::Layout | SnapshotMode::Floorplan | SnapshotMode::CopperXray,
+                ) => RenderCamera::Top,
                 _ => RenderCamera::Iso,
             },
         };
@@ -244,6 +251,9 @@ impl WindowHost for HeadlessRenderHost {
             (SnapshotWorkspace::Schematic, _) => "schematic".to_owned(),
             (SnapshotWorkspace::Pcb, Some(SnapshotMode::Floorplan)) => "pcb:floorplan".to_owned(),
             (SnapshotWorkspace::Pcb, Some(SnapshotMode::ThreeD)) => "pcb:3d".to_owned(),
+            (SnapshotWorkspace::Pcb, Some(SnapshotMode::CopperXray)) => {
+                "pcb:copper_xray".to_owned()
+            }
             (SnapshotWorkspace::Pcb, _) => "pcb:layout".to_owned(),
         };
         Ok(SnapshotReply {
@@ -286,6 +296,20 @@ mod tests {
         assert_eq!(opts.camera, RenderCamera::Top);
         assert_eq!(opts.width, 1200);
         assert_eq!(opts.height, 800);
+
+        let xray_args: Vec<String> = [
+            "board.sparksmith",
+            "--out",
+            "/tmp/xray.png",
+            "--mode",
+            "copper-xray",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let xray = RenderOptions::parse(&xray_args)?;
+        assert_eq!(xray.mode, RenderMode::CopperXray);
+        assert_eq!(xray.camera, RenderCamera::Top);
         Ok(())
     }
 
@@ -356,6 +380,32 @@ mod tests {
         assert!(
             som_snap["result"]["som_legend"]["vias"].is_object(),
             "expected som_legend.vias in reply: {som_snap}"
+        );
+
+        let xray_snap = session.respond_with_window(
+            Caller::Operator,
+            Some(&mut host),
+            json!({
+                "command": "view.render_snapshot",
+                "params": {
+                    "workspace": "pcb",
+                    "mode": "copper_xray",
+                    "width_px": 400,
+                    "height_px": 300
+                }
+            }),
+        );
+        assert_eq!(
+            xray_snap["ok"], true,
+            "copper_xray render_snapshot failed: {xray_snap}"
+        );
+        assert_eq!(xray_snap["result"]["view"], "pcb:copper_xray");
+        let xray_b64 = xray_snap["result"]["png_base64"]
+            .as_str()
+            .ok_or("missing copper_xray png_base64")?;
+        assert!(
+            xray_b64.starts_with("iVBORw0KGgo"),
+            "expected PNG base64 header for copper_xray"
         );
         Ok(())
     }
