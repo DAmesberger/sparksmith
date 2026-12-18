@@ -285,10 +285,74 @@ struct LayoutTextOutput {
     last_was_space: bool,
 }
 
-/// Minimum horizontal gap (as a fraction of em size) that inserts a word space.
+/// Minimum horizontal gap (as a fraction of em size) that inserts a space.
 const WORD_GAP_RATIO: f64 = 0.18;
-/// Horizontal gap (as a fraction of em size) that marks a table column boundary.
-const COLUMN_GAP_RATIO: f64 = 1.0;
+
+/// Proportional advance estimate (in em units) for one Unicode scalar when a
+/// PDF font omits `/Widths` or reports `width <= 0.0` (common in embedded CAD
+/// and subsetted CID fonts). Used only when the font supplies no positive
+/// metric; real font metrics always take precedence.
+fn fallback_char_width(ch: char) -> f64 {
+    if ch.is_control()
+        || matches!(
+            ch,
+            '\u{0300}'..='\u{036f}' | '\u{200b}'..='\u{200f}' | '\u{feff}'
+        )
+    {
+        return 0.0;
+    }
+    match ch {
+        ' ' | '\u{00a0}' | 'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '\'' | '|' => 0.28,
+        'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '{' | '}' | '/' | '\\' | '-' | '"'
+        | '`' => 0.34,
+        'm' | 'M' | '@' | '%' | '—' | '–' | '…' => 0.84,
+        'W' => 0.92,
+        'w'
+        | 'A'..='D'
+        | 'G'
+        | 'H'
+        | 'K'
+        | 'N'..='S'
+        | 'U'
+        | 'V'
+        | 'X'
+        | 'Y'
+        | '&'
+        | '±'
+        | '×'
+        | '÷'
+        | '°'
+        | 'µ'
+        | 'μ' => 0.70,
+        '0'..='9'
+        | 'a'..='z'
+        | 'E'
+        | 'F'
+        | 'J'
+        | 'L'
+        | 'T'
+        | 'Z'
+        | '?'
+        | '='
+        | '+'
+        | '_'
+        | '*'
+        | '#'
+        | '$'
+        | '~'
+        | '^'
+        | '<'
+        | '>' => 0.55,
+        _ => 0.60,
+    }
+}
+
+/// Fallback em advance for a decoded glyph string when the PDF font metric is
+/// missing or non-positive.
+fn fallback_glyph_width(ch: &str) -> f64 {
+    let total: f64 = ch.chars().map(fallback_char_width).sum();
+    total.clamp(0.0, 2.0)
+}
 
 impl LayoutTextOutput {
     fn new() -> Self {
@@ -354,12 +418,13 @@ impl pdf_extract::OutputDev for LayoutTextOutput {
             sx.max(sy)
         };
         let fs = (font_size.abs() * scale).max(1.0);
-        let clamped_w = if width.is_finite() {
-            width.clamp(0.0, 2.0)
+        let effective_w = if width.is_finite() && width > 0.0 {
+            width.min(2.0)
         } else {
-            0.5
+            fallback_glyph_width(ch)
         };
-        let glyph_w = clamped_w * font_size.abs() * sx.max(scale);
+        let advance_scale = if sx > 0.0 { sx } else { scale };
+        let glyph_w = effective_w * font_size.abs() * advance_scale;
         let is_space = ch.chars().all(char::is_whitespace);
 
         if self.has_prev {
@@ -376,14 +441,11 @@ impl pdf_extract::OutputDev for LayoutTextOutput {
 
             if !broke_line && !is_space && !self.last_was_space {
                 let gap = x - self.last_end;
-                if gap > ref_fs * COLUMN_GAP_RATIO {
-                    // Distinct table column separator (tidy preserves up to two spaces).
-                    self.out.push_str("  ");
-                } else if gap > ref_fs * WORD_GAP_RATIO {
+                if gap > ref_fs * WORD_GAP_RATIO || x + glyph_w < self.last_x_start - ref_fs * 0.5 {
+                    // Single space separates both words and table columns (as
+                    // well as out-of-order same-line spans) without turning
+                    // two-column headers like "Device Code" into double spaces.
                     self.out.push(' ');
-                } else if x + glyph_w < self.last_x_start - ref_fs * 0.5 {
-                    // Same-line span emitted out of left-to-right order: keep separated.
-                    self.out.push_str("  ");
                 }
             }
         }
@@ -1747,10 +1809,10 @@ pub(crate) mod tests {
         let stream = "\
 BT /F1 10 Tf \
 72 720 Td (PkgA) Tj 42 0 Td (PkgB) Tj 48 0 Td (Symbol) Tj \
-1 0 0 1 72 700 Tm 42 Tc (14) Tj 0 Tc 48 0 Td (VDD) Tj \
-1 0 0 1 72 686 Tm 42 Tc (33) Tj 0 Tc 48 0 Td (VBAT) Tj \
-1 0 0 1 72 672 Tm 42 Tc (62) Tj 0 Tc 48 0 Td (VSS) Tj \
-1 0 0 1 72 658 Tm 42 Tc (85) Tj 0 Tc 48 0 Td (PROG) Tj \
+1 0 0 1 72 700 Tm 42 Tc (14) Tj 0 Tc 90 0 Td (VDD) Tj \
+1 0 0 1 72 686 Tm 42 Tc (33) Tj 0 Tc 90 0 Td (VBAT) Tj \
+1 0 0 1 72 672 Tm 42 Tc (62) Tj 0 Tc 90 0 Td (VSS) Tj \
+1 0 0 1 72 658 Tm 42 Tc (85) Tj 0 Tc 90 0 Td (PROG) Tj \
 1 0 0 1 72 644 Tm [(2) -4200 (7) -4800 (STAT)] TJ \
 1 0 0 1 72 630 Tm (12) Tj 42 0 Td (3.3) Tj 48 0 Td (VREF) Tj \
 ET";
@@ -1759,31 +1821,196 @@ ET";
         assert_eq!(pages.len(), 1);
         let text = &pages[0];
 
-        // Adjacent numeric columns must NEVER fuse into 14, 33, 62, 85, or 27.
+        // Adjacent numeric columns must NEVER fuse into 14, 33, 62, 85, or 27,
+        // and use single-space separation (no double-space header regressions).
         assert!(
-            text.contains("1  4") && !text.contains("14"),
+            text.contains("1 4 VDD") && !text.contains("14"),
             "column fusion on row 1:\n{text}"
         );
         assert!(
-            text.contains("3  3") && !text.contains("33"),
+            text.contains("3 3 VBAT") && !text.contains("33"),
             "column fusion on row 2:\n{text}"
         );
         assert!(
-            text.contains("6  2") && !text.contains("62"),
+            text.contains("6 2 VSS") && !text.contains("62"),
             "column fusion on row 3:\n{text}"
         );
         assert!(
-            text.contains("8  5") && !text.contains("85"),
+            text.contains("8 5 PROG") && !text.contains("85"),
             "column fusion on row 4:\n{text}"
         );
         assert!(
-            text.contains("2  7") && !text.contains("27"),
+            text.contains("2 7 STAT") && !text.contains("27"),
             "column fusion on TJ row:\n{text}"
         );
         // Multi-character numbers and symbols inside a single cell remain intact.
         assert!(
-            text.contains("12  3.3  VREF"),
+            text.contains("12 3.3 VREF"),
             "single-cell numbers or symbols broken:\n{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_width_cad_glyphs_stay_intact_while_preserving_words_and_columns() -> Result<()> {
+        use pdf_extract::OutputDev as _;
+
+        let media_box = pdf_extract::MediaBox {
+            llx: 0.0,
+            lly: 0.0,
+            urx: 595.0,
+            ury: 842.0,
+        };
+        let mut out = LayoutTextOutput::new();
+        out.begin_page(1, &media_box, None)
+            .map_err(|e| Error::Protocol(e.to_string()))?;
+
+        let emit = |out: &mut LayoutTextOutput,
+                    scale: f64,
+                    font_size: f64,
+                    x: f64,
+                    y_top: f64,
+                    ch: &str|
+         -> Result<()> {
+            // Invert flip_ctm (y_pdf = ury - y_top).
+            let trm =
+                pdf_extract::Transform::row_major(scale, 0.0, 0.0, scale, x, media_box.ury - y_top);
+            out.begin_word()
+                .map_err(|e| Error::Protocol(e.to_string()))?;
+            out.output_character(&trm, 0.0, 0.0, font_size, ch)
+                .map_err(|e| Error::Protocol(e.to_string()))?;
+            out.end_word().map_err(|e| Error::Protocol(e.to_string()))?;
+            Ok(())
+        };
+
+        // 1. Individually positioned CAD label with missing font widths (width = 0.0)
+        //    and non-unity CTM scale (matching CAD/SVG drawing exports).
+        let label: &[(&str, f64)] = &[
+            ("D", 86.371),
+            ("i", 91.647),
+            ("m", 93.602),
+            ("e", 100.653),
+            ("n", 104.916),
+            ("s", 109.356),
+            ("i", 113.505),
+            ("o", 115.460),
+            ("n", 120.045),
+            ("s", 124.485),
+            (" ", 128.634),
+            ("i", 130.628),
+            ("n", 132.583),
+            (" ", 137.023),
+            ("m", 139.017),
+            ("m", 146.067),
+        ];
+        for &(ch, x) in label {
+            emit(&mut out, 1.3399, 6.0, x, 100.0, ch)?;
+        }
+
+        // 2. Positioned CAD dimension callouts ("6.00", "0.875") with width = 0.0.
+        let callout_600: &[(&str, f64)] = &[
+            ("6", 111.251),
+            (".", 114.263),
+            ("0", 115.676),
+            ("0", 118.689),
+        ];
+        for &(ch, x) in callout_600 {
+            emit(&mut out, 1.3399, 4.0, x, 130.0, ch)?;
+        }
+        let callout_0875: &[(&str, f64)] = &[
+            ("0", 123.993),
+            (".", 127.005),
+            ("8", 128.418),
+            ("7", 131.430),
+            ("5", 134.443),
+        ];
+        for &(ch, x) in callout_0875 {
+            emit(&mut out, 1.3399, 4.0, x, 150.0, ch)?;
+        }
+
+        // 3. Two words separated purely by a horizontal gap (no explicit space glyph)
+        //    under width = 0.0 must still get a single space between words.
+        let pin_1: &[(&str, f64)] = &[
+            ("P", 112.670),
+            ("I", 115.605),
+            ("N", 116.870),
+            ("1", 121.341),
+        ];
+        for &(ch, x) in pin_1 {
+            emit(&mut out, 1.1628, 4.0, x, 170.0, ch)?;
+        }
+
+        // 4. Multi-column table row with width = 0.0 (each cell is a single Tj string
+        //    whose chars share one x coordinate because pdf_extract sees w0 == 0).
+        for &(cell, x) in &[("48.00", 75.866), ("0.80", 122.884), ("29.20", 170.876)] {
+            let trm =
+                pdf_extract::Transform::row_major(1.0, 0.0, 0.0, 1.0, x, media_box.ury - 200.0);
+            out.begin_word()
+                .map_err(|e| Error::Protocol(e.to_string()))?;
+            for c in cell.chars() {
+                let mut buf = [0u8; 4];
+                out.output_character(&trm, 0.0, 0.0, 8.0, c.encode_utf8(&mut buf))
+                    .map_err(|e| Error::Protocol(e.to_string()))?;
+            }
+            out.end_word().map_err(|e| Error::Protocol(e.to_string()))?;
+        }
+
+        let text = tidy(&out.finish());
+        assert!(
+            text.contains("Dimensions in mm") && !text.contains("D i m"),
+            "CAD label split into spaced chars:\n{text}"
+        );
+        assert!(
+            text.contains("6.00") && !text.contains("6 . 0 0"),
+            "CAD callout 6.00 split:\n{text}"
+        );
+        assert!(
+            text.contains("0.875") && !text.contains("0 . 8 7 5"),
+            "CAD callout 0.875 split:\n{text}"
+        );
+        assert!(
+            text.contains("PIN 1") && !text.contains("P I N"),
+            "CAD word gap lost or intra-word split:\n{text}"
+        );
+        assert!(
+            text.contains("48.00 0.80 29.20"),
+            "zero-width table row lost column separation:\n{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_headers_and_word_gaps_use_single_space() -> Result<()> {
+        // Two-column marking table header ("Device" at x=275, "Code" at x=345)
+        // followed by a part/code row and normal prose with space gaps.
+        let stream = "\
+BT /F1 8 Tf \
+1 0 0 1 275 656 Tm (Device) Tj \
+1 0 0 1 345 656 Tm (Code) Tj \
+1 0 0 1 246 641 Tm (EX4-2ACI/OT) Tj \
+1 0 0 1 347 641 Tm (KDNN) Tj \
+1 0 0 1 72 610 Tm (Normal) Tj 34 0 Td (words) Tj \
+ET";
+        let pdf = raw_stream_pdf(&[stream]);
+        let pages = extract_page_text(Arc::new(pdf)).map_err(Error::Protocol)?;
+        assert_eq!(pages.len(), 1);
+        let text = &pages[0];
+
+        assert!(
+            text.lines().any(|line| line.trim() == "Device Code"),
+            "expected exact single-space 'Device Code' header:\n{text}"
+        );
+        assert!(
+            !text.contains("Device  Code"),
+            "unexpected double space in header:\n{text}"
+        );
+        assert!(
+            text.contains("EX4-2ACI/OT KDNN"),
+            "expected single-space separated table row:\n{text}"
+        );
+        assert!(
+            text.contains("Normal words") && !text.contains("Normal  words"),
+            "expected single space between normal words:\n{text}"
         );
         Ok(())
     }
