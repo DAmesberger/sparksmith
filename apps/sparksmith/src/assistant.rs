@@ -3603,8 +3603,12 @@ fn is_work_trace_milestone(item: &Item) -> bool {
 }
 
 /// True when `items[idx]` is an intermediate narration `Item::Reply` followed
-/// inside the same turn by another `Item::Call` or `Item::Reasoning` before any
-/// user-facing milestone (or end of transcript).
+/// inside the same turn by another internal `Item::Call` or `Item::Reasoning`
+/// before any user-facing milestone (or end of transcript).
+///
+/// A reply immediately explaining an `assist.ask` question (`show assist.ask`
+/// followed by `Item::Question`) stays visible directly above the question card
+/// rather than being collapsed into a Work-Trace block.
 fn is_intermediate_narration(items: &[Item], idx: usize) -> bool {
     if !matches!(items.get(idx), Some(Item::Reply(_))) {
         return false;
@@ -3613,8 +3617,10 @@ fn is_intermediate_narration(items: &[Item], idx: usize) -> bool {
         if is_work_trace_milestone(next) {
             return false;
         }
-        if matches!(next, Item::Call(_) | Item::Reasoning(_)) {
-            return true;
+        match next {
+            Item::Call(row) if row.line == "show assist.ask" => continue,
+            Item::Call(_) | Item::Reasoning(_) => return true,
+            _ => {}
         }
     }
     false

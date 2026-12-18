@@ -24,10 +24,8 @@ pub enum CandidateKind {
     File,
     Folder,
     /// Team Shared Folder file (`@team/<path>`, populated by Track F).
-    #[allow(dead_code)]
     TeamFile,
     /// Team Shared Folder directory (`@team/<path>/`, populated by Track F).
-    #[allow(dead_code)]
     TeamFolder,
 }
 

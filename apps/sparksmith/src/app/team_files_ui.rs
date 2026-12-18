@@ -4,11 +4,13 @@
 //! `xtask ui-containers`, `xtask ui-forms`, `xtask raw-keys`, and
 //! `xtask test-frames` all pass cleanly.
 use super::App;
+use crate::assistant::mentions::{Candidate as MentionCandidate, CandidateKind as MentionKind};
 use crate::kit;
 use crate::kit::severity::Level;
 use sparksmith_assist::hub_org_files::{
-    OrgFileEntry, OrgFileHistoryResponse, OrgFilePath, OrgFileRevertRequest, OrgFilesClient,
-    OrgFilesListResponse, OrgSlug, TeamFilesCache, guess_mime_type,
+    CachedTeamEntry, CachedTeamEntryKind, OrgFileEntry, OrgFileHistoryResponse, OrgFilePath,
+    OrgFileRevertRequest, OrgFilesClient, OrgFilesListResponse, OrgSlug, TeamFilesCache,
+    guess_mime_type,
 };
 use sparksmith_ui::ui_kit::{self, Button};
 use std::collections::BTreeMap;
@@ -575,7 +577,26 @@ impl App {
         {
             self.team_files.state.manifest = cache.load_manifest(&slug);
         }
+        self.refresh_team_mention_candidates();
         self.start_team_files_sync(ctx);
+    }
+
+    /// Populate `@team/<path>` autocomplete candidates in the assistant from
+    /// the locally cached Team Shared Folder manifest.
+    pub(super) fn refresh_team_mention_candidates(&mut self) {
+        let Some(org_slug_raw) = self.team_files.state.org_slug.as_deref() else {
+            self.assistant.team_mention_candidates.clear();
+            return;
+        };
+        let Some(slug) = OrgSlug::parse(org_slug_raw) else {
+            self.assistant.team_mention_candidates.clear();
+            return;
+        };
+        let Some(cache) = TeamFilesCache::default_cache() else {
+            return;
+        };
+        let entries = cache.list_cached_entries(&slug);
+        self.assistant.team_mention_candidates = team_mention_candidates_from_entries(&entries);
     }
 
     fn start_team_files_sync(&mut self, ctx: &egui::Context) {
@@ -900,6 +921,7 @@ impl App {
                         "Synced {count} {}.",
                         if count == 1 { "file" } else { "files" }
                     ));
+                    self.refresh_team_mention_candidates();
                 }
                 TeamFilesJobDone::Synced(Err(err)) => {
                     self.team_files.state.status = None;
@@ -920,6 +942,7 @@ impl App {
                         self.team_files.state.status = Some(note.clone());
                         self.team_files.state.error = None;
                         self.say(Level::Ok, note);
+                        self.refresh_team_mention_candidates();
                     }
                     Err(err) => {
                         self.team_files.state.status = None;
@@ -948,6 +971,7 @@ impl App {
                         self.team_files.state.status = Some(note.clone());
                         self.team_files.state.error = None;
                         self.say(Level::Ok, note);
+                        self.refresh_team_mention_candidates();
                     }
                     Err(err) => {
                         self.team_files.state.status = None;
@@ -965,6 +989,7 @@ impl App {
                         self.team_files.state.status = Some(note.clone());
                         self.team_files.state.error = None;
                         self.say(Level::Ok, note);
+                        self.refresh_team_mention_candidates();
                     }
                     Err(err) => {
                         self.team_files.state.status = None;
@@ -985,6 +1010,7 @@ impl App {
                         self.team_files.state.status = Some(note.clone());
                         self.team_files.state.error = None;
                         self.say(Level::Ok, note);
+                        self.refresh_team_mention_candidates();
                     }
                     Err(err) => {
                         self.team_files.state.status = None;
@@ -1023,6 +1049,39 @@ impl App {
             }
         }
     }
+}
+
+/// Map locally cached Team Shared Folder entries (`Track F`) into `@team/...`
+/// autocomplete candidates for the Assistant composer (`Track E`).
+pub(crate) fn team_mention_candidates_from_entries(
+    entries: &[CachedTeamEntry],
+) -> Vec<MentionCandidate> {
+    entries
+        .iter()
+        .map(|entry| {
+            let kind = match entry.kind {
+                CachedTeamEntryKind::File => MentionKind::TeamFile,
+                CachedTeamEntryKind::Folder => MentionKind::TeamFolder,
+            };
+            let name = entry
+                .team_mention
+                .strip_prefix('@')
+                .unwrap_or(&entry.team_mention)
+                .to_owned();
+            let path = entry
+                .local_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(&entry.rel_path));
+            MentionCandidate {
+                path,
+                name,
+                detail: entry.org_mention.clone(),
+                known: entry.local_path.is_some(),
+                kind,
+                badge: "TEAM".to_owned(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
