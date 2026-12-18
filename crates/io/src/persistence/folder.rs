@@ -110,9 +110,7 @@ pub fn open_multi_board_folder(path: &Path) -> Result<(MultiBoardFile, DiskIdent
     }
 
     let multi = format::decode_multi_board_tree(&tree, LoadMode::Full)?;
-    if let Some(first_board) = multi.boards.values().next() {
-        crate::generated::verify(first_board)?;
-    }
+    crate::generated::verify_multi_board(&multi)?;
     container::admit_multi_board(&multi, CONTAINER_MAX_DOCUMENT_BYTES)?;
     Ok((multi, identity))
 }

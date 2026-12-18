@@ -80,6 +80,33 @@ pub fn verify_signature(sums: &[u8], signature: &str, key: &str, tag: &str) -> R
     Ok(())
 }
 
+/// Fail-closed signature enforcement helper used before any package download
+/// or execution.
+///
+/// Whenever `key` is `Some(_)`, a non-empty valid minisign key and a matching
+/// UTF-8 `SHA256SUMS.txt.minisig` signature naming `tag` are strictly required.
+/// When `key` is `None` (before the offline release key is provisioned in
+/// [`PUBLIC_KEY`]), this returns `Ok(())` so HTTPS + SHA-256 verification
+/// remains active.
+pub fn enforce_signature(
+    sums: &[u8],
+    signature: Option<&[u8]>,
+    key: Option<&str>,
+    tag: &str,
+) -> Result<(), String> {
+    let Some(key) = key else {
+        return Ok(());
+    };
+    if key.trim().is_empty() {
+        return Err("the update signing key is empty".into());
+    }
+    let sig_bytes =
+        signature.ok_or_else(|| format!("{tag} isn't signed (it has no {SUMS_SIG})"))?;
+    let sig_str =
+        std::str::from_utf8(sig_bytes).map_err(|_| format!("{SUMS_SIG} is not valid UTF-8"))?;
+    verify_signature(sums, sig_str, key, tag)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -152,5 +179,68 @@ uTkRX2RuiaakR6TCH8H5v2Z54NbyVT8+KE74fOrrTi73j3nKbIUcU/iBS0A9ege7QLDTgVMRIbBzc2Ys
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         Ok(())
+    }
+
+    #[test]
+    fn enforce_signature_fails_closed_when_key_is_configured() {
+        // Unprovisioned key (None) allows HTTPS+SHA256 path.
+        assert_eq!(
+            enforce_signature(LIST.as_bytes(), None, None, "v0.1.0-alpha.3"),
+            Ok(())
+        );
+        // Configured key with valid signature passes.
+        assert_eq!(
+            enforce_signature(
+                LIST.as_bytes(),
+                Some(SIGNED.as_bytes()),
+                Some(KEY),
+                "v0.1.0-alpha.3"
+            ),
+            Ok(())
+        );
+        // Configured key with missing signature fails closed.
+        assert!(
+            enforce_signature(LIST.as_bytes(), None, Some(KEY), "v0.1.0-alpha.3")
+                .is_err_and(|e| e.contains("isn't signed"))
+        );
+        // Configured blank key fails closed.
+        assert!(
+            enforce_signature(
+                LIST.as_bytes(),
+                Some(SIGNED.as_bytes()),
+                Some("   "),
+                "v0.1.0-alpha.3"
+            )
+            .is_err_and(|e| e.contains("empty"))
+        );
+        // Configured key with non-UTF-8 signature bytes fails closed.
+        assert!(
+            enforce_signature(
+                LIST.as_bytes(),
+                Some(&[0xFF, 0xFE, 0xFD]),
+                Some(KEY),
+                "v0.1.0-alpha.3"
+            )
+            .is_err_and(|e| e.contains("UTF-8"))
+        );
+        // Configured key with wrong tag or wrong key fails closed.
+        assert!(
+            enforce_signature(
+                LIST.as_bytes(),
+                Some(SIGNED_FOR_ALPHA_2.as_bytes()),
+                Some(KEY),
+                "v0.1.0-alpha.3"
+            )
+            .is_err_and(|e| e.contains("not v0.1.0-alpha.3"))
+        );
+        assert!(
+            enforce_signature(
+                LIST.as_bytes(),
+                Some(SIGNED.as_bytes()),
+                Some(OTHER_KEY),
+                "v0.1.0-alpha.3"
+            )
+            .is_err_and(|e| e.contains("isn't signed by"))
+        );
     }
 }

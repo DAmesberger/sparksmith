@@ -44,9 +44,9 @@
 use crate::journal::{self, Entry, Journal, id};
 use crate::lock::{self, Lock};
 use crate::net::{Download, FetchError, Get};
-use crate::release::{Release, offered, parse_list};
+use crate::release::{Release, comparable, offered, parse_list};
 use crate::verify::{
-    MAX_SUMS, PUBLIC_KEY, SUMS, SUMS_SIG, expected_sha256, sha256_file, verify_signature,
+    MAX_SUMS, PUBLIC_KEY, SUMS, SUMS_SIG, enforce_signature, expected_sha256, sha256_file,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -626,7 +626,7 @@ pub(crate) fn run_with(
         .and_then(|body| parse_list(&body))
     {
         Ok(list) => offered(&list, current)
-            .filter(|newest| newest.version > release.version)
+            .filter(|newest| comparable(&newest.version) > comparable(&release.version))
             .cloned()
             .unwrap_or_else(|| release.clone()),
         Err(_) => release.clone(),
@@ -649,22 +649,24 @@ pub(crate) fn run_with(
         .map(|a| a.url.clone())
         .ok_or_else(|| format!("{} has no {SUMS}", release.tag))?;
     let sums = get(net, progress, &sums_url).map_err(|e| fetch_error(SUMS, e))?;
-    if let Some(key) = hooks.key {
-        let sig_url = release
-            .asset(SUMS_SIG)
-            .map(|a| a.url.clone())
-            .ok_or_else(|| format!("{} isn't signed (it has no {SUMS_SIG})", release.tag))?;
-        let signature = get(net, progress, &sig_url).map_err(|e| fetch_error(SUMS_SIG, e))?;
-        verify_signature(
-            &sums,
-            &String::from_utf8_lossy(&signature),
-            key,
-            &release.tag,
-        )?;
-    }
+    let signature = if hooks.key.is_some() {
+        match release.asset(SUMS_SIG) {
+            Some(sig_asset) => {
+                Some(get(net, progress, &sig_asset.url).map_err(|e| fetch_error(SUMS_SIG, e))?)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    enforce_signature(&sums, signature.as_deref(), hooks.key, &release.tag)?;
     let expected = expected_sha256(&String::from_utf8_lossy(&sums), &name)?;
 
-    let staging = staging_parent.join(format!("{STAGING_PREFIX}{version}-{}", std::process::id()));
+    let staging = staging_parent.join(format!(
+        "{STAGING_PREFIX}{version}-{}-{}",
+        std::process::id(),
+        unique_nonce()
+    ));
     make_staging(&staging, &version)?;
     let result = (|| -> Result<Outcome, Stop> {
         progress
@@ -810,16 +812,62 @@ fn preflight(
     })
 }
 
+/// Unpredictable hex suffix for temporary probe files and staging folders
+/// (128 bits mixed from OS-seeded `RandomState`, wall time, PID, and a counter).
+fn unique_nonce() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let mix = |salt: u64| {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(salt);
+        h.write_u64(seq);
+        h.write_u32(pid);
+        h.write_u128(nanos);
+        h.finish()
+    };
+    format!("{:016x}{:016x}", mix(0x9e37_79b9_7f4a_7c15), mix(0xbf58_476d_1ce4_e5b9))
+}
+
+/// Atomically create a brand-new probe file without following symlinks
+/// (`O_CREAT | O_EXCL` on Unix, `CREATE_NEW` on Windows).
+fn create_probe_file(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map(|_| ())
+}
+
 fn writable(dir: &Path) -> std::io::Result<()> {
-    let probe = dir.join(format!("{STAGING_PREFIX}probe-{}", std::process::id()));
-    std::fs::File::create(&probe)?;
-    std::fs::remove_file(&probe)
+    for _ in 0..8 {
+        let probe = dir.join(format!(
+            "{STAGING_PREFIX}probe-{}-{}",
+            std::process::id(),
+            unique_nonce()
+        ));
+        match create_probe_file(&probe) {
+            Ok(()) => return std::fs::remove_file(&probe),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique write probe",
+    ))
 }
 
 /// Two folders in `dir` exchange in one step.
 fn exchanges(dir: &Path) -> Result<(), String> {
-    let a = dir.join(format!("{STAGING_PREFIX}probe-{}-a", std::process::id()));
-    let b = dir.join(format!("{STAGING_PREFIX}probe-{}-b", std::process::id()));
+    let tag = format!("{STAGING_PREFIX}probe-{}-{}", std::process::id(), unique_nonce());
+    let a = dir.join(format!("{tag}-a"));
+    let b = dir.join(format!("{tag}-b"));
     let made = std::fs::create_dir(&a).and_then(|()| std::fs::create_dir(&b));
     let result = made
         .map_err(|e| e.to_string())
@@ -908,6 +956,39 @@ fn run_for_output(program: &Path, args: &[&str], limit: Duration) -> Result<Stri
         }
     }
     .map_err(|e| format!("{} could not start: {e}", program.display()))?;
+    // Drain stdout concurrently while waiting so a child writing more than the
+    // OS pipe buffer (typically 64 KiB) never deadlocks before exiting.
+    const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+    let stdout = child.stdout.take();
+    let reader = std::thread::Builder::new()
+        .name("sparksmith-update-stdout".into())
+        .spawn(move || -> Vec<u8> {
+            let mut captured = Vec::new();
+            if let Some(mut pipe) = stdout {
+                use std::io::Read;
+                let mut buf = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let room = MAX_CAPTURE_BYTES.saturating_sub(captured.len());
+                            if room > 0 {
+                                let keep = n.min(room);
+                                if let Some(slice) = buf.get(..keep) {
+                                    captured.extend_from_slice(slice);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            captured
+        })
+        .map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            format!("{} could not read output: {e}", program.display())
+        })?;
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
@@ -918,15 +999,17 @@ fn run_for_output(program: &Path, args: &[&str], limit: Duration) -> Result<Stri
                 return Err(format!("{} didn't answer", program.display()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(format!("{}: {e}", program.display())),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{}: {e}", program.display()));
+            }
         }
     }
-    let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        use std::io::Read;
-        let _ = (&mut stdout).take(64 * 1024).read_to_string(&mut out);
-    }
-    Ok(out)
+    let bytes = reader
+        .join()
+        .map_err(|_| format!("{} output reader failed", program.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Exchange `a` and `b` (both exist) in one step.
@@ -1317,8 +1400,16 @@ fn set_executable(_: &Path) -> Result<(), String> {
 }
 
 fn write_marker(path: &Path, version: &str) -> Result<(), String> {
+    use std::io::Write;
     let marker = serde_json::json!({ "version": version, "pid": std::process::id() });
-    std::fs::write(path, marker.to_string()).map_err(|e| format!("{}: {e}", path.display()))
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(marker.to_string().as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A new staging folder, marked as the updater's.
@@ -1328,11 +1419,17 @@ fn make_staging(staging: &Path, version: &str) -> Result<(), String> {
     write_marker(&staging.join(STAGING_MARKER), version)
 }
 
-/// A staging folder the updater made: its name, and its marker inside.
+/// A staging folder the updater made: its name, and its marker inside
+/// (never following symlinks).
 fn is_staging(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|n| n.to_string_lossy().starts_with(STAGING_PREFIX))
-        && path.join(STAGING_MARKER).is_file()
+    let is_real_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    let has_real_marker =
+        std::fs::symlink_metadata(path.join(STAGING_MARKER)).is_ok_and(|m| m.is_file());
+    is_real_dir
+        && has_real_marker
+        && path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(STAGING_PREFIX))
 }
 
 /// Delete a staging folder the updater made, and nothing else.
@@ -1512,5 +1609,87 @@ mod progress_tests {
         assert_eq!(p.fraction(), Some(1.0));
         assert_eq!(p.speed_bytes_per_sec(), Some(6_000_000));
         assert_eq!(p.eta_secs(), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn run_for_output_drains_over_64kib_without_deadlocking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("noisy.sh");
+        // Emit >128 KiB to stdout (larger than the typical 64 KiB OS pipe buffer).
+        // Without concurrent draining, waiting for exit before reading deadlocks.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'Sparksmith 0.1.0-alpha.3\\n'\nhead -c 131072 /dev/zero | tr '\\0' 'x'\n",
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+
+        let out = run_for_output(&script, &[], Duration::from_secs(5))?;
+        assert_eq!(out.lines().next(), Some("Sparksmith 0.1.0-alpha.3"));
+        assert_eq!(out.len(), 64 * 1024, "captured output must be bounded at 64 KiB");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_probe_and_staging_refuse_symlink_clobber() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"do not clobber")?;
+
+        // 1. Pre-create a symlink at the old predictable probe name.
+        let predictable = dir
+            .path()
+            .join(format!("{STAGING_PREFIX}probe-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &predictable)?;
+
+        // writable() uses an unpredictable name + O_EXCL and leaves victim untouched.
+        writable(dir.path())?;
+        assert_eq!(std::fs::read(&victim)?, b"do not clobber");
+        assert!(std::fs::symlink_metadata(&predictable)?.file_type().is_symlink());
+
+        // 2. Even if the exact path collides with a symlink, create_probe_file refuses
+        // with AlreadyExists instead of following the symlink.
+        let err = create_probe_file(&predictable)
+            .err()
+            .ok_or("create_probe_file must refuse existing symlink")?;
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&victim)?, b"do not clobber");
+
+        // 3. Staging folder symlink pointing to a victim dir containing a fake marker
+        // must not be treated as our staging dir or deleted/clobbered.
+        let victim_dir = dir.path().join("victim_dir");
+        std::fs::create_dir(&victim_dir)?;
+        std::fs::write(victim_dir.join("important.txt"), b"keep")?;
+        std::fs::write(victim_dir.join(STAGING_MARKER), b"{}")?;
+        let symlink_stage = dir.path().join(format!("{STAGING_PREFIX}symlink-stage"));
+        std::os::unix::fs::symlink(&victim_dir, &symlink_stage)?;
+        assert!(!is_staging(&symlink_stage));
+        assert!(make_staging(&symlink_stage, "0.2.0").is_err());
+        assert_eq!(std::fs::read(victim_dir.join("important.txt"))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn comparable_semver_ignores_build_metadata_during_recheck()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = crate::release::parse_version("0.1.0-alpha.3").ok_or("base")?;
+        let with_build = crate::release::parse_version("0.1.0-alpha.3+build.99").ok_or("build")?;
+        let newer = crate::release::parse_version("0.1.0-alpha.4").ok_or("newer")?;
+
+        // Demonstrate why raw semver::Version comparison was buggy (build metadata
+        // makes `with_build > base` true in semver 1.x), while comparable() ignores it.
+        assert!(with_build > base);
+        assert!(comparable(&with_build) <= comparable(&base));
+        assert!(comparable(&newer) > comparable(&with_build));
+        Ok(())
     }
 }

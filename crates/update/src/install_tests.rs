@@ -1416,3 +1416,22 @@ fn only_a_valid_macos_app_bundle_updates_in_place() -> Fallible {
     );
     Ok(())
 }
+
+#[test]
+fn recheck_ignores_build_metadata_only_version_bump() -> Fallible {
+    let feed = tempfile::tempdir()?;
+    let release = release_files(feed.path(), NEW, &reports(NEW), None)?;
+    // Overwrite releases.json so the re-check advertises `NEW+build.99` (same
+    // SemVer precedence, different build metadata, no matching package file).
+    let name = asset_name(&format!("{NEW}+build.99")).ok_or("no platform")?;
+    let _ = answer(feed.path(), &format!("{NEW}+build.99"), &[(name.as_str(), 100), (SUMS, 100)])?;
+
+    let place = tempfile::tempdir()?;
+    let dir = old_folder_install(place.path())?;
+    let installed = run_folder(&release, feed.path(), &dir, &Hooks::default())?;
+    assert_eq!(
+        installed.outcome.version, NEW,
+        "build metadata alone must not supersede the selected release"
+    );
+    Ok(())
+}

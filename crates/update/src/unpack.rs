@@ -130,9 +130,10 @@ fn unpack_inner(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<PathBuf, String> {
     // The xz stream is decompressed to a tar file beside it first (the
-    // decoder takes the stream whole), counted against the bound.
+    // decoder takes the stream whole), counted against the bound and polled
+    // for cancellation throughout decompression.
     let tar_path = into.with_extension("tar");
-    let decompressed = decompress(archive, &tar_path);
+    let decompressed = decompress(archive, &tar_path, cancelled);
     let read = decompressed.and_then(|()| read_tar(&tar_path, into, top, cancelled));
     let _ = std::fs::remove_file(&tar_path);
     read?;
@@ -143,14 +144,23 @@ fn unpack_inner(
     Ok(folder)
 }
 
-/// A writer that fails past [`MAX_UNPACKED`] bytes.
-struct Bounded<W: Write> {
+/// A writer that fails past [`MAX_UNPACKED`] bytes or when cancelled.
+struct Bounded<'a, W: Write> {
     inner: W,
     written: u64,
+    cancelled: &'a dyn Fn() -> bool,
+    was_cancelled: bool,
 }
 
-impl<W: Write> Write for Bounded<W> {
+impl<W: Write> Write for Bounded<'_, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if (self.cancelled)() {
+            self.was_cancelled = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
         self.written = self.written.saturating_add(buf.len() as u64);
         if self.written > MAX_UNPACKED {
             return Err(std::io::Error::other(
@@ -165,15 +175,31 @@ impl<W: Write> Write for Bounded<W> {
     }
 }
 
-fn decompress(archive: &Path, to: &Path) -> Result<(), String> {
+fn decompress(archive: &Path, to: &Path, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    if cancelled() {
+        return Err("cancelled".into());
+    }
     let input = std::fs::File::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
-    let output = std::fs::File::create(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .map_err(|e| format!("{}: {e}", to.display()))?;
     let mut bounded = Bounded {
         inner: std::io::BufWriter::new(output),
         written: 0,
+        cancelled,
+        was_cancelled: false,
     };
-    lzma_rs::xz_decompress(&mut BufReader::new(input), &mut bounded)
-        .map_err(|e| format!("the package isn't a readable tar.xz: {e}"))?;
+    if let Err(e) = lzma_rs::xz_decompress(&mut BufReader::new(input), &mut bounded) {
+        if bounded.was_cancelled || cancelled() {
+            return Err("cancelled".into());
+        }
+        return Err(format!("the package isn't a readable tar.xz: {e}"));
+    }
+    if cancelled() {
+        return Err("cancelled".into());
+    }
     bounded
         .flush()
         .map_err(|e| format!("{}: {e}", to.display()))
@@ -602,6 +628,37 @@ pub(crate) mod tests {
         let result = unpack_zip(&archive, &dir.path().join("out2"), "top", &|| false);
         assert!(result.is_err_and(|e| e.contains("readable zip")));
         assert!(!dir.path().join("out2").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn xz_decompression_polls_cancellation_mid_stream_and_cleans_up()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir()?;
+        let archive = dir.path().join("big.tar.xz");
+        // A highly compressible 2 MiB payload forces multiple decompression writes.
+        let payload = vec![b'A'; 2 * 1024 * 1024];
+        tar_xz(&archive, &[("top/big.bin", FILE, &payload, 0o644)])?;
+
+        let into = dir.path().join("out");
+        let checks = AtomicUsize::new(0);
+        // Allow entry into xz_decompress (call 1) and the first write (call 2),
+        // then trigger cancellation on the next write inside the xz loop.
+        let result = unpack_tar_xz(&archive, &into, "top", &|| {
+            checks.fetch_add(1, Ordering::Relaxed) >= 2
+        });
+        assert_eq!(result, Err("cancelled".into()));
+        assert!(
+            checks.load(Ordering::Relaxed) >= 3,
+            "cancellation must be polled inside xz decompression writes"
+        );
+        assert!(!into.exists(), "output folder must be cleaned up on cancel");
+        assert!(
+            !into.with_extension("tar").exists(),
+            "intermediate tar file must be removed on cancel"
+        );
         Ok(())
     }
 }

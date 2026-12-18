@@ -57,19 +57,220 @@ const HOSTS: [&str; 4] = [
     "release-assets.githubusercontent.com",
 ];
 
+/// Decode percent-encoded bytes in a single URL path segment (case-insensitive)
+/// so encoded traversal tricks like `%2e%2e`, `%2f`, or `%5c` cannot slip past
+/// literal segment checks.
+fn decode_percent_segment(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// True when `path` contains no `.` or `..` segments (raw or percent-encoded)
+/// and no backslashes or NUL bytes.
+fn has_safe_path_segments(path: &str) -> bool {
+    if path.contains('\\') {
+        return false;
+    }
+    path.split('/').all(|segment| {
+        let decoded = decode_percent_segment(segment);
+        decoded != ".." && decoded != "." && !decoded.contains(['/', '\\', '\0'])
+    })
+}
+
+/// `url` is a release asset link directly under [`crate::DOWNLOAD_PREFIX`],
+/// with no `..`/`.` path traversal, percent-encoded dot/slash tricks,
+/// backslashes, query/fragment injection, or authority spoofing.
+pub(crate) fn is_allowed_download_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix(crate::DOWNLOAD_PREFIX) else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.contains(['\\', '?', '#'])
+        || rest
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    if uri.scheme_str() != Some("https")
+        || uri.authority().map(|a| a.as_str()) != Some("github.com")
+        || !has_safe_path_segments(uri.path())
+    {
+        return false;
+    }
+    let mut segment_count = 0usize;
+    for segment in rest.split('/') {
+        if segment.is_empty() {
+            return false;
+        }
+        segment_count += 1;
+    }
+    segment_count >= 2
+}
+
 /// A request goes only to this project's releases: the list, or one of its
 /// assets.
 fn may_ask(url: &str) -> bool {
-    url == crate::RELEASES_API || url.starts_with(crate::DOWNLOAD_PREFIX)
+    url == crate::RELEASES_API || is_allowed_download_url(url)
 }
 
-/// The answer came, after redirects, over HTTPS from one of GitHub's hosts.
+/// The URI is HTTPS on one of GitHub's allowed hosts, with no userinfo and
+/// only the default HTTPS port.
 fn answered_by_github(uri: &ureq::http::Uri) -> bool {
-    uri.scheme_str() == Some("https") && uri.host().is_some_and(|h| HOSTS.contains(&h))
+    uri.scheme_str() == Some("https")
+        && uri.authority().is_some_and(|a| {
+            !a.as_str().contains('@')
+                && a.port_u16().is_none_or(|p| p == 443)
+                && HOSTS.contains(&a.host())
+        })
+}
+
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Resolve a `Location` header against `base` and validate that the next hop
+/// stays on HTTPS + an allowed GitHub host with safe path segments.
+fn resolve_redirect_target(
+    base: &ureq::http::Uri,
+    location: &str,
+) -> Result<ureq::http::Uri, FetchError> {
+    if location.is_empty()
+        || location
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(FetchError::Failed("invalid redirect Location header".into()));
+    }
+    let resolved = if location.starts_with("//") {
+        format!("https:{location}")
+    } else if location.starts_with('/') {
+        let authority = base
+            .authority()
+            .ok_or_else(|| FetchError::Failed("redirect base had no host".into()))?;
+        format!("https://{}{location}", authority.as_str())
+    } else if location.contains("://") {
+        location.to_owned()
+    } else {
+        return Err(FetchError::Failed(format!(
+            "unsupported relative redirect {location}"
+        )));
+    };
+    let next = resolved
+        .parse::<ureq::http::Uri>()
+        .map_err(|e| FetchError::Failed(format!("invalid redirect target {resolved}: {e}")))?;
+    if !answered_by_github(&next) {
+        return Err(FetchError::Failed(format!(
+            "redirect to {next} is not GitHub"
+        )));
+    }
+    if !has_safe_path_segments(next.path()) {
+        return Err(FetchError::Failed(format!(
+            "redirect target {next} has an unsafe path"
+        )));
+    }
+    Ok(next)
+}
+
+/// Follow up to [`MAX_REDIRECTS`] hops manually, validating every intermediate
+/// `Location` hop BEFORE contacting it so disallowed hosts are never dialed.
+fn follow_redirects_with<T>(
+    initial_url: &str,
+    mut send: impl FnMut(&str) -> Result<(u16, Option<String>, ureq::http::Uri, T), FetchError>,
+) -> Result<(u16, ureq::http::Uri, T), FetchError> {
+    let mut current_uri = initial_url
+        .parse::<ureq::http::Uri>()
+        .map_err(|e| FetchError::Failed(format!("invalid URL {initial_url}: {e}")))?;
+    if !answered_by_github(&current_uri) {
+        return Err(FetchError::Failed(format!(
+            "the answer target {current_uri} is not GitHub"
+        )));
+    }
+    for hop in 0..=MAX_REDIRECTS {
+        let url_str = current_uri.to_string();
+        let (status, location, response_uri, payload) = send(&url_str)?;
+        if !answered_by_github(&response_uri) {
+            return Err(FetchError::Failed(format!(
+                "the answer came from {response_uri}, not GitHub"
+            )));
+        }
+        if !is_redirect(status) {
+            return Ok((status, response_uri, payload));
+        }
+        if hop == MAX_REDIRECTS {
+            return Err(FetchError::Failed(
+                "GitHub redirected too many times".into(),
+            ));
+        }
+        let loc = location
+            .ok_or_else(|| FetchError::Failed("redirect had no Location header".into()))?;
+        current_uri = resolve_redirect_target(&response_uri, &loc)?;
+    }
+    Err(FetchError::Failed(
+        "GitHub redirected too many times".into(),
+    ))
+}
+
+fn call_github(
+    agent: &ureq::Agent,
+    initial_url: &str,
+    api_headers: bool,
+    connect_err_prefix: &str,
+) -> Result<ureq::http::Response<ureq::Body>, FetchError> {
+    let (_, _, response) = follow_redirects_with(initial_url, |hop_url| {
+        let mut req = agent.get(hop_url);
+        if api_headers && hop_url.starts_with("https://api.github.com/") {
+            req = req
+                .header("accept", "application/vnd.github+json")
+                .header("x-github-api-version", "2022-11-28");
+        }
+        let response = req
+            .call()
+            .map_err(|e| FetchError::Failed(format!("{connect_err_prefix}: {e}")))?;
+        let status = response.status().as_u16();
+        let location = match response.headers().get("location") {
+            Some(val) => Some(
+                val.to_str()
+                    .map(str::to_owned)
+                    .map_err(|_| FetchError::Failed("redirect Location was not valid ASCII".into()))?,
+            ),
+            None => None,
+        };
+        let uri = response.get_uri().clone();
+        Ok((status, location, uri, response))
+    })?;
+    Ok(response)
 }
 
 /// The real network: GitHub over HTTPS (rustls, the bundled roots), with
-/// the anonymous headers.
+/// the anonymous headers. Redirects are disabled in `ureq` so every hop is
+/// validated against [`HOSTS`] before it is contacted.
 pub fn github() -> (Get, Download) {
     let agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -79,7 +280,7 @@ pub fn github() -> (Get, Download) {
         .timeout_per_write(Some(SILENCE))
         .user_agent(crate::USER_AGENT)
         .https_only(true)
-        .max_redirects(MAX_REDIRECTS)
+        .max_redirects(0)
         .build()
         .new_agent();
     let for_get = agent.clone();
@@ -98,18 +299,7 @@ fn get_with(agent: &ureq::Agent, url: &str, limit: usize) -> Result<Vec<u8>, Fet
             "{url} is not a link of this project's releases"
         )));
     }
-    let mut response = agent
-        .get(url)
-        .header("accept", "application/vnd.github+json")
-        .header("x-github-api-version", "2022-11-28")
-        .call()
-        .map_err(|e| FetchError::Failed(format!("GitHub could not be reached: {e}")))?;
-    if !answered_by_github(response.get_uri()) {
-        return Err(FetchError::Failed(format!(
-            "the answer came from {}, not GitHub",
-            response.get_uri()
-        )));
-    }
+    let mut response = call_github(agent, url, true, "GitHub could not be reached")?;
     let status = response.status().as_u16();
     if let Some(wait) = rate_limit(status, response.headers()) {
         return Err(FetchError::RateLimited {
@@ -156,21 +346,12 @@ fn download_with(
     to: &Path,
     progress: &dyn Fn(u64, Option<u64>) -> bool,
 ) -> Result<(), FetchError> {
-    if !url.starts_with(crate::DOWNLOAD_PREFIX) {
+    if !is_allowed_download_url(url) {
         return Err(FetchError::Failed(format!(
             "{url} is not a link of this project's releases"
         )));
     }
-    let mut response = agent
-        .get(url)
-        .call()
-        .map_err(|e| FetchError::Failed(format!("the download could not start: {e}")))?;
-    if !answered_by_github(response.get_uri()) {
-        return Err(FetchError::Failed(format!(
-            "the download came from {}, not GitHub",
-            response.get_uri()
-        )));
-    }
+    let mut response = call_github(agent, url, false, "the download could not start")?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(FetchError::Failed(format!(
@@ -342,6 +523,136 @@ mod tests {
             &|_, _| true,
         );
         assert!(matches!(result, Err(FetchError::Failed(why)) if why.contains("not a link")));
+        Ok(())
+    }
+
+    #[test]
+    fn path_traversal_and_malformed_download_urls_are_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bad_urls = [
+            format!(
+                "{}../../../other/repo/releases/download/v1/x.tar.xz",
+                crate::DOWNLOAD_PREFIX
+            ),
+            format!("{}v1/../v0/x.tar.xz", crate::DOWNLOAD_PREFIX),
+            format!("{}v1/%2e%2e/evil/x.tar.xz", crate::DOWNLOAD_PREFIX),
+            format!("{}v1/.%2E/evil/x.tar.xz", crate::DOWNLOAD_PREFIX),
+            format!("{}v1/./x.tar.xz", crate::DOWNLOAD_PREFIX),
+            format!("{}v1/a%2fb.tar.xz", crate::DOWNLOAD_PREFIX),
+            format!("{}v1\\x.tar.xz", crate::DOWNLOAD_PREFIX),
+            format!("{}v1/x.tar.xz?redirect=evil", crate::DOWNLOAD_PREFIX),
+            format!("{}v1/x.tar.xz#frag", crate::DOWNLOAD_PREFIX),
+            format!("{}only-one-segment", crate::DOWNLOAD_PREFIX),
+            format!("{}v1//x.tar.xz", crate::DOWNLOAD_PREFIX),
+        ];
+        let dir = tempfile::tempdir()?;
+        let (get, download) = github();
+        for url in &bad_urls {
+            assert!(!is_allowed_download_url(url), "accepted bad url: {url}");
+            assert!(!may_ask(url), "may_ask accepted bad url: {url}");
+            assert!(
+                get(url, 1024).is_err(),
+                "get must reject bad url without dialing: {url}"
+            );
+            assert!(
+                download(url, &dir.path().join("x"), &|_, _| true).is_err(),
+                "download must reject bad url without dialing: {url}"
+            );
+        }
+        // Authority spoofing (userinfo / custom port) is refused by answered_by_github.
+        assert!(!answered_by_github(&"https://user@github.com/x".parse()?));
+        assert!(!answered_by_github(&"https://github.com:8443/x".parse()?));
+        Ok(())
+    }
+
+    #[test]
+    fn intermediate_redirect_hops_are_validated_before_contact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let start = format!("{}v1/app.tar.xz", crate::DOWNLOAD_PREFIX);
+
+        // 1. Valid GitHub -> objects.githubusercontent.com redirect succeeds.
+        let mut seen = Vec::new();
+        let (status, final_uri, body) = follow_redirects_with(&start, |url| {
+            seen.push(url.to_owned());
+            let uri = url
+                .parse::<ureq::http::Uri>()
+                .map_err(|e| FetchError::Failed(e.to_string()))?;
+            if url == start {
+                Ok((
+                    302,
+                    Some("https://objects.githubusercontent.com/bucket/app.tar.xz?token=ok".into()),
+                    uri,
+                    "hop1",
+                ))
+            } else {
+                Ok((200, None, uri, "ok"))
+            }
+        })?;
+        assert_eq!(status, 200);
+        assert_eq!(body, "ok");
+        assert_eq!(final_uri.host(), Some("objects.githubusercontent.com"));
+        assert_eq!(seen.len(), 2);
+
+        // 2. Intermediate hop to an evil host (even if that host would redirect back
+        // to GitHub!) is refused BEFORE evil.example is ever contacted.
+        let mut contacted = Vec::new();
+        let err = follow_redirects_with(&start, |url| {
+            contacted.push(url.to_owned());
+            let uri = url
+                .parse::<ureq::http::Uri>()
+                .map_err(|e| FetchError::Failed(e.to_string()))?;
+            Ok((
+                302,
+                Some("https://evil.example/bounce".into()),
+                uri,
+                (),
+            ))
+        })
+        .err()
+        .ok_or("expected disallowed intermediate hop to fail")?;
+        assert!(err.to_string().contains("not GitHub"), "{err}");
+        assert_eq!(contacted, vec![start.clone()], "evil hop must never be contacted");
+
+        // 3. Plain HTTP redirect, protocol-relative evil host, and `..` redirect all fail.
+        for bad_loc in [
+            "http://objects.githubusercontent.com/bucket/app.tar.xz",
+            "//evil.example/app.tar.xz",
+            "https://github.com/DAmesberger/sparksmith/releases/download/../../evil/x",
+            "https://user@objects.githubusercontent.com/x",
+            "https://objects.githubusercontent.com:8443/x",
+        ] {
+            let mut hops = Vec::new();
+            let res = follow_redirects_with(&start, |url| {
+                hops.push(url.to_owned());
+                let uri = url
+                    .parse::<ureq::http::Uri>()
+                    .map_err(|e| FetchError::Failed(e.to_string()))?;
+                Ok((302, Some(bad_loc.into()), uri, ()))
+            });
+            assert!(res.is_err(), "bad redirect {bad_loc} must fail");
+            assert_eq!(
+                hops,
+                vec![start.clone()],
+                "bad redirect {bad_loc} must never be contacted"
+            );
+        }
+
+        // 4. Exceeding MAX_REDIRECTS fails cleanly.
+        let res = follow_redirects_with(&start, |url| {
+            let uri = url
+                .parse::<ureq::http::Uri>()
+                .map_err(|e| FetchError::Failed(e.to_string()))?;
+            Ok((
+                302,
+                Some("https://release-assets.githubusercontent.com/loop".into()),
+                uri,
+                (),
+            ))
+        });
+        assert!(
+            res.is_err_and(|e| e.to_string().contains("too many times")),
+            "redirect loop must hit MAX_REDIRECTS"
+        );
         Ok(())
     }
 }

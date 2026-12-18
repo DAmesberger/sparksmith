@@ -600,10 +600,8 @@ pub(crate) fn read_multi_board_file(
             ));
         }
     } else {
-        if load == Load::Everything
-            && let Some(first_board) = multi.boards.values().next()
-        {
-            crate::generated::verify(first_board)?;
+        if load == Load::Everything {
+            crate::generated::verify_multi_board(&multi)?;
         }
         admit_multi_board(&multi, CONTAINER_MAX_DOCUMENT_BYTES)?;
     }

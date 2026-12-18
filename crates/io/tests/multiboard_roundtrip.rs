@@ -1061,3 +1061,221 @@ fn empty_manifest_and_unlisted_board_subtrees_refused_across_zip_folder_and_reco
     }
     Ok(())
 }
+
+#[test]
+fn multi_board_verify_checks_board_two_when_board_one_is_clean() -> Fallible<()> {
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/opa2333-mcp-1/OPA2333AIDR.sparksmith");
+    let generated_board = sparksmith_io::read_project(&example_path)?;
+    assert!(
+        !generated_board.project.library.generated.is_empty(),
+        "example fixture must contain at least one generated part"
+    );
+
+    let clean_board = Engine::demo()?.to_file();
+    assert!(
+        clean_board.project.library.generated.is_empty(),
+        "clean board 1 must have no generated parts"
+    );
+
+    // Construct a 2-board MultiBoardFile where board 1 ("alpha") has no generated
+    // parts and board 2 ("beta") owns the generated part.
+    let mut multi =
+        sparksmith_core::format::MultiBoardFile::from_editor_file(clean_board.clone())?;
+    multi.board_entries = vec![
+        BoardManifestEntry {
+            id: "alpha".into(),
+            name: "Alpha".into(),
+            path: "boards/alpha".into(),
+        },
+        BoardManifestEntry {
+            id: "beta".into(),
+            name: "Beta".into(),
+            path: "boards/beta".into(),
+        },
+    ];
+    multi.boards.clear();
+    multi.boards.insert("alpha".into(), clean_board);
+    multi.boards.insert("beta".into(), generated_board.clone());
+
+    // Untampered board 2 verifies cleanly.
+    sparksmith_io::generated::verify_multi_board(&multi)?;
+
+    // Case 1: Tamper with a generated footprint on board 2 while board 1 remains clean.
+    let mut tampered_expansion = multi.clone();
+    let beta = tampered_expansion
+        .boards
+        .get_mut("beta")
+        .ok_or("missing board beta")?;
+    let fp = beta
+        .project
+        .library
+        .footprints
+        .first_mut()
+        .ok_or("missing generated footprint")?;
+    let pad = fp.definition.pads.first_mut().ok_or("missing pad")?;
+    pad.position.x_nm = Nm::new(pad.position.x_nm.get() + 100_000)?;
+
+    let err = sparksmith_io::generated::verify_multi_board(&tampered_expansion)
+        .err()
+        .ok_or("board 2 tampered expansion must be rejected")?;
+    assert!(
+        matches!(
+            err,
+            sparksmith_io::Error::Document(ref doc)
+                if doc.rule() == Some("generated.expansion_changed")
+        ),
+        "expected generated.expansion_changed error, got: {err:?}"
+    );
+
+    // Case 2: Tamper with the embedded WASM generator module bytes on board 2.
+    let mut tampered_module = multi;
+    let beta = tampered_module
+        .boards
+        .get_mut("beta")
+        .ok_or("missing board beta")?;
+    let module_hash = beta.project.library.generated[0].from.module;
+    let module_asset = beta
+        .project
+        .library
+        .assets
+        .iter_mut()
+        .find(|a| a.hash == module_hash)
+        .ok_or("missing generator module asset")?;
+    module_asset.data = sparksmith_core::library::bundle::AssetBytes::new(b"not-valid-wasm".to_vec());
+
+    let err = sparksmith_io::generated::verify_multi_board(&tampered_module)
+        .err()
+        .ok_or("board 2 tampered WASM module must be rejected")?;
+    assert!(
+        matches!(
+            err,
+            sparksmith_io::Error::Document(ref doc)
+                if matches!(
+                    doc.rule(),
+                    Some("generated.module_changed" | "generated.unverified")
+                )
+        ),
+        "expected generated module verification failure, got: {err:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_board_zip_folder_and_recovery_reject_tampered_generated_payload() -> Fallible<()> {
+    let dir = tempfile::tempdir()?;
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/opa2333-mcp-1/OPA2333AIDR.sparksmith");
+    let gen_board = sparksmith_io::read_project(&example_path)?;
+    assert!(!gen_board.project.library.generated.is_empty());
+
+    let mut board_a = gen_board.clone();
+    board_a.project.properties.title = "Board Alpha".into();
+    let mut board_b = gen_board.clone();
+    board_b.project.properties.title = "Board Beta".into();
+
+    let mut multi = sparksmith_core::format::MultiBoardFile::from_editor_file(board_a.clone())?;
+    multi.library = gen_board.project.library.clone();
+    multi.board_entries = vec![
+        BoardManifestEntry {
+            id: "alpha".into(),
+            name: "Alpha".into(),
+            path: "boards/alpha".into(),
+        },
+        BoardManifestEntry {
+            id: "beta".into(),
+            name: "Beta".into(),
+            path: "boards/beta".into(),
+        },
+    ];
+    multi.boards.clear();
+    multi.boards.insert("alpha".into(), board_a);
+    multi.boards.insert("beta".into(), board_b);
+
+    // Untampered 2-board ZIP and folder projects open cleanly.
+    let valid_zip = dir.path().join("valid-2board.sparksmith");
+    sparksmith_io::write_multi_board_project(&valid_zip, &multi)?;
+    let (loaded_zip, _) = open_multi_board_project(&valid_zip)?;
+    assert_eq!(loaded_zip.boards.len(), 2);
+
+    let valid_folder = dir.path().join("valid-2board-folder.sparksmith");
+    sparksmith_io::write_multi_board_project_folder(&valid_folder, &multi)?;
+    let (loaded_folder, _) = open_multi_board_project(&valid_folder)?;
+    assert_eq!(loaded_folder.boards.len(), 2);
+
+    // Tamper with a generated footprint pad so it still passes structural validation
+    // and container asset hashes, but fails WASM generator verification on load.
+    let fp = multi
+        .library
+        .footprints
+        .first_mut()
+        .ok_or("missing footprint")?;
+    let pad = fp.definition.pads.first_mut().ok_or("missing pad")?;
+    pad.position.x_nm = Nm::new(pad.position.x_nm.get() + 100_000)?;
+    for board in multi.boards.values_mut() {
+        board.project.library = multi.library.clone();
+    }
+
+    let tampered_tree = sparksmith_core::format::encode_multi_board_tree(&multi)?;
+
+    // 1. Tampered ZIP container must be refused.
+    let tampered_zip = dir.path().join("tampered-2board.sparksmith");
+    write_raw_zip(&tampered_zip, &tampered_tree)?;
+    let zip_err = open_multi_board_project(&tampered_zip)
+        .err()
+        .ok_or("tampered 2-board ZIP must be rejected")?;
+    assert!(
+        matches!(
+            zip_err,
+            sparksmith_io::Error::Document(ref doc)
+                if doc.rule() == Some("generated.expansion_changed")
+        ),
+        "ZIP error: {zip_err:?}"
+    );
+
+    // 2. Tampered folder project must be refused.
+    let tampered_folder = dir.path().join("tampered-2board-folder.sparksmith");
+    for (rel, bytes) in tampered_tree.iter() {
+        let full = tampered_folder.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&full, bytes.as_slice())?;
+    }
+    let folder_err = open_multi_board_project(&tampered_folder)
+        .err()
+        .ok_or("tampered 2-board folder must be rejected")?;
+    assert!(
+        matches!(
+            folder_err,
+            sparksmith_io::Error::Document(ref doc)
+                if doc.rule() == Some("generated.expansion_changed")
+        ),
+        "folder error: {folder_err:?}"
+    );
+
+    // 3. Tampered recovery snapshot must be refused.
+    let tampered_rec = dir.path().join("tampered-2board.sparksmith-recovery");
+    let mut rec_tree = tampered_tree;
+    rec_tree.insert_text(
+        "recovery.json",
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "original_path": null,
+            "saved_unix_ms": 1_765_000_000u64,
+        }))?,
+    )?;
+    write_raw_zip(&tampered_rec, &rec_tree)?;
+    let rec_err = recovery::read_multi_board(&tampered_rec)
+        .err()
+        .ok_or("tampered 2-board recovery must be rejected")?;
+    assert!(
+        matches!(
+            rec_err,
+            sparksmith_io::Error::Document(ref doc)
+                if doc.rule() == Some("generated.expansion_changed")
+        ),
+        "recovery error: {rec_err:?}"
+    );
+    Ok(())
+}

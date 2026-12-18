@@ -157,7 +157,7 @@ fn release(v: &Value) -> Option<Release> {
         .filter_map(|a| {
             let name = a.get("name")?.as_str()?.to_string();
             let url = a.get("browser_download_url")?.as_str()?.to_string();
-            (url.starts_with(crate::DOWNLOAD_PREFIX) && !name.contains(['/', '\\'])).then(|| {
+            (crate::net::is_allowed_download_url(&url) && !name.contains(['/', '\\'])).then(|| {
                 Asset {
                     name,
                     url,
@@ -186,7 +186,7 @@ fn release(v: &Value) -> Option<Release> {
 }
 
 /// What a build is compared as: its version without build metadata.
-fn comparable(version: &semver::Version) -> semver::Version {
+pub(crate) fn comparable(version: &semver::Version) -> semver::Version {
     let mut version = version.clone();
     version.build = semver::BuildMetadata::EMPTY;
     version
@@ -204,7 +204,7 @@ pub fn offered<'a>(releases: &'a [Release], current: &str) -> Option<&'a Release
         .iter()
         .filter(|r| comparable(&r.version) > current)
         .filter(|r| prerelease_build || !r.prerelease)
-        .max_by(|a, b| a.version.cmp(&b.version))
+        .max_by(|a, b| comparable(&a.version).cmp(&comparable(&b.version)))
 }
 
 /// `version` is greater than `current` (both as versions; anything that is
