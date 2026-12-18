@@ -49,8 +49,9 @@ const PRESETS: &str = include_str!("../presets.json");
 /// and lands given one by one (`terminal_numbers`, `given_land_numbers`;
 /// the `sawn-terminals` part file); 8 gives the TI and Sensirion presets
 /// their datasheets' pin tables (`pin_table`) and the TI and ADI presets
-/// their ordering codes (`part_numbers`).
-const VERSION: u32 = 9;
+/// their ordering codes (`part_numbers`); 10 adds explicit land row / inner
+/// / outer span parameters and maximum body dimensions for courtyard sizing.
+const VERSION: u32 = 10;
 
 /// Most terminals on one side: the part files' looks are assigned up to
 /// this count.
@@ -148,6 +149,8 @@ fn length(key: &str, label: &str, range: [i64; 2], default: i64, group: &str) ->
 
 /// The largest given land size or offset, 10 mm.
 const MAX_LAND_NM: i64 = 10_000_000;
+/// The largest given land row / inner / outer span, 60 mm.
+const MAX_SPAN_NM: i64 = 60_000_000;
 
 /// A parameter of a given land pattern (0: estimated).
 fn given(key: &str, label: &str, range: [i64; 2], help: &str) -> Param {
@@ -256,6 +259,51 @@ fn description_with(presets: Vec<Preset>) -> Description {
         length("body_width", "Body width (y)", BODY_RANGE_NM, 3 * MM, "body")
             .advanced()
             .derived_from(&BODY_DRIVERS),
+        {
+            let mut param = length(
+                "body_length_max",
+                "Maximum body length (x)",
+                [0, BODY_RANGE_NM[1]],
+                0,
+                "body",
+            )
+            .advanced();
+            param.help = Some(
+                "Maximum body length (x) from the drawing's tolerance; 0 uses body_length. The courtyard encloses this."
+                    .into(),
+            );
+            param
+        },
+        {
+            let mut param = length(
+                "body_width_max",
+                "Maximum body width (y)",
+                [0, BODY_RANGE_NM[1]],
+                0,
+                "body",
+            )
+            .advanced();
+            param.help = Some(
+                "Maximum body width (y) from the drawing's tolerance; 0 uses body_width. The courtyard encloses this."
+                    .into(),
+            );
+            param
+        },
+        {
+            let mut param = length(
+                "body_height_max",
+                "Maximum body height (z)",
+                [0, 5 * MM],
+                0,
+                "body",
+            )
+            .advanced();
+            param.help = Some(
+                "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks."
+                    .into(),
+            );
+            param
+        },
         length(
             "body_height",
             "Body height",
@@ -293,11 +341,61 @@ fn description_with(presets: Vec<Preset>) -> Description {
         .advanced()
         .visible_when_flag("exposed_pad", true)
         .derived_from(&PAD_DRIVERS),
+        Param {
+            key: "thermal_via_count".into(),
+            label: "Thermal via count".into(),
+            help: Some("Number of thermal vias recommended in the exposed pad by the datasheet (0: none specified). Retained as layout guidance when vias are not emitted directly in the footprint.".into()),
+            ty: ParamType::Count {
+                min: 0,
+                max: 64,
+                step: None,
+            },
+            default: ParamValue::Int(0),
+            group: Some("exposed pad".into()),
+            ..Param::BLANK
+        }
+        .advanced()
+        .visible_when_flag("exposed_pad", true),
+        {
+            let mut param = length(
+                "thermal_via_drill",
+                "Thermal via drill",
+                [0, 2 * MM],
+                0,
+                "exposed pad",
+            )
+            .advanced()
+            .visible_when_flag("exposed_pad", true);
+            param.help = Some(
+                "Recommended finished drill diameter for exposed-pad thermal vias (0: not specified)."
+                    .into(),
+            );
+            param
+        },
+        {
+            let mut param = length(
+                "thermal_via_pitch",
+                "Thermal via pitch",
+                [0, 10 * MM],
+                0,
+                "exposed pad",
+            )
+            .advanced()
+            .visible_when_flag("exposed_pad", true);
+            param.help = Some(
+                "Recommended centre-to-centre pitch of exposed-pad thermal vias (0: not specified)."
+                    .into(),
+            );
+            param
+        },
         web,
         clearance,
         given("land_width", "Land width", [0, MAX_LAND_NM], "The recommended land pattern's land width; 0 for the estimate from the terminal."),
         given("land_length", "Land length", [0, MAX_LAND_NM], "The recommended land pattern's land length; 0 for the estimate from the terminal."),
         given("land_offset", "Land offset outward", [-MAX_LAND_NM, MAX_LAND_NM], "How far each land's centre lies outward from its terminal's centre, every side alike; negative is inward. With a given width or length the lands are as given: no heel is trimmed for the exposed pad and no corner cleared."),
+        given("land_row_span", "Land row centre span", [0, MAX_SPAN_NM], "Explicit centre-to-centre span between opposite land rows across y (and x on a square four-sided package); 0 uses land_offset or the estimate."),
+        given("land_inner_span", "Land inner span", [0, MAX_SPAN_NM], "Explicit inner-to-inner land extent between opposite rows (e.g. a drawing's inner land span); 0 when not given."),
+        given("land_outer_span", "Land outer span", [0, MAX_SPAN_NM], "Explicit outer-to-outer land extent between opposite rows (e.g. a drawing's outer land span); 0 when not given."),
         Param {
             key: "construction".into(),
             label: "Construction".into(),
@@ -604,6 +702,10 @@ struct Dims {
     m: i64,
     pitch: i64,
     body: [i64; 3],
+    /// Maximum body dimensions from tolerance (0: use nominal body).
+    body_length_max: i64,
+    body_width_max: i64,
+    body_height_max: i64,
     terminal_length: i64,
     terminal_width: i64,
     pad: Option<Point2>,
@@ -615,11 +717,18 @@ struct Dims {
     construction: Construction,
     wettable: bool,
     window: i64,
-    /// The recommended land pattern's land size and outward offset (0:
-    /// estimated).
+    /// The recommended land pattern's land size, outward offset, and
+    /// explicit row / inner / outer spans (0: estimated / unused).
     land_width: i64,
     land_length: i64,
     land_offset: i64,
+    land_row_span: i64,
+    land_inner_span: i64,
+    land_outer_span: i64,
+    /// Optional datasheet thermal-via layout guidance for the exposed pad (0: none).
+    thermal_via_count: i64,
+    thermal_via_drill: i64,
+    thermal_via_pitch: i64,
 }
 
 /// How the package is built (the part file it uses).
@@ -638,6 +747,47 @@ impl Dims {
 
     fn body(&self) -> Box2 {
         Box2::centred([0, 0], [self.body[0], self.body[1]])
+    }
+
+    /// The maximum body box used to size the courtyard: never smaller than
+    /// the nominal body, and encloses `body_length_max` / `body_width_max`
+    /// when printed tolerances are supplied.
+    fn courtyard_body(&self) -> Box2 {
+        Box2::centred(
+            [0, 0],
+            [
+                self.body[0].max(self.body_length_max),
+                self.body[1].max(self.body_width_max),
+            ],
+        )
+    }
+
+    /// Perimeter land length: explicit `land_length`, else `(outer - inner) / 2`
+    /// when both extents are given, else the terminal-based estimate.
+    fn resolved_land_length(&self) -> i64 {
+        if self.land_length > 0 {
+            self.land_length
+        } else if self.land_inner_span > 0 && self.land_outer_span > 0 {
+            div_round(self.land_outer_span - self.land_inner_span, 2).unwrap_or(0)
+        } else {
+            self.terminal_length + LAND_LENGTH_EXTRA_NM
+        }
+    }
+
+    /// Target centre-to-centre row span across y when explicitly given or
+    /// derived from inner / outer land extents.
+    fn explicit_row_span(&self) -> Option<i64> {
+        if self.land_inner_span > 0 && self.land_outer_span > 0 {
+            div_round(self.land_inner_span + self.land_outer_span, 2)
+        } else if self.land_row_span > 0 {
+            Some(self.land_row_span)
+        } else if self.land_outer_span > 0 {
+            Some(self.land_outer_span - self.resolved_land_length())
+        } else if self.land_inner_span > 0 {
+            Some(self.land_inner_span + self.resolved_land_length())
+        } else {
+            None
+        }
     }
 
     /// Lead `k` (from 0) lies on a short (±x) side.
@@ -696,6 +846,9 @@ fn dims(args: &Args<'_>, estimate_lands: bool) -> Result<Dims, Vec<Problem>> {
             args.int("body_width").map_err(one)?,
             args.int("body_height").map_err(one)?,
         ],
+        body_length_max: args.int("body_length_max").map_err(one)?,
+        body_width_max: args.int("body_width_max").map_err(one)?,
+        body_height_max: args.int("body_height_max").map_err(one)?,
         terminal_length: args.int("terminal_length").map_err(one)?,
         terminal_width: args.int("terminal_width").map_err(one)?,
         pad,
@@ -713,6 +866,12 @@ fn dims(args: &Args<'_>, estimate_lands: bool) -> Result<Dims, Vec<Problem>> {
         land_width: args.int("land_width").map_err(one)?,
         land_length: args.int("land_length").map_err(one)?,
         land_offset: args.int("land_offset").map_err(one)?,
+        land_row_span: args.int("land_row_span").map_err(one)?,
+        land_inner_span: args.int("land_inner_span").map_err(one)?,
+        land_outer_span: args.int("land_outer_span").map_err(one)?,
+        thermal_via_count: args.int("thermal_via_count").map_err(one)?,
+        thermal_via_drill: args.int("thermal_via_drill").map_err(one)?,
+        thermal_via_pitch: args.int("thermal_via_pitch").map_err(one)?,
     };
     let mut problems = Vec::new();
     let mut rule = |ok: bool, field: &str, text: String| {
@@ -838,6 +997,121 @@ fn dims(args: &Args<'_>, estimate_lands: bool) -> Result<Dims, Vec<Problem>> {
             ),
         );
     }
+    rule(
+        d.body_length_max == 0 || d.body_length_max >= bl,
+        "body_length_max",
+        format!(
+            "Maximum body length {} mm is shorter than body length {} mm.",
+            mm(d.body_length_max),
+            mm(bl)
+        ),
+    );
+    rule(
+        d.body_width_max == 0 || d.body_width_max >= bw,
+        "body_width_max",
+        format!(
+            "Maximum body width {} mm is shorter than body width {} mm.",
+            mm(d.body_width_max),
+            mm(bw)
+        ),
+    );
+    rule(
+        d.body_height_max == 0 || d.body_height_max >= d.body[2],
+        "body_height_max",
+        format!(
+            "Maximum body height {} mm is shorter than body height {} mm.",
+            mm(d.body_height_max),
+            mm(d.body[2])
+        ),
+    );
+    let has_explicit_span = d.land_row_span > 0 || d.land_inner_span > 0 || d.land_outer_span > 0;
+    rule(
+        !(has_explicit_span && d.land_offset != 0),
+        "land_offset",
+        "Give either land_offset or explicit land row/inner/outer span, not both.".into(),
+    );
+    if d.land_inner_span > 0 && d.land_outer_span > 0 {
+        rule(
+            d.land_outer_span > d.land_inner_span,
+            "land_outer_span",
+            format!(
+                "Land outer span {} mm must exceed land inner span {} mm.",
+                mm(d.land_outer_span),
+                mm(d.land_inner_span)
+            ),
+        );
+        let center = div_round(d.land_inner_span + d.land_outer_span, 2).unwrap_or(0);
+        if d.land_row_span > 0 {
+            rule(
+                (d.land_row_span - center).abs() <= UM,
+                "land_row_span",
+                format!(
+                    "Land row span {} mm disagrees with ({} + {}) / 2 = {} mm.",
+                    mm(d.land_row_span),
+                    mm(d.land_outer_span),
+                    mm(d.land_inner_span),
+                    mm(center)
+                ),
+            );
+        }
+    } else if d.land_outer_span > 0 {
+        let len = d.resolved_land_length();
+        rule(
+            d.land_outer_span > len,
+            "land_outer_span",
+            format!(
+                "Land outer span {} mm must exceed land length {} mm.",
+                mm(d.land_outer_span),
+                mm(len)
+            ),
+        );
+        if d.land_row_span > 0 {
+            let derived = d.land_outer_span - len;
+            rule(
+                (d.land_row_span - derived).abs() <= UM,
+                "land_row_span",
+                format!(
+                    "Land row span {} mm disagrees with outer span {} mm minus land length {} mm ({} mm).",
+                    mm(d.land_row_span),
+                    mm(d.land_outer_span),
+                    mm(len),
+                    mm(derived)
+                ),
+            );
+        }
+    } else if d.land_inner_span > 0 && d.land_row_span > 0 {
+        let len = d.resolved_land_length();
+        let derived = d.land_inner_span + len;
+        rule(
+            (d.land_row_span - derived).abs() <= UM,
+            "land_row_span",
+            format!(
+                "Land row span {} mm disagrees with inner span {} mm plus land length {} mm ({} mm).",
+                mm(d.land_row_span),
+                mm(d.land_inner_span),
+                mm(len),
+                mm(derived)
+            ),
+        );
+    }
+    let has_thermal_via_guidance =
+        d.thermal_via_count > 0 || d.thermal_via_drill > 0 || d.thermal_via_pitch > 0;
+    rule(
+        !has_thermal_via_guidance || d.pad.is_some(),
+        "thermal_via_count",
+        "Thermal via guidance requires an exposed pad.".into(),
+    );
+    rule(
+        d.thermal_via_drill == 0
+            || d.thermal_via_pitch == 0
+            || d.thermal_via_drill < d.thermal_via_pitch,
+        "thermal_via_drill",
+        format!(
+            "Thermal via drill {} mm must be smaller than thermal via pitch {} mm.",
+            mm(d.thermal_via_drill),
+            mm(d.thermal_via_pitch)
+        ),
+    );
     if problems.is_empty() {
         Ok(d)
     } else {
@@ -911,7 +1185,8 @@ fn gap_squared(a: &Pm, b: &Pm) -> i128 {
 /// The estimated lands, in lead order, then the exposed pad.
 fn pads(d: &Dims) -> Vec<Pad> {
     let gap = d.copper_gap();
-    let given = d.land_width > 0 || d.land_length > 0;
+    let explicit_span = d.explicit_row_span();
+    let given = d.land_width > 0 || d.land_length > 0 || explicit_span.is_some();
     let width = if d.land_width > 0 {
         d.land_width
     } else {
@@ -919,11 +1194,8 @@ fn pads(d: &Dims) -> Vec<Pad> {
             .min(d.pitch - gap)
             .max(d.terminal_width)
     };
-    let land_length = if d.land_length > 0 {
-        d.land_length
-    } else {
-        d.terminal_length + LAND_LENGTH_EXTRA_NM
-    };
+    let land_length = d.resolved_land_length();
+    let default_reach_y = div_round(d.body[1] - d.terminal_length, 2).unwrap_or(0) - d.pullback;
     let mut pads: Vec<Pad> = d
         .lead_points()
         .into_iter()
@@ -931,7 +1203,19 @@ fn pads(d: &Dims) -> Vec<Pad> {
         .map(|(k, terminal)| {
             let k = i64::try_from(k).unwrap_or(0);
             // Outward from the body, across the land's side.
-            let at = if d.across_x(k) {
+            let at = if let Some(row_span) = explicit_span {
+                let half = div_round(row_span, 2).unwrap_or(0);
+                if d.across_x(k) {
+                    if d.body[0] == d.body[1] {
+                        [terminal[0].signum() * half, terminal[1]]
+                    } else {
+                        let offset = half - default_reach_y;
+                        [terminal[0] + terminal[0].signum() * offset, terminal[1]]
+                    }
+                } else {
+                    [terminal[0], terminal[1].signum() * half]
+                }
+            } else if d.across_x(k) {
                 [
                     terminal[0] + terminal[0].signum() * d.land_offset,
                     terminal[1],
@@ -1210,8 +1494,37 @@ fn generate(request: &Request, estimate_lands: bool) -> Result<Generation, Vec<P
     }
     let d = dims(&args, estimate_lands)?;
     let pads = pads(&d);
+    if let Some(target_span) = d.explicit_row_span() {
+        let lead_count = usize::try_from(d.leads()).unwrap_or(0);
+        for (k, pad) in pads.iter().take(lead_count).enumerate() {
+            let k = i64::try_from(k).unwrap_or(0);
+            let actual_span = if d.across_x(k) {
+                if d.body[0] == d.body[1] {
+                    Some(2 * pad.at[0].abs())
+                } else {
+                    None
+                }
+            } else {
+                Some(2 * pad.at[1].abs())
+            };
+            if let Some(actual_span) = actual_span
+                && (actual_span - target_span).abs() > 1
+            {
+                return Err(vec![problem(
+                    "land.row_span_mismatch",
+                    "land_row_span",
+                    format!(
+                        "Pad {} landed at row span {} mm, expected {} mm.",
+                        pad.key,
+                        mm(actual_span),
+                        mm(target_span)
+                    ),
+                )]);
+            }
+        }
+    }
     let body = d.body();
-    let courtyard = land::courtyard(&pads, Some(body)).unwrap_or_default();
+    let courtyard = land::courtyard(&pads, Some(d.courtyard_body())).unwrap_or_default();
     let top = courtyard.iter().map(|p| p[1]).max().unwrap_or(body.max[1]);
     let mut silk = land::silk_outline(&pads, body, d.mask_expansion);
     silk.push(land::silk_designator(body, top));
@@ -1241,7 +1554,11 @@ fn generate(request: &Request, estimate_lands: bool) -> Result<Generation, Vec<P
         ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
-            envelope_nm: d.body,
+            envelope_nm: [
+                d.body[0],
+                d.body[1],
+                d.body[2].max(d.body_height_max),
+            ],
             seating_nm: 0,
             // Each terminal's centre (its land's heel may be trimmed), and
             // the exposed pad's.
@@ -1316,17 +1633,55 @@ fn generate(request: &Request, estimate_lands: bool) -> Result<Generation, Vec<P
         },
         model: Some(model(&d)),
         fields: Vec::new(),
-        notes: vec![
-            if d.land_width > 0 || d.land_length > 0 || d.land_offset != 0 {
+        notes: {
+            let mut notes = vec![if d.land_inner_span > 0 && d.land_outer_span > 0 {
+                let span = d.explicit_row_span().unwrap_or(0);
+                format!(
+                    "Lands use the derived row span ({} + {}) / 2 = {} mm; confirm them, and the \
+                     exposed pad, against the device's recommended land pattern.",
+                    mm(d.land_outer_span),
+                    mm(d.land_inner_span),
+                    mm(span)
+                )
+            } else if d.land_width > 0
+                || d.land_length > 0
+                || d.land_offset != 0
+                || d.explicit_row_span().is_some()
+            {
                 "Lands are the given land size and offset; confirm them, and the exposed pad, \
              against the device's recommended land pattern."
                     .into()
             } else {
                 "Lands are estimated from the terminals; confirm them, and the exposed pad, against \
              the device's recommended land pattern."
-                .into()
-            },
-        ],
+                    .into()
+            }];
+            if d.thermal_via_count > 0 || d.thermal_via_drill > 0 || d.thermal_via_pitch > 0 {
+                let mut details = Vec::new();
+                if d.thermal_via_drill > 0 {
+                    details.push(format!("drill {} mm", mm(d.thermal_via_drill)));
+                }
+                if d.thermal_via_pitch > 0 {
+                    details.push(format!("pitch {} mm", mm(d.thermal_via_pitch)));
+                }
+                let detail_text = if details.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", details.join(", "))
+                };
+                let count_text = if d.thermal_via_count > 0 {
+                    format!("{} thermal via(s)", d.thermal_via_count)
+                } else {
+                    "thermal vias".into()
+                };
+                notes.push(format!(
+                    "Layout guidance (review required): datasheet specifies {count_text} in the \
+                     exposed pad{detail_text} not emitted directly in the footprint; place \
+                     thermal vias on the PCB per datasheet."
+                ));
+            }
+            notes
+        },
     })
 }
 

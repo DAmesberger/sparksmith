@@ -100,10 +100,10 @@ fn dip_8_runs_counter_clockwise_with_a_square_pin_one() -> Result<(), Vec<Proble
             offset: None,
         })));
     // Envelope: the body, the rows' outer faces (7.62 + 0.25) and the
-    // estimated 0.5 mm standoff under the 3.3 mm body.
+    // estimated 0.51 mm standoff under the 3.3 mm body.
     assert_eq!(
         g.package.geometry.envelope_nm,
-        [9_270_000, 7_870_000, 3_800_000]
+        [9_270_000, 7_870_000, 3_810_000]
     );
     // The box symbol: pins 1–4 down the left, 5–8 up the right.
     let pins: Vec<(String, Point2, i64)> = g
@@ -485,4 +485,90 @@ fn the_derived_pins_follow_the_construction() {
     let values = form(&preset("tht-dip-8-300-mil"));
     let suggested = sparksmith_generator_sdk::derive::<Tht>(&values);
     assert!(suggested.is_empty(), "{suggested:?}");
+}
+
+/// Regression fixture (PDIP-8 300 mil: body 9.02–10.16 × 6.10–6.60 mm,
+/// standoff >= 0.51 mm): courtyard strictly exceeds 10.16 mm max body,
+/// default standoff meets >= 0.51 mm minimum, and a 0.500 mm standoff is
+/// refused against `min_standoff = 0.51 mm`.
+#[test]
+fn dip_courtyard_encloses_max_body_and_enforces_min_standoff() -> Result<(), Vec<Problem>> {
+    // 1. Bare DIP-8 preset already encloses 10.16 mm max body and meets >= 0.51 mm standoff.
+    let g_preset = Tht::generate(&request(Scope::Component, &preset("tht-dip-8-300-mil")))?;
+    let span_x = |c: &[Point2]| {
+        c.iter().map(|p| p[0]).max().unwrap_or(0) - c.iter().map(|p| p[0]).min().unwrap_or(0)
+    };
+    let preset_courtyard_x = span_x(&g_preset.footprint.courtyard);
+    assert!(
+        preset_courtyard_x > 10_160_000,
+        "DIP-8 preset courtyard {preset_courtyard_x} nm must exceed 10.16 mm max body"
+    );
+    let Some(v1::Model::PartFile { values, .. }) = &g_preset.model else {
+        return Err(Vec::new());
+    };
+    assert_eq!(values.get("standoff"), Some(&ParamValue::Int(510_000)));
+
+    // 2. Explicit printed range (9.02–10.16 x 6.10–6.60 mm, standoff >= 0.51 mm).
+    let mut explicit = preset("tht-dip-8-300-mil");
+    explicit.push(kv("body_length", 9_590_000));
+    explicit.push(kv("body_length_max", 10_160_000));
+    explicit.push(kv("body_width", 6_350_000));
+    explicit.push(kv("body_width_max", 6_600_000));
+    explicit.push(kv("min_standoff", 510_000));
+    let g = Tht::generate(&request(Scope::Component, &explicit))?;
+    // 10.16 mm + 2 * 0.25 mm = 10.66 mm, rounded outward to 0.05 mm grid = 10.70 mm.
+    assert_eq!(span_x(&g.footprint.courtyard), 10_700_000);
+
+    // 3. A 0.500 mm standoff against a 0.51 mm minimum is refused.
+    let mut too_low = explicit;
+    too_low.push(text("standoff_basis", "given"));
+    too_low.push(kv("standoff", 500_000));
+    let err = Tht::generate(&request(Scope::Component, &too_low))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.iter()
+            .any(|p| p.field.as_deref() == Some("standoff") && p.message.contains("0.51")),
+        "expected standoff refusal, got {err:?}"
+    );
+    Ok(())
+}
+
+/// Overriding DIP body dimensions updates the effective component description
+/// rather than staying stuck on the preset's static dimensions.
+#[test]
+fn overridden_tht_body_updates_effective_component_name() -> Result<(), Vec<Problem>> {
+    let mut overridden = preset("tht-dip-18-300-mil");
+    overridden.push(kv("body_length", 23_240_000));
+    overridden.push(kv("body_width", 7_100_000));
+    let g = Tht::generate(&request(Scope::Component, &overridden))?;
+    let name = g
+        .component
+        .as_ref()
+        .map(|c| c.name.as_str())
+        .unwrap_or_default();
+    assert!(
+        name.contains("23.24") && name.contains("7.1"),
+        "expected overridden dimensions in component name, got {name}"
+    );
+    assert!(
+        !name.contains("22.86") && !name.contains("6.35"),
+        "stale preset dimensions leaked into component name: {name}"
+    );
+    Ok(())
+}
+
+#[test]
+fn tht_max_height_is_preserved_in_package_envelope() -> Result<(), Vec<Problem>> {
+    let mut params = preset("tht-dip-8-300-mil");
+    params.push(kv("body_height", 3_300_000));
+    params.push(kv("body_height_max", 4_570_000));
+    let g = Tht::generate(&request(Scope::Package, &params))?;
+    // Envelope Z preserves standoff (0.51 mm) + max height (4.57 mm) = 5.08 mm.
+    assert_eq!(g.package.geometry.envelope_nm[2], 5_080_000);
+    let Some(v1::Model::PartFile { values, .. }) = &g.model else {
+        return Err(Vec::new());
+    };
+    assert_eq!(values.get("body_height"), Some(&ParamValue::Int(3_300_000)));
+    Ok(())
 }

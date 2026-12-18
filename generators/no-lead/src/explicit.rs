@@ -59,6 +59,7 @@ struct GivenLand {
 /// An explicit package, checked.
 struct Explicit {
     body: [i64; 3],
+    body_max: [i64; 3],
     rects: Vec<Rect>,
     lands: Vec<GivenLand>,
     /// Terminal numbers in the order the rectangles first name them.
@@ -120,6 +121,11 @@ fn read(args: &Args<'_>) -> Result<Explicit, Vec<Problem>> {
         args.int("body_width").map_err(one)?,
         args.int("body_height").map_err(one)?,
     ];
+    let body_max = [
+        args.int("body_length_max").map_err(one)?,
+        args.int("body_width_max").map_err(one)?,
+        args.int("body_height_max").map_err(one)?,
+    ];
     let frame = super::frame_of(body[2], false);
     let mut problems = Vec::new();
     let mut rule = |ok: bool, field: &str, text: String| {
@@ -127,6 +133,33 @@ fn read(args: &Args<'_>) -> Result<Explicit, Vec<Problem>> {
             problems.push(problem("param.inconsistent", field, text));
         }
     };
+    rule(
+        body_max[0] == 0 || body_max[0] >= body[0],
+        "body_length_max",
+        format!(
+            "Maximum body length {} mm is shorter than body length {} mm.",
+            mm(body_max[0]),
+            mm(body[0])
+        ),
+    );
+    rule(
+        body_max[1] == 0 || body_max[1] >= body[1],
+        "body_width_max",
+        format!(
+            "Maximum body width {} mm is shorter than body width {} mm.",
+            mm(body_max[1]),
+            mm(body[1])
+        ),
+    );
+    rule(
+        body_max[2] == 0 || body_max[2] >= body[2],
+        "body_height_max",
+        format!(
+            "Maximum body height {} mm is shorter than body height {} mm.",
+            mm(body_max[2]),
+            mm(body[2])
+        ),
+    );
     rule(
         args.text("construction").map_err(one)? == "sawn"
             && !args.flag("wettable_flank").map_err(one)?,
@@ -285,6 +318,7 @@ fn read(args: &Args<'_>) -> Result<Explicit, Vec<Problem>> {
     );
     let e = Explicit {
         body,
+        body_max,
         rects,
         lands: given,
         terminals,
@@ -466,10 +500,17 @@ fn pin_one_dot(first: &Pad, body: [i64; 3], mask_expansion: i64) -> Graphic {
 
 pub fn generate(request: &Request, args: &Args<'_>) -> Result<Generation, Vec<Problem>> {
     let mask_expansion = args.int(v1::BOARD_MASK_EXPANSION).map_err(|p| vec![p])?;
+    let thermal_via_count = args.int("thermal_via_count").map_err(|p| vec![p])?;
+    let thermal_via_drill = args.int("thermal_via_drill").map_err(|p| vec![p])?;
+    let thermal_via_pitch = args.int("thermal_via_pitch").map_err(|p| vec![p])?;
     let e = read(args)?;
     let pads = e.pads();
     let body = Box2::centred([0, 0], [e.body[0], e.body[1]]);
-    let courtyard = lands::courtyard(&pads, Some(body)).unwrap_or_default();
+    let courtyard_body = Box2::centred(
+        [0, 0],
+        [e.body[0].max(e.body_max[0]), e.body[1].max(e.body_max[1])],
+    );
+    let courtyard = lands::courtyard(&pads, Some(courtyard_body)).unwrap_or_default();
     let top = courtyard.iter().map(|p| p[1]).max().unwrap_or(body.max[1]);
     let mut silk = lands::silk_outline(&pads, body, mask_expansion);
     silk.push(lands::silk_designator(body, top));
@@ -486,7 +527,7 @@ pub fn generate(request: &Request, args: &Args<'_>) -> Result<Generation, Vec<Pr
         ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
-            envelope_nm: e.body,
+            envelope_nm: [e.body[0], e.body[1], e.body[2].max(e.body_max[2])],
             seating_nm: 0,
             leads: keys
                 .iter()
@@ -552,14 +593,45 @@ pub fn generate(request: &Request, args: &Args<'_>) -> Result<Generation, Vec<Pr
         },
         model: Some(e.model()),
         fields: Vec::new(),
-        notes: vec![if e.lands.is_empty() {
-            "Lands are the terminals' bared leadframe grown 0.025 mm on every side; confirm them \
-             against the device's recommended land pattern."
-                .into()
-        } else {
-            "Lands are the given land pattern; confirm it against the device's recommended land \
-             pattern."
-                .into()
-        }],
+        notes: {
+            let mut notes = vec![if e.lands.is_empty() {
+                "Lands are the terminals' bared leadframe grown 0.025 mm on every side; confirm them \
+                 against the device's recommended land pattern."
+                    .into()
+            } else {
+                "Lands are the given land pattern; confirm it against the device's recommended land \
+                 pattern."
+                    .into()
+            }];
+            let emitted_vias = i64::try_from(e.lands.iter().filter(|l| l.drill > 0).count())
+                .unwrap_or(0);
+            let missing_vias = (thermal_via_count > 0 && emitted_vias < thermal_via_count)
+                || ((thermal_via_drill > 0 || thermal_via_pitch > 0) && emitted_vias == 0);
+            if missing_vias {
+                let mut details = Vec::new();
+                if thermal_via_drill > 0 {
+                    details.push(format!("drill {} mm", mm(thermal_via_drill)));
+                }
+                if thermal_via_pitch > 0 {
+                    details.push(format!("pitch {} mm", mm(thermal_via_pitch)));
+                }
+                let detail_text = if details.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", details.join(", "))
+                };
+                let count_text = if thermal_via_count > 0 {
+                    format!("{thermal_via_count} thermal via(s)")
+                } else {
+                    "thermal vias".into()
+                };
+                notes.push(format!(
+                    "Layout guidance (review required): datasheet specifies {count_text} in the \
+                     exposed pad{detail_text} ({emitted_vias} emitted in footprint); place \
+                     remaining thermal vias on the PCB per datasheet."
+                ));
+            }
+            notes
+        },
     })
 }

@@ -901,3 +901,155 @@ fn a_package_given_terminal_by_terminal_derives_nothing() {
     values.insert("pitch".into(), ParamValue::Int(400_000));
     assert!(sdk::derive::<NoLead>(&values).is_empty());
 }
+
+/// Regression fixture (QFN-56 7x7 0.4 mm pitch, inner 6.00 mm / outer 7.75 mm):
+/// explicit inner and outer land extents derive exact 6.875 mm centre row span
+/// (±3.4375 mm per pad, 0 drift) and 0.875 mm land length automatically.
+#[test]
+fn explicit_inner_outer_extents_derive_exact_pad_row_centers() -> Result<(), Vec<Problem>> {
+    let base = vec![
+        text("sides", "four"),
+        kv("terminals", 14),
+        kv("terminals_short", 14),
+        kv("pitch", 400_000),
+        kv("body_length", 7_000_000),
+        kv("body_width", 7_000_000),
+        kv("body_height", 900_000),
+        kv("terminal_length", 400_000),
+        kv("terminal_width", 180_000),
+        flag("exposed_pad", true),
+        kv("pad_length", 3_200_000),
+        kv("pad_width", 3_200_000),
+        kv("land_width", 200_000),
+    ];
+
+    let mut from_extents = base.clone();
+    from_extents.push(kv("land_inner_span", 6_000_000));
+    from_extents.push(kv("land_outer_span", 7_750_000));
+    let g = sdk::generate::<NoLead>(&request(Scope::Package, &from_extents))?;
+    assert_eq!(g.footprint.pads.len(), 57);
+    for pad in g.footprint.pads.iter().take(56) {
+        let half = pad.at[0].abs().max(pad.at[1].abs());
+        assert_eq!(
+            half, 3_437_500,
+            "pad {} centre {:?} drifted from ±3.4375 mm",
+            pad.key, pad.at
+        );
+        let PadShape::Rect { size } = pad.shape else {
+            return Err(Vec::new());
+        };
+        let (short, long) = (size[0].min(size[1]), size[0].max(size[1]));
+        assert_eq!(short, 200_000);
+        assert_eq!(long, 875_000);
+    }
+    assert_eq!(g.footprint.pads[56].key, "EP");
+    assert_eq!(g.footprint.pads[56].at, [0, 0]);
+    assert!(
+        g.notes
+            .iter()
+            .any(|n| n.contains("(7.75 + 6.0) / 2 = 6.875 mm")),
+        "notes should record traceable derivation: {:?}",
+        g.notes
+    );
+
+    // Passing land_row_span + land_length directly produces identical pad centres.
+    let mut from_center = base;
+    from_center.push(kv("land_row_span", 6_875_000));
+    from_center.push(kv("land_length", 875_000));
+    let g_center = sdk::generate::<NoLead>(&request(Scope::Package, &from_center))?;
+    assert_eq!(g_center.footprint.pads, g.footprint.pads);
+    Ok(())
+}
+
+#[test]
+fn inconsistent_explicit_land_spans_are_refused() {
+    let err_fields = |overrides: &[(String, ParamValue)]| -> Vec<Option<String>> {
+        sdk::generate::<NoLead>(&request(Scope::Package, overrides))
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.field)
+            .collect()
+    };
+    // Outer <= inner is refused.
+    assert!(
+        err_fields(&[
+            kv("land_inner_span", 3_000_000),
+            kv("land_outer_span", 2_800_000),
+        ])
+        .contains(&Some("land_outer_span".into()))
+    );
+    // Combining land_offset with explicit row span is refused.
+    assert!(
+        err_fields(&[kv("land_offset", 100_000), kv("land_row_span", 3_000_000)])
+            .contains(&Some("land_offset".into()))
+    );
+    // Disagreeing row span and inner/outer extents is refused.
+    assert!(
+        err_fields(&[
+            kv("land_inner_span", 2_000_000),
+            kv("land_outer_span", 3_600_000),
+            kv("land_row_span", 3_100_000),
+        ])
+        .contains(&Some("land_row_span".into()))
+    );
+}
+
+#[test]
+fn max_body_and_height_envelopes_size_courtyard_and_clearance() -> Result<(), Vec<Problem>> {
+    let g = sdk::generate::<NoLead>(&request(
+        Scope::Package,
+        &[
+            kv("body_length", 3_000_000),
+            kv("body_width", 3_000_000),
+            kv("body_height", 1_170_000),
+            kv("body_length_max", 3_600_000),
+            kv("body_width_max", 3_600_000),
+            kv("body_height_max", 1_450_000),
+        ],
+    ))?;
+    let min_x = g.footprint.courtyard.iter().map(|p| p[0]).min().unwrap_or(0);
+    let max_x = g.footprint.courtyard.iter().map(|p| p[0]).max().unwrap_or(0);
+    let min_y = g.footprint.courtyard.iter().map(|p| p[1]).min().unwrap_or(0);
+    let max_y = g.footprint.courtyard.iter().map(|p| p[1]).max().unwrap_or(0);
+    // Courtyard strictly exceeds max body 3.60 mm + 2 * 0.25 mm clearance = 4.10 mm.
+    assert!(max_x - min_x >= 4_100_000, "courtyard x {}", max_x - min_x);
+    assert!(max_y - min_y >= 4_100_000, "courtyard y {}", max_y - min_y);
+    // Package envelope preserves max height while 3D model keeps nominal.
+    assert_eq!(g.package.geometry.envelope_nm[2], 1_450_000);
+    let Some(v1::Model::PartFile { values, .. }) = &g.model else {
+        return Err(Vec::new());
+    };
+    assert_eq!(values.get("body_height"), Some(&ParamValue::Int(1_170_000)));
+    Ok(())
+}
+
+#[test]
+fn thermal_via_guidance_is_retained_in_notes_and_validated() -> Result<(), Vec<Problem>> {
+    let g = sdk::generate::<NoLead>(&request(
+        Scope::Package,
+        &[
+            flag("exposed_pad", true),
+            kv("thermal_via_count", 12),
+            kv("thermal_via_drill", 300_000),
+            kv("thermal_via_pitch", 1_200_000),
+        ],
+    ))?;
+    assert!(
+        g.notes.iter().any(|n| {
+            n.contains("Layout guidance (review required)")
+                && n.contains("12 thermal via(s)")
+                && n.contains("drill 0.3 mm")
+                && n.contains("pitch 1.2 mm")
+        }),
+        "thermal via guidance missing from notes: {:?}",
+        g.notes
+    );
+    // Refused when there is no exposed pad.
+    let no_ep = sdk::generate::<NoLead>(&request(
+        Scope::Package,
+        &[flag("exposed_pad", false), kv("thermal_via_count", 9)],
+    ));
+    assert!(no_ep.is_err());
+    Ok(())
+}
