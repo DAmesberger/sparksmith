@@ -991,18 +991,17 @@ impl MarkingProps {
             return;
         }
         self.artwork_error = None;
-        let future = rfd::AsyncFileDialog::new()
+        let dialog = crate::file_picker::dialog(ctx)
             .set_title("Add SVG artwork to the marking")
-            .add_filter("SVG drawing", &["svg", "SVG"])
-            .pick_file();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
-            let picked = pollster::block_on(future).map(|h| h.path().to_path_buf());
-            let _ = sender.send(picked);
-            ctx.request_repaint();
-        }));
-        self.pick = ArtworkPick::Picking(self.scope, receiver);
+            .add_filter("SVG drawing", &["svg", "SVG"]);
+        match crate::file_picker::pick_file(ctx, dialog, "sparksmith-marking-svg") {
+            Ok(receiver) => {
+                self.pick = ArtworkPick::Picking(self.scope, receiver);
+            }
+            Err(e) => {
+                self.artwork_error = Some(format!("Could not start file picker: {e}"));
+            }
+        }
     }
 
     /// Advance the pick; a read SVG and the marking it is for.

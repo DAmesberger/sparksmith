@@ -418,26 +418,25 @@ impl RulesPanel {
         if self.job.is_some() {
             return;
         }
-        let future = rfd::AsyncFileDialog::new()
+        let dialog = crate::file_picker::dialog(ctx)
             .set_title("Import a fab profile")
-            .add_filter("Fab profile", &[rule_profiles::EXTENSION])
-            .pick_file();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
-            let job = match pollster::block_on(future) {
+            .add_filter("Fab profile", &[rule_profiles::EXTENSION]);
+        if let Ok(receiver) = crate::file_picker::pick_file_then(
+            ctx,
+            dialog,
+            "sparksmith-profile-import",
+            move |picked| match picked {
                 None => Job::Cancelled,
-                Some(file) => Job::Imported(
+                Some(path) => Job::Imported(
                     library
-                        .import(file.path())
+                        .import(&path)
                         .map(|p| p.name)
                         .map_err(|e| format!("Import failed: {e}")),
                 ),
-            };
-            let _ = sender.send(job);
-            ctx.request_repaint();
-        }));
-        self.job = Some(receiver);
+            },
+        ) {
+            self.job = Some(receiver);
+        }
     }
 
     /// Pick a file name and write `profile` to it, off the UI thread. The
@@ -446,29 +445,28 @@ impl RulesPanel {
         if self.job.is_some() {
             return;
         }
-        let future = rfd::AsyncFileDialog::new()
+        let dialog = crate::file_picker::dialog(ctx)
             .set_title("Export a fab profile")
             .add_filter("Fab profile", &[rule_profiles::EXTENSION])
-            .set_file_name(format!("{}.{}", profile.id, rule_profiles::EXTENSION))
-            .save_file();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
-            let job = match pollster::block_on(future) {
+            .set_file_name(format!("{}.{}", profile.id, rule_profiles::EXTENSION));
+        if let Ok(receiver) = crate::file_picker::save_file_then(
+            ctx,
+            dialog,
+            "sparksmith-profile-export",
+            move |picked| match picked {
                 None => Job::Cancelled,
-                Some(file) => {
-                    let path = crate::file_ui::chosen(file.path().to_path_buf());
+                Some(path) => {
+                    let path = crate::file_ui::chosen(path);
                     Job::Exported(
                         rule_profiles::export_replacing(&profile, &path)
                             .map(|()| path)
                             .map_err(|e| format!("Export failed: {e}")),
                     )
                 }
-            };
-            let _ = sender.send(job);
-            ctx.request_repaint();
-        }));
-        self.job = Some(receiver);
+            },
+        ) {
+            self.job = Some(receiver);
+        }
     }
 }
 

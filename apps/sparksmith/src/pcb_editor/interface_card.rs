@@ -1362,43 +1362,41 @@ impl PcbEditor {
             return;
         }
         let mut dialog =
-            rfd::AsyncFileDialog::new().add_filter("SolidCraft design", &["sc", "solidcraft"]);
+            crate::file_picker::dialog(ctx).add_filter("SolidCraft design", &["sc", "solidcraft"]);
         if let Some(folder) = proposed.and_then(Path::parent) {
             dialog = dialog.set_directory(folder);
         }
-        let future: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>,
-        > = match pick {
+        let (dialog, kind) = match pick {
             Pick::Design => {
                 let name = proposed
                     .and_then(Path::file_name)
                     .map_or_else(|| "board.sc".into(), |n| n.to_string_lossy().into_owned());
-                Box::pin(
+                (
                     dialog
                         .set_title("Publish the board interface as")
-                        .set_file_name(name)
-                        .save_file(),
+                        .set_file_name(name),
+                    crate::file_picker::DialogKind::SaveFile,
                 )
             }
-            Pick::LinkedDesign => {
-                Box::pin(dialog.set_title("Choose the linked design").pick_file())
-            }
+            Pick::LinkedDesign => (
+                dialog.set_title("Choose the linked design"),
+                crate::file_picker::DialogKind::PickFile,
+            ),
         };
         let saves = matches!(pick, Pick::Design);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let repaint = ctx.clone();
-        if std::thread::Builder::new()
-            .name("sparksmith-interface-picker".into())
-            .spawn(sparksmith_core::library::standards::carried(move || {
-                let mut picked = pollster::block_on(future).map(|f| f.path().to_path_buf());
+        if let Ok(receiver) = crate::file_picker::spawn_pick_then(
+            ctx,
+            dialog,
+            kind,
+            "sparksmith-interface-picker",
+            move |picked| {
                 if saves {
-                    picked = picked.map(crate::file_ui::chosen);
+                    picked.map(crate::file_ui::chosen)
+                } else {
+                    picked
                 }
-                let _ = sender.send(picked);
-                repaint.request_repaint();
-            }))
-            .is_ok()
-        {
+            },
+        ) {
             self.interface.picking = Some((pick, receiver));
         }
     }

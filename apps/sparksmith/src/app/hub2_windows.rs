@@ -11,7 +11,6 @@ use sparksmith_assist::hub_review::AiPrivacyMode;
 use sparksmith_assist::project_sync::{ProjectSyncClient, SyncBoardSlug, SyncHash, SyncProjectRef};
 use sparksmith_assist::reproducer::{HubReproducerClient, build_anonymized_reproducer};
 use sparksmith_core::model::Project;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
 /// Result of asynchronously loading a baseline `.sparksmith` snapshot (from
@@ -95,7 +94,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         self.hardware_diff.load_rx = Some(rx);
-        std::thread::spawn(move || {
+        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
             let outcome = match ProjectSyncClient::from_keychain(&registry_url) {
                 Ok(client) => match client.download_board_revision_decrypted(
                     &project,
@@ -132,20 +131,20 @@ impl App {
             };
             let _ = tx.send(outcome);
             wake.request_repaint();
-        });
+        }));
     }
 
     fn pick_diff_baseline_file(&mut self, ctx: &egui::Context) {
         self.hardware_diff.state.error = None;
         self.hardware_diff.state.loading_note = Some("Choosing baseline .sparksmith file…".into());
-        let (tx, rx) = mpsc::channel();
-        let wake = ctx.clone();
-        self.hardware_diff.load_rx = Some(rx);
-        std::thread::spawn(move || {
-            let picked: Option<PathBuf> = rfd::FileDialog::new()
-                .add_filter("Sparksmith project", &["sparksmith"])
-                .pick_file();
-            let outcome = match picked {
+        let dialog = crate::file_picker::dialog(ctx)
+            .set_title("Choose baseline .sparksmith project")
+            .add_filter("Sparksmith project", &["sparksmith", "SPARKSMITH"]);
+        match crate::file_picker::pick_file_then(
+            ctx,
+            dialog,
+            "sparksmith-diff-baseline",
+            |picked| match picked {
                 Some(path) => match sparksmith_io::read_project(&path) {
                     Ok(ef) => {
                         let label = path
@@ -162,10 +161,17 @@ impl App {
                     }
                 },
                 None => DiffBaselineDone::Failed(String::new()),
-            };
-            let _ = tx.send(outcome);
-            wake.request_repaint();
-        });
+            },
+        ) {
+            Ok(rx) => {
+                self.hardware_diff.load_rx = Some(rx);
+            }
+            Err(e) => {
+                self.hardware_diff.state.loading_note = None;
+                self.hardware_diff.state.error =
+                    Some(format!("Could not start file picker: {e}"));
+            }
+        }
     }
 
     /// Poll and draw the 4-Way Hardware Diff window.

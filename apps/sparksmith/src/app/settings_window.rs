@@ -3003,22 +3003,21 @@ fn routing_prior_rows(ui: &mut egui::Ui, page: &mut RoutingPriorPage) {
         page.changed = true;
     }
     if browse {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let wake = ui.ctx().clone();
         let start = if page.folder.trim().is_empty() {
             std::path::PathBuf::from(&page.default_folder)
         } else {
             std::path::PathBuf::from(page.folder.trim())
         };
-        page.pending_pick = Some(rx);
-        std::thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new();
-            if start.is_dir() {
-                dialog = dialog.set_directory(&start);
-            }
-            let _ = tx.send(dialog.pick_folder());
-            wake.request_repaint();
-        });
+        let mut dialog =
+            crate::file_picker::dialog(ui.ctx()).set_title("Choose routing prior folder");
+        if start.is_dir() {
+            dialog = dialog.set_directory(&start);
+        }
+        if let Ok(rx) =
+            crate::file_picker::pick_folder(ui.ctx(), dialog, "sparksmith-routing-prior-dir")
+        {
+            page.pending_pick = Some(rx);
+        }
     }
     if page.enabled {
         let (text, tone) = if page.installed {

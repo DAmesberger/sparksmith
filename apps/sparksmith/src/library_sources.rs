@@ -1869,32 +1869,37 @@ impl LibrarySources {
         if self.picking {
             return;
         }
-        self.picking = true;
-        let dialog = rfd::AsyncFileDialog::new().set_title(if create {
+        let dialog = crate::file_picker::dialog_opt(self.repaint.as_ref()).set_title(if create {
             "Choose an empty folder for the new library"
         } else {
             "Add a library folder"
         });
-        let future = dialog.pick_folder();
         let sender = self.sender.clone();
-        let repaint = self.repaint.clone();
-        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
-            let picked = match pollster::block_on(future).map(|h| h.path().to_path_buf()) {
-                None => Picked::Cancelled,
-                Some(path) if create => match folder::create_folder(&path, &folder_name(&path)) {
-                    Ok(_) => Picked::Add(path),
-                    Err(error) => Picked::Failed(format!(
-                        "Creating a library in {} failed: {error}",
-                        path.display()
-                    )),
-                },
-                Some(path) => Picked::Add(path),
-            };
-            let _ = sender.send(Event::Picked(picked));
-            if let Some(ctx) = repaint {
-                ctx.request_repaint();
-            }
-        }));
+        if crate::file_picker::spawn_dialog_callback(
+            self.repaint.clone(),
+            dialog,
+            crate::file_picker::DialogKind::PickFolder,
+            "sparksmith-library-folder",
+            move |picked| {
+                let picked = match picked {
+                    None => Picked::Cancelled,
+                    Some(path) if create => match folder::create_folder(&path, &folder_name(&path))
+                    {
+                        Ok(_) => Picked::Add(path),
+                        Err(error) => Picked::Failed(format!(
+                            "Creating a library in {} failed: {error}",
+                            path.display()
+                        )),
+                    },
+                    Some(path) => Picked::Add(path),
+                };
+                let _ = sender.send(Event::Picked(picked));
+            },
+        )
+        .is_ok()
+        {
+            self.picking = true;
+        }
     }
 
     /// Per frame: take background results, keep the promote preview current
