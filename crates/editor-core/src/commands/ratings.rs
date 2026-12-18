@@ -705,6 +705,8 @@ mod tests {
                     class: PinoutClass::Electrical,
                     gpio: None,
                     options: Default::default(),
+                    polarity: None,
+                    clock_edge: None,
                     functions: vec![PinoutFunction {
                         label: "OUT".into(),
                         direction: Direction::Output,
@@ -750,6 +752,8 @@ mod tests {
                     class: PinoutClass::Electrical,
                     gpio: None,
                     options: Default::default(),
+                    polarity: None,
+                    clock_edge: None,
                     functions: vec![PinoutFunction {
                         label: "VCC".into(),
                         direction: Direction::PowerInput,
@@ -969,6 +973,8 @@ mod tests {
                     class: PinoutClass::Electrical,
                     gpio: None,
                     options: Default::default(),
+                    polarity: None,
+                    clock_edge: None,
                     functions: vec![PinoutFunction {
                         label: "CLK".into(),
                         direction: Direction::Input,
@@ -1029,6 +1035,8 @@ mod tests {
                     class: PinoutClass::Electrical,
                     gpio: None,
                     options: Default::default(),
+                    polarity: None,
+                    clock_edge: None,
                     functions: vec![PinoutFunction {
                         label: "QA".into(),
                         direction: Direction::Output,
@@ -1074,6 +1082,8 @@ mod tests {
                     class: PinoutClass::Electrical,
                     gpio: None,
                     options: Default::default(),
+                    polarity: None,
+                    clock_edge: None,
                     functions: vec![PinoutFunction {
                         label: "3V3".into(),
                         direction: Direction::PowerInput,
