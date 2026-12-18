@@ -339,6 +339,7 @@ pub struct Window<'a> {
     escape_closes: bool,
     closeable: bool,
     width: f32,
+    width_range: Option<(f32, f32)>,
     body_padding: bool,
     page_rows: f32,
     page_padding: egui::Margin,
@@ -364,6 +365,7 @@ impl<'a> Window<'a> {
             escape_closes: true,
             closeable: true,
             width: Tokens::get().form_card_width * 1.5,
+            width_range: None,
             body_padding: true,
             page_rows: 16.0,
             page_padding: egui::Margin::same(Tokens::get().space_16 as i8),
@@ -418,6 +420,16 @@ impl<'a> Window<'a> {
     pub fn cards(mut self, cards: f32) -> Self {
         if cards.is_finite() && cards > 0.0 {
             self.width = Tokens::get().form_card_width * cards.min(16.0);
+        }
+        self
+    }
+
+    /// Make the window horizontally resizable between `min` and `max` points (bounded by the
+    /// viewport), opening at `default_width`.
+    pub fn resizable_width(mut self, default_width: f32, min: f32, max: f32) -> Self {
+        if default_width.is_finite() && min.is_finite() && max.is_finite() && min > 0.0 && max >= min {
+            self.width = default_width.clamp(min, max);
+            self.width_range = Some((min, max));
         }
         self
     }
@@ -617,15 +629,25 @@ impl<'a> Window<'a> {
             solidcraft_ui_registry::publish_rect("dialog:window", shown.response.rect);
             return shown.inner;
         }
+        let viewport_inner = (dimension(ctx.content_rect().width()) - frame.total_margin().sum().x).max(0.0);
+        let (resizable, min_inner, max_inner, default_inner) = match self.width_range {
+            Some((min_w, max_w)) => {
+                let max_i = (max_w - frame.total_margin().sum().x).max(0.0).min(viewport_inner);
+                let min_i = (min_w - frame.total_margin().sum().x).max(0.0).min(max_i);
+                let def_i = inner_width.clamp(min_i, max_i);
+                (true, min_i, max_i, def_i)
+            }
+            None => (false, inner_width, inner_width, inner_width),
+        };
         let window = super::Container::new(ctx, super::Surface::Window)
             .window(self.title)
             .id(self.id)
             .title_bar(false)
             .collapsible(false)
-            .resizable(false)
-            .min_width(inner_width)
-            .max_width(inner_width)
-            .default_width(inner_width)
+            .resizable(resizable)
+            .min_width(min_inner)
+            .max_width(max_inner)
+            .default_width(default_inner)
             .scroll(false)
             .frame(frame)
             .fade_in(false)

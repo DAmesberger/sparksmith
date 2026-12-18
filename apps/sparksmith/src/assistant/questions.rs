@@ -8,7 +8,9 @@
 //! in their own words in the composer instead. Once answered the card is a
 //! one-line summary.
 use serde_json::{Map, Number, Value};
-use sparksmith_automation::workflow::ask::{AskParams, Kind, MAX_ANSWER, Question};
+use sparksmith_automation::workflow::ask::{
+    AskParams, Kind, MAX_ANSWER, PartSourceBadge, Question,
+};
 use sparksmith_ui::chat_cards as cards;
 
 /// The card's heading when the model gives none.
@@ -174,6 +176,76 @@ impl QuestionCard {
             .collect::<Vec<_>>()
             .join(" · ")
     }
+
+    /// Whether any question on this card carries rich part-comparison metadata.
+    pub fn has_rich_options(&self) -> bool {
+        self.questions.iter().any(|asked| {
+            options(&asked.question)
+                .is_some_and(|opts| opts.iter().any(|o| o.is_rich()))
+        })
+    }
+
+    /// Whether every question has a recommended default (or is optional) and at
+    /// least one choice question carries a `recommended` option, enabling a
+    /// 1-click "Accept recommended" action.
+    pub fn can_accept_recommended(&self) -> bool {
+        let mut any_choice_rec = false;
+        for asked in &self.questions {
+            match &asked.question.kind {
+                Kind::Single {
+                    recommended: Some(_),
+                    ..
+                } => any_choice_rec = true,
+                Kind::Multiple { recommended, .. } if !recommended.is_empty() => {
+                    any_choice_rec = true;
+                }
+                Kind::Multiple { .. } => {}
+                Kind::Number {
+                    recommended: Some(_),
+                    ..
+                } => {}
+                Kind::Text {
+                    recommended: Some(r),
+                } if !r.trim().is_empty() => {}
+                Kind::Text { .. } if is_optional_text(&asked.question) => {}
+                _ => return false,
+            }
+        }
+        any_choice_rec
+    }
+
+    /// Reset every question on this card to its recommended default.
+    pub fn select_recommended(&mut self) {
+        for asked in &mut self.questions {
+            asked.error = None;
+            match &asked.question.kind {
+                Kind::Single { recommended, .. } => {
+                    asked.chosen = recommended.iter().cloned().collect();
+                }
+                Kind::Multiple { recommended, .. } => {
+                    asked.chosen = recommended.clone();
+                }
+                Kind::Number { recommended, .. } => {
+                    asked.text = recommended
+                        .as_ref()
+                        .map(Number::to_string)
+                        .unwrap_or_default();
+                }
+                Kind::Text { recommended } => {
+                    asked.text = recommended.clone().unwrap_or_default();
+                }
+            }
+        }
+    }
+}
+
+fn source_badge(badge: PartSourceBadge) -> cards::OptionSourceBadge {
+    match badge {
+        PartSourceBadge::LocalLibrary => cards::OptionSourceBadge::LocalLibrary,
+        PartSourceBadge::SparksmithHub => cards::OptionSourceBadge::SparksmithHub,
+        PartSourceBadge::ShippedLibrary => cards::OptionSourceBadge::ShippedLibrary,
+        PartSourceBadge::NewPart => cards::OptionSourceBadge::NewPart,
+    }
 }
 
 /// A choice question's options.
@@ -294,9 +366,9 @@ fn field_id(card: &str, index: usize) -> egui::Id {
     egui::Id::unique(("assistant-question", card, index))
 }
 
-/// Draw `card`; answers what the person chose. `active`: the card the turn
-/// waits on.
-pub fn show(ui: &mut egui::Ui, card: &mut QuestionCard, active: bool) -> Option<Choice> {
+/// Draw `card` inline in the chat sidebar; returns `(choice, expand_clicked)`.
+/// `active`: the card the turn waits on.
+pub fn show_inline(ui: &mut egui::Ui, card: &mut QuestionCard, active: bool) -> (Option<Choice>, bool) {
     if let Some(answer) = &card.answer {
         let (how, line) = match answer {
             Answered::Card(line) => ("Answered", line.clone()),
@@ -309,8 +381,39 @@ pub fn show(ui: &mut egui::Ui, card: &mut QuestionCard, active: bool) -> Option<
                 cards::note(ui, &line);
             }
         });
+        return (None, false);
+    }
+    let title = card.title.clone();
+    let variant = if card.has_rich_options() {
+        cards::CardVariant::Decision
+    } else {
+        cards::CardVariant::Plain
+    };
+    cards::card_with_expand(ui, variant, &title, "", true, |ui| {
+        show_body(ui, card, active, false)
+    })
+}
+
+/// Draw `card` inside a spacious expanded [`sparksmith_ui::ui_kit::Window`]:
+/// uses wide side-by-side comparison cards for rich part options and leaves
+/// `Esc` to the enclosing window so pressing `Esc` returns cleanly to chat.
+pub fn show_expanded_body(
+    ui: &mut egui::Ui,
+    card: &mut QuestionCard,
+    active: bool,
+) -> Option<Choice> {
+    if card.answer.is_some() {
         return None;
     }
+    show_body(ui, card, active, true)
+}
+
+fn show_body(
+    ui: &mut egui::Ui,
+    card: &mut QuestionCard,
+    active: bool,
+    wide: bool,
+) -> Option<Choice> {
     let ctx = ui.ctx().clone();
     let fields: Vec<egui::Id> = (0..card.questions.len())
         .map(|i| field_id(&card.card, i))
@@ -324,7 +427,7 @@ pub fn show(ui: &mut egui::Ui, card: &mut QuestionCard, active: bool) -> Option<
     let focused = ctx.memory(|m| m.focused());
     let mut choice = None;
     let mut advance = false;
-    if active {
+    if active && !wide {
         match focused {
             None => {
                 let nav = cards::QuestionNav::take(ui);
@@ -363,85 +466,107 @@ pub fn show(ui: &mut egui::Ui, card: &mut QuestionCard, active: bool) -> Option<
         }
     }
     let mut send = false;
-    let title = card.title.clone();
-    cards::card(ui, &title, "", |ui| {
-        if !card.why.is_empty() {
-            let formatted = format_why_bullets(&card.why);
-            crate::assistant::markdown(ui, &formatted);
-        }
-        let current = card.current;
-        let lit = card.lit;
-        let mut clicked = None;
-        for (index, asked) in card.questions.iter_mut().enumerate() {
-            let id = fields[index];
-            let error = asked.error.clone();
-            let invalid = error.is_some();
-            let Asked {
-                question,
-                chosen,
-                text,
-                error: own_error,
-            } = asked;
-            cards::question_row(ui, &question.title, error.as_deref(), |ui| {
-                ui.vertical(|ui| {
-                    if let Some(words) = question.text.as_deref().filter(|w| !w.is_empty()) {
-                        cards::note(ui, words);
-                    }
-                    let response = match &question.kind {
-                        Kind::Single { options, .. } | Kind::Multiple { options, .. } => {
-                            let multiple = matches!(question.kind, Kind::Multiple { .. });
-                            let recommended_many: Vec<String> = match &question.kind {
-                                Kind::Multiple { recommended, .. } => recommended.clone(),
-                                Kind::Single { recommended, .. } => {
-                                    recommended.iter().cloned().collect()
-                                }
-                                _ => Vec::new(),
-                            };
-                            let rows: Vec<cards::QuestionOption<'_>> = options
-                                .iter()
-                                .map(|o| cards::QuestionOption {
-                                    value: &o.value,
-                                    title: &o.title,
-                                    about: &o.about,
-                                    recommended: recommended_many.contains(&o.value),
-                                })
-                                .collect();
-                            let lit = (active && index == current).then_some(lit);
-                            if let Some(row) =
-                                cards::question_options(ui, &rows, chosen, multiple, lit)
-                            {
-                                clicked = Some((index, row));
+    let mut accept_recommended = false;
+    if !card.why.is_empty() {
+        let formatted = format_why_bullets(&card.why);
+        crate::assistant::markdown(ui, &formatted);
+    }
+    let current = card.current;
+    let lit = card.lit;
+    let mut clicked = None;
+    for (index, asked) in card.questions.iter_mut().enumerate() {
+        let id = fields[index];
+        let error = asked.error.clone();
+        let invalid = error.is_some();
+        let Asked {
+            question,
+            chosen,
+            text,
+            error: own_error,
+        } = asked;
+        cards::question_row(ui, &question.title, error.as_deref(), |ui| {
+            ui.vertical(|ui| {
+                if let Some(words) = question.text.as_deref().filter(|w| !w.is_empty()) {
+                    cards::note(ui, words);
+                }
+                let response = match &question.kind {
+                    Kind::Single { options, .. } | Kind::Multiple { options, .. } => {
+                        let multiple = matches!(question.kind, Kind::Multiple { .. });
+                        let recommended_many: Vec<String> = match &question.kind {
+                            Kind::Multiple { recommended, .. } => recommended.clone(),
+                            Kind::Single { recommended, .. } => {
+                                recommended.iter().cloned().collect()
                             }
-                            None
+                            _ => Vec::new(),
+                        };
+                        let rows: Vec<cards::QuestionOption<'_>> = options
+                            .iter()
+                            .map(|o| cards::QuestionOption {
+                                value: &o.value,
+                                title: &o.title,
+                                about: &o.about,
+                                specs: o.specs.as_deref(),
+                                pros: &o.pros,
+                                cons: &o.cons,
+                                source: o.source.map(source_badge),
+                                recommended: recommended_many.contains(&o.value),
+                            })
+                            .collect();
+                        let lit = (active && !wide && index == current).then_some(lit);
+                        let row = if wide {
+                            cards::question_options_wide(ui, &rows, chosen, multiple, lit)
+                        } else {
+                            cards::question_options(ui, &rows, chosen, multiple, lit)
+                        };
+                        if let Some(row) = row {
+                            clicked = Some((index, row));
                         }
-                        Kind::Number { unit, .. } => {
-                            Some(cards::number_input(ui, id, text, unit, invalid))
-                        }
-                        Kind::Text { .. } => {
-                            Some(cards::text_input(ui, id, text, false, MAX_ANSWER, invalid))
-                        }
-                    };
-                    if let Some(response) = response {
-                        if response.changed() {
-                            *own_error = None;
-                        }
-                        if response.gained_focus() {
-                            clicked = Some((index, usize::MAX));
-                        }
-                        if active && cards::entered(ui, &response) {
-                            advance = true;
-                        }
+                        None
                     }
-                });
+                    Kind::Number { unit, .. } => {
+                        Some(cards::number_input(ui, id, text, unit, invalid))
+                    }
+                    Kind::Text { .. } => {
+                        Some(cards::text_input(ui, id, text, false, MAX_ANSWER, invalid))
+                    }
+                };
+                if let Some(response) = response {
+                    if response.changed() {
+                        *own_error = None;
+                    }
+                    if response.gained_focus() {
+                        clicked = Some((index, usize::MAX));
+                    }
+                    if active && !wide && cards::entered(ui, &response) {
+                        advance = true;
+                    }
+                }
             });
+        });
+    }
+    if let Some((index, row)) = clicked {
+        card.current = index;
+        if row != usize::MAX {
+            card.lit = row;
+            card.choose(index, row);
         }
-        if let Some((index, row)) = clicked {
-            card.current = index;
-            if row != usize::MAX {
-                card.lit = row;
-                card.choose(index, row);
-            }
+    }
+    let show_accept_rec = card.has_rich_options() && card.can_accept_recommended();
+    if show_accept_rec {
+        match cards::footer(
+            ui,
+            &[
+                cards::FooterButton::new("Skip"),
+                cards::FooterButton::new("Accept recommended"),
+                cards::FooterButton::primary("Answer"),
+            ],
+        ) {
+            Some(0) => choice = Some(Choice::Skip),
+            Some(1) => accept_recommended = true,
+            Some(2) => send = true,
+            _ => {}
         }
+    } else {
         match cards::footer(
             ui,
             &[
@@ -453,7 +578,11 @@ pub fn show(ui: &mut egui::Ui, card: &mut QuestionCard, active: bool) -> Option<
             Some(1) => send = true,
             _ => {}
         }
-    });
+    }
+    if accept_recommended && choice.is_none() {
+        card.select_recommended();
+        send = true;
+    }
     if advance && choice.is_none() {
         if card.current + 1 < card.questions.len() {
             card.current += 1;

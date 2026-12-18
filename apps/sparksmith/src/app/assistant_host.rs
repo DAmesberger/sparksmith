@@ -715,6 +715,10 @@ impl App {
         for action in actions {
             self.assistant_action(&ctx, action);
         }
+        let expanded_actions = self.assistant.show_expanded_card_window(&ctx);
+        for action in expanded_actions {
+            self.assistant_action(&ctx, action);
+        }
         self.pcb
             .set_preview_proposal(self.assistant.proposal_hovered);
     }

@@ -322,75 +322,98 @@ pub enum AnchorLockAction {
 /// **"Lock selected & continue"** action (emitting `layout.lock_objects` +
 /// `plan.edge_lock` intents).
 pub fn anchor_lock_card(ui: &mut Ui, id: egui::Id, view: &AnchorLockView<'_>, selected: &mut Vec<String>, active: bool) -> Option<AnchorLockAction> {
-    let t = Tokens::get();
+    anchor_lock_card_expandable(ui, id, view, selected, active, false).0
+}
+
+/// Expandable variant of [`anchor_lock_card`] with a top-right Expand (`⤢`) button while active.
+pub fn anchor_lock_card_expandable(
+    ui: &mut Ui,
+    id: egui::Id,
+    view: &AnchorLockView<'_>,
+    selected: &mut Vec<String>,
+    active: bool,
+    allow_expand: bool,
+) -> (Option<AnchorLockAction>, bool) {
     let variant = if view.status_note.is_some() { CardVariant::Plain } else { CardVariant::Decision };
-    chat_cards::card_with_variant(ui, variant, view.title, "Anchor Lock", |ui| {
-        if let Some(status) = view.status_note {
-            if !view.summary.is_empty() {
-                chat_cards::note(ui, view.summary);
-            }
-            chat_cards::line(ui, status);
-            return None;
-        }
+    let show_expand = allow_expand && view.status_note.is_none();
+    chat_cards::card_with_expand(ui, variant, view.title, "Anchor Lock", show_expand, |ui| anchor_lock_body(ui, id, view, selected, active, false))
+}
+
+/// Body of [`anchor_lock_card`], shared by the inline card and the expanded desktop window.
+pub fn anchor_lock_body(
+    ui: &mut Ui,
+    id: egui::Id,
+    view: &AnchorLockView<'_>,
+    selected: &mut Vec<String>,
+    active: bool,
+    wide: bool,
+) -> Option<AnchorLockAction> {
+    let t = Tokens::get();
+    if let Some(status) = view.status_note {
         if !view.summary.is_empty() {
             chat_cards::note(ui, view.summary);
         }
-        if view.anchors.is_empty() {
-            chat_cards::note(ui, "No unpinned mechanical anchors detected.");
-        } else {
-            let max_rows = 8usize;
-            let mut draw_rows = |ui: &mut Ui| {
-                for anchor in view.anchors {
-                    let mut checked = selected.iter().any(|s| s == anchor.id);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = t.space_6;
-                        let title = if anchor.already_locked { format!("{} (locked)", anchor.label) } else { anchor.label.to_owned() };
-                        if checkbox(ui, &title, &mut checked).changed() {
-                            if checked {
-                                if !selected.iter().any(|s| s == anchor.id) {
-                                    selected.push(anchor.id.to_owned());
-                                }
-                            } else {
-                                selected.retain(|s| s != anchor.id);
+        chat_cards::line(ui, status);
+        return None;
+    }
+    if !view.summary.is_empty() {
+        chat_cards::note(ui, view.summary);
+    }
+    if view.anchors.is_empty() {
+        chat_cards::note(ui, "No unpinned mechanical anchors detected.");
+    } else {
+        let max_rows = if wide { 16usize } else { 8usize };
+        let mut draw_rows = |ui: &mut Ui| {
+            for anchor in view.anchors {
+                let mut checked = selected.iter().any(|s| s == anchor.id);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_6;
+                    let title = if anchor.already_locked { format!("{} (locked)", anchor.label) } else { anchor.label.to_owned() };
+                    if checkbox(ui, &title, &mut checked).changed() {
+                        if checked {
+                            if !selected.iter().any(|s| s == anchor.id) {
+                                selected.push(anchor.id.to_owned());
                             }
-                        }
-                        let kind_tag = match anchor.kind {
-                            AnchorKind::Connector => "Connector",
-                            AnchorKind::MountingHole => "Mounting hole",
-                            AnchorKind::BoardEdge => "Edge",
-                            AnchorKind::Keepout => "Keepout",
-                        };
-                        let detail = anchor.detail.trim();
-                        let suffix = if detail.is_empty()
-                            || detail.eq_ignore_ascii_case(kind_tag)
-                            || detail.eq_ignore_ascii_case("board connector")
-                            || detail.eq_ignore_ascii_case("floorplan outline edge")
-                        {
-                            format!("·  {kind_tag}")
                         } else {
-                            format!("{detail}  ·  {kind_tag}")
-                        };
-                        ui.add(egui::Label::new(RichText::new(suffix).size(t.font_small).color(t.form_dim)).truncate());
-                    });
-                }
-            };
-            if view.anchors.len() > max_rows {
-                let height = max_rows as f32 * (t.form_checkbox_height + t.space_4);
-                egui::ScrollArea::vertical().id_salt(id.with("anchors")).max_height(height).auto_shrink([false, true]).show(ui, draw_rows);
-            } else {
-                draw_rows(ui);
+                            selected.retain(|s| s != anchor.id);
+                        }
+                    }
+                    let kind_tag = match anchor.kind {
+                        AnchorKind::Connector => "Connector",
+                        AnchorKind::MountingHole => "Mounting hole",
+                        AnchorKind::BoardEdge => "Edge",
+                        AnchorKind::Keepout => "Keepout",
+                    };
+                    let detail = anchor.detail.trim();
+                    let suffix = if detail.is_empty()
+                        || detail.eq_ignore_ascii_case(kind_tag)
+                        || detail.eq_ignore_ascii_case("board connector")
+                        || detail.eq_ignore_ascii_case("floorplan outline edge")
+                    {
+                        format!("·  {kind_tag}")
+                    } else {
+                        format!("{detail}  ·  {kind_tag}")
+                    };
+                    ui.add(egui::Label::new(RichText::new(suffix).size(t.font_small).color(t.form_dim)).truncate());
+                });
             }
+        };
+        if view.anchors.len() > max_rows {
+            let height = max_rows as f32 * (t.form_checkbox_height + t.space_4);
+            egui::ScrollArea::vertical().id_salt(id.with("anchors")).max_height(height).auto_shrink([false, true]).show(ui, draw_rows);
+        } else {
+            draw_rows(ui);
         }
-        let can_lock = view.anchors.is_empty() || !selected.is_empty();
-        let why_not = if can_lock { "" } else { "Select at least one anchor to lock" };
-        let buttons = [FooterButton::new("Skip"), FooterButton::primary("Lock selected & continue").unless(why_not)];
-        let key = chat_cards::card_key(ui, active);
-        match (chat_cards::footer(ui, &buttons), key) {
-            (Some(1), _) | (None, Some(CardKey::Accept)) if can_lock => Some(AnchorLockAction::LockSelected),
-            (Some(0), _) | (None, Some(CardKey::Decline)) => Some(AnchorLockAction::Skip),
-            _ => None,
-        }
-    })
+    }
+    let can_lock = view.anchors.is_empty() || !selected.is_empty();
+    let why_not = if can_lock { "" } else { "Select at least one anchor to lock" };
+    let buttons = [FooterButton::new("Skip"), FooterButton::primary("Lock selected & continue").unless(why_not)];
+    let key = chat_cards::card_key(ui, active && !wide);
+    match (chat_cards::footer(ui, &buttons), key) {
+        (Some(1), _) | (None, Some(CardKey::Accept)) if can_lock => Some(AnchorLockAction::LockSelected),
+        (Some(0), _) | (None, Some(CardKey::Decline)) => Some(AnchorLockAction::Skip),
+        _ => None,
+    }
 }
 
 /// One scored `L5` placement option (Option A / B / C) in [`placement_picker_card`].
@@ -435,55 +458,94 @@ pub enum PlacementPickerAction {
 /// 3-option scored `L5` Placement & Floorplan picker (Option A/B/C):
 /// shows HPWL, airwire crossings, `L4` routability %, `plan.notes` badge,
 /// rationale, live hover preview index, and **"Apply Option A/B/C"** buttons.
-pub fn placement_picker_card(ui: &mut Ui, view: &PlacementPickerView<'_>, _active: bool) -> (Option<PlacementPickerAction>, Option<usize>) {
+pub fn placement_picker_card(ui: &mut Ui, view: &PlacementPickerView<'_>, active: bool) -> (Option<PlacementPickerAction>, Option<usize>) {
+    let ((action, hovered), _) = placement_picker_card_expandable(ui, view, active, false);
+    (action, hovered)
+}
+
+/// Expandable variant of [`placement_picker_card`] with a top-right Expand (`⤢`) button while active.
+pub fn placement_picker_card_expandable(
+    ui: &mut Ui,
+    view: &PlacementPickerView<'_>,
+    _active: bool,
+    allow_expand: bool,
+) -> ((Option<PlacementPickerAction>, Option<usize>), bool) {
+    let variant = if view.status_note.is_some() { CardVariant::Plain } else { CardVariant::Decision };
+    let show_expand = allow_expand && view.status_note.is_none();
+    chat_cards::card_with_expand(ui, variant, view.title, "Placement Picker", show_expand, |ui| placement_picker_body(ui, view, false))
+}
+
+/// Body of [`placement_picker_card`], rendering candidates side-by-side when `wide` has room.
+pub fn placement_picker_body(ui: &mut Ui, view: &PlacementPickerView<'_>, wide: bool) -> (Option<PlacementPickerAction>, Option<usize>) {
     let t = Tokens::get();
     let mut action = None;
     let mut hovered = None;
-    let variant = if view.status_note.is_some() { CardVariant::Plain } else { CardVariant::Decision };
-    chat_cards::card_with_variant(ui, variant, view.title, "Placement Picker", |ui| {
-        if let Some(status) = view.status_note {
-            if !view.summary.is_empty() {
-                chat_cards::note(ui, view.summary);
-            }
-            chat_cards::line(ui, status);
-            return;
-        }
+    if let Some(status) = view.status_note {
         if !view.summary.is_empty() {
             chat_cards::note(ui, view.summary);
         }
-        for (index, opt) in view.options.iter().enumerate() {
-            let row_tone = if opt.recommended { CardRowTone::Accent } else { CardRowTone::Neutral };
-            let scoped = chat_cards::card_row(ui, row_tone, |ui| {
-                ui.spacing_mut().item_spacing.y = t.space_4;
-                let heading = if opt.title.is_empty() { opt.label.to_owned() } else { format!("{} · {}", opt.label, opt.title) };
-                ui.add(egui::Label::new(RichText::new(heading).font(type_face::semibold(t.font_label)).color(t.form_ink)).wrap());
-                ui.horizontal(|ui| {
-                    if opt.recommended {
-                        let _ = chat_cards::chip(ui, "Recommended", ChipTone::Accent);
-                    }
-                    let notes_tone = if opt.plan_notes_short == 0 { ChipTone::Success } else { ChipTone::Warning };
-                    let notes_val =
-                        if opt.plan_notes_label.is_empty() { format!("{} short", opt.plan_notes_short) } else { opt.plan_notes_label.to_owned() };
-                    let _ = chat_cards::metric_chip(ui, "plan.notes:", &notes_val, notes_tone);
-                });
-                let metrics_line = format!("HPWL {:.1} mm · {} crossings · {}% routable", opt.hpwl_mm, opt.airwire_crossings, opt.routability_pct);
-                chat_cards::line(ui, &metrics_line);
-                if !opt.rationale.is_empty() {
-                    chat_cards::note(ui, opt.rationale);
+        chat_cards::line(ui, status);
+        return (None, None);
+    }
+    if !view.summary.is_empty() {
+        chat_cards::note(ui, view.summary);
+    }
+    let mut draw_option = |ui: &mut Ui, index: usize, opt: &PlacementOptionView<'_>| {
+        let row_tone = if opt.recommended { CardRowTone::Accent } else { CardRowTone::Neutral };
+        let scoped = chat_cards::card_row(ui, row_tone, |ui| {
+            ui.spacing_mut().item_spacing.y = t.space_4;
+            let heading = if opt.title.is_empty() { opt.label.to_owned() } else { format!("{} · {}", opt.label, opt.title) };
+            ui.add(egui::Label::new(RichText::new(heading).font(type_face::semibold(t.font_label)).color(t.form_ink)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                if opt.recommended {
+                    let _ = chat_cards::chip(ui, "Recommended", ChipTone::Accent);
                 }
-                let btn_label = format!("Apply {}", opt.label);
-                let style = if opt.recommended { Button::Primary } else { Button::Normal };
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if button(ui, &btn_label, style).clicked() {
-                        action = Some(PlacementPickerAction::Apply(index));
-                    }
-                });
+                let notes_tone = if opt.plan_notes_short == 0 { ChipTone::Success } else { ChipTone::Warning };
+                let notes_val =
+                    if opt.plan_notes_label.is_empty() { format!("{} short", opt.plan_notes_short) } else { opt.plan_notes_label.to_owned() };
+                let _ = chat_cards::metric_chip(ui, "plan.notes:", &notes_val, notes_tone);
             });
-            if ui.rect_contains_pointer(scoped.response.rect) {
-                hovered = Some(index);
+            let metrics_line = format!("HPWL {:.1} mm · {} crossings · {}% routable", opt.hpwl_mm, opt.airwire_crossings, opt.routability_pct);
+            chat_cards::line(ui, &metrics_line);
+            if !opt.rationale.is_empty() {
+                chat_cards::note(ui, opt.rationale);
             }
+            let btn_label = format!("Apply {}", opt.label);
+            let style = if opt.recommended { Button::Primary } else { Button::Normal };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if button(ui, &btn_label, style).clicked() {
+                    action = Some(PlacementPickerAction::Apply(index));
+                }
+            });
+        });
+        if ui.rect_contains_pointer(scoped.response.rect) {
+            hovered = Some(index);
         }
-    });
+    };
+    let avail = dimension(ui.available_width());
+    if wide && view.options.len() >= 2 && avail >= 560.0 {
+        let cols = view.options.len().min(3);
+        let gap = t.space_8;
+        let col_w = dimension((avail - gap * (cols as f32 - 1.0)) / cols as f32);
+        for chunk_start in (0..view.options.len()).step_by(cols) {
+            let chunk_end = (chunk_start + cols).min(view.options.len());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (offset, opt) in view.options[chunk_start..chunk_end].iter().enumerate() {
+                    let index = chunk_start + offset;
+                    ui.allocate_ui(vec2(col_w, 0.0), |ui| {
+                        ui.set_width(col_w);
+                        ui.set_max_width(col_w);
+                        draw_option(ui, index, opt);
+                    });
+                }
+            });
+        }
+    } else {
+        for (index, opt) in view.options.iter().enumerate() {
+            draw_option(ui, index, opt);
+        }
+    }
     (action, hovered)
 }
 
@@ -528,14 +590,37 @@ pub enum AutorouteRepairAction {
 /// one-click **"Suggest fixes"** (`plan.suggest`) and **"Apply repair"**
 /// (`plan.decide`).
 pub fn autoroute_repair_card(ui: &mut Ui, view: &AutorouteRepairView<'_>, active: bool) -> Option<AutorouteRepairAction> {
-    let t = Tokens::get();
+    autoroute_repair_card_expandable(ui, view, active, false).0
+}
+
+/// Expandable variant of [`autoroute_repair_card`] with a top-right Expand (`⤢`) button while active.
+pub fn autoroute_repair_card_expandable(
+    ui: &mut Ui,
+    view: &AutorouteRepairView<'_>,
+    active: bool,
+    allow_expand: bool,
+) -> (Option<AutorouteRepairAction>, bool) {
     let variant = if view.status_note.is_some() { CardVariant::Plain } else { CardVariant::Decision };
-    chat_cards::card_with_variant(ui, variant, view.title, "Route Diagnostics", |ui| {
-        if let Some(status) = view.status_note {
-            chat_cards::line(ui, status);
-            return None;
-        }
-        let ok_tone = |ok: bool| if ok { ChipTone::Success } else { ChipTone::Warning };
+    let show_expand = allow_expand && view.status_note.is_none();
+    chat_cards::card_with_expand(ui, variant, view.title, "Route Diagnostics", show_expand, |ui| autoroute_repair_body(ui, view, active, false))
+}
+
+/// Body of [`autoroute_repair_card`], shared by the inline card and expanded desktop window.
+pub fn autoroute_repair_body(ui: &mut Ui, view: &AutorouteRepairView<'_>, active: bool, wide: bool) -> Option<AutorouteRepairAction> {
+    let t = Tokens::get();
+    if let Some(status) = view.status_note {
+        chat_cards::line(ui, status);
+        return None;
+    }
+    let ok_tone = |ok: bool| if ok { ChipTone::Success } else { ChipTone::Warning };
+    if wide {
+        ui.horizontal_wrapped(|ui| {
+            let _ = chat_cards::metric_chip(ui, &view.open_nets.to_string(), "open nets", ok_tone(view.open_nets == 0));
+            let _ = chat_cards::metric_chip(ui, &view.portal_overflows.to_string(), "portal overflows", ok_tone(view.portal_overflows == 0));
+            let _ = chat_cards::metric_chip(ui, &view.return_path_breaks.to_string(), "return breaks", ok_tone(view.return_path_breaks == 0));
+            let _ = chat_cards::metric_chip(ui, &view.drc_errors.to_string(), "DRC errors", ok_tone(view.drc_errors == 0));
+        });
+    } else {
         ui.horizontal(|ui| {
             let _ = chat_cards::metric_chip(ui, &view.open_nets.to_string(), "open nets", ok_tone(view.open_nets == 0));
             let _ = chat_cards::metric_chip(ui, &view.portal_overflows.to_string(), "portal overflows", ok_tone(view.portal_overflows == 0));
@@ -544,58 +629,59 @@ pub fn autoroute_repair_card(ui: &mut Ui, view: &AutorouteRepairView<'_>, active
             let _ = chat_cards::metric_chip(ui, &view.return_path_breaks.to_string(), "return breaks", ok_tone(view.return_path_breaks == 0));
             let _ = chat_cards::metric_chip(ui, &view.drc_errors.to_string(), "DRC errors", ok_tone(view.drc_errors == 0));
         });
-        if !view.conflict_cores.is_empty() {
-            ui.add(egui::Label::new(RichText::new("Conflict cores (A9)").font(type_face::medium(t.font_small)).color(t.form_dim)));
-            for core in view.conflict_cores.iter().take(6) {
-                let _ = chat_cards::card_row(ui, CardRowTone::Neutral, |ui| {
-                    let header = if core.region.is_empty() {
-                        format!("{} · {}", core.id, core.nets)
-                    } else {
-                        format!("{} · {} ({})", core.id, core.nets, core.region)
-                    };
-                    chat_cards::line(ui, &header);
-                    if !core.detail.is_empty() {
-                        chat_cards::note(ui, core.detail);
-                    }
-                });
-            }
-            if view.conflict_cores.len() > 6 {
-                chat_cards::note(ui, &format!("{} more conflict cores", view.conflict_cores.len() - 6));
-            }
-        } else if view.open_nets == 0 && view.portal_overflows == 0 && view.return_path_breaks == 0 && view.drc_errors == 0 {
-            chat_cards::note(ui, "All routed nets pass diagnostics with zero open cuts.");
+    }
+    if !view.conflict_cores.is_empty() {
+        ui.add(egui::Label::new(RichText::new("Conflict cores (A9)").font(type_face::medium(t.font_small)).color(t.form_dim)));
+        let cap = if wide { view.conflict_cores.len() } else { 6 };
+        for core in view.conflict_cores.iter().take(cap) {
+            let _ = chat_cards::card_row(ui, CardRowTone::Neutral, |ui| {
+                let header = if core.region.is_empty() {
+                    format!("{} · {}", core.id, core.nets)
+                } else {
+                    format!("{} · {} ({})", core.id, core.nets, core.region)
+                };
+                chat_cards::line(ui, &header);
+                if !core.detail.is_empty() {
+                    chat_cards::note(ui, core.detail);
+                }
+            });
         }
-        if let Some(repair) = view.repair_summary
-            && !repair.is_empty()
-        {
-            chat_cards::note(ui, &format!("Staged repair: {repair}"));
+        if view.conflict_cores.len() > cap {
+            chat_cards::note(ui, &format!("{} more conflict cores", view.conflict_cores.len() - cap));
         }
-        let mut reported = false;
-        let is_incomplete = view.open_nets > 0 || view.portal_overflows > 0 || !view.conflict_cores.is_empty();
-        if is_incomplete {
-            let blocked = view.report_stuck_route_blocked;
-            let btn = crate::ui_kit::button(ui, "Report Stuck Route…", crate::ui_kit::Button::Enabled(blocked.is_none()));
-            let resp = if let Some(why) = blocked {
-                btn.on_disabled_hover_text(why)
-            } else {
-                btn.on_hover_text("Preview and optionally send anonymized board geometry (no net names or designators)")
-            };
-            if blocked.is_none() && resp.clicked() {
-                reported = true;
-            }
+    } else if view.open_nets == 0 && view.portal_overflows == 0 && view.return_path_breaks == 0 && view.drc_errors == 0 {
+        chat_cards::note(ui, "All routed nets pass diagnostics with zero open cuts.");
+    }
+    if let Some(repair) = view.repair_summary
+        && !repair.is_empty()
+    {
+        chat_cards::note(ui, &format!("Staged repair: {repair}"));
+    }
+    let mut reported = false;
+    let is_incomplete = view.open_nets > 0 || view.portal_overflows > 0 || !view.conflict_cores.is_empty();
+    if is_incomplete {
+        let blocked = view.report_stuck_route_blocked;
+        let btn = crate::ui_kit::button(ui, "Report Stuck Route…", crate::ui_kit::Button::Enabled(blocked.is_none()));
+        let resp = if let Some(why) = blocked {
+            btn.on_disabled_hover_text(why)
+        } else {
+            btn.on_hover_text("Preview and optionally send anonymized board geometry (no net names or designators)")
+        };
+        if blocked.is_none() && resp.clicked() {
+            reported = true;
         }
-        let apply_why = if view.can_apply_repair { "" } else { "Run Suggest fixes first to stage a repair proposal" };
-        let buttons = [FooterButton::new("Suggest fixes"), FooterButton::primary("Apply repair").unless(apply_why)];
-        let key = chat_cards::card_key(ui, active);
-        if reported {
-            return Some(AutorouteRepairAction::ReportStuckRoute);
-        }
-        match (chat_cards::footer(ui, &buttons), key) {
-            (Some(1), _) | (None, Some(CardKey::Accept)) if view.can_apply_repair => Some(AutorouteRepairAction::ApplyRepair),
-            (Some(0), _) => Some(AutorouteRepairAction::SuggestFixes),
-            _ => None,
-        }
-    })
+    }
+    let apply_why = if view.can_apply_repair { "" } else { "Run Suggest fixes first to stage a repair proposal" };
+    let buttons = [FooterButton::new("Suggest fixes"), FooterButton::primary("Apply repair").unless(apply_why)];
+    let key = chat_cards::card_key(ui, active && !wide);
+    if reported {
+        return Some(AutorouteRepairAction::ReportStuckRoute);
+    }
+    match (chat_cards::footer(ui, &buttons), key) {
+        (Some(1), _) | (None, Some(CardKey::Accept)) if view.can_apply_repair => Some(AutorouteRepairAction::ApplyRepair),
+        (Some(0), _) => Some(AutorouteRepairAction::SuggestFixes),
+        _ => None,
+    }
 }
 
 /// Status of one visual self-critique item in [`visual_critique_fab_card`].

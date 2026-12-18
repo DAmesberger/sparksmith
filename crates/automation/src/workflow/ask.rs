@@ -22,6 +22,12 @@ pub const MAX_TEXT: usize = 600;
 pub const MAX_CARD_BYTES: usize = 64 * 1024;
 /// The longest short-text answer, in bytes.
 pub const MAX_ANSWER: usize = 400;
+/// The longest compact `specs` summary line on an option, in bytes.
+pub const MAX_OPTION_SPECS: usize = 180;
+/// The most `pros` or `cons` bullets allowed on one option.
+pub const MAX_OPTION_BULLETS: usize = 4;
+/// The longest single `pros` or `cons` bullet on an option, in bytes.
+pub const MAX_OPTION_BULLET_BYTES: usize = 140;
 
 /// `assist.ask`: put a question card in the chat and wait for the
 /// person's answers.
@@ -92,6 +98,16 @@ pub enum Kind {
     },
 }
 
+/// Where a candidate part option originates, rendered as a semantic pill badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PartSourceBadge {
+    LocalLibrary,
+    SparksmithHub,
+    ShippedLibrary,
+    NewPart,
+}
+
 /// One option of a choice.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +119,28 @@ pub struct AskOption {
     /// A short plain explanation ("plugs into a phone charger").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub about: String,
+    /// Compact technical specs line (e.g. `"SOT-23-5 · 5.5V/2A · 95% eff"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specs: Option<String>,
+    /// Concise advantages of choosing this option (at most 4, each `<= 140` bytes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pros: Vec<String>,
+    /// Concise trade-offs or drawbacks of choosing this option (at most 4, each `<= 140` bytes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cons: Vec<String>,
+    /// Where this part comes from (`local_library`, `sparksmith_hub`, `shipped_library`, `new_part`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PartSourceBadge>,
+}
+
+impl AskOption {
+    /// Whether this option carries rich part-comparison metadata beyond title & plain `about`.
+    pub fn is_rich(&self) -> bool {
+        self.specs.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || !self.pros.is_empty()
+            || !self.cons.is_empty()
+            || self.source.is_some()
+    }
 }
 
 /// The reply of `assist.ask`: the card's id and how the person answered:
@@ -233,10 +271,31 @@ fn check_options(options: &[AskOption]) -> Result<(), String> {
         bounded("option value", &option.value, MAX_LABEL)?;
         bounded("option title", &option.title, MAX_LABEL)?;
         bounded("option about", &option.about, MAX_TEXT)?;
+        if let Some(specs) = &option.specs {
+            bounded("option specs", specs, MAX_OPTION_SPECS)?;
+        }
+        check_bullets("option pros", &option.pros)?;
+        check_bullets("option cons", &option.cons)?;
         if values.contains(&option.value.as_str()) {
             return Err(format!("option \"{}\" is listed twice", option.value));
         }
         values.push(&option.value);
+    }
+    Ok(())
+}
+
+fn check_bullets(what: &str, items: &[String]) -> Result<(), String> {
+    if items.len() > MAX_OPTION_BULLETS {
+        return Err(format!(
+            "{what} has {} items; at most {MAX_OPTION_BULLETS}",
+            items.len()
+        ));
+    }
+    for item in items {
+        if item.trim().is_empty() {
+            return Err(format!("{what} entries must not be empty"));
+        }
+        bounded(what, item, MAX_OPTION_BULLET_BYTES)?;
     }
     Ok(())
 }
@@ -350,5 +409,139 @@ mod tests {
         assert!(
             params(json!({"questions": [{"id": "a", "title": "X", "type": "slider"}]})).is_err()
         );
+    }
+
+    #[test]
+    fn rich_part_options_round_trip_and_pass_validation() -> Result<(), String> {
+        let value = json!({
+            "title": "Select key parts",
+            "why": "Choose the preferred MCU and 3.3V buck regulator before schematic capture.",
+            "questions": [
+                {
+                    "id": "buck",
+                    "title": "3.3 V Buck Regulator",
+                    "text": "Step down 5 V USB VBUS to 3.3 V (up to 1.5 A).",
+                    "type": "single",
+                    "recommended": "tps62840",
+                    "options": [
+                        {
+                            "value": "tps62840",
+                            "title": "TPS62840DLCR",
+                            "about": "Ultra-low quiescent current buck already verified in your library",
+                            "specs": "SOT-23-5 · 5.5V/2A · 95% eff",
+                            "pros": ["In stock & verified footprint", "60 nA Iq for battery life"],
+                            "cons": ["Higher unit cost than AP63203"],
+                            "source": "local_library"
+                        },
+                        {
+                            "value": "ap63203",
+                            "title": "AP63203WU-7",
+                            "about": "Compact synchronous buck from Sparksmith Hub",
+                            "specs": "TSOT-26 · 32V/2A · 1.1 MHz",
+                            "pros": ["Wide 32V input margin", "Low BOM cost"],
+                            "cons": ["Higher quiescent current"],
+                            "source": "sparksmith_hub"
+                        },
+                        {
+                            "value": "ldo_shipped",
+                            "title": "AMS1117-3.3",
+                            "specs": "SOT-223 · 15V/1A · linear",
+                            "pros": ["Simple 2-cap layout"],
+                            "cons": ["~1.7W heat at 1A load"],
+                            "source": "shipped_library"
+                        },
+                        {
+                            "value": "custom_new",
+                            "title": "MP2359DJ-LF-Z",
+                            "specs": "TSOT-23-6 · 24V/1.2A · 1.4 MHz",
+                            "pros": ["Small footprint"],
+                            "cons": ["Needs new part generation"],
+                            "source": "new_part"
+                        }
+                    ]
+                }
+            ]
+        });
+        let parsed = params(value)?;
+        parsed.check()?;
+        let round_trip: AskParams = serde_json::from_str(
+            &serde_json::to_string(&parsed).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(round_trip, parsed);
+        let Kind::Single { options, .. } = &round_trip.questions[0].kind else {
+            return Err("expected Single question".into());
+        };
+        assert_eq!(options[0].source, Some(PartSourceBadge::LocalLibrary));
+        assert_eq!(options[1].source, Some(PartSourceBadge::SparksmithHub));
+        assert_eq!(options[2].source, Some(PartSourceBadge::ShippedLibrary));
+        assert_eq!(options[3].source, Some(PartSourceBadge::NewPart));
+        assert!(options.iter().all(AskOption::is_rich));
+        Ok(())
+    }
+
+    #[test]
+    fn rich_option_bounds_are_enforced() -> Result<(), String> {
+        let too_long_bullet = "a".repeat(MAX_OPTION_BULLET_BYTES + 1);
+        let too_long_specs = "s".repeat(MAX_OPTION_SPECS + 1);
+        let cases = [
+            (
+                json!({"questions": [{"id": "p", "title": "Part", "type": "single", "options": [
+                    {"value": "a", "title": "A", "pros": ["1", "2", "3", "4", "5"]},
+                    {"value": "b", "title": "B"}
+                ]}]}),
+                "at most 4",
+            ),
+            (
+                json!({"questions": [{"id": "p", "title": "Part", "type": "single", "options": [
+                    {"value": "a", "title": "A", "cons": ["1", "2", "3", "4", "5"]},
+                    {"value": "b", "title": "B"}
+                ]}]}),
+                "at most 4",
+            ),
+            (
+                json!({"questions": [{"id": "p", "title": "Part", "type": "single", "options": [
+                    {"value": "a", "title": "A", "pros": [too_long_bullet]},
+                    {"value": "b", "title": "B"}
+                ]}]}),
+                "at most 140",
+            ),
+            (
+                json!({"questions": [{"id": "p", "title": "Part", "type": "single", "options": [
+                    {"value": "a", "title": "A", "cons": [too_long_bullet]},
+                    {"value": "b", "title": "B"}
+                ]}]}),
+                "at most 140",
+            ),
+            (
+                json!({"questions": [{"id": "p", "title": "Part", "type": "single", "options": [
+                    {"value": "a", "title": "A", "pros": ["   "]},
+                    {"value": "b", "title": "B"}
+                ]}]}),
+                "must not be empty",
+            ),
+            (
+                json!({"questions": [{"id": "p", "title": "Part", "type": "single", "options": [
+                    {"value": "a", "title": "A", "specs": too_long_specs},
+                    {"value": "b", "title": "B"}
+                ]}]}),
+                "option specs",
+            ),
+        ];
+        for (value, expected) in cases {
+            let why = params(value.clone())?
+                .check()
+                .err()
+                .ok_or_else(|| format!("{value} passed"))?;
+            assert!(why.contains(expected), "{value}: {why}");
+        }
+        assert!(
+            params(json!({"questions": [{"id": "p", "title": "Part", "type": "single", "options": [
+                {"value": "a", "title": "A", "source": "unknown_origin"},
+                {"value": "b", "title": "B"}
+            ]}]}))
+            .is_err()
+        );
+        Ok(())
     }
 }

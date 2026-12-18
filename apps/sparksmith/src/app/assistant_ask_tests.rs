@@ -318,5 +318,173 @@ fn a_scripted_explicit_no_stops_request_can_finish_without_a_card() -> Fallible 
     Ok(())
 }
 
+/// Guided-mode Stage 1 rich part-selection card (`assist.ask` with specs, pros,
+/// cons, and source provenance badges).
+fn rich_part_ask() -> ModelReply {
+    reply(
+        vec![Part::ToolCall {
+            id: "ask".into(),
+            name: "show".into(),
+            input: json!({"name": "assist.ask", "params": {
+                "title": "Select key parts",
+                "why": "Choose preferred active ICs before generating footprints.",
+                "questions": [
+                    {
+                        "id": "buck",
+                        "title": "3.3 V Buck Regulator",
+                        "text": "5 V USB VBUS to 3.3 V rail (1.5 A max).",
+                        "type": "single",
+                        "recommended": "tps62840",
+                        "options": [
+                            {
+                                "value": "tps62840",
+                                "title": "TPS62840DLCR",
+                                "about": "Verified ultra-low Iq buck",
+                                "specs": "SOT-23-5 · 5.5V/2A · 95% eff",
+                                "pros": ["60 nA Iq", "Verified footprint"],
+                                "cons": ["Higher unit cost"],
+                                "source": "local_library"
+                            },
+                            {
+                                "value": "ap63203",
+                                "title": "AP63203WU-7",
+                                "about": "Wide-input synchronous buck",
+                                "specs": "TSOT-26 · 32V/2A · 1.1 MHz",
+                                "pros": ["Wide 32V margin", "Low BOM cost"],
+                                "cons": ["Higher Iq"],
+                                "source": "sparksmith_hub"
+                            },
+                            {
+                                "value": "mp2359",
+                                "title": "MP2359DJ-LF-Z",
+                                "specs": "TSOT-23-6 · 24V/1.2A",
+                                "pros": ["Compact package"],
+                                "cons": ["Needs new part generation"],
+                                "source": "new_part"
+                            }
+                        ]
+                    },
+                    {
+                        "id": "mcu",
+                        "title": "Main MCU",
+                        "type": "single",
+                        "recommended": "stm32g4",
+                        "options": [
+                            {
+                                "value": "stm32g4",
+                                "title": "STM32G431CBU6",
+                                "specs": "UFQFPN-48 · 170 MHz · 128 KB",
+                                "pros": ["Fast ADC & timers"],
+                                "cons": ["QFN assembly"],
+                                "source": "shipped_library"
+                            },
+                            {
+                                "value": "esp32s3",
+                                "title": "ESP32-S3-WROOM-1",
+                                "specs": "Module · 240 MHz · Wi-Fi/BLE",
+                                "pros": ["Built-in wireless"],
+                                "cons": ["Larger footprint"],
+                                "source": "sparksmith_hub"
+                            }
+                        ]
+                    }
+                ]
+            }}),
+            malformed: None,
+            replay: None,
+        }],
+        StopReason::ToolCalls,
+    )
+}
+
+#[test]
+fn rich_part_selection_card_inline_shows_badges_and_submits_choice() -> Fallible {
+    let (mut ax, sent) = chat(
+        LARGE,
+        vec![rich_part_ask(), text("Using AP63203WU-7 and STM32G431CBU6.")],
+    )?;
+    send(&mut ax, "Build a compact 5V-to-3.3V USB-C sensor board");
+    ax.until("the rich part card", asking)?;
+    ax.settle();
+
+    ax.find(Role::Label, "Select key parts")?;
+    ax.find(Role::Label, "In your library")?;
+    assert!(ax.has(Role::Label, "On Hub"));
+    ax.find(Role::Label, "New part")?;
+    ax.find(Role::Label, "Shipped")?;
+    ax.find(Role::Button, "Open in larger window")?;
+    ax.find(Role::Button, "Accept recommended")?;
+    ax.find(Role::RadioButton, "TPS62840DLCR")?;
+    ax.find(Role::RadioButton, "AP63203WU-7")?;
+
+    // Choose non-default buck and submit inline.
+    ax.chat_click(Role::RadioButton, "AP63203WU-7")?;
+    ax.chat_button("Answer")?;
+    ax.until("the turn's end", idle)?;
+    ax.settle();
+
+    let reply = ask_result(&sent)?;
+    assert_eq!(
+        reply["answers"],
+        json!({"buck": "ap63203", "mcu": "stm32g4"}),
+        "{reply}"
+    );
+    let expected_summary = "3.3 V Buck Regulator: AP63203WU-7 · Main MCU: STM32G431CBU6";
+    assert_eq!(answer(&ax), Some(Answered::Card(expected_summary.into())));
+    Ok(())
+}
+
+#[test]
+fn expanding_part_selection_card_opens_window_and_submits_cleanly() -> Fallible {
+    let (mut ax, sent) = chat(
+        LARGE,
+        vec![rich_part_ask(), text("Using AP63203WU-7 and ESP32-S3-WROOM-1.")],
+    )?;
+    send(&mut ax, "Build a compact 5V-to-3.3V USB-C sensor board");
+    ax.until("the rich part card", asking)?;
+    ax.settle();
+
+    // Pop out the card into the spacious desktop ui_kit::Window.
+    ax.chat_button("Open in larger window")?;
+    ax.settle();
+    assert!(ax.app.assistant.expanded_card.is_open());
+    ax.find(Role::Button, "Return to chat")?;
+
+    // Wide layout renders part alternatives side-by-side inside the window.
+    let left = ax.find(Role::RadioButton, "TPS62840DLCR")?;
+    let middle = ax.find(Role::RadioButton, "AP63203WU-7")?;
+    let right = ax.find(Role::RadioButton, "MP2359DJ-LF-Z")?;
+    assert!(
+        middle.rect.left() >= left.rect.right() - 1.0
+            && right.rect.left() >= middle.rect.right() - 1.0,
+        "expected side-by-side part columns in expanded window: {left:?} {middle:?} {right:?}"
+    );
+
+    // Esc closes the expanded window cleanly and returns to the live inline card without skipping.
+    ax.key(egui::Key::Escape);
+    ax.settle();
+    assert!(!ax.app.assistant.expanded_card.is_open());
+    assert!(asking(&ax));
+
+    // Re-expand, select non-default options, and submit from the expanded window.
+    ax.chat_button("Open in larger window")?;
+    ax.settle();
+    assert!(ax.app.assistant.expanded_card.is_open());
+    ax.click(Role::RadioButton, "AP63203WU-7")?;
+    ax.click(Role::RadioButton, "ESP32-S3-WROOM-1")?;
+    ax.click(Role::Button, "Answer")?;
+    ax.until("the turn's end", idle)?;
+    ax.settle();
+
+    assert!(!ax.app.assistant.expanded_card.is_open());
+    let reply = ask_result(&sent)?;
+    assert_eq!(
+        reply["answers"],
+        json!({"buck": "ap63203", "mcu": "esp32s3"}),
+        "{reply}"
+    );
+    Ok(())
+}
+
 #[path = "assistant_review_stops_tests.rs"]
 mod review_stops;
