@@ -1282,6 +1282,7 @@ impl App {
             || self.part_publish.is_open()
             || self.updater.is_open()
             || self.hardware_diff.is_open()
+            || self.team_files.is_open()
             || self.assembly.is_open()
             || self.reproducer.is_open()
             || self.project_workspace.dialog.is_some()

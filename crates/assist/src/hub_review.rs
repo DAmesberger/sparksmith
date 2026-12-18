@@ -79,6 +79,18 @@ impl HubError {
             } if c == codes::COLLAB_READ_ONLY
         )
     }
+
+    /// True when the server returned a `409 org_files.conflict` CAS mismatch.
+    pub fn is_org_files_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::Api {
+                status: 409,
+                code: Some(c),
+                ..
+            } if c == codes::ORG_FILES_CONFLICT
+        )
+    }
 }
 
 /// Shared authenticated HTTP transport used by [`HubReviewClient`] and
@@ -132,6 +144,34 @@ impl HubTransport {
             .map_err(|e| HubError::Http(format!("invalid reply for {}: {e}", route.path())))
     }
 
+    /// Perform a conditional `GET` request with an optional `If-None-Match`
+    /// header; returns `Ok(None)` on `304 Not Modified` and `Ok(Some(T))` on
+    /// `2xx`. Redirects (`300..400` other than `304`) remain refused.
+    pub(crate) fn json_conditional<T: DeserializeOwned>(
+        &self,
+        route: &Route,
+        if_none_match: Option<&str>,
+    ) -> Result<Option<T>, HubError> {
+        let headers: Vec<(&str, &str)> = if_none_match
+            .map(|etag| vec![("if-none-match", etag)])
+            .unwrap_or_default();
+        let target = route.target();
+        let maybe_raw = self.request_raw_conditional(
+            route.method(),
+            &target,
+            None,
+            &headers,
+            route.max_reply(),
+            true,
+        )?;
+        match maybe_raw {
+            None => Ok(None),
+            Some(raw) => sparksmith_hub_contract::decode_reply(route, &raw)
+                .map(Some)
+                .map_err(|e| HubError::Http(format!("invalid reply for {}: {e}", route.path()))),
+        }
+    }
+
     pub(crate) fn request(
         &self,
         route: &Route,
@@ -166,6 +206,19 @@ impl HubTransport {
         extra_headers: &[(&str, &str)],
         limit: u64,
     ) -> Result<Vec<u8>, HubError> {
+        self.request_raw_conditional(method, target, body, extra_headers, limit, false)
+            .map(|opt| opt.unwrap_or_default())
+    }
+
+    fn request_raw_conditional(
+        &self,
+        method: Method,
+        target: &str,
+        body: Option<(&[u8], &str)>,
+        extra_headers: &[(&str, &str)],
+        limit: u64,
+        allow_not_modified: bool,
+    ) -> Result<Option<Vec<u8>>, HubError> {
         let url = format!("{}{target}", self.endpoint.base());
         let agents = Agents::new(self.endpoint.is_loopback());
         let bearer = format!("Bearer {}", self.token.expose());
@@ -191,6 +244,7 @@ impl HubTransport {
                     &headers,
                     limit,
                     silence,
+                    allow_not_modified,
                 );
                 let _ = said.send(res);
             })
@@ -217,7 +271,8 @@ fn send_once(
     extra_headers: &[(String, String)],
     limit: u64,
     silence: Silence,
-) -> Result<Vec<u8>, HubError> {
+    allow_not_modified: bool,
+) -> Result<Option<Vec<u8>>, HubError> {
     let after = silence.after;
     let map_err = |e: ureq::Error| {
         if crate::http::silent(&e) {
@@ -305,6 +360,9 @@ fn send_once(
         }
     };
     let status = response.status().as_u16();
+    if allow_not_modified && status == 304 {
+        return Ok(None);
+    }
     if (300..400).contains(&status) {
         return Err(HubError::Api {
             status,
@@ -313,7 +371,7 @@ fn send_once(
         });
     }
     if status == 204 {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let read_limit = limit.max(64 * 1024);
     let raw = response
@@ -336,7 +394,7 @@ fn send_once(
             message,
         });
     }
-    Ok(raw)
+    Ok(Some(raw))
 }
 
 /// Synchronous HTTP client for Phase B Board Review Workspace & AI Privacy Mode

@@ -33,6 +33,10 @@ pub enum ProgramHubAction {
     SyncBoardToOrg {
         org_slug: String,
     },
+    OpenTeamFiles {
+        org_slug: String,
+        org_name: String,
+    },
     SelectProject {
         project: SyncProjectRef,
     },
@@ -494,6 +498,12 @@ pub fn program_hub_panel_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Pro
                     {
                         actions.push(ProgramHubAction::SyncBoardToOrg {
                             org_slug: detail.org.slug.clone(),
+                        });
+                    }
+                    if ui_kit::button(ui, "Team Files…", Button::Enabled(!state.busy)).clicked() {
+                        actions.push(ProgramHubAction::OpenTeamFiles {
+                            org_slug: detail.org.slug.clone(),
+                            org_name: detail.org.name.clone(),
                         });
                     }
                 });

@@ -19,6 +19,7 @@
 //! | [`collab`] | per-board cooperative editing rooms, operations, presence and CAS assets |
 //! | [`review`] | unified 2D + 3D spatial review notes, discipline sign-offs, research docs & CAS assets |
 //! | [`org`] | organizations, members, org security policy, and org projects |
+//! | [`org_files`] | version-controlled Team Shared Folder (`OrgFilePath`, entries, revisions, revert; contract 1.17) |
 //! | [`publish`] | publishers, entries, visibility, trust, moderation, submissions, review |
 //! | [`project`] | holistic projects, boards, revisions, ECO metadata, signed milestones, rolled-up BOM, share page |
 //! | [`e2ee`] | Zero-Knowledge E2EE envelopes, canonical AAD, wrapped DEKs, project & account keys, browser vault recovery (`account-recovery-v1`) |
@@ -48,6 +49,7 @@ pub mod legal;
 pub mod library;
 pub mod limits;
 pub mod org;
+pub mod org_files;
 pub mod project;
 pub mod publish;
 pub mod review;

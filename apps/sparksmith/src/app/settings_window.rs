@@ -2010,7 +2010,7 @@ impl super::App {
         }
     }
 
-    pub(super) fn open_system_windows(&self) -> [bool; 13] {
+    pub(super) fn open_system_windows(&self) -> [bool; 14] {
         [
             self.messages_open,
             self.help.open,
@@ -2025,6 +2025,7 @@ impl super::App {
             self.reproducer.is_open(),
             self.firmware_export.is_open(),
             self.hub_part_publish.is_open(),
+            self.team_files.is_open(),
         ]
     }
 
@@ -2060,6 +2061,7 @@ impl super::App {
             reproducer,
             firmware_export,
             hub_part_publish,
+            team_files,
         ] = super::system_windows::one_window(self.system_windows, now, escape);
         self.messages_open = messages;
         if !shortcuts {
@@ -2099,6 +2101,9 @@ impl super::App {
         if !hub_part_publish {
             self.hub_part_publish.close();
         }
+        if !team_files {
+            self.team_files.close();
+        }
         self.system_windows = [
             messages,
             shortcuts,
@@ -2113,6 +2118,7 @@ impl super::App {
             reproducer,
             firmware_export,
             hub_part_publish,
+            team_files,
         ];
     }
 

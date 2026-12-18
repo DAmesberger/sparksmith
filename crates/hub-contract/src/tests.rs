@@ -561,7 +561,7 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 17));
 
     // Current PlanLimits, AiSearchInfo, and ShardEntry round-trip cleanly.
     let current_limits = PlanLimits {
@@ -951,7 +951,7 @@ fn contract_1_9_e2ee_eco_canonical_parts_and_telemetry() -> Fallible {
     };
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 17));
 
     // 1. Committed 1.9 vectors round-trip byte-for-byte and pass check().
     round_trips::<E2eeEnvelope>(vectors::E2EE_ENVELOPE)?;
@@ -1277,7 +1277,7 @@ fn contract_1_10_blocks_advisories_issues_and_ai_lock() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use std::collections::BTreeMap;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 17));
 
     // 1. EntryKind::Block round-trips cleanly alongside existing kinds.
     assert_eq!(serde_json::to_string(&EntryKind::Block)?, "\"block\"");
@@ -1540,7 +1540,7 @@ fn contract_1_11_feedback_issues_round_trip_bounds_and_png_magic() -> Fallible {
     use crate::route::{Auth, CREATE_FEEDBACK_ISSUE, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 17));
     assert_eq!(codes::FEEDBACK_RATE_LIMITED, "feedback.rate_limited");
 
     // Enum wire spelling & labels.
@@ -1687,7 +1687,7 @@ fn contract_1_12_holistic_projects_boards_assemblies_and_3d_notes() -> Fallible 
     };
     use crate::route::{Auth, Caching, Method};
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 17));
 
     // 1. BoardSlug validation (explicit only, no Default impl).
     assert_eq!(BoardSlug::main().as_str(), DEFAULT_BOARD_SLUG);
@@ -2136,7 +2136,7 @@ fn fab_order_contract_1_13_manifest_urls_security_and_e2ee_privacy() -> Fallible
     use crate::route::{Auth, Caching, MEDIA_TYPE, Method};
     use std::str::FromStr;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 17));
     assert_eq!(FAB_PROVIDERS_MANIFEST_PATH, "/v1/fab-providers.json");
     assert_eq!(FAB_PROVIDERS_SCHEMA_VERSION, 1);
     assert_eq!(MAX_FAB_ZIP_BYTES, 16 * 1024 * 1024);
@@ -2577,7 +2577,7 @@ fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
     use crate::route::{Auth, Caching, MEDIA_TYPE, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 16));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 17));
     assert_eq!(codes::E2EE_EPOCH_CONFLICT, "e2ee.epoch_conflict");
     assert_eq!(codes::E2EE_REQUIRED, "e2ee.required");
     assert_eq!(codes::E2EE_COLLAB_UNSUPPORTED, "e2ee.collab_unsupported");
@@ -2960,7 +2960,7 @@ fn contract_v1_15_collab_replay_and_board_scoped_review_state() -> Fallible {
     use crate::review::{WorkspaceReviewCounts, WorkspaceRole, WorkspaceSummary};
     use crate::status::codes;
 
-    assert_eq!(crate::version::MINOR, 16);
+    assert_eq!(crate::version::MINOR, 17);
     assert_eq!(codes::COLLAB_RESYNC_REQUIRED, "collab.resync_required");
     assert_eq!(codes::BOARD_AMBIGUOUS, "project.board_ambiguous");
     assert_eq!(codes::E2EE_COLLAB_UNSUPPORTED, "e2ee.collab_unsupported");
@@ -3119,7 +3119,7 @@ fn contract_1_16_fab_compatibility_note_severity_recovery_and_snapshot_shares() 
     use crate::status::codes;
 
     assert_eq!(crate::version::MAJOR, 1);
-    assert_eq!(crate::version::MINOR, 16);
+    assert_eq!(crate::version::MINOR, 17);
 
     // 1. Canonical unpadded base64url round-trip & strict non-canonical rejection.
     for len in 0..=35 {
@@ -3637,5 +3637,234 @@ fn contract_1_16_fab_compatibility_note_severity_recovery_and_snapshot_shares() 
         sha256: rev,
         bytes: 16,
     };
+    Ok(())
+}
+
+#[test]
+fn org_files_contract_v1_17() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::limits::{MAX_ORG_FILE_BYTES, MAX_ORG_FILE_PATH_BYTES};
+    use crate::org::OrgSlug;
+    use crate::org_files::{
+        OrgFileDeleteQuery, OrgFileDownloadQuery, OrgFileEntry, OrgFileHistoryResponse,
+        OrgFilePath, OrgFileRevertRequest, OrgFileRevision, OrgFileUploadQuery,
+        OrgFilesListResponse,
+    };
+    use crate::route::{Auth, Caching, Method, Route};
+    use crate::status::codes;
+
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 17));
+    assert_eq!(codes::ORG_FILES_CONFLICT, "org_files.conflict");
+    assert_eq!(MAX_ORG_FILE_BYTES, 50 * 1024 * 1024);
+    assert_eq!(MAX_ORG_FILE_PATH_BYTES, 256);
+
+    // 1. Valid OrgFilePath cases.
+    let p_root = OrgFilePath::parse("readme.md")?;
+    assert_eq!(p_root.as_str(), "readme.md");
+    assert_eq!(p_root.file_name(), "readme.md");
+    assert_eq!(p_root.parent_dir(), None);
+
+    let p_nested = OrgFilePath::parse("datasheets/mcu/STM32 H743 Rev9.pdf")?;
+    assert_eq!(p_nested.file_name(), "STM32 H743 Rev9.pdf");
+    assert_eq!(p_nested.parent_dir(), Some("datasheets/mcu"));
+    assert_eq!(
+        p_nested.segments().collect::<Vec<_>>(),
+        vec!["datasheets", "mcu", "STM32 H743 Rev9.pdf"]
+    );
+
+    let max_ok = "a".repeat(MAX_ORG_FILE_PATH_BYTES);
+    assert!(OrgFilePath::parse(&max_ok).is_ok());
+
+    // 2. Traversal, normalization & control character rejections.
+    let bad_paths = [
+        "",
+        "/",
+        "/etc/passwd",
+        "datasheets/",
+        "datasheets//stm32.pdf",
+        ".",
+        "..",
+        "../secret.pdf",
+        "datasheets/../secret.pdf",
+        "datasheets/./stm32.pdf",
+        "./stm32.pdf",
+        "datasheets\\stm32.pdf",
+        "datasheets/foo\0bar.pdf",
+        "datasheets/foo\nbar.pdf",
+        "datasheets/foo\rbar.pdf",
+        "datasheets/foo\x1fbar.pdf",
+        "datasheets/foo\x7fbar.pdf",
+    ];
+    for bad in bad_paths {
+        assert!(
+            OrgFilePath::parse(bad).is_err(),
+            "OrgFilePath must reject {bad:?}"
+        );
+        let json_str = serde_json::to_string(bad)?;
+        assert!(
+            serde_json::from_str::<OrgFilePath>(&json_str).is_err(),
+            "serde must reject invalid OrgFilePath {bad:?}"
+        );
+    }
+    let too_long = "a".repeat(MAX_ORG_FILE_PATH_BYTES + 1);
+    assert!(OrgFilePath::parse(&too_long).is_err());
+
+    // 3. Golden vector wire round-trip.
+    #[derive(serde::Deserialize)]
+    struct OrgFilesVector {
+        list: OrgFilesListResponse,
+        history: OrgFileHistoryResponse,
+        revert_request: OrgFileRevertRequest,
+        deleted_revision: OrgFileRevision,
+    }
+    let vec_doc: OrgFilesVector = serde_json::from_slice(crate::vectors::ORG_FILES_V1)?;
+    assert_eq!(vec_doc.list.org_slug, "acme-hw");
+    assert_eq!(vec_doc.list.files.len(), 1);
+    assert_eq!(vec_doc.list.files[0].path, "datasheets/stm32h743.pdf");
+    assert_eq!(vec_doc.list.files[0].latest_rev, 2);
+    assert_eq!(vec_doc.history.revisions.len(), 2);
+    assert_eq!(vec_doc.history.revisions[1].message, None);
+    assert!(!vec_doc.history.revisions[1].deleted);
+    assert!(vec_doc.deleted_revision.deleted);
+    vec_doc.revert_request.check()?;
+
+    // Verify optional fields omit when None and deleted defaults to false.
+    let minimal_rev: OrgFileRevision = serde_json::from_str(
+        r#"{"rev":1,"sha256":"2222222222222222222222222222222222222222222222222222222222222222","size_bytes":10,"mime_type":"text/plain","created_by":"alice","created_at":"2026-12-18T00:00:00Z"}"#,
+    )?;
+    assert_eq!(minimal_rev.message, None);
+    assert!(!minimal_rev.deleted);
+    let minimal_json = serde_json::to_string(&minimal_rev)?;
+    assert!(!minimal_json.contains("\"message\""));
+
+    let entry_roundtrip: OrgFileEntry =
+        serde_json::from_slice(&serde_json::to_vec(&vec_doc.list.files[0])?)?;
+    assert_eq!(entry_roundtrip, vec_doc.list.files[0]);
+
+    let mut bad_revert = vec_doc.revert_request.clone();
+    bad_revert.path = "../escape.pdf".into();
+    assert!(bad_revert.check().is_err());
+    let mut bad_rev_zero = vec_doc.revert_request;
+    bad_rev_zero.target_rev = 0;
+    assert!(bad_rev_zero.check().is_err());
+
+    // 4. All 6 routes: exact path, query, method, auth, caching, limits & round-trip parse.
+    let org = OrgSlug::parse("acme-hw").ok_or("org slug")?;
+    let rel = OrgFilePath::parse("datasheets/stm32.pdf")?;
+    let routes_1_17 = [
+        (
+            Route::OrgFiles(org.clone()),
+            Method::Get,
+            "/v1/orgs/acme-hw/files",
+            Auth::Required,
+            Caching::Never,
+            0u64,
+            crate::limits::MAX_LIST_BYTES,
+        ),
+        (
+            Route::OrgFileUpload(
+                org.clone(),
+                OrgFileUploadQuery {
+                    path: rel.clone(),
+                    expected_rev: Some(0),
+                    message: Some("Initial datasheet".into()),
+                    mime_type: Some("application/pdf".into()),
+                },
+            ),
+            Method::Put,
+            "/v1/orgs/acme-hw/files/content?path=datasheets%2Fstm32.pdf&expected_rev=0&message=Initial%20datasheet&mime_type=application%2Fpdf",
+            Auth::Required,
+            Caching::Never,
+            MAX_ORG_FILE_BYTES,
+            crate::limits::MAX_ACCOUNT_BYTES,
+        ),
+        (
+            Route::OrgFileDownload(
+                org.clone(),
+                OrgFileDownloadQuery {
+                    path: rel.clone(),
+                    rev: None,
+                },
+            ),
+            Method::Get,
+            "/v1/orgs/acme-hw/files/content?path=datasheets%2Fstm32.pdf",
+            Auth::Required,
+            Caching::Never,
+            0u64,
+            MAX_ORG_FILE_BYTES,
+        ),
+        (
+            Route::OrgFileDownload(
+                org.clone(),
+                OrgFileDownloadQuery {
+                    path: rel.clone(),
+                    rev: Some(2),
+                },
+            ),
+            Method::Get,
+            "/v1/orgs/acme-hw/files/content?path=datasheets%2Fstm32.pdf&rev=2",
+            Auth::Required,
+            Caching::ImmutablePrivate,
+            0u64,
+            MAX_ORG_FILE_BYTES,
+        ),
+        (
+            Route::OrgFileHistory(org.clone(), rel.clone()),
+            Method::Get,
+            "/v1/orgs/acme-hw/files/history?path=datasheets%2Fstm32.pdf",
+            Auth::Required,
+            Caching::Never,
+            0u64,
+            crate::limits::MAX_LIST_BYTES,
+        ),
+        (
+            Route::OrgFileRevert(org.clone()),
+            Method::Post,
+            "/v1/orgs/acme-hw/files/revert",
+            Auth::Required,
+            Caching::Never,
+            crate::limits::MAX_ACCOUNT_BYTES,
+            crate::limits::MAX_ACCOUNT_BYTES,
+        ),
+        (
+            Route::OrgFileDelete(
+                org,
+                OrgFileDeleteQuery {
+                    path: rel,
+                    expected_rev: Some(2),
+                    message: Some("Obsolete".into()),
+                },
+            ),
+            Method::Delete,
+            "/v1/orgs/acme-hw/files/content?path=datasheets%2Fstm32.pdf&expected_rev=2&message=Obsolete",
+            Auth::Required,
+            Caching::Never,
+            0u64,
+            crate::limits::MAX_ACCOUNT_BYTES,
+        ),
+    ];
+
+    for (route, method, expected_target, auth, caching, max_req, max_rep) in &routes_1_17 {
+        assert_eq!(route.method(), *method);
+        assert_eq!(route.target(), *expected_target);
+        assert_eq!(route.auth(), *auth);
+        assert_eq!(route.caching(), *caching);
+        assert_eq!(route.max_request(), *max_req);
+        assert_eq!(route.max_reply(), *max_rep);
+        let parsed = Route::parse(method.as_str(), expected_target)
+            .map_err(|e| format!("failed to parse {expected_target}: {e:?}"))?;
+        assert_eq!(parsed, *route);
+    }
+    assert_eq!(
+        routes_1_17[2].0.reply_media_type(),
+        "application/octet-stream"
+    );
+
+    // Invalid query rejections on org files routes.
+    assert!(Route::parse("GET", "/v1/orgs/acme-hw/files/content?path=..%2Fetc%2Fpasswd").is_err());
+    assert!(Route::parse("GET", "/v1/orgs/acme-hw/files/content?path=a.pdf&rev=0").is_err());
+    assert!(Route::parse("PUT", "/v1/orgs/acme-hw/files/content").is_err());
+    assert!(Route::parse("GET", "/v1/orgs/acme-hw/files/history").is_err());
+    assert!(Route::parse("DELETE", "/v1/orgs/acme-hw/files/content?path=a.pdf&expected_rev=bad").is_err());
+
     Ok(())
 }

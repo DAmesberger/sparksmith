@@ -2847,6 +2847,10 @@ impl App {
             }
             return;
         }
+        if let ProgramHubAction::OpenTeamFiles { org_slug, org_name } = action {
+            self.open_team_files(ctx, org_slug, org_name);
+            return;
+        }
         #[cfg(test)]
         if self.project_sync.is_test_offline_override() {
             return;
@@ -6095,7 +6099,9 @@ fn run_program_action_job(
                 Err(e) => ProgramJobDone::Failed(e.to_string()),
             }
         }
-        ProgramHubAction::OpenProjectBoard { .. } | ProgramHubAction::SyncBoardToOrg { .. } => {
+        ProgramHubAction::OpenProjectBoard { .. }
+        | ProgramHubAction::SyncBoardToOrg { .. }
+        | ProgramHubAction::OpenTeamFiles { .. } => {
             ProgramJobDone::Failed("Board open handled on UI thread.".into())
         }
     }

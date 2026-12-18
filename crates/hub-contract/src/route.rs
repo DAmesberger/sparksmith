@@ -9,11 +9,15 @@ use crate::limits::{
     DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_ASSEMBLY_BLOB_BYTES, MAX_ASSEMBLY_REQUEST_BYTES,
     MAX_BOM_BYTES, MAX_BUNDLE_BYTES, MAX_COLLAB_ASSET_BYTES, MAX_DOC_ASSET_BYTES, MAX_EXPORT_BYTES,
     MAX_FAB_PROVIDERS_BYTES, MAX_FEEDBACK_REPLY_BYTES, MAX_FEEDBACK_REQUEST_BYTES, MAX_INDEX_BYTES,
-    MAX_LIST_BYTES, MAX_MANIFEST_BYTES, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY,
+    MAX_LIST_BYTES, MAX_MANIFEST_BYTES, MAX_MEDIA_TYPE, MAX_ORG_FILE_BYTES,
+    MAX_ORG_FILE_MESSAGE_BYTES, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY,
     MAX_REPORT_BYTES, MAX_REPRO_BYTES, MAX_RESEARCH_DOC_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES,
     MAX_SHARE_BYTES, MAX_SUBMISSION_BYTES, MAX_TARGET_BYTES,
 };
 use crate::org::OrgSlug;
+use crate::org_files::{
+    OrgFileDeleteQuery, OrgFileDownloadQuery, OrgFilePath, OrgFileUploadQuery,
+};
 use crate::project::{
     BoardDiffQuery, BomFormat, ProjectBomQuery, ProjectRef, ProjectSort, PublicProjectsQuery,
     ShareFile,
@@ -355,6 +359,29 @@ pub enum Route {
     /// `PUT /v1/orgs/{org}/policy`: [`crate::org::OrgPolicy`] (1.12).
     UpdateOrgPolicy(OrgSlug),
 
+    // Version-controlled Team Shared Folder (1.17).
+    /// `GET /v1/orgs/{slug}/files`: [`crate::org_files::OrgFilesListResponse`]
+    /// (supports `If-None-Match: "<manifest_sha256>"` -> `304`, 1.17).
+    OrgFiles(OrgSlug),
+    /// `PUT /v1/orgs/{slug}/files/content?path=<rel>&expected_rev=<opt>&message=<opt>&mime_type=<opt>`:
+    /// raw binary body up to 50 MiB, CAS `409 org_files.conflict`, replies
+    /// [`crate::org_files::OrgFileEntry`] (1.17).
+    OrgFileUpload(OrgSlug, OrgFileUploadQuery),
+    /// `GET /v1/orgs/{slug}/files/content?path=<rel>&rev=<opt>`:
+    /// streams raw bytes with `ETag` = `sha256` (1.17).
+    OrgFileDownload(OrgSlug, OrgFileDownloadQuery),
+    /// `GET /v1/orgs/{slug}/files/history?path=<rel>`:
+    /// [`crate::org_files::OrgFileHistoryResponse`] (1.17).
+    OrgFileHistory(OrgSlug, OrgFilePath),
+    /// `POST /v1/orgs/{slug}/files/revert`:
+    /// [`crate::org_files::OrgFileRevertRequest`], replies
+    /// [`crate::org_files::OrgFileEntry`] (1.17).
+    OrgFileRevert(OrgSlug),
+    /// `DELETE /v1/orgs/{slug}/files/content?path=<rel>&expected_rev=<opt>&message=<opt>`:
+    /// soft-delete tombstone revision, replies
+    /// [`crate::org_files::OrgFileRevision`] (1.17).
+    OrgFileDelete(OrgSlug, OrgFileDeleteQuery),
+
     // Account & Per-Project AI Privacy Mode Preferences (1.8).
     /// `GET /v1/account/ai/preferences`: [`crate::ai::AccountAiPreferences`].
     AccountAiPreferences,
@@ -523,6 +550,7 @@ impl Route {
             | Self::UploadProjectDocAsset(..)
             | Self::CreateOrg
             | Self::InviteOrgMember(_)
+            | Self::OrgFileRevert(_)
             | Self::SparkrouteReproducers
             | Self::TelemetryTurnMetrics
             | Self::CreateEntryIssue(_)
@@ -540,6 +568,7 @@ impl Route {
             | Self::UploadAssemblyBlob(..)
             | Self::UpsertProjectDoc(..)
             | Self::UpdateOrgPolicy(_)
+            | Self::OrgFileUpload(..)
             | Self::UpdateAccountAiPreferences
             | Self::UpdateProjectAiPreferences(_)
             | Self::UpdateAccountE2eeKeys
@@ -556,6 +585,7 @@ impl Route {
             | Self::DeleteProjectDoc(..)
             | Self::DeleteOrg(_)
             | Self::RemoveOrgMember(..)
+            | Self::OrgFileDelete(..)
             | Self::ProjectShare(..) => Method::Delete,
             Self::Index
             | Self::Shard(_)
@@ -596,6 +626,9 @@ impl Route {
             | Self::Orgs
             | Self::OrgDetail(_)
             | Self::OrgPolicy(_)
+            | Self::OrgFiles(_)
+            | Self::OrgFileDownload(..)
+            | Self::OrgFileHistory(..)
             | Self::AccountAiPreferences
             | Self::ProjectAiPreferences(_)
             | Self::AccountE2eeKeys
@@ -720,6 +753,12 @@ impl Route {
             Self::InviteOrgMember(org) => format!("/v1/orgs/{org}/members"),
             Self::RemoveOrgMember(org, id) => format!("/v1/orgs/{org}/members/{id}"),
             Self::OrgPolicy(org) | Self::UpdateOrgPolicy(org) => format!("/v1/orgs/{org}/policy"),
+            Self::OrgFiles(org) => format!("/v1/orgs/{org}/files"),
+            Self::OrgFileUpload(org, _)
+            | Self::OrgFileDownload(org, _)
+            | Self::OrgFileDelete(org, _) => format!("/v1/orgs/{org}/files/content"),
+            Self::OrgFileHistory(org, _) => format!("/v1/orgs/{org}/files/history"),
+            Self::OrgFileRevert(org) => format!("/v1/orgs/{org}/files/revert"),
             Self::AccountAiPreferences | Self::UpdateAccountAiPreferences => {
                 "/v1/account/ai/preferences".into()
             }
@@ -841,6 +880,39 @@ impl Route {
                     format!("{}?{}", self.path(), params.join("&"))
                 }
             }
+            Self::OrgFileUpload(_, q) => {
+                let mut params = vec![format!("path={}", percent_encode(q.path.as_str()))];
+                if let Some(rev) = q.expected_rev {
+                    params.push(format!("expected_rev={rev}"));
+                }
+                if let Some(msg) = &q.message {
+                    params.push(format!("message={}", percent_encode(msg)));
+                }
+                if let Some(mt) = &q.mime_type {
+                    params.push(format!("mime_type={}", percent_encode(mt)));
+                }
+                format!("{}?{}", self.path(), params.join("&"))
+            }
+            Self::OrgFileDownload(_, q) => {
+                let mut params = vec![format!("path={}", percent_encode(q.path.as_str()))];
+                if let Some(rev) = q.rev {
+                    params.push(format!("rev={rev}"));
+                }
+                format!("{}?{}", self.path(), params.join("&"))
+            }
+            Self::OrgFileHistory(_, path) => {
+                format!("{}?path={}", self.path(), percent_encode(path.as_str()))
+            }
+            Self::OrgFileDelete(_, q) => {
+                let mut params = vec![format!("path={}", percent_encode(q.path.as_str()))];
+                if let Some(rev) = q.expected_rev {
+                    params.push(format!("expected_rev={rev}"));
+                }
+                if let Some(msg) = &q.message {
+                    params.push(format!("message={}", percent_encode(msg)));
+                }
+                format!("{}?{}", self.path(), params.join("&"))
+            }
             _ => self.path(),
         }
     }
@@ -938,6 +1010,12 @@ impl Route {
             | Self::RemoveOrgMember(..)
             | Self::OrgPolicy(_)
             | Self::UpdateOrgPolicy(_)
+            | Self::OrgFiles(_)
+            | Self::OrgFileUpload(..)
+            | Self::OrgFileDownload(..)
+            | Self::OrgFileHistory(..)
+            | Self::OrgFileRevert(_)
+            | Self::OrgFileDelete(..)
             | Self::AccountAiPreferences
             | Self::UpdateAccountAiPreferences
             | Self::ProjectAiPreferences(_)
@@ -1002,6 +1080,8 @@ impl Route {
             | Self::UpsertProjectDoc(..)
             | Self::Orgs
             | Self::OrgDetail(_)
+            | Self::OrgFiles(_)
+            | Self::OrgFileHistory(..)
             | Self::ProjectWrappedDeks(_)
             | Self::PutProjectWrappedDeks(_)
             | Self::EntryIssues(..)
@@ -1014,6 +1094,7 @@ impl Route {
             Self::AssemblyBlob(..) => MAX_ASSEMBLY_BLOB_BYTES,
             Self::CreateAssembly(_) | Self::AssemblyDetail(..) => MAX_ASSEMBLY_REQUEST_BYTES,
             Self::DownloadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
+            Self::OrgFileDownload(..) => MAX_ORG_FILE_BYTES,
             Self::ProjectBom(..) => MAX_BOM_BYTES,
             Self::Share(_) | Self::SnapshotManifest(_) => MAX_SHARE_BYTES,
             Self::ShareFile(_, file) => file.max_bytes() as u64,
@@ -1066,6 +1147,9 @@ impl Route {
             | Self::RemoveOrgMember(..)
             | Self::OrgPolicy(_)
             | Self::UpdateOrgPolicy(_)
+            | Self::OrgFileUpload(..)
+            | Self::OrgFileRevert(_)
+            | Self::OrgFileDelete(..)
             | Self::AccountAiPreferences
             | Self::UpdateAccountAiPreferences
             | Self::ProjectAiPreferences(_)
@@ -1103,6 +1187,7 @@ impl Route {
             Self::CreateAssembly(_) => MAX_ASSEMBLY_REQUEST_BYTES,
             Self::UpsertProjectDoc(..) => MAX_RESEARCH_DOC_BYTES,
             Self::UploadProjectDocAsset(..) => MAX_DOC_ASSET_BYTES,
+            Self::OrgFileUpload(..) => MAX_ORG_FILE_BYTES,
             Self::CreateProject | Self::PutProjectWrappedDeks(_) => MAX_LIST_BYTES,
             Self::SparkrouteReproducers => MAX_REPRO_BYTES,
             Self::CreateFeedbackIssue => MAX_FEEDBACK_REQUEST_BYTES,
@@ -1123,6 +1208,7 @@ impl Route {
             | Self::ShareFile(..)
             | Self::Manifest(_)
             | Self::EntryIssues(..) => Caching::Revalidate,
+            Self::OrgFileDownload(_, q) if q.rev.is_some() => Caching::ImmutablePrivate,
             Self::Shard(_) | Self::GeneratorBundle(_) => Caching::Immutable,
             Self::FabProvidersManifest => Caching::ShortPublic,
             Self::Bundle(_)
@@ -1144,7 +1230,8 @@ impl Route {
             | Self::SnapshotAsset(..)
             | Self::BoardCollabAssetGet(..)
             | Self::AssemblyBlob(..)
-            | Self::DownloadProjectDocAsset(..) => ShareFile::Project.media_type(),
+            | Self::DownloadProjectDocAsset(..)
+            | Self::OrgFileDownload(..) => ShareFile::Project.media_type(),
             Self::ShareFile(_, file) => file.media_type(),
             Self::ProjectBom(_, q) if q.format == BomFormat::Csv => CSV_MEDIA_TYPE,
             _ => MEDIA_TYPE,
@@ -1467,6 +1554,22 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
                 Route::OrgPolicy(o)
             }
         }),
+        ["orgs", org, "files"] => OrgSlug::parse(org).map(Route::OrgFiles),
+        ["orgs", org, "files", "content"] => match OrgSlug::parse(org) {
+            Some(o) if method == Method::Put.as_str() => {
+                Some(Route::OrgFileUpload(o, org_file_upload_query(query)?))
+            }
+            Some(o) if method == Method::Delete.as_str() => {
+                Some(Route::OrgFileDelete(o, org_file_delete_query(query)?))
+            }
+            Some(o) => Some(Route::OrgFileDownload(o, org_file_download_query(query)?)),
+            None => None,
+        },
+        ["orgs", org, "files", "history"] => match OrgSlug::parse(org) {
+            Some(o) => Some(Route::OrgFileHistory(o, org_file_path_query(query)?)),
+            None => None,
+        },
+        ["orgs", org, "files", "revert"] => OrgSlug::parse(org).map(Route::OrgFileRevert),
 
         ["share", p, n] => project(p, n).map(Route::Share),
         ["share", p, n, file] => project(p, n)
@@ -1685,6 +1788,149 @@ fn search_query(query: &str) -> std::result::Result<SearchQuery, Refused> {
         )));
     }
     Ok(out)
+}
+
+/// Required `?path=<rel>` query on org file history.
+fn org_file_path_query(query: &str) -> std::result::Result<OrgFilePath, Refused> {
+    let mut path = None;
+    for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        if name == "path" {
+            let decoded = percent_decode(value)
+                .ok_or_else(|| Refused::Invalid("path is not valid UTF-8".into()))?;
+            path = Some(OrgFilePath::parse(&decoded).map_err(Refused::Invalid)?);
+        }
+    }
+    path.ok_or_else(|| Refused::Invalid("missing required path query parameter".into()))
+}
+
+/// `?path=<rel>&expected_rev=<opt>&message=<opt>&mime_type=<opt>` query on org file upload.
+fn org_file_upload_query(query: &str) -> std::result::Result<OrgFileUploadQuery, Refused> {
+    let mut path = None;
+    let mut expected_rev = None;
+    let mut message = None;
+    let mut mime_type = None;
+    for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        match name {
+            "path" => {
+                let decoded = percent_decode(value)
+                    .ok_or_else(|| Refused::Invalid("path is not valid UTF-8".into()))?;
+                path = Some(OrgFilePath::parse(&decoded).map_err(Refused::Invalid)?);
+            }
+            "expected_rev" => {
+                let rev = value.parse::<u32>().map_err(|_| {
+                    Refused::Invalid("expected_rev must be a non-negative integer".into())
+                })?;
+                expected_rev = Some(rev);
+            }
+            "message" => {
+                let decoded = percent_decode(value)
+                    .ok_or_else(|| Refused::Invalid("message is not valid UTF-8".into()))?;
+                if decoded.len() > MAX_ORG_FILE_MESSAGE_BYTES {
+                    return Err(Refused::Invalid(format!(
+                        "message exceeds {MAX_ORG_FILE_MESSAGE_BYTES} bytes"
+                    )));
+                }
+                if decoded.chars().any(char::is_control) {
+                    return Err(Refused::Invalid(
+                        "message must not contain control characters".into(),
+                    ));
+                }
+                message = Some(decoded);
+            }
+            "mime_type" => {
+                let decoded = percent_decode(value)
+                    .ok_or_else(|| Refused::Invalid("mime_type is not valid UTF-8".into()))?;
+                if decoded.is_empty()
+                    || decoded.len() > MAX_MEDIA_TYPE
+                    || decoded.chars().any(char::is_control)
+                {
+                    return Err(Refused::Invalid("mime_type is invalid".into()));
+                }
+                mime_type = Some(decoded);
+            }
+            _ => {}
+        }
+    }
+    let path =
+        path.ok_or_else(|| Refused::Invalid("missing required path query parameter".into()))?;
+    Ok(OrgFileUploadQuery {
+        path,
+        expected_rev,
+        message,
+        mime_type,
+    })
+}
+
+/// `?path=<rel>&rev=<opt>` query on org file download.
+fn org_file_download_query(query: &str) -> std::result::Result<OrgFileDownloadQuery, Refused> {
+    let mut path = None;
+    let mut rev = None;
+    for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        match name {
+            "path" => {
+                let decoded = percent_decode(value)
+                    .ok_or_else(|| Refused::Invalid("path is not valid UTF-8".into()))?;
+                path = Some(OrgFilePath::parse(&decoded).map_err(Refused::Invalid)?);
+            }
+            "rev" => {
+                let n = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| Refused::Invalid("rev must be a positive integer".into()))?;
+                rev = Some(n);
+            }
+            _ => {}
+        }
+    }
+    let path =
+        path.ok_or_else(|| Refused::Invalid("missing required path query parameter".into()))?;
+    Ok(OrgFileDownloadQuery { path, rev })
+}
+
+/// `?path=<rel>&expected_rev=<opt>&message=<opt>` query on org file delete.
+fn org_file_delete_query(query: &str) -> std::result::Result<OrgFileDeleteQuery, Refused> {
+    let mut path = None;
+    let mut expected_rev = None;
+    let mut message = None;
+    for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        match name {
+            "path" => {
+                let decoded = percent_decode(value)
+                    .ok_or_else(|| Refused::Invalid("path is not valid UTF-8".into()))?;
+                path = Some(OrgFilePath::parse(&decoded).map_err(Refused::Invalid)?);
+            }
+            "expected_rev" => {
+                let rev = value.parse::<u32>().map_err(|_| {
+                    Refused::Invalid("expected_rev must be a non-negative integer".into())
+                })?;
+                expected_rev = Some(rev);
+            }
+            "message" => {
+                let decoded = percent_decode(value)
+                    .ok_or_else(|| Refused::Invalid("message is not valid UTF-8".into()))?;
+                if decoded.len() > MAX_ORG_FILE_MESSAGE_BYTES {
+                    return Err(Refused::Invalid(format!(
+                        "message exceeds {MAX_ORG_FILE_MESSAGE_BYTES} bytes"
+                    )));
+                }
+                if decoded.chars().any(char::is_control) {
+                    return Err(Refused::Invalid(
+                        "message must not contain control characters".into(),
+                    ));
+                }
+                message = Some(decoded);
+            }
+            _ => {}
+        }
+    }
+    let path =
+        path.ok_or_else(|| Refused::Invalid("missing required path query parameter".into()))?;
+    Ok(OrgFileDeleteQuery {
+        path,
+        expected_rev,
+        message,
+    })
 }
 
 /// Percent-encoding of a query parameter (RFC 3986 unreserved kept).
