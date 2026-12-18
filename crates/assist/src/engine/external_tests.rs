@@ -931,3 +931,351 @@ fn part_design_survives_session_reopen_between_every_answer_and_applies_pinout()
     }
     Ok(())
 }
+
+#[test]
+fn sparse_diagram_only_page_attaches_rendered_png_to_image_paths() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let bundle_dir = dir.path().join("bundle");
+    let run_dir = dir.path().join("run");
+    let bundle = build_step_fixture_bundle(&bundle_dir)?;
+
+    // Page 1: sparse diagram-only page (only heading + figure caption, < 300 chars).
+    // Page 2: dense specification text (>= 300 chars).
+    let sparse_diagram = "2 Pin configuration\nFigure 2. Pin connections (top view)";
+    let dense_page = format!(
+        "Electrical characteristics and package dimensions. {}",
+        "Dimension A 1.45 mm, Dimension D 2.90 mm, Dimension E 2.80 mm. ".repeat(12)
+    );
+    let pdf_path = dir.path().join("diagram-only.pdf");
+    std::fs::write(&pdf_path, text_pdf(&[sparse_diagram, &dense_page]))?;
+
+    let mut inputs = Map::new();
+    inputs.insert("part".into(), json!("EX-ARRAY-18"));
+    inputs.insert("terminals".into(), json!(18));
+    inputs.insert(
+        "datasheets".into(),
+        json!([pdf_path.to_string_lossy().into_owned()]),
+    );
+
+    // Use a real Session so `assist.document_text` returns actual extracted PDF text
+    // WITHOUT any embedded PNG (no `assist.document_page` call).
+    let mut session = Session::default();
+    let grant = Grant::new(Mode::AllowAll, vec![dir.path().to_path_buf()]);
+    let mut start = ExternalStart::new(bundle, inputs);
+    start.run_dir = Some(run_dir.clone());
+    let driver = ExternalDriver::start(start, &mut session, &grant)?;
+
+    match driver.outcome() {
+        StepOutcome::NeedsModel {
+            context,
+            image_paths,
+            ..
+        } => {
+            assert!(
+                !image_paths.is_empty(),
+                "expected sparse diagram-only page to attach a rendered PNG to image_paths; context={context:?}"
+            );
+            assert_eq!(image_paths.len(), 1, "only sparse page 1 should auto-render: {image_paths:?}");
+            let png_path = Path::new(&image_paths[0]);
+            assert!(png_path.is_file(), "rendered PNG missing at {}", png_path.display());
+            let png_bytes = std::fs::read(png_path)?;
+            assert_eq!(
+                png_bytes.get(0..8),
+                Some(&b"\x89PNG\r\n\x1a\n"[..]),
+                "attached sparse page image must be a valid PNG"
+            );
+            assert!(
+                context
+                    .iter()
+                    .any(|blob| blob.get("rendered_sparse_pages").is_some()),
+                "context blob should note rendered_sparse_pages: {context:?}"
+            );
+        }
+        other => return Err(format!("expected NeedsModel, got {other:?}").into()),
+    }
+    Ok(())
+}
+
+fn dense_text(tag: &str) -> String {
+    format!(
+        "{tag} pin table and electrical specifications. {}",
+        "PIN 1 IN, PIN 2 GND, PIN 3 EN, PIN 4 NC, PIN 5 OUT. ".repeat(10)
+    )
+}
+
+#[test]
+fn swapped_pdf_at_same_path_fails_closed_before_advancing_or_touching_revision() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let bundle_dir = dir.path().join("bundle");
+    let run_dir = dir.path().join("run");
+    let bundle = build_step_fixture_bundle(&bundle_dir)?;
+
+    let pdf_path = dir.path().join("device.pdf");
+    let pdf_a = text_pdf(&[&dense_text("DEVICE_ALPHA_P1"), &dense_text("DEVICE_ALPHA_P2")]);
+    let pdf_b = text_pdf(&[&dense_text("DEVICE_BETA_P1"), &dense_text("DEVICE_BETA_P2")]);
+    assert_ne!(
+        crate::documents::sha256_hex(&pdf_a),
+        crate::documents::sha256_hex(&pdf_b)
+    );
+    std::fs::write(&pdf_path, &pdf_a)?;
+
+    let mut inputs = Map::new();
+    inputs.insert("part".into(), json!("DEV-ALPHA"));
+    inputs.insert("terminals".into(), json!(5));
+    inputs.insert(
+        "datasheets".into(),
+        json!([pdf_path.to_string_lossy().into_owned()]),
+    );
+
+    let mut session = Session::default();
+    let grant = Grant::new(Mode::AllowAll, vec![dir.path().to_path_buf()]);
+    let mut start = ExternalStart::new(bundle.clone(), inputs);
+    start.run_dir = Some(run_dir.clone());
+    let mut driver = ExternalDriver::start(start, &mut session, &grant)?;
+    assert!(matches!(driver.outcome(), StepOutcome::NeedsModel { .. }));
+
+    let rev_before = session.engine().revision();
+    let driver_json_before = std::fs::read(run_dir.join(DRIVER_FILE))?;
+    let record_before = std::fs::read(run_dir.join(RECORD_FILE))?;
+
+    // Swap device.pdf at the same path with a completely different datasheet.
+    std::fs::write(&pdf_path, &pdf_b)?;
+
+    // 1. Reopening the run fails closed BEFORE touching the session or advancing.
+    let mut reopen_session = Session::default();
+    let reopen_rev_before = reopen_session.engine().revision();
+    let reopen_err = match ExternalDriver::open(
+        bundle,
+        &run_dir,
+        PluginLimits::default(),
+        &mut reopen_session,
+    ) {
+        Ok(_) => return Err("reopen should have failed on swapped PDF".into()),
+        Err(err) => err,
+    };
+    assert!(
+        reopen_err.contains("device.pdf") && reopen_err.contains("SHA-256"),
+        "expected clear SHA-256 mismatch diagnostic, got: {reopen_err}"
+    );
+    assert_eq!(reopen_session.engine().revision(), reopen_rev_before);
+
+    // 2. Submitting on the already-open driver ALSO fails closed before advancing.
+    let submit_err = driver
+        .submit(
+            SubmitAnswer {
+                answer: Some(json!({"count": 5})),
+                ..SubmitAnswer::default()
+            },
+            &mut session,
+            &grant,
+        )
+        .err()
+        .ok_or("submit should have failed on swapped PDF")?;
+    assert!(
+        submit_err.contains("device.pdf") && submit_err.contains("SHA-256"),
+        "expected clear SHA-256 mismatch diagnostic on submit, got: {submit_err}"
+    );
+    assert_eq!(session.engine().revision(), rev_before);
+    assert_eq!(std::fs::read(run_dir.join(DRIVER_FILE))?, driver_json_before);
+    assert_eq!(std::fs::read(run_dir.join(RECORD_FILE))?, record_before);
+    Ok(())
+}
+
+#[test]
+fn mutated_page_map_sidecar_fails_closed_before_advancing_or_touching_revision() -> Fallible {
+    const ORIG_SHA_A: &str =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ORIG_SHA_B: &str =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const SOURCE_URL: &str = "https://example.invalid/datasheets/device-rev-a.pdf";
+
+    let dir = tempfile::tempdir()?;
+    let bundle_dir = dir.path().join("bundle");
+    let run_dir = dir.path().join("run");
+    let bundle = build_step_fixture_bundle(&bundle_dir)?;
+
+    let pdf_path = dir.path().join("excerpt.pdf");
+    let map_path = dir.path().join("excerpt.page-map.json");
+    let pdf_bytes = text_pdf(&[
+        &dense_text("EXCERPT_P1"),
+        &dense_text("EXCERPT_P2"),
+        &dense_text("EXCERPT_P3"),
+    ]);
+    let excerpt_sha = crate::documents::sha256_hex(&pdf_bytes);
+    std::fs::write(&pdf_path, &pdf_bytes)?;
+
+    let write_map = |original: &str, p3: u32| -> std::io::Result<()> {
+        let body = json!({
+            "original": original,
+            "excerpt": excerpt_sha,
+            "source": SOURCE_URL,
+            "original_page_by_excerpt_page": {
+                "1": 1,
+                "2": 2,
+                "3": p3
+            }
+        });
+        std::fs::write(&map_path, body.to_string())
+    };
+    write_map(ORIG_SHA_A, 584)?;
+
+    let mut inputs = Map::new();
+    inputs.insert("part".into(), json!("DEV-EXCERPT"));
+    inputs.insert("terminals".into(), json!(5));
+    inputs.insert(
+        "datasheets".into(),
+        json!([pdf_path.to_string_lossy().into_owned()]),
+    );
+
+    let mut session = Session::default();
+    let grant = Grant::new(Mode::AllowAll, vec![dir.path().to_path_buf()]);
+    let mut start = ExternalStart::new(bundle.clone(), inputs);
+    start.run_dir = Some(run_dir.clone());
+    let mut driver = ExternalDriver::start(start, &mut session, &grant)?;
+    assert!(matches!(driver.outcome(), StepOutcome::NeedsModel { .. }));
+
+    let rev_before = session.engine().revision();
+    let driver_json_before = std::fs::read(run_dir.join(DRIVER_FILE))?;
+
+    // Case 1: Mutate a page mapping entry (584 -> 585).
+    write_map(ORIG_SHA_A, 585)?;
+    let mut reopen_session = Session::default();
+    let err = match ExternalDriver::open(
+        bundle.clone(),
+        &run_dir,
+        PluginLimits::default(),
+        &mut reopen_session,
+    ) {
+        Ok(_) => return Err("reopen should have failed on mutated page-map page number".into()),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("excerpt.pdf") && err.contains("page-map.json"),
+        "unexpected error: {err}"
+    );
+    let submit_err = driver
+        .submit(
+            SubmitAnswer {
+                answer: Some(json!({"count": 5})),
+                ..SubmitAnswer::default()
+            },
+            &mut session,
+            &grant,
+        )
+        .err()
+        .ok_or("submit should have failed on mutated page-map page number")?;
+    assert!(submit_err.contains("page-map.json"), "{submit_err}");
+    assert_eq!(session.engine().revision(), rev_before);
+
+    // Case 2: Mutate `original` SHA-256 in the sidecar.
+    write_map(ORIG_SHA_B, 584)?;
+    let mut reopen_session = Session::default();
+    let err = match ExternalDriver::open(
+        bundle.clone(),
+        &run_dir,
+        PluginLimits::default(),
+        &mut reopen_session,
+    ) {
+        Ok(_) => return Err("reopen should have failed on mutated original SHA-256".into()),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("excerpt.pdf") && err.contains("page-map.json"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(session.engine().revision(), rev_before);
+
+    // Case 3: Remove sidecar altogether.
+    std::fs::remove_file(&map_path)?;
+    let mut reopen_session = Session::default();
+    let err = match ExternalDriver::open(
+        bundle,
+        &run_dir,
+        PluginLimits::default(),
+        &mut reopen_session,
+    ) {
+        Ok(_) => return Err("reopen should have failed when sidecar was removed".into()),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("excerpt.pdf") && err.contains("page-map.json"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(session.engine().revision(), rev_before);
+    assert_eq!(std::fs::read(run_dir.join(DRIVER_FILE))?, driver_json_before);
+    Ok(())
+}
+
+#[test]
+fn unchanged_pdf_and_page_map_reopen_round_trip_advances_cleanly() -> Fallible {
+    const ORIG_SHA: &str =
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const SOURCE_URL: &str = "https://example.invalid/datasheets/device-rev-c.pdf";
+
+    let dir = tempfile::tempdir()?;
+    let bundle_dir = dir.path().join("bundle");
+    let run_dir = dir.path().join("run");
+    let bundle = build_step_fixture_bundle(&bundle_dir)?;
+
+    let pdf_path = dir.path().join("excerpt.pdf");
+    let map_path = dir.path().join("excerpt.page-map.json");
+    let pdf_bytes = text_pdf(&[
+        &dense_text("EXCERPT_OK_P1"),
+        &dense_text("EXCERPT_OK_P2"),
+        &dense_text("EXCERPT_OK_P3"),
+    ]);
+    let excerpt_sha = crate::documents::sha256_hex(&pdf_bytes);
+    std::fs::write(&pdf_path, &pdf_bytes)?;
+    std::fs::write(
+        &map_path,
+        json!({
+            "original": ORIG_SHA,
+            "excerpt": excerpt_sha,
+            "source": SOURCE_URL,
+            "original_page_by_excerpt_page": {
+                "1": 1,
+                "2": 2,
+                "3": 584
+            }
+        })
+        .to_string(),
+    )?;
+
+    let mut inputs = Map::new();
+    inputs.insert("part".into(), json!("DEV-EXCERPT-OK"));
+    inputs.insert("terminals".into(), json!(5));
+    inputs.insert(
+        "datasheets".into(),
+        json!([pdf_path.to_string_lossy().into_owned()]),
+    );
+
+    let mut session = Session::default();
+    let grant = Grant::new(Mode::AllowAll, vec![dir.path().to_path_buf()]);
+    let mut start = ExternalStart::new(bundle.clone(), inputs);
+    start.run_dir = Some(run_dir.clone());
+    let driver = ExternalDriver::start(start, &mut session, &grant)?;
+    assert!(matches!(driver.outcome(), StepOutcome::NeedsModel { .. }));
+    let rev_after_start = session.engine().revision();
+    drop(driver);
+
+    // Reopen with identical PDF + sidecar and submit the valid answer: advances cleanly.
+    let mut reopened = ExternalDriver::open(bundle, &run_dir, PluginLimits::default(), &mut session)?;
+    let outcome = reopened.submit(
+        SubmitAnswer {
+            answer: Some(json!({"count": 5})),
+            ..SubmitAnswer::default()
+        },
+        &mut session,
+        &grant,
+    )?;
+    assert!(
+        !matches!(outcome, StepOutcome::Failed { .. }),
+        "unchanged PDF + page-map reopen should advance cleanly, got {outcome:?}"
+    );
+    assert!(
+        session.engine().revision() >= rev_after_start,
+        "expected revision monotonic: before={rev_after_start}, after={}",
+        session.engine().revision()
+    );
+    Ok(())
+}

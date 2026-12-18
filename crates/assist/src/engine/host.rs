@@ -320,6 +320,26 @@ impl AppHost<'_> {
                 context: UNTRUSTED.into(),
                 source: DocumentSource::Text { text: shown(value) },
             });
+            if self.config.profile.capabilities.vision
+                && let Some(renderer) = &self.pages
+                && value.get("image").is_none()
+                && let (Some(doc), Some(text)) = (
+                    value.get("document").and_then(Value::as_str),
+                    value.get("text").and_then(Value::as_str),
+                )
+            {
+                for page in documents::sparse_pages_in_text(text).into_iter().take(8) {
+                    if let Ok(png) = renderer.render_page_png(doc, page) {
+                        use base64::Engine as _;
+                        content.push(Part::Image {
+                            image: crate::model::Image {
+                                media_type: "image/png".into(),
+                                data: base64::engine::general_purpose::STANDARD.encode(&png),
+                            },
+                        });
+                    }
+                }
+            }
         }
         // The model reads through the named entries and answers through
         // one more; it edits nothing and reaches no other module.
@@ -1256,6 +1276,11 @@ fn go(
         (end, _) => end,
     };
     facts.elapsed_seconds = started.elapsed().as_secs_f64();
+    for doc in &document_facts {
+        for diag in &doc.diagnostics {
+            facts.warnings.push(format!("{}: {diag}", doc.title));
+        }
+    }
     facts.documents = document_facts;
     report::tally_facts(&mut facts, &tally);
     // A project attached for the run is the run's alone: once it ends, no
@@ -1646,7 +1671,18 @@ pub(crate) fn prepare_files(
             .entry(owner.clone())
             .or_insert_with(|| Value::Array(Vec::new()))
         {
-            list.push(json!({"title": fact.title, "pages": fact.pages}));
+            let mut entry = json!({"title": fact.title, "pages": fact.pages});
+            if let Some(prov) = &fact.provenance
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.insert("excerpt".into(), json!(true));
+                obj.insert("excerpt_pages".into(), json!(prov.excerpt_pages));
+                obj.insert("original_sha256".into(), json!(prov.original_sha256));
+                if let Some(url) = &prov.source_url {
+                    obj.insert("source_url".into(), json!(url));
+                }
+            }
+            list.push(entry);
         }
     }
     for (name, _) in names {
