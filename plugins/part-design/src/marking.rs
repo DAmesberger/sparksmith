@@ -2,8 +2,8 @@
 //! the text the datasheet's marking table gives the part, put on the made
 //! part's 3D model, which shows it and never fabricates it.
 //!
-//! 1. **The page**, a decision with its evidence (`marking/page`). A rule
-//!    first: an outline heading that names the marking. Else the model
+//! 1. **The page**, a decision with its evidence (`marking/page`). Prefer a
+//!    marking cell on the exact order row, then a unique heading. Else the model
 //!    finds it in the outlines and quotes the words on it that name the
 //!    marking (a heading, a table's title, a column); the page stands only
 //!    if those words are printed on it. Words not printed there go back to
@@ -568,25 +568,109 @@ pub(super) fn order_row<'a>(page: &'a str, number: &str) -> Option<&'a str> {
         return None;
     }
     let lower = page.to_ascii_lowercase();
-    let header = lower.find("orderable part number")?;
-    let column = header + lower[header..].find("op temp (°c) part marking")?;
-    let mut rows = page[column..].lines().filter_map(|line| {
-        let (code, rest) = line.trim().split_once(char::is_whitespace)?;
-        (code.eq_ignore_ascii_case(number) && !rest.trim().is_empty()).then_some(rest.trim())
-    });
-    let row = rows.next()?;
-    if rows.next().is_some() {
+    if !lower.contains("marking") {
         return None;
     }
-    // A single marking after the two temperature bounds is unambiguous.
-    // Other layouts, split rows and multiple options use normal page review.
-    let mut fields = row.split_whitespace().rev();
-    let mark = fields.next()?;
-    let high = fields.next()?.parse::<i32>().ok()?;
-    if fields.next()? != "to" || fields.next()?.parse::<i32>().ok()? > high {
-        return None;
+    // The printed column order defines which cell is evidence. A legend,
+    // a package suffix match or a second row is never enough to choose.
+    #[derive(Clone, Copy)]
+    enum Columns {
+        Temperature,
+        Package,
+        Packing,
+        TopSide,
     }
-    (mark.len() <= 32 && mark.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(mark)
+    let mut columns = None;
+    let mut found = None;
+    let mut lines = page.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.to_ascii_lowercase().contains("marking") {
+            let heading = line
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            if heading.contains("op temp (°c) part marking")
+                && lower.contains("orderable part number")
+            {
+                columns = Some(Columns::Temperature);
+            } else if heading.starts_with("order code marking package weight ") {
+                columns = Some(Columns::Package);
+            } else if heading.ends_with("part number marking id packing") {
+                columns = Some(Columns::Packing);
+            } else if heading.ends_with("product number top side marking") {
+                columns = Some(Columns::TopSide);
+            }
+            continue;
+        }
+        let Some(layout) = columns else { continue };
+        let mut fields = line.split_whitespace();
+        let Some(at) = fields.position(|field| field.eq_ignore_ascii_case(number)) else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        let mark = match layout {
+            Columns::Temperature if at == 0 => {
+                let mark = fields.next_back()?;
+                let high = fields.next_back()?.parse::<i32>().ok()?;
+                if fields.next_back()? != "to" || fields.next_back()?.parse::<i32>().ok()? > high {
+                    return None;
+                }
+                mark
+            }
+            Columns::Package if at == 0 => {
+                // A numbered footnote may follow the order code.
+                let first = fields.next()?;
+                let mark = if first
+                    .strip_prefix('(')
+                    .and_then(|v| v.strip_suffix(')'))
+                    .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
+                {
+                    fields.next()?
+                } else {
+                    first
+                };
+                fields.next()?; // Package.
+                // The package must be followed by the printed weight.
+                // A split marking or an alternative shifts these columns.
+                if !fields.next()?.as_bytes().first()?.is_ascii_digit() {
+                    return None;
+                }
+                mark
+            }
+            Columns::Packing => {
+                let mark = fields.next()?;
+                // Packing starts with a quantity and can include spaces
+                // (e.g. "3000/Tape & Reel"). Require the quantity so a
+                // second marking option cannot masquerade as packing.
+                if !fields.next()?.as_bytes().first()?.is_ascii_digit() {
+                    return None;
+                }
+                mark
+            }
+            Columns::TopSide => {
+                let mark = fields.next()?;
+                // A single token on the next line can be the rest of a
+                // wrapped code. Leave it to review instead of truncating it.
+                if fields.next().is_some()
+                    || lines
+                        .peek()
+                        .is_some_and(|s| s.split_whitespace().count() == 1)
+                {
+                    return None;
+                }
+                mark
+            }
+            _ => return None,
+        };
+        if mark.len() > 32 || !mark.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        found = Some(mark);
+    }
+    found
 }
 
 /// The pages whose outline heading names the marking, in `outline`'s
@@ -858,20 +942,16 @@ pub fn replied(
             if state.open.iter().any(|o| o.what == "mark-outline") {
                 return Vec::new();
             }
-            // The first heading, by document and page, whatever order
-            // the outlines came in.
-            let first = state
-                .marking
-                .headings
-                .iter()
-                .min_by_key(|h| (h.sheet, h.page))
-                .cloned();
-            match first.and_then(|h| {
-                state
-                    .sheets
-                    .get(h.sheet as usize)
-                    .map(|sheet| (sheet.title.clone(), h.page))
-            }) {
+            // Multiple headings can be legends or other package variants.
+            // Ask for a cited page rather than choosing by document order.
+            let [heading] = state.marking.headings.as_slice() else {
+                return ask(state, "mark-page", Phase::Marking);
+            };
+            match state
+                .sheets
+                .get(heading.sheet as usize)
+                .map(|sheet| (sheet.title.clone(), heading.page))
+            {
                 Some((document, page)) => page_found(state, document, page, "rule:heading"),
                 None => ask(state, "mark-page", Phase::Marking),
             }
@@ -935,12 +1015,14 @@ pub fn replied(
                 None => decode!(state, view, "the engine's reply"),
                 Some(_) => Page::default(),
             };
-            let evidence = if state.marking.found_by == "rule:order-table" {
-                order_row(&page.text, part_number(&state.part)).unwrap_or_default()
+            let missing = if state.marking.found_by == "rule:order-table" {
+                // One printed cell cannot substantiate repeated tokens, a
+                // different case, or a placeholder invented from that cell.
+                let expected = order_row(&page.text, part_number(&state.part));
+                missing_from_cell(&state.marking.lines, expected, part_number(&state.part))
             } else {
-                &page.text
+                not_printed(&page.text, &state.marking.lines)
             };
-            let missing = not_printed(evidence, &state.marking.lines);
             state.marking.missing = missing.clone();
             if missing.is_empty() {
                 let why = format!(
@@ -1126,6 +1208,21 @@ pub fn modelled(state: &mut State, what: &str, answers: &[String], said: String)
         }
         _ => Vec::new(),
     }
+}
+
+fn missing_from_cell(lines: &[Line], expected: Option<&str>, number: &str) -> Vec<String> {
+    if let [line] = lines
+        && let [part] = line.parts.as_slice()
+        && Some(part.text.trim()) == expected
+        && (part.kind == "text" || (part.kind == "part_number" && expected == Some(number)))
+    {
+        return Vec::new();
+    }
+    lines
+        .iter()
+        .flat_map(|line| &line.parts)
+        .map(|part| format!("\"{}\"", part.text.trim()))
+        .collect()
 }
 
 /// The page the model gave is not one: asked again while the policy
@@ -1352,6 +1449,96 @@ mod tests {
             order_row("Multiple part markings\nEX123 Active WRONG", "EX123"),
             None
         );
+    }
+
+    #[test]
+    fn ordering_columns_disambiguate_package_and_voltage_variants() {
+        let package = "Order code Marking Package Weight Base qty. Delivery mode\nEX4-S (1) U4 SOT 17 mg 3000 Tape and reel\nEX4-P (1) F FLAT 3 mg 3000 Tape and reel";
+        assert_eq!(order_row(package, "EX4-S"), Some("U4"));
+        assert_eq!(order_row(package, "EX4-P"), Some("F"));
+        assert_eq!(
+            order_row(&package.replace("U4 SOT", "U4 or W4 SOT"), "EX4-S"),
+            None
+        );
+        let voltage = "Range  Condition  Part Number  Marking ID  Packing\n1.2V  AX1-12  A1  1000/reel\n3.3V  AX1-33  A3  1000/Tape & Reel\n5V AX1-50 B5 or C5 500/reel";
+        assert_eq!(order_row(voltage, "ax1-33"), Some("A3"));
+        assert_eq!(order_row(voltage, "AX1-50"), None);
+        assert_eq!(order_row(voltage, "AX1"), None);
+        assert_eq!(
+            order_row(&format!("{voltage}\n3.3V AX1-33 B3 500/reel"), "AX1-33"),
+            None
+        );
+    }
+
+    #[test]
+    fn top_side_marking_must_be_one_complete_cell() {
+        let flash = "DENSITY PRODUCT NUMBER TOP SIDE MARKING\nS 32M EX32SIQ X32SQ\nF 32M EX32FIQ X32FQ\nB 32M EX32BIQ X32\nBQ\n";
+        assert_eq!(order_row(flash, "EX32SIQ"), Some("X32SQ"));
+        assert_eq!(order_row(flash, "EX32BIQ"), None);
+        assert_eq!(order_row(flash, "EX32SIM"), None);
+        assert_eq!(
+            order_row(
+                "Product number for ordering. Top Side Marking\nEX32SIQ X32SQ",
+                "EX32SIQ"
+            ),
+            None
+        );
+        assert_eq!(
+            order_row(
+                "DENSITY PRODUCT NUMBER TOP SIDE MARKING\nS 32M EX32SIQ X32 SQ",
+                "EX32SIQ"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_single_marking_cell_cannot_verify_other_text_or_a_placeholder() {
+        let line = |parts| vec![Line { parts }];
+        let token = part("A17", "text", "");
+        assert!(missing_from_cell(&line(vec![token.clone()]), Some("A17"), "EX1").is_empty());
+        assert!(
+            !missing_from_cell(
+                &line(vec![token.clone(), token.clone()]),
+                Some("A17"),
+                "EX1"
+            )
+            .is_empty()
+        );
+        assert!(!missing_from_cell(&line(vec![token]), Some("a17"), "EX1").is_empty());
+        assert!(
+            !missing_from_cell(
+                &line(vec![part("A17", "placeholder", "lot")]),
+                Some("A17"),
+                "EX1"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn competing_headings_need_a_cited_page_unless_the_order_row_is_known() -> Result<(), String> {
+        let mut state = crate::tests::started("Example EX4-S")?;
+        state.open.clear();
+        let requests = replied(
+            &mut state,
+            "mark-outline",
+            0,
+            String::new(),
+            r#"{"/outline":"1: Marking layout\n2: Marking information"}"#,
+            None,
+        );
+        assert!(
+            matches!(requests.as_slice(), [Request::Model { prompt, .. }] if prompt == "marking-page")
+        );
+        state.open.clear();
+        state.marking.order_table = true;
+        state.pages.document = "a.pdf".into();
+        state.pages.ordering = 3;
+        after_draft(&mut state);
+        assert_eq!(state.marking.page, 3);
+        assert_eq!(state.marking.found_by, "rule:order-table");
+        Ok(())
     }
 
     #[test]
