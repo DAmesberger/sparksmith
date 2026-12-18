@@ -45,6 +45,26 @@ pub fn verify(file: &EditorFile) -> Result<()> {
     generated::verify(library, &mut run).map_err(Error::Document)
 }
 
+/// Check every generated part across every board of a multi-board project.
+pub fn verify_multi_board(multi: &sparksmith_core::format::MultiBoardFile) -> Result<()> {
+    if multi
+        .boards
+        .values()
+        .all(|board| board.project.library.generated.is_empty())
+    {
+        return Ok(());
+    }
+    let runtime = WasmiRuntime::new(Limits::DEFAULT);
+    let mut run = modules(&runtime);
+    for board in multi.boards.values() {
+        let library = &board.project.library;
+        if !library.generated.is_empty() {
+            generated::verify(library, &mut run).map_err(Error::Document)?;
+        }
+    }
+    Ok(())
+}
+
 /// Rewrite the project at `path` with each generated part's stored
 /// definitions as its embedded generator makes them now: the expected
 /// side the load check holds them to ([`generated::expansion`]), nothing

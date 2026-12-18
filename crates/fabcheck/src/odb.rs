@@ -140,9 +140,9 @@ fn decode_tar(tar: &[u8]) -> Fallible<BTreeMap<String, Vec<u8>>> {
     }
     let mut entries = BTreeMap::new();
     let mut pos = 0usize;
-    while pos + 512 <= tar.len() {
-        let header = &tar[pos..pos + 512];
-        pos += 512;
+    while let Some(header_end) = pos.checked_add(512).filter(|&end| end <= tar.len()) {
+        let header = &tar[pos..header_end];
+        pos = header_end;
         if header.iter().all(|b| *b == 0) {
             break;
         }
@@ -154,10 +154,12 @@ fn decode_tar(tar: &[u8]) -> Fallible<BTreeMap<String, Vec<u8>>> {
         } else {
             format!("{prefix}/{name}")
         };
-        let size = parse_octal(&header[124..136])? as usize;
+        let raw_size = parse_octal(&header[124..136])?;
+        let size = usize::try_from(raw_size).map_err(|_| "odb tar: size overflow")?;
         let typeflag = header[156];
         let padded = size.checked_add(511).ok_or("odb tar: size overflow")? & !511;
-        if pos + size > tar.len() {
+        let data_end = pos.checked_add(size).ok_or("odb tar: size overflow")?;
+        if data_end > tar.len() {
             return Err("odb tar: truncated entry payload".into());
         }
         if typeflag == 0 || typeflag == b'0' {
@@ -166,13 +168,13 @@ fn decode_tar(tar: &[u8]) -> Fallible<BTreeMap<String, Vec<u8>>> {
                 return Err(format!("odb tar: more than {MAX_ARCHIVE_ENTRIES} entries").into());
             }
             if entries
-                .insert(full_path.clone(), tar[pos..pos + size].to_vec())
+                .insert(full_path.clone(), tar[pos..data_end].to_vec())
                 .is_some()
             {
                 return Err(format!("odb tar: duplicate entry '{full_path}'").into());
             }
         }
-        pos = pos.saturating_add(padded);
+        pos = pos.checked_add(padded).ok_or("odb tar: offset overflow")?;
     }
     Ok(entries)
 }
@@ -414,11 +416,17 @@ fn gzip_decompress(data: &[u8]) -> Fallible<Vec<u8>> {
     let mut pos = 10usize;
     if flags & 0x04 != 0 {
         // FEXTRA
-        if pos + 2 > data.len() {
+        let xlen_end = pos.checked_add(2).ok_or("odb gzip: header overflow")?;
+        if xlen_end > data.len() {
             return Err("odb gzip: truncated FEXTRA".into());
         }
         let xlen = usize::from(u16::from_le_bytes([data[pos], data[pos + 1]]));
-        pos += 2 + xlen;
+        pos = xlen_end
+            .checked_add(xlen)
+            .ok_or("odb gzip: header overflow")?;
+        if pos > data.len() {
+            return Err("odb gzip: truncated FEXTRA".into());
+        }
     }
     if flags & 0x08 != 0 {
         // FNAME
@@ -430,12 +438,16 @@ fn gzip_decompress(data: &[u8]) -> Fallible<Vec<u8>> {
     }
     if flags & 0x02 != 0 {
         // FHCRC
-        pos += 2;
+        pos = pos.checked_add(2).ok_or("odb gzip: header overflow")?;
     }
-    if pos + 8 > data.len() {
+    let trailer_start = data
+        .len()
+        .checked_sub(8)
+        .ok_or("odb gzip: input too short")?;
+    if pos > trailer_start {
         return Err("odb gzip: truncated header".into());
     }
-    let mut br = BitReader::new(&data[pos..data.len() - 8]);
+    let mut br = BitReader::new(&data[pos..trailer_start]);
     let mut out = Vec::new();
     inflate(&mut br, &mut out)?;
     let trailer = &data[data.len() - 8..];
@@ -498,6 +510,9 @@ impl<'a> BitReader<'a> {
         if count == 0 {
             return Ok(0);
         }
+        if count > 32 {
+            return Err("odb deflate: invalid bit read width".into());
+        }
         self.fill(count)?;
         let val = (self.buf & ((1u64 << count) - 1)) as u32;
         self.buf >>= count;
@@ -526,28 +541,56 @@ struct HuffTable {
 
 impl HuffTable {
     fn build(lengths: &[u8]) -> Fallible<Self> {
+        if lengths.len() > usize::from(u16::MAX) {
+            return Err("odb deflate: Huffman table too large".into());
+        }
         let mut counts = [0u16; 16];
         let mut max_bits = 0u32;
         for &len in lengths {
-            if usize::from(len) >= 16 {
+            let len_idx = usize::from(len);
+            if len_idx >= 16 {
                 return Err("odb deflate: invalid Huffman bit length".into());
             }
             if len > 0 {
-                counts[usize::from(len)] += 1;
+                counts[len_idx] = counts[len_idx]
+                    .checked_add(1)
+                    .ok_or("odb deflate: Huffman count overflow")?;
                 max_bits = max_bits.max(u32::from(len));
+            }
+        }
+        // Enforce Kraft inequality (RFC 1951 §3.2.2): sum(counts[b] * 2^-b) <= 1.
+        // Reject oversubscribed trees and incomplete trees with max_bits > 1
+        // (matching zlib inftrees.c: empty and 1-symbol length-1 tables remain valid).
+        if max_bits > 0 {
+            let max_bits_usize =
+                usize::try_from(max_bits).map_err(|_| "odb deflate: invalid Huffman bit length")?;
+            let mut left = 1u32;
+            for &c in &counts[1..=max_bits_usize] {
+                left <<= 1;
+                let count = u32::from(c);
+                if count > left {
+                    return Err("odb deflate: oversubscribed Huffman tree".into());
+                }
+                left -= count;
+            }
+            if left > 0 && max_bits > 1 {
+                return Err("odb deflate: incomplete Huffman tree".into());
             }
         }
         let mut offsets = [0usize; 16];
         let mut total = 0usize;
         for bits in 1..16 {
             offsets[bits] = total;
-            total += usize::from(counts[bits]);
+            total = total
+                .checked_add(usize::from(counts[bits]))
+                .ok_or("odb deflate: Huffman table size overflow")?;
         }
         let mut symbols = vec![0u16; total];
         for (sym, &len) in lengths.iter().enumerate() {
             if len > 0 {
                 let slot = offsets[usize::from(len)];
-                symbols[slot] = sym as u16;
+                symbols[slot] =
+                    u16::try_from(sym).map_err(|_| "odb deflate: Huffman symbol overflow")?;
                 offsets[usize::from(len)] += 1;
             }
         }
@@ -559,23 +602,35 @@ impl HuffTable {
     }
 
     fn decode(&self, br: &mut BitReader<'_>) -> Fallible<u16> {
-        let mut code = 0i32;
-        let mut first = 0i32;
+        let mut code = 0u32;
+        let mut first = 0u32;
         let mut index = 0usize;
         for bits in 1..=self.max_bits {
-            code |= br.read_bits(1)? as i32;
-            let count = i32::from(self.counts[bits as usize]);
-            if code - count < first {
-                let slot = index + (code - first) as usize;
+            let bits_idx =
+                usize::try_from(bits).map_err(|_| "odb deflate: invalid Huffman bit length")?;
+            code = (code << 1) | br.read_bits(1)?;
+            let count = u32::from(self.counts[bits_idx]);
+            if let Some(offset) = code.checked_sub(first)
+                && offset < count
+            {
+                let offset_usize =
+                    usize::try_from(offset).map_err(|_| "odb deflate: Huffman slot overflow")?;
+                let slot = index
+                    .checked_add(offset_usize)
+                    .ok_or("odb deflate: Huffman slot overflow")?;
                 return self
                     .symbols
                     .get(slot)
                     .copied()
                     .ok_or_else(|| "odb deflate: invalid Huffman symbol".into());
             }
-            index += count as usize;
-            first = (first + count) << 1;
-            code <<= 1;
+            index = index
+                .checked_add(usize::from(self.counts[bits_idx]))
+                .ok_or("odb deflate: Huffman index overflow")?;
+            first = first
+                .checked_add(count)
+                .and_then(|v| v.checked_shl(1))
+                .ok_or("odb deflate: Huffman code overflow")?;
         }
         Err("odb deflate: Huffman code not found".into())
     }
@@ -593,7 +648,11 @@ fn inflate(br: &mut BitReader<'_>, out: &mut Vec<u8>) -> Fallible<()> {
                 if len != !nlen {
                     return Err("odb deflate: stored block length mismatch".into());
                 }
-                if out.len().saturating_add(usize::from(len)) > MAX_TAR_BYTES {
+                if out
+                    .len()
+                    .checked_add(usize::from(len))
+                    .is_none_or(|n| n > MAX_TAR_BYTES)
+                {
                     return Err("odb deflate: output exceeds bound".into());
                 }
                 for _ in 0..len {
@@ -612,9 +671,18 @@ fn inflate(br: &mut BitReader<'_>, out: &mut Vec<u8>) -> Fallible<()> {
                 inflate_huffman(br, &lit_tbl, &dist_tbl, out)?;
             }
             2 => {
-                let hlit = br.read_bits(5)? as usize + 257;
-                let hdist = br.read_bits(5)? as usize + 1;
-                let hclen = br.read_bits(4)? as usize + 4;
+                let hlit = usize::try_from(br.read_bits(5)?)
+                    .map_err(|_| "odb deflate: header overflow")?
+                    .checked_add(257)
+                    .ok_or("odb deflate: header overflow")?;
+                let hdist = usize::try_from(br.read_bits(5)?)
+                    .map_err(|_| "odb deflate: header overflow")?
+                    .checked_add(1)
+                    .ok_or("odb deflate: header overflow")?;
+                let hclen = usize::try_from(br.read_bits(4)?)
+                    .map_err(|_| "odb deflate: header overflow")?
+                    .checked_add(4)
+                    .ok_or("odb deflate: header overflow")?;
                 const CL_ORDER: [usize; 19] = [
                     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
                 ];
@@ -623,7 +691,9 @@ fn inflate(br: &mut BitReader<'_>, out: &mut Vec<u8>) -> Fallible<()> {
                     cl_lens[idx] = br.read_bits(3)? as u8;
                 }
                 let cl_tbl = HuffTable::build(&cl_lens)?;
-                let total = hlit + hdist;
+                let total = hlit
+                    .checked_add(hdist)
+                    .ok_or("odb deflate: header overflow")?;
                 let mut lens = Vec::with_capacity(total);
                 while lens.len() < total {
                     let sym = cl_tbl.decode(br)?;
@@ -633,22 +703,37 @@ fn inflate(br: &mut BitReader<'_>, out: &mut Vec<u8>) -> Fallible<()> {
                             let prev = *lens
                                 .last()
                                 .ok_or("odb deflate: repeat length with no previous")?;
-                            let rep = br.read_bits(2)? as usize + 3;
+                            let rep = usize::try_from(br.read_bits(2)?)
+                                .map_err(|_| "odb deflate: repeat overflow")?
+                                .checked_add(3)
+                                .ok_or("odb deflate: repeat overflow")?;
+                            if lens.len().checked_add(rep).is_none_or(|n| n > total) {
+                                return Err("odb deflate: code lengths overran table".into());
+                            }
                             lens.extend(std::iter::repeat_n(prev, rep));
                         }
                         17 => {
-                            let rep = br.read_bits(3)? as usize + 3;
+                            let rep = usize::try_from(br.read_bits(3)?)
+                                .map_err(|_| "odb deflate: repeat overflow")?
+                                .checked_add(3)
+                                .ok_or("odb deflate: repeat overflow")?;
+                            if lens.len().checked_add(rep).is_none_or(|n| n > total) {
+                                return Err("odb deflate: code lengths overran table".into());
+                            }
                             lens.extend(std::iter::repeat_n(0u8, rep));
                         }
                         18 => {
-                            let rep = br.read_bits(7)? as usize + 11;
+                            let rep = usize::try_from(br.read_bits(7)?)
+                                .map_err(|_| "odb deflate: repeat overflow")?
+                                .checked_add(11)
+                                .ok_or("odb deflate: repeat overflow")?;
+                            if lens.len().checked_add(rep).is_none_or(|n| n > total) {
+                                return Err("odb deflate: code lengths overran table".into());
+                            }
                             lens.extend(std::iter::repeat_n(0u8, rep));
                         }
                         _ => return Err("odb deflate: invalid code length symbol".into()),
                     }
-                }
-                if lens.len() != total {
-                    return Err("odb deflate: code lengths overran table".into());
                 }
                 let lit_tbl = HuffTable::build(&lens[..hlit])?;
                 let dist_tbl = HuffTable::build(&lens[hlit..])?;
@@ -680,19 +765,29 @@ fn inflate_huffman(
             return Ok(());
         } else if sym <= 285 {
             let lidx = usize::from(sym - 257);
-            let length =
-                usize::from(LEN_BASE[lidx]) + br.read_bits(u32::from(LEN_EXTRA[lidx]))? as usize;
+            let extra_len = usize::try_from(br.read_bits(u32::from(LEN_EXTRA[lidx]))?)
+                .map_err(|_| "odb deflate: length overflow")?;
+            let length = usize::from(LEN_BASE[lidx])
+                .checked_add(extra_len)
+                .ok_or("odb deflate: length overflow")?;
             let dsym = dist_tbl.decode(br)?;
             if dsym >= 30 {
                 return Err("odb deflate: invalid distance symbol".into());
             }
             let didx = usize::from(dsym);
-            let dist =
-                usize::from(DIST_BASE[didx]) + br.read_bits(u32::from(DIST_EXTRA[didx]))? as usize;
+            let extra_dist = usize::try_from(br.read_bits(u32::from(DIST_EXTRA[didx]))?)
+                .map_err(|_| "odb deflate: distance overflow")?;
+            let dist = usize::from(DIST_BASE[didx])
+                .checked_add(extra_dist)
+                .ok_or("odb deflate: distance overflow")?;
             if dist == 0 || dist > out.len() {
                 return Err("odb deflate: distance past start of output".into());
             }
-            if out.len().saturating_add(length) > MAX_TAR_BYTES {
+            if out
+                .len()
+                .checked_add(length)
+                .is_none_or(|n| n > MAX_TAR_BYTES)
+            {
                 return Err("odb deflate: output exceeds bound".into());
             }
             for _ in 0..length {
@@ -2029,6 +2124,225 @@ mod tests {
 
         let back = unpack_tgz(&a)?;
         assert_eq!(back, entries);
+        Ok(())
+    }
+
+    /// Build a raw 512-byte ustar header with an arbitrary raw octal size field
+    /// (bypassing `encode_tar` bounds) and a valid header checksum.
+    fn raw_tar_header(name: &str, octal_size: &str, typeflag: u8) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        copy_bytes(&mut h[0..100], name.as_bytes());
+        write_octal(&mut h[100..108], 0o644);
+        write_octal(&mut h[108..116], 0);
+        write_octal(&mut h[116..124], 0);
+        copy_bytes(&mut h[124..136], octal_size.as_bytes());
+        write_octal(&mut h[136..148], 0);
+        for b in &mut h[148..156] {
+            *b = b' ';
+        }
+        h[156] = typeflag;
+        copy_bytes(&mut h[257..263], b"ustar\0");
+        copy_bytes(&mut h[263..265], b"00");
+        let sum: u64 = h.iter().map(|b| u64::from(*b)).sum();
+        let cksum = format!("{sum:06o}\0 ");
+        copy_bytes(&mut h[148..156], cksum.as_bytes());
+        h
+    }
+
+    #[test]
+    fn huff_table_rejects_oversubscribed_and_incomplete_trees() -> Fallible<()> {
+        // Oversubscribed trees violate Kraft inequality and must return Err, never panic.
+        for bad in [
+            &[1u8, 1, 1][..],
+            &[1, 2, 2, 2][..],
+            &[2, 2, 2, 2, 2][..],
+            &[1, 1, 2][..],
+            &[16][..],
+            &[255][..],
+        ] {
+            assert!(
+                HuffTable::build(bad).is_err(),
+                "expected oversubscribed/invalid lengths {bad:?} to fail"
+            );
+        }
+
+        // Incomplete trees with max_bits > 1 are also rejected.
+        assert!(HuffTable::build(&[2, 0, 0]).is_err());
+        assert!(HuffTable::build(&[2, 2, 0]).is_err());
+
+        // Complete tree builds and decodes cleanly.
+        let complete = HuffTable::build(&[1, 1])?;
+        let mut br = BitReader::new(&[0b0000_0010]);
+        assert_eq!(complete.decode(&mut br)?, 0);
+        assert_eq!(complete.decode(&mut br)?, 1);
+
+        // Single-symbol length-1 tree is valid (e.g. single distance code),
+        // and decoding the unused bit '1' returns Err rather than panicking.
+        let single = HuffTable::build(&[1])?;
+        let mut br_one = BitReader::new(&[0b0000_0001]);
+        assert!(single.decode(&mut br_one).is_err());
+
+        // Empty tree is valid (e.g. unused distance table); decoding returns Err.
+        let empty = HuffTable::build(&[0, 0])?;
+        let mut br_empty = BitReader::new(&[0x00]);
+        assert!(empty.decode(&mut br_empty).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deflate_dynamic_oversubscribed_huffman_returns_err_not_panic() {
+        // Construct a gzip stream with a dynamic Huffman block (BFINAL=1, BTYPE=2)
+        // whose code-length table has 4 symbols all of bit length 1 (oversubscribed!).
+        let mut deflate = Vec::new();
+        {
+            let mut bw = BitWriter::new(&mut deflate);
+            bw.write_bits(1, 1); // BFINAL = 1
+            bw.write_bits(2, 2); // BTYPE = 2 (dynamic Huffman)
+            bw.write_bits(0, 5); // HLIT = 257
+            bw.write_bits(0, 5); // HDIST = 1
+            bw.write_bits(0, 4); // HCLEN = 4
+            // 4 code-length symbols all assigned length 1 -> Kraft sum = 4 * 0.5 = 2 > 1.
+            for _ in 0..4 {
+                bw.write_bits(1, 3);
+            }
+            bw.write_bits(0, 16); // trailing payload bits
+            bw.finish();
+        }
+        let mut gz = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
+        gz.extend_from_slice(&deflate);
+        gz.extend_from_slice(&[0u8; 8]); // dummy trailer
+        let err = unpack_tgz(&gz).err();
+        assert!(
+            err.as_ref()
+                .is_some_and(|e| e.to_string().contains("oversubscribed")),
+            "expected oversubscribed error, got {err:?}"
+        );
+
+        // Also test a valid code-length table that emits an oversubscribed lit/len table
+        // (257 literals all assigned length 1).
+        let mut deflate2 = Vec::new();
+        {
+            let mut bw = BitWriter::new(&mut deflate2);
+            bw.write_bits(1, 1); // BFINAL = 1
+            bw.write_bits(2, 2); // BTYPE = 2
+            bw.write_bits(0, 5); // HLIT = 257
+            bw.write_bits(0, 5); // HDIST = 1
+            bw.write_bits(15, 4); // HCLEN = 19
+            // CL_ORDER: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+            // Assign bit length 1 to symbol 16 (idx 0) and symbol 1 (idx 17) -> complete 2-sym tree:
+            // symbol 1 -> code 0, symbol 16 -> code 1 (Wait: canonical orders by symbol value:
+            // symbol 1 < symbol 16, so symbol 1 gets code 0 and symbol 16 gets code 1).
+            for order_pos in 0..19 {
+                let len = if order_pos == 0 || order_pos == 17 {
+                    1
+                } else {
+                    0
+                };
+                bw.write_bits(len, 3);
+            }
+            // Emit symbol 1 (code 0) once, then repeat with symbol 16 (code 1) + 2 extra bits (3..6 reps).
+            // 258 total entries: 1 + 42*6 + 5 = 258 (all length 1 -> massively oversubscribed!).
+            bw.write_bits(0, 1); // lit len[0] = 1
+            for _ in 0..42 {
+                bw.write_bits(1, 1); // sym 16
+                bw.write_bits(3, 2); // repeat 6 times
+            }
+            bw.write_bits(1, 1); // sym 16
+            bw.write_bits(2, 2); // repeat 5 times -> total = 1 + 252 + 5 = 258
+            bw.finish();
+        }
+        let mut gz2 = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
+        gz2.extend_from_slice(&deflate2);
+        gz2.extend_from_slice(&[0u8; 8]);
+        let err2 = unpack_tgz(&gz2).err();
+        assert!(
+            err2.as_ref()
+                .is_some_and(|e| e.to_string().contains("oversubscribed")),
+            "expected oversubscribed lit table error, got {err2:?}"
+        );
+    }
+
+    #[test]
+    fn tar_rejects_extreme_sizes_and_boundary_offsets() {
+        // 1. Maximum 11-digit octal size (0o77777777777 = 8 GiB - 1), regular file & directory.
+        for typeflag in [b'0', b'5', b'x'] {
+            let mut tar = Vec::new();
+            tar.extend_from_slice(&raw_tar_header("a/b", "77777777777", typeflag));
+            tar.extend_from_slice(&[0u8; 1024]);
+            assert!(
+                decode_tar(&tar).is_err(),
+                "typeflag {typeflag} with 8 GiB size must fail cleanly"
+            );
+        }
+
+        // 2. 12-digit octal size exceeding u64::MAX / usize::MAX-512 boundaries.
+        for octal in [
+            "177777777777", // 64 GiB - 1 (overflows 32-bit usize)
+            "777777777777", // 68 GiB - 1
+            "1777777777777777777777",
+        ] {
+            let mut tar = Vec::new();
+            tar.extend_from_slice(&raw_tar_header("a/b", octal, b'0'));
+            tar.extend_from_slice(&[0u8; 1024]);
+            assert!(
+                decode_tar(&tar).is_err(),
+                "extreme octal size {octal} must fail cleanly"
+            );
+        }
+
+        // 3. Exact boundary: 512-byte header with size = 1, but 0 payload bytes following.
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&raw_tar_header("a/b", "00000000001", b'0'));
+        assert!(decode_tar(&truncated).is_err());
+
+        // 4. Exact boundary: 512-byte header + 1 byte payload (unpadded trailing entry) succeeds
+        // without panicking on next loop iteration.
+        let mut unpadded = Vec::new();
+        unpadded.extend_from_slice(&raw_tar_header("a/b", "00000000001", b'0'));
+        unpadded.push(b'Z');
+        let parsed = decode_tar(&unpadded);
+        assert!(parsed.is_ok(), "unpadded 1-byte entry: {parsed:?}");
+        if let Ok(map) = parsed {
+            assert_eq!(map.get("a/b").map(Vec::as_slice), Some(&b"Z"[..]));
+        }
+
+        // 5. Trailing garbage shorter than 512 bytes does not panic.
+        let mut trailing = Vec::new();
+        trailing.extend_from_slice(&raw_tar_header("a/b", "00000000000", b'0'));
+        trailing.extend_from_slice(&[0xAA; 100]);
+        assert!(decode_tar(&trailing).is_ok());
+    }
+
+    #[test]
+    fn malformed_gzip_and_fuzz_mutations_never_panic() -> Fallible<()> {
+        // FEXTRA with xlen = u16::MAX on a tiny buffer.
+        let mut bad_fextra = vec![0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 3];
+        bad_fextra.extend_from_slice(&u16::MAX.to_le_bytes());
+        bad_fextra.extend_from_slice(&[0u8; 8]);
+        assert!(unpack_tgz(&bad_fextra).is_err());
+
+        // FHCRC pushing pos into trailer.
+        let mut bad_fhcrc = vec![0x1f, 0x8b, 0x08, 0x02, 0, 0, 0, 0, 0, 3];
+        bad_fhcrc.extend_from_slice(&[0u8; 9]);
+        assert!(unpack_tgz(&bad_fhcrc).is_err());
+
+        // Deterministic byte-flip and truncation fuzzing over a real tgz.
+        let mut entries = BTreeMap::new();
+        entries.insert("board/misc/info".into(), b"UNITS=MM\n".to_vec());
+        let valid = pack_tgz(&entries)?;
+
+        // Truncate at every prefix length.
+        for len in 0..valid.len() {
+            let _ = unpack_tgz(&valid[..len]);
+        }
+        // Flip every byte to 0xFF and 0x00 and XOR with 0x55.
+        for i in 0..valid.len() {
+            for replacement in [0x00u8, 0xFF, valid[i] ^ 0x55] {
+                let mut mutated = valid.clone();
+                mutated[i] = replacement;
+                let _ = unpack_tgz(&mutated);
+            }
+        }
         Ok(())
     }
 }
