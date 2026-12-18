@@ -873,6 +873,10 @@ fn gate_3d_esp32_wave1_floorplan_and_layout_visual_verification() -> Fallible {
         "SparkRoute 2.0 must finish with 0 open connections"
     );
     let mut routed_engine = Engine::from_file(file)?;
+    for request in plan.pin_swaps {
+        let rev = routed_engine.revision();
+        routed_engine.apply(rev, Operation::pin_swap(request))?;
+    }
     let rev = routed_engine.revision();
     routed_engine.apply(
         rev,
