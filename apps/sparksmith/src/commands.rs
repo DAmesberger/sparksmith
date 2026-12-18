@@ -658,6 +658,8 @@ pub enum Action {
     PcbArrange(PcbArrange),
     /// Make a block of the selected parts (`block.add`).
     MakeBlock,
+    /// Enter interactive Pin-Swap Mode (`pcb.pin-swap`).
+    PcbPinSwap,
     /// A key of a gesture: shown, never run from the palette.
     Key,
 }
@@ -835,6 +837,7 @@ impl Command {
             Action::PcbArrange(PcbArrange::Align(_)) => "entry/layout.align",
             Action::PcbArrange(PcbArrange::Distribute(_)) => "entry/layout.distribute",
             Action::MakeBlock => "entry/block.add",
+            Action::PcbPinSwap => "panel/layout",
             Action::Key => match self.context {
                 Context::Component | Context::Symbol | Context::Footprint => "panel/component",
                 Context::Schematic | Context::SchematicWire => "panel/schematic",
@@ -2259,16 +2262,10 @@ fn defaults() -> Vec<Command> {
         .chord(Chord::key(K::T))
         .icon("dimension")
         .keywords("meander length match skew serpentine trombone accordion"),
-        tool(
-            "pcb.pin-swap",
-            "Swap pin…",
-            C::PcbLayout,
-            Workspace::Pcb,
-            "pin-swap",
-        )
-        .chord(Chord::key(K::S).with_shift())
-        .icon("pattern_flip")
-        .keywords("pin swap mux alternate function ratsnest untangle schematic"),
+        Command::new("pcb.pin-swap", "Swap pin…", C::PcbLayout, Action::PcbPinSwap)
+            .chord(Chord::key(K::S).with_shift())
+            .icon("pattern_flip")
+            .keywords("pin swap mux alternate function ratsnest untangle schematic"),
         // Board-only parts (fiducials, mounting holes, logos) from the
         // Place palette; P is Fill's here, so C for Component.
         tool(

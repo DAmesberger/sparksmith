@@ -513,10 +513,14 @@ fn split_button(ui: &mut Ui, rect: Rect, tool: &Tool) -> Option<&'static str> {
                 for variant in &tool.menu {
                     if overflow_item(ui, variant).clicked() && variant.enabled {
                         clicked = Some(variant.id);
+                        ui.close();
                     }
                 }
             });
         });
+    if clicked.is_some() {
+        Container::close_all_popups(ui.ctx());
+    }
     clicked
 }
 
@@ -1113,12 +1117,16 @@ fn group_row(ui: &mut Ui, area: Rect, ribbon: &Ribbon) -> Option<&'static str> {
                                 }) {
                                     if overflow_item(ui, tool).clicked() && tool.enabled {
                                         clicked = Some(tool.id);
+                                        ui.close();
                                     }
                                 }
                             }
                         });
                     });
             });
+        if clicked.is_some() {
+            Container::close_all_popups(ui.ctx());
+        }
     }
     clicked
 }

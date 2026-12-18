@@ -2242,9 +2242,6 @@ impl PcbEditor {
                     return Some(op);
                 }
             }
-            "refill" if self.selected_pad.is_some() && !self.is_3d() => {
-                self.trigger_pin_swap_command(engine.project());
-            }
             "refill" if !engine.project().fills.is_empty() => {
                 return Some(Operation::Fill(layout::fill::FillCommand::Refill {
                     target: layout::fill::RefillTarget::All,
@@ -3528,7 +3525,10 @@ impl PcbEditor {
                     Tool::Keepout => "Keepout (A arcs, Enter closes)",
                     Tool::Text => "Text",
                     Tool::Tune => "Tune",
-                    Tool::PinSwap => "Swap pin (click green target pad, Esc cancels)",
+                    Tool::PinSwap if self.pin_swap.is_some() => {
+                        "Swap pin (click green target pad, Esc cancels)"
+                    }
+                    Tool::PinSwap => "Swap pin (click a pad to swap, Esc cancels)",
                     Tool::Dimension => "Dimension",
                     Tool::Select if corner_hint.is_some() => {
                         corner_hint.as_deref().unwrap_or("Select / move")
