@@ -204,6 +204,26 @@ pub fn parse_printed_value(
     }
 }
 
+fn condition_key(conditions: &[String]) -> Vec<String> {
+    let mut keys: Vec<String> = conditions
+        .iter()
+        .map(|c| {
+            c.trim()
+                .trim_start_matches('@')
+                .trim()
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .map(|ch| if matches!(ch, '\u{2212}' | '\u{2013}') { '-' } else { ch })
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|c| !c.is_empty())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 fn collect_conditions(explicit: &[String], inline: Vec<String>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for raw in explicit.iter().map(String::as_str).chain(inline.iter().map(String::as_str)) {
@@ -311,7 +331,7 @@ pub(crate) fn apply_datasheet(
     let draft = document.drafts.get(component).ok_or_else(|| {
         Error::Invalid("Draft the component before adding datasheet ratings".into())
     })?;
-    let mut seen_fields = BTreeSet::new();
+    let mut seen_specs = BTreeSet::new();
     for rating in &sheet.ratings {
         let field = std_fields
             .local(library, &rating.field)
@@ -337,9 +357,10 @@ pub(crate) fn apply_datasheet(
         })?;
         let conditions = collect_conditions(&rating.conditions, inline_conditions)?;
         let citation = validate_citation(rating.citation.as_ref())?;
-        if !seen_fields.insert(field.id) {
+        let cond_key = condition_key(&conditions);
+        if !seen_specs.insert((field.id, cond_key.clone())) {
             return Err(Error::Invalid(format!(
-                "Repeated rating ‘{}’",
+                "Repeated rating ‘{}’ for the same operating conditions",
                 rating.field
             )));
         }
@@ -351,7 +372,11 @@ pub(crate) fn apply_datasheet(
             conditions,
             citation,
         };
-        if let Some(existing) = part.specs.iter_mut().find(|s| s.field.id == field.id) {
+        if let Some(existing) = part
+            .specs
+            .iter_mut()
+            .find(|s| s.field.id == field.id && condition_key(&s.conditions) == cond_key)
+        {
             *existing = spec;
         } else {
             part.specs.push(spec);
@@ -1273,6 +1298,120 @@ mod tests {
         assert_eq!(printed.kind, None);
         assert!(printed.conditions.is_empty());
         assert_eq!(printed.citation, None);
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_conditioned_specs_for_same_field_persist_and_publish_while_same_condition_duplicates_fail()
+    -> Result<()> {
+        let (mut engine, comp) = demo_drafted_component()?;
+        let (part_id, part) = draft_part_with_ratings(
+            &mut engine,
+            comp,
+            "Winbond",
+            "W25Q128JVSIQ",
+            "W25Q128JV.pdf",
+            vec![
+                PrintedRating {
+                    field: "Frequency".into(),
+                    value: "133 MHz".into(),
+                    meaning: SpecMeaning::MaximumLimit,
+                    kind: Some(RatingKind::Limit),
+                    conditions: vec!["VCC = 3.0–3.6 V".into()],
+                    citation: Some(SpecCitation {
+                        page: Some(61),
+                        location: Some("9.2".into()),
+                        quote: Some("FR = 133MHz, fR = 50MHz 3.0 3.6 V".into()),
+                    }),
+                },
+                PrintedRating {
+                    field: "Frequency".into(),
+                    value: "104 MHz".into(),
+                    meaning: SpecMeaning::MaximumLimit,
+                    kind: Some(RatingKind::Limit),
+                    conditions: vec!["VCC = 2.7–3.0 V".into()],
+                    citation: Some(SpecCitation {
+                        page: Some(61),
+                        location: Some("9.2".into()),
+                        quote: Some("FR = 104MHz, fR = 50MHz 2.7 3.0 V".into()),
+                    }),
+                },
+            ],
+        )?;
+        assert_eq!(part.specs.len(), 2);
+        assert!(part.specs.iter().any(|s| {
+            s.conditions == vec!["VCC = 3.0–3.6 V"]
+                && matches!(&s.value, FieldValue::Quantity { si, .. } if si.to_string() == "133000000")
+        }));
+        assert!(part.specs.iter().any(|s| {
+            s.conditions == vec!["VCC = 2.7–3.0 V"]
+                && matches!(&s.value, FieldValue::Quantity { si, .. } if si.to_string() == "104000000")
+        }));
+        // Publishing succeeds without PartSpecDuplicate.
+        engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::Publish {
+                drafts: vec![comp, part_id],
+                close: true,
+            }),
+        )?;
+
+        // Two unconditioned specs for the same field must still be rejected.
+        let (mut engine2, comp2) = demo_drafted_component()?;
+        let dup_unconditioned = draft_part_with_ratings(
+            &mut engine2,
+            comp2,
+            "Winbond",
+            "W25Q128JVSIQ",
+            "W25Q128JV.pdf",
+            vec![
+                PrintedRating {
+                    field: "Frequency".into(),
+                    value: "133 MHz".into(),
+                    meaning: SpecMeaning::MaximumLimit,
+                    kind: Some(RatingKind::Limit),
+                    conditions: Vec::new(),
+                    citation: None,
+                },
+                PrintedRating {
+                    field: "Frequency".into(),
+                    value: "104 MHz".into(),
+                    meaning: SpecMeaning::MaximumLimit,
+                    kind: Some(RatingKind::Limit),
+                    conditions: Vec::new(),
+                    citation: None,
+                },
+            ],
+        );
+        assert!(dup_unconditioned.is_err());
+
+        // Same normalized condition set (only dash/spacing difference) must also be rejected.
+        let dup_same_cond = draft_part_with_ratings(
+            &mut engine2,
+            comp2,
+            "Winbond",
+            "W25Q128JVSIQ",
+            "W25Q128JV.pdf",
+            vec![
+                PrintedRating {
+                    field: "Frequency".into(),
+                    value: "133 MHz".into(),
+                    meaning: SpecMeaning::MaximumLimit,
+                    kind: Some(RatingKind::Limit),
+                    conditions: vec!["VCC = 3.0–3.6 V".into()],
+                    citation: None,
+                },
+                PrintedRating {
+                    field: "Frequency".into(),
+                    value: "104 MHz".into(),
+                    meaning: SpecMeaning::MaximumLimit,
+                    kind: Some(RatingKind::Limit),
+                    conditions: vec!["vcc=3.0-3.6v".into()],
+                    citation: None,
+                },
+            ],
+        );
+        assert!(dup_same_cond.is_err());
         Ok(())
     }
 }

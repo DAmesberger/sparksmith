@@ -440,13 +440,83 @@ fn numeric_tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// Normalize spaces and Unicode minus for matching condition expressions against a source line.
+/// Normalize spaces and Unicode minus/en-dash for matching condition expressions against a source line.
 fn compact_condition(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_whitespace())
-        .map(|c| if c == '\u{2212}' { '-' } else { c })
+        .map(|c| if matches!(c, '\u{2212}' | '\u{2013}') { '-' } else { c })
         .collect::<String>()
         .to_ascii_lowercase()
+}
+
+/// Canonical deduplicated set of normalized operating conditions for one rating.
+fn condition_key(conditions: &[String]) -> Vec<String> {
+    let mut key: Vec<String> = conditions
+        .iter()
+        .map(|c| compact_condition(c.trim().trim_start_matches('@').trim()))
+        .filter(|c| !c.is_empty())
+        .collect();
+    key.sort();
+    key.dedup();
+    key
+}
+
+/// Collapse runs of whitespace (spaces, tabs, single line breaks, NBSP) to a
+/// single ASCII space and normalize Unicode minus (`−`) to ASCII `-`.
+fn normalize_evidence(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            out.push(if ch == '\u{2212}' { '-' } else { ch });
+        }
+    }
+    out
+}
+
+/// Split `page` into paragraphs separated by blank lines (never bridging across
+/// blank-line paragraph breaks), then yield each 1-, 2-, or 3-line sliding
+/// window normalized with [`normalize_evidence`].
+fn candidate_windows(page: &str) -> Vec<String> {
+    let mut paragraphs: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for raw in page.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(core::mem::take(&mut current));
+            }
+        } else {
+            current.push(trimmed);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+
+    let mut windows = Vec::new();
+    for para in &paragraphs {
+        for start in 0..para.len() {
+            let max_len = 3.min(para.len() - start);
+            for len in 1..=max_len {
+                let mut joined = String::new();
+                for line in &para[start..start + len] {
+                    for word in line.split_whitespace() {
+                        if !joined.is_empty() {
+                            joined.push(' ');
+                        }
+                        for ch in word.chars() {
+                            joined.push(if ch == '\u{2212}' { '-' } else { ch });
+                        }
+                    }
+                }
+                windows.push(joined);
+            }
+        }
+    }
+    windows
 }
 
 /// Check that a token appears in `haystack` starting at or after `from` with
@@ -488,24 +558,29 @@ fn find_bounded_token(haystack: &str, token: &str, from: usize, is_unit: bool) -
     None
 }
 
-/// Verify that `row.value` appears inside `row.quote` (as a verbatim value or
+/// Verify that `value` appears inside `quote` (as a verbatim value or
 /// as table-separated bounded number + unit tokens) with safe boundaries on
-/// `line`. Returns the matched byte range in `line` when contiguous, or
-/// `Some(quote_range)` for table-separated matches.
-fn match_value_on_line(row: &Rating, line: &str, quote_start: usize) -> Option<(usize, usize)> {
-    let quote_end = quote_start + row.quote.len();
+/// normalized `line`. Returns the matched byte range in `line` when contiguous,
+/// or an empty span for table-separated matches.
+fn match_value_on_line(
+    value: &str,
+    quote: &str,
+    line: &str,
+    quote_start: usize,
+) -> Option<(usize, usize)> {
+    let quote_end = quote_start + quote.len();
     let quote_slice = line.get(quote_start..quote_end)?;
 
     // Path A: verbatim value substring inside the quote.
-    if quote_slice.contains(&row.value) {
+    if quote_slice.contains(value) {
         let mut cursor = quote_start;
-        while let Some(rel) = line.get(cursor..quote_end)?.find(&row.value) {
+        while let Some(rel) = line.get(cursor..quote_end)?.find(value) {
             let start = cursor + rel;
-            let end = start + row.value.len();
+            let end = start + value.len();
             let left = &line[..start];
             let right = &line[end..];
             let signed =
-                row.value.starts_with(['+', '-', '\u{2212}', '±']) || row.value.starts_with("+/-");
+                value.starts_with(['+', '-', '\u{2212}', '±']) || value.starts_with("+/-");
             let left_ok = if signed {
                 !left.ends_with(char::is_alphanumeric)
                     && !left.trim_end().ends_with(['.', '±', '<', '>', '≤', '≥'])
@@ -526,10 +601,10 @@ fn match_value_on_line(row: &Rating, line: &str, quote_start: usize) -> Option<(
         }
     }
 
-    // Path B: table-separated value and column unit inside `row.quote`, e.g.
+    // Path B: table-separated value and column unit inside `quote`, e.g.
     // "Output Voltage AP2112-3.3 3.234 3.3 3.366 V" for "3.3 V", or
     // "Supply Voltage 3 30 V" for "3–30 V", or "Operating Temperature -40 85 °C" for "-40 to +85 °C".
-    if let Some((low, high)) = split_range_text(&row.value) {
+    if let Some((low, high)) = split_range_text(value) {
         let (high_num, unit) = split_number_unit(high)?;
         if unit.is_empty() {
             return None;
@@ -550,12 +625,12 @@ fn match_value_on_line(row: &Rating, line: &str, quote_start: usize) -> Option<(
             .filter(|&e| e <= quote_end)?;
         let after_unit = find_bounded_token(line, unit, after_high, true)
             .filter(|&e| e <= quote_end)?;
-        // Return an empty value span so `cited` still inspects every token inside `row.quote`
+        // Return an empty value span so `cited` still inspects every token inside `quote`
         // (rejecting wrong variant codes such as AP2112-1.8 inside the quote).
         return Some((after_unit, after_unit));
     }
 
-    let (num, unit) = split_number_unit(&row.value)?;
+    let (num, unit) = split_number_unit(value)?;
     if unit.is_empty() {
         return None;
     }
@@ -569,8 +644,9 @@ fn is_bare_number_token(word: &str) -> bool {
     if clean.is_empty() {
         return false;
     }
+    let clean = clean.strip_suffix('%').unwrap_or(clean);
     let rest = clean
-        .strip_prefix(['+', '-', '\u{2212}', '±'])
+        .strip_prefix(['*', '×', '+', '-', '\u{2212}', '±'])
         .unwrap_or(clean);
     let mut digits = 0usize;
     let mut dots = 0usize;
@@ -588,20 +664,24 @@ fn is_bare_number_token(word: &str) -> bool {
 
 // Check boundaries on the source itself, so a truncated quote cannot
 // turn -13.3 V into 3.3 V or 500 mAh into 500 mA, while supporting signed,
-// ranged, condition-dependent and Min/Typ/Max table rows.
+// ranged, condition-dependent and Min/Typ/Max table rows (including lines
+// wrapped within the same paragraph).
 fn cited(row: &Rating, page: &str, mpn: &str) -> bool {
+    let norm_label = normalize_evidence(&row.label);
+    let norm_value = normalize_evidence(&row.value);
+    let norm_quote = normalize_evidence(&row.quote);
     if allowed_field(&row.field, &row.meaning, &row.kind, &row.label).is_none()
-        || row.label.trim().is_empty()
+        || norm_label.is_empty()
         || row.field.trim().is_empty()
-        || !row.label.chars().any(char::is_alphabetic)
-        || !row.quote.contains(&row.label)
-        || row.value.contains(row.label.trim())
-        || row.label.contains(&row.value)
+        || !norm_label.chars().any(char::is_alphabetic)
+        || norm_quote.is_empty()
+        || !norm_quote.contains(&norm_label)
+        || norm_value.contains(&norm_label)
+        || norm_label.contains(&norm_value)
         || row.value.trim() != row.value
         || row.value.contains('@')
-        || !row.value.chars().any(|c| c.is_ascii_digit())
-        || !row
-            .value
+        || !norm_value.chars().any(|c| c.is_ascii_digit())
+        || !norm_value
             .chars()
             .any(|c| c.is_alphabetic() || matches!(c, '°' | 'Ω'))
     {
@@ -613,19 +693,21 @@ fn cited(row: &Rating, page: &str, mpn: &str) -> bool {
         .iter()
         .flat_map(|c| numeric_tokens(c))
         .collect();
-    let value_numbers: Vec<String> = numeric_tokens(&row.value);
+    let value_numbers: Vec<String> = numeric_tokens(&norm_value);
 
-    page.lines().any(|line| {
-        let Some(quote_start) = line.find(&row.quote) else {
+    candidate_windows(page).iter().any(|line| {
+        let Some(quote_start) = line.find(&norm_quote) else {
             return false;
         };
-        let quote_end = quote_start + row.quote.len();
+        let quote_end = quote_start + norm_quote.len();
         // Reject alternative choice slashes ("3.3 V / 5 V"); compound units
         // like "V/µs" have no spaces around '/'.
         if line.contains(" / ") {
             return false;
         }
-        let Some((val_start, val_end)) = match_value_on_line(row, line, quote_start) else {
+        let Some((val_start, val_end)) =
+            match_value_on_line(&norm_value, &norm_quote, line, quote_start)
+        else {
             return false;
         };
         // Every declared condition must be supported by the source line.
@@ -643,7 +725,7 @@ fn cited(row: &Rating, page: &str, mpn: &str) -> bool {
         // Check every word outside the matched value span:
         // - Outside `row.quote`: only `mpn` or declared condition tokens may carry digits.
         // - Inside `row.quote`: also allow matched value numbers, condition tokens, `mpn`,
-        //   and bare numeric Min/Typ/Max table column siblings.
+        //   and bare numeric/percentage Min/Typ/Max table column siblings.
         let check_segment = |segment: &str, inside_quote: bool| -> bool {
             segment.split_whitespace().all(|word| {
                 if !word.chars().any(|c| c.is_ascii_digit()) {
@@ -715,20 +797,73 @@ pub fn replied(
             let pages = crate::rules::sections(&page.text);
             let rows = core::mem::take(&mut state.ratings.rows);
             state.ratings.text.clear();
+            let mut conflict_keys: Vec<(String, Vec<String>)> = Vec::new();
             for row in &rows {
+                let key = (row.field.clone(), condition_key(&row.conditions));
+                let row_val = compact_condition(&row.value);
+                let has_conflict = rows.iter().any(|other| {
+                    other.field == key.0
+                        && condition_key(&other.conditions) == key.1
+                        && compact_condition(&other.value) != row_val
+                });
+                if has_conflict && !conflict_keys.iter().any(|k| k == &key) {
+                    conflict_keys.push(key);
+                }
+            }
+            for (field, conds) in &conflict_keys {
+                let mut vals: Vec<&str> = Vec::new();
+                for r in &rows {
+                    if r.field == *field
+                        && condition_key(&r.conditions) == *conds
+                        && !vals.contains(&r.value.as_str())
+                    {
+                        vals.push(r.value.as_str());
+                    }
+                }
+                let scope = if conds.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", conds.join(", "))
+                };
+                state.flag(
+                    "ratings.conflict",
+                    None,
+                    crate::pins::cut(format!(
+                        "Conflicting ratings for {field}{scope}: {}.",
+                        vals.join(" vs ")
+                    )),
+                );
+            }
+            let mut kept_keys: Vec<(String, Vec<String>)> = Vec::new();
+            let mut omitted_any = !conflict_keys.is_empty();
+            for row in &rows {
+                let key = (row.field.clone(), condition_key(&row.conditions));
+                if conflict_keys.iter().any(|k| k == &key) {
+                    continue;
+                }
+                if kept_keys.iter().any(|k| k == &key) {
+                    continue;
+                }
                 if state.pages.ratings.contains(&row.page)
-                    && rows.iter().filter(|r| r.field == row.field).count() == 1
                     && pages
                         .get(&row.page)
                         .is_some_and(|p| cited(row, p, &state.mpn))
                 {
+                    kept_keys.push(key);
                     state.ratings.rows.push(row.clone());
+                } else {
+                    omitted_any = true;
                 }
             }
             if state.ratings.rows.is_empty() {
-                return omit(state, "No unique rating passed the printed evidence check.");
+                let why = if conflict_keys.is_empty() {
+                    "No unique rating passed the printed evidence check."
+                } else {
+                    "Conflicting ratings for the same operating conditions were omitted."
+                };
+                return omit(state, why);
             }
-            if rows.len() != state.ratings.rows.len() {
+            if omitted_any {
                 state.flag(
                     "ratings.incomplete",
                     None,
@@ -1060,5 +1195,201 @@ mod tests {
         assert!(params.contains(r#""title":"EXR.pdf""#));
         assert!(params.contains(r#""ratings":[]"#));
         Ok(())
+    }
+
+    #[test]
+    fn multiple_conditioned_specs_for_same_field_are_both_preserved() -> Result<(), String> {
+        use crate::{Event, step};
+        let mut state = crate::tests::started("W25Q128JVSIQ")?;
+        state.open.clear();
+        state.pages.document = "W25Q128JV.pdf".into();
+        state.pages.ratings = vec![61];
+        state.mpn = "W25Q128JVSIQ".into();
+        state.manufacturer = "Winbond".into();
+        let reply = |id, view: &str| Event::Reply {
+            id,
+            view: view.into(),
+            handle: "doc61".into(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+        let reqs = start(&mut state);
+        let [Request::Call { id, .. }] = reqs.as_slice() else {
+            return Err("missing pages request".into());
+        };
+        let (state, reqs) = step(Some(state), reply(*id, "{}"))?;
+        let [Request::Model { id, .. }] = reqs.as_slice() else {
+            return Err("missing model request".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            Event::Model {
+                id: *id,
+                answers: vec![
+                    r#"{"ratings":[{"field":"Frequency","meaning":"maximum_limit","kind":"limit","page":61,"location":"9.2","label":"FR","value":"133 MHz","conditions":["VCC = 3.0–3.6 V"],"quote":"FR = 133 MHz VCC = 3.0–3.6 V"},{"field":"Frequency","meaning":"maximum_limit","kind":"limit","page":61,"location":"9.2","label":"FR","value":"104 MHz","conditions":["VCC = 2.7–3.0 V"],"quote":"FR = 104 MHz VCC = 2.7–3.0 V"}]}"#
+                        .into(),
+                ],
+                handles: vec!["ans".into()],
+                refusals: Vec::new(),
+                usage: Default::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        let [Request::Data { id, .. }] = reqs.as_slice() else {
+            return Err("missing cite request".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply(
+                *id,
+                r#"{"/text":"=== page 61 ===\nFR = 133 MHz VCC = 3.0–3.6 V\nFR = 104 MHz VCC = 2.7–3.0 V"}"#,
+            ),
+        )?;
+        let [
+            Request::Call {
+                params,
+                dry_run: true,
+                ..
+            },
+        ] = reqs.as_slice()
+        else {
+            return Err(format!("expected dry_run draft_part, got {reqs:?}"));
+        };
+        assert!(params.contains("133 MHz") && params.contains("104 MHz"), "{params}");
+        assert!(
+            !state
+                .review_notes
+                .iter()
+                .any(|n| n.code == "ratings.omitted" || n.code == "ratings.incomplete" || n.code == "ratings.conflict"),
+            "{:?}",
+            state.review_notes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_unconditioned_specs_keep_conflict_visible() -> Result<(), String> {
+        use crate::{Event, step};
+        let mut state = crate::tests::started("W25Q128JVSIQ")?;
+        state.open.clear();
+        state.pages.document = "W25Q128JV.pdf".into();
+        state.pages.ratings = vec![61];
+        state.mpn = "W25Q128JVSIQ".into();
+        state.manufacturer = "Winbond".into();
+        let reply = |id, view: &str| Event::Reply {
+            id,
+            view: view.into(),
+            handle: "doc61".into(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+        let reqs = start(&mut state);
+        let [Request::Call { id, .. }] = reqs.as_slice() else {
+            return Err("missing pages request".into());
+        };
+        let (state, reqs) = step(Some(state), reply(*id, "{}"))?;
+        let [Request::Model { id, .. }] = reqs.as_slice() else {
+            return Err("missing model request".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            Event::Model {
+                id: *id,
+                answers: vec![
+                    r#"{"ratings":[{"field":"Frequency","meaning":"maximum_limit","kind":"limit","page":61,"location":"9.2","label":"FR","value":"133 MHz","conditions":[],"quote":"FR = 133 MHz"},{"field":"Frequency","meaning":"maximum_limit","kind":"limit","page":61,"location":"9.2","label":"FR","value":"104 MHz","conditions":[],"quote":"FR = 104 MHz"}]}"#
+                        .into(),
+                ],
+                handles: vec!["ans".into()],
+                refusals: Vec::new(),
+                usage: Default::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        let [Request::Data { id, .. }] = reqs.as_slice() else {
+            return Err("missing cite request".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply(
+                *id,
+                r#"{"/text":"=== page 61 ===\nFR = 133 MHz\nFR = 104 MHz"}"#,
+            ),
+        )?;
+        let [
+            Request::Call {
+                entry,
+                params,
+                dry_run: false,
+                ..
+            },
+        ] = reqs.as_slice()
+        else {
+            return Err(format!("expected omitted draft_part write, got {reqs:?}"));
+        };
+        assert_eq!(entry, "library.draft_part");
+        assert!(params.contains(r#""ratings":[]"#), "{params}");
+        assert!(
+            state.review_notes.iter().any(|n| n.code == "ratings.conflict"),
+            "expected ratings.conflict flag: {:?}",
+            state.review_notes
+        );
+        assert!(
+            state.review_notes.iter().any(|n| n.code == "ratings.omitted"),
+            "expected ratings.omitted flag: {:?}",
+            state.review_notes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn split_line_value_unit_and_whitespace_match_without_bridging_paragraphs() {
+        // Value and unit split across adjacent lines ("3.3\nV").
+        let vout = row(
+            "Output voltage",
+            "exact_nominal",
+            "3.3 V",
+            "Output Voltage",
+            8,
+            "Output Voltage 3.3 V",
+        );
+        assert!(cited(&vout, "EXR-6 Output Voltage 3.3\nV", "EXR-6"));
+        // Extra internal spaces in the source page vs single space in the quote.
+        assert!(cited(&vout, "EXR-6 Output  Voltage   3.3  V", "EXR-6"));
+        // Wrapped 3-line table row with percentage Min/Max bounds (AP2112 p8 style).
+        let mut wrapped_table = row(
+            "Output voltage",
+            "exact_nominal",
+            "3.3 V",
+            "Output Voltage",
+            8,
+            "VOUT Output Voltage VIN = 4.3V, 1mA ≤ IOUT ≤ 30mA VOUT *98.5% 3.3 VOUT *101.5% V",
+        );
+        wrapped_table.conditions = vec!["VIN = 4.3V".into(), "1mA ≤ IOUT ≤ 30mA".into()];
+        assert!(cited(
+            &wrapped_table,
+            "VOUT Output Voltage VIN = 4.3V, 1mA ≤ IOUT ≤ 30mA VOUT\n*98.5% 3.3 VOUT\n*101.5% V",
+            "AP2112K-3.3TRG1"
+        ));
+
+        // Temperature range & unit split across adjacent lines ("−40 to 65\n°C").
+        let temp = row(
+            "Operating temperature",
+            "minimum_rating",
+            "-40 to 65 °C",
+            "Ambient temperature",
+            3,
+            "Ambient temperature −40 to 65 °C",
+        );
+        assert!(cited(&temp, "Ambient temperature −40 to 65\n°C", "EXR-6"));
+
+        // Must NOT bridge across blank-line paragraph breaks (\n\n).
+        assert!(!cited(&vout, "EXR-6 Output Voltage 3.3\n\nV", "EXR-6"));
+        assert!(!cited(
+            &vout,
+            "EXR-6 Output Voltage 3.3\n\nInput 5 V",
+            "EXR-6"
+        ));
     }
 }

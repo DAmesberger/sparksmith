@@ -27,6 +27,7 @@
 //!    person publishes on the card, and the publish is one atomic undo step
 //!    through the app's own command.
 use crate::{Phase, State, answer, ask, decision, end, json, result, verified};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -707,11 +708,165 @@ pub struct ReviewFinding {
     pub example: String,
 }
 
+/// Maximum distinct grouped finding codes retained in plugin state across the
+/// publish set (blocking findings are always retained first).
+const MAX_REVIEW_GROUPS: usize = 24;
+/// Findings read per indexed `Request::Data` page when even the wildcard
+/// `code`+`blocks` scan exceeds the event view cap.
+/// 30 findings × 2 pointers (`code`, `blocks`) = 60 ≤ `limits::LIST` (64).
+const CHECK_PAGE_SIZE: usize = 30;
+/// Representative example messages fetched per `Request::Data` batch.
+const EXAMPLE_BATCH_SIZE: usize = 16;
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_u64_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct ScanGroup {
+    code: String,
+    count: u32,
+    first_index: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    blocking: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    example: String,
+}
+
+/// Bounded scan over a held `component.check` reply handle when the initial
+/// wildcard view was truncated (`cut = true`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(deny_unknown_fields)]
+pub struct CheckScan {
+    origin: String,
+    handle: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    publishable: bool,
+    #[serde(default, skip_serializing_if = "is_u64_zero")]
+    draft_id: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    makes: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    with: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocked: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<ScanGroup>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    page_offset: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    page_size: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    example_cursor: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    example_batch: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    overflow_nonblocking: u32,
+}
+
+impl CheckScan {
+    fn new(origin: &str, handle: String) -> Self {
+        Self {
+            origin: origin.into(),
+            handle,
+            publishable: false,
+            draft_id: 0,
+            makes: String::new(),
+            with: Vec::new(),
+            blocked: Vec::new(),
+            groups: Vec::new(),
+            page_offset: 0,
+            page_size: CHECK_PAGE_SIZE as u32,
+            example_cursor: 0,
+            example_batch: EXAMPLE_BATCH_SIZE as u32,
+            overflow_nonblocking: 0,
+        }
+    }
+
+    fn record(&mut self, code: &str, index: u32, blocking: bool) {
+        if let Some(group) = self
+            .groups
+            .iter_mut()
+            .find(|g| g.code == code && g.blocking == blocking)
+        {
+            group.count = group.count.saturating_add(1);
+            return;
+        }
+        if blocking {
+            if self.groups.len() >= MAX_REVIEW_GROUPS
+                && let Some(pos) = self.groups.iter().rposition(|g| !g.blocking)
+            {
+                let evicted = self.groups.remove(pos);
+                self.overflow_nonblocking = self.overflow_nonblocking.saturating_add(evicted.count);
+            }
+            self.groups.push(ScanGroup {
+                code: code.into(),
+                count: 1,
+                first_index: index,
+                blocking: true,
+                example: String::new(),
+            });
+        } else if self.groups.len() < MAX_REVIEW_GROUPS {
+            self.groups.push(ScanGroup {
+                code: code.into(),
+                count: 1,
+                first_index: index,
+                blocking: false,
+                example: String::new(),
+            });
+        } else {
+            self.overflow_nonblocking = self.overflow_nonblocking.saturating_add(1);
+        }
+    }
+}
+
 pub fn incomplete_check(state: &mut State) -> Vec<Request> {
+    state.check_scan = None;
     unpublished(
         state,
         "The complete draft checks could not be read. Inspect the drafts before publishing.",
     )
+}
+
+fn push_review_finding(state: &mut State, draft: u64, code: &str, count: u32, example: &str) {
+    if count == 0 {
+        return;
+    }
+    if let Some(row) = state
+        .review_findings
+        .iter_mut()
+        .find(|row| row.draft == draft && row.code == code)
+    {
+        row.count = row.count.saturating_add(count);
+        return;
+    }
+    if state.review_findings.len() < MAX_REVIEW_GROUPS {
+        state.review_findings.push(ReviewFinding {
+            draft,
+            code: code.into(),
+            count,
+            example: crate::cut_to(example, 160),
+        });
+    } else if let Some(more) = state
+        .review_findings
+        .iter_mut()
+        .find(|row| row.draft == draft && row.code == "findings.more")
+    {
+        more.count = more.count.saturating_add(count);
+    } else {
+        state.review_findings.push(ReviewFinding {
+            draft,
+            code: "findings.more".into(),
+            count,
+            example: "Additional non-blocking findings; inspect the draft check report.".into(),
+        });
+    }
 }
 
 fn collect_findings(state: &mut State, checked: &Checked) -> bool {
@@ -719,27 +874,123 @@ fn collect_findings(state: &mut State, checked: &Checked) -> bool {
         return false;
     }
     for (code, message) in checked.codes.iter().zip(&checked.messages) {
-        if let Some(row) = state
-            .review_findings
-            .iter_mut()
-            .find(|row| row.draft == checked.id && row.code == *code)
-        {
-            row.count = row.count.saturating_add(1);
-        } else {
-            // The wire has a fixed state budget. If the set is too large
-            // for a complete summary, retain the drafts for direct review.
-            if state.review_findings.len() >= 12 {
-                return false;
-            }
-            state.review_findings.push(ReviewFinding {
-                draft: checked.id,
-                code: code.clone(),
-                count: 1,
-                example: crate::cut_to(message, 160),
-            });
-        }
+        push_review_finding(state, checked.id, code, 1, message);
     }
     true
+}
+
+fn merge_scan_groups(state: &mut State, draft: u64, groups: &[ScanGroup], overflow: u32) {
+    for group in groups {
+        push_review_finding(state, draft, &group.code, group.count, &group.example);
+    }
+    if overflow > 0 {
+        push_review_finding(
+            state,
+            draft,
+            "findings.more",
+            overflow,
+            "Additional non-blocking findings; inspect the draft check report.",
+        );
+    }
+}
+
+fn format_blocking_groups(groups: &[ScanGroup]) -> String {
+    let parts: Vec<String> = groups
+        .iter()
+        .filter(|g| g.blocking)
+        .map(|g| {
+            let msg = if g.example.is_empty() {
+                g.code.as_str()
+            } else {
+                g.example.as_str()
+            };
+            if g.count > 1 {
+                format!("{}× {} (e.g. {})", g.count, g.code, msg)
+            } else if g.example.is_empty() {
+                g.code.clone()
+            } else {
+                format!("{}: {}", g.code, msg)
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        "one or more blocking findings".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn start_check_scan(state: &mut State, origin: &str, handle: String) -> Vec<Request> {
+    if handle.is_empty() {
+        return incomplete_check(state);
+    }
+    state.check_scan = Some(CheckScan::new(origin, handle));
+    ask(state, "pub-check-meta", Phase::Checks)
+}
+
+fn begin_examples_or_finish(state: &mut State) -> Vec<Request> {
+    let Some(scan) = state.check_scan.as_mut() else {
+        return incomplete_check(state);
+    };
+    scan.groups.sort_by_key(|g| (!g.blocking, g.first_index));
+    if scan.groups.is_empty() {
+        return finish_check_scan(state);
+    }
+    scan.example_cursor = 0;
+    scan.example_batch = EXAMPLE_BATCH_SIZE as u32;
+    ask(state, "pub-check-examples", Phase::Checks)
+}
+
+fn finish_check_scan(state: &mut State) -> Vec<Request> {
+    let Some(scan) = state.check_scan.take() else {
+        return incomplete_check(state);
+    };
+    match scan.origin.as_str() {
+        "pub-check" => {
+            state.publish_with = scan.with;
+            state.publishing = scan.makes;
+            state.blocked = scan.blocked;
+            if !state.blocked.is_empty() {
+                ask(state, "pub-blocked", Phase::Checks)
+            } else if !scan.publishable {
+                let why = crate::pins::cut(format!(
+                    "its checks block it: {}",
+                    format_blocking_groups(&scan.groups)
+                ));
+                unpublished(state, &why)
+            } else if scan.draft_id != state.part_draft {
+                incomplete_check(state)
+            } else {
+                state.review_findings.clear();
+                state.review_cursor = 0;
+                merge_scan_groups(state, scan.draft_id, &scan.groups, scan.overflow_nonblocking);
+                next_check(state)
+            }
+        }
+        "pub-dependency" => {
+            if state.publish_with.get(state.review_cursor) != Some(&scan.draft_id) {
+                return incomplete_check(state);
+            }
+            if !scan.publishable {
+                let why = crate::pins::cut(format!(
+                    "a draft it is published with cannot publish: {}",
+                    format_blocking_groups(&scan.groups)
+                ));
+                return unpublished(state, &why);
+            }
+            merge_scan_groups(state, scan.draft_id, &scan.groups, scan.overflow_nonblocking);
+            state.review_cursor += 1;
+            next_check(state)
+        }
+        "pub-blocked" => {
+            let why = crate::pins::cut(format!(
+                "a draft it is published with cannot publish: {}",
+                format_blocking_groups(&scan.groups)
+            ));
+            unpublished(state, &why)
+        }
+        _ => incomplete_check(state),
+    }
 }
 
 fn next_check(state: &mut State) -> Vec<Request> {
@@ -1150,6 +1401,64 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 false,
             )
         }
+        "pub-check-meta" => {
+            let scan = state.check_scan.as_ref()?;
+            Request::Data {
+                id,
+                file: scan.handle.clone(),
+                want: vec![
+                    "/result/publishable".into(),
+                    "/result/publish_with/*/id".into(),
+                    "/result/publish_with/*/kind".into(),
+                    "/result/publish_with/*/revision".into(),
+                    "/result/revision/kind".into(),
+                    "/result/revision/id".into(),
+                    "/result/revision/revision".into(),
+                    "/result/blocked_by/*/id".into(),
+                ],
+            }
+        }
+        "pub-check-codes" => {
+            let scan = state.check_scan.as_ref()?;
+            Request::Data {
+                id,
+                file: scan.handle.clone(),
+                want: vec![
+                    "/result/findings/*/code".into(),
+                    "/result/findings/*/blocks".into(),
+                ],
+            }
+        }
+        "pub-check-page" => {
+            let scan = state.check_scan.as_ref()?;
+            let size = (scan.page_size as usize).clamp(1, CHECK_PAGE_SIZE);
+            let mut want = Vec::with_capacity(size * 2);
+            for offset in 0..size {
+                let index = scan.page_offset.saturating_add(offset as u32);
+                want.push(format!("/result/findings/{index}/code"));
+                want.push(format!("/result/findings/{index}/blocks"));
+            }
+            Request::Data {
+                id,
+                file: scan.handle.clone(),
+                want,
+            }
+        }
+        "pub-check-examples" => {
+            let scan = state.check_scan.as_ref()?;
+            let start = scan.example_cursor as usize;
+            let batch = (scan.example_batch as usize).clamp(1, EXAMPLE_BATCH_SIZE);
+            let end = start.saturating_add(batch).min(scan.groups.len());
+            let mut want = Vec::with_capacity(end.saturating_sub(start));
+            for group in &scan.groups[start..end] {
+                want.push(format!("/result/findings/{}/message", group.first_index));
+            }
+            Request::Data {
+                id,
+                file: scan.handle.clone(),
+                want,
+            }
+        }
         "pub-report" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -1491,6 +1800,7 @@ pub fn replied(
     handle: String,
     view: &str,
     refusal: Option<&Refusal>,
+    cut: bool,
 ) -> Vec<Request> {
     if let Some(refusal) = refusal {
         let why = match what {
@@ -1525,7 +1835,14 @@ pub fn replied(
                 )
             }
             "pub-part" => format!("its Part could not be drafted ({})", refusal.message),
-            "pub-check" | "pub-dependency" | "pub-blocked" => {
+            "pub-check"
+            | "pub-dependency"
+            | "pub-blocked"
+            | "pub-check-meta"
+            | "pub-check-codes"
+            | "pub-check-page"
+            | "pub-check-examples" => {
+                state.check_scan = None;
                 format!("its drafts could not be checked ({})", refusal.message)
             }
             "pub-report" => format!("no review report was built ({})", refusal.message),
@@ -1665,6 +1982,9 @@ pub fn replied(
             ask(state, "pub-check", Phase::Checks)
         }
         "pub-check" => {
+            if cut {
+                return start_check_scan(state, what, handle);
+            }
             let checked: Checked = decode!(state, view, "the engine's reply");
             state.publish_with = checked.with.clone();
             state.publishing = checked.makes();
@@ -1684,23 +2004,199 @@ pub fn replied(
             }
         }
         "pub-dependency" => {
+            if cut {
+                return start_check_scan(state, what, handle);
+            }
             let checked: Checked = decode!(state, view, "the engine's reply");
-            if state.publish_with.get(state.review_cursor) != Some(&checked.id)
-                || !checked.publishable
-                || !collect_findings(state, &checked)
-            {
+            if state.publish_with.get(state.review_cursor) != Some(&checked.id) {
+                return incomplete_check(state);
+            }
+            if !checked.publishable {
+                let why = crate::pins::cut(format!(
+                    "a draft it is published with cannot publish: {}",
+                    checked.blocking()
+                ));
+                return unpublished(state, &why);
+            }
+            if !collect_findings(state, &checked) {
                 return incomplete_check(state);
             }
             state.review_cursor += 1;
             next_check(state)
         }
         "pub-blocked" => {
+            if cut {
+                return start_check_scan(state, what, handle);
+            }
             let checked: Checked = decode!(state, view, "the engine's reply");
             let why = crate::pins::cut(format!(
                 "a draft it is published with cannot publish: {}",
                 checked.blocking()
             ));
             unpublished(state, &why)
+        }
+        "pub-check-meta" => {
+            if cut {
+                return incomplete_check(state);
+            }
+            let checked: Checked = decode!(state, view, "the engine's reply");
+            let Some(scan) = state.check_scan.as_mut() else {
+                return incomplete_check(state);
+            };
+            let origin = scan.origin.clone();
+            scan.publishable = checked.publishable;
+            scan.draft_id = checked.id;
+            scan.makes = checked.makes();
+            scan.with = checked.with;
+            scan.blocked = checked.blocked;
+            if origin == "pub-check" && !scan.blocked.is_empty() {
+                state.publish_with = scan.with.clone();
+                state.publishing = scan.makes.clone();
+                state.blocked = scan.blocked.clone();
+                state.check_scan = None;
+                return ask(state, "pub-blocked", Phase::Checks);
+            }
+            if (origin == "pub-check" && checked.id != state.part_draft)
+                || (origin == "pub-dependency"
+                    && state.publish_with.get(state.review_cursor) != Some(&checked.id))
+            {
+                return incomplete_check(state);
+            }
+            ask(state, "pub-check-codes", Phase::Checks)
+        }
+        "pub-check-codes" => {
+            if cut {
+                let Some(scan) = state.check_scan.as_mut() else {
+                    return incomplete_check(state);
+                };
+                scan.groups.clear();
+                scan.overflow_nonblocking = 0;
+                scan.page_offset = 0;
+                scan.page_size = CHECK_PAGE_SIZE as u32;
+                return ask(state, "pub-check-page", Phase::Checks);
+            }
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct CheckCodes {
+                #[serde(rename = "/result/findings/*/code", default)]
+                codes: Vec<String>,
+                #[serde(rename = "/result/findings/*/blocks", default)]
+                blocks: Vec<Option<String>>,
+            }
+            let parsed: CheckCodes = decode!(state, view, "the engine's reply");
+            if parsed.codes.len() != parsed.blocks.len() {
+                return incomplete_check(state);
+            }
+            let Some(scan) = state.check_scan.as_mut() else {
+                return incomplete_check(state);
+            };
+            scan.groups.clear();
+            scan.overflow_nonblocking = 0;
+            for (idx, (code, blocks)) in parsed.codes.iter().zip(&parsed.blocks).enumerate() {
+                scan.record(code, idx as u32, blocks.is_some());
+            }
+            begin_examples_or_finish(state)
+        }
+        "pub-check-page" => {
+            if cut {
+                let Some(scan) = state.check_scan.as_mut() else {
+                    return incomplete_check(state);
+                };
+                if scan.page_size > 1 {
+                    scan.page_size = (scan.page_size / 2).max(1);
+                    return ask(state, "pub-check-page", Phase::Checks);
+                }
+                return incomplete_check(state);
+            }
+            let fields: BTreeMap<String, Option<String>> =
+                decode!(state, view, "the engine's reply");
+            let Some(scan) = state.check_scan.as_mut() else {
+                return incomplete_check(state);
+            };
+            let size = (scan.page_size as usize).clamp(1, CHECK_PAGE_SIZE);
+            let mut read = 0usize;
+            let mut done = false;
+            for offset in 0..size {
+                let index = scan.page_offset.saturating_add(offset as u32);
+                let code_key = format!("/result/findings/{index}/code");
+                match fields.get(&code_key).and_then(|v| v.as_deref()) {
+                    Some(code) => {
+                        let blocks_key = format!("/result/findings/{index}/blocks");
+                        let blocking = fields
+                            .get(&blocks_key)
+                            .and_then(|v| v.as_deref())
+                            .is_some();
+                        scan.record(code, index, blocking);
+                        read += 1;
+                    }
+                    None => {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if done || read < size {
+                begin_examples_or_finish(state)
+            } else {
+                scan.page_offset = scan.page_offset.saturating_add(read as u32);
+                ask(state, "pub-check-page", Phase::Checks)
+            }
+        }
+        "pub-check-examples" => {
+            if cut {
+                let Some(scan) = state.check_scan.as_mut() else {
+                    return incomplete_check(state);
+                };
+                if scan.example_batch > 1 {
+                    scan.example_batch = (scan.example_batch / 2).max(1);
+                    return ask(state, "pub-check-examples", Phase::Checks);
+                }
+                let cursor = scan.example_cursor as usize;
+                let fallback = if let Ok(fields) =
+                    crate::decoded::<BTreeMap<String, Option<String>>>(view, "the engine's reply")
+                    && let Some(group) = scan.groups.get(cursor)
+                    && let Some(Some(msg)) =
+                        fields.get(&format!("/result/findings/{}/message", group.first_index))
+                    && !msg.is_empty()
+                {
+                    crate::cut_to(msg, 160)
+                } else {
+                    "Inspect the draft check report for details.".into()
+                };
+                if let Some(group) = scan.groups.get_mut(cursor) {
+                    group.example = fallback;
+                }
+                scan.example_cursor = scan.example_cursor.saturating_add(1);
+                scan.example_batch = EXAMPLE_BATCH_SIZE as u32;
+                if scan.example_cursor as usize >= scan.groups.len() {
+                    return finish_check_scan(state);
+                }
+                return ask(state, "pub-check-examples", Phase::Checks);
+            }
+            let fields: BTreeMap<String, Option<String>> =
+                decode!(state, view, "the engine's reply");
+            let Some(scan) = state.check_scan.as_mut() else {
+                return incomplete_check(state);
+            };
+            let start = scan.example_cursor as usize;
+            let batch = (scan.example_batch as usize).clamp(1, EXAMPLE_BATCH_SIZE);
+            let end = start.saturating_add(batch).min(scan.groups.len());
+            for group in &mut scan.groups[start..end] {
+                let key = format!("/result/findings/{}/message", group.first_index);
+                let msg = fields
+                    .get(&key)
+                    .and_then(|v| v.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Inspect the draft check report for details.");
+                group.example = crate::cut_to(msg, 160);
+            }
+            scan.example_cursor = end as u32;
+            scan.example_batch = EXAMPLE_BATCH_SIZE as u32;
+            if end >= scan.groups.len() {
+                finish_check_scan(state)
+            } else {
+                ask(state, "pub-check-examples", Phase::Checks)
+            }
         }
         "pub-report" => {
             state.report = handle;
@@ -2129,6 +2625,7 @@ mod review_tests {
             String::new(),
             r#"{"/result/publishable":true,"/result/revision/id":5,"/result/publish_with/*/id":[2,4]}"#,
             None,
+            false,
         );
         assert!(state.open.iter().any(|r| r.what == "pub-dependency"));
         for (id, code, n) in [(2, "footprint.mask_web", 14), (4, "pinout.unreviewed", 1)] {
@@ -2137,7 +2634,7 @@ mod review_tests {
                 json(&vec![code; n]),
                 json(&vec!["Check this"; n])
             );
-            let _ = replied(&mut state, "pub-dependency", String::new(), &view, None);
+            let _ = replied(&mut state, "pub-dependency", String::new(), &view, None, false);
         }
         assert_eq!(state.review_cursor, 2);
         assert_eq!(state.review_findings.len(), 2);
@@ -2179,6 +2676,7 @@ mod review_tests {
             "blob:p1".into(),
             r#"{"/text":"=== page 1 ===\n\n"}"#,
             None,
+            false,
         );
         assert!(state.number_page_blind);
         assert!(
@@ -2224,6 +2722,336 @@ mod review_tests {
         assert_eq!(maker_dec.id, "part/manufacturer");
         assert_eq!(maker_dec.candidates[0].value, "GenericCorp");
         assert_eq!(maker_dec.status, Status::Person);
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_large_component_check_groups_findings_and_reaches_part_publish() -> Result<(), String> {
+        use crate::{Event, step};
+        let mut state = crate::tests::started("SC0914(7)")?;
+        state.open.clear();
+        state.mpn = "SC0914(7)".into();
+        state.manufacturer = "Raspberry Pi".into();
+        state.root_id = 25;
+        state.part_draft = 30;
+        let reqs = ask(&mut state, "pub-check", Phase::Checks);
+        let [Request::Call { id, .. }] = reqs.as_slice() else {
+            return Err("expected pub-check call".into());
+        };
+        // Part draft 30 is publishable with footprint draft 28 and component draft 25.
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *id,
+                handle: "blob:part".into(),
+                view: r#"{"/result/publishable":true,"/result/revision/kind":"part","/result/revision/id":30,"/result/revision/revision":1,"/result/publish_with/*/id":[28,25],"/result/publish_with/*/kind":["footprint","component"],"/result/publish_with/*/revision":[2,2]}"#.into(),
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        // Footprint draft 28: 52 mask-web warnings (fits without cut).
+        let [Request::Call { id, .. }] = reqs.as_slice() else {
+            return Err("expected footprint pub-dependency call".into());
+        };
+        let fp_view = format!(
+            r#"{{"/result/publishable":true,"/result/revision/id":28,"/result/findings/*/code":{},"/result/findings/*/message":{}}}"#,
+            json(&vec!["footprint.mask_web"; 52]),
+            json(&vec!["Pad pair mask web is 0.0984 mm, below 0.13 mm."; 52])
+        );
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *id,
+                handle: "blob:fp".into(),
+                view: fp_view,
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        // Component draft 25: 186 unspecified_drive + 1 pinout.unreviewed -> cut = true!
+        let [Request::Call { id, .. }] = reqs.as_slice() else {
+            return Err("expected component pub-dependency call".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *id,
+                handle: "blob:215".into(),
+                view: r#"{"/result/publishable":true}"#.into(),
+                cut: true,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        // Step 1: plugin reads compact metadata from held blob:215.
+        let [Request::Data { id, file, want }] = reqs.as_slice() else {
+            return Err(format!("expected pub-check-meta Request::Data, got {reqs:?}"));
+        };
+        assert_eq!(file, "blob:215");
+        assert!(want.contains(&"/result/publishable".to_string()));
+        assert!(!want.iter().any(|w| w.contains("findings")));
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *id,
+                handle: "blob:215".into(),
+                view: r#"{"/result/publishable":true,"/result/revision/kind":"component","/result/revision/id":25,"/result/revision/revision":2}"#.into(),
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        // Step 2: plugin reads codes + blocks (187 items, no messages).
+        let [Request::Data { id, file, want }] = reqs.as_slice() else {
+            return Err(format!("expected pub-check-codes Request::Data, got {reqs:?}"));
+        };
+        assert_eq!(file, "blob:215");
+        assert_eq!(
+            want,
+            &[
+                "/result/findings/*/code".to_string(),
+                "/result/findings/*/blocks".to_string()
+            ]
+        );
+        let mut codes = vec!["function.drive_unspecified"; 186];
+        codes.push("pinout.unreviewed");
+        let blocks: Vec<Option<&str>> = vec![None; 187];
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *id,
+                handle: "blob:215".into(),
+                view: format!(
+                    r#"{{"/result/findings/*/code":{},"\/result\/findings\/*\/blocks":{}}}"#,
+                    json(&codes),
+                    json(&blocks)
+                )
+                .replace(r#"\/"#, "/"),
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        // Step 3: plugin reads ONLY the 2 representative example messages (indices 0 and 186).
+        let [Request::Data { id, file, want }] = reqs.as_slice() else {
+            return Err(format!("expected pub-check-examples Request::Data, got {reqs:?}"));
+        };
+        assert_eq!(file, "blob:215");
+        assert_eq!(
+            want,
+            &[
+                "/result/findings/0/message".to_string(),
+                "/result/findings/186/message".to_string(),
+            ]
+        );
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *id,
+                handle: "blob:215".into(),
+                view: r#"{"/result/findings/0/message":"GPIO0: function ‘UART0 TX’ has unspecified drive.","/result/findings/186/message":"57 imported terminals have not been reviewed yet."}"#.into(),
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        // Check scan cleared cleanly and workflow advances to pub-report -> pub-review -> part.publish!
+        assert!(state.check_scan.is_none());
+        let [Request::Call { id, entry, .. }] = reqs.as_slice() else {
+            return Err(format!("expected pub-report call, got {reqs:?}"));
+        };
+        assert_eq!(entry, "assist.review_report");
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *id,
+                handle: "blob:report".into(),
+                view: String::new(),
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        let [Request::Call { id, entry, .. }] = reqs.as_slice() else {
+            return Err(format!("expected pub-review call, got {reqs:?}"));
+        };
+        assert_eq!(entry, "library.review_check");
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *id,
+                handle: "blob:rev".into(),
+                view: r#"{"/accepted":true,"/problems":[]}"#.into(),
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        let [Request::Decide { decision, .. }] = reqs.as_slice() else {
+            return Err(format!("expected part.publish Request::Decide, got {reqs:?}"));
+        };
+        assert_eq!(decision.kind, KIND_PUBLISH);
+        assert_eq!(decision.candidates[0].value, KEEP);
+        assert_eq!(decision.candidates[1].value, PUBLISH);
+        assert_eq!(state.review_findings.len(), 3);
+        assert!(state.review_findings.iter().any(|f| f.draft == 28 && f.code == "footprint.mask_web" && f.count == 52));
+        assert!(state.review_findings.iter().any(|f| f.draft == 25 && f.code == "function.drive_unspecified" && f.count == 186 && f.example.contains("GPIO0")));
+        assert!(state.review_findings.iter().any(|f| f.draft == 25 && f.code == "pinout.unreviewed" && f.count == 1 && f.example.contains("57 imported terminals")));
+        Ok(())
+    }
+
+    #[test]
+    fn paged_check_scan_preserves_late_blocking_finding_when_codes_are_also_cut() -> Result<(), String> {
+        use crate::{Event, step};
+        let mut state = crate::tests::started("BIG-FPGA")?;
+        state.open.clear();
+        state.mpn = "BIG-FPGA".into();
+        state.manufacturer = "Example".into();
+        state.part_draft = 10;
+        state.publish_with = vec![20];
+        state.review_cursor = 0;
+
+        // 199 non-blocking warnings + 1 blocking finding at index 199.
+        let total = 200usize;
+        let reqs = ask(&mut state, "pub-dependency", Phase::Checks);
+        let [Request::Call { id, .. }] = reqs.as_slice() else {
+            return Err("expected pub-dependency call".into());
+        };
+        // Initial call is cut.
+        let (mut state, mut reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *id,
+                handle: "blob:big".into(),
+                view: "{}".into(),
+                cut: true,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        // Meta says publishable: false.
+        let [Request::Data { id, .. }] = reqs.as_slice() else {
+            return Err("expected pub-check-meta".into());
+        };
+        (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *id,
+                handle: "blob:big".into(),
+                view: r#"{"/result/publishable":false,"/result/revision/kind":"component","/result/revision/id":20,"/result/revision/revision":1}"#.into(),
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        // Wildcard codes+blocks is ALSO cut -> must switch to indexed pub-check-page!
+        let [Request::Data { id, .. }] = reqs.as_slice() else {
+            return Err("expected pub-check-codes".into());
+        };
+        (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *id,
+                handle: "blob:big".into(),
+                view: "{}".into(),
+                cut: true,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        // Serve indexed pages of findings 0..200 until pub-check-examples arrives.
+        let mut pages = 0usize;
+        loop {
+            let [Request::Data { id, want, .. }] = reqs.as_slice() else {
+                return Err(format!("expected Request::Data, got {reqs:?}"));
+            };
+            if want.iter().any(|w| w.ends_with("/message")) {
+                // Blocking group must be requested first (index 199), plus warning example (index 0).
+                assert!(want.contains(&"/result/findings/199/message".to_string()), "{want:?}");
+                assert!(want.contains(&"/result/findings/0/message".to_string()), "{want:?}");
+                let (next_state, next_reqs) = step(
+                    Some(state),
+                    Event::Reply {
+                        id: *id,
+                        handle: "blob:big".into(),
+                        view: r#"{"/result/findings/0/message":"GPIO0 unspecified drive.","/result/findings/199/message":"Pin 57 is missing a terminal number."}"#.into(),
+                        cut: false,
+                        revision: None,
+                        refusal: None,
+                    },
+                )?;
+                state = next_state;
+                reqs = next_reqs;
+                break;
+            }
+            pages += 1;
+            let mut reply_map: BTreeMap<String, Option<&str>> = BTreeMap::new();
+            for pointer in want {
+                if let Some(rest) = pointer.strip_prefix("/result/findings/") {
+                    if let Some(idx_str) = rest.strip_suffix("/code")
+                        && let Ok(idx) = idx_str.parse::<usize>()
+                        && idx < total
+                    {
+                        let code = if idx == 199 {
+                            "pin.missing_number"
+                        } else {
+                            "function.drive_unspecified"
+                        };
+                        reply_map.insert(pointer.clone(), Some(code));
+                    } else if let Some(idx_str) = rest.strip_suffix("/blocks")
+                        && let Ok(idx) = idx_str.parse::<usize>()
+                        && idx < total
+                    {
+                        let blocks = (idx == 199).then_some("publish");
+                        reply_map.insert(pointer.clone(), blocks);
+                    }
+                }
+            }
+            let (next_state, next_reqs) = step(
+                Some(state),
+                Event::Reply {
+                    id: *id,
+                    handle: "blob:big".into(),
+                    view: json(&reply_map),
+                    cut: false,
+                    revision: None,
+                    refusal: None,
+                },
+            )?;
+            state = next_state;
+            reqs = next_reqs;
+        }
+        assert!(pages >= 7, "expected paged reads across 200 findings, got {pages}");
+        assert!(state.check_scan.is_none());
+        // Must surface the late blocking finding rather than treating the draft as publishable!
+        assert!(
+            state.stages.iter().any(|s| {
+                s.stage == crate::Stage::Publish.name()
+                    && s.reason.contains("pin.missing_number")
+                    && s.reason.contains("Pin 57 is missing a terminal number.")
+            }),
+            "{:?}",
+            state.stages
+        );
+        let _ = reqs;
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_check_without_handle_fails_closed() -> Result<(), String> {
+        let mut state = crate::tests::started("EXR-6")?;
+        state.part_draft = 5;
+        let _ = replied(&mut state, "pub-check", String::new(), "{}", None, true);
+        assert!(
+            state
+                .stages
+                .iter()
+                .any(|s| s.reason.contains("The complete draft checks could not be read")),
+            "{:?}",
+            state.stages
+        );
         Ok(())
     }
 }
