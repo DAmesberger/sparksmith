@@ -28,6 +28,20 @@
     },
     "small-outline-transistor": {
       "generator": "tabbed",
+      "set": {"construction": "moulded"},
+      "required": ["leads_s", "leads_n", "pitch", "body_length", "body_width", "span", "lead_width", "foot_length"],
+      "lands": {
+        "set": {"lands": "explicit"},
+        "rules": {
+          "land_width": {"sum": {"stated.pad_width": 1}},
+          "land_length": {"sum": {"stated.pad_length": 1}},
+          "land_span": {"sum": {"stated.row_span": 1}}
+        }
+      }
+    },
+    "dual-flat-lead": {
+      "generator": "tabbed",
+      "set": {"construction": "flat", "tab": "none"},
       "required": ["leads_s", "leads_n", "pitch", "body_length", "body_width", "span", "lead_width", "foot_length"],
       "lands": {
         "set": {"lands": "explicit"},

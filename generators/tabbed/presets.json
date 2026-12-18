@@ -439,5 +439,47 @@
   },
   "basis": "cited",
   "note": "From Diodes' AP2112 datasheet (https://www.diodes.com/assets/Datasheets/AP2112.pdf, DS39724 Rev. 2 - 2, June 2017). Package, p. 14 SOT25 outline, typical values: body H 3.00 by B 1.60 mm, C 2.80 mm over the leads, pitch D 0.95, lead width A 0.38, thickness M 0.15, foot L 0.40, standoff J 0.05, overall height K 1.10 (so the moulding is 1.05 above the standoff). Lands, p. 14 suggested pad layout: X 0.55 by Y 0.80, rows C1 2.40 apart, C2 0.95. Pins, p. 1 pin assignments (SOT25, top view) and p. 2 pin descriptions: 1 VIN (input voltage) power input, 2 GND, 3 EN (chip enable, high on) an input, 4 NC (no connection, shown on the SOT25 pin assignment) not connected, 5 VOUT power output; counter-clockwise from above, pin 5 opposite pin 1 and pin 4 opposite pin 3. Ordering code and top mark, p. 12 ordering information: AP2112K-3.3TRG1, SOT25, 3.3 V, marking ID G3P (p. 13: the maker's logo before it, which is not drawn; no pin-1 dot). Application, p. 2: 1 µF ceramic X7R or X5R input and output capacitors."
+ },
+ {
+  "key": "tabbed-sot-666",
+  "name": "SOT-666",
+  "aliases": [
+   "SOT-666",
+   "SOT666"
+  ],
+  "description": "Flat straight-lead small outline transistor, 6 leads at 0.50 mm, body 1.60 × 1.20 × 0.55 mm, 1.60 mm over the leads; lands 0.30 × 0.99 mm, rows 1.61 mm apart centre to centre.",
+  "params": {
+   "leads_s": 3,
+   "leads_n": 3,
+   "step_s": 1,
+   "step_n": 1,
+   "pitch": 500000,
+   "body_length": 1600000,
+   "body_width": 1200000,
+   "body_height": 550000,
+   "standoff": 0,
+   "span": 1600000,
+   "lead_width": 250000,
+   "lead_thickness": 130000,
+   "foot_length": 200000,
+   "tab": "none",
+   "construction": "flat",
+   "lands": "explicit",
+   "land_width": 300000,
+   "land_length": 990000,
+   "land_span": 1610000,
+   "marking": [
+    "{mpn}"
+   ],
+   "marking_pin1_dot": true,
+   "marking_height": 300000
+  },
+  "citation": {
+   "document": "STMicroelectronics DS4260, SOT-666 package outline (Fig. 20, Table 4) and recommended land pattern (Fig. 21)",
+   "revision": "Rev 7",
+   "page": 14
+  },
+  "basis": "cited",
+  "note": "Generic SOT-666 package (two rows of 3 flat, straight projecting leads at 0.50 mm pitch, no gull-wing bends): body D 1.60 (1.50–1.70) × E1 1.20 (1.10–1.30) × A 0.55 (0.45–0.62) mm, lead span E 1.60 (1.50–1.70) mm, lead width b 0.25 (0.17–0.34) mm, thickness A3 0.13 (0.08–0.18) mm, projection L2 0.20 (0.10–0.30) mm. Recommended lands (p. 15 Fig. 21): six 0.30 × 0.99 mm pads at 0.50 mm pitch, 0.62 mm inside gap and 2.60 mm outside span (1.61 mm centre-to-centre row span)."
  }
 ]

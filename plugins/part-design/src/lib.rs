@@ -435,6 +435,11 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// The most pages a pin table may run over.
 pub const MAX_PIN_TABLE_PAGES: u32 = 8;
 
@@ -558,9 +563,25 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub near: Vec<String>,
     /// The package's form as the model read it off the drawing (a key of
-    /// `data/maps/forms.json`); empty when it gave none.
+    /// `data/maps/forms.json`, or an unsupported/unread form marker); empty
+    /// when it gave none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub form: String,
+    /// Whether the mechanical drawing was read cleanly (code verified on the
+    /// page or geometry values extracted), distinguishing an unsupported
+    /// package form from an unread drawing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub drawing_read: bool,
+    /// Generator names compatible with [`Self::form`] from
+    /// `data/maps/forms.json`, loaded before preset matching. `None` when no
+    /// form was checked; `Some(vec![])` when the form is unsupported by every
+    /// shipped generator (fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_generators: Option<Vec<String>>,
+    /// Diagnostic code recorded when a package could not be made from its
+    /// drawing (`unsupported_package_form` or `unread_drawing`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub form_diagnostic: String,
     /// No preset makes the package: the family that makes its form, with
     /// no preset. None on the generator path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1254,6 +1275,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
                     pitch: (!state.pitch.is_empty()).then_some(state.pitch.as_str()),
                 }),
                 &[
+                    "/presets/0/why",
                     "/presets/*/fits",
                     "/presets/*/generator",
                     "/presets/*/preset",
@@ -1267,6 +1289,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
             id: entry.id,
             file: state.match_handle.clone(),
             want: vec![
+                "/presets/0/why".into(),
                 "/presets/*/fits".into(),
                 "/presets/*/generator".into(),
                 "/presets/*/preset".into(),
@@ -1467,6 +1490,15 @@ fn request_for(state: &State, entry: &Open) -> Request {
         what if what.starts_with("pin") || what.starts_with("drafts-") => {
             pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
+        "form-check" => Request::Data {
+            id: entry.id,
+            file: forms::FILE.into(),
+            want: vec![if state.form.is_empty() {
+                "/forms".into()
+            } else {
+                format!("/forms/{}", state.form)
+            }],
+        },
         "forms" => Request::Data {
             id: entry.id,
             file: forms::FILE.into(),
@@ -1854,6 +1886,10 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         marking: &'a str,
         /// Its part number, as the person confirmed it; empty before.
         mpn: &'a str,
+        /// Why a package was not made from its drawing
+        /// (`unsupported_package_form` or `unread_drawing`); empty otherwise.
+        #[serde(skip_serializing_if = "str::is_empty")]
+        package_diagnostic: &'a str,
         pages: &'a Pages,
         path: &'a str,
         /// The pins ([`State::pins`]): `applied` to the made part's draft, `read` and not applied, `unread`, or empty before.
@@ -1881,6 +1917,7 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         lands: &state.lands,
         marking: &state.marking.status,
         mpn: &state.mpn,
+        package_diagnostic: &state.form_diagnostic,
         pages: &state.pages,
         path,
         pins: &state.pins,
@@ -1935,24 +1972,42 @@ fn decided(
         // The generator as a tool: its parameters first, then the values
         // the drawing states.
         Some(taken) => {
+            state.form_generators = None;
             state.generator = taken.generator;
             state.preset = taken.preset;
             requests.extend(ask(state, "describe", Phase::Describing));
         }
         // The package goes to its drawing: the family that makes its form,
-        // with no preset. A form not read, or one no family makes, ends
-        // the run saying the package was not made.
-        None if !state.form.is_empty() => {
+        // with no preset. An unsupported form or unread drawing ends the run
+        // cleanly without retrying extraction.
+        None if !state.form.is_empty()
+            && state
+                .form_generators
+                .as_deref()
+                .is_none_or(|allowed| !allowed.is_empty()) =>
+        {
             requests.extend(ask(state, "forms", Phase::Describing));
         }
         None => {
-            requests.extend(unmade_from_drawing(
-                state,
-                "the drawing's form was not read".into(),
-            ));
+            let reason = forms::diagnose_unmade(&state.form, state.drawing_read);
+            requests.extend(unmade_from_drawing(state, reason));
         }
     }
     requests
+}
+
+/// Begin preset matching, loading the package form's compatible generator
+/// allow-list from `data/maps/forms.json` first whenever a form was reported
+/// so incompatible lead forms are never offered or recommended.
+fn start_matching(state: &mut State) -> Vec<Request> {
+    if !state.form.is_empty()
+        && (forms::is_unread_form(&state.form) || forms::is_generic_unsupported(&state.form))
+    {
+        state.form_generators = Some(Vec::new());
+        ask(state, "match", Phase::Matching)
+    } else {
+        ask(state, "form-check", Phase::Matching)
+    }
 }
 
 /// What the land pattern states, in nanometres, by the operand names of
@@ -2114,9 +2169,12 @@ fn family_decision(state: &State, answer: Option<Answer>, status: Status) -> Dec
 }
 
 /// No family makes the package from its drawing: the question stays open
-/// in the ledger, and the run ends saying the package was not made, and
-/// why.
-fn unmade_from_drawing(state: &mut State, why: String) -> Vec<Request> {
+/// in the ledger, the distinct diagnostic (`unsupported_package_form` vs
+/// `unread_drawing`) is recorded, and the run ends cleanly without retrying
+/// extraction.
+fn unmade_from_drawing(state: &mut State, reason: forms::UnmadeReason) -> Vec<Request> {
+    state.form_diagnostic = reason.code().into();
+    let why = reason.message();
     let summary = cut_to(
         &format!(
             "{}: no preset makes the package {}, and it was not made from its drawing: {why}.",
@@ -2698,6 +2756,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 match_handle: String::new(),
                 near: Vec::new(),
                 form: String::new(),
+                drawing_read: false,
+                form_generators: None,
+                form_diagnostic: String::new(),
                 family: None,
                 lands_basis: String::new(),
                 lands_why: String::new(),
@@ -3843,18 +3904,63 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 quote: state.code.clone(),
                             }],
                         }];
+                        state.drawing_read = !forms::is_unread_form(&state.form)
+                            && (found
+                                || !blind
+                                || state.terminals > 0
+                                || !state.pitch.is_empty()
+                                || !state.form.is_empty());
                         let mut requests = vec![Request::Record {
                             decisions: vec![settled],
                         }];
-                        requests.extend(ask(&mut state, "match", Phase::Matching));
+                        requests.extend(start_matching(&mut state));
                         requests
                     }
+                }
+                ("form-check", refusal) => {
+                    if state.form.is_empty() {
+                        #[derive(Default, Deserialize)]
+                        #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                        struct AllForms {
+                            #[serde(rename = "/forms", default)]
+                            forms: BTreeMap<String, forms::Family>,
+                        }
+                        let mut gens: Vec<String> = match refusal {
+                            None if !cut => crate::decoded::<AllForms>(&view, "the bundle's forms")?
+                                .forms
+                                .into_values()
+                                .flat_map(|f| f.compatible_generators())
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        gens.sort();
+                        gens.dedup();
+                        state.form_generators = Some(gens);
+                    } else {
+                        let family = match refusal {
+                            None if !cut => crate::decoded::<BTreeMap<String, Option<forms::Family>>>(
+                                &view,
+                                "the bundle's forms",
+                            )?
+                            .into_values()
+                            .next()
+                            .flatten(),
+                            _ => None,
+                        };
+                        state.form_generators = Some(match family {
+                            Some(f) if !f.generator.is_empty() => f.compatible_generators(),
+                            _ => Vec::new(),
+                        });
+                    }
+                    ask(&mut state, "match", Phase::Matching)
                 }
                 ("match", None) | ("match-page", None) => {
                     let paging = entry.what == "match-page";
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Matched {
+                        #[serde(rename = "/presets/0/why", default)]
+                        first_why: String,
                         #[serde(rename = "/presets/*/fits", default)]
                         fits: Vec<bool>,
                         #[serde(rename = "/presets/*/generator", default)]
@@ -3877,20 +3983,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     // The near fits, when no preset fits: each column the same length.
                     let near_whole = matched.near_generators.len() == matched.near_presets.len()
                         && matched.near_generators.len() == matched.near_misses.len();
-                    let near_all: Vec<(Choice, String)> =
-                        if whole && near_whole && !matched.fits.contains(&true) {
-                            matched
-                                .near_generators
-                                .into_iter()
-                                .zip(matched.near_presets)
-                                .zip(matched.near_misses)
-                                .map(|((generator, preset), misses)| {
-                                    (Choice { generator, preset }, misses.join(", "))
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
+                    let allowed = state.form_generators.as_deref();
+                    let named_match = forms::is_named_match(&matched.first_why);
                     // Keep only the current page of CHOICES_SHOWN presets in
                     // state; further pages are read from `match_handle` on
                     // demand, so state stays bounded regardless of catalog size.
@@ -3905,12 +3999,42 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             .fits
                             .iter()
                             .zip(matched.generators.into_iter().zip(matched.presets))
-                            .filter(|(fits, _)| **fits)
+                            .filter(|(fits, (generator, _))| {
+                                **fits
+                                    && forms::allows_candidate(
+                                        &state.form,
+                                        allowed,
+                                        named_match,
+                                        generator,
+                                    )
+                            })
                             .map(|(_, (generator, preset))| Choice { generator, preset })
                             .collect()
                     } else {
                         Vec::new()
                     };
+                    let near_all: Vec<(Choice, String)> =
+                        if whole && near_whole && all_fits.is_empty() {
+                            matched
+                                .near_generators
+                                .into_iter()
+                                .zip(matched.near_presets)
+                                .zip(matched.near_misses)
+                                .filter(|((generator, _), _)| {
+                                    forms::allows_candidate(
+                                        &state.form,
+                                        allowed,
+                                        named_match,
+                                        generator,
+                                    )
+                                })
+                                .map(|((generator, preset), misses)| {
+                                    (Choice { generator, preset }, misses.join(", "))
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                     state.choices_total = all_fits.len() as u32;
                     state.choices = all_fits
                         .into_iter()
@@ -3936,13 +4060,15 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             ask(&mut state, "choose", Phase::Choosing)
                         }
                         (true, 0) => {
-                            let why = if state.code_none {
+                            let why = if state.form_generators.as_deref().is_some_and(<[String]>::is_empty) {
+                                "No shipped generator preset supports this package form.".into()
+                            } else if state.code_none {
                                 format!(
-                                    "No preset's declared name leads the part number {}, and the pages print no package code.",
+                                    "No preset compatible with this package's form leads the part number {}, and the pages print no package code.",
                                     part_number(&state.part)
                                 )
                             } else {
-                                "No preset carries this package's code with its terminal count and pitch.".into()
+                                "No preset carries this package's code with a compatible form, terminal count and pitch.".into()
                             };
                             decided(
                                 &mut state,
@@ -4019,11 +4145,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             requests
                         }
                         _ => {
-                            let why = format!(
-                                "no generator family of the bundle makes the form {}",
-                                state.form
-                            );
-                            unmade_from_drawing(&mut state, why)
+                            let reason = forms::diagnose_unmade(&state.form, state.drawing_read);
+                            unmade_from_drawing(&mut state, reason)
                         }
                     }
                 }
@@ -4444,15 +4567,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .first()
                         .and_then(|text| codec::read::<Package>(text.as_bytes(), limit).ok());
                     if let Some(package) = &package {
-                        // A form longer than any key names none.
-                        let form = package.form.trim();
-                        // A key is lower-case words joined by hyphens; any
-                        // other text names no form.
-                        let key = form.len() <= forms::MAX_FORM
-                            && form
-                                .chars()
-                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-                        state.form = if key { form.to_string() } else { String::new() };
+                        state.form = forms::normalize_form(&package.form);
+                        state.form_generators = None;
+                        state.form_diagnostic.clear();
                     }
                     let limit = state.attempts_code;
                     match package {
@@ -4510,10 +4627,14 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                     quote: String::new(),
                                 }],
                             }];
+                            state.drawing_read = !forms::is_unread_form(&state.form)
+                                && (state.terminals > 0
+                                    || !state.pitch.is_empty()
+                                    || !state.form.is_empty());
                             let mut requests = vec![Request::Record {
                                 decisions: vec![none],
                             }];
-                            requests.extend(ask(&mut state, "match", Phase::Matching));
+                            requests.extend(start_matching(&mut state));
                             requests
                         }
                         Some(package) if !package.code.trim().is_empty() => {

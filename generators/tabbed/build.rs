@@ -7,11 +7,12 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 /// The part files, by file stem; each becomes `<STEM>` in upper case.
-const PARTS: [&str; 4] = [
+const PARTS: [&str; 5] = [
     "tabbed-rows",
     "tabbed-tab-lead",
     "tabbed-flange",
     "tabbed-plcc-led",
+    "tabbed-flat-rows",
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

@@ -193,6 +193,7 @@ fn every_tabbed_preset_makes_a_part_with_its_model() -> TestResult {
         "tabbed-sot-89",
         "tabbed-dpak",
         "tabbed-d2pak",
+        "tabbed-sot-666",
     ] {
         let mut made = session(&root)?;
         let reply = call(
@@ -203,6 +204,10 @@ fn every_tabbed_preset_makes_a_part_with_its_model() -> TestResult {
         assert_eq!(reply["ok"], true, "{preset}: {reply}");
         let library = &made.engine().project().library;
         let package = library.packages.first().ok_or("no package")?;
+        assert!(
+            package.definition.envelope_valid(),
+            "{preset}: envelope must be valid"
+        );
         let PackageModel::PartFile(part) = &package.definition.model else {
             return Err(format!("{preset}: no part file").into());
         };
@@ -212,6 +217,44 @@ fn every_tabbed_preset_makes_a_part_with_its_model() -> TestResult {
             "{preset}: every lead bound"
         );
     }
+    Ok(())
+}
+
+/// Overriding dimensional parameters on a `tabbed` preset (such as changing
+/// PLCC4 pad width from 0.9 mm to 1.0 mm) must update the generated
+/// footprint/package/component description to reflect the actual evaluated
+/// copper rather than keeping stale preset dimension text.
+#[test]
+fn overridden_tabbed_preset_updates_metadata_description_to_effective_dimensions() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = library(temp.path())?;
+    copy_dir(
+        &Path::new(BUNDLE).with_file_name("tabbed"),
+        &root.join("generators/tabbed"),
+    )?;
+    let mut made = session(&root)?;
+    let reply = call(
+        &mut made,
+        "library.generate_part",
+        json!({
+            "generator": "tabbed",
+            "scope": "component",
+            "preset": "tabbed-plcc4-5050-ws2812b",
+            "params": { "land_width": 1_000_000 }
+        }),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    let library = &made.engine().project().library;
+    let footprint = library.footprints.first().ok_or("no footprint")?;
+    let desc = &footprint.meta.description;
+    assert!(
+        desc.contains("1.0 × 1.5 mm"),
+        "expected effective 1.0 × 1.5 mm land size in description, got: {desc}"
+    );
+    assert!(
+        !desc.contains("0.9 × 1.5 mm") && !desc.contains("0.9 mm"),
+        "description must not retain stale 0.9 mm preset dimensions: {desc}"
+    );
     Ok(())
 }
 

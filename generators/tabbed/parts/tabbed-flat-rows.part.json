@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "tabbed-flat-rows",
+  "title": "Flat straight-lead small-outline package",
+  "summary": "Flat straight-lead small-outline package (SOT-666, SOT-563, SC-89): a transfer-moulded body on its seating plane in two drafted halves with rounded corners and top edges, and two rows of straight flat projecting leads sitting directly on the seating plane without gull-wing bends, the −y and +y rows each a pattern with its own count and grid step; matte-tin leads; a marking-top surface on the top face (pitch, body_length, body_width, body_height, standoff, span, lead_width, lead_thickness, foot_length and the rows' counts and steps; draft, rounds and marking area derived).",
+  "use": "package_body",
+  "prefix": "U",
+  "lands": [],
+  "licence": "MIT OR Apache-2.0",
+  "provenance": "Original work, saved through SolidCraft's commands by `AUTHOR_ONLY=tabbed-flat-rows cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`, at the SOT-666 starter values; the tabbed generator gives every input its value. Outline proportions follow STMicroelectronics DS4260 Rev 7 (SOT-666) and JEDEC flat-lead small-outline conventions; mould draft and rounds are estimated. Looked at, never copied: no vendor drawing, CAD model or EDA library data copied."
+}

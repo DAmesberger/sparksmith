@@ -18,12 +18,180 @@ pub const FILE: &str = "data/maps/forms.json";
 /// The longest form name the model may give.
 pub const MAX_FORM: usize = 64;
 
+/// Sentinel form value when the model read the drawing cleanly but the
+/// package's lead/body geometry is not supported by any shipped form.
+pub const UNSUPPORTED_FORM: &str = "unsupported";
+
+/// Sentinel form value when the drawing could not be read.
+pub const UNREAD_FORM: &str = "unread";
+
+/// Normalize a model-provided form string into a valid hyphenated lower-case
+/// ASCII key (`[a-z0-9-]`), or empty when invalid or over [`MAX_FORM`].
+pub fn normalize_form(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_FORM {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for c in trimmed.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if c == '-' || c == '_' {
+            out.push('-');
+        } else {
+            return String::new();
+        }
+    }
+    out
+}
+
+/// Whether `form` explicitly indicates the drawing could not be read.
+pub fn is_unread_form(form: &str) -> bool {
+    matches!(form, UNREAD_FORM | "unread-drawing" | "unread_drawing")
+}
+
+/// Whether `form` is a generic sentinel meaning "unsupported package form"
+/// rather than a specific package form key.
+pub fn is_generic_unsupported(form: &str) -> bool {
+    matches!(
+        form,
+        UNSUPPORTED_FORM
+            | "unsupported-form"
+            | "unsupported-package-form"
+            | "unsupported_package_form"
+            | "other"
+    )
+}
+
+/// Whether a preset from `generator` is compatible with the package form's
+/// resolved generator allow-list.
+///
+/// - `None`: no form was given/checked, so no form-based filtering applies.
+/// - `Some(generators)`: only presets from a generator in `generators` are
+///   compatible; an empty slice means the form is unsupported by every
+///   shipped generator (fail closed).
+pub fn allows_generator(allowed: Option<&[String]>, generator: &str) -> bool {
+    match allowed {
+        None => true,
+        Some(generators) => generators.iter().any(|g| g == generator),
+    }
+}
+
+/// Whether `why` from the top row of `library.match_generators` proves the
+/// package code or part number positively named the matched preset(s) (rather
+/// than falling back to weak terminal-count / pitch matching alone).
+pub fn is_named_match(first_why: &str) -> bool {
+    first_why.starts_with("named ")
+}
+
+/// Whether a preset from `generator` may be offered or taken, given:
+/// - `form`: normalized package form (empty when absent/unknown),
+/// - `allowed`: generator allow-list loaded from `data/maps/forms.json`
+///   (`None` if not loaded; for a present form, that form's compatible
+///   generators — empty if unsupported; for an absent form, the set of generic
+///   package-family generators declared in `forms.json`),
+/// - `named_match`: whether `library.match_generators` positively matched by
+///   package code or part number.
+///
+/// Rules:
+/// 1. When a package `form` was reported (supported or unsupported), ONLY
+///    generators compatible with that form are allowed (an unsupported form
+///    yields an empty allow-list and fails closed).
+/// 2. When `form` is absent/unknown and the preset was NOT positively named
+///    by package code or part number, only generic package-family generators
+///    from `forms.json` are eligible — unrelated connectors and specialty
+///    presets are never recommended from weak pitch/pin-count coincidences.
+pub fn allows_candidate(
+    form: &str,
+    allowed: Option<&[String]>,
+    named_match: bool,
+    generator: &str,
+) -> bool {
+    if !form.is_empty() {
+        return allows_generator(allowed, generator);
+    }
+    if named_match {
+        return true;
+    }
+    allows_generator(allowed, generator)
+}
+
+/// Why a package with no matching preset could not be made from its drawing.
+/// Strictly distinguishes a cleanly-read unsupported geometry
+/// (`unsupported_package_form`) from an unreadable drawing (`unread_drawing`),
+/// so unsupported forms never loop extraction retries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnmadeReason {
+    /// The drawing itself was not read (unreadable text / no geometry read, or
+    /// explicitly reported as unread).
+    UnreadDrawing,
+    /// The drawing was read cleanly, but no shipped generator family supports
+    /// its lead/body form. Carries the reported form name when present.
+    UnsupportedPackageForm(String),
+}
+
+impl UnmadeReason {
+    /// Machine-readable diagnostic code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::UnreadDrawing => "unread_drawing",
+            Self::UnsupportedPackageForm(_) => "unsupported_package_form",
+        }
+    }
+
+    /// Plain-language diagnostic for summaries and ledger notes.
+    pub fn message(&self) -> String {
+        match self {
+            Self::UnreadDrawing => "unread_drawing: the drawing could not be read".into(),
+            Self::UnsupportedPackageForm(form) if form.is_empty() => {
+                "unsupported_package_form: the drawing was read, but no shipped generator supports this package form".into()
+            }
+            Self::UnsupportedPackageForm(form) => {
+                format!(
+                    "unsupported_package_form: no generator family of the bundle makes the form {form}"
+                )
+            }
+        }
+    }
+
+    /// Unsupported package forms fail closed and never retry extraction.
+    #[cfg(test)]
+    pub fn should_retry_extraction(&self) -> bool {
+        false
+    }
+}
+
+/// Classify why a package with no matching preset and no supporting family in
+/// `data/maps/forms.json` could not be routed from its drawing.
+pub fn diagnose_unmade(form: &str, drawing_read: bool) -> UnmadeReason {
+    let normalized = normalize_form(form);
+    if is_unread_form(&normalized) {
+        return UnmadeReason::UnreadDrawing;
+    }
+    if !normalized.is_empty() {
+        if is_generic_unsupported(&normalized) {
+            return UnmadeReason::UnsupportedPackageForm(String::new());
+        }
+        return UnmadeReason::UnsupportedPackageForm(normalized);
+    }
+    if drawing_read {
+        UnmadeReason::UnsupportedPackageForm(String::new())
+    } else {
+        UnmadeReason::UnreadDrawing
+    }
+}
+
 /// The family that makes one form, as `forms.json` gives it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 pub struct Family {
     /// The generator.
     pub generator: String,
+    /// Additional generators whose presets share a compatible lead/package
+    /// form when filtering `library.match_generators` candidates. When empty,
+    /// only `self.generator` is compatible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatible: Vec<String>,
     /// Choice parameters the form itself decides (`sides: two`), over
     /// what the model gave.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -35,6 +203,23 @@ pub struct Family {
     /// How a printed land pattern becomes the family's land parameters.
     #[serde(default, skip_serializing_if = "Lands::is_empty")]
     pub lands: Lands,
+}
+
+impl Family {
+    /// All generator names whose presets are lead-form compatible with this
+    /// family (`self.generator` plus any `self.compatible` entries, deduplicated).
+    pub fn compatible_generators(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.generator.is_empty() {
+            out.push(self.generator.clone());
+        }
+        for g in &self.compatible {
+            if !g.is_empty() && !out.iter().any(|existing| existing == g) {
+                out.push(g.clone());
+            }
+        }
+        out
+    }
 }
 
 /// A family's land parameters from a printed land pattern.
@@ -180,6 +365,7 @@ mod tests {
         );
         Family {
             generator: "gull-wing".into(),
+            compatible: Vec::new(),
             set: BTreeMap::new(),
             required: vec!["span".into(), "foot_length".into()],
             lands: Lands {
@@ -252,5 +438,151 @@ mod tests {
         // (2.000001 − 3) / 2 = −0.4999995 mm, away from zero.
         expected.insert("land_offset".to_string(), Param::Whole(-500_000));
         assert_eq!(got, Ok(expected));
+    }
+
+    #[test]
+    fn dual_flat_lead_form_maps_printed_lands_to_tabbed_explicit_params() {
+        let mut set = BTreeMap::new();
+        set.insert("construction".to_string(), "flat".to_string());
+        set.insert("tab".to_string(), "none".to_string());
+        let mut land_set = BTreeMap::new();
+        land_set.insert("lands".to_string(), "explicit".to_string());
+        let mut rules = BTreeMap::new();
+        for (target, operand) in [
+            ("land_width", "stated.pad_width"),
+            ("land_length", "stated.pad_length"),
+            ("land_span", "stated.row_span"),
+        ] {
+            let mut sum = BTreeMap::new();
+            sum.insert(operand.to_string(), 1);
+            rules.insert(target.to_string(), Rule { sum, divide: 1 });
+        }
+        let family = Family {
+            generator: "tabbed".into(),
+            compatible: Vec::new(),
+            set,
+            required: vec![
+                "leads_s".into(),
+                "leads_n".into(),
+                "pitch".into(),
+                "body_length".into(),
+                "body_width".into(),
+                "span".into(),
+                "lead_width".into(),
+                "foot_length".into(),
+            ],
+            lands: Lands {
+                set: land_set,
+                rules,
+            },
+        };
+        assert_eq!(family.compatible_generators(), vec!["tabbed".to_string()]);
+        let mut stated = BTreeMap::new();
+        stated.insert("pad_width".to_string(), 300_000);
+        stated.insert("pad_length".to_string(), 990_000);
+        stated.insert("row_span".to_string(), 1_610_000);
+        let got = lands(&family, &stated, &BTreeMap::new());
+        let mut expected = BTreeMap::new();
+        expected.insert("lands".to_string(), Param::Text("explicit".into()));
+        expected.insert("land_width".to_string(), Param::Whole(300_000));
+        expected.insert("land_length".to_string(), Param::Whole(990_000));
+        expected.insert("land_span".to_string(), Param::Whole(1_610_000));
+        assert_eq!(got, Ok(expected));
+    }
+
+    #[test]
+    fn unsupported_form_is_strictly_distinct_from_unread_drawing_and_never_retries() {
+        let named = diagnose_unmade("square-lga", true);
+        assert_eq!(
+            named,
+            UnmadeReason::UnsupportedPackageForm("square-lga".into())
+        );
+        assert_eq!(named.code(), "unsupported_package_form");
+        assert!(named.message().contains("unsupported_package_form"));
+        assert!(named.message().contains("square-lga"));
+        assert!(!named.should_retry_extraction());
+
+        let generic = diagnose_unmade("unsupported", true);
+        assert_eq!(generic, UnmadeReason::UnsupportedPackageForm(String::new()));
+        assert_eq!(generic.code(), "unsupported_package_form");
+        assert!(!generic.message().contains("unread"));
+        assert!(!generic.should_retry_extraction());
+
+        let omitted_after_read = diagnose_unmade("", true);
+        assert_eq!(
+            omitted_after_read,
+            UnmadeReason::UnsupportedPackageForm(String::new())
+        );
+        assert_eq!(omitted_after_read.code(), "unsupported_package_form");
+
+        let unread_empty = diagnose_unmade("", false);
+        assert_eq!(unread_empty, UnmadeReason::UnreadDrawing);
+        assert_eq!(unread_empty.code(), "unread_drawing");
+        assert!(unread_empty.message().contains("unread_drawing"));
+
+        let unread_explicit = diagnose_unmade("unread_drawing", true);
+        assert_eq!(unread_explicit, UnmadeReason::UnreadDrawing);
+        assert_eq!(unread_explicit.code(), "unread_drawing");
+    }
+
+    #[test]
+    fn lead_form_compatibility_guard_blocks_incompatible_generators_and_fails_closed() {
+        let grid_only = vec!["grid".to_string()];
+        assert!(allows_generator(Some(&grid_only), "grid"));
+        assert!(!allows_generator(Some(&grid_only), "gull-wing"));
+        assert!(!allows_generator(Some(&grid_only), "board-to-board"));
+
+        let gull_wing_only = vec!["gull-wing".to_string()];
+        assert!(allows_generator(Some(&gull_wing_only), "gull-wing"));
+        assert!(!allows_generator(Some(&gull_wing_only), "board-to-board"));
+        assert!(!allows_generator(Some(&gull_wing_only), "grid"));
+
+        let unsupported: Vec<String> = Vec::new();
+        assert!(!allows_generator(Some(&unsupported), "gull-wing"));
+        assert!(!allows_generator(Some(&unsupported), "tabbed"));
+        assert!(!allows_generator(Some(&unsupported), "grid"));
+
+        // When no form was given/checked, compatibility filtering is open.
+        assert!(allows_generator(None, "gull-wing"));
+        assert!(allows_generator(None, "board-to-board"));
+
+        // Absent form + unnamed weak match blocks unrelated connector generators
+        // while keeping generic package families from forms.json, and positively
+        // named matches (by package code / MPN) remain allowed.
+        let generic_families = vec![
+            "grid".to_string(),
+            "gull-wing".to_string(),
+            "no-lead".to_string(),
+            "tabbed".to_string(),
+        ];
+        assert!(!allows_candidate(
+            "",
+            Some(&generic_families),
+            false,
+            "wire-to-board"
+        ));
+        assert!(!allows_candidate(
+            "",
+            Some(&generic_families),
+            false,
+            "board-to-board"
+        ));
+        assert!(allows_candidate(
+            "",
+            Some(&generic_families),
+            false,
+            "tabbed"
+        ));
+        assert!(allows_candidate(
+            "",
+            Some(&generic_families),
+            true,
+            "wire-to-board"
+        ));
+        assert!(is_named_match("named SOT-666"));
+        assert!(is_named_match("named by the part number ESP32-S3-WROOM-1"));
+        assert!(!is_named_match(
+            "no preset that fits is named 2020, so it decides nothing"
+        ));
     }
 }

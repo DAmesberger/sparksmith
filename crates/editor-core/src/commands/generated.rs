@@ -777,7 +777,12 @@ pub(crate) fn generate(
             format!(" Generator notes: {}", notes.join(" "))
         }
     ));
-    let part_description = bounded(preset.map(|p| p.description.clone()).unwrap_or_default());
+    let part_description = bounded(effective_part_description(
+        &description,
+        preset,
+        &wire.params,
+        &made.generation,
+    ));
     // The same part imported from a library before it was made here: when
     // this generation, laid onto a project component's revisions under the
     // same name, is exactly those revisions, it is that part, and is
@@ -1276,4 +1281,103 @@ pub(super) fn bounded(text: String) -> String {
         end -= 1;
     }
     text[..end].to_string()
+}
+
+fn fmt_mm(nm: i64) -> String {
+    const MM: i64 = 1_000_000;
+    let sign = if nm < 0 { "-" } else { "" };
+    let abs = nm.unsigned_abs();
+    let whole = abs / (MM as u64);
+    let mut frac = format!("{:06}", abs % (MM as u64));
+    while frac.len() > 1 && frac.ends_with('0') {
+        frac.pop();
+    }
+    format!("{sign}{whole}.{frac}")
+}
+
+/// Whether `wire_params` overrides any dimensional or structural parameter of
+/// `preset` (ignoring host board mask expansion and cosmetic marking params).
+fn preset_geometry_overridden(
+    description: &v1::Description,
+    preset: &v1::Preset,
+    wire_params: &v1::Params,
+) -> bool {
+    description.params().iter().any(|param| {
+        if param.key == v1::BOARD_MASK_EXPANSION || param.key.starts_with("marking") {
+            return false;
+        }
+        let geometric = matches!(
+            param.ty,
+            v1::ParamType::Length { .. }
+                | v1::ParamType::Count { .. }
+                | v1::ParamType::Enum { .. }
+        );
+        if !geometric {
+            return false;
+        }
+        let baseline = preset.params.get(&param.key).unwrap_or(&param.default);
+        wire_params
+            .get(&param.key)
+            .is_some_and(|actual| actual != baseline)
+    })
+}
+
+/// Effective metadata description for a generated part/package/footprint.
+/// Keeps the preset's authored description when its geometry is unmodified;
+/// when dimensional or structural parameters override the preset, synthesises
+/// the description from the actual evaluated generation so saved copper and
+/// envelope dimensions are never contradicted by stale preset text.
+fn effective_part_description(
+    description: &v1::Description,
+    preset: Option<&v1::Preset>,
+    wire_params: &v1::Params,
+    generation: &v1::Generation,
+) -> String {
+    let Some(preset) = preset else {
+        return String::new();
+    };
+    if !preset_geometry_overridden(description, preset, wire_params) {
+        return preset.description.clone();
+    }
+    let [ex, ey, ez] = generation.package.geometry.envelope_nm;
+    let mut summary = format!(
+        "{} (customised): envelope {} × {} × {} mm",
+        preset.name,
+        fmt_mm(ex),
+        fmt_mm(ey),
+        fmt_mm(ez),
+    );
+    let electrical: Vec<&v1::Pad> = generation
+        .footprint
+        .pads
+        .iter()
+        .filter(|p| !p.terminal.is_empty())
+        .collect();
+    if !electrical.is_empty() {
+        let uniform = electrical.first().and_then(|first| {
+            let same = electrical.iter().all(|p| p.shape == first.shape);
+            if !same {
+                return None;
+            }
+            match &first.shape {
+                v1::PadShape::Rect { size }
+                | v1::PadShape::RoundRect { size, .. }
+                | v1::PadShape::Oval { size } => {
+                    Some(format!("{} × {} mm", fmt_mm(size[0]), fmt_mm(size[1])))
+                }
+                v1::PadShape::Circle { diameter_nm } => Some(format!("Ø {} mm", fmt_mm(*diameter_nm))),
+                v1::PadShape::Polygon { .. } | v1::PadShape::Outline { .. } => None,
+            }
+        });
+        match uniform {
+            Some(size) => {
+                summary.push_str(&format!(", {} lands {size}", electrical.len()));
+            }
+            None => {
+                summary.push_str(&format!(", {} lands", electrical.len()));
+            }
+        }
+    }
+    summary.push('.');
+    summary
 }
