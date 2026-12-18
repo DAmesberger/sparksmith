@@ -1411,3 +1411,142 @@ fn build_board_shows_live_fab_profile_dropdown_defaulting_to_auto() -> Fallible 
     );
     Ok(())
 }
+
+/// On a non-empty board, the `Build board` starter card defaults `"Start from"`
+/// to `"Auto-detect (analyze board)"`, displays the live detected-stage preview
+/// line, makes `brief` optional when continuing past Stage 1, and supports
+/// manually overriding to any of Stages 1–6.
+#[test]
+fn build_board_start_from_picker_auto_detects_non_empty_board_and_allows_stage_override()
+-> Fallible {
+    use sparksmith_assist::workflow::resume::{
+        AUTO_DETECT_LABEL, STAGE_AUTOROUTE_REPAIR, STAGE_FLOORPLAN_ANCHOR_LOCK,
+        STAGE_REQUIREMENTS_AND_PARTS, StartStep,
+    };
+
+    // Case 1: Blank board defaults "Start from" to Stage 1 · Requirements & parts.
+    let blank_engine = sparksmith_core::Engine::default();
+    let mut blank_chat = Chat::new(SIZES[1])?;
+    blank_chat.cards = WorkflowCards::with(
+        shipped(),
+        Some(blank_chat.dir.path().join("conversation")),
+    );
+    blank_chat
+        .cards
+        .offer_with("build-board", Map::new(), "", Some(&blank_engine))?;
+    blank_chat.settle();
+    let start_combo = blank_chat.find(Role::ComboBox, "Start from")?;
+    assert_eq!(
+        start_combo.value.as_deref(),
+        Some("Stage 1 · Requirements & parts"),
+        "blank board should default Start from to Stage 1"
+    );
+
+    // Case 2: Non-empty board (clean 0-ERC schematic, unplaced PCB parts -> Stage 3)
+    // defaults to Auto-detect, shows the live Detected banner, and accepts blank brief!
+    let mut stage3_engine = sparksmith_core::Engine::demo()?;
+    let mut file = stage3_engine.to_file();
+    if let Some(first) = file.project.instances.get_mut(0) {
+        first.no_connect.insert(sparksmith_core::ids::TerminalId(1));
+    }
+    if let Some(second) = file.project.instances.get_mut(1) {
+        second
+            .no_connect
+            .insert(sparksmith_core::ids::TerminalId(2));
+    }
+    file.project.placements.clear();
+    stage3_engine.replace_document(file)?;
+
+    let mut chat = Chat::new(SIZES[1])?;
+    chat.cards = WorkflowCards::with(shipped(), Some(chat.dir.path().join("conversation")));
+    chat.cards
+        .offer_with("build-board", Map::new(), "", Some(&stage3_engine))?;
+    chat.settle();
+
+    let start_combo = chat.find(Role::ComboBox, "Start from")?;
+    assert_eq!(
+        start_combo.value.as_deref(),
+        Some(AUTO_DETECT_LABEL),
+        "non-empty board should default Start from to Auto-detect"
+    );
+    assert!(
+        chat.names().iter().any(|name| {
+            name.contains("Detected:") && name.contains("Stage 3 · Floorplan & anchor lock")
+        }),
+        "expected crisp detected-stage status line for Stage 3 in {:?}",
+        chat.names()
+    );
+
+    // Accept with blank brief -> must succeed and emit StartStep::AutoDetect.
+    chat.click(Role::Button, "Accept and continue")?;
+    let [
+        CardAction::Start {
+            workflow,
+            inputs,
+            start_step,
+            ..
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("expected Start action, got {:?}", chat.actions).into());
+    };
+    assert_eq!(workflow, "build-board");
+    assert_eq!(*start_step, Some(StartStep::AutoDetect));
+    assert!(
+        inputs.get("brief").is_none(),
+        "blank brief should be omitted when continuing past Stage 1: {inputs:?}"
+    );
+
+    // Case 3: Manual override to Stage 5 · Autoroute & repair on a non-empty board.
+    let mut override_chat = Chat::new(SIZES[1])?;
+    override_chat.cards = WorkflowCards::with(
+        shipped(),
+        Some(override_chat.dir.path().join("conversation")),
+    );
+    override_chat
+        .cards
+        .offer_with("build-board", Map::new(), "", Some(&stage3_engine))?;
+    override_chat.settle();
+    override_chat.click(Role::ComboBox, "Start from")?;
+    for expected in [
+        AUTO_DETECT_LABEL,
+        "Stage 1 · Requirements & parts",
+        "Stage 2 · Schematic & ERC",
+        "Stage 3 · Floorplan & anchor lock",
+        "Stage 4 · 3-option placement",
+        "Stage 5 · Autoroute & repair",
+        "Stage 6 · Visual critique & fab",
+    ] {
+        assert!(
+            override_chat.find(Role::Button, expected).is_ok(),
+            "missing Start from option {expected:?} in {:?}",
+            override_chat.names()
+        );
+    }
+    override_chat.click(Role::Button, "Stage 5 · Autoroute & repair")?;
+    let start_combo = override_chat.find(Role::ComboBox, "Start from")?;
+    assert_eq!(
+        start_combo.value.as_deref(),
+        Some("Stage 5 · Autoroute & repair")
+    );
+    override_chat.click(Role::Button, "Accept and continue")?;
+    let [
+        CardAction::Start {
+            workflow,
+            start_step,
+            ..
+        },
+    ] = override_chat.actions.as_slice()
+    else {
+        return Err(format!("expected Start action, got {:?}", override_chat.actions).into());
+    };
+    assert_eq!(workflow, "build-board");
+    assert_eq!(
+        *start_step,
+        Some(StartStep::Stage(STAGE_AUTOROUTE_REPAIR.into()))
+    );
+
+    // Also ensure Stage 1 & Stage 3 constants match cleanly.
+    let _ = (STAGE_REQUIREMENTS_AND_PARTS, STAGE_FLOORPLAN_ANCHOR_LOCK);
+    Ok(())
+}

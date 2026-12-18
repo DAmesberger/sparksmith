@@ -96,6 +96,7 @@ fn run(
         inputs,
         grant: config.reach.grant(),
         config,
+        start_step: None,
     };
     Ok(runner::run_workflow(
         run,

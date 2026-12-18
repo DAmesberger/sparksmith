@@ -1302,6 +1302,7 @@ fn workflow_runner_exposes_subagents_runs_parallel_fanout_applies_candidate_and_
             inputs: serde_json::Map::new(),
             grant,
             config: &cfg,
+            start_step: None,
         },
         &mut coord,
         &mut desk,

@@ -151,3 +151,36 @@ fn resolve_kicad_import_path_prefers_sibling_kicad_pro() -> Fallible {
     assert_eq!(super::resolve_kicad_import_path(sch), pro);
     Ok(())
 }
+
+/// Typing a natural-language continuation request in chat offers `build-board`
+/// pre-selected to the matching stage without burning a chat turn.
+#[test]
+fn natural_language_continue_request_offers_preselected_build_board_card() -> Fallible {
+    let mut ax = Ax::with_engine(Engine::demo()?, Workspace::Pcb)?;
+    ax.app.workflow_cards = crate::workflow_cards::WorkflowCards::with(
+        crate::workflow_cards::tests::shipped(),
+        Some(ax.dir.path().join("conversation")),
+    );
+    if !ax.app.assistant.shown() {
+        ax.key_with(Key::A, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+    }
+    ax.app.assistant.conversation.state = crate::assistant::State::Idle;
+    ax.ctx
+        .memory_mut(|m| m.request_focus(crate::assistant::Assistant::composer_id()));
+    ax.frame(vec![]);
+    ax.type_text("continue from floorplan");
+    ax.key(Key::Enter);
+    ax.settle();
+
+    assert_eq!(offers(&ax), 1);
+    assert!(ax.app.assistant.composer.is_empty());
+    ax.find(Role::ComboBox, "Start from")?;
+    assert!(
+        ax.texts
+            .iter()
+            .any(|t| t.contains("Stage 3 · Floorplan & anchor lock")),
+        "expected Stage 3 pre-selected in {:?}",
+        ax.texts
+    );
+    Ok(())
+}

@@ -22,6 +22,10 @@
 use serde_json::{Map, Value};
 use sparksmith_assist::workflow::control::{ControlAnswer, ControlCard, Quantity};
 use sparksmith_assist::workflow::event::{OfferedBy, RunEnd, WorkflowEvent};
+use sparksmith_assist::workflow::resume::{
+    self, AUTO_DETECT_LABEL, AUTO_DETECT_VALUE, BUILD_BOARD_STAGES, BUILD_BOARD_WORKFLOW_ID,
+    BoardProgressAssessment, SKIPPED_SUMMARY_PREFIX, STAGE_REQUIREMENTS_AND_PARTS, StartStep,
+};
 use sparksmith_assist::workflow::{self, Listed, Offer, Signal, Workflow, offer};
 use sparksmith_core::units::{LengthUnit, Nm, format_number, parse_length};
 use sparksmith_ui::chat_cards as cards;
@@ -47,6 +51,7 @@ pub(crate) enum CardAction {
         card: String,
         workflow: String,
         inputs: Map<String, Value>,
+        start_step: Option<StartStep>,
     },
     /// Just chat: the model is told and the conversation goes on.
     JustChat { card: String },
@@ -105,6 +110,105 @@ enum State {
     Answered(&'static str),
 }
 
+/// Live board-progress detection and stage-start selection state carried on a
+/// `build-board` starter offer card.
+struct BuildBoardResume {
+    assessment: BoardProgressAssessment,
+    /// `(engine.opening(), engine.revision())` when `assessment` was computed.
+    engine_stamp: Option<(u64, u64)>,
+    /// Selected dropdown value: `"auto"` or one of the 6 stage step IDs.
+    selected: String,
+    /// True once the user (or a natural-language continuation trigger) explicitly
+    /// picked a stage so live board refreshes do not clobber their choice.
+    edited: bool,
+}
+
+impl BuildBoardResume {
+    fn new(engine: Option<&sparksmith_core::Engine>, explicit_start: Option<StartStep>) -> Self {
+        let (assessment, engine_stamp) = match engine {
+            Some(eng) => (
+                resume::analyze_engine_progress(eng),
+                Some((eng.opening(), eng.revision())),
+            ),
+            None => {
+                let fallback = sparksmith_core::Engine::placeholder();
+                (resume::analyze_board_progress(fallback.project()), None)
+            }
+        };
+        let (selected, edited) = match explicit_start {
+            Some(StartStep::AutoDetect) => (AUTO_DETECT_VALUE.to_owned(), false),
+            Some(StartStep::Stage(id)) => (id, true),
+            None => {
+                if assessment.is_empty_board {
+                    (STAGE_REQUIREMENTS_AND_PARTS.to_owned(), false)
+                } else {
+                    (AUTO_DETECT_VALUE.to_owned(), false)
+                }
+            }
+        };
+        Self {
+            assessment,
+            engine_stamp,
+            selected,
+            edited,
+        }
+    }
+
+    fn refresh(&mut self, engine: &sparksmith_core::Engine) {
+        let stamp = (engine.opening(), engine.revision());
+        if self.engine_stamp == Some(stamp) {
+            return;
+        }
+        self.assessment = resume::analyze_engine_progress(engine);
+        self.engine_stamp = Some(stamp);
+        if !self.edited {
+            self.selected = if self.assessment.is_empty_board {
+                STAGE_REQUIREMENTS_AND_PARTS.to_owned()
+            } else {
+                AUTO_DETECT_VALUE.to_owned()
+            };
+        }
+    }
+
+    fn apply_explicit(&mut self, start_step: StartStep) {
+        match start_step {
+            StartStep::AutoDetect => {
+                self.selected = AUTO_DETECT_VALUE.to_owned();
+                self.edited = false;
+            }
+            StartStep::Stage(id) => {
+                self.selected = id;
+                self.edited = true;
+            }
+        }
+    }
+
+    fn effective_stage_id(&self) -> &str {
+        if self.selected == AUTO_DETECT_VALUE {
+            &self.assessment.recommended_step
+        } else {
+            &self.selected
+        }
+    }
+
+    fn is_continuing_past_stage_1(&self) -> bool {
+        self.effective_stage_id() != STAGE_REQUIREMENTS_AND_PARTS
+    }
+
+    fn to_start_step(&self) -> StartStep {
+        StartStep::from_selector_value(&self.selected)
+    }
+
+    fn selected_title(&self) -> String {
+        if self.selected == AUTO_DETECT_VALUE {
+            AUTO_DETECT_LABEL.to_owned()
+        } else {
+            resume::stage_meta(&self.selected)
+                .map_or_else(|| self.selected.clone(), |stage| stage.title.to_owned())
+        }
+    }
+}
+
 enum Item {
     /// A workflow offered, its start inputs filled from the conversation.
     Offer {
@@ -114,6 +218,8 @@ enum Item {
         state: State,
         /// Inline refusal shown on the card if accepting failed (e.g. no model connected).
         error: Option<String>,
+        /// Live board-state resume selector for `build-board`.
+        resume: Option<BuildBoardResume>,
     },
     Run {
         run: String,
@@ -312,9 +418,22 @@ impl WorkflowCards {
         offer: Offer,
         engine: Option<&sparksmith_core::Engine>,
     ) -> String {
+        self.show_offer_with_start(offer, engine, None)
+    }
+
+    /// Like [`Self::show_offer_with`], pre-selecting `start_step` on a
+    /// `build-board` starter card when given.
+    pub(crate) fn show_offer_with_start(
+        &mut self,
+        offer: Offer,
+        engine: Option<&sparksmith_core::Engine>,
+        start_step: Option<StartStep>,
+    ) -> String {
         self.attach_from_inputs(&offer.inputs);
         let offer = self.filled(offer);
         let fields = self.offer_fields(&offer, engine);
+        let new_resume = (offer.workflow == BUILD_BOARD_WORKFLOW_ID)
+            .then(|| BuildBoardResume::new(engine, start_step.clone()));
         let waiting = self
             .items
             .iter_mut()
@@ -326,11 +445,14 @@ impl WorkflowCards {
                     offer: old,
                     fields: own,
                     state: State::Waiting,
+                    resume: existing_resume,
                     ..
-                } if old.workflow == offer.workflow => Some((idx, card.clone(), old, own)),
+                } if old.workflow == offer.workflow => {
+                    Some((idx, card.clone(), old, own, existing_resume))
+                }
                 _ => None,
             });
-        if let Some((idx, card, old, own)) = waiting {
+        if let Some((idx, card, old, own, existing_resume)) = waiting {
             for field in fields {
                 let name = input_name(&field.card);
                 if !offer.inputs.contains_key(&name) {
@@ -341,6 +463,16 @@ impl WorkflowCards {
                 {
                     *mine = field;
                 }
+            }
+            if let Some(existing) = existing_resume.as_mut() {
+                if let Some(eng) = engine {
+                    existing.refresh(eng);
+                }
+                if let Some(explicit) = start_step {
+                    existing.apply_explicit(explicit);
+                }
+            } else if new_resume.is_some() {
+                *existing_resume = new_resume;
             }
             old.inputs.extend(offer.inputs);
             old.missing = offer.missing;
@@ -362,8 +494,24 @@ impl WorkflowCards {
             fields,
             state: State::Waiting,
             error: None,
+            resume: new_resume,
         });
         card
+    }
+
+    /// Refresh live board-progress assessments on any waiting `build-board`
+    /// starter card (O(1) when the engine revision has not changed).
+    pub(crate) fn refresh_board_progress(&mut self, engine: &sparksmith_core::Engine) {
+        for item in &mut self.items {
+            if let Item::Offer {
+                state: State::Waiting,
+                resume: Some(resume),
+                ..
+            } = item
+            {
+                resume.refresh(engine);
+            }
+        }
     }
 
     /// Offer workflow `id` with `inputs`, checked against the host's
@@ -389,6 +537,19 @@ impl WorkflowCards {
     ) -> Result<String, String> {
         let offer = Offer::check(self.listed(), id, inputs, why)?;
         Ok(self.show_offer_with(offer, engine))
+    }
+
+    /// Offer `build-board` with an explicit [`StartStep`] pre-selected on its
+    /// starter card (used by natural-language continuation triggers).
+    pub(crate) fn offer_build_board_with_start(
+        &mut self,
+        inputs: Map<String, Value>,
+        why: &str,
+        engine: Option<&sparksmith_core::Engine>,
+        start_step: StartStep,
+    ) -> Result<String, String> {
+        let offer = Offer::check(self.listed(), BUILD_BOARD_WORKFLOW_ID, inputs, why)?;
+        Ok(self.show_offer_with_start(offer, engine, Some(start_step)))
     }
 
     /// The workflow `id` as the host lists it.
@@ -1045,7 +1206,12 @@ impl WorkflowCards {
                 self.step_row(run, step, cards::StepState::Running, None);
             }
             WorkflowEvent::StepDone { run, step, summary } => {
-                self.step_row(run, step, cards::StepState::Done, Some(summary.clone()));
+                let state = if summary.starts_with(SKIPPED_SUMMARY_PREFIX) {
+                    cards::StepState::Skipped
+                } else {
+                    cards::StepState::Done
+                };
+                self.step_row(run, step, state, Some(summary.clone()));
             }
             WorkflowEvent::Retry {
                 run,
@@ -1284,9 +1450,10 @@ impl WorkflowCards {
                     fields,
                     state,
                     error,
+                    resume,
                 } => {
                     if let State::Answered(how) = state {
-                        answered(ui, &offer.title, how, fields);
+                        answered(ui, &offer.title, how, fields, resume.as_ref());
                         return None;
                     }
                     let view = cards::Confirm {
@@ -1296,8 +1463,16 @@ impl WorkflowCards {
                         decline: "Just chat",
                     };
                     let mut inputs = offer.inputs.clone();
-                    let shown =
-                        show_compact(ui, card, &view, fields, active, &candidates, &mut toggle);
+                    let shown = show_compact(
+                        ui,
+                        card,
+                        &view,
+                        fields,
+                        active,
+                        &candidates,
+                        &mut toggle,
+                        resume.as_mut(),
+                    );
                     let mut connect_clicked = false;
                     if let Some(msg) = error.as_deref() {
                         ui.add_space(4.0);
@@ -1326,10 +1501,12 @@ impl WorkflowCards {
                                 inputs.remove(&input_name(&field.card));
                             }
                             inputs.extend(values);
+                            let start_step = resume.as_ref().map(BuildBoardResume::to_start_step);
                             Some(CardAction::Start {
                                 card: card.clone(),
                                 workflow: offer.workflow.clone(),
                                 inputs,
+                                start_step,
                             })
                         }
                         Compact::Decline => {
@@ -1391,7 +1568,7 @@ impl WorkflowCards {
                     state,
                 } => {
                     if let State::Answered(how) = state {
-                        answered(ui, title, how, fields);
+                        answered(ui, title, how, fields, None);
                         return None;
                     }
                     let view = cards::Confirm {
@@ -1408,6 +1585,7 @@ impl WorkflowCards {
                         active,
                         &candidates,
                         &mut toggle,
+                        None,
                     )? {
                         Compact::Accept(values) => ("Accepted", ControlAnswer::Inputs { values }),
                         Compact::Decline => ("Declined", ControlAnswer::Decline),
@@ -1942,12 +2120,16 @@ impl ProjectPicker {
     }
 }
 
+/// Placeholder shown in the `brief` field when continuing `build-board` past Stage 1.
+const CONTINUE_BRIEF_HINT: &str = "Optional notes or steering for remaining stages…";
+
 /// A compact confirmation: one line per input that shows (a value given,
 /// or a required one to fill in), each changed in place; then the decline
 /// and Accept and continue. Enter accepts; a required input left empty, or
 /// a value that does not pass, is marked and nothing is answered. When it
 /// first waits, the keyboard goes to the first input to fill in, or else
 /// leaves the composer, so Enter accepts.
+#[allow(clippy::too_many_arguments)]
 fn show_compact(
     ui: &mut egui::Ui,
     card: &str,
@@ -1956,6 +2138,7 @@ fn show_compact(
     active: bool,
     candidates: &[PathBuf],
     toggle: &mut Option<PathBuf>,
+    mut resume: Option<&mut BuildBoardResume>,
 ) -> Option<Compact> {
     let mut pick: Option<usize> = None;
     let mut project_pick: Option<ProjectPicker> = None;
@@ -1967,6 +2150,43 @@ fn show_compact(
             .unwrap_or(false);
     let mut to_fill = None;
     let choice = cards::confirm(ui, view, active, |ui| {
+        if let Some(resume) = resume.as_deref_mut() {
+            let mut options = Vec::with_capacity(BUILD_BOARD_STAGES.len() + 1);
+            options.push(cards::ChoiceOption {
+                value: AUTO_DETECT_VALUE,
+                title: AUTO_DETECT_LABEL,
+            });
+            for stage in BUILD_BOARD_STAGES {
+                options.push(cards::ChoiceOption {
+                    value: stage.step_id,
+                    title: stage.title,
+                });
+            }
+            let mut chosen = vec![resume.selected.clone()];
+            let id = egui::Id::unique(("workflow-start-from", card));
+            cards::compact_row(ui, "Start from", None, |ui| {
+                if cards::choice_input(ui, id, &options, &mut chosen, false, false)
+                    && let Some(next) = chosen.first()
+                {
+                    resume.selected = next.clone();
+                    resume.edited = true;
+                }
+            });
+            if resume.selected == AUTO_DETECT_VALUE {
+                cards::note(ui, &format!("Detected: {}", resume.assessment.detected_summary));
+            } else if resume.is_continuing_past_stage_1() {
+                cards::note(
+                    ui,
+                    &format!(
+                        "Skips earlier stages using current board state → starts at {}",
+                        resume.selected_title()
+                    ),
+                );
+            }
+        }
+        let brief_optional_override = resume
+            .as_deref()
+            .is_some_and(BuildBoardResume::is_continuing_past_stage_1);
         let mut entered = false;
         for (index, field) in fields.iter_mut().enumerate() {
             if !field.shown {
@@ -1975,10 +2195,11 @@ fn show_compact(
             let Some(title) = heading(&field.card).map(|h| h.title.to_owned()) else {
                 continue;
             };
+            let is_optional_brief = brief_optional_override && input_name(&field.card) == "brief";
             let id = egui::Id::unique(("workflow-field", card, index));
             let error = field.error.clone();
             let invalid = error.is_some();
-            let missing = !field.optional() && field.empty();
+            let missing = !field.optional() && !is_optional_brief && field.empty();
             let FieldEdit {
                 card: control,
                 text,
@@ -1992,14 +2213,22 @@ fn show_compact(
                     multiline,
                     max_bytes,
                     ..
-                } => Some(cards::text_input(
-                    ui,
-                    id,
-                    text,
-                    *multiline,
-                    usize::try_from(*max_bytes).unwrap_or(usize::MAX),
-                    invalid,
-                )),
+                } => {
+                    let hint = if is_optional_brief {
+                        CONTINUE_BRIEF_HINT
+                    } else {
+                        ""
+                    };
+                    Some(cards::text_input_with_hint(
+                        ui,
+                        id,
+                        text,
+                        *multiline,
+                        usize::try_from(*max_bytes).unwrap_or(usize::MAX),
+                        invalid,
+                        hint,
+                    ))
+                }
                 ControlCard::Number { quantity, .. } => Some(cards::number_input(
                     ui,
                     id,
@@ -2127,10 +2356,17 @@ fn show_compact(
     match choice? {
         cards::ConfirmChoice::Decline => Some(Compact::Decline),
         cards::ConfirmChoice::Accept => {
+            let brief_optional_override = resume
+                .as_deref()
+                .is_some_and(BuildBoardResume::is_continuing_past_stage_1);
             let mut values = Map::new();
             let mut ok = true;
             for field in fields.iter_mut() {
                 let name = input_name(&field.card);
+                if brief_optional_override && name == "brief" && field.empty() {
+                    field.error = None;
+                    continue;
+                }
                 match field.value() {
                     Ok(Some(value)) => {
                         field.error = None;
@@ -2167,24 +2403,36 @@ fn documents_line(documents: &[Document]) -> String {
 }
 
 /// An answered confirmation: what it gave, one line.
-fn answered(ui: &mut egui::Ui, title: &str, how: &str, fields: &[FieldEdit]) {
+fn answered(
+    ui: &mut egui::Ui,
+    title: &str,
+    how: &str,
+    fields: &[FieldEdit],
+    resume: Option<&BuildBoardResume>,
+) {
     cards::card(ui, title, how, |ui| {
-        let given: Vec<String> = fields
-            .iter()
-            .filter_map(|field| {
-                let heading = heading(&field.card)?;
-                let shown = match &field.card {
-                    ControlCard::Datasheet { .. } => documents_line(&field.documents),
-                    ControlCard::Choice { options, .. } => field
-                        .value()
-                        .ok()
-                        .flatten()
-                        .map(|v| choice_value_text(&v, options))?,
-                    _ => field.value().ok().flatten().map(|v| value_text(&v))?,
-                };
-                (!shown.is_empty()).then(|| format!("{}: {shown}", heading.title))
-            })
-            .collect();
+        let mut given: Vec<String> = Vec::new();
+        if let Some(resume) = resume {
+            let label = if resume.selected == AUTO_DETECT_VALUE {
+                format!("Auto-detect ({})", resume.assessment.recommended_title)
+            } else {
+                resume.selected_title()
+            };
+            given.push(format!("Start from: {label}"));
+        }
+        given.extend(fields.iter().filter_map(|field| {
+            let heading = heading(&field.card)?;
+            let shown = match &field.card {
+                ControlCard::Datasheet { .. } => documents_line(&field.documents),
+                ControlCard::Choice { options, .. } => field
+                    .value()
+                    .ok()
+                    .flatten()
+                    .map(|v| choice_value_text(&v, options))?,
+                _ => field.value().ok().flatten().map(|v| value_text(&v))?,
+            };
+            (!shown.is_empty()).then(|| format!("{}: {shown}", heading.title))
+        }));
         if !given.is_empty() {
             cards::note(ui, &given.join(" · "));
         }

@@ -452,11 +452,24 @@ pub fn field<R>(ui: &mut Ui, field: &Field<'_>, error: Option<&str>, control: im
 /// `text`: one line or several, at most `max_chars` characters (the byte limit is the caller's
 /// check).
 pub fn text_input(ui: &mut Ui, id: egui::Id, value: &mut String, multiline: bool, max_chars: usize, invalid: bool) -> Response {
+    text_input_with_hint(ui, id, value, multiline, max_chars, invalid, "")
+}
+
+/// Like [`text_input`], displaying an optional placeholder `hint` when `value` is empty.
+pub fn text_input_with_hint(
+    ui: &mut Ui,
+    id: egui::Id,
+    value: &mut String,
+    multiline: bool,
+    max_chars: usize,
+    invalid: bool,
+    hint: &str,
+) -> Response {
     if !multiline {
-        return crate::kit::fields::bounded_cell_editor(ui, id, value, "", invalid, max_chars);
+        return crate::kit::fields::bounded_cell_editor(ui, id, value, hint, invalid, max_chars);
     }
     let t = Tokens::get();
-    let editor = egui::TextEdit::multiline(value)
+    let mut editor = egui::TextEdit::multiline(value)
         .id(id)
         .char_limit(max_chars)
         .desired_rows(3)
@@ -465,6 +478,9 @@ pub fn text_input(ui: &mut Ui, id: egui::Id, value: &mut String, multiline: bool
         .background_color(if invalid { t.form_error_fill } else { t.input_fill() })
         .text_color(if invalid { t.form_error } else { t.form_ink })
         .margin(vec2(t.form_inset, t.space_4));
+    if !hint.is_empty() {
+        editor = editor.hint_text(hint);
+    }
     let response = ui.add(editor);
     let title = crate::kit::layout::label(ui).to_owned();
     response.widget_info(|| {
@@ -1541,7 +1557,7 @@ pub fn run_block(ui: &mut Ui, view: &Run<'_>) -> bool {
         let mut current = None;
         let mut done = 0u32;
         for (index, step) in view.steps.iter().enumerate() {
-            if step.state == StepState::Done {
+            if matches!(step.state, StepState::Done | StepState::Skipped) {
                 done = done.saturating_add(1);
             }
             if step.state == StepState::Running {
