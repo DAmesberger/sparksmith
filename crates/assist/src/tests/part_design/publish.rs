@@ -1591,3 +1591,128 @@ fn ne555p_ratings_parse_signed_output_current_with_limits_page_distinct_from_pin
     ));
     Ok(())
 }
+
+/// Regression for RC12 HOLD: inside an ordering table with distinct `Order code`,
+/// `Marking`, `Package`, and `Base qty.` columns (plus a scheme legend like
+/// `SC6 = SOT23-6L` above the table):
+/// - the true order code (`EXR-6DBVR`) auto-settles via `rule:printed-on-page`;
+/// - a chip marking (`UL26`) never auto-settles as an MPN — it pauses with
+///   `recommended: ""` and offers the corresponding orderable part (`EXR-6DBVR`)
+///   citing both fields;
+/// - a package designation (`SOT23-6L`) and reel quantity (`3000`) never
+///   auto-settle and emit `recommended: ""`.
+#[test]
+fn ordering_table_non_identity_columns_never_auto_verify_and_markings_resolve_for_review()
+-> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ordering-cols.pdf");
+    let lines = |first: &[&str], pad: &str| {
+        let mut out: Vec<String> = first.iter().map(|s| (*s).to_owned()).collect();
+        for _ in 0..8 {
+            out.push(pad.to_owned());
+        }
+        out.join("\n")
+    };
+    let p1 = lines(
+        &[
+            "NORTHWIND MICRO EXR-6",
+            "PIN TABLE PIN NAME TYPE",
+            "1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+        ],
+        "PIN 1 IN PIN 2 GND PIN 3 EN",
+    );
+    let p2 = lines(
+        &[
+            "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH",
+            "LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
+        ],
+        "ALL DIMENSIONS IN MILLIMETRES",
+    );
+    let p3 = lines(
+        &[
+            "4 Ordering information",
+            "Packages",
+            "SC6 = SOT23-6L",
+            "Table 6. Ordering information",
+            "Order code Marking Package Weight Base qty. Delivery mode",
+            "EXR-6DBVR UL26 SOT23-6L 16.7 mg 3000 Tape and reel",
+            "EXR-6P6 F SOT-666 2.9 mg 3000 Tape and reel",
+            "1. The marking code can be rotated by 90 degrees to differentiate assembly location.",
+        ],
+        "ORDERING DETAILS AND DELIVERY TERMS",
+    );
+    std::fs::write(&path, crate::fixtures::text_pdf(&[&p1, &p2, &p3]))?;
+
+    // 1. Positive control: true Order code `EXR-6DBVR` auto-settles via rule:printed-on-page.
+    let mut session_ok = profiled_session();
+    let ok = made(
+        path.to_string_lossy().into_owned(),
+        "Northwind Micro EXR-6DBVR",
+        Chooser::default(),
+        &mut session_ok,
+    )?;
+    assert_eq!(
+        answered(&ok, "part/number"),
+        Some(("EXR-6DBVR".into(), "rule:printed-on-page".into(), true)),
+        "{}",
+        ok.record
+    );
+
+    // 2. Marking control (`UL26`): never auto-settles; pauses with recommended == ""
+    //    and offers the resolved orderable part number `EXR-6DBVR` citing both fields.
+    let mut session_mark = profiled_session();
+    let mark = made(
+        path.to_string_lossy().into_owned(),
+        "Northwind Micro UL26",
+        Chooser::default(),
+        &mut session_mark,
+    )?;
+    let mark_decide = mark
+        .record
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .flat_map(|row| row["requests"].as_array().cloned().unwrap_or_default())
+        .find(|r| r["decide"]["decision"]["id"].as_str() == Some("part/number"))
+        .ok_or("expected review-only part/number Decide for marking UL26")?;
+    assert_eq!(mark_decide["decide"]["recommended"].as_str(), Some(""));
+    assert_eq!(
+        mark_decide["decide"]["decision"]["candidates"][0]["value"].as_str(),
+        Some("EXR-6DBVR")
+    );
+    assert_ne!(
+        answered(&mark, "part/number").map(|(_, by, _)| by),
+        Some("rule:printed-on-page".into())
+    );
+
+    // 3. Package (`SOT23-6L`, even with legend above table) & quantity (`3000`):
+    //    never auto-settle and emit recommended == "".
+    for bogus in ["Northwind Micro SOT23-6L", "Northwind Micro 3000"] {
+        let mut session_bad = profiled_session();
+        let bad = made(
+            path.to_string_lossy().into_owned(),
+            bogus,
+            Chooser::default(),
+            &mut session_bad,
+        )?;
+        let bad_decide = bad
+            .record
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .flat_map(|row| row["requests"].as_array().cloned().unwrap_or_default())
+            .find(|r| r["decide"]["decision"]["id"].as_str() == Some("part/number"))
+            .ok_or_else(|| format!("expected review-only part/number Decide for {bogus}"))?;
+        assert_eq!(
+            bad_decide["decide"]["recommended"].as_str(),
+            Some(""),
+            "{bogus}: {}",
+            bad.record
+        );
+        assert_ne!(
+            answered(&bad, "part/number").map(|(_, by, _)| by),
+            Some("rule:printed-on-page".into()),
+            "{bogus}: {}",
+            bad.record
+        );
+    }
+    Ok(())
+}

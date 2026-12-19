@@ -233,12 +233,20 @@ fn continues(lines: &[Vec<String>], state: &State) -> bool {
 /// `--accept-recommended` runs stop for explicit human confirmation).
 const UNLABELLED_NUMERIC_LOCATION: &str = "unlabelled number on page (confirm identity)";
 const NON_MPN_LABEL_LOCATION: &str = "non-part-number field on page (confirm identity)";
+const NON_IDENTITY_COLUMN_LOCATION: &str =
+    "non-order-code column in ordering table (confirm identity)";
+const MARKING_RESOLVED_LOCATION: &str =
+    "ordering table (matched marking; confirm orderable part number)";
 const FALLBACK_REVIEW_LOCATION: &str = "page text outside ordering table (confirm identity)";
 
 fn is_review_only_location(location: &str) -> bool {
     matches!(
         location,
-        UNLABELLED_NUMERIC_LOCATION | NON_MPN_LABEL_LOCATION | FALLBACK_REVIEW_LOCATION
+        UNLABELLED_NUMERIC_LOCATION
+            | NON_MPN_LABEL_LOCATION
+            | NON_IDENTITY_COLUMN_LOCATION
+            | MARKING_RESOLVED_LOCATION
+            | FALLBACK_REVIEW_LOCATION
     ) || location.contains("visual review")
 }
 
@@ -356,41 +364,516 @@ fn label_before(line_words: &[String], match_start: usize) -> LabelKind {
     LabelKind::None
 }
 
-/// Whether `line_words` sits in a detected ordering table whose header names
-/// an identity / orderable-part column.
-fn in_ordering_identity_table(
-    line_words: &[String],
-    table: Option<&(String, Vec<String>)>,
-) -> bool {
-    let Some((rows, header)) = table else {
-        return false;
-    };
-    if rows.is_empty() || shape(line_words) != *rows {
-        return false;
+/// Semantic role of one column in a detected ordering / packaging table header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColKind {
+    Identity,
+    Marking,
+    Package,
+    Other,
+}
+
+/// Column layout parsed from an ordering table's header block on a page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OrderingSchema {
+    cols: Vec<ColKind>,
+    identity_col: usize,
+}
+
+/// Strip trailing footnote superscript digits from an alphabetic header word
+/// (e.g. `"number2"` -> `"number"`, `"flash3"` -> `"flash"`, `"temp.5"` -> `"temp"`).
+fn header_word(w: &str) -> String {
+    let trimmed = w.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if trimmed.len() >= 2 && trimmed.chars().all(|c| c.is_ascii_alphabetic() || c == '-' || c == '/') {
+        trimmed.to_string()
+    } else {
+        w.to_string()
     }
-    header.iter().any(|h| {
+}
+
+/// Whether a line contains prose stop-words indicating body text rather than a
+/// tabular column header.
+fn is_prose_header_line(words: &[String]) -> bool {
+    words.iter().any(|w| {
         matches!(
-            h.as_str(),
-            "part"
-                | "order"
-                | "ordering"
-                | "orderable"
-                | "mpn"
-                | "spn"
-                | "p/n"
-                | "pn"
-                | "code"
-                | "device"
-                | "model"
-                | "type"
-                | "catalog"
-                | "catalogue"
-                | "number"
-                | "no"
-                | "product"
-                | "material"
+            w.as_str(),
+            "the"
+                | "this"
+                | "that"
+                | "however"
+                | "please"
+                | "contact"
+                | "following"
+                | "provides"
+                | "uses"
+                | "use"
+                | "available"
+                | "shall"
+                | "should"
+                | "must"
+                | "can"
+                | "will"
+                | "is"
+                | "are"
+                | "was"
+                | "were"
+                | "have"
+                | "has"
+                | "for"
+                | "with"
+                | "from"
+                | "due"
+                | "because"
         )
     })
+}
+
+/// Consume column-header tokens left-to-right from `tokens`, appending typed
+/// [`ColKind`] entries and returning how many header phrases matched.
+fn scan_header_columns(tokens: &[String], out: &mut Vec<ColKind>) -> usize {
+    let mut i = 0usize;
+    let mut matched = 0usize;
+    while i < tokens.len() {
+        let t0 = tokens[i].as_str();
+        if matches!(t0, "|" | "/" | "-" | "–" | "—" | "°c" | "c" | "mm") || is_pure_digits(t0) {
+            i += 1;
+            continue;
+        }
+        let t1 = tokens.get(i + 1).map(String::as_str).unwrap_or("");
+        let t2 = tokens.get(i + 2).map(String::as_str).unwrap_or("");
+        // 3-word column headers.
+        if matches!(
+            (t0, t1, t2),
+            ("orderable" | "sales" | "ordering" | "manufacturer" | "device", "part", "number" | "no" | "code")
+        ) {
+            out.push(ColKind::Identity);
+            matched += 1;
+            i += 3;
+            continue;
+        }
+        if matches!((t0, t1, t2), ("top", "side", "marking" | "mark" | "marks")) {
+            out.push(ColKind::Marking);
+            matched += 1;
+            i += 3;
+            continue;
+        }
+        // 2-word column headers.
+        if matches!(
+            (t0, t1),
+            ("part" | "product" | "type" | "catalog" | "catalogue" | "cat" | "model", "number" | "no" | "num" | "id" | "code" | "name")
+                | ("order" | "ordering", "code" | "number" | "no" | "part" | "id")
+                | ("orderable", "device" | "part" | "code" | "number")
+                | ("device", "code" | "name" | "number" | "id")
+                | ("commercial", "code" | "part")
+        ) {
+            out.push(ColKind::Identity);
+            matched += 1;
+            i += 2;
+            continue;
+        }
+        if matches!(
+            (t0, t1),
+            ("part" | "device" | "package" | "top" | "top-side" | "laser" | "chip" | "unit" | "product", "marking" | "mark" | "marks")
+                | ("marking", "id" | "code" | "text" | "info" | "information" | "symbol")
+                | ("mark", "code" | "id")
+        ) {
+            out.push(ColKind::Marking);
+            matched += 1;
+            i += 2;
+            continue;
+        }
+        if matches!(
+            (t0, t1),
+            ("package" | "base" | "reel" | "order" | "packing" | "min" | "standard" | "std" | "spq", "qty" | "quantity")
+                | ("delivery", "mode" | "type")
+                | ("material", "type")
+                | ("lead", "finish" | "free" | "count")
+                | ("ball", "material")
+                | ("msl", "rating" | "level")
+                | ("peak", "reflow")
+                | ("op" | "operating" | "ambient" | "junction" | "temp" | "temperature", "temp" | "temperature" | "range")
+                | ("pin", "count")
+                | ("packing" | "packaging", "type" | "mode" | "method" | "qty" | "quantity")
+                | ("output" | "supply", "voltage")
+                | ("eco", "plan")
+        ) {
+            out.push(ColKind::Other);
+            matched += 1;
+            i += 2;
+            continue;
+        }
+        if matches!(
+            (t0, t1),
+            ("package", "type" | "code" | "name" | "style" | "outline" | "case" | "drawing" | "designator")
+                | ("case", "type" | "code" | "style" | "outline")
+        ) {
+            out.push(ColKind::Package);
+            matched += 1;
+            i += 2;
+            continue;
+        }
+        // 1-word column headers.
+        if matches!(t0, "mpn" | "spn" | "p/n" | "pn" | "orderable") {
+            out.push(ColKind::Identity);
+            matched += 1;
+            i += 1;
+            continue;
+        }
+        if matches!(t0, "marking" | "markings") {
+            out.push(ColKind::Marking);
+            matched += 1;
+            i += 1;
+            continue;
+        }
+        if matches!(t0, "package" | "footprint" | "outline") {
+            out.push(ColKind::Package);
+            matched += 1;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            t0,
+            "density"
+                | "weight"
+                | "qty"
+                | "quantity"
+                | "pins"
+                | "packing"
+                | "packaging"
+                | "carrier"
+                | "delivery"
+                | "status"
+                | "rohs"
+                | "msl"
+                | "flash"
+                | "psram"
+                | "sram"
+                | "memory"
+                | "condition"
+                | "range"
+                | "size"
+                | "voltage"
+                | "current"
+                | "frequency"
+                | "grade"
+                | "temp"
+                | "temperature"
+                | "description"
+                | "comments"
+                | "notes"
+        ) {
+            out.push(ColKind::Other);
+            matched += 1;
+            i += 1;
+            continue;
+        }
+        // Unrecognized leading series/family code token in a header (e.g. `W25Q128JV-IQ` before `DENSITY PRODUCT NUMBER TOP SIDE MARKING`).
+        if out.is_empty() && class(t0) == 'c' {
+            out.push(ColKind::Other);
+        }
+        i += 1;
+    }
+    matched
+}
+
+/// Try to parse a single header line (or multi-line wrapped header block
+/// starting at `lines[start]`) into an [`OrderingSchema`] plus the index of
+/// the last line consumed by the header.
+fn parse_ordering_header_at(lines: &[PageLine], start: usize) -> Option<(OrderingSchema, usize)> {
+    let first = &lines[start];
+    if first.words.len() < 2 || first.words.len() > 20 || is_prose_header_line(&first.words) {
+        return None;
+    }
+    // Data rows starting with status keywords or numeric measurements are never headers.
+    if first.words.iter().any(|w| matches!(w.as_str(), "active" | "obsolete" | "nrnd")) {
+        return None;
+    }
+    let norm0: Vec<String> = first.words.iter().map(|w| header_word(w)).collect();
+    let mut cols = Vec::new();
+    let m0 = scan_header_columns(&norm0, &mut cols);
+    if m0 < 2 {
+        return None;
+    }
+    let id_count0 = cols.iter().filter(|c| **c == ColKind::Identity).count();
+    if id_count0 != 1 {
+        return None;
+    }
+    let mut end = start;
+    // If the header started with `Identity` + a short set of columns (e.g. TI's
+    // wrapped multi-line header `Orderable part number Status` followed by
+    // `(1)`, `Material type`, ..., `Part marking`), absorb consecutive wrapped
+    // header continuation lines.
+    if cols.len() <= 3 && cols.first() == Some(&ColKind::Identity) {
+        let mut idx = start + 1;
+        while idx < lines.len() && idx <= start + 16 {
+            let line = &lines[idx];
+            if line.words.is_empty()
+                || line.words.len() > 14
+                || is_prose_header_line(&line.words)
+                || line.words.iter().any(|w| matches!(w.as_str(), "active" | "obsolete" | "nrnd"))
+            {
+                break;
+            }
+            // Footnote marker line like `(1)` or `(6)` inside a wrapped header.
+            if line.words.len() == 1 && is_pure_digits(&line.words[0]) {
+                end = idx;
+                idx += 1;
+                continue;
+            }
+            let norm: Vec<String> = line.words.iter().map(|w| header_word(w)).collect();
+            let mut extra = Vec::new();
+            let m = scan_header_columns(&norm, &mut extra);
+            if m == 0 || extra.contains(&ColKind::Identity) {
+                break;
+            }
+            cols.extend(extra);
+            end = idx;
+            idx += 1;
+        }
+    }
+    let identity_col = cols.iter().position(|c| *c == ColKind::Identity)?;
+    if cols.len() < 2 {
+        return None;
+    }
+    Some((OrderingSchema { cols, identity_col }, end))
+}
+
+/// Whether a line terminates an active ordering table (footnote prose, section
+/// heading, or "Continued" trailer).
+fn ends_ordering_table(line: &PageLine) -> bool {
+    if line.words.is_empty() {
+        return false;
+    }
+    if line.words[0] == "continued" {
+        return true;
+    }
+    // Prose sentence or footnote (e.g. "1. The marking code can be rotated...").
+    let prose_words = line.words.iter().filter(|w| class(w) == 'w').count();
+    prose_words >= 7 && is_prose_header_line(&line.words)
+}
+
+/// One logical column chunk on a table data row: half-open token range in `line.words`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowChunk {
+    start: usize,
+    end: usize,
+}
+
+fn is_measurement_unit(w: &str) -> bool {
+    matches!(
+        w,
+        "mg" | "g"
+            | "kg"
+            | "mm"
+            | "mil"
+            | "mb"
+            | "kb"
+            | "gb"
+            | "mbit"
+            | "kbit"
+            | "v"
+            | "mv"
+            | "ma"
+            | "a"
+            | "mhz"
+            | "khz"
+            | "hz"
+            | "°c"
+            | "c"
+            | "hr"
+    )
+}
+
+fn is_packing_token(w: &str) -> bool {
+    w.contains("tape")
+        || w.contains("reel")
+        || w.contains("t&r")
+        || matches!(w, "tube" | "tray" | "bulk" | "large" | "small" | "cut" | "mini")
+}
+
+/// Segment a table data row into logical column chunks so multi-word cells
+/// (`Tape and reel`, `3000/7‖/Tape & Reel`, `16.7 mg`, `16 MB (Quad SPI)`,
+/// `-40 to 85`, `USBLC6-2SC6 (1)`, `0 273 141 185`) map cleanly to table
+/// columns.
+fn row_chunks(line: &PageLine) -> Vec<RowChunk> {
+    let words = &line.words;
+    let mut chunks: Vec<RowChunk> = Vec::new();
+    let mut i = 0usize;
+    while i < words.len() {
+        let w = words[i].as_str();
+        if w == "|" {
+            i += 1;
+            continue;
+        }
+        // Attach parenthetical qualifiers (`(1)`, `(Quad SPI)`, `(D)`, `(KTT)`)
+        // to the preceding chunk unless the line starts with one.
+        if line.paren_tokens.get(i).copied().unwrap_or(false) && !chunks.is_empty() {
+            let mut end = i + 1;
+            while end < words.len() && line.paren_tokens.get(end).copied().unwrap_or(false) {
+                end += 1;
+            }
+            if let Some(last) = chunks.last_mut() {
+                last.end = end;
+            }
+            i = end;
+            continue;
+        }
+        let start = i;
+        let mut end = i + 1;
+        // 1. Space-grouped pure-digit identifier inside the same layout cell.
+        if is_pure_digits(w) {
+            let cell_id = line.word_cell.get(start).copied().unwrap_or(usize::MAX);
+            while end < words.len()
+                && is_pure_digits(&words[end])
+                && line.word_cell.get(end).copied() == Some(cell_id)
+            {
+                end += 1;
+            }
+        }
+        // 2. Temperature range (`-40 to 85`, `–40 ~ 65`, `0 to 70`).
+        if end < words.len()
+            && matches!(words[end].as_str(), "to" | "~" | "-" | "–")
+            && words.get(end + 1).is_some_and(|n| has_digit(n))
+        {
+            end += 2;
+            if words.get(end).is_some_and(|u| is_measurement_unit(u)) {
+                end += 1;
+            }
+        }
+        // 3. Number + unit (`16.7 mg`, `16 MB`, `8 MB`, `208 mil`).
+        else if has_digit(w)
+            && !has_letter(w)
+            && words.get(end).is_some_and(|u| is_measurement_unit(u))
+        {
+            end += 1;
+        }
+        // 4. Packing / delivery phrase (`Tape and reel`, `3000/7‖/Tape & Reel`, `LARGE T&R`).
+        else if is_packing_token(w) {
+            while end < words.len()
+                && (matches!(words[end].as_str(), "&" | "and") || is_packing_token(&words[end]))
+            {
+                end += 1;
+            }
+        }
+        chunks.push(RowChunk { start, end });
+        i = end;
+    }
+    chunks
+}
+
+/// Classification of a match span `(abs_start..abs_end)` inside a data row
+/// governed by an [`OrderingSchema`].
+enum RowColumnMatch {
+    /// Match sits in the ordering table's `Identity` (`Order code` / `Part Number`
+    /// / `Product Number`) column.
+    Identity,
+    /// Match sits in the `Marking` column; carries the row's original-case
+    /// orderable part number from the `Identity` column (when present).
+    Marking { orderable: Option<String> },
+    /// Match sits in another non-identity column (`Package`, `Base qty`, `Flash`,
+    /// `Density`, `MSL`, etc.).
+    OtherNonIdentity,
+}
+
+/// Extract the clean original-case orderable part number from `chunk` on `line`
+/// (stripping parenthetical footnote markers like `(1)` from `USBLC6-2SC6 (1)`).
+fn chunk_identity_value(line: &PageLine, chunk: RowChunk) -> Option<String> {
+    let parts: Vec<&str> = (chunk.start..chunk.end)
+        .filter(|&k| !line.paren_tokens.get(k).copied().unwrap_or(false))
+        .filter_map(|k| line.orig_words.get(k).map(String::as_str))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join(" ");
+    has_digit(&joined).then_some(joined)
+}
+
+/// Classify a token span `(abs_start..abs_end)` on a data row `line` using its
+/// active [`OrderingSchema`].
+fn classify_in_ordering_row(
+    line: &PageLine,
+    schema: &OrderingSchema,
+    abs_start: usize,
+    abs_end: usize,
+) -> RowColumnMatch {
+    let chunks = row_chunks(line);
+    let Some(c_idx) = chunks
+        .iter()
+        .position(|c| abs_start >= c.start && abs_end <= c.end)
+    else {
+        return RowColumnMatch::OtherNonIdentity;
+    };
+    let cols_after = schema.cols.len().saturating_sub(schema.identity_col + 1);
+    let (id_chunk_idx, col_kind) = if schema.identity_col == 0 {
+        if chunks.len() < 2 {
+            return RowColumnMatch::OtherNonIdentity;
+        }
+        let kind = if c_idx == 0 {
+            ColKind::Identity
+        } else if chunks.len() == schema.cols.len() {
+            schema.cols[c_idx]
+        } else if (c_idx + 1 == chunks.len() && schema.cols.last() == Some(&ColKind::Marking))
+            || (c_idx == 1 && schema.cols.get(1) == Some(&ColKind::Marking))
+        {
+            ColKind::Marking
+        } else {
+            ColKind::Other
+        };
+        (0usize, kind)
+    } else if cols_after == 0 {
+        if chunks.len() < 2 {
+            return RowColumnMatch::OtherNonIdentity;
+        }
+        let id_idx = chunks.len() - 1;
+        let kind = if c_idx == id_idx {
+            ColKind::Identity
+        } else {
+            let offset_left = id_idx - c_idx;
+            schema
+                .identity_col
+                .checked_sub(offset_left)
+                .and_then(|k| schema.cols.get(k).copied())
+                .unwrap_or(ColKind::Other)
+        };
+        (id_idx, kind)
+    } else {
+        // Interior identity column (e.g. Winbond `[Pkg, Density, Product Number,
+        // Top Side Marking]` or Diodes `[Pkg, Temp, Condition, Part Number,
+        // Marking ID, Packing]`): anchor from the right because PDF rowspans
+        // omit leading left columns, not trailing right columns.
+        if chunks.len() <= cols_after {
+            return RowColumnMatch::OtherNonIdentity;
+        }
+        let id_idx = chunks.len() - 1 - cols_after;
+        let kind = if c_idx == id_idx {
+            ColKind::Identity
+        } else if c_idx > id_idx {
+            schema
+                .cols
+                .get(schema.identity_col + (c_idx - id_idx))
+                .copied()
+                .unwrap_or(ColKind::Other)
+        } else {
+            let offset_left = id_idx - c_idx;
+            schema
+                .identity_col
+                .checked_sub(offset_left)
+                .and_then(|k| schema.cols.get(k).copied())
+                .unwrap_or(ColKind::Other)
+        };
+        (id_idx, kind)
+    };
+    match col_kind {
+        ColKind::Identity => RowColumnMatch::Identity,
+        ColKind::Marking => RowColumnMatch::Marking {
+            orderable: chunks
+                .get(id_chunk_idx)
+                .and_then(|ch| chunk_identity_value(line, *ch)),
+        },
+        ColKind::Package | ColKind::Other => RowColumnMatch::OtherNonIdentity,
+    }
 }
 
 /// Whether a page's text carries an explicit ordering/packaging section
@@ -413,14 +896,18 @@ fn page_has_ordering_heading(words: &[String]) -> bool {
 /// How strongly a printed match on a page establishes MPN identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum MatchStatus {
-    /// Confirmed by an explicit positive part-number label or ordering table
-    /// (or an unflagged alphanumeric MPN).
-    Verified = 3,
+    /// Confirmed by an explicit positive part-number label or ordering-table
+    /// identity column (or an unflagged alphanumeric MPN outside non-identity
+    /// table columns).
+    Verified = 4,
+    /// Matched in a non-identity column of an ordering table (e.g. `Marking`,
+    /// `Top Side Marking`, `Package`, `Base qty`, `Flash`).
+    NonIdentityColumn = 3,
     /// Matched directly under a non-MPN metadata label (e.g. `Document number`,
     /// `Table`, `Revision`).
     NonMpnLabel = 2,
-    /// Purely numeric match with no identity label or ordering-table column
-    /// (e.g. pin diagram labels `5 6 7 8`, page number `44`).
+    /// Purely numeric match with no identity label or ordering-table identity
+    /// column (e.g. pin diagram labels `5 6 7 8`, page number `44`).
     UnlabelledNumeric = 1,
 }
 
@@ -428,7 +915,8 @@ enum MatchStatus {
 /// its runs with a digit, as [`number_decision`] holds a part number has
 /// (the maker's name, printed on the title page, is no hit). Respects line
 /// and multi-space/tab cell boundaries, disqualifies non-MPN metadata fields
-/// (`Document number`, `Table`, `Revision`), and gates pure-numeric candidates
+/// (`Document number`, `Table`, `Revision`) and non-identity ordering-table
+/// columns (`Marking`, `Package`, `Qty`), and gates pure-numeric candidates
 /// on explicit identity context so unrelated bitfields/pin rows never match.
 fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u32> {
     let pages = pages_of(text);
@@ -452,12 +940,24 @@ fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u
                         offset += cell.len();
                         continue;
                     }
-                    let in_table = in_ordering_identity_table(&line.words, page_tok.table.as_ref());
-                    if pure_numeric && label != LabelKind::PositiveIdentity && !in_table {
+                    let row_match = line
+                        .schema
+                        .as_ref()
+                        .map(|s| classify_in_ordering_row(line, s, abs_at, abs_end));
+                    let in_id_col = matches!(row_match, Some(RowColumnMatch::Identity));
+                    if matches!(
+                        row_match,
+                        Some(RowColumnMatch::Marking { .. } | RowColumnMatch::OtherNonIdentity)
+                    ) {
                         offset += cell.len();
                         continue;
                     }
-                    let score = if (!rows.is_empty() && shape(&line.words) == rows)
+                    if pure_numeric && label != LabelKind::PositiveIdentity && !in_id_col {
+                        offset += cell.len();
+                        continue;
+                    }
+                    let score = if in_id_col
+                        || (!rows.is_empty() && shape(&line.words) == rows)
                         || label == LabelKind::PositiveIdentity
                     {
                         2
@@ -496,9 +996,9 @@ fn has_letter(s: &str) -> bool {
     s.chars().any(char::is_alphabetic)
 }
 
-/// A word as a page or a name has it, for comparing: no punctuation at
-/// its ends, any case.
-fn word(token: &str) -> String {
+/// Trim surrounding punctuation/quotes from one token while preserving its
+/// printed letter casing (used when citing resolved orderable part numbers).
+fn word_preserve_case(token: &str) -> String {
     token
         .trim_matches(|c: char| {
             matches!(
@@ -520,7 +1020,13 @@ fn word(token: &str) -> String {
                     | '\u{201D}'
             )
         })
-        .to_lowercase()
+        .to_string()
+}
+
+/// A word as a page or a name has it, for comparing: no punctuation at
+/// its ends, any case.
+fn word(token: &str) -> String {
+    word_preserve_case(token).to_lowercase()
 }
 
 /// Whether `s` is non-empty and consists solely of ASCII digits.
@@ -528,70 +1034,141 @@ fn is_pure_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Split one line of extracted page text into layout cells at tabs (`\t`) or
-/// runs of 2+ consecutive spaces (`  `), tokenizing each cell with [`word`].
-/// Single-spaced digit groups such as `"0 273 141 185"` stay in one cell,
-/// while adjacent table columns and separate lines remain distinct cells so
-/// compact matching never combines unrelated fields.
-fn split_cells(line: &str) -> Vec<Vec<String>> {
-    let mut cells = Vec::new();
-    let mut current = Vec::new();
+/// One tokenized line split into layout cells at tabs (`\t`) or runs of 2+
+/// consecutive spaces (`  `), preserving lowercased tokens, original-case
+/// tokens, parenthetical flags, and per-word layout cell indices.
+fn split_line_tokens(line: &str) -> Option<PageLine> {
+    let mut cells: Vec<Vec<String>> = Vec::new();
+    let mut current_cell: Vec<String> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut orig_words: Vec<String> = Vec::new();
+    let mut paren_tokens: Vec<bool> = Vec::new();
+    let mut word_cell: Vec<usize> = Vec::new();
     let mut token = String::new();
+    let mut token_in_paren = false;
+    let mut paren_depth = 0usize;
     let mut spaces = 0usize;
-    let flush_token = |token: &mut String, current: &mut Vec<String>| {
+
+    let flush_token = |token: &mut String,
+                       token_in_paren: &mut bool,
+                       cells_len: usize,
+                       current_cell: &mut Vec<String>,
+                       words: &mut Vec<String>,
+                       orig_words: &mut Vec<String>,
+                       paren_tokens: &mut Vec<bool>,
+                       word_cell: &mut Vec<usize>| {
         if !token.is_empty() {
-            let w = word(token);
+            let orig = word_preserve_case(token);
+            let low = orig.to_lowercase();
+            let in_p = *token_in_paren;
             token.clear();
-            if !w.is_empty() {
-                current.push(w);
+            *token_in_paren = false;
+            if !low.is_empty() {
+                current_cell.push(low.clone());
+                words.push(low);
+                orig_words.push(orig);
+                paren_tokens.push(in_p);
+                word_cell.push(cells_len);
             }
         }
     };
-    let flush_cell = |current: &mut Vec<String>, cells: &mut Vec<Vec<String>>| {
-        if !current.is_empty() {
-            cells.push(core::mem::take(current));
+    let flush_cell = |current_cell: &mut Vec<String>, cells: &mut Vec<Vec<String>>| {
+        if !current_cell.is_empty() {
+            cells.push(core::mem::take(current_cell));
         }
     };
+
     for ch in line.chars() {
         if ch == '\t' {
-            flush_token(&mut token, &mut current);
-            flush_cell(&mut current, &mut cells);
+            flush_token(
+                &mut token,
+                &mut token_in_paren,
+                cells.len(),
+                &mut current_cell,
+                &mut words,
+                &mut orig_words,
+                &mut paren_tokens,
+                &mut word_cell,
+            );
+            flush_cell(&mut current_cell, &mut cells);
             spaces = 0;
         } else if ch.is_whitespace() {
-            flush_token(&mut token, &mut current);
+            flush_token(
+                &mut token,
+                &mut token_in_paren,
+                cells.len(),
+                &mut current_cell,
+                &mut words,
+                &mut orig_words,
+                &mut paren_tokens,
+                &mut word_cell,
+            );
             spaces = spaces.saturating_add(1);
             if spaces >= 2 {
-                flush_cell(&mut current, &mut cells);
+                flush_cell(&mut current_cell, &mut cells);
             }
         } else {
             spaces = 0;
+            if ch == '(' {
+                paren_depth = paren_depth.saturating_add(1);
+            }
+            if paren_depth > 0 {
+                token_in_paren = true;
+            }
             token.push(ch);
+            if ch == ')' {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
         }
     }
-    flush_token(&mut token, &mut current);
-    flush_cell(&mut current, &mut cells);
-    cells
+    flush_token(
+        &mut token,
+        &mut token_in_paren,
+        cells.len(),
+        &mut current_cell,
+        &mut words,
+        &mut orig_words,
+        &mut paren_tokens,
+        &mut word_cell,
+    );
+    flush_cell(&mut current_cell, &mut cells);
+    if cells.is_empty() {
+        return None;
+    }
+    Some(PageLine {
+        words,
+        orig_words,
+        paren_tokens,
+        word_cell,
+        cells,
+        schema: None,
+    })
 }
 
-/// One line of extracted page text: its full word sequence plus layout cells
-/// split on tabs / 2+ spaces so adjacent table columns are never concatenated.
+/// One line of extracted page text: its full word sequence, original-case
+/// words, parenthetical token flags, layout cells split on tabs / 2+ spaces,
+/// and the active ordering-table column schema (if this line is a data row
+/// inside a detected ordering table).
 struct PageLine {
     words: Vec<String>,
+    orig_words: Vec<String>,
+    paren_tokens: Vec<bool>,
+    word_cell: Vec<usize>,
     cells: Vec<Vec<String>>,
+    schema: Option<OrderingSchema>,
 }
 
 /// Parsed tokens of one page: flattened words (for non-numeric multi-word
-/// names/quotes), line/cell-scoped token lists (for numeric & identity-context
-/// matching), and the page's detected ordering table (if any).
+/// names/quotes) and line/cell-scoped token lists with column-level ordering
+/// table schemas.
 struct PageTokens {
     page: u32,
     words: Vec<String>,
     lines: Vec<PageLine>,
-    table: Option<(String, Vec<String>)>,
 }
 
-/// The words, lines, layout cells, and ordering table of each page of `text`,
-/// as the document-text entry marks pages (`=== page N ===`).
+/// The words, lines, layout cells, and ordering-table column schemas of each
+/// page of `text`, as the document-text entry marks pages (`=== page N ===`).
 fn pages_of(text: &str) -> Vec<PageTokens> {
     let mut pages: Vec<PageTokens> = Vec::new();
     for line in text.lines() {
@@ -605,28 +1182,35 @@ fn pages_of(text: &str) -> Vec<PageTokens> {
                 page: number,
                 words: Vec::new(),
                 lines: Vec::new(),
-                table: None,
             });
             continue;
         }
-        if let Some(cur) = pages.last_mut() {
-            let cells = split_cells(line);
-            if !cells.is_empty() {
-                let mut line_words = Vec::new();
-                for cell in &cells {
-                    line_words.extend(cell.iter().cloned());
-                }
-                cur.words.extend(line_words.iter().cloned());
-                cur.lines.push(PageLine {
-                    words: line_words,
-                    cells,
-                });
-            }
+        if let Some(cur) = pages.last_mut()
+            && let Some(parsed) = split_line_tokens(line)
+        {
+            cur.words.extend(parsed.words.iter().cloned());
+            cur.lines.push(parsed);
         }
     }
     for p in &mut pages {
-        let all_lines: Vec<Vec<String>> = p.lines.iter().map(|l| l.words.clone()).collect();
-        p.table = table_of(&all_lines);
+        let mut active: Option<OrderingSchema> = None;
+        let mut idx = 0usize;
+        while idx < p.lines.len() {
+            if let Some((schema, header_end)) = parse_ordering_header_at(&p.lines, idx) {
+                active = Some(schema);
+                idx = header_end + 1;
+                continue;
+            }
+            if active.is_some() && ends_ordering_table(&p.lines[idx]) {
+                active = None;
+                idx += 1;
+                continue;
+            }
+            if let Some(schema) = &active {
+                p.lines[idx].schema = Some(schema.clone());
+            }
+            idx += 1;
+        }
     }
     pages
 }
@@ -695,96 +1279,186 @@ fn printed_on(page: &[String], words: &[String]) -> bool {
 }
 
 /// One matched run from `state.part` on a page, with its exact printed quote,
-/// identity verification status, and whether an explicit positive identity
-/// label (`Part Number`, `SPN`, `Order Code`, etc.) directly preceded it.
+/// identity verification status, whether an explicit positive identity label
+/// or ordering-table identity column backed it, and any orderable part numbers
+/// resolved from a matched chip marking row (`(orderable_mpn, marking_quote)`).
 struct MatchedRun {
     value: String,
     page: u32,
     quote: String,
     status: MatchStatus,
     explicit_label: bool,
+    resolved_from_marking: Vec<(String, String)>,
 }
 
 /// Matched runs of `name`'s words with the best matching page, exact
-/// space-joined printed tokens, and identity-context classification.
+/// space-joined printed tokens, and column-aware identity classification.
 /// Digit-bearing runs match strictly inside a single line/cell with whole
 /// numeric identifier boundaries; non-MPN labels (`Document number`, `Table`,
-/// `Revision`) disqualify auto-verification, and pure-numeric runs require
-/// positive identity context (`Part Number`, `SPN`, ordering-table column).
+/// `Revision`) and non-identity ordering-table columns (`Marking`, `Package`,
+/// `Base qty`, `Flash`) disqualify auto-verification, and pure-numeric runs
+/// require positive identity context (`Part Number`, `SPN`, ordering-table
+/// identity column). When a match falls in a `Marking` column of an ordering
+/// table, the corresponding orderable part number(s) from the same row(s) are
+/// collected for explicit human review.
+struct BestMatch {
+    page: u32,
+    quote: String,
+    status: MatchStatus,
+    explicit: bool,
+    resolved: Vec<(String, String)>,
+}
+
 fn printed_runs_quoted(
     name: &[&str],
     pages: &[PageTokens],
     on: &[u32],
 ) -> Vec<MatchedRun> {
     let words: Vec<String> = name.iter().map(|w| word(w)).collect();
-    let mut runs: Vec<(usize, usize, u32, String, MatchStatus, bool)> = Vec::new();
+    let mut runs: Vec<(usize, usize, BestMatch)> = Vec::new();
     for length in (1..=words.len()).rev() {
         for from in 0..=words.len() - length {
             let to = from + length;
-            if runs.iter().any(|(a, b, _, _, _, _)| *a <= from && to <= *b) {
+            if runs.iter().any(|(a, b, _)| *a <= from && to <= *b) {
                 continue;
             }
             let slice = &words[from..to];
             let has_any_digit = slice.iter().any(|w| has_digit(w));
             let has_any_letter = slice.iter().any(|w| has_letter(w));
-            let mut best: Option<(u32, String, MatchStatus, bool)> = None;
+            let mut best: Option<BestMatch> = None;
             for p in pages.iter().filter(|p| on.is_empty() || on.contains(&p.page)) {
                 if has_any_digit {
+                    let mut page_best: Option<(String, MatchStatus, bool)> = None;
+                    let mut saw_verified_identity = false;
+                    let mut saw_non_identity_col = false;
+                    let mut non_id_quote: Option<String> = None;
+                    let mut resolved: Vec<(String, String)> = Vec::new();
                     for line in &p.lines {
                         let mut offset = 0usize;
                         for cell in &line.cells {
                             if let Some((s, e)) = printed_span_in_cell(cell, slice) {
                                 let abs_start = offset + s;
+                                let abs_end = offset + e;
+                                let orig_quote = line
+                                    .orig_words
+                                    .get(abs_start..abs_end)
+                                    .map(|ws| ws.join(" "))
+                                    .unwrap_or_else(|| cell[s..e].join(" "));
                                 let label = label_before(&line.words, abs_start);
-                                let in_table =
-                                    in_ordering_identity_table(&line.words, p.table.as_ref());
-                                let (status, explicit) = match label {
-                                    LabelKind::PositiveIdentity => (MatchStatus::Verified, true),
-                                    LabelKind::NonMpnMetadata => (MatchStatus::NonMpnLabel, false),
-                                    LabelKind::None => {
-                                        if has_any_letter || in_table {
-                                            (MatchStatus::Verified, false)
-                                        } else {
-                                            (MatchStatus::UnlabelledNumeric, false)
-                                        }
+                                let row_match = line
+                                    .schema
+                                    .as_ref()
+                                    .map(|sch| classify_in_ordering_row(line, sch, abs_start, abs_end));
+                                let (status, explicit) = match row_match {
+                                    Some(RowColumnMatch::Identity) => {
+                                        saw_verified_identity = true;
+                                        (MatchStatus::Verified, true)
                                     }
+                                    Some(RowColumnMatch::Marking { orderable }) => {
+                                        saw_non_identity_col = true;
+                                        if non_id_quote.is_none() {
+                                            non_id_quote = Some(orig_quote.clone());
+                                        }
+                                        if let Some(mpn) = orderable
+                                            && resolved.len() < MAX_CANDIDATES
+                                            && !resolved
+                                                .iter()
+                                                .any(|(m, _)| m.eq_ignore_ascii_case(&mpn))
+                                        {
+                                            resolved.push((mpn, orig_quote.clone()));
+                                        }
+                                        (MatchStatus::NonIdentityColumn, false)
+                                    }
+                                    Some(RowColumnMatch::OtherNonIdentity) => {
+                                        saw_non_identity_col = true;
+                                        if non_id_quote.is_none() {
+                                            non_id_quote = Some(orig_quote.clone());
+                                        }
+                                        (MatchStatus::NonIdentityColumn, false)
+                                    }
+                                    None => match label {
+                                        LabelKind::PositiveIdentity => {
+                                            saw_verified_identity = true;
+                                            (MatchStatus::Verified, true)
+                                        }
+                                        LabelKind::NonMpnMetadata => {
+                                            (MatchStatus::NonMpnLabel, false)
+                                        }
+                                        LabelKind::None => {
+                                            if has_any_letter {
+                                                (MatchStatus::Verified, false)
+                                            } else {
+                                                (MatchStatus::UnlabelledNumeric, false)
+                                            }
+                                        }
+                                    },
                                 };
-                                let quote = cell[s..e].join(" ");
-                                let better = best.as_ref().is_none_or(|(_, _, bs, be)| {
-                                    (status, explicit) > (*bs, *be)
-                                });
+                                let better = page_best
+                                    .as_ref()
+                                    .is_none_or(|(_, bs, be)| (status, explicit) > (*bs, *be));
                                 if better {
-                                    best = Some((p.page, quote, status, explicit));
+                                    page_best = Some((orig_quote, status, explicit));
                                 }
                             }
                             offset += cell.len();
+                        }
+                    }
+                    if let Some((mut quote, mut status, mut explicit)) = page_best {
+                        // If this token sits in a non-identity column of an ordering table
+                        // on this page (e.g. `Marking`, `Package`, `Base qty`) and NEVER
+                        // appears in an ordering-table `Identity` column or explicit
+                        // `Part Number:` field on this page, a stray legend mention
+                        // elsewhere on the page (e.g. `SC6 = SOT23-6L`) must not upgrade
+                        // it to Verified.
+                        if saw_non_identity_col && !saw_verified_identity {
+                            status = MatchStatus::NonIdentityColumn;
+                            explicit = false;
+                            if let Some(q) = non_id_quote {
+                                quote = q;
+                            }
+                        } else {
+                            resolved.clear();
+                        }
+                        let better = best
+                            .as_ref()
+                            .is_none_or(|b| (status, explicit) > (b.status, b.explicit));
+                        if better {
+                            best = Some(BestMatch {
+                                page: p.page,
+                                quote,
+                                status,
+                                explicit,
+                                resolved,
+                            });
                         }
                     }
                 } else if let Some(at) =
                     p.words.windows(slice.len()).position(|w| w == slice)
                     && best.is_none()
                 {
-                    best = Some((
-                        p.page,
-                        p.words[at..at + slice.len()].join(" "),
-                        MatchStatus::Verified,
-                        false,
-                    ));
+                    best = Some(BestMatch {
+                        page: p.page,
+                        quote: p.words[at..at + slice.len()].join(" "),
+                        status: MatchStatus::Verified,
+                        explicit: false,
+                        resolved: Vec::new(),
+                    });
                 }
             }
-            if let Some((page, quote, status, explicit)) = best {
-                runs.push((from, to, page, quote, status, explicit));
+            if let Some(matched) = best {
+                runs.push((from, to, matched));
             }
         }
     }
-    runs.sort_by_key(|(from, _, _, _, _, _)| *from);
+    runs.sort_by_key(|(from, _, _)| *from);
     runs.into_iter()
-        .map(|(from, to, page, quote, status, explicit_label)| MatchedRun {
+        .map(|(from, to, m)| MatchedRun {
             value: name[from..to].join(" "),
-            page,
-            quote,
-            status,
-            explicit_label,
+            page: m.page,
+            quote: m.quote,
+            status: m.status,
+            explicit_label: m.explicit,
+            resolved_from_marking: m.resolved,
         })
         .collect()
 }
@@ -877,6 +1551,102 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
             .iter()
             .find(|p| p.page == page)
             .is_some_and(|p| page_has_ordering_heading(&p.words));
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for m in runs {
+        if candidates.len() >= MAX_CANDIDATES {
+            break;
+        }
+        if m.status == MatchStatus::NonIdentityColumn && !m.resolved_from_marking.is_empty() {
+            for (orderable, marking_quote) in m.resolved_from_marking {
+                if candidates.len() >= MAX_CANDIDATES {
+                    break;
+                }
+                if candidates
+                    .iter()
+                    .any(|c| c.value.eq_ignore_ascii_case(&orderable))
+                {
+                    continue;
+                }
+                candidates.push(Candidate {
+                    title: crate::pins::cut(format!(
+                        "{orderable} (orderable part number for marking \"{marking_quote}\" on page {} — confirm identity)",
+                        m.page
+                    )),
+                    evidence: vec![
+                        on_page(
+                            state,
+                            m.page,
+                            MARKING_RESOLVED_LOCATION,
+                            &format!("{orderable} (marking: {marking_quote})"),
+                        ),
+                        on_page(state, m.page, NON_IDENTITY_COLUMN_LOCATION, &marking_quote),
+                    ],
+                    value: orderable,
+                });
+            }
+            continue;
+        }
+        let shown = if m.quote.eq_ignore_ascii_case(&m.value) {
+            m.value.clone()
+        } else {
+            m.quote.clone()
+        };
+        let (location, title) = match m.status {
+            MatchStatus::NonIdentityColumn => (
+                NON_IDENTITY_COLUMN_LOCATION,
+                format!(
+                    "{} (non-order-code column \"{shown}\" on page {} — confirm identity)",
+                    m.value, m.page
+                ),
+            ),
+            MatchStatus::NonMpnLabel => (
+                NON_MPN_LABEL_LOCATION,
+                format!(
+                    "{} (non-part-number field \"{shown}\" on page {} — confirm identity)",
+                    m.value, m.page
+                ),
+            ),
+            MatchStatus::UnlabelledNumeric => (
+                UNLABELLED_NUMERIC_LOCATION,
+                format!(
+                    "{} (unlabelled digits \"{shown}\" on page {} — confirm identity)",
+                    m.value, m.page
+                ),
+            ),
+            MatchStatus::Verified => {
+                let anchored = fallback_anchored_table
+                    || m.explicit_label
+                    || (fallback_ordering_page && has_letter(&m.value));
+                if fallback_page && !anchored {
+                    (
+                        FALLBACK_REVIEW_LOCATION,
+                        format!(
+                            "{} (found on page {} outside ordering table — confirm identity)",
+                            m.value, m.page
+                        ),
+                    )
+                } else {
+                    let loc = if fallback_page {
+                        if m.explicit_label {
+                            "part number field"
+                        } else {
+                            "ordering table"
+                        }
+                    } else if state.pages.ordering > 0 {
+                        "ordering table"
+                    } else {
+                        "title page"
+                    };
+                    (loc, format!("{}, as page {} prints it", m.value, m.page))
+                }
+            }
+        };
+        candidates.push(Candidate {
+            title: crate::pins::cut(title),
+            evidence: vec![on_page(state, m.page, location, &shown)],
+            value: m.value,
+        });
+    }
     Decision {
         id: "part/number".into(),
         kind: KIND_NUMBER.into(),
@@ -884,64 +1654,7 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
             "Which words of \"{}\" are the manufacturer's part number?",
             state.part
         )),
-        candidates: runs
-            .into_iter()
-            .map(|m| {
-                let shown = if m.quote.eq_ignore_ascii_case(&m.value) {
-                    m.value.clone()
-                } else {
-                    m.quote.clone()
-                };
-                let (location, title) = match m.status {
-                    MatchStatus::NonMpnLabel => (
-                        NON_MPN_LABEL_LOCATION,
-                        format!(
-                            "{} (non-part-number field \"{shown}\" on page {} — confirm identity)",
-                            m.value, m.page
-                        ),
-                    ),
-                    MatchStatus::UnlabelledNumeric => (
-                        UNLABELLED_NUMERIC_LOCATION,
-                        format!(
-                            "{} (unlabelled digits \"{shown}\" on page {} — confirm identity)",
-                            m.value, m.page
-                        ),
-                    ),
-                    MatchStatus::Verified => {
-                        let anchored = fallback_anchored_table
-                            || m.explicit_label
-                            || (fallback_ordering_page && has_letter(&m.value));
-                        if fallback_page && !anchored {
-                            (
-                                FALLBACK_REVIEW_LOCATION,
-                                format!(
-                                    "{} (found on page {} outside ordering table — confirm identity)",
-                                    m.value, m.page
-                                ),
-                            )
-                        } else {
-                            let loc = if fallback_page {
-                                if m.explicit_label {
-                                    "part number field"
-                                } else {
-                                    "ordering table"
-                                }
-                            } else if state.pages.ordering > 0 {
-                                "ordering table"
-                            } else {
-                                "title page"
-                            };
-                            (loc, format!("{}, as page {} prints it", m.value, m.page))
-                        }
-                    }
-                };
-                Candidate {
-                    title: crate::pins::cut(title),
-                    evidence: vec![on_page(state, m.page, location, &shown)],
-                    value: m.value,
-                }
-            })
-            .collect(),
+        candidates,
         answer: None,
         status: Status::Person,
     }
@@ -3381,6 +4094,223 @@ mod tests {
             return Err(format!("expected review-only Decide for unanchored fallback, got {fb_reqs:?}"));
         };
         assert!(recommended.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ordering_table_columns_reject_markings_packages_and_resolve_orderables() -> Result<(), String> {
+        // 1. Winbond p.76: PRODUCT NUMBER vs TOP SIDE MARKING (including prose above table
+        //    and wrapped package rows).
+        let p76_wb = page(
+            76,
+            "11.1 Valid Part Numbers and Top Side Marking\n\
+             The following table provides the valid part numbers for the W25Q128JV SpiFlash Memory.\n\
+             Winbond SpiFlash memories use a 12-digit Product Number for ordering. However, due to limited space, the Top Side Marking on all packages uses an abbreviated 10-digit number.\n\
+             W25Q128JV-IQ DENSITY PRODUCT NUMBER TOP SIDE MARKING\n\
+             S\n\
+             SOIC-8 208-mil 128M-bit W25Q128JVSIQ 25Q128JVSQ\n\
+             F\n\
+             SOIC-16 300-mil 128M-bit W25Q128JVFIQ 25Q128JVFQ\n\
+             B(1)\n\
+             TFBGA-24 8x6-mm\n\
+             (5x5 Ball Array)\n\
+             128M-bit W25Q128JVBIQ 25Q128JVBQ\n\
+             W25Q128JV-JQ DENSITY PRODUCT NUMBER TOP SIDE MARKING\n\
+             S\n\
+             SOIC-8 208-mil 128M-bit W25Q128JVSJQ  Q128JVSJQ\n\
+             Continued – next page",
+        );
+        // Positive: real product numbers (full row and wrapped row) auto-settle.
+        for (part, expected) in [
+            ("Winbond W25Q128JVSIQ", "W25Q128JVSIQ"),
+            ("Winbond W25Q128JVBIQ", "W25Q128JVBIQ"),
+            ("Winbond W25Q128JVSJQ", "W25Q128JVSJQ"),
+        ] {
+            let mut st = crate::tests::started(part)?;
+            st.pages.document = "w25q.pdf".into();
+            st.pages.ordering = 76;
+            let dec = number_decision(&st, &p76_wb, 76);
+            assert!(
+                single_verified(&dec).is_some(),
+                "real Winbond product number {part} must auto-verify: {:?}",
+                dec.candidates
+            );
+            let _ = settle_number(&mut st, dec);
+            assert_eq!(st.mpn, expected);
+        }
+        // Negative + resolution: top-side marking `25Q128JVSQ` must NEVER auto-settle;
+        // must pause with recommended == "" and offer `W25Q128JVSIQ` citing both fields.
+        let mut wb_mark = crate::tests::started("Winbond 25Q128JVSQ")?;
+        wb_mark.pages.document = "w25q.pdf".into();
+        wb_mark.pages.ordering = 76;
+        let wb_mark_dec = number_decision(&wb_mark, &p76_wb, 76);
+        assert!(single_verified(&wb_mark_dec).is_none(), "{:?}", wb_mark_dec.candidates);
+        assert_eq!(wb_mark_dec.candidates.len(), 1);
+        assert_eq!(wb_mark_dec.candidates[0].value, "W25Q128JVSIQ");
+        assert!(
+            wb_mark_dec.candidates[0]
+                .evidence
+                .iter()
+                .any(|e| e.quote.contains("W25Q128JVSIQ") && e.quote.contains("25Q128JVSQ")),
+            "{:?}",
+            wb_mark_dec.candidates[0].evidence
+        );
+        let wb_reqs = settle_number(&mut wb_mark, wb_mark_dec);
+        assert!(wb_mark.mpn.is_empty());
+        let Some(Request::Decide { recommended, .. }) = wb_reqs.first() else {
+            return Err(format!("expected Decide for Winbond marking, got {wb_reqs:?}"));
+        };
+        assert!(recommended.is_empty());
+
+        // 2. ST p.18: Order code vs Marking vs Package vs Base qty, including
+        //    `SC6 = SOT23-6L` scheme legend above Table 6.
+        let p18_st = page(
+            18,
+            "4 Ordering information\n\
+             Packages\n\
+             SC6 = SOT23-6L\n\
+             P6 = SOT-666\n\
+             Table 6. Ordering information\n\
+             Order code Marking Package Weight Base qty. Delivery mode\n\
+             USBLC6-2SC6 (1) UL26 SOT23-6L 16.7 mg 3000 Tape and reel\n\
+             USBLC6-2P6 (1) F SOT-666 2.9 mg 3000 Tape and reel\n\
+             1. The marking code can be rotated by 90° to differentiate assembly location.",
+        );
+        // Positive: real ST order codes auto-settle.
+        for (part, expected) in [
+            ("STMicroelectronics USBLC6-2SC6", "USBLC6-2SC6"),
+            ("STMicroelectronics USBLC6-2P6", "USBLC6-2P6"),
+        ] {
+            let mut st = crate::tests::started(part)?;
+            st.pages.document = "st.pdf".into();
+            st.pages.ordering = 18;
+            let dec = number_decision(&st, &p18_st, 18);
+            assert!(
+                single_verified(&dec).is_some(),
+                "real ST order code {part} must auto-verify: {:?}",
+                dec.candidates
+            );
+            let _ = settle_number(&mut st, dec);
+            assert_eq!(st.mpn, expected);
+        }
+        // Negative + resolution: ST marking `UL26` resolves to `USBLC6-2SC6` review-only.
+        let mut st_mark = crate::tests::started("STMicroelectronics UL26")?;
+        st_mark.pages.document = "st.pdf".into();
+        st_mark.pages.ordering = 18;
+        let st_mark_dec = number_decision(&st_mark, &p18_st, 18);
+        assert!(single_verified(&st_mark_dec).is_none());
+        assert_eq!(st_mark_dec.candidates.len(), 1);
+        assert_eq!(st_mark_dec.candidates[0].value, "USBLC6-2SC6");
+        let st_mark_reqs = settle_number(&mut st_mark, st_mark_dec);
+        assert!(st_mark.mpn.is_empty());
+        let Some(Request::Decide { recommended, .. }) = st_mark_reqs.first() else {
+            return Err(format!("expected Decide for ST marking, got {st_mark_reqs:?}"));
+        };
+        assert!(recommended.is_empty());
+        // Negative: ST package `SOT23-6L` (even with `SC6 = SOT23-6L` above Table 6!)
+        // and base qty `3000` must NEVER auto-verify and must have recommended == "".
+        for bogus in ["STMicroelectronics SOT23-6L", "STMicroelectronics 3000"] {
+            let mut st = crate::tests::started(bogus)?;
+            st.pages.document = "st.pdf".into();
+            st.pages.ordering = 18;
+            let dec = number_decision(&st, &p18_st, 18);
+            assert!(
+                single_verified(&dec).is_none(),
+                "{bogus} must NEVER auto-verify on ST p.18: {:?}",
+                dec.candidates
+            );
+            let reqs = settle_number(&mut st, dec);
+            assert!(st.mpn.is_empty());
+            let Some(Request::Decide { recommended, .. }) = reqs.first() else {
+                return Err(format!("expected review-only Decide for {bogus}, got {reqs:?}"));
+            };
+            assert!(recommended.is_empty());
+        }
+
+        // 3. Diodes p.12: rowspanned Package/Temp + Condition | Part Number | Marking ID | Packing.
+        let p12_ap = page(
+            12,
+            "Package Temperature\n\
+             Range Condition Part Number Marking ID Packing\n\
+             SOT25 -40 to +85°C\n\
+             3.3V AP2112K-3.3TRG1 G3P 3000/7‖/Tape & Reel",
+        );
+        let mut ap_ok = crate::tests::started("Diodes Incorporated AP2112K-3.3TRG1")?;
+        ap_ok.pages.document = "ap2112.pdf".into();
+        ap_ok.pages.ordering = 12;
+        let ap_dec = number_decision(&ap_ok, &p12_ap, 12);
+        assert!(single_verified(&ap_dec).is_some(), "{:?}", ap_dec.candidates);
+        let mut ap_mark = crate::tests::started("Diodes Incorporated G3P")?;
+        ap_mark.pages.document = "ap2112.pdf".into();
+        ap_mark.pages.ordering = 12;
+        let ap_mark_dec = number_decision(&ap_mark, &p12_ap, 12);
+        assert!(single_verified(&ap_mark_dec).is_none());
+        assert_eq!(ap_mark_dec.candidates[0].value, "AP2112K-3.3TRG1");
+
+        // 4. TI wrapped multi-line header: ambiguous marking `HC595` offers multiple orderables
+        //    with recommended == ""; exact orderable `SN74HC595DR` and same-marking `NE555P` pass.
+        let p17_ti = page(
+            17,
+            "Orderable part number Status\n\
+             (1)\n\
+             Material type\n\
+             (2)\n\
+             Package | Pins Package qty | Carrier RoHS\n\
+             Op temp (°C) Part marking\n\
+             (6)\n\
+             SN74HC595DBR Active Production SSOP (DB) | 16 2000 | LARGE T&R Yes NIPDAU -40 to 85 HC595\n\
+             SN74HC595DR Active Production SOIC (D) | 16 2500 | LARGE T&R Yes NIPDAU -40 to 85 HC595\n\
+             NE555P Active Production PDIP (P) | 8 50 | TUBE Yes NIPDAU 0 to 70 NE555P",
+        );
+        for part in ["TI SN74HC595DR", "TI NE555P"] {
+            let mut st = crate::tests::started(part)?;
+            st.pages.document = "ti.pdf".into();
+            st.pages.ordering = 17;
+            let dec = number_decision(&st, &p17_ti, 17);
+            assert!(single_verified(&dec).is_some(), "{part}: {:?}", dec.candidates);
+        }
+        let mut ti_mark = crate::tests::started("TI HC595")?;
+        ti_mark.pages.document = "ti.pdf".into();
+        ti_mark.pages.ordering = 17;
+        let ti_mark_dec = number_decision(&ti_mark, &p17_ti, 17);
+        assert!(single_verified(&ti_mark_dec).is_none());
+        let values: Vec<&str> = ti_mark_dec.candidates.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(values, ["SN74HC595DBR", "SN74HC595DR"]);
+        let ti_reqs = settle_number(&mut ti_mark, ti_mark_dec);
+        let Some(Request::Decide { recommended, .. }) = ti_reqs.first() else {
+            return Err(format!("expected Decide for TI ambiguous marking, got {ti_reqs:?}"));
+        };
+        assert!(recommended.is_empty());
+
+        // 5. Espressif p.3 with footnote digits on headers: `ESP32-S3-WROOM-1-N16R8` verifies;
+        //    Flash size `16` stops review-only.
+        let p3_esp = page(
+            3,
+            "Part Number2 Flash3, 4 PSRAM4 Ambient Temp.5 (°C) Size6 (mm)\n\
+             ESP32-S3-WROOM-1-N16R8 16 MB (Quad SPI) 8 MB (Octal SPI) –40 ~ 65",
+        );
+        let mut esp_ok = crate::tests::started("Espressif ESP32-S3-WROOM-1-N16R8")?;
+        esp_ok.pages.document = "esp.pdf".into();
+        esp_ok.pages.ordering = 3;
+        assert!(single_verified(&number_decision(&esp_ok, &p3_esp, 3)).is_some());
+        let mut esp_bad = crate::tests::started("Espressif 16")?;
+        esp_bad.pages.document = "esp.pdf".into();
+        esp_bad.pages.ordering = 3;
+        assert!(single_verified(&number_decision(&esp_bad, &p3_esp, 3)).is_none());
+
+        // 6. AMS1117 multi-column package MPN table (no Marking / single Identity header)
+        //    must still verify interior package column `AMS1117-3.3`.
+        let p1_ams = page(
+            1,
+            "ORDERING INFORMATION:\n\
+             PACKAGE TYPE OPERATING JUNCTION\n\
+             TO-252 SOT-223 8L SOIC TEMPERATURE RANGE\n\
+             AMS1117CD-3.3  AMS1117-3.3  AMS1117CS-3.3 -40 to 125° C",
+        );
+        let mut ams_ok = crate::tests::started("AMS AMS1117-3.3")?;
+        ams_ok.pages.document = "ams.pdf".into();
+        ams_ok.pages.ordering = 1;
+        assert!(single_verified(&number_decision(&ams_ok, &p1_ams, 1)).is_some());
         Ok(())
     }
 }
