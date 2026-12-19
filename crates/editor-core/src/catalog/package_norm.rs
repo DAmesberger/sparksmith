@@ -43,6 +43,19 @@ fn split_family_pins(text: &str) -> (&str, Option<&str>) {
     (trimmed, None)
 }
 
+/// If `folded` ends with `<digit>l` (standard JEDEC/vendor N-lead suffix such
+/// as `"sot23-6l"`, `"soic-8l"`, `"qfn-56l"`), return the stem without the
+/// trailing `'l'` (`"sot23-6"`, `"soic-8"`, `"qfn-56"`).
+fn strip_lead_count_suffix(folded: &str) -> Option<&str> {
+    let stem = folded.strip_suffix('l')?;
+    let last = stem.bytes().last()?;
+    if stem.len() >= 2 && last.is_ascii_digit() && stem.bytes().any(|b| b.is_ascii_alphabetic()) {
+        Some(stem)
+    } else {
+        None
+    }
+}
+
 /// All normalized folded aliases equivalent to `query_pkg` (including `query_pkg`
 /// itself first), derived from the shipped `SearchOntology`.
 pub fn aliases_of(query_pkg: &str) -> Vec<String> {
@@ -55,53 +68,126 @@ pub fn aliases_of(query_pkg: &str) -> Vec<String> {
         return out;
     };
     let ontology = &standards.search_ontology;
-    let query_compact = compact(&folded);
-    let mut push_unique = |candidate: String| {
+    let push_unique = |out: &mut Vec<String>, candidate: String| {
         if !candidate.is_empty() && !out.contains(&candidate) {
             out.push(candidate);
         }
     };
 
-    for group in &ontology.package_aliases {
-        let canonical = fold(&group.canonical);
-        let group_matches = canonical == folded
-            || compact(&canonical) == query_compact
-            || group.aliases.iter().any(|alias| {
-                let af = fold(alias);
-                af == folded || compact(&af) == query_compact
-            });
-        if group_matches {
-            push_unique(canonical);
-            for alias in &group.aliases {
-                push_unique(fold(alias));
-            }
-        }
-    }
-
-    // Package family expansion: e.g. `vqfn-16` <-> `qfn-16`/`wqfn-16`, or
-    // `sot-23` -> `sot-23-5`/`sot25`/`tsot-23-5`/`sc-74a`/`dbv`.
-    let (prefix, pins) = split_family_pins(&folded);
-    for family in &ontology.package_families {
-        let matched_full = family
-            .iter()
-            .any(|f| fold(f) == folded || compact(f) == query_compact);
-        let matched_prefix = !matched_full
-            && family
-                .iter()
-                .any(|f| fold(f) == prefix || compact(f) == compact(prefix));
-        if matched_full || matched_prefix {
-            for member in family {
-                let mf = fold(member);
-                if matched_prefix && let Some(pins) = pins {
-                    push_unique(format!("{mf}-{pins}"));
-                    push_unique(format!("{mf}{pins}"));
-                } else {
-                    push_unique(mf);
+    let expand_one = |out: &mut Vec<String>, needle: &str| -> bool {
+        let needle_compact = compact(needle);
+        let mut matched_alias = false;
+        for group in &ontology.package_aliases {
+            let canonical = fold(&group.canonical);
+            let group_matches = canonical == needle
+                || compact(&canonical) == needle_compact
+                || group.aliases.iter().any(|alias| {
+                    let af = fold(alias);
+                    af == needle || compact(&af) == needle_compact
+                });
+            if group_matches {
+                matched_alias = true;
+                push_unique(out, canonical);
+                for alias in &group.aliases {
+                    push_unique(out, fold(alias));
                 }
             }
         }
+
+        // Package family expansion: e.g. `vqfn-16` <-> `qfn-16`/`wqfn-16`, or
+        // `sot-23` -> `sot-23-5`/`sot25`/`tsot-23-5`/`sc-74a`/`dbv`.
+        let (prefix, pins) = split_family_pins(needle);
+        for family in &ontology.package_families {
+            let matched_full = family
+                .iter()
+                .any(|f| fold(f) == needle || compact(f) == needle_compact);
+            let matched_prefix = !matched_full
+                && family
+                    .iter()
+                    .any(|f| fold(f) == prefix || compact(f) == compact(prefix));
+            if matched_full || matched_prefix {
+                for member in family {
+                    let mf = fold(member);
+                    if matched_prefix && let Some(pins) = pins {
+                        push_unique(out, format!("{mf}-{pins}"));
+                        push_unique(out, format!("{mf}{pins}"));
+                    } else {
+                        push_unique(out, mf);
+                    }
+                }
+            }
+        }
+        matched_alias
+    };
+
+    let direct_alias = expand_one(&mut out, &folded);
+    if !direct_alias && let Some(stem) = strip_lead_count_suffix(&folded) {
+        push_unique(&mut out, stem.to_owned());
+        expand_one(&mut out, stem);
     }
 
+    out
+}
+
+/// Whether `token` looks like a standard JEDEC/vendor package code with an
+/// alphabetic family prefix followed by digits (e.g. `DIP-18`, `SOT-666`,
+/// `PLCC-4`, `PLCC4`, `LGA-8`, `QFN-56`, `SOIC-16`, `TSSOP-24`, `SC-89`).
+fn looks_like_package_code(token: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "htssop", "tssop", "vssop", "ssop", "msop", "qsop", "tsot", "soic", "pdip", "plcc",
+        "lqfp", "tqfp", "pqfp", "hqfp", "vqfn", "wqfn", "uqfn", "hqfn", "tqfn", "vdfn", "wdfn",
+        "udfn", "fbga", "lfbga", "tfbga", "vfbga", "ufbga", "wlcsp", "dip", "dil", "sot", "sod",
+        "sop", "qfn", "dfn", "qfp", "bga", "lga", "son", "csp", "mlf", "sip", "zip", "so", "to",
+        "sc", "do",
+    ];
+    let folded = fold(token);
+    for prefix in PREFIXES {
+        let Some(rest) = folded.strip_prefix(prefix) else {
+            continue;
+        };
+        let rest = rest.strip_prefix('-').unwrap_or(rest);
+        if rest.is_empty() || !rest.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        // Require only digits/hyphens, plus an optional trailing variant letter
+        // (`SOT23-6L`, `SOIC-16N`, `TO-236AB`).
+        let trimmed = rest.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        let suffix_len = rest.len().saturating_sub(trimmed.len());
+        if suffix_len <= 2
+            && !trimmed.is_empty()
+            && !trimmed.ends_with('-')
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'-')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract conventional package codes from free-text package descriptions
+/// (e.g. `"SOT-223"`, `"DIP-18"`, `"QFN-56"`, `"SOT25"`, `"SOT-23-5"`,
+/// `"SO-8"`, `"PLCC-4"`), ignoring plain prose words and bare numbers.
+pub(crate) fn extract_codes(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        let tok = raw.trim_matches('-');
+        if tok.len() < 3 || tok.len() > 24 || !tok.bytes().any(|b| b.is_ascii_alphabetic()) {
+            continue;
+        }
+        let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+        let recognized = if has_digit {
+            is_known_package(tok) || looks_like_package_code(tok)
+        } else {
+            // Non-digit codes only when explicitly listed in the ontology
+            // (`SMA`, `SMB`, `SMC`, `DPAK`, `D2PAK`, etc.).
+            is_known_package(tok)
+        };
+        if recognized && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(tok)) {
+            out.push(tok.to_owned());
+        }
+    }
     out
 }
 
@@ -330,6 +416,37 @@ mod tests {
             assert!(
                 label_matches_alias(&f, &c, needle),
                 "expected '{label}' to match '{needle}'"
+            );
+        }
+    }
+
+    #[test]
+    fn lead_count_l_suffix_and_code_extraction() {
+        let _context = crate::library::standards::Context::fixture()
+            .ok()
+            .map(|c| c.enter());
+
+        // `SOT23-6L` matches `SOT-23-6` without matching `SOT-666` or `SOT-23-5`.
+        assert!(match_entry(&["SOT-23-6".into()], &[], "SOT23-6L").is_some());
+        assert!(match_entry(&["SOT-666".into()], &[], "SOT23-6L").is_none());
+        assert!(match_entry(&["SOT-23-5".into()], &[], "SOT23-6L").is_none());
+        assert!(match_entry(&["SOT-666".into()], &[], "sot666").is_some());
+        assert!(match_entry(&["SOT-23-6".into()], &[], "SOT-666").is_none());
+
+        // Code extraction picks up JEDEC codes from descriptions and ignores prose/bare numbers.
+        let extracted = extract_codes(
+            "Diodes AP2112K-3.3: 3.3 V, 600 mA LDO in SOT25 (SOT-23-5); also DIP-18, QFN-56, SOT-666, PLCC-4, SO-8.",
+        );
+        for want in ["SOT25", "SOT-23-5", "DIP-18", "QFN-56", "SOT-666", "PLCC-4", "SO-8"] {
+            assert!(
+                extracted.iter().any(|c| c.eq_ignore_ascii_case(want)),
+                "missing {want} in {extracted:?}"
+            );
+        }
+        for unwanted in ["Diodes", "600", "3.3", "LDO"] {
+            assert!(
+                !extracted.iter().any(|c| c.eq_ignore_ascii_case(unwanted)),
+                "unexpected {unwanted} in {extracted:?}"
             );
         }
     }

@@ -635,3 +635,55 @@ fn flat_straight_leads_work_generically_and_reject_invalid_geometry() -> Result<
     );
     Ok(())
 }
+
+/// Default generated component names reflect the actual package construction
+/// (`PLCC` for `Construction::LedPlcc`, `SOT flat` for `Construction::Flat`,
+/// `SOT` for moulded gull-wing SOT, `DPAK` for flange) rather than calling
+/// PLCC LEDs `"SOT"`.
+#[test]
+fn component_name_reflects_package_construction_family() -> Result<(), Vec<Problem>> {
+    let plcc = sdk::generate::<Tabbed>(&request(
+        Scope::Component,
+        &preset("tabbed-plcc4-5050-ws2812b"),
+    ))?;
+    let plcc_name = plcc.component.as_ref().map(|c| c.name.as_str()).unwrap_or("");
+    assert!(
+        plcc_name.starts_with("PLCC-4 LED"),
+        "expected PLCC description for led_plcc, got: {plcc_name}"
+    );
+    assert!(
+        !plcc_name.contains("SOT"),
+        "PLCC LED must not be described as SOT: {plcc_name}"
+    );
+
+    let sot23 = sdk::generate::<Tabbed>(&request(Scope::Component, &preset("tabbed-sot-23-5")))?;
+    let sot23_name = sot23.component.as_ref().map(|c| c.name.as_str()).unwrap_or("");
+    assert!(
+        sot23_name.starts_with("SOT 5 leads"),
+        "expected SOT description for SOT-23-5, got: {sot23_name}"
+    );
+
+    let sot666 = sdk::generate::<Tabbed>(&request(Scope::Component, &preset("tabbed-sot-666")))?;
+    let sot666_name = sot666.component.as_ref().map(|c| c.name.as_str()).unwrap_or("");
+    assert!(
+        sot666_name.starts_with("SOT flat 6 leads"),
+        "expected SOT flat description for SOT-666, got: {sot666_name}"
+    );
+    assert_eq!(sot666.package.geometry.pin1, "1");
+    assert!(
+        sot666.footprint.silk.iter().any(|g| g.key == "pin1"),
+        "SOT-666 footprint must include silkscreen pin-1 dot"
+    );
+    assert!(
+        sot666.marking.as_ref().is_some_and(|m| m.pin1_dot),
+        "SOT-666 marking must include pin-1 dot"
+    );
+
+    let dpak = sdk::generate::<Tabbed>(&request(Scope::Component, &preset("tabbed-dpak")))?;
+    let dpak_name = dpak.component.as_ref().map(|c| c.name.as_str()).unwrap_or("");
+    assert!(
+        dpak_name.starts_with("DPAK 2 leads"),
+        "expected DPAK description for DPAK, got: {dpak_name}"
+    );
+    Ok(())
+}

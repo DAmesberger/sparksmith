@@ -43,13 +43,13 @@
   {
    "name": "PLCC4 5050 LED (WS2812B), component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "leads_s": 2, "leads_n": 2, "step_s": 1, "step_n": 1, "pitch": 3300000, "body_length": 5000000, "body_width": 5000000, "body_height": 1420000, "standoff": 150000, "span": 5400000, "lead_width": 900000, "lead_thickness": 150000, "foot_length": 1000000, "tab": "none", "tab_width": 3000000, "tab_length": 900000, "flange": 1000000, "lands": "explicit", "land_width": 900000, "land_length": 1500000, "land_span": 4900000, "tab_land_width": 3200000, "tab_land_length": 1500000, "marking": [], "marking_pin1_dot": false, "construction": "led_plcc", "marking_height": 0}},
-   "result": "9cf6cca64c5230daef2359c9022d731fdc49b71be5fcc76a56f0739d7cf705e7"
+   "result": "b4e14b1c9c1ff85c3685b96fd1376a0c113d812b19af52d161c32cb698e9e7bc"
   },
   {
    "name": "SOT-666 (flat straight projecting leads, explicit Fig.21 lands), component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "leads_s": 3, "leads_n": 3, "step_s": 1, "step_n": 1, "pitch": 500000, "body_length": 1600000, "body_width": 1200000, "body_height": 550000, "standoff": 0, "span": 1600000, "lead_width": 250000, "lead_thickness": 130000, "foot_length": 200000, "tab": "none", "tab_width": 3000000, "tab_length": 900000, "flange": 1000000, "lands": "explicit", "land_width": 300000, "land_length": 990000, "land_span": 1610000, "tab_land_width": 3200000, "tab_land_length": 1500000, "marking": ["{mpn}"], "marking_pin1_dot": true, "construction": "flat", "marking_height": 300000}},
-   "result": "0cee23d18293b0017340c01da6970a97a1f96994ee8bcfe02ce5daf471f7711a"
+   "result": "933c8405f87a8f135ce7cc7e5c3f7214180bdeebea57f4cdb1a0e864862192d2"
   }
  ],
- "outputs": "ff3fa83e2d890b6472891d00a14fe0ecbd2553a7f95fb45fb66da27fd6ef5cb9"
+ "outputs": "d6535cb0f9da07a6cead0d265797ec9248a5ab104615fb1eea9aa13c11b676bb"
 }

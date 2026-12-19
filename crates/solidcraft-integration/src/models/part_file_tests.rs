@@ -459,3 +459,47 @@ fn many_part_designs_with_edge_rounds_insert_into_one_board() -> Fallible {
     assert!(board.evaluation_error().is_none());
     Ok(())
 }
+
+/// Regression for SOT-666 (`tabbed-flat-rows.solidcraft`): `Construction::Flat`
+/// must populate a non-null `pin1` indicator on the body top face near pin 1
+/// and include the recessed laser-marked `"pin 1 dot"` body.
+#[test]
+fn tabbed_flat_rows_part_populates_pin1_and_laser_dot_on_top_face() -> Fallible {
+    let _context = crate::looks::test_context().map(|c| c.enter());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../generators/tabbed/parts/tabbed-flat-rows.solidcraft");
+    let bytes = std::fs::read(&path)?;
+    let part = evaluate(&bytes, &PartValues::new())?;
+    let report = part.report();
+    assert!(report.ok, "{:?}", report.findings);
+
+    let pin1 = report
+        .pin1
+        .ok_or("tabbed-flat-rows must declare a non-null pin1 indicator point")?;
+    // Pin-1 sits on the (−x, −y) corner of the top face (z = 0.55 mm at default SOT-666).
+    assert!(
+        pin1[0] < 0.0 && pin1[0] > -0.8,
+        "pin1 x must lie inside the −x half of the 1.6 mm top face: {pin1:?}"
+    );
+    assert!(
+        pin1[1] < 0.0 && pin1[1] > -0.6,
+        "pin1 y must lie inside the −y half of the 1.2 mm top face: {pin1:?}"
+    );
+    assert!(
+        (pin1[2] - 0.55).abs() < 1e-3,
+        "pin1 z must lie on the body top face (0.55 mm): {pin1:?}"
+    );
+
+    let dot = report
+        .bodies
+        .iter()
+        .find(|b| b.name == "pin 1 dot")
+        .ok_or("tabbed-flat-rows must include the 3D 'pin 1 dot' body")?;
+    assert_eq!(dot.material, Some(MaterialId::EpoxyLaserMarked));
+    assert!(
+        dot.bounds_mm[1][2] <= 0.55 + 1e-6 && dot.bounds_mm[0][2] >= 0.54,
+        "pin 1 dot must sit recessed in the top face: {:?}",
+        dot.bounds_mm
+    );
+    Ok(())
+}

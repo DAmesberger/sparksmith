@@ -1332,30 +1332,38 @@ fn preset_geometry_overridden(
 
 /// Effective metadata description for a generated part/package/footprint.
 /// Keeps the preset's authored description when its geometry is unmodified;
-/// when dimensional or structural parameters override the preset, synthesises
-/// the description from the actual evaluated generation so saved copper and
-/// envelope dimensions are never contradicted by stale preset text.
+/// when dimensional or structural parameters override the preset (or when no
+/// preset was used), synthesises the description from the actual evaluated
+/// generation so saved copper, package family, and envelope dimensions are
+/// preserved accurately.
 fn effective_part_description(
     description: &v1::Description,
     preset: Option<&v1::Preset>,
     wire_params: &v1::Params,
     generation: &v1::Generation,
 ) -> String {
-    let Some(preset) = preset else {
-        return String::new();
+    let customised = match preset {
+        Some(preset) => {
+            if !preset_geometry_overridden(description, preset, wire_params) {
+                return preset.description.clone();
+            }
+            true
+        }
+        None => false,
     };
-    if !preset_geometry_overridden(description, preset, wire_params) {
-        return preset.description.clone();
-    }
-    let [ex, ey, ez] = generation.package.geometry.envelope_nm;
-    let headline = generation
+    let Some(headline) = generation
         .component
         .as_ref()
         .map(|c| c.name.as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or(preset.name.as_str());
+        .or_else(|| preset.map(|p| p.name.as_str()))
+    else {
+        return String::new();
+    };
+    let [ex, ey, ez] = generation.package.geometry.envelope_nm;
+    let suffix = if customised { " (customised)" } else { "" };
     let mut summary = format!(
-        "{headline} (customised): envelope {} × {} × {} mm",
+        "{headline}{suffix}: envelope {} × {} × {} mm",
         fmt_mm(ex),
         fmt_mm(ey),
         fmt_mm(ez),
@@ -1484,5 +1492,12 @@ mod tests {
         let got = effective_part_description(&desc, Some(&preset), &wire, &overridden);
         assert!(got.contains("23.24") && got.contains("7.1"), "{got}");
         assert!(!got.contains("22.86") && !got.contains("6.35"), "{got}");
+
+        // Without a preset, synthesise description from the generator's component headline.
+        let custom_qfn = sample_generation("QFN-56 7×7 0.4 EP 3.2", [7_000_000, 7_000_000, 900_000]);
+        let got_custom = effective_part_description(&desc, None, &wire, &custom_qfn);
+        assert!(got_custom.contains("QFN-56"), "{got_custom}");
+        assert!(got_custom.contains("7.0 × 7.0 × 0.9 mm"), "{got_custom}");
+        assert!(!got_custom.contains("(customised)"), "{got_custom}");
     }
 }

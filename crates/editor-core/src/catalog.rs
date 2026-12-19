@@ -830,6 +830,37 @@ impl<'a> CatalogLookup<'a> {
         }
     }
 
+    fn package_generated(
+        &self,
+        r: PackageRef,
+    ) -> Option<&'a crate::library::generated::GeneratedPart> {
+        let exact = DefinitionRef {
+            kind: DefinitionKind::Package,
+            id: r.id,
+            revision: r.revision,
+        };
+        if let Some(found) = self
+            .library
+            .generated
+            .iter()
+            .find(|g| g.expansion.contains(&exact))
+        {
+            return Some(found);
+        }
+        // Draft revisions edited from a generated package keep the same package
+        // lineage id even though their pending revision is newer than the
+        // recorded expansion revision.
+        self.library
+            .generated
+            .iter()
+            .filter(|g| {
+                g.expansion
+                    .iter()
+                    .any(|e| e.kind == DefinitionKind::Package && e.id == r.id)
+            })
+            .max_by_key(|g| (g.from.version, g.root.revision))
+    }
+
     fn footprint(&self, r: FootprintRef) -> Option<&'a crate::library::FootprintDefinition> {
         if let Some(published) = self.library.footprint(r) {
             return Some(&published.definition);
@@ -877,6 +908,123 @@ impl<'a> CatalogLookup<'a> {
     }
 }
 
+/// Extract the preset name from a generator provenance sentence:
+/// `"… from the preset ‘SOT-666’ (…)"` -> `Some("SOT-666")`.
+fn preset_from_provenance(provenance: &str) -> Option<&str> {
+    let marker = "from the preset \u{2018}";
+    let start = provenance.find(marker)? + marker.len();
+    let rest = provenance.get(start..)?;
+    let end = rest.find('\u{2019}')?;
+    let name = rest.get(..end)?.trim();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Derive a conventional package code (e.g. `"QFN-56"`, `"DFN-8"`, `"DIP-18"`,
+/// `"PLCC-4"`, `"QFP-48"`) from a generated part's recorded parameters when no
+/// preset name already carries it.
+fn derived_generator_package_code(
+    from: &crate::library::generated::GeneratedFrom,
+) -> Option<String> {
+    use crate::library::generated::ParamValue;
+    let int_param = |k: &str| match from.params.get(k) {
+        Some(ParamValue::Int(v)) if *v >= 0 => Some(*v),
+        _ => None,
+    };
+    let text_param = |k: &str| match from.params.get(k) {
+        Some(ParamValue::Text(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    match from.generator.as_str() {
+        "no-lead" => {
+            let n = int_param("terminals")?;
+            let four = text_param("sides") == Some("four");
+            let m = if four {
+                int_param("terminals_short").filter(|&v| v > 0).unwrap_or(n)
+            } else {
+                0
+            };
+            let leads = 2_i64.checked_mul(n.checked_add(m)?)?;
+            if leads <= 0 {
+                return None;
+            }
+            let family = match text_param("construction") {
+                Some("lga") => "LGA",
+                _ if four => "QFN",
+                _ => "DFN",
+            };
+            Some(format!("{family}-{leads}"))
+        }
+        "tabbed" => match text_param("construction") {
+            Some("led_plcc") => {
+                let leads = int_param("leads_s")?.checked_add(int_param("leads_n")?)?;
+                (leads > 0).then(|| format!("PLCC-{leads}"))
+            }
+            _ => None,
+        },
+        "tht" => match text_param("form").or_else(|| text_param("body")) {
+            Some("dip") => {
+                let pins = int_param("pins")
+                    .or_else(|| int_param("leads").and_then(|n| n.checked_mul(2)))?;
+                (pins > 0).then(|| format!("DIP-{pins}"))
+            }
+            _ => None,
+        },
+        "gull-wing" => {
+            if text_param("sides") == Some("four") {
+                let n = int_param("leads")?;
+                let m = int_param("leads_short").filter(|&v| v > 0).unwrap_or(n);
+                let leads = 2_i64.checked_mul(n.checked_add(m)?)?;
+                (leads > 0).then(|| format!("QFP-{leads}"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn push_package_label_if_new(packages: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if packages.iter().any(|existing| existing == trimmed) {
+        return;
+    }
+    if package_norm::match_entry(packages, &[], trimmed).is_some() {
+        return;
+    }
+    packages.push(trimmed.to_owned());
+}
+
+/// Index a package's primary name plus any conventional package family/code
+/// labels carried by its generator preset, generator parameters, provenance, or
+/// description (when not already covered by an existing label).
+fn append_package_labels(
+    packages: &mut Vec<String>,
+    lookup: CatalogLookup<'_>,
+    pkg_ref: PackageRef,
+    pkg_meta: &DefinitionMeta,
+) {
+    let name = pkg_meta.name.trim();
+    if !name.is_empty() && !packages.iter().any(|p| p == name) {
+        packages.push(name.to_owned());
+    }
+    let generated = lookup.package_generated(pkg_ref);
+    if let Some(preset) = generated
+        .and_then(|g| g.from.preset.as_deref())
+        .or_else(|| preset_from_provenance(&pkg_meta.provenance))
+    {
+        push_package_label_if_new(packages, preset);
+    }
+    if let Some(code) = generated.and_then(|g| derived_generator_package_code(&g.from)) {
+        push_package_label_if_new(packages, &code);
+    }
+    for code in package_norm::extract_codes(&pkg_meta.description) {
+        push_package_label_if_new(packages, &code);
+    }
+}
+
 /// Build the entry of one component body. `meta` names it.
 fn entry_of(
     lookup: CatalogLookup<'_>,
@@ -916,9 +1064,7 @@ fn entry_of(
         if let Some((pkg_meta, package)) = lookup.package(binding.package) {
             badges.model |= package.envelope_valid();
             badges.mating_ports |= !package.ports.is_empty();
-            if !packages.contains(&pkg_meta.name) {
-                packages.push(pkg_meta.name.clone());
-            }
+            append_package_labels(&mut packages, lookup, binding.package, pkg_meta);
             if let Some(shape) = PackageShape::of(package)
                 && !shapes.contains(&shape)
             {
@@ -1033,7 +1179,7 @@ fn part_entry(
         if let Some((pkg_meta, package)) = lookup.package(binding.package) {
             badges.model = package.envelope_valid();
             badges.mating_ports = !package.ports.is_empty();
-            packages.push(pkg_meta.name.clone());
+            append_package_labels(&mut packages, lookup, binding.package, pkg_meta);
             shapes.extend(PackageShape::of(package));
         }
     }
@@ -1550,15 +1696,22 @@ fn evaluate(
                     });
                 }
 
-                // 3. Compact MPN match (`AP2112K33` -> `AP2112K-3.3TRG1`).
+                // 3. Compact MPN / compact alphanumeric name match (`AP2112K33` -> `AP2112K-3.3TRG1`).
                 let compact_q = package_norm::compact(text);
                 if rank.compact_mpn_matches(doc_idx, &compact_q) {
-                    let mpn_tier = if rank
-                        .docs
-                        .get(doc_idx)
-                        .and_then(|d| d.compact_mpn.as_deref())
-                        .is_some_and(|m| m == compact_q)
-                    {
+                    let matched_mpn = entry
+                        .mpn
+                        .as_deref()
+                        .filter(|m| !m.trim().is_empty())
+                        .filter(|_| rank.compact_mpn_only_matches(doc_idx, &compact_q));
+                    let is_exact = rank.docs.get(doc_idx).is_some_and(|d| {
+                        if matched_mpn.is_some() {
+                            d.compact_mpn.as_deref() == Some(compact_q.as_str())
+                        } else {
+                            d.compact_name == compact_q
+                        }
+                    });
+                    let mpn_tier = if is_exact {
                         MatchTier::Exact
                     } else {
                         MatchTier::Prefix
@@ -1566,12 +1719,18 @@ fn evaluate(
                     if matched_tier.is_none_or(|cur| mpn_tier < cur) {
                         matched_tier = Some(mpn_tier);
                     }
-                    term_score = term_score.max(6.0);
-                    let mpn_label = entry.mpn.as_deref().unwrap_or(&entry.name);
-                    term_chip = Some(MatchChip {
-                        label: format!("{mpn_label} ✓"),
-                        kind: MatchChipKind::Mpn,
-                    });
+                    if let Some(mpn) = matched_mpn {
+                        term_score = term_score.max(6.0);
+                        term_chip = Some(MatchChip {
+                            label: format!("{mpn} ✓"),
+                            kind: MatchChipKind::Mpn,
+                        });
+                    } else {
+                        // Compact alphanumeric name match on a Component with no
+                        // MPN: preserve name-tier ranking without claiming an MPN
+                        // match chip.
+                        term_score = term_score.max(4.0);
+                    }
                 }
 
                 // 4. Fuzzy override (only populated during typo / fuzzy-MPN fallback pass).
