@@ -15,7 +15,18 @@ Also give the package's form, the one of these the drawing shows, by its key:
 - quad-no-lead: flat terminals bared at the body's edge on all four sides (QFN)
 - ball-grid: round balls or circular lands in a regular grid under the body (BGA, WLCSP, DSBGA, circular-contact LGA grid)
 
-When you read the drawing cleanly but the package's lead or body geometry is not one of the forms above (for example square-contact or metal-lid cavity LGA, J-lead, or another unsupported shape), give `form` as `unsupported` or a short hyphenated name of the actual form (for example `square-lga`). Leave `form` out (or give `unread`) only when the drawing itself could not be read.
+Preset-backed forms (for modules, through-hole, passives, and electromechanical parts):
+- castellated-module: a PCB module with castellated edge pads (and optional underside ground/thermal pad array, e.g. ESP32-WROOM)
+- dual-in-line: a through-hole package with two parallel rows of pins (DIP, PDIP); or `through-hole` / `to-through-hole` for TO-92, TO-220, axial, or radial through-hole packages
+- plcc: J-lead or PLCC moulded package (e.g. PLCC-4 LED)
+- smd-chip: two-terminal rectangular SMD passive chip (0402, 0603, 0805, 1206)
+- molded-chip: moulded SMD diode or tantalum capacitor (SOD-123, SMA, SMB, SMC, MELF, EIA tantalum)
+- radial-electrolytic: SMD aluminium electrolytic can capacitor
+- power-inductor: shielded or moulded SMD power inductor
+- smd-crystal: rectangular SMD crystal or oscillator package (2-pad or 4-pad)
+- Connectors, switches, and mechanical parts by family key when applicable: `pin-header`, `wire-to-board`, `board-to-board`, `usb-c`, `usb-micro-b`, `microsd`, `rj45`, `barrel-jack`, `sma-coax`, `ffc-zif`, `tactile-switch`, `buzzer`, `reed-switch`, `standoff`, `fiducial`
+
+When you read the drawing cleanly but the package's lead or body geometry is not one of the forms above (for example square-contact or metal-lid cavity LGA, or another unsupported shape), give `form` as `unsupported` or a short hyphenated name of the actual form (for example `square-lga`). Leave `form` out (or give `unread`) only when the drawing itself could not be read.
 
 {{note}}
 

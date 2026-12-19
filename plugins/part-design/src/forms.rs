@@ -222,6 +222,200 @@ impl Family {
     }
 }
 
+/// A preset-backed package form entry in `data/maps/forms.json` under
+/// `preset_forms`. Accepts either a plain list of compatible generator names
+/// (`["module"]`) or an object with `generator` / `generators` / `compatible`
+/// and optional `set` parameter constraints (`{"generator": "tabbed", "set":
+/// {"construction": "led_plcc"}}`).
+///
+/// Uses a custom visitor rather than an untagged enum so no float buffering
+/// code enters the WASM plugin.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PresetForm {
+    pub generators: Vec<String>,
+    pub set: BTreeMap<String, String>,
+}
+
+impl PresetForm {
+    pub fn compatible_generators(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for g in &self.generators {
+            if !g.is_empty() && !out.iter().any(|existing| existing == g) {
+                out.push(g.clone());
+            }
+        }
+        out
+    }
+}
+
+impl<'de> Deserialize<'de> for PresetForm {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: sparksmith_generator_sdk::step::serde::Deserializer<'de>,
+    {
+        use sparksmith_generator_sdk::step::serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+        struct PresetFormVisitor;
+
+        impl<'de> Visitor<'de> for PresetFormVisitor {
+            type Value = PresetForm;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a list of generator names or a preset form object")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<PresetForm, A::Error> {
+                let mut generators = Vec::new();
+                while let Some(g) = seq.next_element::<String>()? {
+                    if !g.is_empty() && !generators.iter().any(|existing| existing == &g) {
+                        generators.push(g);
+                    }
+                }
+                Ok(PresetForm {
+                    generators,
+                    set: BTreeMap::new(),
+                })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PresetForm, A::Error> {
+                let mut generators = Vec::new();
+                let mut set = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "generator" => {
+                            let g = map.next_value::<String>()?;
+                            if !g.is_empty() && !generators.iter().any(|existing| existing == &g) {
+                                generators.push(g);
+                            }
+                        }
+                        "generators" | "compatible" => {
+                            let list = map.next_value::<Vec<String>>()?;
+                            for g in list {
+                                if !g.is_empty()
+                                    && !generators.iter().any(|existing| existing == &g)
+                                {
+                                    generators.push(g);
+                                }
+                            }
+                        }
+                        "set" => {
+                            set = map.next_value::<BTreeMap<String, String>>()?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(PresetForm { generators, set })
+            }
+        }
+
+        deserializer.deserialize_any(PresetFormVisitor)
+    }
+}
+
+/// Decoded reply of a `form-check` data request asking for both
+/// `/forms/{form}` and `/preset_forms/{form}` in `data/maps/forms.json`.
+///
+/// Uses a custom map visitor rather than an untagged enum so no float
+/// buffering code enters the WASM plugin.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormCheck {
+    pub family: Option<Family>,
+    pub preset_form: Option<PresetForm>,
+}
+
+impl FormCheck {
+    /// Resolve the compatible generator allow-list and parameter constraints
+    /// (`set`) for a reported form: `/forms/{form}` (if present and non-empty),
+    /// else `/preset_forms/{form}` (if present), else empty (fail closed).
+    pub fn resolve(self) -> (Vec<String>, BTreeMap<String, String>) {
+        if let Some(family) = self.family
+            && !family.generator.is_empty()
+        {
+            let gens = family.compatible_generators();
+            return (gens, family.set);
+        }
+        if let Some(preset) = self.preset_form {
+            let gens = preset.compatible_generators();
+            return (gens, preset.set);
+        }
+        (Vec::new(), BTreeMap::new())
+    }
+}
+
+/// Check whether a preset's effective parameters contradict the active form's
+/// required parameter constraints (`set` in `data/maps/forms.json`).
+///
+/// For each `(key, expected)` constraint:
+/// - If `preset_params` explicitly specifies `key`, that value must equal
+///   `expected`.
+/// - Otherwise, if the preset does not declare custom explicit land lists
+///   (`given_land_numbers`, which override parametric layout keys like `sides`)
+///   and `param_defaults` defines a default for `key`, that default must equal
+///   `expected`.
+///
+/// Returns `Some((key, expected, actual))` for the first contradicting
+/// constraint, or `None` when the preset is compatible.
+pub fn preset_contradiction(
+    constraints: &BTreeMap<String, String>,
+    preset_params: &BTreeMap<String, String>,
+    param_defaults: &BTreeMap<String, String>,
+) -> Option<(String, String, String)> {
+    let explicit_lands = preset_params.contains_key("given_land_numbers");
+    for (key, expected) in constraints {
+        let actual = match preset_params.get(key) {
+            Some(v) if !v.is_empty() => Some(v.as_str()),
+            _ if !explicit_lands => param_defaults
+                .get(key)
+                .map(String::as_str)
+                .filter(|v| !v.is_empty()),
+            _ => None,
+        };
+        if let Some(actual) = actual
+            && actual != expected
+        {
+            return Some((key.clone(), expected.clone(), String::from(actual)));
+        }
+    }
+    None
+}
+
+impl<'de> Deserialize<'de> for FormCheck {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: sparksmith_generator_sdk::step::serde::Deserializer<'de>,
+    {
+        use sparksmith_generator_sdk::step::serde::de::{IgnoredAny, MapAccess, Visitor};
+
+        struct FormCheckVisitor;
+
+        impl<'de> Visitor<'de> for FormCheckVisitor {
+            type Value = FormCheck;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a form-check view map from data/maps/forms.json")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FormCheck, A::Error> {
+                let mut out = FormCheck::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.starts_with("/forms/") {
+                        out.family = map.next_value::<Option<Family>>()?;
+                    } else if key.starts_with("/preset_forms/") {
+                        out.preset_form = map.next_value::<Option<PresetForm>>()?;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(FormCheckVisitor)
+    }
+}
+
 /// A family's land parameters from a printed land pattern.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -584,5 +778,104 @@ mod tests {
         assert!(!is_named_match(
             "no preset that fits is named 2020, so it decides nothing"
         ));
+    }
+
+    #[test]
+    fn form_check_decodes_from_drawing_and_preset_forms_views() {
+        let from_drawing: FormCheck = crate::decoded(
+            r#"{"/forms/dual-flat-lead":{"generator":"tabbed","set":{"construction":"flat","tab":"none"}}}"#,
+            "form-check",
+        )
+        .unwrap_or_default();
+        let (gens, set) = from_drawing.resolve();
+        assert_eq!(gens, vec!["tabbed".to_string()]);
+        assert_eq!(set.get("construction").map(String::as_str), Some("flat"));
+        assert_eq!(set.get("tab").map(String::as_str), Some("none"));
+
+        let preset_list: FormCheck = crate::decoded(
+            r#"{"/preset_forms/castellated-module":["module"]}"#,
+            "form-check",
+        )
+        .unwrap_or_default();
+        let (gens, set) = preset_list.resolve();
+        assert_eq!(gens, vec!["module".to_string()]);
+        assert!(set.is_empty());
+
+        let preset_constrained: FormCheck = crate::decoded(
+            r#"{"/preset_forms/plcc":{"generator":"tabbed","set":{"construction":"led_plcc"}}}"#,
+            "form-check",
+        )
+        .unwrap_or_default();
+        let (gens, set) = preset_constrained.resolve();
+        assert_eq!(gens, vec!["tabbed".to_string()]);
+        assert_eq!(
+            set.get("construction").map(String::as_str),
+            Some("led_plcc")
+        );
+
+        let unsupported: FormCheck = crate::decoded("{}", "form-check").unwrap_or_default();
+        let (gens, set) = unsupported.resolve();
+        assert!(gens.is_empty());
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn preset_contradiction_catches_conflicting_construction_and_defaults() {
+        let mut flat_constraints = BTreeMap::new();
+        flat_constraints.insert("construction".to_string(), "flat".to_string());
+        flat_constraints.insert("tab".to_string(), "none".to_string());
+
+        let mut plcc_constraints = BTreeMap::new();
+        plcc_constraints.insert("construction".to_string(), "led_plcc".to_string());
+
+        let mut defaults = BTreeMap::new();
+        defaults.insert("construction".to_string(), "moulded".to_string());
+        defaults.insert("tab".to_string(), "none".to_string());
+
+        let mut plcc_preset = BTreeMap::new();
+        plcc_preset.insert("construction".to_string(), "led_plcc".to_string());
+        plcc_preset.insert("tab".to_string(), "none".to_string());
+
+        let mut sot666_preset = BTreeMap::new();
+        sot666_preset.insert("construction".to_string(), "flat".to_string());
+        sot666_preset.insert("tab".to_string(), "none".to_string());
+
+        let sot23_preset: BTreeMap<String, String> = BTreeMap::new();
+
+        // Contradictory pairs
+        assert_eq!(
+            preset_contradiction(&flat_constraints, &plcc_preset, &defaults),
+            Some((
+                "construction".to_string(),
+                "flat".to_string(),
+                "led_plcc".to_string()
+            ))
+        );
+        assert_eq!(
+            preset_contradiction(&plcc_constraints, &sot666_preset, &defaults),
+            Some((
+                "construction".to_string(),
+                "led_plcc".to_string(),
+                "flat".to_string()
+            ))
+        );
+        assert_eq!(
+            preset_contradiction(&plcc_constraints, &sot23_preset, &defaults),
+            Some((
+                "construction".to_string(),
+                "led_plcc".to_string(),
+                "moulded".to_string()
+            ))
+        );
+
+        // Compatible pairs
+        assert_eq!(
+            preset_contradiction(&plcc_constraints, &plcc_preset, &defaults),
+            None
+        );
+        assert_eq!(
+            preset_contradiction(&flat_constraints, &sot666_preset, &defaults),
+            None
+        );
     }
 }

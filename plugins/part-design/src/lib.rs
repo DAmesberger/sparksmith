@@ -573,6 +573,11 @@ pub struct State {
     /// shipped generator (fail closed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_generators: Option<Vec<String>>,
+    /// Parameter constraints (`set` in `data/maps/forms.json`, e.g.
+    /// `construction = flat` or `sides = two`) required by [`Self::form`] when
+    /// validating a matched preset's parameters.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub form_constraints: BTreeMap<String, String>,
     /// Diagnostic code recorded when a package could not be made from its
     /// drawing (`unsupported_package_form` or `unread_drawing`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1025,22 +1030,30 @@ fn open(state: &mut State, what: &str, sheet: u32) -> Open {
 /// entry reads them (`31, 40`).
 /// What the values request is given of the generator: its parameters'
 /// keys, labels and types, and the preset's values (shipped or embedded).
-const DESCRIBED: [&str; 8] = [
+const DESCRIBED: [&str; 10] = [
     "/shipped/0/description/params/*/key",
     "/shipped/0/description/params/*/label",
     "/shipped/0/description/params/*/type",
+    "/shipped/0/description/params/*/default",
     "/shipped/0/description/presets/*/params",
     "/embedded/0/description/params/*/key",
     "/embedded/0/description/params/*/label",
     "/embedded/0/description/params/*/type",
+    "/embedded/0/description/params/*/default",
     "/embedded/0/description/presets/*/params",
 ];
 
 /// The generator's parameters a drawing states, listed for the values
-/// request, and which are lengths: from the view of [`DESCRIBED`].
-/// What [`described`] reads of a generator: the parameter list for the
-/// values request, which keys are lengths, and the preset's own lengths.
-type Described = (String, Vec<String>, BTreeMap<String, i64>);
+/// request, which keys are lengths, the preset's own lengths, and the
+/// preset's effective text/choice values plus parameter defaults for
+/// form-constraint verification.
+struct Described {
+    list: String,
+    lengths: Vec<String>,
+    own: BTreeMap<String, i64>,
+    preset_params: BTreeMap<String, String>,
+    param_defaults: BTreeMap<String, String>,
+}
 
 /// With no preset (`preset` false) no preset's values are listed or
 /// kept: the first preset the reply carries is not this part's.
@@ -1054,6 +1067,8 @@ fn described(view: &str, preset: bool) -> Result<Described, String> {
         labels: Vec<String>,
         #[serde(rename = "/shipped/0/description/params/*/type", default)]
         kinds: Vec<lengths::Kind>,
+        #[serde(rename = "/shipped/0/description/params/*/default", default)]
+        defaults: Vec<lengths::Shown>,
         #[serde(rename = "/shipped/0/description/presets/*/params", default)]
         presets: Vec<BTreeMap<String, lengths::Shown>>,
         #[serde(rename = "/embedded/0/description/params/*/key", default)]
@@ -1062,20 +1077,34 @@ fn described(view: &str, preset: bool) -> Result<Described, String> {
         embedded_labels: Vec<String>,
         #[serde(rename = "/embedded/0/description/params/*/type", default)]
         embedded_kinds: Vec<lengths::Kind>,
+        #[serde(rename = "/embedded/0/description/params/*/default", default)]
+        embedded_defaults: Vec<lengths::Shown>,
         #[serde(rename = "/embedded/0/description/presets/*/params", default)]
         embedded_presets: Vec<BTreeMap<String, lengths::Shown>>,
     }
     let view: View = crate::decoded(view, "the engine's reply")?;
-    let (keys, labels, kinds, presets) = if view.keys.is_empty() {
+    let (keys, labels, kinds, defaults, presets) = if view.keys.is_empty() {
         (
             view.embedded_keys,
             view.embedded_labels,
             view.embedded_kinds,
+            view.embedded_defaults,
             view.embedded_presets,
         )
     } else {
-        (view.keys, view.labels, view.kinds, view.presets)
+        (
+            view.keys,
+            view.labels,
+            view.kinds,
+            view.defaults,
+            view.presets,
+        )
     };
+    let param_defaults: BTreeMap<String, String> = keys
+        .iter()
+        .zip(defaults)
+        .filter_map(|(k, v)| (!v.0.is_empty()).then(|| (k.clone(), v.0)))
+        .collect();
     // The preset asked for is the one with its values.
     let preset = if preset {
         presets.into_iter().next().unwrap_or_default()
@@ -1092,7 +1121,17 @@ fn described(view: &str, preset: bool) -> Result<Described, String> {
             Some((key.clone(), value))
         })
         .collect();
-    Ok((list, lengths, own))
+    let preset_params: BTreeMap<String, String> = preset
+        .into_iter()
+        .map(|(k, v)| (k, v.0))
+        .collect();
+    Ok(Described {
+        list,
+        lengths,
+        own,
+        preset_params,
+        param_defaults,
+    })
 }
 
 /// The drawing's and the land pattern's pages, as `assist.document_text`
@@ -1483,7 +1522,8 @@ fn request_for(state: &State, entry: &Open) -> Request {
             )
         }
         "drawn" => {
-            // One length read off the drawing against the drawing's page.
+            // One length read off the drawing (or land pattern, for land
+            // parameters) against its page.
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct OnPage<'a> {
@@ -1492,15 +1532,15 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 unit: &'a str,
                 value: String,
             }
-            let nm = state
+            let (key, nm) = state
                 .drawn_check
                 .get(entry.sheet as usize)
-                .map_or(0, |(_, nm)| *nm);
+                .map_or(("", 0), |(k, nm)| (k.as_str(), *nm));
             call(
                 "library.value_on_page",
                 json(&OnPage {
                     document: &state.pages.document,
-                    page: state.pages.drawing,
+                    page: drawn_page(&state.pages, key),
                     unit: "mm",
                     value: values::mm(nm),
                 }),
@@ -1536,11 +1576,14 @@ fn request_for(state: &State, entry: &Open) -> Request {
         "form-check" => Request::Data {
             id: entry.id,
             file: forms::FILE.into(),
-            want: vec![if state.form.is_empty() {
-                "/forms".into()
+            want: if state.form.is_empty() {
+                vec!["/forms".into()]
             } else {
-                format!("/forms/{}", state.form)
-            }],
+                vec![
+                    format!("/forms/{}", state.form),
+                    format!("/preset_forms/{}", state.form),
+                ]
+            },
         },
         "forms" => Request::Data {
             id: entry.id,
@@ -2071,6 +2114,7 @@ fn start_matching(state: &mut State) -> Vec<Request> {
         && (forms::is_unread_form(&state.form) || forms::is_generic_unsupported(&state.form))
     {
         state.form_generators = Some(Vec::new());
+        state.form_constraints.clear();
         ask(state, "match", Phase::Matching)
     } else {
         ask(state, "form-check", Phase::Matching)
@@ -2262,6 +2306,29 @@ fn unmade_from_drawing(state: &mut State, reason: forms::UnmadeReason) -> Vec<Re
 fn stated_page(pages: &Pages) -> u32 {
     if pages.land_pattern > 0 {
         pages.land_pattern
+    } else {
+        pages.drawing
+    }
+}
+
+/// Whether a generator length parameter is a land-pattern dimension printed on
+/// the land-pattern page when separate from the package drawing.
+fn is_land_param(key: &str) -> bool {
+    key.starts_with("land_")
+        || matches!(
+            key,
+            "pad_clearance"
+                | "mask_web"
+                | "thermal_via_pitch"
+                | "thermal_via_drill"
+                | "thermal_via_pad"
+        )
+}
+
+/// The datasheet page to verify a drawn length parameter against.
+fn drawn_page(pages: &Pages, key: &str) -> u32 {
+    if is_land_param(key) {
+        stated_page(pages)
     } else {
         pages.drawing
     }
@@ -2829,6 +2896,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 form: String::new(),
                 drawing_read: false,
                 form_generators: None,
+                form_constraints: BTreeMap::new(),
                 form_diagnostic: String::new(),
                 family: None,
                 lands_basis: String::new(),
@@ -3844,11 +3912,17 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             let on: OnPage = crate::decoded(&view, "the engine's reply")?;
                             // The other package page counts too where the land
                             // pattern has a page of its own.
-                            let other = if is_drawn {
+                            let queried_page = if is_drawn {
+                                drawn_page(&state.pages, what)
+                            } else {
+                                stated_page(&state.pages)
+                            };
+                            let other = if queried_page == state.pages.drawing {
                                 state.pages.land_pattern > 0
                                     && on.elsewhere.contains(&state.pages.land_pattern)
                             } else {
-                                on.elsewhere.contains(&state.pages.drawing)
+                                state.pages.drawing > 0
+                                    && on.elsewhere.contains(&state.pages.drawing)
                             };
                             // A drawing prints its numbers bare, under a note
                             // that its dimensions are in millimetres: the
@@ -3888,9 +3962,20 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             // print: it reads again, with the page's say.
                             state.attempt += 1;
                             let page = stated_page(&state.pages);
+                            let where_pages = if state.pages.land_pattern > 0
+                                && state.pages.land_pattern != state.pages.drawing
+                                && state.pages.drawing > 0
+                            {
+                                format!(
+                                    "page {} or {}",
+                                    state.pages.drawing, state.pages.land_pattern
+                                )
+                            } else {
+                                format!("page {page}")
+                            };
                             state.note = if state.family.is_some() {
                                 format!(
-                                    "What you read off the drawing or land pattern is not printed on page {page} ({told}). Read the values again, as printed.",
+                                    "What you read off the drawing or land pattern is not printed on {where_pages} ({told}). Read the values again, as printed.",
                                 )
                             } else {
                                 format!(
@@ -4060,21 +4145,17 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         gens.sort();
                         gens.dedup();
                         state.form_generators = Some(gens);
+                        state.form_constraints.clear();
                     } else {
-                        let family = match refusal {
-                            None if !cut => crate::decoded::<BTreeMap<String, Option<forms::Family>>>(
-                                &view,
-                                "the bundle's forms",
-                            )?
-                            .into_values()
-                            .next()
-                            .flatten(),
-                            _ => None,
+                        let (resolved, constraints) = match refusal {
+                            None if !cut => {
+                                crate::decoded::<forms::FormCheck>(&view, "the bundle's forms")?
+                                    .resolve()
+                            }
+                            _ => (Vec::new(), BTreeMap::new()),
                         };
-                        state.form_generators = Some(match family {
-                            Some(f) if !f.generator.is_empty() => f.compatible_generators(),
-                            _ => Vec::new(),
-                        });
+                        state.form_generators = Some(resolved);
+                        state.form_constraints = constraints;
                     }
                     ask(&mut state, "match", Phase::Matching)
                 }
@@ -4276,11 +4357,43 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 }
                 ("describe", None) => {
                     state.described = handle;
-                    let (list, lengths, own) = described(&view, !state.preset.is_empty())?;
-                    state.param_list = list;
-                    state.lengths = lengths;
-                    state.preset_lengths = own;
-                    ask(&mut state, "values-pages", Phase::Describing)
+                    let desc = described(&view, !state.preset.is_empty())?;
+                    if !state.preset.is_empty()
+                        && let Some((key, expected, actual)) = forms::preset_contradiction(
+                            &state.form_constraints,
+                            &desc.preset_params,
+                            &desc.param_defaults,
+                        )
+                    {
+                        let rejected_preset = core::mem::take(&mut state.preset);
+                        let rejected_gen = core::mem::take(&mut state.generator);
+                        state.form_generators = Some(Vec::new());
+                        state.form_constraints.clear();
+                        state.form_diagnostic = "unsupported_package_form".into();
+                        let why = format!(
+                            "unsupported_package_form: preset {rejected_preset} ({rejected_gen}) has {key}={actual}, contradicting form {} (requires {key}={expected})",
+                            state.form,
+                        );
+                        let summary = cut_to(
+                            &format!("{}: {why}.", state.part),
+                            limits::NAME_BYTES,
+                        );
+                        let mut requests = vec![Request::Record {
+                            decisions: vec![
+                                generator_decision(&state, None, Status::Open),
+                                family_decision(&state, None, Status::Open),
+                            ],
+                        }];
+                        let res = result(&state, PATH_FROM_DRAWING, FROM_DRAWING, "");
+                        requests.extend(end(&mut state, Phase::Done, Outcome::Partial, summary, res));
+                        requests
+                    } else {
+                        state.form_constraints.clear();
+                        state.param_list = desc.list;
+                        state.lengths = desc.lengths;
+                        state.preset_lengths = desc.own;
+                        ask(&mut state, "values-pages", Phase::Describing)
+                    }
                 }
                 ("values-pages", refusal) => {
                     // Without them, the pages the package was read off.
@@ -4693,6 +4806,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     if let Some(package) = &package {
                         state.form = forms::normalize_form(&package.form);
                         state.form_generators = None;
+                        state.form_constraints.clear();
                         state.form_diagnostic.clear();
                     }
                     let limit = state.attempts_code;
@@ -5380,6 +5494,441 @@ mod tests {
             summary_line(&state, Outcome::Made, 5, true),
             "Made and published Exemplar EXR-6DBVR; at least 5 questions open."
         );
+        Ok(())
+    }
+
+    #[test]
+    fn preset_backed_forms_allow_compatible_presets_and_preserve_isolation_and_fail_closed()
+    -> Result<(), String> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.into(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+
+        // 1. castellated-module + named match module-esp32-s3-wroom-1 -> ALLOWED
+        let mut state = started("Espressif ESP32-S3-WROOM-1-N16R8")?;
+        state.form = "castellated-module".into();
+        state.drawing_read = true;
+        state.code_none = true;
+        let reqs = start_matching(&mut state);
+        let Some(Request::Data { id, want, .. }) = reqs.first() else {
+            return Err(format!("expected form-check Data request: {reqs:?}"));
+        };
+        assert_eq!(
+            want,
+            &vec![
+                "/forms/castellated-module".to_string(),
+                "/preset_forms/castellated-module".to_string(),
+            ]
+        );
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(*id, r#"{"/preset_forms/castellated-module":["module"]}"#),
+        )?;
+        assert_eq!(state.form_generators, Some(vec!["module".to_string()]));
+        let Some(Request::Call { id: match_id, .. }) = reqs.first() else {
+            return Err(format!("expected match Call request: {reqs:?}"));
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(
+                *match_id,
+                r#"{"/presets/0/why":"named by the part number ESP32-S3-WROOM-1","/presets/*/fits":[true],"/presets/*/generator":["module"],"/presets/*/preset":["module-esp32-s3-wroom-1"]}"#,
+            ),
+        )?;
+        assert_eq!(state.generator, "module");
+        assert_eq!(state.preset, "module-esp32-s3-wroom-1");
+        assert!(
+            reqs.iter()
+                .any(|r| matches!(r, Request::Call { entry, .. } if entry == "library.generators")),
+            "expected describe call after preset match: {reqs:?}"
+        );
+
+        // 1b. castellated-module with NO matching preset -> falls through to /forms only and fails closed
+        let mut state = started("Espressif UNKNOWN-MODULE")?;
+        state.form = "castellated-module".into();
+        state.drawing_read = true;
+        let reqs = start_matching(&mut state);
+        let Some(Request::Data { id, .. }) = reqs.first() else {
+            return Err("expected form-check".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(*id, r#"{"/preset_forms/castellated-module":["module"]}"#),
+        )?;
+        let Some(Request::Call { id: match_id, .. }) = reqs.first() else {
+            return Err("expected match".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(
+                *match_id,
+                r#"{"/presets/*/fits":[],"/presets/*/generator":[],"/presets/*/preset":[]}"#,
+            ),
+        )?;
+        let Some(Request::Data {
+            id: forms_id,
+            want: forms_want,
+            ..
+        }) = reqs.iter().find(|r| matches!(r, Request::Data { .. }))
+        else {
+            return Err(format!("expected forms lookup: {reqs:?}"));
+        };
+        assert_eq!(forms_want, &vec!["/forms/castellated-module".to_string()]);
+        let (state, reqs) = step(Some(state), reply_ok(*forms_id, "{}"))?;
+        assert_eq!(state.form_diagnostic, "unsupported_package_form");
+        assert!(
+            reqs.iter().any(|r| matches!(
+                r,
+                Request::Done { outcome: Outcome::Partial, summary, result }
+                    if summary.contains("unsupported_package_form")
+                        && result.contains("\"package_diagnostic\":\"unsupported_package_form\"")
+            )),
+            "expected Done with unsupported_package_form: {reqs:?}"
+        );
+
+        // 2. ball-grid STILL blocks gull-wing
+        let mut state = started("Example BGA-64")?;
+        state.form = "ball-grid".into();
+        state.drawing_read = true;
+        let reqs = start_matching(&mut state);
+        let Some(Request::Data { id, .. }) = reqs.first() else {
+            return Err("expected form-check".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(*id, r#"{"/forms/ball-grid":{"generator":"grid"}}"#),
+        )?;
+        assert_eq!(state.form_generators, Some(vec!["grid".to_string()]));
+        let Some(Request::Call { id: match_id, .. }) = reqs.first() else {
+            return Err("expected match".into());
+        };
+        let (state, _) = step(
+            Some(state),
+            reply_ok(
+                *match_id,
+                r#"{"/presets/0/why":"named BGA-64","/presets/*/fits":[true],"/presets/*/generator":["gull-wing"],"/presets/*/preset":["gull-wing-soic-8-3.9"]}"#,
+            ),
+        )?;
+        assert!(state.preset.is_empty(), "gull-wing must never match ball-grid");
+        assert!(state.generator.is_empty());
+
+        // 3. square-lga STILL fails closed with unsupported_package_form
+        let mut state = started("Example LGA-16")?;
+        state.form = "square-lga".into();
+        state.drawing_read = true;
+        let reqs = start_matching(&mut state);
+        let Some(Request::Data { id, .. }) = reqs.first() else {
+            return Err("expected form-check".into());
+        };
+        let (state, reqs) = step(Some(state), reply_ok(*id, "{}"))?;
+        assert_eq!(state.form_generators, Some(Vec::new()));
+        let Some(Request::Call { id: match_id, .. }) = reqs.first() else {
+            return Err("expected match".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(
+                *match_id,
+                r#"{"/presets/0/why":"named LGA-16","/presets/*/fits":[true],"/presets/*/generator":["no-lead"],"/presets/*/preset":["no-lead-qfn-16-3x3-0.5"]}"#,
+            ),
+        )?;
+        assert!(state.preset.is_empty());
+        assert_eq!(state.form_diagnostic, "unsupported_package_form");
+        assert!(
+            reqs.iter().any(|r| matches!(
+                r,
+                Request::Done { outcome: Outcome::Partial, summary, result }
+                    if summary.contains("unsupported_package_form")
+                        && result.contains("\"package_diagnostic\":\"unsupported_package_form\"")
+            )),
+            "expected Done with unsupported_package_form: {reqs:?}"
+        );
+
+        // 4. Empty form + weak match wire-to-board STILL blocked (Rank 075 guard)
+        let mut state = started("Worldsemi WS2812B-2020")?;
+        state.form.clear();
+        state.drawing_read = true;
+        let reqs = start_matching(&mut state);
+        let Some(Request::Data { id, want, .. }) = reqs.first() else {
+            return Err("expected form-check".into());
+        };
+        assert_eq!(want, &vec!["/forms".to_string()]);
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(
+                *id,
+                r#"{"/forms":{"dual-gull-wing":{"generator":"gull-wing"},"ball-grid":{"generator":"grid"}}}"#,
+            ),
+        )?;
+        let Some(Request::Call { id: match_id, .. }) = reqs.first() else {
+            return Err("expected match".into());
+        };
+        let (state, _) = step(
+            Some(state),
+            reply_ok(
+                *match_id,
+                r#"{"/presets/0/why":"no preset that fits is named 2020, so it decides nothing","/presets/*/fits":[true],"/presets/*/generator":["wire-to-board"],"/presets/*/preset":["wtb-sh-side-4"]}"#,
+            ),
+        )?;
+        assert!(
+            state.preset.is_empty(),
+            "weak wire-to-board match must remain blocked when form is absent"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drawn_land_params_query_stated_page_and_accept_either_package_page() -> Result<(), String> {
+        let mut state = started("Raspberry Pi SC0914(7)")?;
+        state.attempts_values = 3;
+        state.pages = Pages {
+            document: "rp2040.pdf".into(),
+            drawing: 584,
+            land_pattern: 585,
+            ..Pages::default()
+        };
+        state.family = Some(forms::Family {
+            generator: "no-lead".into(),
+            ..forms::Family::default()
+        });
+        state.drawn_check = vec![
+            ("body_length".into(), 7_000_000),
+            ("land_inner_span".into(), 5_400_000),
+            ("land_outer_span".into(), 7_750_000),
+            ("pad_clearance".into(), 200_000),
+        ];
+
+        let mut entries = Vec::new();
+        for at in 0..state.drawn_check.len() {
+            let entry = open(&mut state, "drawn", u32::try_from(at).unwrap_or(0));
+            let req = request_for(&state, &entry);
+            let Request::Call { params, .. } = req else {
+                return Err(format!("expected library.value_on_page call: {req:?}"));
+            };
+            let expected_page = if at == 0 { "\"page\":584" } else { "\"page\":585" };
+            assert!(
+                params.contains(expected_page),
+                "param {} expected {expected_page}, got {params}",
+                state.drawn_check[at].0
+            );
+            entries.push(entry);
+        }
+
+        // body_length (queried p584) accepted via elsewhere p585
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: entries[0].id,
+                handle: String::new(),
+                view: r#"{"/found":false,"/page_text":"text","/elsewhere":[585],"/words":"not on 584"}"#
+                    .into(),
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        assert!(reqs.is_empty());
+        assert!(state.not_printed.is_empty());
+
+        // land_inner_span (queried p585) found directly on p585
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: entries[1].id,
+                handle: String::new(),
+                view: r#"{"/found":true,"/page_text":"text","/matches/*/words":["5.40"]}"#.into(),
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        assert!(reqs.is_empty());
+        assert!(state.not_printed.is_empty());
+
+        // land_outer_span (queried p585) accepted via elsewhere p584
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: entries[2].id,
+                handle: String::new(),
+                view: r#"{"/found":false,"/page_text":"text","/elsewhere":[584],"/words":"not on 585"}"#
+                    .into(),
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        assert!(reqs.is_empty());
+        assert!(state.not_printed.is_empty());
+
+        // pad_clearance (queried p585) missing on both pages -> retry note names both 584 and 585
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: entries[3].id,
+                handle: String::new(),
+                view: r#"{"/found":false,"/page_text":"text","/elsewhere":[],"/words":"page 585 does not print it"}"#
+                    .into(),
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )?;
+        assert_eq!(state.not_printed.len(), 1);
+        assert!(
+            state.note.contains("page 584 or 585"),
+            "retry note should mention both pages: {}",
+            state.note
+        );
+        assert!(
+            reqs.iter().any(|r| matches!(r, Request::Model { .. })),
+            "expected retry Model request: {reqs:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_construction_within_same_generator_is_blocked_and_matching_is_allowed()
+    -> Result<(), String> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.into(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+
+        let run_case = |part: &str,
+                        code: &str,
+                        form: &str,
+                        form_view: &str,
+                        preset_key: &str,
+                        construction: &str|
+         -> Result<(State, Vec<Request>), String> {
+            let mut state = started(part)?;
+            state.code = code.into();
+            state.form = form.into();
+            state.drawing_read = true;
+            let reqs = start_matching(&mut state);
+            let Some(Request::Data { id: fc_id, .. }) = reqs.first() else {
+                return Err(format!("expected form-check: {reqs:?}"));
+            };
+            let (state, reqs) = step(Some(state), reply_ok(*fc_id, form_view))?;
+            let Some(Request::Call { id: match_id, .. }) = reqs.first() else {
+                return Err(format!("expected match: {reqs:?}"));
+            };
+            let match_view = format!(
+                r#"{{"/presets/0/why":"named {code}","/presets/*/fits":[true],"/presets/*/generator":["tabbed"],"/presets/*/preset":["{preset_key}"]}}"#
+            );
+            let (state, reqs) = step(Some(state), reply_ok(*match_id, &match_view))?;
+            let Some(Request::Call {
+                id: desc_id,
+                entry,
+                ..
+            }) = reqs
+                .iter()
+                .find(|r| matches!(r, Request::Call { entry, .. } if entry == "library.generators"))
+            else {
+                return Err(format!("expected describe call: {reqs:?}"));
+            };
+            assert_eq!(entry, "library.generators");
+            let desc_view = format!(
+                r#"{{"/shipped/0/description/params/*/key":["construction","tab"],"/shipped/0/description/params/*/label":["Construction","Tab"],"/shipped/0/description/params/*/type":[{{"enum":{{"choices":[{{"key":"moulded","label":"Moulded"}},{{"key":"flat","label":"Flat"}},{{"key":"led_plcc","label":"PLCC"}}]}}}},{{"enum":{{"choices":[{{"key":"none","label":"None"}}]}}}}],"/shipped/0/description/params/*/default":["moulded","none"],"/shipped/0/description/presets/*/params":[{{"construction":"{construction}","tab":"none"}}]}}"#
+            );
+            step(Some(state), reply_ok(*desc_id, &desc_view))
+        };
+
+        let flat_view = r#"{"/forms/dual-flat-lead":{"generator":"tabbed","set":{"construction":"flat","tab":"none"}}}"#;
+        let plcc_view = r#"{"/preset_forms/plcc":{"generator":"tabbed","set":{"construction":"led_plcc"}}}"#;
+
+        // 1. Negative control: 5050 + dual-flat-lead vs tabbed-plcc4-5050-ws2812b (led_plcc) -> BLOCKED
+        let (state, reqs) = run_case(
+            "Worldsemi WS2812B",
+            "5050",
+            "dual-flat-lead",
+            flat_view,
+            "tabbed-plcc4-5050-ws2812b",
+            "led_plcc",
+        )?;
+        assert!(state.preset.is_empty(), "contradictory preset must be cleared");
+        assert_eq!(state.form_diagnostic, "unsupported_package_form");
+        assert!(
+            !reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")),
+            "must never advance to values-pages on contradiction: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|r| matches!(
+                r,
+                Request::Done { outcome: Outcome::Partial, summary, result }
+                    if summary.contains("contradicting form dual-flat-lead")
+                        && result.contains("\"package_diagnostic\":\"unsupported_package_form\"")
+            )),
+            "expected Done blocking contradiction: {reqs:?}"
+        );
+
+        // 2. Negative control: SOT-666 + plcc vs tabbed-sot-666 (flat) -> BLOCKED
+        let (state, reqs) = run_case(
+            "Nexperia 2N7002PS",
+            "SOT-666",
+            "plcc",
+            plcc_view,
+            "tabbed-sot-666",
+            "flat",
+        )?;
+        assert!(state.preset.is_empty(), "contradictory preset must be cleared");
+        assert_eq!(state.form_diagnostic, "unsupported_package_form");
+        assert!(
+            !reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")),
+            "must never advance to values-pages on contradiction: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|r| matches!(
+                r,
+                Request::Done { outcome: Outcome::Partial, summary, result }
+                    if summary.contains("contradicting form plcc")
+                        && result.contains("\"package_diagnostic\":\"unsupported_package_form\"")
+            )),
+            "expected Done blocking contradiction: {reqs:?}"
+        );
+
+        // 3. Positive control: 5050 + plcc vs tabbed-plcc4-5050-ws2812b (led_plcc) -> ALLOWED
+        let (state, reqs) = run_case(
+            "Worldsemi WS2812B",
+            "5050",
+            "plcc",
+            plcc_view,
+            "tabbed-plcc4-5050-ws2812b",
+            "led_plcc",
+        )?;
+        assert_eq!(state.preset, "tabbed-plcc4-5050-ws2812b");
+        assert!(state.form_diagnostic.is_empty());
+        assert!(
+            reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")),
+            "matching PLCC preset must advance to values-pages: {reqs:?}"
+        );
+
+        // 4. Positive control: SOT-666 + dual-flat-lead vs tabbed-sot-666 (flat) -> ALLOWED
+        let (state, reqs) = run_case(
+            "Nexperia 2N7002PS",
+            "SOT-666",
+            "dual-flat-lead",
+            flat_view,
+            "tabbed-sot-666",
+            "flat",
+        )?;
+        assert_eq!(state.preset, "tabbed-sot-666");
+        assert!(state.form_diagnostic.is_empty());
+        assert!(
+            reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")),
+            "matching dual-flat-lead preset must advance to values-pages: {reqs:?}"
+        );
+
         Ok(())
     }
 }
