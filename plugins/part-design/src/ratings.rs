@@ -64,6 +64,22 @@ fn valid_title(document: &str) -> bool {
     !title.is_empty() && title.len() <= 256 && !title.chars().any(char::is_control)
 }
 
+fn has_disallowed_control(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+}
+
+fn collapse_inline_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
 pub fn draft_params(state: &State) -> String {
     #[derive(Serialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -82,12 +98,12 @@ pub fn draft_params(state: &State) -> String {
     }
     #[derive(Serialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-    struct Citation<'a> {
+    struct Citation {
         page: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
-        location: Option<&'a str>,
+        location: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        quote: Option<&'a str>,
+        quote: Option<String>,
     }
     #[derive(Serialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -98,9 +114,9 @@ pub fn draft_params(state: &State) -> String {
         #[serde(skip_serializing_if = "Option::is_none")]
         kind: Option<&'a str>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
-        conditions: Vec<&'a str>,
+        conditions: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        citation: Option<Citation<'a>>,
+        citation: Option<Citation>,
     }
     let title = title(&state.pages.document);
     json(&DraftPart {
@@ -115,14 +131,15 @@ pub fn draft_params(state: &State) -> String {
                 .iter()
                 .map(|r| {
                     let kind = allowed_field(&r.field, &r.meaning, &r.kind, &r.label);
-                    let location = if !r.location.trim().is_empty() {
-                        Some(r.location.trim())
-                    } else if !r.label.trim().is_empty() {
-                        Some(r.label.trim())
+                    let loc_raw = if !r.location.trim().is_empty() {
+                        r.location.as_str()
                     } else {
-                        None
+                        r.label.as_str()
                     };
-                    let quote = (!r.quote.trim().is_empty()).then_some(r.quote.as_str());
+                    let loc_clean = collapse_inline_whitespace(loc_raw);
+                    let location = (!loc_clean.is_empty()).then_some(loc_clean);
+                    let quote_clean = collapse_inline_whitespace(&r.quote);
+                    let quote = (!quote_clean.is_empty()).then_some(quote_clean);
                     Spec {
                         field: &r.field,
                         meaning: &r.meaning,
@@ -131,7 +148,7 @@ pub fn draft_params(state: &State) -> String {
                         conditions: r
                             .conditions
                             .iter()
-                            .map(|c| c.trim())
+                            .map(|c| collapse_inline_whitespace(c))
                             .filter(|c| !c.is_empty())
                             .collect(),
                         citation: (r.page > 0).then_some(Citation {
@@ -225,9 +242,14 @@ pub fn modelled(state: &mut State, answers: &[String], _said: String) -> Vec<Req
                 || r.value.len() > 64
                 || r.quote.len() > 256
                 || r.conditions.len() > 8
+                || has_disallowed_control(&r.field)
+                || has_disallowed_control(&r.label)
+                || has_disallowed_control(&r.location)
+                || r.value.chars().any(char::is_control)
+                || has_disallowed_control(&r.quote)
                 || r.conditions
                     .iter()
-                    .any(|c| c.len() > 128 || c.chars().any(char::is_control))
+                    .any(|c| c.len() > 128 || has_disallowed_control(c))
                 || !matches!(
                     r.meaning.as_str(),
                     "minimum_rating" | "exact_nominal" | "maximum_limit" | "typical"
@@ -243,7 +265,22 @@ pub fn modelled(state: &mut State, answers: &[String], _said: String) -> Vec<Req
             "The response exceeds the rating limits or uses an unknown comparison.",
         );
     }
-    state.ratings.rows = read.ratings;
+    state.ratings.rows = read
+        .ratings
+        .into_iter()
+        .map(|mut r| {
+            r.label = collapse_inline_whitespace(&r.label);
+            r.location = collapse_inline_whitespace(&r.location);
+            r.quote = collapse_inline_whitespace(&r.quote);
+            r.conditions = r
+                .conditions
+                .into_iter()
+                .map(|c| collapse_inline_whitespace(&c))
+                .filter(|c| !c.is_empty())
+                .collect();
+            r
+        })
+        .collect();
     ask(state, "ratings-cite", Phase::PartDraft)
 }
 
@@ -507,8 +544,10 @@ fn normalize_evidence(text: &str) -> String {
 
 struct CandidateWindow {
     text: String,
-    /// 0-based line index of the first line of this window in `page.lines()`.
-    start_line: usize,
+    /// `(byte_offset_in_text, 0-based line index in page.lines())` for each
+    /// line appended into `text`, so `detect_column_layout` always looks
+    /// strictly above the actual line where `norm_quote` starts.
+    line_starts: Vec<(usize, usize)>,
 }
 
 /// Maximum number of lines combined into one intra-paragraph table-row window.
@@ -543,9 +582,15 @@ fn candidate_windows(page: &str) -> Vec<CandidateWindow> {
     for para in &paragraphs {
         for start in 0..para.len() {
             let max_len = MAX_WINDOW_LINES.min(para.len() - start);
-            let start_line = para[start].0;
             let mut joined = String::new();
-            for (offset, &(_, line)) in para[start..start + max_len].iter().enumerate() {
+            let mut line_starts = Vec::with_capacity(max_len);
+            for (offset, &(line_idx, line)) in para[start..start + max_len].iter().enumerate() {
+                let start_byte = if joined.is_empty() {
+                    0
+                } else {
+                    joined.len() + 1
+                };
+                line_starts.push((start_byte, line_idx));
                 for word in line.split_whitespace() {
                     if !joined.is_empty() {
                         joined.push(' ');
@@ -557,7 +602,7 @@ fn candidate_windows(page: &str) -> Vec<CandidateWindow> {
                 }
                 windows.push(CandidateWindow {
                     text: joined.clone(),
-                    start_line,
+                    line_starts: line_starts.clone(),
                 });
             }
         }
@@ -670,10 +715,17 @@ fn slash_alternatives_within_range(norm_value: &str, line: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ColumnLayout {
+enum VariantColumns {
     Single,
     MultiVariant { total: usize, target: usize },
     AmbiguousMultiVariant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ColumnLayout {
+    variants: VariantColumns,
+    has_min_max_header: bool,
+    has_typ_header: bool,
 }
 
 fn is_variant_header_token(tok: &str) -> bool {
@@ -686,7 +738,8 @@ fn is_variant_header_token(tok: &str) -> bool {
 /// Detect whether the nearest table column header above `row_start_line` on
 /// `page` defines a single `MIN [NOM/TYP] MAX` column group or `K >= 2`
 /// ordered variant column groups (e.g. `SN54HC595  SN74HC595` above
-/// `MIN NOM MAX  MIN NOM MAX`) and, if so, which column belongs to `mpn`.
+/// `MIN NOM MAX  MIN NOM MAX`), whether a `TYP`/`NOM` column is present, and,
+/// if multi-variant, which column belongs to `mpn`.
 fn detect_column_layout(lines: &[&str], row_start_line: usize, mpn: &str) -> ColumnLayout {
     const MAX_HEADER_LOOKBACK: usize = 80;
     let floor = row_start_line.saturating_sub(MAX_HEADER_LOOKBACK);
@@ -708,6 +761,7 @@ fn detect_column_layout(lines: &[&str], row_start_line: usize, mpn: &str) -> Col
             continue;
         }
         let mut min_count = 0usize;
+        let mut typ_count = 0usize;
         let mut max_count = 0usize;
         for w in &words {
             let lower = w
@@ -715,6 +769,8 @@ fn detect_column_layout(lines: &[&str], row_start_line: usize, mpn: &str) -> Col
                 .to_ascii_lowercase();
             if matches!(lower.as_str(), "min" | "minimum") {
                 min_count += 1;
+            } else if matches!(lower.as_str(), "typ" | "typical" | "nom" | "nominal") {
+                typ_count += 1;
             } else if matches!(lower.as_str(), "max" | "maximum") {
                 max_count += 1;
             }
@@ -722,9 +778,14 @@ fn detect_column_layout(lines: &[&str], row_start_line: usize, mpn: &str) -> Col
         if min_count == 0 || max_count == 0 {
             continue;
         }
+        let has_typ_header = typ_count > 0;
         let groups = min_count.max(max_count);
         if groups <= 1 {
-            return ColumnLayout::Single;
+            return ColumnLayout {
+                variants: VariantColumns::Single,
+                has_min_max_header: true,
+                has_typ_header,
+            };
         }
         // Look at this line and up to 3 preceding non-empty lines for `groups`
         // ordered variant-code headers.
@@ -750,23 +811,40 @@ fn detect_column_layout(lines: &[&str], row_start_line: usize, mpn: &str) -> Col
                 for (col, variant) in variants.iter().enumerate() {
                     if matches_mpn(variant, mpn) {
                         if matched.is_some() {
-                            return ColumnLayout::AmbiguousMultiVariant;
+                            return ColumnLayout {
+                                variants: VariantColumns::AmbiguousMultiVariant,
+                                has_min_max_header: true,
+                                has_typ_header,
+                            };
                         }
                         matched = Some(col);
                     }
                 }
-                return match matched {
-                    Some(target) => ColumnLayout::MultiVariant {
+                let variants = match matched {
+                    Some(target) => VariantColumns::MultiVariant {
                         total: groups,
                         target,
                     },
-                    None => ColumnLayout::AmbiguousMultiVariant,
+                    None => VariantColumns::AmbiguousMultiVariant,
+                };
+                return ColumnLayout {
+                    variants,
+                    has_min_max_header: true,
+                    has_typ_header,
                 };
             }
         }
-        return ColumnLayout::AmbiguousMultiVariant;
+        return ColumnLayout {
+            variants: VariantColumns::AmbiguousMultiVariant,
+            has_min_max_header: true,
+            has_typ_header,
+        };
     }
-    ColumnLayout::Single
+    ColumnLayout {
+        variants: VariantColumns::Single,
+        has_min_max_header: false,
+        has_typ_header: false,
+    }
 }
 
 fn is_condition_operator(tok: &str) -> bool {
@@ -834,9 +912,9 @@ fn range_bounds_ok(norm_value: &str, quote_slice: &str, layout: ColumnLayout) ->
     if nums.len() < 2 {
         return false;
     }
-    match layout {
-        ColumnLayout::AmbiguousMultiVariant => false,
-        ColumnLayout::MultiVariant { total, target } => {
+    match layout.variants {
+        VariantColumns::AmbiguousMultiVariant => false,
+        VariantColumns::MultiVariant { total, target } => {
             if total == 0
                 || target >= total
                 || nums.len() < 2 * total
@@ -851,7 +929,7 @@ fn range_bounds_ok(norm_value: &str, quote_slice: &str, layout: ColumnLayout) ->
                 && lo == slice[0]
                 && hi == slice[slice.len() - 1]
         }
-        ColumnLayout::Single => {
+        VariantColumns::Single => {
             let mut start = 0usize;
             for i in 1..=nums.len() {
                 if i == nums.len() || nums[i] < nums[i - 1] {
@@ -867,10 +945,213 @@ fn range_bounds_ok(norm_value: &str, quote_slice: &str, layout: ColumnLayout) ->
     }
 }
 
+/// Partition a 3-column `Min / Typ / Max` slice into strictly separated
+/// `(mins, typs, maxs)` column groups, supporting both single-row (`[min, typ, max]`),
+/// column-major stacked multi-subrow (`[min0, min1, typ0, typ1, max0, max1]`),
+/// and row-major repeated multi-subrow (`[min0, typ0, max0, min1, typ1, max1]`) layouts.
+fn partition_min_typ_max(slice: &[Decimal]) -> Option<(Vec<Decimal>, Vec<Decimal>, Vec<Decimal>)> {
+    if slice.len() < 3 || !slice.len().is_multiple_of(3) {
+        return None;
+    }
+    let k = slice.len() / 3;
+    let mins = &slice[0..k];
+    let typs = &slice[k..2 * k];
+    let maxs = &slice[2 * k..3 * k];
+    if let (Some(max_min), Some(min_typ), Some(max_typ), Some(min_max)) = (
+        mins.iter().copied().max(),
+        typs.iter().copied().min(),
+        typs.iter().copied().max(),
+        maxs.iter().copied().min(),
+    ) && max_min < min_typ
+        && max_typ < min_max
+    {
+        return Some((mins.to_vec(), typs.to_vec(), maxs.to_vec()));
+    }
+    if k >= 2
+        && (0..k).all(|r| slice[3 * r] < slice[3 * r + 1] && slice[3 * r + 1] < slice[3 * r + 2])
+    {
+        let r_mins = (0..k).map(|r| slice[3 * r]).collect();
+        let r_typs = (0..k).map(|r| slice[3 * r + 1]).collect();
+        let r_maxs = (0..k).map(|r| slice[3 * r + 2]).collect();
+        return Some((r_mins, r_typs, r_maxs));
+    }
+    None
+}
+
+/// Partition a 2-column `Min / Max` slice into strictly separated `(mins, maxs)`
+/// column groups (supporting both column-major and row-major subrows).
+fn partition_min_max(slice: &[Decimal]) -> Option<(Vec<Decimal>, Vec<Decimal>)> {
+    if slice.len() < 2 || !slice.len().is_multiple_of(2) {
+        return None;
+    }
+    let k = slice.len() / 2;
+    let mins = &slice[0..k];
+    let maxs = &slice[k..2 * k];
+    if let (Some(max_min), Some(min_max)) =
+        (mins.iter().copied().max(), maxs.iter().copied().min())
+        && max_min < min_max
+    {
+        return Some((mins.to_vec(), maxs.to_vec()));
+    }
+    if k >= 2 && (0..k).all(|r| slice[2 * r] < slice[2 * r + 1]) {
+        let r_mins = (0..k).map(|r| slice[2 * r]).collect();
+        let r_maxs = (0..k).map(|r| slice[2 * r + 1]).collect();
+        return Some((r_mins, r_maxs));
+    }
+    None
+}
+
+/// True when `quote_slice` prints a placeholder dash (`-`, `—`, `–`, `--`, `N/A`)
+/// strictly between `lo` and `hi` (e.g. `3.251 — 3.349 V` for a blank `Typ` column).
+fn has_blank_middle_column(quote_slice: &str, lo: Decimal, hi: Decimal) -> bool {
+    let tokens: Vec<&str> = quote_slice.split_whitespace().collect();
+    let mut lo_pos = None;
+    for (i, &tok) in tokens.iter().enumerate() {
+        let Some(v) = parse_bare_decimal(tok) else {
+            continue;
+        };
+        if lo_pos.is_none() && v == lo {
+            lo_pos = Some(i);
+        } else if let Some(start) = lo_pos
+            && v == hi
+        {
+            return tokens[start + 1..i].iter().any(|t| {
+                matches!(
+                    *t,
+                    "-" | "--" | "\u{2013}" | "\u{2014}" | "\u{2212}" | "N/A" | "n/a"
+                )
+            });
+        }
+    }
+    false
+}
+
+/// Verify that a single-value (non-range) rating matches the semantic column
+/// implied by its `meaning` (`exact_nominal`/`typical` -> `Typ`/`Nom` column,
+/// `minimum_rating` -> `Min` column, `maximum_limit` -> `Max` column) and, on
+/// multi-variant tables, belongs to the target MPN's variant column.
+fn single_value_column_ok(
+    norm_value: &str,
+    meaning: &str,
+    quote_slice: &str,
+    layout: ColumnLayout,
+) -> bool {
+    if parse_range_endpoints(norm_value).is_some() {
+        return true;
+    }
+    let Some((num_str, unit)) = split_number_unit(norm_value) else {
+        return true;
+    };
+    let Some(val) = parse_bare_decimal(num_str) else {
+        return true;
+    };
+    let nums = extract_range_row_numbers(quote_slice, unit);
+    if !nums.is_empty() && !nums.contains(&val) {
+        return false;
+    }
+    if nums.len() < 2 {
+        return true;
+    }
+    let slice: &[Decimal] = match layout.variants {
+        VariantColumns::AmbiguousMultiVariant => return false,
+        VariantColumns::MultiVariant { total, target } => {
+            if total == 0
+                || target >= total
+                || nums.len() < total
+                || !nums.len().is_multiple_of(total)
+            {
+                return false;
+            }
+            let chunk = nums.len() / total;
+            let variant_slice = &nums[target * chunk..(target + 1) * chunk];
+            if !variant_slice.contains(&val) {
+                return false;
+            }
+            variant_slice
+        }
+        VariantColumns::Single => &nums,
+    };
+    if slice.len() < 2 {
+        return true;
+    }
+    if let Some((mins, typs, maxs)) = partition_min_typ_max(slice) {
+        return match meaning {
+            "exact_nominal" | "typical" => typs.contains(&val),
+            "minimum_rating" => mins.contains(&val),
+            "maximum_limit" => maxs.contains(&val),
+            _ => false,
+        };
+    }
+    if layout.has_min_max_header
+        && !layout.has_typ_header
+        && let Some((mins, maxs)) = partition_min_max(slice)
+    {
+        return match meaning {
+            "exact_nominal" | "typical" => false,
+            "minimum_rating" => mins.contains(&val),
+            "maximum_limit" => maxs.contains(&val),
+            _ => false,
+        };
+    }
+    if matches!(meaning, "exact_nominal" | "typical")
+        && slice.len() == 2
+        && slice[0] < slice[1]
+        && has_blank_middle_column(quote_slice, slice[0], slice[1])
+    {
+        return false;
+    }
+    true
+}
+
+/// True when `left` ends with a condition assignment (`<SYM> =` or `<SYM> @`,
+/// e.g. `VIN = `, `IOUT = `, `TA = `) whose left-hand symbol is not the rating's
+/// own label or explicitly appears in `conditions`, so a test condition value
+/// like `VIN = 4.3V` can never be used as the rating value.
+fn is_condition_rhs(left: &str, norm_label: &str, conditions: &[String]) -> bool {
+    let trimmed = left.trim_end();
+    let Some(before_op) = trimmed
+        .strip_suffix('=')
+        .or_else(|| trimmed.strip_suffix('@'))
+    else {
+        return false;
+    };
+    let lhs = before_op
+        .split_whitespace()
+        .next_back()
+        .map(|t| t.trim_matches(['(', ')', '[', ']', ',', ';', ':', '@']))
+        .unwrap_or("");
+    if lhs.is_empty() {
+        return true;
+    }
+    let lhs_compact = compact_condition(lhs);
+    if !lhs_compact.is_empty()
+        && conditions.iter().any(|c| {
+            let cc = compact_condition(c.trim().trim_start_matches('@').trim());
+            cc.contains(&format!("{lhs_compact}="))
+        })
+    {
+        return true;
+    }
+    let label_last = norm_label
+        .split_whitespace()
+        .next_back()
+        .map(|t| t.trim_matches(['(', ')', '[', ']', ',', ';', ':']))
+        .unwrap_or("");
+    !lhs.eq_ignore_ascii_case(label_last)
+}
+
 /// Check that a token appears in `haystack` starting at or after `from` with
 /// safe numeric/unit boundaries so `13.3` never matches `3.3`, `− 3.3` never
-/// matches `3.3`, and `Vpp` / `mV` never match `V`.
-fn find_bounded_token(haystack: &str, token: &str, from: usize, is_unit: bool) -> Option<usize> {
+/// matches `3.3`, `VIN = 4.3V` never matches `4.3`, and `Vpp` / `mV` never
+/// match `V`.
+fn find_bounded_token(
+    haystack: &str,
+    token: &str,
+    from: usize,
+    is_unit: bool,
+    norm_label: &str,
+    conditions: &[String],
+) -> Option<usize> {
     let mut cursor = from;
     while let Some(rel) = haystack.get(cursor..)?.find(token) {
         let start = cursor + rel;
@@ -885,18 +1166,23 @@ fn find_bounded_token(haystack: &str, token: &str, from: usize, is_unit: bool) -
             !left.ends_with(char::is_alphanumeric)
                 && !left.trim_end().ends_with(['.', '±', '<', '>', '≤', '≥'])
                 && !left.ends_with(['+', '-', '\u{2212}', '\u{2013}', '\u{2012}'])
+                && !is_condition_rhs(left, norm_label, conditions)
         } else {
             !left.ends_with(char::is_alphanumeric)
                 && !left.trim_end().ends_with([
                     '-', '\u{2212}', '+', '.', '±', '\u{2013}', '\u{2012}', '<', '>', '≤', '≥',
                 ])
+                && !is_condition_rhs(left, norm_label, conditions)
         };
         let right_ok = if is_unit {
-            !right.starts_with(char::is_alphanumeric) && !right.starts_with(['/', '%', '°'])
+            !right.starts_with(char::is_alphanumeric)
+                && !right.starts_with(['/', '%', '°'])
+                && !right.trim_start().starts_with(['<', '>', '≤', '≥'])
         } else {
             !right.starts_with(char::is_alphanumeric)
                 && !right.starts_with('.')
                 && !right.starts_with(['/', '%'])
+                && !right.trim_start().starts_with(['<', '>', '≤', '≥'])
         };
         if left_ok && right_ok {
             return Some(end);
@@ -916,6 +1202,8 @@ fn match_value_on_line(
     quote: &str,
     line: &str,
     quote_start: usize,
+    norm_label: &str,
+    conditions: &[String],
 ) -> Option<(usize, usize)> {
     let quote_end = quote_start + quote.len();
     let quote_slice = line.get(quote_start..quote_end)?;
@@ -934,14 +1222,17 @@ fn match_value_on_line(
                 !left.ends_with(char::is_alphanumeric)
                     && !left.trim_end().ends_with(['.', '±', '<', '>', '≤', '≥'])
                     && !left.ends_with(['+', '-', '\u{2212}', '\u{2013}', '\u{2012}'])
+                    && !is_condition_rhs(left, norm_label, conditions)
             } else {
                 !left.ends_with(char::is_alphanumeric)
                     && !left.trim_end().ends_with([
                         '-', '\u{2212}', '+', '.', '±', '\u{2013}', '\u{2012}', '<', '>', '≤', '≥',
                     ])
+                    && !is_condition_rhs(left, norm_label, conditions)
             };
             let right_ok = !right.starts_with(char::is_alphanumeric)
-                && !right.starts_with(['/', '%', '°']);
+                && !right.starts_with(['/', '%', '°'])
+                && !right.trim_start().starts_with(['<', '>', '≤', '≥']);
             if left_ok && right_ok {
                 return Some((start, end));
             }
@@ -961,18 +1252,22 @@ fn match_value_on_line(
         let (low_num, low_unit) = split_number_unit(low)?;
         let low_clean = low_num.trim_start_matches('+');
         let high_clean = high_num.trim_start_matches('+');
-        let after_low = find_bounded_token(line, low_num, quote_start, false)
-            .or_else(|| find_bounded_token(line, low_clean, quote_start, false))
+        let after_low = find_bounded_token(line, low_num, quote_start, false, norm_label, conditions)
+            .or_else(|| find_bounded_token(line, low_clean, quote_start, false, norm_label, conditions))
             .filter(|&e| e <= quote_end)?;
         let after_low_unit = if !low_unit.is_empty() {
-            find_bounded_token(line, low_unit, after_low, true).filter(|&e| e <= quote_end)?
+            find_bounded_token(line, low_unit, after_low, true, norm_label, conditions)
+                .filter(|&e| e <= quote_end)?
         } else {
             after_low
         };
-        let after_high = find_bounded_token(line, high_num, after_low_unit, false)
-            .or_else(|| find_bounded_token(line, high_clean, after_low_unit, false))
-            .filter(|&e| e <= quote_end)?;
-        let after_unit = find_bounded_token(line, unit, after_high, true)
+        let after_high =
+            find_bounded_token(line, high_num, after_low_unit, false, norm_label, conditions)
+                .or_else(|| {
+                    find_bounded_token(line, high_clean, after_low_unit, false, norm_label, conditions)
+                })
+                .filter(|&e| e <= quote_end)?;
+        let after_unit = find_bounded_token(line, unit, after_high, true, norm_label, conditions)
             .filter(|&e| e <= quote_end)?;
         // Return an empty value span so `cited` still inspects every token inside `quote`
         // (rejecting wrong variant codes such as AP2112-1.8 inside the quote).
@@ -983,8 +1278,10 @@ fn match_value_on_line(
     if unit.is_empty() {
         return None;
     }
-    let after_num = find_bounded_token(line, num, quote_start, false).filter(|&e| e <= quote_end)?;
-    let after_unit = find_bounded_token(line, unit, after_num, true).filter(|&e| e <= quote_end)?;
+    let after_num = find_bounded_token(line, num, quote_start, false, norm_label, conditions)
+        .filter(|&e| e <= quote_end)?;
+    let after_unit = find_bounded_token(line, unit, after_num, true, norm_label, conditions)
+        .filter(|&e| e <= quote_end)?;
     Some((after_unit, after_unit))
 }
 
@@ -1059,13 +1356,31 @@ fn cited(row: &Rating, page: &str, mpn: &str) -> bool {
         if line.contains(" / ") && !slash_alternatives_within_range(&norm_value, line) {
             return false;
         }
-        let Some((val_start, val_end)) =
-            match_value_on_line(&norm_value, &norm_quote, line, quote_start)
-        else {
+        let Some((val_start, val_end)) = match_value_on_line(
+            &norm_value,
+            &norm_quote,
+            line,
+            quote_start,
+            &norm_label,
+            &row.conditions,
+        ) else {
             return false;
         };
-        let layout = detect_column_layout(&page_lines, window.start_line, mpn);
-        if !range_bounds_ok(&norm_value, &line[quote_start..quote_end], layout) {
+        let quote_line = window
+            .line_starts
+            .iter()
+            .rev()
+            .find(|&&(offset, _)| offset <= quote_start)
+            .map_or(0, |&(_, line_idx)| line_idx);
+        let layout = detect_column_layout(&page_lines, quote_line, mpn);
+        if !range_bounds_ok(&norm_value, &line[quote_start..quote_end], layout)
+            || !single_value_column_ok(
+                &norm_value,
+                &row.meaning,
+                &line[quote_start..quote_end],
+                layout,
+            )
+        {
             return false;
         }
         // Every declared condition must be supported by the source line.
@@ -1993,5 +2308,399 @@ VREG_VIN Voltage regulator 1.62 1.8 / 3.3 3.63 V";
             "VCC 3.3 / 5.0 V",
         );
         assert!(!cited(&nominal_slash, "VCC 3.3 / 5.0 V", "EXR-6"));
+    }
+
+    #[test]
+    fn nominal_and_limit_columns_enforced_on_min_typ_max_rows() {
+        // Stacked column-major Min / Typ / Max table (AMS1117 p2 style):
+        // Min=[3.251, 3.201], Typ=[3.300, 3.300], Max=[3.349, 3.399].
+        let ams_page = "\
+ELECTRICAL CHARACTERISTICS
+Parameter
+Device Conditions Min  Typ  Max Units
+
+Output Voltage
+AMS1117-3.3 VIN = 4.8V 3.251
+3.201
+3.300
+3.300
+3.349
+3.399
+V
+V";
+        let quote = "AMS1117-3.3 VIN = 4.8V 3.251 3.201 3.300 3.300 3.349 3.399 V V";
+        let make_ams = |val: &str, meaning: &str, kind: &str| {
+            let mut r = row("Output voltage", meaning, val, "AMS1117-3.3", 2, quote);
+            r.kind = kind.into();
+            r.conditions = vec!["VIN = 4.8V".into()];
+            r
+        };
+        assert!(cited(
+            &make_ams("3.300 V", "exact_nominal", "nominal"),
+            ams_page,
+            "AMS1117-3.3"
+        ));
+        assert!(cited(
+            &make_ams("3.300 V", "typical", "typical"),
+            ams_page,
+            "AMS1117-3.3"
+        ));
+        for wrong in ["3.251 V", "3.201 V", "3.349 V", "3.399 V"] {
+            assert!(
+                !cited(
+                    &make_ams(wrong, "exact_nominal", "nominal"),
+                    ams_page,
+                    "AMS1117-3.3"
+                ),
+                "must reject {wrong} as exact_nominal"
+            );
+            assert!(
+                !cited(
+                    &make_ams(wrong, "typical", "typical"),
+                    ams_page,
+                    "AMS1117-3.3"
+                ),
+                "must reject {wrong} as typical"
+            );
+        }
+
+        // Standard single-row Min / Typ / Max rejects Min and Max as nominal.
+        let single_row_page =
+            "Parameter Conditions Min Typ Max Units\nOutput Voltage AP2112-3.3 VIN = 4.3V, IOUT = 10mA 3.234 3.3 3.366 V";
+        for (val, expected) in [("3.3 V", true), ("3.234 V", false), ("3.366 V", false)] {
+            let mut r = row(
+                "Output voltage",
+                "exact_nominal",
+                val,
+                "Output Voltage",
+                8,
+                "Output Voltage AP2112-3.3 VIN = 4.3V, IOUT = 10mA 3.234 3.3 3.366 V",
+            );
+            r.conditions = vec!["VIN = 4.3 V".into(), "IOUT = 10 mA".into()];
+            assert_eq!(
+                cited(&r, single_row_page, "AP2112K-3.3TRG1"),
+                expected,
+                "single-row Min/Typ/Max value {val}"
+            );
+        }
+
+        // Row-major repeated subrows: [min0, typ0, max0, min1, typ1, max1].
+        let row_major_page = "Min Typ Max Units\nAMS1117-3.3 3.251 3.300 3.349 3.201 3.300 3.399 V";
+        let rm_quote = "AMS1117-3.3 3.251 3.300 3.349 3.201 3.300 3.399 V";
+        assert!(cited(
+            &row(
+                "Output voltage",
+                "exact_nominal",
+                "3.300 V",
+                "AMS1117-3.3",
+                2,
+                rm_quote
+            ),
+            row_major_page,
+            "AMS1117-3.3"
+        ));
+        for wrong in ["3.251 V", "3.201 V", "3.349 V", "3.399 V"] {
+            assert!(
+                !cited(
+                    &row(
+                        "Output voltage",
+                        "exact_nominal",
+                        wrong,
+                        "AMS1117-3.3",
+                        2,
+                        rm_quote
+                    ),
+                    row_major_page,
+                    "AMS1117-3.3"
+                ),
+                "row-major must reject {wrong}"
+            );
+        }
+
+        // Minimum rating & maximum limit column alignment on 3-column Min / Typ / Max rows.
+        let limit_page =
+            "Parameter Min Typ Max Units\nCurrent limit 900 1100 1500 mA\nDropout voltage 0.8 1.1 1.3 V";
+        let mut clim = row(
+            "Current limit",
+            "minimum_rating",
+            "900 mA",
+            "Current limit",
+            3,
+            "Current limit 900 1100 1500 mA",
+        );
+        clim.kind = "limit".into();
+        assert!(cited(&clim, limit_page, "EXR-6"));
+        clim.value = "1100 mA".into();
+        assert!(!cited(&clim, limit_page, "EXR-6"));
+        clim.value = "1500 mA".into();
+        assert!(!cited(&clim, limit_page, "EXR-6"));
+
+        let mut vdrop = row(
+            "Dropout voltage",
+            "maximum_limit",
+            "1.3 V",
+            "Dropout voltage",
+            3,
+            "Dropout voltage 0.8 1.1 1.3 V",
+        );
+        vdrop.kind = "limit".into();
+        assert!(cited(&vdrop, limit_page, "EXR-6"));
+        vdrop.value = "1.1 V".into();
+        assert!(!cited(&vdrop, limit_page, "EXR-6"));
+        vdrop.value = "0.8 V".into();
+        assert!(!cited(&vdrop, limit_page, "EXR-6"));
+
+        // 2-value Typ/Max row under a Min/Typ/Max header still allows Typ=1.1 V and Max=1.3 V.
+        let typ_max_page = "Parameter Min Typ Max Units\nDropout voltage 1.1 1.3 V";
+        let mut drop_typ = row(
+            "Dropout voltage",
+            "typical",
+            "1.1 V",
+            "Dropout voltage",
+            3,
+            "Dropout voltage 1.1 1.3 V",
+        );
+        drop_typ.kind = "typical".into();
+        assert!(cited(&drop_typ, typ_max_page, "EXR-6"));
+        let mut drop_max = row(
+            "Dropout voltage",
+            "maximum_limit",
+            "1.3 V",
+            "Dropout voltage",
+            3,
+            "Dropout voltage 1.1 1.3 V",
+        );
+        drop_max.kind = "limit".into();
+        assert!(cited(&drop_max, typ_max_page, "EXR-6"));
+
+        // 2-column Min/Max table with NO Typ/Nom column rejects Min and Max as exact_nominal.
+        let min_max_only = "Parameter Min Max Units\nOutput Voltage 3.251 3.349 V";
+        for wrong in ["3.251 V", "3.349 V"] {
+            assert!(
+                !cited(
+                    &row(
+                        "Output voltage",
+                        "exact_nominal",
+                        wrong,
+                        "Output Voltage",
+                        2,
+                        "Output Voltage 3.251 3.349 V"
+                    ),
+                    min_max_only,
+                    "EXR-6"
+                ),
+                "Min/Max-only table must reject {wrong} as exact_nominal"
+            );
+        }
+
+        // Blank Typ placeholder dash ("—") rejects Min and Max as exact_nominal.
+        let blank_typ = "Parameter Min Typ Max Units\nOutput Voltage 3.251 — 3.349 V";
+        for wrong in ["3.251 V", "3.349 V"] {
+            assert!(
+                !cited(
+                    &row(
+                        "Output voltage",
+                        "exact_nominal",
+                        wrong,
+                        "Output Voltage",
+                        2,
+                        "Output Voltage 3.251 — 3.349 V"
+                    ),
+                    blank_typ,
+                    "EXR-6"
+                ),
+                "blank-Typ placeholder must reject {wrong} as exact_nominal"
+            );
+        }
+
+        // Multi-variant single-value column alignment.
+        let mv_page = "\
+SN54HC595 SN74HC595
+MIN NOM MAX MIN NOM MAX UNIT
+Output Voltage 2.5 3.3 3.6 4.5 5.0 5.5 V";
+        assert!(cited(
+            &row(
+                "Output voltage",
+                "exact_nominal",
+                "5.0 V",
+                "Output Voltage",
+                4,
+                "Output Voltage 2.5 3.3 3.6 4.5 5.0 5.5 V"
+            ),
+            mv_page,
+            "SN74HC595DR"
+        ));
+        for wrong in ["3.3 V", "4.5 V", "5.5 V", "2.5 V"] {
+            assert!(
+                !cited(
+                    &row(
+                        "Output voltage",
+                        "exact_nominal",
+                        wrong,
+                        "Output Voltage",
+                        4,
+                        "Output Voltage 2.5 3.3 3.6 4.5 5.0 5.5 V"
+                    ),
+                    mv_page,
+                    "SN74HC595DR"
+                ),
+                "multi-variant must reject {wrong} for SN74HC595DR"
+            );
+        }
+
+        // Condition values (e.g. VIN = 4.8V / VIN = 4.3V / 1mA ≤ IOUT ≤ 30mA) must NEVER
+        // be accepted as the rating value without independent printed column evidence.
+        for wrong_vin in ["4.8V", "4.8 V"] {
+            assert!(
+                !cited(
+                    &make_ams(wrong_vin, "exact_nominal", "nominal"),
+                    ams_page,
+                    "AMS1117-3.3"
+                ),
+                "AMS1117 VIN condition {wrong_vin} must be rejected as nominal Output voltage"
+            );
+        }
+
+        let ap_page =
+            "Parameter Conditions Min Typ Max Units\nVOUT Output Voltage VIN = 4.3V, 1mA ≤ IOUT ≤ 30mA VOUT\n*98.5% 3.3 VOUT\n*101.5% V";
+        let ap_quote =
+            "VOUT Output Voltage VIN = 4.3V, 1mA ≤ IOUT ≤ 30mA VOUT *98.5% 3.3 VOUT *101.5% V";
+        let mut ap_ok = row("Output voltage", "exact_nominal", "3.3 V", "Output Voltage", 8, ap_quote);
+        ap_ok.kind = "nominal".into();
+        ap_ok.conditions = vec!["VIN = 4.3V".into(), "1mA ≤ IOUT ≤ 30mA".into()];
+        assert!(cited(&ap_ok, ap_page, "AP2112K-3.3TRG1"));
+        for wrong_vin in ["4.3V", "4.3 V"] {
+            let mut ap_bad = ap_ok.clone();
+            ap_bad.value = wrong_vin.into();
+            assert!(
+                !cited(&ap_bad, ap_page, "AP2112K-3.3TRG1"),
+                "AP2112 VIN condition {wrong_vin} must be rejected as nominal Output voltage"
+            );
+        }
+        // Condition inequality bounds (1mA / 30mA in `1mA ≤ IOUT ≤ 30mA`) must also be rejected.
+        for wrong_cond in ["1mA", "30mA"] {
+            let mut bad_i = row(
+                "Output current",
+                "minimum_rating",
+                wrong_cond,
+                "Output Voltage",
+                8,
+                ap_quote,
+            );
+            bad_i.kind = "capability".into();
+            bad_i.conditions = vec!["VIN = 4.3V".into(), "1mA ≤ IOUT ≤ 30mA".into()];
+            assert!(
+                !cited(&bad_i, ap_page, "AP2112K-3.3TRG1"),
+                "condition inequality bound {wrong_cond} must be rejected"
+            );
+        }
+        // Independent column evidence passes even when the same number also appears in a condition,
+        // while a condition-only quote with no independent column evidence is rejected.
+        let mut same_num_indep = row(
+            "Output voltage",
+            "exact_nominal",
+            "3.3 V",
+            "Output Voltage",
+            8,
+            "Output Voltage VIN = 3.3V 3.234 3.3 3.366 V",
+        );
+        same_num_indep.conditions = vec!["VIN = 3.3V".into()];
+        assert!(cited(
+            &same_num_indep,
+            "Min Typ Max Units\nOutput Voltage VIN = 3.3V 3.234 3.3 3.366 V",
+            "EXR-6"
+        ));
+        let mut cond_only = row(
+            "Output voltage",
+            "exact_nominal",
+            "3.3V",
+            "Output Voltage",
+            8,
+            "Output Voltage VIN = 3.3V",
+        );
+        cond_only.conditions = vec!["VIN = 3.3V".into()];
+        assert!(!cited(&cond_only, "Output Voltage VIN = 3.3V", "EXR-6"));
+    }
+
+    #[test]
+    fn multiline_pdf_quotes_normalize_to_single_line_for_draft_part_persistence()
+    -> Result<(), String> {
+        use crate::{Event, step};
+        let mut state = crate::tests::started("AP2112K-3.3TRG1")?;
+        state.open.clear();
+        state.pages.document = "AP2112.pdf".into();
+        state.pages.ratings = vec![1, 8];
+        state.mpn = "AP2112K-3.3TRG1".into();
+        state.manufacturer = "Diodes Incorporated".into();
+        let reply = |id, view: &str| Event::Reply {
+            id,
+            view: view.into(),
+            handle: "doc_ap".into(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+        let reqs = start(&mut state);
+        let [Request::Call { id, .. }] = reqs.as_slice() else {
+            return Err("missing pages request".into());
+        };
+        let (state, reqs) = step(Some(state), reply(*id, "{}"))?;
+        let [Request::Model { id, .. }] = reqs.as_slice() else {
+            return Err("missing model request".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            Event::Model {
+                id: *id,
+                answers: vec![
+                    r#"{"ratings":[{"field":"Rated current","meaning":"minimum_rating","kind":"capability","page":1,"location":"Features","label":"Output Current","value":"600mA","conditions":[],"quote":"Output Current: 600mA (Min.)"},{"field":"Output voltage","meaning":"exact_nominal","kind":"nominal","page":8,"location":"AP2112-3.3\nTable","label":"Output\nVoltage","value":"3.3 V","conditions":["VIN = 4.3V","1mA ≤ IOUT\n≤ 30mA"],"quote":"VOUT Output Voltage VIN = 4.3V, 1mA ≤ IOUT ≤ 30mA VOUT\n*98.5% 3.3 VOUT\n*101.5% V"}]}"#
+                        .into(),
+                ],
+                handles: vec!["ans".into()],
+                refusals: Vec::new(),
+                usage: Default::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        let [Request::Data { id, .. }] = reqs.as_slice() else {
+            return Err("missing cite request".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply(
+                *id,
+                r#"{"/text":"=== page 1 ===\nOutput Current: 600mA (Min.)\n=== page 8 ===\nParameter Conditions Min Typ Max Units\nVOUT Output Voltage VIN = 4.3V, 1mA ≤ IOUT ≤ 30mA VOUT\n*98.5% 3.3 VOUT\n*101.5% V"}"#,
+            ),
+        )?;
+        let [
+            Request::Call {
+                entry,
+                params,
+                dry_run: true,
+                ..
+            },
+        ] = reqs.as_slice()
+        else {
+            return Err(format!("expected dry_run draft_part, got {reqs:?}"));
+        };
+        assert_eq!(entry, "library.draft_part");
+        assert!(params.contains("600mA") && params.contains("3.3 V"), "{params}");
+        assert!(
+            !params.contains("\\n") && !params.contains("\\r") && !params.contains("\\t"),
+            "draft_part params must contain zero control escapes: {params}"
+        );
+        assert!(
+            params.contains("VOUT Output Voltage VIN = 4.3V, 1mA ≤ IOUT ≤ 30mA VOUT *98.5% 3.3 VOUT *101.5% V"),
+            "{params}"
+        );
+        assert!(
+            !state
+                .review_notes
+                .iter()
+                .any(|n| n.code == "ratings.omitted" || n.code == "ratings.incomplete"),
+            "{:?}",
+            state.review_notes
+        );
+        Ok(())
     }
 }
