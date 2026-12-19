@@ -370,7 +370,7 @@ fn catalog_matches_the_request_type() -> TestResult {
     // then assist.workflow_start, assist.workflow_submit and assist.workflow_status;
     // then assembly.ports, assembly.check, assembly.mate, assembly.connect and assembly.bridge_net;
     // then library.author_part_file.
-    assert_eq!(catalog.len(), 114);
+    assert_eq!(catalog.len(), 115);
     let schema = serde_json::to_string(&schemas())?;
     for command in &catalog {
         assert!(

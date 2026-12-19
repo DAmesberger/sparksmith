@@ -265,6 +265,10 @@ impl Session {
             params.dry_run = true;
             return self.create_custom_package(*params);
         }
+        if let Request::AuthorPartFile(mut params) = request {
+            params.dry_run = true;
+            return self.author_part_file(params);
+        }
         // Publishing to the online library: its findings and what it would
         // do, without the network.
         if let Request::PublishToRegistry(params) = &request {
