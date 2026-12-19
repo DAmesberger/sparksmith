@@ -558,6 +558,11 @@ pub enum Request {
     /// GP1: make a part with a generator module (`library.generate`).
     #[serde(rename = "library.generate_part")]
     GeneratePart(generators::GeneratePartParams),
+    /// Atomically create a custom linked component, symbol, package, footprint
+    /// and binding directly from datasheet geometry (including custom stepped
+    /// polygon pads) without requiring a shipped generator family.
+    #[serde(rename = "library.create_custom_package")]
+    CreateCustomPackage(Box<custom_package::CreateCustomPackageParams>),
     /// A placed part's package and pads, and the body a generator would
     /// give it fitted to them; changes nothing.
     #[serde(rename = "library.body_fit")]
@@ -821,6 +826,7 @@ declare_requests! {
     PartFiles "library.part_files" Read "List part files" [in model3d, link],
     Generators "library.generators" Read "List generator modules" [in generators],
     GeneratePart "library.generate_part" Edit "Generate a part" [in generators, returns(generated)],
+    CreateCustomPackage "library.create_custom_package" Edit "Create a custom package and footprint" [in library, link],
     BodyFit "library.body_fit" Read "Fit a generated body to a part" [in generators],
     MakeBody "library.make_body" Edit "Make a part's 3D body" [in generators, returns(body_replaced)],
     PlacePartFile "layout.place_part_file" Edit "Place a part file on the board" [in layout, link, needs(Solidcraft), returns(part_placed)],
@@ -1281,6 +1287,11 @@ impl Request {
                 GeneratePart,
                 "Make a part (component or package) with a generator module, e.g. a chip resistor 0603; requires scope and generator or module.",
                 "Make a part with a generator module, through library.generate in one undo step at expected_revision: generator (a shipped name) or module (an embedded SHA-256), scope component (component, symbol, package, footprint, binding) or package, an optional preset and params (lengths in integer nm, angles in integer millidegrees; the rest from project settings and the module's defaults). The module is embedded once by hash, so the project reopens without the generator folder; a part the project already holds with the same key, or that the same generator version made from the same parameters, is returned unchanged (created: false). A newer version of the generator that made a part with the same parameters makes the next revisions of the same lineages (replaced names the old root), and the reply carries update, the project.preview_update plan that moves the placed instances (apply it with project.apply_update); an older version is refused (generated.older_version). Refusals name the module's own problems (param.*) or the host's (generator.*); nothing changes.",
+            ),
+            entry!(
+                CreateCustomPackage,
+                "Atomically create a linked custom component, symbol, package, footprint and binding from datasheet geometry.",
+                "Atomically create five linked drafts (component, symbol, package, footprint and binding) from explicit datasheet terminals, seating-plane lead contacts, nominal and max envelopes, standard pads/slots/holes and custom closed-polygon copper pads (PadShape::Custom with optional paste windows), in one undo step at expected_revision. Fail-closed checks verify mounting style consistency (surface_mount, through_hole, mixed), full terminal landing and pad assignment, contact-to-land registration (within 0.50 mm), courtyard enclosure of max envelope and pads, and draft publish readiness on both dry_run: true and dry_run: false.",
             ),
             entry!(
                 BodyFit,
@@ -2663,6 +2674,7 @@ impl Session {
             Request::PartFiles(_) => return self.part_files(),
             Request::Generators(params) => return self.generators(&params),
             Request::GeneratePart(params) => return self.generate_part(params),
+            Request::CreateCustomPackage(params) => return self.create_custom_package(*params),
             Request::BodyFit(params) => return self.body_fit(params),
             Request::MakeBody(params) => return self.make_body(params),
             Request::PlacePartFile(params) => return self.place_part_file(*params),
@@ -3353,6 +3365,7 @@ pub mod assist;
 pub mod autoroute;
 pub mod body;
 pub mod bom;
+pub mod custom_package;
 pub mod discovery;
 mod firmware;
 pub(crate) mod generated_models;

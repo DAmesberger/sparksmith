@@ -13,6 +13,7 @@
 use super::{Error, Result, Session};
 use crate::kicad_import::{self, Choice, Choices, Source};
 use crate::kicad_models::presets::{Ask, Presets};
+pub use crate::kicad_models::presets::MountingStyle;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -210,6 +211,9 @@ pub struct MatchParams {
     /// The designator prefix (`R`, `U`): a preset declares the ones it takes.
     #[serde(default)]
     pub prefix: Option<String>,
+    /// The package's PCB mounting style (`surface_mount`, `through_hole`, or `mixed`).
+    #[serde(default)]
+    pub mounting: Option<MountingStyle>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -223,8 +227,8 @@ pub(super) struct MatchReply {
     #[serde(skip_serializing_if = "Option::is_none")]
     unchosen: Option<String>,
     /// When no preset fits: those that miss one criterion other than the
-    /// terminal count and that the code or the part number names, in the
-    /// rows' order, at most [`MAX_NEAR`]. Empty when any preset fits.
+    /// terminal count or mounting style and that the code or the part number
+    /// names, in the rows' order, at most [`MAX_NEAR`]. Empty when any preset fits.
     near: Vec<NearRow>,
 }
 
@@ -247,9 +251,12 @@ struct MatchRow {
     preset: String,
     fits: bool,
     why: String,
-    /// The criteria asked that it fails (`terminals`, `pitch`, `lands`,
-    /// `package`, `part_number`); empty when it fits.
+    /// The criteria asked that it fails (`terminals`, `mounting`, `pitch`,
+    /// `lands`, `package`, `part_number`); empty when it fits.
     misses: Vec<&'static str>,
+    /// The preset's actual PCB mounting style, derived from its electrical pads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mounting: Option<MountingStyle>,
 }
 
 /// `kicad.compare_copper`.
@@ -568,6 +575,7 @@ impl Session {
             pitch_mm: pitch,
             package: params.package.as_deref(),
             mpn: params.part_number.as_deref(),
+            mounting: params.mounting,
         };
         let engine = &self.engine;
         let (rows, chosen) = self
@@ -596,6 +604,7 @@ impl Session {
                     fits: a.fits,
                     why: a.why,
                     misses: a.misses,
+                    mounting: a.mounting,
                 })
                 .collect(),
             near,

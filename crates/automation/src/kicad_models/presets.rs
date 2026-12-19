@@ -4,6 +4,7 @@
 //! pattern ([`super::parts`]), so identifying a package never changes a pad.
 use super::lands::{self, Fit, Lands, Polarity};
 use super::{BTreeMap, Engine, ModelPlacement, Pad};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sparksmith_core::ids::ContentHash;
 use sparksmith_core::library::PadKind;
@@ -70,6 +71,26 @@ pub(super) struct Candidate {
     departures: Vec<String>,
 }
 
+/// Physical PCB mounting style of a package or generator preset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MountingStyle {
+    SurfaceMount,
+    ThroughHole,
+    Mixed,
+}
+
+impl MountingStyle {
+    /// Human-readable label for match explanations.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SurfaceMount => "surface-mount",
+            Self::ThroughHole => "through-hole",
+            Self::Mixed => "mixed-mount",
+        }
+    }
+}
+
 impl Candidate {
     /// Count of distinct electrical package terminals on this preset,
     /// excluding mechanical / mounting pads that have no terminal binding.
@@ -84,6 +105,41 @@ impl Candidate {
             .collect::<std::collections::BTreeSet<_>>()
             .len();
         if count > 0 { count } else { self.lands.len() }
+    }
+
+    /// Derive the preset's mounting style from its electrical pads.
+    /// Inspects pads whose index has a non-empty entry in `self.shape.terminals`,
+    /// falling back to all pads that are not `PadKind::NonPlatedHole` and not
+    /// `PadKind::Fiducial`. NPTH locating holes on an SMT part never make it
+    /// through-hole or mixed.
+    pub(crate) fn mounting_style(&self) -> Option<MountingStyle> {
+        let has_declared_terminals = self.shape.terminals.iter().any(|t| !t.is_empty());
+        let mut has_smd = false;
+        let mut has_pth = false;
+        for (idx, pad) in self.shape.pads.iter().enumerate() {
+            let is_electrical = if has_declared_terminals {
+                self.shape
+                    .terminals
+                    .get(idx)
+                    .is_some_and(|t| !t.is_empty())
+            } else {
+                !matches!(pad.kind, PadKind::NonPlatedHole | PadKind::Fiducial)
+            };
+            if !is_electrical {
+                continue;
+            }
+            match pad.kind {
+                PadKind::Smd | PadKind::ExposedThermal => has_smd = true,
+                PadKind::PlatedThrough => has_pth = true,
+                PadKind::NonPlatedHole | PadKind::Fiducial | PadKind::Mechanical => {}
+            }
+        }
+        match (has_smd, has_pth) {
+            (true, false) => Some(MountingStyle::SurfaceMount),
+            (false, true) => Some(MountingStyle::ThroughHole),
+            (true, true) => Some(MountingStyle::Mixed),
+            (false, false) => None,
+        }
     }
 }
 
@@ -213,6 +269,7 @@ pub(crate) struct Ask<'a> {
     pub(crate) pitch_mm: Option<f64>,
     pub(crate) package: Option<&'a str>,
     pub(crate) mpn: Option<&'a str>,
+    pub(crate) mounting: Option<MountingStyle>,
 }
 
 /// One preset against an [`Ask`].
@@ -224,13 +281,15 @@ pub(crate) struct Assessed {
     pub(crate) fits: bool,
     pub(crate) why: String,
     /// The criteria asked that it fails, each once, in the order checked:
-    /// `terminals`, `pitch`, `lands`, `package`, `part_number`.
+    /// `terminals`, `mounting`, `pitch`, `lands`, `package`, `part_number`.
     pub(crate) misses: Vec<&'static str>,
     /// No preset fits, and this one misses a single criterion other than
-    /// the terminal count while the code or the part number names it: a
-    /// near fit, which a caller may offer beside working the package out
-    /// from its drawing.
+    /// the terminal count or mounting style while the code or the part
+    /// number names it: a near fit, which a caller may offer beside working
+    /// the package out from its drawing.
     pub(crate) near: bool,
+    /// The preset's actual mounting style, derived from its electrical pads.
+    pub(crate) mounting: Option<MountingStyle>,
 }
 
 /// Letters and digits only, upper case: how names compare.
@@ -889,6 +948,23 @@ impl Presets {
                     why.push(format!("{n} lands, not {terminals}"));
                 }
             }
+            let candidate_mounting = candidate.mounting_style();
+            if let Some(asked_mount) = ask.mounting
+                && candidate_mounting != Some(asked_mount)
+            {
+                fits = false;
+                misses.push("mounting");
+                let explanation = match candidate_mounting {
+                    Some(actual) => {
+                        format!("{} preset, not {}", actual.label(), asked_mount.label())
+                    }
+                    None => format!(
+                        "preset has no electrical pads, not {}",
+                        asked_mount.label()
+                    ),
+                };
+                why.push(explanation);
+            }
             if let Some(pitch) = ask.pitch_mm {
                 // A drawing prints the lead pitch (e), which on a package with
                 // a lead left out between two others (a three-lead SOT-23) is
@@ -946,6 +1022,7 @@ impl Presets {
                     why: String::new(),
                     misses,
                     near: false,
+                    mounting: candidate_mounting,
                 },
                 why,
             ));
@@ -960,7 +1037,10 @@ impl Presets {
             .any(|(candidate, (assessed, _))| {
                 named(candidate)
                     && (assessed.fits
-                        || matches!(assessed.misses.as_slice(), [one] if *one != "terminals"))
+                        || matches!(
+                            assessed.misses.as_slice(),
+                            [one] if *one != "terminals" && *one != "mounting"
+                        ))
             });
         let longest = candidates
             .iter()
@@ -1003,11 +1083,14 @@ impl Presets {
                     why.push("nothing asked rules it out".to_owned());
                 }
                 assessed.why = why.join("; ");
-                // Near: one criterion missed, never the count, by a preset the
-                // code or the part number names; settled below, once it is
-                // known whether any preset fits.
+                // Near: one criterion missed, never the count or mounting style,
+                // by a preset the code or the part number names; settled below,
+                // once it is known whether any preset fits.
                 assessed.near = !assessed.fits
-                    && matches!(assessed.misses.as_slice(), [one] if *one != "terminals")
+                    && matches!(
+                        assessed.misses.as_slice(),
+                        [one] if *one != "terminals" && *one != "mounting"
+                    )
                     && ((ask.package.is_some() && named(candidate)) || by_mpn(candidate) > 0);
                 (
                     named(candidate)
@@ -1030,7 +1113,10 @@ impl Presets {
         // fits it; several are never picked between silently.
         let chosen = match (ask.pads, &chosen) {
             (None, Err(_))
-                if ask.package.is_some() || ask.terminals.is_some() || ask.mpn.is_some() =>
+                if ask.package.is_some()
+                    || ask.terminals.is_some()
+                    || ask.mpn.is_some()
+                    || ask.mounting.is_some() =>
             {
                 let fitting: Vec<&Assessed> = out.iter().filter(|a| a.fits).collect();
                 match fitting.as_slice() {
@@ -2569,5 +2655,138 @@ mod code_name_tests {
         // No pin-count suffix is run on; short names are left out.
         assert_eq!(code_names("SOT-23-5"), ["SOT-23-5"]);
         assert!(code_names("(A)").is_empty());
+    }
+
+    #[test]
+    fn mounting_style_ignores_npth_locating_holes_on_smt_parts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{Candidate, MountingStyle, Shape};
+        use crate::kicad_models::lands::{Lands, Polarity};
+        use sparksmith_core::ids::{PackageTerminalId, PadId};
+        use sparksmith_core::library::{
+            Hole, HoleShape, MaskRule, Pad, PadKind, PadShape, PadSide, PasteRule,
+        };
+        use sparksmith_core::units::{Angle, Nm, PointNm};
+        use sparksmith_generators::abi::v1;
+        use sparksmith_io::generator_bundle::{GeneratorBundle, Manifest, ManifestFile};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let one_mm = Nm::new(1_000_000)?;
+        let half_mm = Nm::new(500_000)?;
+        let make_pad = |id: u32, kind: PadKind, term: Option<u32>, plated: Option<bool>| Pad {
+            id: PadId(id),
+            kind,
+            fiducial_role: None,
+            terminal: term.map(PackageTerminalId),
+            number: id.to_string(),
+            position: PointNm::ORIGIN,
+            rotation_mdeg: Angle::ZERO,
+            side: PadSide::Top,
+            shape: PadShape::Rect {
+                size: PointNm::new(one_mm, one_mm),
+            },
+            hole: plated.map(|p| Hole {
+                shape: HoleShape::Round {
+                    diameter_nm: half_mm,
+                },
+                plated: p,
+                offset: PointNm::ORIGIN,
+            }),
+            mask: MaskRule::Inherit,
+            paste: PasteRule::Inherit,
+            vias: Vec::new(),
+        };
+
+        let make_candidate = |pads: Vec<Pad>, terminals: Vec<String>| Candidate {
+            bundle: Arc::new(GeneratorBundle {
+                manifest: Manifest {
+                    format: 1,
+                    name: "test".into(),
+                    version: None,
+                    module: ManifestFile {
+                        file: "test.wasm".into(),
+                        sha256: sparksmith_core::ids::ContentHash([0; 32]),
+                    },
+                    parts: Vec::new(),
+                },
+                hash: sparksmith_core::ids::ContentHash([0; 32]),
+                module: Vec::new(),
+                parts: Vec::new(),
+            }),
+            lands: Lands::new(&pads, Polarity::of),
+            shape: Shape {
+                pads,
+                terminals,
+                binding: Vec::new(),
+                prefix: None,
+                leads: Vec::new(),
+                polarity: BTreeMap::new(),
+                body_mm: [2.0, 2.0],
+                courtyard_mm: None,
+            },
+            generator: "test".into(),
+            preset: "test".into(),
+            scope: v1::Scope::Component,
+            params: v1::Params::default(),
+            tolerance_nm: 150_000.0,
+            name: "test/test".into(),
+            names: Vec::new(),
+            spelled: Vec::new(),
+            departures: Vec::new(),
+        };
+
+        // SMT + NPTH locating peg must remain SurfaceMount.
+        let smt_with_peg = make_candidate(
+            vec![
+                make_pad(1, PadKind::Smd, Some(1), None),
+                make_pad(2, PadKind::ExposedThermal, Some(2), None),
+                make_pad(3, PadKind::NonPlatedHole, None, Some(false)),
+            ],
+            vec!["1".into(), "2".into(), String::new()],
+        );
+        assert_eq!(
+            smt_with_peg.mounting_style(),
+            Some(MountingStyle::SurfaceMount)
+        );
+
+        // Pure PTH is ThroughHole.
+        let tht = make_candidate(
+            vec![make_pad(1, PadKind::PlatedThrough, Some(1), Some(true))],
+            vec!["1".into()],
+        );
+        assert_eq!(tht.mounting_style(), Some(MountingStyle::ThroughHole));
+
+        // Electrical SMD + electrical PTH is Mixed.
+        let mixed = make_candidate(
+            vec![
+                make_pad(1, PadKind::Smd, Some(1), None),
+                make_pad(2, PadKind::PlatedThrough, Some(2), Some(true)),
+            ],
+            vec!["1".into(), "2".into()],
+        );
+        assert_eq!(mixed.mounting_style(), Some(MountingStyle::Mixed));
+
+        // Fallback when shape.terminals is empty: NPTH + fiducial still ignored.
+        let fallback_smt = make_candidate(
+            vec![
+                make_pad(1, PadKind::Smd, None, None),
+                make_pad(2, PadKind::NonPlatedHole, None, Some(false)),
+                make_pad(3, PadKind::Fiducial, None, None),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            fallback_smt.mounting_style(),
+            Some(MountingStyle::SurfaceMount)
+        );
+
+        // Mechanical-only / fiducial-only yields None.
+        let fid_only = make_candidate(
+            vec![make_pad(1, PadKind::Fiducial, None, None)],
+            Vec::new(),
+        );
+        assert_eq!(fid_only.mounting_style(), None);
+        Ok(())
     }
 }

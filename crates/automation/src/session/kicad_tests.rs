@@ -1281,3 +1281,105 @@ fn mechanical_mounting_pads_do_not_inflate_electrical_terminal_count() -> Fallib
     }
     Ok(())
 }
+
+/// Hard mounting-style guard: Omron B3F-1000 (4 terminals, 4.5 mm pitch,
+/// through_hole) MUST reject `tactile-b3s-1000` (SMD) with `"mounting"` in
+/// `misses` and NEVER offer it in `near`. Positive SMT control (B3S-1000)
+/// still matches cleanly, and `MatchRow.mounting` accurately reports the
+/// preset's mounting style.
+#[test]
+fn mounting_style_guard_blocks_tht_b3f_from_matching_smt_b3s_and_reports_preset_mounting()
+-> Fallible {
+    let mut session = Session::fixture(Engine::default());
+
+    // 1. Omron B3F-1000 (through-hole, 4 terminals, 4.5 mm pitch) rejects tactile-b3s-1000.
+    let b3f = session.execute(Request::MatchGenerators(MatchParams {
+        terminals: Some(4),
+        pitch: Some(serde_json::from_value(serde_json::json!("4.5mm"))?),
+        mounting: Some(MountingStyle::ThroughHole),
+        ..MatchParams::default()
+    }))?;
+    let b3f_rows = b3f["presets"].as_array().ok_or("presets")?;
+    let b3s_row = b3f_rows
+        .iter()
+        .find(|r| r["preset"] == "tactile-b3s-1000")
+        .ok_or("missing tactile-b3s-1000 row")?;
+    assert_eq!(b3s_row["fits"], false, "B3F THT must reject B3S SMD: {b3s_row}");
+    assert_eq!(
+        b3s_row["mounting"], "surface_mount",
+        "tactile-b3s-1000 must report surface_mount: {b3s_row}"
+    );
+    assert!(
+        b3s_row["misses"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|x| x == "mounting")),
+        "tactile-b3s-1000 must include 'mounting' in misses: {b3s_row}"
+    );
+    assert!(
+        b3s_row["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("surface-mount preset, not through-hole")),
+        "tactile-b3s-1000 must explain the mounting mismatch: {b3s_row}"
+    );
+    assert_ne!(
+        b3f["chosen"].as_str(),
+        Some("tactile/tactile-b3s-1000"),
+        "B3F THT must never choose tactile-b3s-1000: {b3f}"
+    );
+    let b3f_near = b3f["near"].as_array().ok_or("near")?;
+    assert!(
+        !b3f_near.iter().any(|r| r["preset"] == "tactile-b3s-1000"),
+        "mounting mismatch must never appear in near: {b3f}"
+    );
+
+    // Even when package/part_number explicitly names B3S-1000, a through_hole ask
+    // must NEVER offer tactile-b3s-1000 in `near`.
+    let named_mismatch = session.execute(Request::MatchGenerators(MatchParams {
+        terminals: Some(4),
+        pitch: Some(serde_json::from_value(serde_json::json!("4.5mm"))?),
+        package: Some("B3S-1000".into()),
+        mounting: Some(MountingStyle::ThroughHole),
+        ..MatchParams::default()
+    }))?;
+    assert_eq!(
+        named_mismatch["near"],
+        serde_json::json!([]),
+        "code-named mounting mismatch must never enter near: {named_mismatch}"
+    );
+
+    // 2. Positive SMT control: B3S-1000 (4 terminals, 4.5 mm pitch, surface_mount)
+    // STILL matches tactile-b3s-1000 cleanly.
+    let b3s = session.execute(Request::MatchGenerators(MatchParams {
+        terminals: Some(4),
+        pitch: Some(serde_json::from_value(serde_json::json!("4.5mm"))?),
+        mounting: Some(MountingStyle::SurfaceMount),
+        ..MatchParams::default()
+    }))?;
+    let b3s_ctrl = b3s["presets"]
+        .as_array()
+        .ok_or("presets")?
+        .iter()
+        .find(|r| r["preset"] == "tactile-b3s-1000")
+        .ok_or("missing tactile-b3s-1000 row")?;
+    assert_eq!(b3s_ctrl["fits"], true, "B3S SMT control must match: {b3s_ctrl}");
+    assert_eq!(b3s_ctrl["misses"], serde_json::json!([]), "{b3s_ctrl}");
+    assert_eq!(b3s_ctrl["mounting"], "surface_mount", "{b3s_ctrl}");
+
+    // 3. MatchRow.mounting accurately reports through_hole for THT DIP presets even when
+    // ask.mounting is omitted (enabling unknown-mounting confirmation in part-design).
+    let dip = session.execute(Request::MatchGenerators(MatchParams {
+        terminals: Some(8),
+        pitch: Some(serde_json::from_value(serde_json::json!("2.54mm"))?),
+        ..MatchParams::default()
+    }))?;
+    let dip_rows = dip["presets"].as_array().ok_or("presets")?;
+    let dip8 = dip_rows
+        .iter()
+        .find(|r| r["generator"] == "tht" && r["preset"].as_str().is_some_and(|p| p.contains("dip-8")))
+        .ok_or("missing tht dip-8 preset row")?;
+    assert_eq!(
+        dip8["mounting"], "through_hole",
+        "tht DIP-8 preset must report through_hole: {dip8}"
+    );
+    Ok(())
+}

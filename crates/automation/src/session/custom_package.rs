@@ -1,0 +1,1754 @@
+//! `library.create_custom_package`: atomic ground-up creation of a linked
+//! custom component, symbol, package, footprint and binding directly from
+//! datasheet geometry (including `PadShape::Custom` stepped copper polygons
+//! and explicit paste windows), without requiring a shipped generator family.
+use super::kicad::MountingStyle;
+use super::{Error, Result, Session, hosted};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sparksmith_core::commands::Outcome;
+use sparksmith_core::diagnostics::Stage;
+use sparksmith_core::functions::{Direction, TerminalFunctions};
+use sparksmith_core::geometry::{
+    Bounds, Point, Shape, distance, polygon_self_intersects, signed_area2, size_valid,
+};
+use sparksmith_core::ids::{
+    BindingRef, DefinitionId, DefinitionKind, DefinitionRef, FootprintRef, FunctionId, GraphicId,
+    PackageRef, PackageTerminalId, PadId, Revision, SymbolRef, TerminalId,
+};
+use sparksmith_core::library::footprint_drawings::{
+    ASSEMBLY_STROKE_MM, COURTYARD_EXCESS_MM, COURTYARD_ROUND_MM, COURTYARD_STROKE_MM,
+    SILK_PAD_CLEARANCE_MM, courtyard_from, silk_outline,
+};
+use sparksmith_core::library::graphics::{
+    DrawingLayer, FOOTPRINT_TEXT_HEIGHT_MM, Fill, FootprintGraphic, Item, Polarity, SILK_STROKE_MM,
+    ShapeNm, Side, designator_placeholder,
+};
+use sparksmith_core::library::pad_table::{
+    self, FootprintFromPads, HoleRow, PadRow, PadTableReport, SlotRow,
+};
+use sparksmith_core::library::{
+    ApertureId, BindingDefinition, CHECK_CHORD_MM, ComponentDefinition, Definition, DefinitionMeta,
+    FootprintDefinition, MAX_LABEL, MAX_NOTE, MAX_PADS, MAX_PASTE_WINDOWS, MaskRule,
+    ModelPlacement, Outline, PackageDefinition, PackageLead, PackageModel, PackageTerminal, Pad,
+    PadKind, PadShape, PadSide, PasteRule, PasteWindow, Terminal, TerminalClass, TerminalMap,
+    designator_prefix_valid, package_fit, symbol_blocks,
+};
+use sparksmith_core::units::{Angle, Nm, PointNm};
+use sparksmith_core::{LibraryCommand, Operation, Query, QueryResult};
+use std::collections::BTreeSet;
+
+/// Minimum declared terminals on a custom package.
+const MIN_TERMINALS: usize = 1;
+/// Maximum declared terminals on a custom package.
+const MAX_CUSTOM_TERMINALS: usize = 512;
+/// Minimum vertices in a custom pad polygon outline.
+const MIN_CUSTOM_OUTLINE_VERTICES: usize = 3;
+/// Maximum vertices in a custom pad polygon outline.
+const MAX_CUSTOM_OUTLINE_VERTICES: usize = 64;
+/// Maximum allowed distance (mm) from a declared lead contact to the bounding
+/// box of at least one assigned copper pad (supports small datasheet land
+/// shifts such as BME280's 0.05 mm outward shift and WS2812B-2020's 1.00 vs
+/// 1.10 mm pitch while catching misnumbered or mirrored pad tables).
+const MAX_CONTACT_OFFSET_MM: f64 = 0.50;
+/// Radius of the silkscreen pin-1 polarity dot, in millimetres.
+const PIN1_DOT_RADIUS_MM: f64 = 0.15;
+
+/// One datasheet terminal and its exact seating-plane lead contact point (`z = 0`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CustomTerminalSpec {
+    /// Exact datasheet terminal designation (e.g. `"1"`, `"A1"`, `"TAB"`).
+    pub designation: String,
+    /// Exact lead contact point `[x_mm, y_mm]` at `z = 0` in the package frame,
+    /// stored separately from PCB land centres.
+    pub contact_mm: [f64; 2],
+}
+
+/// One explicit rectangular solder-paste stencil aperture in pad-local mm.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PasteWindowSpec {
+    /// Aperture centre `[x_mm, y_mm]` in the pad frame.
+    pub at: [f64; 2],
+    /// Aperture size `[width_x_mm, height_y_mm]`.
+    pub size: [f64; 2],
+}
+
+/// One custom closed-polygon copper pad (for stepped thermal flanges, etc.).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CustomPadRow {
+    /// Pad number as printed in the datasheet.
+    pub number: String,
+    /// Pad origin `[x_mm, y_mm]` in the footprint frame.
+    pub at: [f64; 2],
+    /// 3..=64 closed-polygon vertices `[x_mm, y_mm]` in pad-local millimetres.
+    pub outline: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub side: PadSide,
+    /// Package terminal designation this pad lands (required unless `mechanical`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    /// Copper that intentionally lands no terminal (mounting tab / shield anchor).
+    #[serde(default)]
+    pub mechanical: bool,
+    /// Exposed thermal pad (`PadKind::ExposedThermal`).
+    #[serde(default)]
+    pub exposed_thermal: bool,
+    /// Optional explicit rectangular solder-paste stencil apertures in pad-local mm.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paste_windows: Vec<PasteWindowSpec>,
+}
+
+/// `library.create_custom_package`: atomically create a linked custom
+/// component, symbol, package, footprint and binding directly from datasheet
+/// geometry.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCustomPackageParams {
+    /// Display name of the custom component/package (e.g. `"Bosch BME280 LGA-8"`).
+    pub name: String,
+    /// Component designator prefix (1–8 uppercase ASCII letters, e.g. `"U"`, `"D"`, `"SW"`).
+    pub designator_prefix: String,
+    /// Optional human-readable description.
+    #[serde(default)]
+    pub description: String,
+    /// Datasheet or drawing provenance note.
+    pub provenance: String,
+    /// Optional canonical package code (e.g. `"LGA-8"`, `"KTT0005B"`), indexed
+    /// in package metadata so `pkg:` catalog search finds it cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_code: Option<String>,
+    /// Physical PCB mounting style (`surface_mount`, `through_hole`, or `mixed`).
+    pub mounting: MountingStyle,
+    /// Nominal package envelope `[length_x, width_y, height_z]` in millimetres.
+    pub envelope_mm: [f64; 3],
+    /// Optional maximum-tolerance envelope `[length_x, width_y, height_z]` in mm;
+    /// the courtyard encloses `max(envelope_mm, envelope_max_mm, pad_extents)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_max_mm: Option<[f64; 3]>,
+    /// 1..=512 package terminals with their exact seating-plane contact points.
+    pub terminals: Vec<CustomTerminalSpec>,
+    /// Standard pad rows (`rect`, `rounded`, `oblong`, `circle`, SMD or drilled).
+    #[serde(default)]
+    pub pads: Vec<PadRow>,
+    /// Custom closed-polygon copper pads (`PadShape::Custom`).
+    #[serde(default)]
+    pub custom_pads: Vec<CustomPadRow>,
+    /// Plated or unplated milled slots.
+    #[serde(default)]
+    pub slots: Vec<SlotRow>,
+    /// Unplated locating/mounting holes (NPTH).
+    #[serde(default)]
+    pub holes: Vec<HoleRow>,
+    /// Optional explicit datasheet courtyard `[width_x, height_y]` in mm,
+    /// centred on the footprint origin (must enclose max envelope and all pads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub courtyard_mm: Option<[f64; 2]>,
+    /// Validate and check publish readiness on a fork without modifying the project.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Expected document revision.
+    pub expected_revision: u64,
+}
+
+/// Created component root and all 5 linked draft revisions, matching the shape
+/// `part-design` reads at `/outcome/report/root` and `/outcome/report/revisions`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct CustomPackageReport {
+    pub root: DefinitionRef,
+    pub revisions: Vec<DefinitionRef>,
+}
+
+/// Outcome envelope matching `library.generate_part`'s `outcome.report` path.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct CustomPackageOutcome {
+    pub report: CustomPackageReport,
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::Document(sparksmith_core::Error::Invalid(format!(
+        "custom_package: {}",
+        message.into()
+    )))
+}
+
+fn is_printable_label(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= MAX_LABEL && !s.chars().any(char::is_control)
+}
+
+fn is_printable_note(s: &str) -> bool {
+    s.len() <= MAX_NOTE && !s.chars().any(|c| c.is_control() && c != '\n')
+}
+
+fn bounded_label(base: &str, suffix: &str) -> String {
+    let base = base.trim();
+    if base.len() + suffix.len() <= MAX_LABEL {
+        return format!("{base}{suffix}");
+    }
+    let keep = MAX_LABEL.saturating_sub(suffix.len());
+    let mut end = keep.min(base.len());
+    while end > 0 && !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", base[..end].trim_end())
+}
+
+fn bounded_note(text: &str) -> String {
+    if text.len() <= MAX_NOTE {
+        return text.to_owned();
+    }
+    let mut end = MAX_NOTE;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].trim_end().to_owned()
+}
+
+fn distance_to_bounds(pt: Point, bounds: Bounds) -> f64 {
+    let dx = if pt[0] < bounds.min[0] {
+        bounds.min[0] - pt[0]
+    } else if pt[0] > bounds.max[0] {
+        pt[0] - bounds.max[0]
+    } else {
+        0.0
+    };
+    let dy = if pt[1] < bounds.min[1] {
+        bounds.min[1] - pt[1]
+    } else if pt[1] > bounds.max[1] {
+        pt[1] - bounds.max[1]
+    } else {
+        0.0
+    };
+    dx.hypot(dy)
+}
+
+fn resolve_terminal(
+    package: &PackageDefinition,
+    pad_number: &str,
+    terminal: Option<&str>,
+) -> Result<Option<PackageTerminalId>> {
+    let Some(designation) = terminal else {
+        return Ok(None);
+    };
+    let mut matches = package
+        .terminals
+        .iter()
+        .filter(|t| t.designation == designation);
+    match (matches.next(), matches.next()) {
+        (Some(t), None) => Ok(Some(t.id)),
+        (None, _) => Err(invalid(format!(
+            "custom pad {pad_number} names terminal '{designation}', which is not declared in terminals"
+        ))),
+        (Some(_), Some(_)) => Err(invalid(format!(
+            "custom pad {pad_number} names terminal '{designation}', which appears more than once"
+        ))),
+    }
+}
+
+fn build_custom_pad(
+    id: PadId,
+    row: &CustomPadRow,
+    package: &PackageDefinition,
+) -> Result<Pad> {
+    if !is_printable_label(&row.number) {
+        return Err(invalid(
+            "every custom pad needs a non-empty printable number (at most 128 bytes)",
+        ));
+    }
+    if row.mechanical && row.exposed_thermal {
+        return Err(invalid(format!(
+            "custom pad {} cannot be both mechanical and exposed_thermal",
+            row.number
+        )));
+    }
+    if row.mechanical && row.terminal.is_some() {
+        return Err(invalid(format!(
+            "custom pad {} is mechanical and cannot bind a terminal",
+            row.number
+        )));
+    }
+    if !row.at[0].is_finite() || !row.at[1].is_finite() {
+        return Err(invalid(format!(
+            "custom pad {} position must be finite",
+            row.number
+        )));
+    }
+    let position = PointNm::from_mm_f64_rounded(row.at)?;
+
+    let mut pts: Vec<Point> = Vec::with_capacity(row.outline.len());
+    for pt in &row.outline {
+        if !pt[0].is_finite() || !pt[1].is_finite() {
+            return Err(invalid(format!(
+                "custom pad {} outline vertices must be finite",
+                row.number
+            )));
+        }
+        pts.push(*pt);
+    }
+    while pts.len() >= 2 {
+        if let (Some(&first), Some(&last)) = (pts.first(), pts.last())
+            && distance(first, last) <= 1e-9
+        {
+            pts.pop();
+        } else {
+            break;
+        }
+    }
+    if !(MIN_CUSTOM_OUTLINE_VERTICES..=MAX_CUSTOM_OUTLINE_VERTICES).contains(&pts.len()) {
+        return Err(invalid(format!(
+            "custom pad {} outline needs {MIN_CUSTOM_OUTLINE_VERTICES}..={MAX_CUSTOM_OUTLINE_VERTICES} unique vertices (got {})",
+            row.number,
+            pts.len()
+        )));
+    }
+    let outline = Outline::from_polygon_mm(&pts)?;
+    let ring = outline.flatten(CHECK_CHORD_MM);
+    if !outline.closed() || ring.len() < MIN_CUSTOM_OUTLINE_VERTICES {
+        return Err(invalid(format!(
+            "custom pad {} outline must be a closed polygon with at least {MIN_CUSTOM_OUTLINE_VERTICES} vertices",
+            row.number
+        )));
+    }
+    if polygon_self_intersects(&ring) {
+        return Err(invalid(format!(
+            "custom pad {} outline must not self-intersect",
+            row.number
+        )));
+    }
+    if signed_area2(&ring).abs() <= 1e-9
+        || !Bounds::of(ring.iter().copied()).is_some_and(|b| size_valid(&b.size()))
+    {
+        return Err(invalid(format!(
+            "custom pad {} outline must be a closed non-degenerate polygon with positive area",
+            row.number
+        )));
+    }
+
+    let kind = if row.mechanical {
+        PadKind::Mechanical
+    } else if row.exposed_thermal {
+        PadKind::ExposedThermal
+    } else {
+        PadKind::Smd
+    };
+    let terminal = resolve_terminal(package, &row.number, row.terminal.as_deref())?;
+
+    if row.paste_windows.len() > MAX_PASTE_WINDOWS {
+        return Err(invalid(format!(
+            "custom pad {} has {} paste_windows (at most {MAX_PASTE_WINDOWS} allowed)",
+            row.number,
+            row.paste_windows.len()
+        )));
+    }
+    let paste = if row.paste_windows.is_empty() {
+        PasteRule::Inherit
+    } else {
+        let mut windows = Vec::with_capacity(row.paste_windows.len());
+        for (idx, w) in row.paste_windows.iter().enumerate() {
+            if !w.at[0].is_finite() || !w.at[1].is_finite() || !size_valid(&w.size) {
+                return Err(invalid(format!(
+                    "custom pad {} paste window {} needs finite centre and positive finite size",
+                    row.number,
+                    idx + 1
+                )));
+            }
+            let half_x = w.size[0] / 2.0;
+            let half_y = w.size[1] / 2.0;
+            let shape = ShapeNm::from_mm_rounded(&Shape::rect(
+                [w.at[0] - half_x, w.at[1] - half_y],
+                [w.at[0] + half_x, w.at[1] + half_y],
+            ))?;
+            let ap_id = u32::try_from(idx + 1)
+                .map_err(|_| invalid("paste window index overflow"))?;
+            windows.push(PasteWindow {
+                id: ApertureId(ap_id),
+                shape,
+            });
+        }
+        PasteRule::Windows(windows)
+    };
+
+    Ok(Pad {
+        id,
+        kind,
+        fiducial_role: None,
+        terminal,
+        number: row.number.clone(),
+        position,
+        rotation_mdeg: Angle::ZERO,
+        side: row.side,
+        shape: PadShape::Custom { outline },
+        hole: None,
+        mask: MaskRule::Inherit,
+        paste,
+        vias: Vec::new(),
+    })
+}
+
+fn shape_graphic(
+    id: GraphicId,
+    layer: DrawingLayer,
+    shape: Shape,
+    width_mm: f64,
+    fill: Fill,
+) -> Result<FootprintGraphic> {
+    Ok(FootprintGraphic {
+        id,
+        layer,
+        side: Side::Component,
+        item: Item::Shape {
+            shape: ShapeNm::from_mm_rounded(&shape)?,
+            width_nm: Nm::from_mm_f64_rounded(width_mm)?,
+            fill,
+        },
+    })
+}
+
+fn allocate_graphic_id(footprint: &mut FootprintDefinition) -> Result<GraphicId> {
+    let id = GraphicId(footprint.next_local);
+    footprint.next_local = footprint
+        .next_local
+        .checked_add(1)
+        .ok_or_else(|| invalid("footprint local identities exhausted"))?;
+    Ok(id)
+}
+
+fn build_footprint_graphics(
+    footprint: &mut FootprintDefinition,
+    nominal_bounds: Bounds,
+    max_envelope_bounds: Bounds,
+    courtyard_mm: Option<[f64; 2]>,
+    pin1_terminal: Option<PackageTerminalId>,
+) -> Result<Vec<GraphicId>> {
+    let required_bounds = footprint
+        .pads
+        .iter()
+        .map(Pad::bounds)
+        .chain(std::iter::once(max_envelope_bounds))
+        .reduce(Bounds::union)
+        .unwrap_or(max_envelope_bounds);
+
+    let courtyard_shape = match courtyard_mm {
+        Some([cw, ch]) => {
+            let cy_bounds = Bounds {
+                min: [-cw / 2.0, -ch / 2.0],
+                max: [cw / 2.0, ch / 2.0],
+            };
+            const TOL: f64 = 1e-6;
+            if cy_bounds.min[0] > required_bounds.min[0] + TOL
+                || cy_bounds.max[0] < required_bounds.max[0] - TOL
+                || cy_bounds.min[1] > required_bounds.min[1] + TOL
+                || cy_bounds.max[1] < required_bounds.max[1] - TOL
+            {
+                let min_w = 2.0 * required_bounds.min[0].abs().max(required_bounds.max[0].abs());
+                let min_h = 2.0 * required_bounds.min[1].abs().max(required_bounds.max[1].abs());
+                return Err(invalid(format!(
+                    "courtyard_mm [{cw:.3}, {ch:.3}] does not enclose the max envelope and all pads (need at least [{min_w:.3}, {min_h:.3}] mm)"
+                )));
+            }
+            Shape::rect(cy_bounds.min, cy_bounds.max)
+        }
+        None => courtyard_from(
+            &footprint.pads,
+            Some(max_envelope_bounds),
+            COURTYARD_EXCESS_MM,
+            COURTYARD_ROUND_MM,
+        )
+        .unwrap_or_else(|| Shape::rect(max_envelope_bounds.min, max_envelope_bounds.max)),
+    };
+
+    let courtyard_bounds = courtyard_shape.bounds(0.0);
+    let mut added = Vec::new();
+
+    // 1. Assembly outline (nominal body).
+    let id = allocate_graphic_id(footprint)?;
+    footprint.graphics.push(shape_graphic(
+        id,
+        DrawingLayer::Assembly,
+        Shape::rect(nominal_bounds.min, nominal_bounds.max),
+        ASSEMBLY_STROKE_MM,
+        Fill::None,
+    )?);
+    added.push(id);
+
+    // 2. Silkscreen outline broken cleanly around all pad mask openings.
+    for seg in silk_outline(footprint, max_envelope_bounds) {
+        let id = allocate_graphic_id(footprint)?;
+        footprint.graphics.push(shape_graphic(
+            id,
+            DrawingLayer::Silkscreen,
+            seg,
+            SILK_STROKE_MM,
+            Fill::None,
+        )?);
+        added.push(id);
+    }
+
+    // 3. Courtyard outline.
+    let id = allocate_graphic_id(footprint)?;
+    footprint.graphics.push(shape_graphic(
+        id,
+        DrawingLayer::Courtyard,
+        courtyard_shape,
+        COURTYARD_STROKE_MM,
+        Fill::None,
+    )?);
+    added.push(id);
+
+    // 4. Pin-1 polarity dot placed cleanly outside all pad mask keep-outs and max envelope.
+    let pin1_pad = pin1_terminal
+        .and_then(|t| {
+            footprint
+                .pads
+                .iter()
+                .find(|p| p.terminal == Some(t) && p.kind != PadKind::NonPlatedHole)
+        })
+        .or_else(|| {
+            footprint
+                .pads
+                .iter()
+                .find(|p| p.terminal.is_some() && p.kind != PadKind::NonPlatedHole)
+        });
+    if let Some(pin1) = pin1_pad {
+        let pin1_id = pin1.id;
+        let pin1_pos = pin1.position();
+        let keepout_bounds = footprint
+            .pads
+            .iter()
+            .map(|p| {
+                let grow = p.mask_expansion(&footprint.defaults).unwrap_or(0.0).max(0.0);
+                p.bounds()
+                    .inflated(grow + SILK_PAD_CLEARANCE_MM + SILK_STROKE_MM / 2.0)
+            })
+            .chain(std::iter::once(max_envelope_bounds.inflated(SILK_STROKE_MM)))
+            .reduce(Bounds::union)
+            .unwrap_or(max_envelope_bounds);
+        let pad_margin = PIN1_DOT_RADIUS_MM + SILK_STROKE_MM;
+        let dot_center = if pin1_pos[0].abs() >= pin1_pos[1].abs() {
+            let x = if pin1_pos[0] >= 0.0 {
+                keepout_bounds.max[0] + pad_margin
+            } else {
+                keepout_bounds.min[0] - pad_margin
+            };
+            [x, pin1_pos[1]]
+        } else {
+            let y = if pin1_pos[1] >= 0.0 {
+                keepout_bounds.max[1] + pad_margin
+            } else {
+                keepout_bounds.min[1] - pad_margin
+            };
+            [pin1_pos[0], y]
+        };
+        let dot_id = allocate_graphic_id(footprint)?;
+        footprint.graphics.push(shape_graphic(
+            dot_id,
+            DrawingLayer::Silkscreen,
+            Shape::Circle {
+                center: dot_center,
+                radius: PIN1_DOT_RADIUS_MM,
+            },
+            SILK_STROKE_MM,
+            Fill::Solid,
+        )?);
+        added.push(dot_id);
+        footprint.polarity = Some(Polarity {
+            pad: pin1_id,
+            markers: vec![dot_id],
+        });
+    }
+
+    // 5. Silkscreen and assembly designator placeholders.
+    let centre = nominal_bounds.center();
+    let silk_at = [
+        centre[0],
+        courtyard_bounds.max[1] + FOOTPRINT_TEXT_HEIGHT_MM / 2.0 + SILK_STROKE_MM,
+    ];
+    let silk_id = allocate_graphic_id(footprint)?;
+    footprint.graphics.push(designator_placeholder(
+        silk_id,
+        PointNm::from_mm_f64_rounded(silk_at)?,
+        DrawingLayer::Silkscreen,
+    ));
+    added.push(silk_id);
+
+    let asm_id = allocate_graphic_id(footprint)?;
+    let mut assembly_text = designator_placeholder(
+        asm_id,
+        PointNm::from_mm_f64_rounded(centre)?,
+        DrawingLayer::Assembly,
+    );
+    if let Item::Text(text) = &mut assembly_text.item {
+        let [w, h] = nominal_bounds.size();
+        text.height_nm =
+            Nm::from_mm_f64_rounded((0.5 * w.min(h)).clamp(0.1, FOOTPRINT_TEXT_HEIGHT_MM))?;
+    }
+    footprint.graphics.push(assembly_text);
+    added.push(asm_id);
+
+    Ok(added)
+}
+
+impl Session {
+    /// `library.create_custom_package`.
+    pub(super) fn create_custom_package(&mut self, params: CreateCustomPackageParams) -> Result<Value> {
+        // Check revision up front so stale revisions fail before any work.
+        self.engine.check_revision(params.expected_revision)?;
+
+        // 1. Metadata & envelope validation.
+        if !is_printable_label(&params.name) {
+            return Err(invalid(
+                "name must be non-empty, printable, and at most 128 bytes",
+            ));
+        }
+        if !designator_prefix_valid(&params.designator_prefix) {
+            return Err(invalid(format!(
+                "designator_prefix '{}' must be 1–8 uppercase ASCII letters",
+                params.designator_prefix
+            )));
+        }
+        if params.provenance.trim().is_empty() || !is_printable_note(&params.provenance) {
+            return Err(invalid(
+                "provenance must be non-empty, printable, and at most 4096 bytes",
+            ));
+        }
+        if !is_printable_note(&params.description) {
+            return Err(invalid(
+                "description must be printable and at most 4096 bytes",
+            ));
+        }
+        if let Some(code) = &params.package_code
+            && !is_printable_label(code)
+        {
+            return Err(invalid(
+                "package_code must be non-empty, printable, and at most 128 bytes",
+            ));
+        }
+        if !size_valid(&params.envelope_mm) {
+            return Err(invalid(
+                "envelope_mm must have 3 positive finite dimensions in 0.01..=1000 mm",
+            ));
+        }
+        let max_envelope = match params.envelope_max_mm {
+            Some(max_mm) => {
+                if !size_valid(&max_mm) {
+                    return Err(invalid(
+                        "envelope_max_mm must have 3 positive finite dimensions in 0.01..=1000 mm",
+                    ));
+                }
+                for (axis, (nom, max)) in ["length", "width", "height"]
+                    .into_iter()
+                    .zip(params.envelope_mm.into_iter().zip(max_mm))
+                {
+                    if max + 1e-9 < nom {
+                        return Err(invalid(format!(
+                            "envelope_max_mm {axis} ({max} mm) must be >= envelope_mm {axis} ({nom} mm)"
+                        )));
+                    }
+                }
+                [
+                    params.envelope_mm[0].max(max_mm[0]),
+                    params.envelope_mm[1].max(max_mm[1]),
+                    params.envelope_mm[2].max(max_mm[2]),
+                ]
+            }
+            None => params.envelope_mm,
+        };
+        if let Some(cy) = params.courtyard_mm
+            && !size_valid(&cy)
+        {
+            return Err(invalid(
+                "courtyard_mm must have 2 positive finite dimensions in 0.01..=1000 mm",
+            ));
+        }
+
+        // 2. Terminal validation (1..=512 unique non-empty designations + finite contacts).
+        if !(MIN_TERMINALS..=MAX_CUSTOM_TERMINALS).contains(&params.terminals.len()) {
+            return Err(invalid(format!(
+                "terminals must contain {MIN_TERMINALS}..={MAX_CUSTOM_TERMINALS} entries (got {})",
+                params.terminals.len()
+            )));
+        }
+        let mut seen_designations = BTreeSet::new();
+        let mut package_terminals = Vec::with_capacity(params.terminals.len());
+        let mut package_leads = Vec::with_capacity(params.terminals.len());
+        for (idx, spec) in params.terminals.iter().enumerate() {
+            if !is_printable_label(&spec.designation) {
+                return Err(invalid(format!(
+                    "terminal #{} designation must be non-empty, printable, and at most 128 bytes",
+                    idx + 1
+                )));
+            }
+            if !seen_designations.insert(spec.designation.as_str()) {
+                return Err(invalid(format!(
+                    "duplicate terminal designation '{}'",
+                    spec.designation
+                )));
+            }
+            if !spec.contact_mm[0].is_finite() || !spec.contact_mm[1].is_finite() {
+                return Err(invalid(format!(
+                    "terminal '{}' contact_mm must be finite",
+                    spec.designation
+                )));
+            }
+            let tid = u32::try_from(idx + 1)
+                .map_err(|_| invalid("terminal local identity overflow"))?;
+            let pkg_tid = PackageTerminalId(tid);
+            package_terminals.push(PackageTerminal {
+                id: pkg_tid,
+                designation: spec.designation.clone(),
+            });
+            package_leads.push(PackageLead {
+                terminal: pkg_tid,
+                contact: PointNm::from_mm_f64_rounded(spec.contact_mm)?,
+            });
+        }
+
+        // 3. Pad/slot count validation.
+        let copper_or_slot_count =
+            params.pads.len() + params.custom_pads.len() + params.slots.len();
+        if copper_or_slot_count == 0 {
+            return Err(invalid(
+                "at least one pad, custom_pad, or slot is required",
+            ));
+        }
+        let total_pads = copper_or_slot_count + params.holes.len();
+        if total_pads > MAX_PADS {
+            return Err(invalid(format!(
+                "a footprint has at most {MAX_PADS} pads/slots/holes (got {total_pads})"
+            )));
+        }
+
+        // Reserve deterministic planned IDs for the 5 linked drafts in one batch.
+        let first_id = self.engine.project().next_definition_id;
+        let last_id = first_id
+            .checked_add(4)
+            .ok_or_else(|| invalid("definition identity space exhausted"))?;
+        let comp_id = DefinitionId(first_id);
+        let sym_id = DefinitionId(first_id + 1);
+        let pkg_id = DefinitionId(first_id + 2);
+        let fp_id = DefinitionId(first_id + 3);
+        let bind_id = DefinitionId(last_id);
+
+        // Build PackageDefinition.
+        let pkg_next_local = u32::try_from(package_terminals.len() + 1)
+            .map_err(|_| invalid("package local identity overflow"))?;
+        let package = PackageDefinition {
+            next_local: pkg_next_local,
+            terminals: package_terminals,
+            envelope_nm: [
+                Nm::from_mm_f64_rounded(params.envelope_mm[0])?,
+                Nm::from_mm_f64_rounded(params.envelope_mm[1])?,
+                Nm::from_mm_f64_rounded(params.envelope_mm[2])?,
+            ],
+            model: PackageModel::default(),
+            placement: ModelPlacement::default(),
+            leads: package_leads,
+            ..PackageDefinition::default()
+        };
+
+        // 4. Build standard pads/slots/holes via pad_table::build, then append custom_pads.
+        let base_footprint = FootprintDefinition {
+            package: PackageRef::new(pkg_id, Revision::FIRST),
+            next_local: 1,
+            ..FootprintDefinition::default()
+        };
+        let mut footprint = if !params.pads.is_empty()
+            || !params.slots.is_empty()
+            || !params.holes.is_empty()
+        {
+            let built = pad_table::build(
+                &base_footprint,
+                &package,
+                &FootprintFromPads {
+                    draft: fp_id,
+                    pads: params.pads,
+                    slots: params.slots,
+                    holes: params.holes,
+                    assign_by_number: false,
+                    replace: true,
+                },
+                fp_id,
+                &self.engine.project().rules,
+            )?;
+            let mut fp = built.footprint;
+            // Rebuild graphics once below after custom pads, max envelope, and pin-1 dot.
+            fp.graphics.clear();
+            fp.polarity = None;
+            fp
+        } else {
+            base_footprint
+        };
+
+        for row in &params.custom_pads {
+            let pad_id = PadId(footprint.next_local);
+            footprint.next_local = footprint
+                .next_local
+                .checked_add(1)
+                .ok_or_else(|| invalid("footprint local identities exhausted"))?;
+            footprint.pads.push(build_custom_pad(pad_id, row, &package)?);
+        }
+
+        // 5. Terminal landing & pad assignment completeness check.
+        let unassigned: Vec<String> = footprint
+            .pads
+            .iter()
+            .filter(|p| {
+                p.terminal.is_none()
+                    && matches!(
+                        p.kind,
+                        PadKind::Smd | PadKind::PlatedThrough | PadKind::ExposedThermal
+                    )
+            })
+            .map(|p| p.number.clone())
+            .collect();
+        let unlanded: Vec<String> = package
+            .terminals
+            .iter()
+            .filter(|t| !footprint.pads.iter().any(|p| p.terminal == Some(t.id)))
+            .map(|t| t.designation.clone())
+            .collect();
+        if !unassigned.is_empty() || !unlanded.is_empty() {
+            let mut parts = Vec::new();
+            if !unlanded.is_empty() {
+                parts.push(format!("unlanded terminals: [{}]", unlanded.join(", ")));
+            }
+            if !unassigned.is_empty() {
+                parts.push(format!(
+                    "unassigned non-mechanical pads: [{}]",
+                    unassigned.join(", ")
+                ));
+            }
+            return Err(invalid(format!(
+                "pad/terminal binding incomplete ({})",
+                parts.join("; ")
+            )));
+        }
+
+        // 6. Mounting consistency check against electrical pads (NPTH holes allowed on SMT).
+        let has_smd = footprint.pads.iter().any(|p| {
+            p.terminal.is_some() && matches!(p.kind, PadKind::Smd | PadKind::ExposedThermal)
+        });
+        let has_pth = footprint
+            .pads
+            .iter()
+            .any(|p| p.terminal.is_some() && p.kind == PadKind::PlatedThrough);
+        match params.mounting {
+            MountingStyle::ThroughHole => {
+                if !has_pth {
+                    return Err(invalid(
+                        "mounting is through_hole, but no electrical plated through-hole pad or slot was provided",
+                    ));
+                }
+                if has_smd {
+                    return Err(invalid(
+                        "mounting is through_hole, but electrical SMD pads were provided (use mixed if the package combines SMD and through-hole leads)",
+                    ));
+                }
+            }
+            MountingStyle::SurfaceMount => {
+                if has_pth {
+                    return Err(invalid(
+                        "mounting is surface_mount, but electrical plated through-hole pads were provided (use through_hole or mixed, or use holes[] for unplated locating pegs)",
+                    ));
+                }
+                if !has_smd {
+                    return Err(invalid(
+                        "mounting is surface_mount, but no electrical SMD pads were provided",
+                    ));
+                }
+            }
+            MountingStyle::Mixed => {
+                if !(has_smd && has_pth) {
+                    return Err(invalid(
+                        "mounting is mixed, which requires both electrical SMD pads and electrical plated through-hole pads",
+                    ));
+                }
+            }
+        }
+
+        // 7. Contact-to-land registration check (catches misnumbered / swapped / mirrored pads).
+        for lead in &package.leads {
+            let contact = lead.contact.to_mm_f64();
+            let designation = package
+                .terminal(lead.terminal)
+                .map_or("?", |t| t.designation.as_str());
+            let mut closest: Option<(f64, &str)> = None;
+            for pad in footprint
+                .pads
+                .iter()
+                .filter(|p| p.terminal == Some(lead.terminal) && p.kind != PadKind::NonPlatedHole)
+            {
+                let dist = distance_to_bounds(contact, pad.bounds());
+                if closest.is_none_or(|(best, _)| dist < best) {
+                    closest = Some((dist, pad.number.as_str()));
+                }
+            }
+            match closest {
+                None => {
+                    return Err(invalid(format!(
+                        "terminal '{designation}' has no assigned copper pad"
+                    )));
+                }
+                Some((dist, pad_num)) if dist > MAX_CONTACT_OFFSET_MM + 1e-9 => {
+                    return Err(invalid(format!(
+                        "terminal '{designation}' contact [{:.3}, {:.3}] mm is {:.3} mm outside assigned pad '{pad_num}' (max {MAX_CONTACT_OFFSET_MM:.2} mm allowed; check pad numbering or mirroring)",
+                        contact[0], contact[1], dist
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+
+        // Build final footprint graphics (assembly, silkscreen, courtyard enclosing max envelope + pads, pin-1 dot).
+        let nominal_bounds = Bounds {
+            min: [-params.envelope_mm[0] / 2.0, -params.envelope_mm[1] / 2.0],
+            max: [params.envelope_mm[0] / 2.0, params.envelope_mm[1] / 2.0],
+        };
+        let max_envelope_bounds = Bounds {
+            min: [-max_envelope[0] / 2.0, -max_envelope[1] / 2.0],
+            max: [max_envelope[0] / 2.0, max_envelope[1] / 2.0],
+        };
+        let pin1_terminal = package
+            .terminals
+            .iter()
+            .find(|t| t.designation == "1")
+            .or_else(|| package.terminals.first())
+            .map(|t| t.id);
+        let graphic_ids = build_footprint_graphics(
+            &mut footprint,
+            nominal_bounds,
+            max_envelope_bounds,
+            params.courtyard_mm,
+            pin1_terminal,
+        )?;
+
+        let pad_ids: Vec<PadId> = footprint.pads.iter().map(|p| p.id).collect();
+        let mut lint_findings = footprint.lint_with(fp_id, &self.engine.project().rules);
+        lint_findings.extend(package_fit::placement_findings(&package, &footprint, fp_id));
+        let pad_report = PadTableReport {
+            pads: pad_ids,
+            graphics: graphic_ids,
+            unassigned: Vec::new(),
+            unlanded: Vec::new(),
+            envelope_moved_to: None,
+            findings: lint_findings,
+        };
+
+        // Build ComponentDefinition, SymbolDefinition, and BindingDefinition.
+        let n_terms = u32::try_from(package.terminals.len())
+            .map_err(|_| invalid("terminal count overflow"))?;
+        let comp_terminals: Vec<Terminal> = package
+            .terminals
+            .iter()
+            .enumerate()
+            .map(|(idx, pt)| {
+                let id_num = u32::try_from(idx + 1).unwrap_or(1);
+                let fn_num = n_terms.saturating_add(id_num);
+                Terminal {
+                    id: TerminalId(id_num),
+                    name: pt.designation.clone(),
+                    class: TerminalClass::Electrical(TerminalFunctions::fixed(
+                        FunctionId(fn_num),
+                        Direction::Passive,
+                    )),
+                    note: None,
+                }
+            })
+            .collect();
+        let terminal_ids: Vec<TerminalId> = comp_terminals.iter().map(|t| t.id).collect();
+        let comp_next_local = n_terms
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| invalid("component local identity overflow"))?;
+
+        let component = ComponentDefinition {
+            next_local: comp_next_local,
+            designator_prefix: params.designator_prefix.clone(),
+            terminals: comp_terminals,
+            representations: vec![SymbolRef::new(sym_id, Revision::FIRST)],
+            implementations: vec![BindingRef::new(bind_id, Revision::FIRST)],
+            ..ComponentDefinition::default()
+        };
+
+        let symbol = symbol_blocks::block_symbol(comp_id, &terminal_ids)?;
+
+        let mappings: Vec<TerminalMap> = package
+            .terminals
+            .iter()
+            .zip(terminal_ids.iter())
+            .map(|(pt, &tid)| TerminalMap {
+                package_terminal: pt.id,
+                terminal: tid,
+                pin_delay: None,
+            })
+            .collect();
+        let binding = BindingDefinition {
+            component: comp_id,
+            package: PackageRef::new(pkg_id, Revision::FIRST),
+            mappings,
+            footprints: vec![FootprintRef::new(fp_id, Revision::FIRST)],
+            ..BindingDefinition::default()
+        };
+
+        // Metadata (include package_code cleanly in package meta name and description).
+        let base_name = params.name.trim();
+        let provenance = bounded_note(params.provenance.trim());
+        let base_description = bounded_note(params.description.trim());
+        let (pkg_name, pkg_description) = match params.package_code.as_deref().map(str::trim) {
+            Some(code) if !code.is_empty() => {
+                let code_lower = code.to_ascii_lowercase();
+                let name = if base_name.to_ascii_lowercase().contains(&code_lower) {
+                    bounded_label(base_name, " package")
+                } else {
+                    bounded_label(&format!("{base_name} ({code})"), " package")
+                };
+                let desc = if base_description.is_empty() {
+                    code.to_owned()
+                } else if base_description.to_ascii_lowercase().contains(&code_lower) {
+                    base_description.clone()
+                } else {
+                    bounded_note(&format!("{base_description} ({code})"))
+                };
+                (name, desc)
+            }
+            _ => (bounded_label(base_name, " package"), base_description.clone()),
+        };
+
+        let ops = vec![
+            Operation::Library(LibraryCommand::NewDraft {
+                meta: DefinitionMeta {
+                    name: base_name.to_owned(),
+                    description: base_description.clone(),
+                    provenance: provenance.clone(),
+                },
+                definition: Definition::Component(component),
+            }),
+            Operation::Library(LibraryCommand::NewDraft {
+                meta: DefinitionMeta {
+                    name: bounded_label(base_name, " symbol"),
+                    description: base_description.clone(),
+                    provenance: provenance.clone(),
+                },
+                definition: Definition::Symbol(symbol),
+            }),
+            Operation::Library(LibraryCommand::NewDraft {
+                meta: DefinitionMeta {
+                    name: pkg_name,
+                    description: pkg_description,
+                    provenance: provenance.clone(),
+                },
+                definition: Definition::Package(package),
+            }),
+            Operation::Library(LibraryCommand::NewDraft {
+                meta: DefinitionMeta {
+                    name: bounded_label(base_name, " footprint"),
+                    description: base_description.clone(),
+                    provenance: provenance.clone(),
+                },
+                definition: Definition::Footprint(footprint),
+            }),
+            Operation::Library(LibraryCommand::NewDraft {
+                meta: DefinitionMeta {
+                    name: bounded_label(base_name, " binding"),
+                    description: base_description,
+                    provenance,
+                },
+                definition: Definition::Binding(binding),
+            }),
+        ];
+
+        // 8. Stage-verify all 5 linked drafts on a fork first (guarantees zero blocking
+        // publish findings on BOTH dry_run: true and dry_run: false before touching self.engine).
+        let expected_ids = [comp_id, sym_id, pkg_id, fp_id, bind_id];
+        let mut fork = self.engine.fork();
+        let outcomes = fork.apply_all_hosted(params.expected_revision, ops.clone(), hosted())?;
+        let created_ids: Vec<DefinitionId> = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                Outcome::DraftCreated { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if created_ids.as_slice() != expected_ids {
+            return Err(invalid(format!(
+                "allocated draft IDs {created_ids:?} did not match planned IDs {expected_ids:?}"
+            )));
+        }
+        if let QueryResult::Drafts(reports) = fork.query(Query::CheckDrafts { detail: true })? {
+            let mut blocking = Vec::new();
+            for report in reports
+                .iter()
+                .filter(|r| expected_ids.contains(&r.revision.id))
+            {
+                for finding in report
+                    .findings
+                    .iter()
+                    .filter(|f| f.blocks_stage(Stage::Publish))
+                {
+                    blocking.push(format!("{}: {}", finding.code, finding.message));
+                }
+                if !report.publishable && blocking.is_empty() {
+                    blocking.push(format!(
+                        "{} {} is not publishable",
+                        sparksmith_core::library::names::noun(report.kind),
+                        report.revision.id
+                    ));
+                }
+            }
+            if !blocking.is_empty() {
+                return Err(invalid(format!(
+                    "draft publish check failed: {}",
+                    blocking.join("; ")
+                )));
+            }
+        }
+
+        let root = DefinitionRef {
+            kind: DefinitionKind::Component,
+            id: comp_id,
+            revision: Revision::FIRST,
+        };
+        let revisions = vec![
+            root,
+            DefinitionRef {
+                kind: DefinitionKind::Symbol,
+                id: sym_id,
+                revision: Revision::FIRST,
+            },
+            DefinitionRef {
+                kind: DefinitionKind::Package,
+                id: pkg_id,
+                revision: Revision::FIRST,
+            },
+            DefinitionRef {
+                kind: DefinitionKind::Footprint,
+                id: fp_id,
+                revision: Revision::FIRST,
+            },
+            DefinitionRef {
+                kind: DefinitionKind::Binding,
+                id: bind_id,
+                revision: Revision::FIRST,
+            },
+        ];
+        let outcome = CustomPackageOutcome {
+            report: CustomPackageReport { root, revisions },
+        };
+
+        if params.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "revision": self.engine.revision(),
+                "can_undo": self.engine.can_undo(),
+                "can_redo": self.engine.can_redo(),
+                "outcome": outcome,
+                "pad_report": pad_report,
+            }));
+        }
+
+        // Apply all 5 linked drafts atomically as ONE undoable Engine operation.
+        self.engine
+            .apply_all_hosted(params.expected_revision, ops, hosted())?;
+        let mut reply = self.document_reply();
+        reply["outcome"] = serde_json::to_value(outcome)?;
+        reply["pad_report"] = serde_json::to_value(pad_report)?;
+        Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Request;
+    use sparksmith_core::Engine;
+    use sparksmith_core::library::pad_table::RowShape;
+    use sparksmith_core::units::Degrees;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    fn pt(x: f64, y: f64) -> PointNm {
+        PointNm::from_mm_f64_rounded([x, y]).unwrap_or(PointNm::ORIGIN)
+    }
+
+    fn nm_mm(v: f64) -> Nm {
+        Nm::from_mm_f64_rounded(v).unwrap_or(Nm::ZERO)
+    }
+
+    fn smd_pad(number: &str, x: f64, y: f64, w: f64, h: f64, terminal: Option<&str>) -> PadRow {
+        PadRow {
+            number: number.into(),
+            at: pt(x, y),
+            size: pt(w, h),
+            shape: RowShape::Rect,
+            rotation_deg: Degrees::default(),
+            side: PadSide::Top,
+            drill: None,
+            terminal: terminal.map(str::to_owned),
+            mechanical: false,
+        }
+    }
+
+    fn pth_pad(
+        number: &str,
+        x: f64,
+        y: f64,
+        pad_d: f64,
+        drill_d: f64,
+        terminal: Option<&str>,
+    ) -> PadRow {
+        PadRow {
+            number: number.into(),
+            at: pt(x, y),
+            size: pt(pad_d, pad_d),
+            shape: RowShape::Circle,
+            rotation_deg: Degrees::default(),
+            side: PadSide::Top,
+            drill: Some(nm_mm(drill_d)),
+            terminal: terminal.map(str::to_owned),
+            mechanical: false,
+        }
+    }
+
+    fn bme280_params(rev: u64, dry_run: bool) -> CreateCustomPackageParams {
+        // Bosch BME280 LGA-8: 2.50 x 2.50 x 0.93 mm (max 1.00 mm height).
+        // 8 terminals clockwise top-view: right col top-down 1,2,3,4; left col bottom-up 5,6,7,8 (top-down 8,7,6,5).
+        // Contacts at x = +/- 0.975 mm, y = +0.975, +0.325, -0.325, -0.975 mm (0.65 mm pitch).
+        // PCB lands 0.50 x 0.35 mm at x = +/- 1.025 mm (0.05 mm outward shift per side).
+        let ys = [0.975, 0.325, -0.325, -0.975];
+        let mut terminals = Vec::new();
+        let mut pads = Vec::new();
+        for (idx, &y) in ys.iter().enumerate() {
+            let num = (idx + 1).to_string();
+            terminals.push(CustomTerminalSpec {
+                designation: num.clone(),
+                contact_mm: [0.975, y],
+            });
+            pads.push(smd_pad(&num, 1.025, y, 0.50, 0.35, Some(&num)));
+        }
+        // Left column: 5 at bottom (-0.975), 6 at -0.325, 7 at +0.325, 8 at top (+0.975).
+        for (idx, &y) in ys.iter().rev().enumerate() {
+            let num = (idx + 5).to_string();
+            terminals.push(CustomTerminalSpec {
+                designation: num.clone(),
+                contact_mm: [-0.975, y],
+            });
+            pads.push(smd_pad(&num, -1.025, y, 0.50, 0.35, Some(&num)));
+        }
+        CreateCustomPackageParams {
+            name: "Bosch BME280 LGA-8".into(),
+            designator_prefix: "U".into(),
+            description: "Vented metal-lid MEMS environmental sensor".into(),
+            provenance: "Bosch BME280 datasheet rev 1.23 pp. 42-43".into(),
+            package_code: Some("LGA-8".into()),
+            mounting: MountingStyle::SurfaceMount,
+            envelope_mm: [2.50, 2.50, 0.93],
+            envelope_max_mm: Some([2.50, 2.50, 1.00]),
+            terminals,
+            pads,
+            custom_pads: Vec::new(),
+            slots: Vec::new(),
+            holes: Vec::new(),
+            courtyard_mm: None,
+            dry_run,
+            expected_revision: rev,
+        }
+    }
+
+    fn rev_id(reply: &Value, index: usize) -> std::result::Result<DefinitionId, Box<dyn std::error::Error>> {
+        let id = reply["outcome"]["report"]["revisions"][index]["id"]
+            .as_u64()
+            .ok_or("missing revision id")?;
+        Ok(DefinitionId(id))
+    }
+
+    fn must_refuse(
+        res: Result<Value>,
+        needle: &str,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        match res {
+            Ok(v) => Err(format!("expected refusal containing '{needle}', got ok: {v}").into()),
+            Err(err) => {
+                let text = err.to_string();
+                if !text.contains(needle) {
+                    return Err(format!("expected '{needle}' in error: {text}").into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn verify_all_five_drafts_pass_check_and_publish(
+        session: &mut Session,
+        reply: &Value,
+    ) -> TestResult {
+        let root = &reply["outcome"]["report"]["root"];
+        assert_eq!(root["kind"], "component", "{reply}");
+        assert_eq!(root["revision"], 1, "{reply}");
+        let revisions = reply["outcome"]["report"]["revisions"]
+            .as_array()
+            .ok_or("revisions")?;
+        assert_eq!(revisions.len(), 5, "{reply}");
+        let kinds: Vec<&str> = revisions
+            .iter()
+            .filter_map(|r| r["kind"].as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["component", "symbol", "package", "footprint", "binding"]
+        );
+
+        let mut draft_ids = Vec::with_capacity(revisions.len());
+        for r in revisions {
+            let id = DefinitionId(r["id"].as_u64().ok_or("revision id")?);
+            assert!(
+                session.engine().drafts().get(id).is_some(),
+                "expected draft {id} in session drafts"
+            );
+            draft_ids.push(id);
+        }
+
+        // Verify component.check_drafts reports all 5 drafts publishable with 0 blocking findings.
+        let check = session.execute(Request::Query(Query::CheckDrafts { detail: true }))?;
+        let reports = check["result"].as_array().ok_or("check_drafts result")?;
+        assert_eq!(reports.len(), 5, "{check}");
+        for report in reports {
+            assert_eq!(
+                report["publishable"], true,
+                "draft must be publishable: {report}"
+            );
+        }
+
+        // Verify library.publish succeeds on all 5 drafts in a forked engine (leaving drafts intact for undo checks).
+        let mut fork = session.engine().fork();
+        fork.apply_hosted(
+            fork.revision(),
+            Operation::Library(LibraryCommand::Publish {
+                drafts: draft_ids,
+                close: true,
+            }),
+            hosted(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn bme280_lga8_dry_run_create_check_and_single_undo() -> TestResult {
+        let mut session = Session::fixture(Engine::default());
+        let rev0 = session.engine().revision();
+
+        // Dry run validates and reports planned revisions without mutating the document.
+        let dry = session.execute(Request::CreateCustomPackage(Box::new(bme280_params(
+            rev0, true,
+        ))))?;
+        assert_eq!(dry["dry_run"], true, "{dry}");
+        assert_eq!(dry["revision"], rev0, "{dry}");
+        assert!(session.engine().drafts().items.is_empty());
+        assert_eq!(
+            dry["outcome"]["report"]["revisions"]
+                .as_array()
+                .ok_or("revisions")?
+                .len(),
+            5
+        );
+        assert_eq!(dry["pad_report"]["unlanded"], json!([]));
+        assert_eq!(dry["pad_report"]["unassigned"], json!([]));
+
+        // Real creation commits all 5 linked drafts atomically in one undo step.
+        let made = session.execute(Request::CreateCustomPackage(Box::new(bme280_params(
+            rev0, false,
+        ))))?;
+        assert_eq!(session.engine().revision(), rev0 + 1);
+        assert!(session.engine().can_undo());
+        verify_all_five_drafts_pass_check_and_publish(&mut session, &made)?;
+
+        // Check package leads keep exact 0.975 mm contact separately from 1.025 mm pad centres.
+        let pkg_id = rev_id(&made, 2)?;
+        let fp_id = rev_id(&made, 3)?;
+        let pkg_draft = session.engine().drafts().get(pkg_id).ok_or("package draft")?;
+        let Definition::Package(pkg) = &pkg_draft.definition else {
+            return Err("expected package draft".into());
+        };
+        assert_eq!(pkg.leads.len(), 8);
+        assert!((pkg.leads[0].contact.to_mm_f64()[0] - 0.975).abs() < 1e-6);
+        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let Definition::Footprint(fp) = &fp_draft.definition else {
+            return Err("expected footprint draft".into());
+        };
+        assert!((fp.pads[0].position()[0] - 1.025).abs() < 1e-6);
+        assert!(fp.polarity.is_some(), "pin-1 polarity dot must be authored");
+
+        // Single undo removes all 5 drafts cleanly.
+        session.execute(Request::Undo(crate::session::RevisionParams {
+            expected_revision: session.engine().revision(),
+        }))?;
+        assert!(session.engine().drafts().items.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ws2812b_2020_v7_castellated_led_passes_with_max_envelope_courtyard() -> TestResult {
+        let mut session = Session::fixture(Engine::default());
+        let rev = session.engine().revision();
+        // Worldsemi WS2812B-2020-V7: 2.20 x 2.00 x 0.84 mm (max 2.35 x 2.15 x 0.99 mm).
+        // 4 terminals, contact pitch 1.00 mm (y = +/-0.50), PCB lands 0.70 x 0.70 mm at (+/-0.915, +/-0.550).
+        let params = CreateCustomPackageParams {
+            name: "Worldsemi WS2812B-2020-V7".into(),
+            designator_prefix: "D".into(),
+            description: "Castellated 2020 addressable RGB LED".into(),
+            provenance: "Worldsemi WS2812B-2020 V7 datasheet p. 2".into(),
+            package_code: Some("LED-2020-4".into()),
+            mounting: MountingStyle::SurfaceMount,
+            envelope_mm: [2.20, 2.00, 0.84],
+            envelope_max_mm: Some([2.35, 2.15, 0.99]),
+            terminals: vec![
+                CustomTerminalSpec {
+                    designation: "1".into(),
+                    contact_mm: [0.915, -0.500],
+                },
+                CustomTerminalSpec {
+                    designation: "2".into(),
+                    contact_mm: [0.915, 0.500],
+                },
+                CustomTerminalSpec {
+                    designation: "3".into(),
+                    contact_mm: [-0.915, 0.500],
+                },
+                CustomTerminalSpec {
+                    designation: "4".into(),
+                    contact_mm: [-0.915, -0.500],
+                },
+            ],
+            pads: vec![
+                smd_pad("1", 0.915, -0.550, 0.70, 0.70, Some("1")),
+                smd_pad("2", 0.915, 0.550, 0.70, 0.70, Some("2")),
+                smd_pad("3", -0.915, 0.550, 0.70, 0.70, Some("3")),
+                smd_pad("4", -0.915, -0.550, 0.70, 0.70, Some("4")),
+            ],
+            custom_pads: Vec::new(),
+            slots: Vec::new(),
+            holes: Vec::new(),
+            courtyard_mm: None,
+            dry_run: false,
+            expected_revision: rev,
+        };
+        let made = session.execute(Request::CreateCustomPackage(Box::new(params)))?;
+        verify_all_five_drafts_pass_check_and_publish(&mut session, &made)?;
+
+        // Courtyard must enclose envelope_max_mm (2.35 x 2.15) and pad extents (2.53 x 1.80) + margin.
+        let fp_id = rev_id(&made, 3)?;
+        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let Definition::Footprint(fp) = &fp_draft.definition else {
+            return Err("expected footprint draft".into());
+        };
+        let cy = fp
+            .graphics
+            .iter()
+            .find(|g| g.layer == DrawingLayer::Courtyard)
+            .ok_or("missing courtyard")?;
+        let Item::Shape { shape, .. } = &cy.item else {
+            return Err("courtyard not a shape".into());
+        };
+        let bounds = shape.to_mm().bounds(0.0);
+        assert!(
+            bounds.size()[0] >= 2.53 + 0.49,
+            "courtyard X too narrow: {bounds:?}"
+        );
+        assert!(
+            bounds.size()[1] >= 2.15 + 0.49,
+            "courtyard Y must enclose envelope_max_mm Y: {bounds:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn omron_b3f_1000_through_hole_switch_passes() -> TestResult {
+        let mut session = Session::fixture(Engine::default());
+        let rev = session.engine().revision();
+        // Omron B3F-1000: 6.0 x 6.0 x 4.3 mm, through_hole, 4 plated drills Ø1.0 mm at (+/-3.25, +/-2.25) mm.
+        let params = CreateCustomPackageParams {
+            name: "Omron B3F-1000".into(),
+            designator_prefix: "SW".into(),
+            description: "6x6 mm through-hole tactile switch".into(),
+            provenance: "Omron B3F datasheet p. 4".into(),
+            package_code: Some("THT-SW-6x6".into()),
+            mounting: MountingStyle::ThroughHole,
+            envelope_mm: [6.0, 6.0, 4.3],
+            envelope_max_mm: None,
+            terminals: vec![
+                CustomTerminalSpec {
+                    designation: "1".into(),
+                    contact_mm: [-3.25, 2.25],
+                },
+                CustomTerminalSpec {
+                    designation: "2".into(),
+                    contact_mm: [3.25, 2.25],
+                },
+                CustomTerminalSpec {
+                    designation: "3".into(),
+                    contact_mm: [-3.25, -2.25],
+                },
+                CustomTerminalSpec {
+                    designation: "4".into(),
+                    contact_mm: [3.25, -2.25],
+                },
+            ],
+            pads: vec![
+                pth_pad("1", -3.25, 2.25, 1.80, 1.00, Some("1")),
+                pth_pad("2", 3.25, 2.25, 1.80, 1.00, Some("2")),
+                pth_pad("3", -3.25, -2.25, 1.80, 1.00, Some("3")),
+                pth_pad("4", 3.25, -2.25, 1.80, 1.00, Some("4")),
+            ],
+            custom_pads: Vec::new(),
+            slots: Vec::new(),
+            holes: Vec::new(),
+            courtyard_mm: None,
+            dry_run: false,
+            expected_revision: rev,
+        };
+        let made = session.execute(Request::CreateCustomPackage(Box::new(params)))?;
+        verify_all_five_drafts_pass_check_and_publish(&mut session, &made)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ti_lm2596s_ktt0005b_stepped_custom_thermal_flange_and_paste_windows_pass() -> TestResult {
+        let mut session = Session::fixture(Engine::default());
+        let rev = session.engine().revision();
+        // TI KTT0005B (DDPAK / TO-263-5): 5 rectangular leads + 1 stepped closed-polygon
+        // exposed thermal flange with explicit solder-paste stencil windows.
+        let lead_ys = [-3.40, -1.70, 0.0, 1.70, 3.40];
+        let mut terminals: Vec<CustomTerminalSpec> = lead_ys
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| CustomTerminalSpec {
+                designation: (i + 1).to_string(),
+                contact_mm: [-6.60, y],
+            })
+            .collect();
+        terminals.push(CustomTerminalSpec {
+            designation: "TAB".into(),
+            contact_mm: [2.20, 0.0],
+        });
+        let pads: Vec<PadRow> = lead_ys
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| {
+                let n = (i + 1).to_string();
+                smd_pad(&n, -6.60, y, 2.40, 1.10, Some(&n))
+            })
+            .collect();
+
+        // Stepped notched DDPAK flange outline in pad-local mm (8 vertices).
+        let stepped_flange = CustomPadRow {
+            number: "TAB".into(),
+            at: [2.20, 0.0],
+            outline: vec![
+                [-4.20, -4.40],
+                [2.00, -4.40],
+                [2.00, -5.40],
+                [4.60, -5.40],
+                [4.60, 5.40],
+                [2.00, 5.40],
+                [2.00, 4.40],
+                [-4.20, 4.40],
+            ],
+            side: PadSide::Top,
+            terminal: Some("TAB".into()),
+            mechanical: false,
+            exposed_thermal: true,
+            paste_windows: vec![
+                PasteWindowSpec {
+                    at: [-1.50, -2.00],
+                    size: [3.20, 3.00],
+                },
+                PasteWindowSpec {
+                    at: [-1.50, 2.00],
+                    size: [3.20, 3.00],
+                },
+                PasteWindowSpec {
+                    at: [2.50, -2.20],
+                    size: [2.80, 3.40],
+                },
+                PasteWindowSpec {
+                    at: [2.50, 2.20],
+                    size: [2.80, 3.40],
+                },
+            ],
+        };
+
+        let params = CreateCustomPackageParams {
+            name: "TI LM2596S-5.0/NOPB KTT0005B".into(),
+            designator_prefix: "U".into(),
+            description: "DDPAK/TO-263-5 buck regulator with stepped thermal flange".into(),
+            provenance: "TI LM2596 datasheet KTT0005B drawing p. 45".into(),
+            package_code: Some("KTT0005B".into()),
+            mounting: MountingStyle::SurfaceMount,
+            envelope_mm: [10.16, 9.20, 4.57],
+            envelope_max_mm: Some([10.54, 9.65, 4.70]),
+            terminals,
+            pads,
+            custom_pads: vec![stepped_flange],
+            slots: Vec::new(),
+            holes: Vec::new(),
+            courtyard_mm: None,
+            dry_run: false,
+            expected_revision: rev,
+        };
+        let made = session.execute(Request::CreateCustomPackage(Box::new(params)))?;
+        verify_all_five_drafts_pass_check_and_publish(&mut session, &made)?;
+
+        let fp_id = rev_id(&made, 3)?;
+        let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
+        let Definition::Footprint(fp) = &fp_draft.definition else {
+            return Err("expected footprint draft".into());
+        };
+        assert_eq!(fp.pads.len(), 6);
+        let tab = fp
+            .pads
+            .iter()
+            .find(|p| p.number == "TAB")
+            .ok_or("missing TAB pad")?;
+        assert_eq!(tab.kind, PadKind::ExposedThermal);
+        assert!(matches!(tab.shape, PadShape::Custom { .. }));
+        assert!(matches!(&tab.paste, PasteRule::Windows(w) if w.len() == 4));
+        Ok(())
+    }
+
+    #[test]
+    fn smt_with_npth_locating_holes_passes() -> TestResult {
+        let mut session = Session::fixture(Engine::default());
+        let mut params = bme280_params(session.engine().revision(), false);
+        params.holes.push(HoleRow {
+            number: "MH1".into(),
+            at: pt(0.0, 0.0),
+            diameter: nm_mm(0.50),
+        });
+        let made = session.execute(Request::CreateCustomPackage(Box::new(params)))?;
+        verify_all_five_drafts_pass_check_and_publish(&mut session, &made)?;
+        Ok(())
+    }
+
+    #[test]
+    fn negative_validation_cases_refuse_cleanly_without_writing_drafts() -> TestResult {
+        let mut session = Session::fixture(Engine::default());
+        let rev = session.engine().revision();
+
+        // 1. Unlanded terminal.
+        let mut unlanded = bme280_params(rev, false);
+        unlanded.pads.pop();
+        must_refuse(
+            session.execute(Request::CreateCustomPackage(Box::new(unlanded))),
+            "unlanded",
+        )?;
+        assert!(session.engine().drafts().items.is_empty());
+
+        // 2. Unassigned non-mechanical pad.
+        let mut unassigned = bme280_params(rev, false);
+        unassigned.pads[0].terminal = None;
+        must_refuse(
+            session.execute(Request::CreateCustomPackage(Box::new(unassigned))),
+            "unassigned",
+        )?;
+        assert!(session.engine().drafts().items.is_empty());
+
+        // 3. surface_mount with electrical PTH drill.
+        let mut smt_with_pth = bme280_params(rev, false);
+        smt_with_pth.pads[0] = pth_pad("1", 1.025, 0.975, 0.50, 0.25, Some("1"));
+        must_refuse(
+            session.execute(Request::CreateCustomPackage(Box::new(smt_with_pth))),
+            "surface_mount",
+        )?;
+        assert!(session.engine().drafts().items.is_empty());
+
+        // 4. through_hole with only SMD pads.
+        let mut tht_with_smd = bme280_params(rev, false);
+        tht_with_smd.mounting = MountingStyle::ThroughHole;
+        must_refuse(
+            session.execute(Request::CreateCustomPackage(Box::new(tht_with_smd))),
+            "through_hole",
+        )?;
+        assert!(session.engine().drafts().items.is_empty());
+
+        // 5. Contact 5.0 mm away from its assigned pad (misnumbered / mirrored!).
+        let mut misnumbered = bme280_params(rev, false);
+        misnumbered.terminals[0].contact_mm = [-4.0, 0.975];
+        must_refuse(
+            session.execute(Request::CreateCustomPackage(Box::new(misnumbered))),
+            "outside assigned pad",
+        )?;
+        assert!(session.engine().drafts().items.is_empty());
+
+        // 6. Self-intersecting custom pad polygon.
+        let mut bowtie = bme280_params(rev, false);
+        bowtie.terminals.push(CustomTerminalSpec {
+            designation: "EP".into(),
+            contact_mm: [0.0, 0.0],
+        });
+        bowtie.custom_pads.push(CustomPadRow {
+            number: "EP".into(),
+            at: [0.0, 0.0],
+            outline: vec![[-0.4, -0.4], [0.4, 0.4], [0.4, -0.4], [-0.4, 0.4]],
+            side: PadSide::Top,
+            terminal: Some("EP".into()),
+            mechanical: false,
+            exposed_thermal: true,
+            paste_windows: Vec::new(),
+        });
+        must_refuse(
+            session.execute(Request::CreateCustomPackage(Box::new(bowtie))),
+            "self-intersect",
+        )?;
+        assert!(session.engine().drafts().items.is_empty());
+
+        // 7. Explicit courtyard smaller than pads/envelope.
+        let mut small_cy = bme280_params(rev, false);
+        small_cy.courtyard_mm = Some([1.0, 1.0]);
+        must_refuse(
+            session.execute(Request::CreateCustomPackage(Box::new(small_cy))),
+            "courtyard_mm",
+        )?;
+        assert!(session.engine().drafts().items.is_empty());
+
+        // 8. Stale expected_revision refused even on dry_run: true.
+        let stale = bme280_params(rev + 99, true);
+        let err = session
+            .execute(Request::CreateCustomPackage(Box::new(stale)))
+            .err()
+            .ok_or("expected stale_revision error")?;
+        assert_eq!(err.diagnostic().code, "stale_revision");
+        Ok(())
+    }
+
+    #[test]
+    fn front_door_rehearse_and_respond_both_work_for_custom_package() -> TestResult {
+        use crate::gate::Caller;
+        let mut session = Session::fixture(Engine::default());
+        let rev = session.engine().revision();
+        let params = bme280_params(rev, false);
+        let req = json!({
+            "command": "library.create_custom_package",
+            "params": params,
+        });
+
+        // Front-door dry_run via Session::rehearse validates without changing the project.
+        let rehearsed = session.rehearse(Caller::Operator, req.clone());
+        assert_eq!(rehearsed["ok"], true, "{rehearsed}");
+        assert_eq!(rehearsed["result"]["dry_run"], true, "{rehearsed}");
+        assert_eq!(rehearsed["result"]["revision"], rev, "{rehearsed}");
+        assert!(session.engine().drafts().items.is_empty());
+
+        // Front-door real call via Session::respond commits all 5 drafts.
+        let applied = session.respond(Caller::Operator, req);
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(applied["result"]["revision"], rev + 1, "{applied}");
+        assert_eq!(
+            applied["result"]["outcome"]["report"]["root"]["kind"],
+            "component"
+        );
+        assert_eq!(session.engine().drafts().items.len(), 5);
+        Ok(())
+    }
+}

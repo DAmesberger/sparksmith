@@ -261,6 +261,10 @@ impl Session {
                 "can_redo": self.engine.can_redo(),
             }));
         }
+        if let Request::CreateCustomPackage(mut params) = request {
+            params.dry_run = true;
+            return self.create_custom_package(*params);
+        }
         // Publishing to the online library: its findings and what it would
         // do, without the network.
         if let Request::PublishToRegistry(params) = &request {

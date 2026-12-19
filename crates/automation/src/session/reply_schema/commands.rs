@@ -423,6 +423,20 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
         BodyFit => generators::body_fit(cx),
         MakeBody => generators::make_body(cx),
         GeneratePart => generators::generate_part(cx),
+        CreateCustomPackage => {
+            let mut r = cx.document();
+            required(
+                &mut r,
+                "outcome",
+                cx.typed::<super::super::custom_package::CustomPackageOutcome>(),
+            );
+            required(
+                &mut r,
+                "pad_report",
+                cx.typed::<sparksmith_core::library::pad_table::PadTableReport>(),
+            );
+            r
+        }
     }
 }
 
