@@ -228,13 +228,211 @@ fn continues(lines: &[Vec<String>], state: &State) -> bool {
         })
 }
 
+/// Review-only evidence locations that must NEVER auto-settle via
+/// `single_verified` or emit an automatic `recommended` choice (so headless
+/// `--accept-recommended` runs stop for explicit human confirmation).
+const UNLABELLED_NUMERIC_LOCATION: &str = "unlabelled number on page (confirm identity)";
+const NON_MPN_LABEL_LOCATION: &str = "non-part-number field on page (confirm identity)";
+const FALLBACK_REVIEW_LOCATION: &str = "page text outside ordering table (confirm identity)";
+
+fn is_review_only_location(location: &str) -> bool {
+    matches!(
+        location,
+        UNLABELLED_NUMERIC_LOCATION | NON_MPN_LABEL_LOCATION | FALLBACK_REVIEW_LOCATION
+    ) || location.contains("visual review")
+}
+
+/// Classification of the label immediately preceding a candidate match on the
+/// same line (within the closest preceding tokens).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LabelKind {
+    PositiveIdentity,
+    NonMpnMetadata,
+    None,
+}
+
+/// Inspect the closest tokens before `match_start` on `line_words` to see
+/// whether the match sits directly under a positive part/order-number label
+/// (e.g. `Part Number`, `SPN`, `Order Code`) or a non-MPN metadata label
+/// (e.g. `Document number`, `Table`, `Figure`, `Revision`, `Page`).
+fn label_before(line_words: &[String], match_start: usize) -> LabelKind {
+    let before = &line_words[..match_start.min(line_words.len())];
+    // Walk backwards over the closest 4 tokens (skipping bare punctuation separators like `|` or `-`).
+    let mut recent: Vec<&str> = Vec::with_capacity(4);
+    for w in before.iter().rev() {
+        let s = w.as_str();
+        if matches!(s, "|" | "-" | "–" | "—" | ":" | "=" | "/") {
+            continue;
+        }
+        recent.push(s);
+        if recent.len() == 4 {
+            break;
+        }
+    }
+    if recent.is_empty() {
+        return LabelKind::None;
+    }
+    let is_pos_single = |w: &str| {
+        matches!(
+            w,
+            "spn" | "mpn" | "p/n" | "pn" | "orderable" | "sap"
+        )
+    };
+    let is_pos_pair = |prev: &str, curr: &str| {
+        matches!(
+            (prev, curr),
+            ("part", "number" | "no" | "num" | "#" | "id" | "code")
+                | ("sales", "part" | "number" | "no")
+                | ("order" | "ordering", "code" | "number" | "no" | "part" | "id")
+                | ("orderable", "part" | "device" | "code" | "number")
+                | ("catalog" | "catalogue" | "cat", "number" | "no" | "code")
+                | ("type" | "model" | "product" | "article" | "item" | "material", "number" | "no" | "code")
+                | ("commercial" | "device", "code" | "part" | "number")
+        )
+    };
+    let is_neg_single = |w: &str| {
+        matches!(
+            w,
+            "docid"
+                | "revision"
+                | "rev"
+                | "table"
+                | "figure"
+                | "fig"
+                | "section"
+                | "page"
+                | "chapter"
+                | "appendix"
+                | "errata"
+        )
+    };
+    let is_neg_pair = |prev: &str, curr: &str| {
+        matches!(
+            (prev, curr),
+            (
+                "document"
+                    | "doc"
+                    | "literature"
+                    | "publication"
+                    | "datasheet"
+                    | "reference"
+                    | "ref"
+                    | "drawing"
+                    | "dwg"
+                    | "report",
+                "number" | "no" | "id" | "code" | "ref"
+            ) | ("release", "date")
+                | ("document", "revision" | "release")
+        )
+    };
+    // Immediate preceding label (i == 0) decides non-MPN metadata so headers
+    // like `Table 1: SN74HC595DR Ordering Information` or `Page 1 LM358DR` do
+    // not falsely taint a real alphanumeric MPN that follows the table/page
+    // number, while `Table 36`, `Page 44`, and `Document number: BST-...` are
+    // caught precisely.
+    if recent.len() >= 2 && is_neg_pair(recent[1], recent[0]) {
+        return LabelKind::NonMpnMetadata;
+    }
+    if is_neg_single(recent[0]) {
+        return LabelKind::NonMpnMetadata;
+    }
+    // Check positive identity at i == 0, and at i == 1 only across a single
+    // non-numeric modifier word (e.g. `Part Number (Mfr): 0 273 141 185`),
+    // never across a preceding digit/code token.
+    let pos_limit = if recent.len() >= 2 && class(recent[0]) == 'w' {
+        2
+    } else {
+        1
+    };
+    for i in 0..pos_limit {
+        let curr = recent[i];
+        if i + 1 < recent.len() && is_pos_pair(recent[i + 1], curr) {
+            return LabelKind::PositiveIdentity;
+        }
+        if is_pos_single(curr) {
+            return LabelKind::PositiveIdentity;
+        }
+    }
+    LabelKind::None
+}
+
+/// Whether `line_words` sits in a detected ordering table whose header names
+/// an identity / orderable-part column.
+fn in_ordering_identity_table(
+    line_words: &[String],
+    table: Option<&(String, Vec<String>)>,
+) -> bool {
+    let Some((rows, header)) = table else {
+        return false;
+    };
+    if rows.is_empty() || shape(line_words) != *rows {
+        return false;
+    }
+    header.iter().any(|h| {
+        matches!(
+            h.as_str(),
+            "part"
+                | "order"
+                | "ordering"
+                | "orderable"
+                | "mpn"
+                | "spn"
+                | "p/n"
+                | "pn"
+                | "code"
+                | "device"
+                | "model"
+                | "type"
+                | "catalog"
+                | "catalogue"
+                | "number"
+                | "no"
+                | "product"
+                | "material"
+        )
+    })
+}
+
+/// Whether a page's text carries an explicit ordering/packaging section
+/// heading (e.g. `Ordering Information`, `Packaging Information`, `Orderable
+/// Part Numbers`) so a continuation page in a flattened/single-line PDF is
+/// recognized as anchored to the ordering section during fallback scan.
+fn page_has_ordering_heading(words: &[String]) -> bool {
+    words.windows(2).any(|w| {
+        matches!(
+            (w[0].as_str(), w[1].as_str()),
+            ("ordering", "information" | "info" | "code" | "codes" | "guide" | "table")
+                | ("orderable", "part" | "parts" | "device" | "devices" | "number" | "numbers")
+                | ("packaging", "information" | "info")
+                | ("part", "numbering")
+                | ("order", "information" | "code" | "codes")
+        )
+    })
+}
+
+/// How strongly a printed match on a page establishes MPN identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchStatus {
+    /// Confirmed by an explicit positive part-number label or ordering table
+    /// (or an unflagged alphanumeric MPN).
+    Verified = 3,
+    /// Matched directly under a non-MPN metadata label (e.g. `Document number`,
+    /// `Table`, `Revision`).
+    NonMpnLabel = 2,
+    /// Purely numeric match with no identity label or ordering-table column
+    /// (e.g. pin diagram labels `5 6 7 8`, page number `44`).
+    UnlabelledNumeric = 1,
+}
+
 /// The best rank `page` of `text` prints one of `decision`'s numbers at:
 /// its runs with a digit, as [`number_decision`] holds a part number has
-/// (the maker's name, printed on the title page, is no hit). Respects both
-/// line and multi-space/tab cell boundaries so adjacent columns are never
-/// concatenated into a false match.
+/// (the maker's name, printed on the title page, is no hit). Respects line
+/// and multi-space/tab cell boundaries, disqualifies non-MPN metadata fields
+/// (`Document number`, `Table`, `Revision`), and gates pure-numeric candidates
+/// on explicit identity context so unrelated bitfields/pin rows never match.
 fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u32> {
-    let raw_lines = raw_lines_of(text, page);
+    let pages = pages_of(text);
+    let page_tok = pages.iter().find(|p| p.page == page)?;
     let mut best = None;
     for candidate in decision
         .candidates
@@ -242,23 +440,30 @@ fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u
         .filter(|c| has_digit(&c.value))
     {
         let run: Vec<String> = candidate.value.split_whitespace().map(word).collect();
-        for raw in &raw_lines {
-            let line_words: Vec<String> = raw
-                .split_whitespace()
-                .map(word)
-                .filter(|w| !w.is_empty())
-                .collect();
-            let cells = split_cells(raw);
+        let pure_numeric = !has_letter(&candidate.value);
+        for line in &page_tok.lines {
             let mut offset = 0usize;
-            for cell in &cells {
+            for cell in &line.cells {
                 if let Some((at, end)) = printed_span_in_cell(cell, &run) {
                     let abs_at = offset + at;
                     let abs_end = offset + end;
-                    let score = if !rows.is_empty() && shape(&line_words) == rows {
+                    let label = label_before(&line.words, abs_at);
+                    if label == LabelKind::NonMpnMetadata {
+                        offset += cell.len();
+                        continue;
+                    }
+                    let in_table = in_ordering_identity_table(&line.words, page_tok.table.as_ref());
+                    if pure_numeric && label != LabelKind::PositiveIdentity && !in_table {
+                        offset += cell.len();
+                        continue;
+                    }
+                    let score = if (!rows.is_empty() && shape(&line.words) == rows)
+                        || label == LabelKind::PositiveIdentity
+                    {
                         2
                     } else {
-                        let before = abs_at.checked_sub(1).and_then(|k| line_words.get(k));
-                        let after = line_words.get(abs_end);
+                        let before = abs_at.checked_sub(1).and_then(|k| line.words.get(k));
+                        let after = line.words.get(abs_end);
                         let value = |w: Option<&String>| w.is_some_and(|w| class(w) != 'w');
                         u32::from(value(before) || value(after))
                     };
@@ -269,27 +474,6 @@ fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u
         }
     }
     best
-}
-
-/// Raw non-empty lines belonging to `page` of `text`.
-fn raw_lines_of(text: &str, page: u32) -> Vec<&str> {
-    let mut on = false;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if let Some(number) = line
-            .trim()
-            .strip_prefix("=== page ")
-            .and_then(|rest| rest.strip_suffix(" ==="))
-            .and_then(|n| n.trim().parse::<u32>().ok())
-        {
-            on = number == page;
-            continue;
-        }
-        if on && !line.trim().is_empty() {
-            out.push(line);
-        }
-    }
-    out
 }
 
 /// The pages read for the names: the title page and the ordering table.
@@ -389,17 +573,25 @@ fn split_cells(line: &str) -> Vec<Vec<String>> {
     cells
 }
 
-/// Parsed tokens of one page: both flattened page words (for non-numeric
-/// multi-word names/quotes) and line/cell-scoped token lists (for numeric and
-/// space-grouped identifier matching without crossing line or column gaps).
-struct PageTokens {
-    page: u32,
+/// One line of extracted page text: its full word sequence plus layout cells
+/// split on tabs / 2+ spaces so adjacent table columns are never concatenated.
+struct PageLine {
     words: Vec<String>,
     cells: Vec<Vec<String>>,
 }
 
-/// The words and layout cells of each page of `text`, as the document-text
-/// entry marks pages (`=== page N ===`).
+/// Parsed tokens of one page: flattened words (for non-numeric multi-word
+/// names/quotes), line/cell-scoped token lists (for numeric & identity-context
+/// matching), and the page's detected ordering table (if any).
+struct PageTokens {
+    page: u32,
+    words: Vec<String>,
+    lines: Vec<PageLine>,
+    table: Option<(String, Vec<String>)>,
+}
+
+/// The words, lines, layout cells, and ordering table of each page of `text`,
+/// as the document-text entry marks pages (`=== page N ===`).
 fn pages_of(text: &str) -> Vec<PageTokens> {
     let mut pages: Vec<PageTokens> = Vec::new();
     for line in text.lines() {
@@ -412,17 +604,29 @@ fn pages_of(text: &str) -> Vec<PageTokens> {
             pages.push(PageTokens {
                 page: number,
                 words: Vec::new(),
-                cells: Vec::new(),
+                lines: Vec::new(),
+                table: None,
             });
             continue;
         }
         if let Some(cur) = pages.last_mut() {
             let cells = split_cells(line);
-            for cell in cells {
-                cur.words.extend(cell.iter().cloned());
-                cur.cells.push(cell);
+            if !cells.is_empty() {
+                let mut line_words = Vec::new();
+                for cell in &cells {
+                    line_words.extend(cell.iter().cloned());
+                }
+                cur.words.extend(line_words.iter().cloned());
+                cur.lines.push(PageLine {
+                    words: line_words,
+                    cells,
+                });
             }
         }
+    }
+    for p in &mut pages {
+        let all_lines: Vec<Vec<String>> = p.lines.iter().map(|l| l.words.clone()).collect();
+        p.table = table_of(&all_lines);
     }
     pages
 }
@@ -490,49 +694,98 @@ fn printed_on(page: &[String], words: &[String]) -> bool {
     !words.is_empty() && page.windows(words.len()).any(|w| w == words)
 }
 
-/// Matched runs of `name`'s words with the first matching page and exact
-/// space-joined printed tokens from that page. Digit-bearing runs match
-/// strictly inside a single line/cell with whole numeric identifier boundaries.
+/// One matched run from `state.part` on a page, with its exact printed quote,
+/// identity verification status, and whether an explicit positive identity
+/// label (`Part Number`, `SPN`, `Order Code`, etc.) directly preceded it.
+struct MatchedRun {
+    value: String,
+    page: u32,
+    quote: String,
+    status: MatchStatus,
+    explicit_label: bool,
+}
+
+/// Matched runs of `name`'s words with the best matching page, exact
+/// space-joined printed tokens, and identity-context classification.
+/// Digit-bearing runs match strictly inside a single line/cell with whole
+/// numeric identifier boundaries; non-MPN labels (`Document number`, `Table`,
+/// `Revision`) disqualify auto-verification, and pure-numeric runs require
+/// positive identity context (`Part Number`, `SPN`, ordering-table column).
 fn printed_runs_quoted(
     name: &[&str],
     pages: &[PageTokens],
     on: &[u32],
-) -> Vec<(String, u32, String)> {
+) -> Vec<MatchedRun> {
     let words: Vec<String> = name.iter().map(|w| word(w)).collect();
-    let mut runs: Vec<(usize, usize, u32, String)> = Vec::new();
+    let mut runs: Vec<(usize, usize, u32, String, MatchStatus, bool)> = Vec::new();
     for length in (1..=words.len()).rev() {
         for from in 0..=words.len() - length {
             let to = from + length;
-            if runs.iter().any(|(a, b, _, _)| *a <= from && to <= *b) {
+            if runs.iter().any(|(a, b, _, _, _, _)| *a <= from && to <= *b) {
                 continue;
             }
             let slice = &words[from..to];
             let has_any_digit = slice.iter().any(|w| has_digit(w));
-            let found = pages
-                .iter()
-                .filter(|p| on.is_empty() || on.contains(&p.page))
-                .find_map(|p| {
-                    if has_any_digit {
-                        p.cells.iter().find_map(|cell| {
-                            printed_span_in_cell(cell, slice)
-                                .map(|(s, e)| (p.page, cell[s..e].join(" ")))
-                        })
-                    } else if let Some(at) =
-                        p.words.windows(slice.len()).position(|w| w == slice)
-                    {
-                        Some((p.page, p.words[at..at + slice.len()].join(" ")))
-                    } else {
-                        None
+            let has_any_letter = slice.iter().any(|w| has_letter(w));
+            let mut best: Option<(u32, String, MatchStatus, bool)> = None;
+            for p in pages.iter().filter(|p| on.is_empty() || on.contains(&p.page)) {
+                if has_any_digit {
+                    for line in &p.lines {
+                        let mut offset = 0usize;
+                        for cell in &line.cells {
+                            if let Some((s, e)) = printed_span_in_cell(cell, slice) {
+                                let abs_start = offset + s;
+                                let label = label_before(&line.words, abs_start);
+                                let in_table =
+                                    in_ordering_identity_table(&line.words, p.table.as_ref());
+                                let (status, explicit) = match label {
+                                    LabelKind::PositiveIdentity => (MatchStatus::Verified, true),
+                                    LabelKind::NonMpnMetadata => (MatchStatus::NonMpnLabel, false),
+                                    LabelKind::None => {
+                                        if has_any_letter || in_table {
+                                            (MatchStatus::Verified, false)
+                                        } else {
+                                            (MatchStatus::UnlabelledNumeric, false)
+                                        }
+                                    }
+                                };
+                                let quote = cell[s..e].join(" ");
+                                let better = best.as_ref().is_none_or(|(_, _, bs, be)| {
+                                    (status, explicit) > (*bs, *be)
+                                });
+                                if better {
+                                    best = Some((p.page, quote, status, explicit));
+                                }
+                            }
+                            offset += cell.len();
+                        }
                     }
-                });
-            if let Some((page, quote)) = found {
-                runs.push((from, to, page, quote));
+                } else if let Some(at) =
+                    p.words.windows(slice.len()).position(|w| w == slice)
+                    && best.is_none()
+                {
+                    best = Some((
+                        p.page,
+                        p.words[at..at + slice.len()].join(" "),
+                        MatchStatus::Verified,
+                        false,
+                    ));
+                }
+            }
+            if let Some((page, quote, status, explicit)) = best {
+                runs.push((from, to, page, quote, status, explicit));
             }
         }
     }
-    runs.sort_by_key(|(from, _, _, _)| *from);
+    runs.sort_by_key(|(from, _, _, _, _, _)| *from);
     runs.into_iter()
-        .map(|(from, to, page, quote)| (name[from..to].join(" "), page, quote))
+        .map(|(from, to, page, quote, status, explicit_label)| MatchedRun {
+            value: name[from..to].join(" "),
+            page,
+            quote,
+            status,
+            explicit_label,
+        })
         .collect()
 }
 
@@ -542,7 +795,7 @@ fn printed_runs_quoted(
 fn printed_runs(name: &[&str], pages: &[PageTokens], on: &[u32]) -> Vec<(String, u32)> {
     printed_runs_quoted(name, pages, on)
         .into_iter()
-        .map(|(run, page, _)| (run, page))
+        .map(|m| (m.value, m.page))
         .collect()
 }
 
@@ -600,7 +853,10 @@ fn visual_number_decision(state: &State, page: u32) -> Decision {
 
 /// The part number's decision: each run of the name the ordering table
 /// (else the title page) prints, excluding digitless manufacturer-only words
-/// whenever `state.part` carries a digit-bearing part/order code.
+/// whenever `state.part` carries a digit-bearing part/order code. Unlabelled
+/// pure-numeric hits, non-MPN metadata fields (`Document number`, `Table`),
+/// and unanchored fallback hits are marked review-only so they never
+/// auto-settle or auto-recommend.
 fn number_decision(state: &State, text: &str, page: u32) -> Decision {
     let name: Vec<&str> = state.part.split_whitespace().collect();
     let pages = pages_of(text);
@@ -609,16 +865,18 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
         // A manufacturer heading like "Bosch Sensortec" must never be offered
         // or auto-settled as the MPN when the requested part carries a
         // digit-bearing part/order code (e.g. "0273141185").
-        runs.retain(|(run, _, _)| has_digit(run));
+        runs.retain(|m| has_digit(&m.value));
     }
-    // A part number has a digit; a maker's name seldom does.
-    runs.sort_by_key(|(run, _, _)| !has_digit(run));
+    // Prefer identity-verified digit-bearing matches first.
+    runs.sort_by_key(|m| (m.status != MatchStatus::Verified, !has_digit(&m.value)));
     runs.truncate(MAX_CANDIDATES);
-    let location = if state.pages.ordering > 0 {
-        "ordering table"
-    } else {
-        "title page"
-    };
+    let fallback_page = state.number_search == 2;
+    let fallback_anchored_table = fallback_page && state.number_best[1] >= 2;
+    let fallback_ordering_page = fallback_page
+        && pages
+            .iter()
+            .find(|p| p.page == page)
+            .is_some_and(|p| page_has_ordering_heading(&p.words));
     Decision {
         id: "part/number".into(),
         kind: KIND_NUMBER.into(),
@@ -628,16 +886,59 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
         )),
         candidates: runs
             .into_iter()
-            .map(|(run, page, quote)| {
-                let shown = if quote.eq_ignore_ascii_case(&run) {
-                    run.clone()
+            .map(|m| {
+                let shown = if m.quote.eq_ignore_ascii_case(&m.value) {
+                    m.value.clone()
                 } else {
-                    quote
+                    m.quote.clone()
+                };
+                let (location, title) = match m.status {
+                    MatchStatus::NonMpnLabel => (
+                        NON_MPN_LABEL_LOCATION,
+                        format!(
+                            "{} (non-part-number field \"{shown}\" on page {} — confirm identity)",
+                            m.value, m.page
+                        ),
+                    ),
+                    MatchStatus::UnlabelledNumeric => (
+                        UNLABELLED_NUMERIC_LOCATION,
+                        format!(
+                            "{} (unlabelled digits \"{shown}\" on page {} — confirm identity)",
+                            m.value, m.page
+                        ),
+                    ),
+                    MatchStatus::Verified => {
+                        let anchored = fallback_anchored_table
+                            || m.explicit_label
+                            || (fallback_ordering_page && has_letter(&m.value));
+                        if fallback_page && !anchored {
+                            (
+                                FALLBACK_REVIEW_LOCATION,
+                                format!(
+                                    "{} (found on page {} outside ordering table — confirm identity)",
+                                    m.value, m.page
+                                ),
+                            )
+                        } else {
+                            let loc = if fallback_page {
+                                if m.explicit_label {
+                                    "part number field"
+                                } else {
+                                    "ordering table"
+                                }
+                            } else if state.pages.ordering > 0 {
+                                "ordering table"
+                            } else {
+                                "title page"
+                            };
+                            (loc, format!("{}, as page {} prints it", m.value, m.page))
+                        }
+                    }
                 };
                 Candidate {
-                    title: crate::pins::cut(format!("{run}, as page {page} prints it")),
-                    evidence: vec![on_page(state, page, location, &shown)],
-                    value: run,
+                    title: crate::pins::cut(title),
+                    evidence: vec![on_page(state, m.page, location, &shown)],
+                    value: m.value,
                 }
             })
             .collect(),
@@ -1565,16 +1866,32 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 place: PLACE_CHAT.into(),
             }
         }
-        "pub-number" | "pub-maker" | "pub-ask" | "pub-folder" => Request::Decide {
-            id,
-            decision: state.asking.clone()?,
-            recommended: state
-                .asking
-                .as_ref()
-                .and_then(|d| d.candidates.first())
-                .map(|c| c.value.clone())
-                .unwrap_or_default(),
-        },
+        "pub-number" | "pub-maker" | "pub-ask" | "pub-folder" => {
+            let decision = state.asking.clone()?;
+            let recommended = if what == "pub-number"
+                && decision.candidates.first().is_some_and(|c| {
+                    c.evidence
+                        .iter()
+                        .all(|e| is_review_only_location(&e.location))
+                })
+            {
+                // Review-only MPN matches (unlabelled numbers, non-MPN metadata
+                // fields like Document number / Table, unanchored fallback hits,
+                // or visual-only pages) must emit NO automatic recommendation.
+                String::new()
+            } else {
+                decision
+                    .candidates
+                    .first()
+                    .map(|c| c.value.clone())
+                    .unwrap_or_default()
+            };
+            Request::Decide {
+                id,
+                decision,
+                recommended,
+            }
+        }
         "pub-part" => call(
             "library.draft_part",
             crate::ratings::draft_params(state),
@@ -1874,7 +2191,11 @@ fn single_verified(decision: &Decision) -> Option<(&Candidate, u32)> {
     let page = only
         .evidence
         .iter()
-        .find(|e| e.source == Source::Document && e.page > 0)
+        .find(|e| {
+            e.source == Source::Document
+                && e.page > 0
+                && !is_review_only_location(&e.location)
+        })
         .map(|e| e.page)?;
     Some((only, page))
 }
@@ -2942,6 +3263,124 @@ mod tests {
             printed_runs(&["02731411851000"], &across_cols, &[]).is_empty(),
             "must never concatenate adjacent table columns across multi-space gap"
         );
+
+        // 8. RC11 identity-context & non-MPN anti-label negative controls:
+        //    pin labels (5 6 7 8 / 4 3 2 1), page number (44), table number (36),
+        //    and alphanumeric document ID (Document number: BST-BME280-DS001-23)
+        //    must NEVER auto-settle and MUST emit recommended == "".
+        let p44 = page(
+            44,
+            "Bosch Sensortec | BME280 Data sheet 44 | 60\n\
+             Modifications reserved  Document number: BST-BME280-DS001-23 Revision_1.23_012022\n\
+             7.7 Marking\n\
+             Table 36: Marking of mass production parts\n\
+             5 6 7 8\n\
+             4 3 2 1\n\
+             BME280 (part number 0 273 141 185)",
+        );
+        // Real part number on p.44 (`part number 0 273 141 185`), both compact
+        // and space-grouped, STILL auto-settles!
+        for good_part in ["Bosch Sensortec 0273141185", "Bosch Sensortec 0 273 141 185"] {
+            let mut good_p44 = crate::tests::started(good_part)?;
+            good_p44.pages.document = "bme280.pdf".into();
+            good_p44.pages.ordering = 44;
+            let good_dec = number_decision(&good_p44, &p44, 44);
+            assert!(
+                single_verified(&good_dec).is_some(),
+                "labelled `(part number 0 273 141 185)` for {good_part} on p.44 must remain verified: {:?}",
+                good_dec.candidates
+            );
+            let _ = settle_number(&mut good_p44, good_dec);
+            assert!(!good_p44.mpn.is_empty());
+        }
+        // Alphanumeric MPNs after `Table 1:` or `Data sheet:` must NOT be falsely
+        // flagged as non-MPN metadata.
+        let p_title = page(
+            1,
+            "Product Data sheet: LM358DR\n\
+             Table 1: SN74HC595DR Ordering Information",
+        );
+        for (part, expected) in [
+            ("TI LM358DR", "LM358DR"),
+            ("TI SN74HC595DR", "SN74HC595DR"),
+        ] {
+            let mut ok = crate::tests::started(part)?;
+            ok.pages.document = "ti.pdf".into();
+            ok.pages.ordering = 1;
+            let dec = number_decision(&ok, &p_title, 1);
+            assert!(
+                single_verified(&dec).is_some(),
+                "real alphanumeric MPN {part} after title/table number must verify: {:?}",
+                dec.candidates
+            );
+            let _ = settle_number(&mut ok, dec);
+            assert_eq!(ok.mpn, expected);
+        }
+
+        for bogus in [
+            "Bosch Sensortec 5678",
+            "Bosch Sensortec 4321",
+            "Bosch Sensortec 44",
+            "Bosch Sensortec 36",
+            "Bosch Sensortec BST-BME280-DS001-23",
+        ] {
+            let mut st = crate::tests::started(bogus)?;
+            st.pages.document = "bme280.pdf".into();
+            st.pages.ordering = 44;
+            let dec = number_decision(&st, &p44, 44);
+            assert!(
+                single_verified(&dec).is_none(),
+                "{bogus} must NEVER auto-verify on p.44: {:?}",
+                dec.candidates
+            );
+            let reqs = settle_number(&mut st, dec);
+            assert!(
+                st.mpn.is_empty(),
+                "{bogus} must NEVER auto-settle state.mpn, got {:?}",
+                st.mpn
+            );
+            let Some(Request::Decide { recommended, .. }) = reqs.first() else {
+                return Err(format!("expected review-only Decide for {bogus}, got {reqs:?}"));
+            };
+            assert!(
+                recommended.is_empty(),
+                "{bogus} must have NO automatic recommendation (even for --accept-recommended), got {recommended:?}"
+            );
+        }
+
+        // 9. RC11 fallback negative control (BMP280 oversampling bits `010` on p.13):
+        //    page_rank must return None for unlabelled numeric bitfield `010`.
+        let p13_bmp = page(
+            13,
+            "Table 5: osrs_t[2:0] settings\n\
+             Oversampling setting  osrs_t[2:0]  Measurement\n\
+             x2  010  17 bit / 0.0025 C",
+        );
+        let mut bmp = crate::tests::started("Bosch Sensortec 010")?;
+        bmp.pages.document = "bmp280.pdf".into();
+        bmp.pages.ordering = 34;
+        let bmp_dec = number_decision(&bmp, &p13_bmp, 13);
+        assert!(
+            page_rank(&p13_bmp, 13, &bmp_dec, "").is_none(),
+            "unlabelled oversampling bits 010 on p.13 must NEVER score in fallback page_rank"
+        );
+        // And an unanchored alphanumeric fallback hit (number_search == 2, best rank == 1)
+        // must be review-only (recommended == "") and NEVER labeled "ordering table".
+        let p13_alpha = page(13, "See register EXR-99X 0x10 for timing");
+        let mut fb = crate::tests::started("Vendor EXR-99X")?;
+        fb.pages.document = "doc.pdf".into();
+        fb.pages.ordering = 34;
+        fb.number_search = 2;
+        fb.number_best = [13, 1];
+        let fb_dec = number_decision(&fb, &p13_alpha, 13);
+        assert_eq!(fb_dec.candidates.len(), 1);
+        assert_eq!(fb_dec.candidates[0].evidence[0].location, FALLBACK_REVIEW_LOCATION);
+        assert!(single_verified(&fb_dec).is_none());
+        let fb_reqs = settle_number(&mut fb, fb_dec);
+        let Some(Request::Decide { recommended, .. }) = fb_reqs.first() else {
+            return Err(format!("expected review-only Decide for unanchored fallback, got {fb_reqs:?}"));
+        };
+        assert!(recommended.is_empty());
         Ok(())
     }
 }
