@@ -565,11 +565,18 @@ fn candidate_windows(page: &str) -> Vec<CandidateWindow> {
     windows
 }
 
+/// Exact fixed-point decimal (`value * 10^9`), avoiding all floating-point
+/// instructions in the deterministic integer-only WASM plugin profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Decimal(i128);
+
+const DECIMAL_SCALE_DIGITS: usize = 9;
+
 /// Parse a plain numeric table value (optional leading `+`/`-`/`−`/`–`/`‒`
-/// followed by ASCII digits and at most one decimal point). Rejects
-/// parenthesized footnotes like `(1)`, percentages like `*98.5%`, and tokens
-/// with attached units.
-fn parse_bare_f64(token: &str) -> Option<f64> {
+/// followed by ASCII digits and at most one decimal point) into an exact
+/// fixed-point [`Decimal`]. Rejects parenthesized footnotes like `(1)`,
+/// percentages like `*98.5%`, and tokens with attached units.
+fn parse_bare_decimal(token: &str) -> Option<Decimal> {
     let mut s = token.trim();
     if s.is_empty() {
         return None;
@@ -583,43 +590,47 @@ fn parse_bare_f64(token: &str) -> Option<f64> {
     } else {
         false
     };
-    let mut digits = 0usize;
-    let mut dots = 0usize;
-    for ch in s.chars() {
-        if ch.is_ascii_digit() {
-            digits += 1;
-        } else if ch == '.' {
-            dots += 1;
-        } else {
-            return None;
-        }
-    }
-    if digits == 0 || dots > 1 {
+    let (int_part, frac_part) = match s.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (s, ""),
+    };
+    if frac_part.contains('.') || (int_part.is_empty() && frac_part.is_empty()) {
         return None;
     }
-    let mag = s.parse::<f64>().ok()?;
-    if !mag.is_finite() {
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
-    Some(if neg { -mag } else { mag })
+    if frac_part.len() > DECIMAL_SCALE_DIGITS {
+        return None;
+    }
+    let mut mag: i128 = 0;
+    for b in int_part.bytes() {
+        mag = mag.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
+    }
+    for b in frac_part.bytes() {
+        mag = mag.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
+    }
+    for _ in frac_part.len()..DECIMAL_SCALE_DIGITS {
+        mag = mag.checked_mul(10)?;
+    }
+    let signed = if neg { mag.checked_neg()? } else { mag };
+    Some(Decimal(signed))
 }
 
 /// Parse a continuous range value (e.g. `1.62–3.63 V`, `-40 to +85 °C`,
 /// `2–6 V`) into `(min, max, unit)`.
-fn parse_range_endpoints(value: &str) -> Option<(f64, f64, &str)> {
+fn parse_range_endpoints(value: &str) -> Option<(Decimal, Decimal, &str)> {
     let (low, high) = split_range_text(value)?;
     let (low_num, low_unit) = split_number_unit(low)?;
     let (high_num, high_unit) = split_number_unit(high)?;
     if high_unit.is_empty() || (!low_unit.is_empty() && low_unit != high_unit) {
         return None;
     }
-    let lo = parse_bare_f64(low_num)?;
-    let hi = parse_bare_f64(high_num)?;
+    let lo = parse_bare_decimal(low_num)?;
+    let hi = parse_bare_decimal(high_num)?;
     (lo < hi).then_some((lo, hi, high_unit))
-}
-
-fn approx_eq(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
 }
 
 /// Allow spaced slash alternatives (`"1.8 / 3.3"`) ONLY when the claimed value
@@ -648,7 +659,7 @@ fn slash_alternatives_within_range(norm_value: &str, line: &str) -> bool {
         ) else {
             return false;
         };
-        let (Some(lv), Some(rv)) = (parse_bare_f64(left), parse_bare_f64(right)) else {
+        let (Some(lv), Some(rv)) = (parse_bare_decimal(left), parse_bare_decimal(right)) else {
             return false;
         };
         if !(lo < lv && lv < hi && lo < rv && rv < hi) {
@@ -766,7 +777,7 @@ fn is_condition_operator(tok: &str) -> bool {
 /// Extract numeric column values from `quote_slice` for range-bound and
 /// multi-variant column validation, skipping condition assignments (e.g.
 /// `TA = 25 °C`, `VIN = 4.3 V`) and parenthesized footnote markers (`(1)`).
-fn extract_range_row_numbers(quote_slice: &str, unit: &str) -> Vec<f64> {
+fn extract_range_row_numbers(quote_slice: &str, unit: &str) -> Vec<Decimal> {
     let tokens: Vec<&str> = quote_slice.split_whitespace().collect();
     let mut out = Vec::new();
     for (i, &tok) in tokens.iter().enumerate() {
@@ -780,7 +791,7 @@ fn extract_range_row_numbers(quote_slice: &str, unit: &str) -> Vec<f64> {
         if prev_is_cond || next_is_cmp {
             continue;
         }
-        if let Some(v) = parse_bare_f64(tok) {
+        if let Some(v) = parse_bare_decimal(tok) {
             let followed_by_cond_unit = tokens
                 .get(i + 2)
                 .is_some_and(|t| matches!(*t, "≤" | "≥" | "<" | ">"));
@@ -794,7 +805,7 @@ fn extract_range_row_numbers(quote_slice: &str, unit: &str) -> Vec<f64> {
                 (split_number_unit(a), split_number_unit(b))
             && (a_unit.is_empty() || a_unit == unit)
             && (b_unit.is_empty() || b_unit == unit)
-            && let (Some(av), Some(bv)) = (parse_bare_f64(a_num), parse_bare_f64(b_num))
+            && let (Some(av), Some(bv)) = (parse_bare_decimal(a_num), parse_bare_decimal(b_num))
         {
             out.push(av);
             out.push(bv);
@@ -803,7 +814,7 @@ fn extract_range_row_numbers(quote_slice: &str, unit: &str) -> Vec<f64> {
         if let Some((num, tok_unit)) = split_number_unit(tok)
             && !tok_unit.is_empty()
             && tok_unit == unit
-            && let Some(v) = parse_bare_f64(num)
+            && let Some(v) = parse_bare_decimal(num)
         {
             out.push(v);
         }
@@ -837,18 +848,15 @@ fn range_bounds_ok(norm_value: &str, quote_slice: &str, layout: ColumnLayout) ->
             let slice = &nums[target * chunk..(target + 1) * chunk];
             slice.len() >= 2
                 && slice.windows(2).all(|w| w[0] <= w[1])
-                && approx_eq(lo, slice[0])
-                && approx_eq(hi, slice[slice.len() - 1])
+                && lo == slice[0]
+                && hi == slice[slice.len() - 1]
         }
         ColumnLayout::Single => {
             let mut start = 0usize;
             for i in 1..=nums.len() {
                 if i == nums.len() || nums[i] < nums[i - 1] {
                     let group = &nums[start..i];
-                    if group.len() >= 2
-                        && approx_eq(lo, group[0])
-                        && approx_eq(hi, group[group.len() - 1])
-                    {
+                    if group.len() >= 2 && lo == group[0] && hi == group[group.len() - 1] {
                         return true;
                     }
                     start = i;
