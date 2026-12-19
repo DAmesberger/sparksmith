@@ -349,7 +349,7 @@ fn split_number_unit(text: &str) -> Option<(&str, &str)> {
     let trimmed = text.trim();
     let mut idx = 0;
     if let Some(first) = trimmed.chars().next()
-        && matches!(first, '+' | '-' | '\u{2212}' | '±')
+        && matches!(first, '+' | '-' | '\u{2212}' | '\u{2013}' | '\u{2012}' | '±')
     {
         idx += first.len_utf8();
     } else if trimmed.starts_with("+/-") {
@@ -440,11 +440,17 @@ fn numeric_tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// Normalize spaces and Unicode minus/en-dash for matching condition expressions against a source line.
+/// Normalize spaces and Unicode minus/en-dash/figure-dash for matching condition expressions against a source line.
 fn compact_condition(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_whitespace())
-        .map(|c| if matches!(c, '\u{2212}' | '\u{2013}') { '-' } else { c })
+        .map(|c| {
+            if matches!(c, '\u{2212}' | '\u{2013}' | '\u{2012}') {
+                '-'
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .to_ascii_lowercase()
 }
@@ -461,35 +467,72 @@ fn condition_key(conditions: &[String]) -> Vec<String> {
     key
 }
 
+/// Push one whitespace-delimited token into `out`, normalizing Unicode minus
+/// (`−`) unconditionally to ASCII `-`, and normalizing Unicode en-dash (`–`) /
+/// figure-dash (`‒`) to ASCII `-` only when used as a unary negative sign
+/// directly preceding an ASCII digit (e.g. `–40` -> `-40`, `–55` -> `-55`,
+/// `–40–85` -> `-40–85`), preserving infix range dashes such as `3.0–3.6`.
+fn push_normalized_word(out: &mut String, word: &str) {
+    let mut chars = word.chars().peekable();
+    let mut prev: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        let is_unary_dash = matches!(ch, '\u{2013}' | '\u{2012}')
+            && chars.peek().is_some_and(char::is_ascii_digit)
+            && prev.is_none_or(|p| {
+                !p.is_alphanumeric() && !matches!(p, ')' | ']' | '}' | '%' | '°')
+            });
+        let normalized = if ch == '\u{2212}' || is_unary_dash {
+            '-'
+        } else {
+            ch
+        };
+        out.push(normalized);
+        prev = Some(ch);
+    }
+}
+
 /// Collapse runs of whitespace (spaces, tabs, single line breaks, NBSP) to a
-/// single ASCII space and normalize Unicode minus (`−`) to ASCII `-`.
+/// single ASCII space and normalize Unicode minus (`−`) and unary en/figure
+/// dashes (`–`, `‒`) before digits to ASCII `-`.
 fn normalize_evidence(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for word in text.split_whitespace() {
         if !out.is_empty() {
             out.push(' ');
         }
-        for ch in word.chars() {
-            out.push(if ch == '\u{2212}' { '-' } else { ch });
-        }
+        push_normalized_word(&mut out, word);
     }
     out
 }
 
+struct CandidateWindow {
+    text: String,
+    /// 0-based line index of the first line of this window in `page.lines()`.
+    start_line: usize,
+}
+
+/// Maximum number of lines combined into one intra-paragraph table-row window.
+const MAX_WINDOW_LINES: usize = 10;
+
+/// Maximum normalized byte length of a multi-line intra-paragraph window.
+const MAX_WINDOW_CHARS: usize = 384;
+
 /// Split `page` into paragraphs separated by blank lines (never bridging across
-/// blank-line paragraph breaks), then yield each 1-, 2-, or 3-line sliding
-/// window normalized with [`normalize_evidence`].
-fn candidate_windows(page: &str) -> Vec<String> {
-    let mut paragraphs: Vec<Vec<&str>> = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
-    for raw in page.lines() {
+/// blank-line paragraph breaks), then yield normalized sliding windows inside
+/// each paragraph (1 line unconditionally, plus compact multi-line windows up
+/// to [`MAX_WINDOW_LINES`] lines and [`MAX_WINDOW_CHARS`] bytes for stacked
+/// table rows).
+fn candidate_windows(page: &str) -> Vec<CandidateWindow> {
+    let mut paragraphs: Vec<Vec<(usize, &str)>> = Vec::new();
+    let mut current: Vec<(usize, &str)> = Vec::new();
+    for (line_idx, raw) in page.lines().enumerate() {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             if !current.is_empty() {
                 paragraphs.push(core::mem::take(&mut current));
             }
         } else {
-            current.push(trimmed);
+            current.push((line_idx, trimmed));
         }
     }
     if !current.is_empty() {
@@ -499,24 +542,321 @@ fn candidate_windows(page: &str) -> Vec<String> {
     let mut windows = Vec::new();
     for para in &paragraphs {
         for start in 0..para.len() {
-            let max_len = 3.min(para.len() - start);
-            for len in 1..=max_len {
-                let mut joined = String::new();
-                for line in &para[start..start + len] {
-                    for word in line.split_whitespace() {
-                        if !joined.is_empty() {
-                            joined.push(' ');
-                        }
-                        for ch in word.chars() {
-                            joined.push(if ch == '\u{2212}' { '-' } else { ch });
-                        }
+            let max_len = MAX_WINDOW_LINES.min(para.len() - start);
+            let start_line = para[start].0;
+            let mut joined = String::new();
+            for (offset, &(_, line)) in para[start..start + max_len].iter().enumerate() {
+                for word in line.split_whitespace() {
+                    if !joined.is_empty() {
+                        joined.push(' ');
                     }
+                    push_normalized_word(&mut joined, word);
                 }
-                windows.push(joined);
+                if offset > 0 && joined.len() > MAX_WINDOW_CHARS {
+                    break;
+                }
+                windows.push(CandidateWindow {
+                    text: joined.clone(),
+                    start_line,
+                });
             }
         }
     }
     windows
+}
+
+/// Parse a plain numeric table value (optional leading `+`/`-`/`−`/`–`/`‒`
+/// followed by ASCII digits and at most one decimal point). Rejects
+/// parenthesized footnotes like `(1)`, percentages like `*98.5%`, and tokens
+/// with attached units.
+fn parse_bare_f64(token: &str) -> Option<f64> {
+    let mut s = token.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let neg = if let Some(rest) = s.strip_prefix(['-', '\u{2212}', '\u{2013}', '\u{2012}']) {
+        s = rest;
+        true
+    } else if let Some(rest) = s.strip_prefix('+') {
+        s = rest;
+        false
+    } else {
+        false
+    };
+    let mut digits = 0usize;
+    let mut dots = 0usize;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if ch == '.' {
+            dots += 1;
+        } else {
+            return None;
+        }
+    }
+    if digits == 0 || dots > 1 {
+        return None;
+    }
+    let mag = s.parse::<f64>().ok()?;
+    if !mag.is_finite() {
+        return None;
+    }
+    Some(if neg { -mag } else { mag })
+}
+
+/// Parse a continuous range value (e.g. `1.62–3.63 V`, `-40 to +85 °C`,
+/// `2–6 V`) into `(min, max, unit)`.
+fn parse_range_endpoints(value: &str) -> Option<(f64, f64, &str)> {
+    let (low, high) = split_range_text(value)?;
+    let (low_num, low_unit) = split_number_unit(low)?;
+    let (high_num, high_unit) = split_number_unit(high)?;
+    if high_unit.is_empty() || (!low_unit.is_empty() && low_unit != high_unit) {
+        return None;
+    }
+    let lo = parse_bare_f64(low_num)?;
+    let hi = parse_bare_f64(high_num)?;
+    (lo < hi).then_some((lo, hi, high_unit))
+}
+
+fn approx_eq(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+}
+
+/// Allow spaced slash alternatives (`"1.8 / 3.3"`) ONLY when the claimed value
+/// is a continuous `[min, max]` range and EVERY token adjacent to `" / "` on
+/// `line` is a plain bare number strictly inside `(min, max)` (e.g. a `Typ`
+/// column listing nominal operating rails inside continuous `[Min, Max]`
+/// bounds, such as `IOVDD 1.62 1.8 / 3.3 3.63 V` for `1.62–3.63 V`).
+///
+/// Single/nominal values, non-numeric slash alternatives (`"3.3 V / 5 V"`),
+/// and ranges whose endpoints touch or lie inside a slashed group stay strictly
+/// rejected.
+fn slash_alternatives_within_range(norm_value: &str, line: &str) -> bool {
+    let Some((lo, hi, _)) = parse_range_endpoints(norm_value) else {
+        return false;
+    };
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut saw_slash = false;
+    for (i, &tok) in tokens.iter().enumerate() {
+        if tok != "/" {
+            continue;
+        }
+        saw_slash = true;
+        let (Some(left), Some(right)) = (
+            i.checked_sub(1).and_then(|idx| tokens.get(idx)),
+            tokens.get(i + 1),
+        ) else {
+            return false;
+        };
+        let (Some(lv), Some(rv)) = (parse_bare_f64(left), parse_bare_f64(right)) else {
+            return false;
+        };
+        if !(lo < lv && lv < hi && lo < rv && rv < hi) {
+            return false;
+        }
+    }
+    saw_slash
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnLayout {
+    Single,
+    MultiVariant { total: usize, target: usize },
+    AmbiguousMultiVariant,
+}
+
+fn is_variant_header_token(tok: &str) -> bool {
+    let clean = tok.trim_matches(['(', ')', ':', ',', ';', '[', ']']);
+    clean.len() >= 4
+        && clean.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && clean.chars().any(|c| c.is_ascii_digit())
+}
+
+/// Detect whether the nearest table column header above `row_start_line` on
+/// `page` defines a single `MIN [NOM/TYP] MAX` column group or `K >= 2`
+/// ordered variant column groups (e.g. `SN54HC595  SN74HC595` above
+/// `MIN NOM MAX  MIN NOM MAX`) and, if so, which column belongs to `mpn`.
+fn detect_column_layout(lines: &[&str], row_start_line: usize, mpn: &str) -> ColumnLayout {
+    const MAX_HEADER_LOOKBACK: usize = 80;
+    let floor = row_start_line.saturating_sub(MAX_HEADER_LOOKBACK);
+    for idx in (floor..row_start_line).rev() {
+        let line = lines[idx].trim();
+        if line.is_empty() || line.ends_with('.') {
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.len() > 16 {
+            continue;
+        }
+        if words.iter().any(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "the" | "is" | "are" | "was" | "be" | "that" | "this" | "from" | "with"
+            )
+        }) {
+            continue;
+        }
+        let mut min_count = 0usize;
+        let mut max_count = 0usize;
+        for w in &words {
+            let lower = w
+                .trim_matches([',', ':', ';', '(', ')'])
+                .to_ascii_lowercase();
+            if matches!(lower.as_str(), "min" | "minimum") {
+                min_count += 1;
+            } else if matches!(lower.as_str(), "max" | "maximum") {
+                max_count += 1;
+            }
+        }
+        if min_count == 0 || max_count == 0 {
+            continue;
+        }
+        let groups = min_count.max(max_count);
+        if groups <= 1 {
+            return ColumnLayout::Single;
+        }
+        // Look at this line and up to 3 preceding non-empty lines for `groups`
+        // ordered variant-code headers.
+        let mut seen_non_empty = 0usize;
+        for h_idx in (floor..=idx).rev() {
+            let h_line = lines[h_idx].trim();
+            if h_line.is_empty() {
+                continue;
+            }
+            if h_idx < idx {
+                seen_non_empty += 1;
+                if seen_non_empty > 3 {
+                    break;
+                }
+            }
+            let variants: Vec<&str> = h_line
+                .split_whitespace()
+                .map(|t| t.trim_matches([',', ':', ';']))
+                .filter(|t| is_variant_header_token(t))
+                .collect();
+            if variants.len() == groups {
+                let mut matched = None;
+                for (col, variant) in variants.iter().enumerate() {
+                    if matches_mpn(variant, mpn) {
+                        if matched.is_some() {
+                            return ColumnLayout::AmbiguousMultiVariant;
+                        }
+                        matched = Some(col);
+                    }
+                }
+                return match matched {
+                    Some(target) => ColumnLayout::MultiVariant {
+                        total: groups,
+                        target,
+                    },
+                    None => ColumnLayout::AmbiguousMultiVariant,
+                };
+            }
+        }
+        return ColumnLayout::AmbiguousMultiVariant;
+    }
+    ColumnLayout::Single
+}
+
+fn is_condition_operator(tok: &str) -> bool {
+    matches!(tok, "=" | "<" | ">" | "≤" | "≥" | "@" | "±")
+        || tok.ends_with(['=', '<', '>', '≤', '≥'])
+}
+
+/// Extract numeric column values from `quote_slice` for range-bound and
+/// multi-variant column validation, skipping condition assignments (e.g.
+/// `TA = 25 °C`, `VIN = 4.3 V`) and parenthesized footnote markers (`(1)`).
+fn extract_range_row_numbers(quote_slice: &str, unit: &str) -> Vec<f64> {
+    let tokens: Vec<&str> = quote_slice.split_whitespace().collect();
+    let mut out = Vec::new();
+    for (i, &tok) in tokens.iter().enumerate() {
+        let prev_is_cond = i
+            .checked_sub(1)
+            .and_then(|p| tokens.get(p))
+            .is_some_and(|t| is_condition_operator(t));
+        let next_is_cmp = tokens
+            .get(i + 1)
+            .is_some_and(|t| matches!(*t, "≤" | "≥" | "<" | ">"));
+        if prev_is_cond || next_is_cmp {
+            continue;
+        }
+        if let Some(v) = parse_bare_f64(tok) {
+            let followed_by_cond_unit = tokens
+                .get(i + 2)
+                .is_some_and(|t| matches!(*t, "≤" | "≥" | "<" | ">"));
+            if !followed_by_cond_unit {
+                out.push(v);
+            }
+            continue;
+        }
+        if let Some((a, b)) = split_range_text(tok)
+            && let (Some((a_num, a_unit)), Some((b_num, b_unit))) =
+                (split_number_unit(a), split_number_unit(b))
+            && (a_unit.is_empty() || a_unit == unit)
+            && (b_unit.is_empty() || b_unit == unit)
+            && let (Some(av), Some(bv)) = (parse_bare_f64(a_num), parse_bare_f64(b_num))
+        {
+            out.push(av);
+            out.push(bv);
+            continue;
+        }
+        if let Some((num, tok_unit)) = split_number_unit(tok)
+            && !tok_unit.is_empty()
+            && tok_unit == unit
+            && let Some(v) = parse_bare_f64(num)
+        {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Verify that a ranged spec `[lo, hi]` uses the actual outer `[min, max]`
+/// endpoints of its target column group — never an interior `Nom`/`Typ`
+/// column (`2–5 V` on `2 5 6 V`, `1.8–3.3 V` on `1.62 1.8 / 3.3 3.63 V`) and
+/// never another variant's column (`-55 to +125 °C` on SN54 when targeting SN74).
+fn range_bounds_ok(norm_value: &str, quote_slice: &str, layout: ColumnLayout) -> bool {
+    let Some((lo, hi, unit)) = parse_range_endpoints(norm_value) else {
+        return true;
+    };
+    let nums = extract_range_row_numbers(quote_slice, unit);
+    if nums.len() < 2 {
+        return false;
+    }
+    match layout {
+        ColumnLayout::AmbiguousMultiVariant => false,
+        ColumnLayout::MultiVariant { total, target } => {
+            if total == 0
+                || target >= total
+                || nums.len() < 2 * total
+                || !nums.len().is_multiple_of(total)
+            {
+                return false;
+            }
+            let chunk = nums.len() / total;
+            let slice = &nums[target * chunk..(target + 1) * chunk];
+            slice.len() >= 2
+                && slice.windows(2).all(|w| w[0] <= w[1])
+                && approx_eq(lo, slice[0])
+                && approx_eq(hi, slice[slice.len() - 1])
+        }
+        ColumnLayout::Single => {
+            let mut start = 0usize;
+            for i in 1..=nums.len() {
+                if i == nums.len() || nums[i] < nums[i - 1] {
+                    let group = &nums[start..i];
+                    if group.len() >= 2
+                        && approx_eq(lo, group[0])
+                        && approx_eq(hi, group[group.len() - 1])
+                    {
+                        return true;
+                    }
+                    start = i;
+                }
+            }
+            false
+        }
+    }
 }
 
 /// Check that a token appears in `haystack` starting at or after `from` with
@@ -529,18 +869,19 @@ fn find_bounded_token(haystack: &str, token: &str, from: usize, is_unit: bool) -
         let end = start + token.len();
         let left = &haystack[..start];
         let right = &haystack[end..];
-        let signed = token.starts_with(['+', '-', '\u{2212}', '±']) || token.starts_with("+/-");
+        let signed = token.starts_with(['+', '-', '\u{2212}', '\u{2013}', '\u{2012}', '±'])
+            || token.starts_with("+/-");
         let left_ok = if is_unit {
             !left.ends_with(char::is_alphabetic)
         } else if signed {
             !left.ends_with(char::is_alphanumeric)
                 && !left.trim_end().ends_with(['.', '±', '<', '>', '≤', '≥'])
-                && !left.ends_with(['+', '-', '\u{2212}'])
+                && !left.ends_with(['+', '-', '\u{2212}', '\u{2013}', '\u{2012}'])
         } else {
             !left.ends_with(char::is_alphanumeric)
-                && !left
-                    .trim_end()
-                    .ends_with(['-', '\u{2212}', '+', '.', '±', '–', '<', '>', '≤', '≥'])
+                && !left.trim_end().ends_with([
+                    '-', '\u{2212}', '+', '.', '±', '\u{2013}', '\u{2012}', '<', '>', '≤', '≥',
+                ])
         };
         let right_ok = if is_unit {
             !right.starts_with(char::is_alphanumeric) && !right.starts_with(['/', '%', '°'])
@@ -579,17 +920,17 @@ fn match_value_on_line(
             let end = start + value.len();
             let left = &line[..start];
             let right = &line[end..];
-            let signed =
-                value.starts_with(['+', '-', '\u{2212}', '±']) || value.starts_with("+/-");
+            let signed = value.starts_with(['+', '-', '\u{2212}', '\u{2013}', '\u{2012}', '±'])
+                || value.starts_with("+/-");
             let left_ok = if signed {
                 !left.ends_with(char::is_alphanumeric)
                     && !left.trim_end().ends_with(['.', '±', '<', '>', '≤', '≥'])
-                    && !left.ends_with(['+', '-', '\u{2212}'])
+                    && !left.ends_with(['+', '-', '\u{2212}', '\u{2013}', '\u{2012}'])
             } else {
                 !left.ends_with(char::is_alphanumeric)
-                    && !left
-                        .trim_end()
-                        .ends_with(['-', '\u{2212}', '+', '.', '±', '–', '<', '>', '≤', '≥'])
+                    && !left.trim_end().ends_with([
+                        '-', '\u{2212}', '+', '.', '±', '\u{2013}', '\u{2012}', '<', '>', '≤', '≥',
+                    ])
             };
             let right_ok = !right.starts_with(char::is_alphanumeric)
                 && !right.starts_with(['/', '%', '°']);
@@ -646,7 +987,7 @@ fn is_bare_number_token(word: &str) -> bool {
     }
     let clean = clean.strip_suffix('%').unwrap_or(clean);
     let rest = clean
-        .strip_prefix(['*', '×', '+', '-', '\u{2212}', '±'])
+        .strip_prefix(['*', '×', '+', '-', '\u{2212}', '\u{2013}', '\u{2012}', '±'])
         .unwrap_or(clean);
     let mut digits = 0usize;
     let mut dots = 0usize;
@@ -695,14 +1036,19 @@ fn cited(row: &Rating, page: &str, mpn: &str) -> bool {
         .collect();
     let value_numbers: Vec<String> = numeric_tokens(&norm_value);
 
-    candidate_windows(page).iter().any(|line| {
+    let page_lines: Vec<&str> = page.lines().collect();
+
+    candidate_windows(page).iter().any(|window| {
+        let line = window.text.as_str();
         let Some(quote_start) = line.find(&norm_quote) else {
             return false;
         };
         let quote_end = quote_start + norm_quote.len();
         // Reject alternative choice slashes ("3.3 V / 5 V"); compound units
-        // like "V/µs" have no spaces around '/'.
-        if line.contains(" / ") {
+        // like "V/µs" have no spaces around '/'. Only permit spaced numeric
+        // slashes when claiming a continuous [min, max] range whose endpoints
+        // strictly enclose every slashed typical value (e.g. `1.62 1.8 / 3.3 3.63 V`).
+        if line.contains(" / ") && !slash_alternatives_within_range(&norm_value, line) {
             return false;
         }
         let Some((val_start, val_end)) =
@@ -710,6 +1056,10 @@ fn cited(row: &Rating, page: &str, mpn: &str) -> bool {
         else {
             return false;
         };
+        let layout = detect_column_layout(&page_lines, window.start_line, mpn);
+        if !range_bounds_ok(&norm_value, &line[quote_start..quote_end], layout) {
+            return false;
+        }
         // Every declared condition must be supported by the source line.
         let compact_line = compact_condition(line);
         for cond in &row.conditions {
@@ -1391,5 +1741,249 @@ mod tests {
             "EXR-6 Output Voltage 3.3\n\nInput 5 V",
             "EXR-6"
         ));
+    }
+
+    #[test]
+    fn en_dash_negative_signs_and_multi_variant_columns_enforced() {
+        // Standalone row with Unicode en-dash (`–`) negative signs.
+        let temp_plain = row(
+            "Operating temperature",
+            "minimum_rating",
+            "-40 to 85 °C",
+            "Operating free-air temperature",
+            4,
+            "TA Operating free-air temperature –55 125 –40 85 °C",
+        );
+        assert!(cited(
+            &temp_plain,
+            "TA Operating free-air temperature –55 125 –40 85 °C",
+            "SN74HC595DR"
+        ));
+        // Figure-dash (`‒`) unary minus also normalizes cleanly while preserving range dashes.
+        assert_eq!(normalize_evidence("‒40–85 °C"), "-40–85 °C");
+        assert_eq!(normalize_evidence("3.0–3.6 V"), "3.0–3.6 V");
+
+        // Missing minus sign must still be rejected.
+        let unsigned_temp = row(
+            "Operating temperature",
+            "minimum_rating",
+            "40 to 85 °C",
+            "Operating free-air temperature",
+            4,
+            "TA Operating free-air temperature –55 125 –40 85 °C",
+        );
+        assert!(!cited(
+            &unsigned_temp,
+            "TA Operating free-air temperature –55 125 –40 85 °C",
+            "SN74HC595DR"
+        ));
+
+        // Full multi-variant table with ordered SN54HC595 (col 0) and SN74HC595 (col 1) columns.
+        let page = "\
+6.3 Recommended Operating Conditions
+
+over operating free-air temperature range (unless otherwise noted) (1)
+
+SN54HC595 SN74HC595
+UNIT
+MIN NOM MAX MIN NOM MAX
+
+VCC Supply voltage 2 5 6 2 5 6 V
+
+TA Operating free-air temperature –55 125 –40 85 °C";
+
+        let sn74_temp = row(
+            "Operating temperature",
+            "minimum_rating",
+            "-40 to +85 °C",
+            "Operating free-air temperature",
+            4,
+            "TA Operating free-air temperature –55 125 –40 85 °C",
+        );
+        assert!(cited(&sn74_temp, page, "SN74HC595DR"));
+
+        // SN54 column (-55 to +125) and mixed columns (-55 to +85) must be rejected for SN74HC595DR.
+        let sn54_temp = row(
+            "Operating temperature",
+            "minimum_rating",
+            "-55 to +125 °C",
+            "Operating free-air temperature",
+            4,
+            "TA Operating free-air temperature –55 125 –40 85 °C",
+        );
+        assert!(!cited(&sn54_temp, page, "SN74HC595DR"));
+        assert!(cited(&sn54_temp, page, "SN54HC595J"));
+        assert!(!cited(&sn74_temp, page, "SN54HC595J"));
+
+        let mixed_temp = row(
+            "Operating temperature",
+            "minimum_rating",
+            "-55 to +85 °C",
+            "Operating free-air temperature",
+            4,
+            "TA Operating free-air temperature –55 125 –40 85 °C",
+        );
+        assert!(!cited(&mixed_temp, page, "SN74HC595DR"));
+
+        // Supply voltage outer bounds [2, 6] pass; interior NOM used as MAX [2, 5] is rejected!
+        let vcc_ok = row(
+            "Supply voltage",
+            "minimum_rating",
+            "2–6 V",
+            "Supply voltage",
+            4,
+            "VCC Supply voltage 2 5 6 2 5 6 V",
+        );
+        assert!(cited(&vcc_ok, page, "SN74HC595DR"));
+
+        let vcc_wrong_upper = row(
+            "Supply voltage",
+            "minimum_rating",
+            "2–5 V",
+            "Supply voltage",
+            4,
+            "VCC Supply voltage 2 5 6 2 5 6 V",
+        );
+        assert!(!cited(&vcc_wrong_upper, page, "SN74HC595DR"));
+
+        // Single-column-group MIN NOM MAX also rejects NOM used as MIN or MAX.
+        let single_row = "MIN NOM MAX UNIT\nVCC Supply voltage 2 5 6 V";
+        let single_ok = row(
+            "Supply voltage",
+            "minimum_rating",
+            "2–6 V",
+            "Supply voltage",
+            4,
+            "VCC Supply voltage 2 5 6 V",
+        );
+        let single_wrong_upper = row(
+            "Supply voltage",
+            "minimum_rating",
+            "2–5 V",
+            "Supply voltage",
+            4,
+            "VCC Supply voltage 2 5 6 V",
+        );
+        let single_wrong_lower = row(
+            "Supply voltage",
+            "minimum_rating",
+            "5–6 V",
+            "Supply voltage",
+            4,
+            "VCC Supply voltage 2 5 6 V",
+        );
+        assert!(cited(&single_ok, single_row, "EXR-6"));
+        assert!(!cited(&single_wrong_upper, single_row, "EXR-6"));
+        assert!(!cited(&single_wrong_lower, single_row, "EXR-6"));
+    }
+
+    #[test]
+    fn stacked_single_paragraph_table_row_matches_without_cross_variant_bleed() {
+        let page = "\
+AMS1117-2.85 VIN = 4.35V 2.808
+2.7645
+2.850
+2.850
+2.892
+2.9355
+V
+V
+AMS1117-3.3 VIN = 4.8V 3.251
+3.201
+3.300
+3.300
+3.349
+3.399
+V
+V
+AMS1117-5.0 VIN = 6.5V 4.925
+4.850
+5.000
+5.000
+5.075
+5.150
+V
+V";
+
+        let mut vout_33 = row(
+            "Output voltage",
+            "exact_nominal",
+            "3.300 V",
+            "AMS1117-3.3",
+            2,
+            "AMS1117-3.3 VIN = 4.8V 3.251 3.201 3.300 3.300 3.349 3.399 V V",
+        );
+        vout_33.conditions = vec!["VIN = 4.8V".into()];
+        assert!(cited(&vout_33, page, "AMS1117-3.3"));
+
+        // Sibling variant AMS1117-5.0 value must NEVER pass for AMS1117-3.3.
+        let mut vout_50 = row(
+            "Output voltage",
+            "exact_nominal",
+            "5.000 V",
+            "AMS1117-5.0",
+            2,
+            "AMS1117-5.0 VIN = 6.5V 4.925 4.850 5.000 5.000 5.075 5.150 V V",
+        );
+        vout_50.conditions = vec!["VIN = 6.5V".into()];
+        assert!(!cited(&vout_50, page, "AMS1117-3.3"));
+        assert!(cited(&vout_50, page, "AMS1117-5.0"));
+    }
+
+    #[test]
+    fn slash_separated_typicals_allowed_only_strictly_inside_continuous_range() {
+        let page = "\
+Power Supply Supplies Min Typ Max Units
+IOVDD a Digital IO 1.62 1.8 / 3.3 3.63 V
+VREG_VIN Voltage regulator 1.62 1.8 / 3.3 3.63 V";
+
+        let mut iovdd = row(
+            "Supply voltage",
+            "minimum_rating",
+            "1.62–3.63 V",
+            "IOVDD",
+            599,
+            "IOVDD a Digital IO 1.62 1.8 / 3.3 3.63 V",
+        );
+        iovdd.conditions = vec!["IOVDD".into()];
+        assert!(cited(&iovdd, page, "SC0914(7)"));
+
+        let mut vreg_vin = row(
+            "Supply voltage",
+            "minimum_rating",
+            "1.62–3.63 V",
+            "VREG_VIN",
+            599,
+            "VREG_VIN Voltage regulator 1.62 1.8 / 3.3 3.63 V",
+        );
+        vreg_vin.conditions = vec!["VREG_VIN".into()];
+        assert!(cited(&vreg_vin, page, "SC0914(7)"));
+
+        // Claiming the interior slashed typicals `1.8–3.3 V` as a range must be REJECTED.
+        let mut false_inner_range = iovdd.clone();
+        false_inner_range.value = "1.8–3.3 V".into();
+        assert!(!cited(&false_inner_range, page, "SC0914(7)"));
+
+        // Claiming a range whose endpoint touches a slashed value must be REJECTED.
+        let slashed_endpoint = row(
+            "Supply voltage",
+            "minimum_rating",
+            "1.8–3.63 V",
+            "VCC",
+            5,
+            "VCC 1.8 / 3.3 3.63 V",
+        );
+        assert!(!cited(&slashed_endpoint, "VCC 1.8 / 3.3 3.63 V", "EXR-6"));
+
+        // Single nominal value on a slash-separated alternative row must remain REJECTED.
+        let nominal_slash = row(
+            "Output voltage",
+            "exact_nominal",
+            "3.3 V",
+            "VCC",
+            5,
+            "VCC 3.3 / 5.0 V",
+        );
+        assert!(!cited(&nominal_slash, "VCC 3.3 / 5.0 V", "EXR-6"));
     }
 }

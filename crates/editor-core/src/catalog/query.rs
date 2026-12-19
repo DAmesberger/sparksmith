@@ -9,7 +9,7 @@
 use crate::diagnostics::{Error, Result};
 use crate::fields::{self, FieldValue, QuantityKind, ValueType};
 use crate::ids::{ChoiceId, DefinitionId, Revision};
-use crate::library::Library;
+use crate::library::{Definition, Drafts, Library};
 use crate::quantity;
 use crate::units::{LengthUnit, parse_length};
 use schemars::JsonSchema;
@@ -108,6 +108,51 @@ impl Vocabulary {
             })
             .collect();
         Self { fields }
+    }
+
+    /// Like [`Self::of`], also including draft-only field lineages from `drafts`
+    /// so typed predicates (e.g. `V:3.3V`) resolve against unpublished draft
+    /// Part specs that reference pending draft fields.
+    pub fn of_with_drafts(library: &Library, drafts: &Drafts) -> Self {
+        let mut vocab = Self::of(library);
+        for draft in &drafts.items {
+            let Definition::Field(field) = &draft.definition else {
+                continue;
+            };
+            if vocab.field(draft.id).is_some() {
+                continue;
+            }
+            let kind = match field.value_type.kind() {
+                Some(r) => {
+                    let Some((name, quantity)) = library
+                        .quantity_kind(r)
+                        .map(|k| (k.meta.name.clone(), k.definition.clone()))
+                        .or_else(|| {
+                            drafts
+                                .get(r.id)
+                                .filter(|d| d.pending() == Some(r.revision))
+                                .and_then(|d| match &d.definition {
+                                    Definition::QuantityKind(k) => {
+                                        Some((d.meta.name.clone(), k.clone()))
+                                    }
+                                    _ => None,
+                                })
+                        })
+                    else {
+                        continue;
+                    };
+                    Some(VocabularyKind { name, quantity })
+                }
+                None => None,
+            };
+            vocab.fields.push(VocabularyField {
+                field: draft.id,
+                name: draft.meta.name.clone(),
+                value_type: field.value_type.clone(),
+                kind,
+            });
+        }
+        vocab
     }
 
     pub fn field(&self, id: DefinitionId) -> Option<&VocabularyField> {
