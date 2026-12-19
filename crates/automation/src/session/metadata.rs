@@ -91,6 +91,10 @@ pub struct EntryMeta {
     /// parameters take one, which are those that change the document.
     #[serde(skip)]
     pub revision: bool,
+    /// Whether `expected_revision` is optional in the request schema (for
+    /// commands whose `dry_run: true` path does not touch the document).
+    #[serde(skip)]
+    pub revision_optional: bool,
     /// `None` for the Never class.
     pub annotations: Option<Annotations>,
 }
@@ -243,6 +247,13 @@ pub(super) fn meta(entry: &Entry) -> EntryMeta {
             || entry.schema["properties"]
                 .get("expected_revision")
                 .is_some(),
+        revision_optional: entry.kind != "operation"
+            && entry.schema["properties"]
+                .get("expected_revision")
+                .is_some()
+            && !entry.schema["required"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|v| v == "expected_revision")),
         annotations: annotations(entry.class, !reach.is_empty()),
     }
 }

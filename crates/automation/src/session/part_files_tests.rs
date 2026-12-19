@@ -333,3 +333,284 @@ fn the_wroom3_pad_bodies_bind_to_their_pads_terminals() -> TestResult {
     assert!(terminals.len() > 1, "{terminals:?}");
     Ok(())
 }
+
+fn bme280_spec_json() -> Value {
+    json!({
+        "title": "Bosch BME280 LGA-8",
+        "operations": [
+            {
+                "op": "box",
+                "name": "pad_seed",
+                "body_name": "pad",
+                "corner": [-1.15, -1.15, 0.0],
+                "length": 0.35,
+                "width": 0.35,
+                "height": 0.02,
+                "material": "gold"
+            },
+            {
+                "op": "pattern_rect",
+                "name": "pad_array",
+                "bodies": ["pad"],
+                "dir1": [1.0, 0.0, 0.0],
+                "count1": 2,
+                "spacing1": 1.95,
+                "dir2": [0.0, 1.0, 0.0],
+                "count2": 4,
+                "spacing2": 0.65
+            },
+            {
+                "op": "box",
+                "name": "substrate",
+                "body_name": "substrate",
+                "corner": [-1.25, -1.25, 0.02],
+                "length": 2.50,
+                "width": 2.50,
+                "height": 0.23,
+                "material": "solder-mask-green"
+            },
+            {
+                "op": "box",
+                "name": "lid",
+                "body_name": "lid",
+                "corner": [-1.15, -1.15, 0.25],
+                "length": 2.30,
+                "width": 2.30,
+                "height": 0.68,
+                "material": "nickel-silver"
+            },
+            {
+                "op": "fillet",
+                "name": "lid_top_round",
+                "body": "lid",
+                "radius": 0.08,
+                "edges": [
+                    [0.0, -1.15, 0.93],
+                    [1.15, 0.0, 0.93],
+                    [0.0, 1.15, 0.93],
+                    [-1.15, 0.0, 0.93]
+                ]
+            },
+            {
+                "op": "cylinder",
+                "name": "pressure_vent",
+                "center": [0.55, 0.55, 0.60],
+                "axis": [0.0, 0.0, 1.0],
+                "radius": 0.15,
+                "height": 0.40,
+                "operation": "cut",
+                "targets": ["lid"]
+            },
+            {
+                "op": "marking_plane",
+                "name": "top",
+                "origin": [0.0, 0.0, 0.93],
+                "u": [1.0, 0.0, 0.0],
+                "normal": [0.0, 0.0, 1.0],
+                "size_u": 1.80,
+                "size_v": 1.80
+            },
+            {
+                "op": "pin1",
+                "at": [-0.975, -0.975, 0.93]
+            }
+        ]
+    })
+}
+
+#[test]
+fn author_part_file_dry_run_and_attach_persists_model_surfaces_and_leads() -> TestResult {
+    use sparksmith_core::commands::LibraryCommand;
+    use sparksmith_core::ids::PackageTerminalId;
+    use sparksmith_core::library::{
+        DefinitionMeta, PackageDefinition, PackageLead, PackageTerminal,
+    };
+    use sparksmith_core::units::{Nm, PointNm};
+    use sparksmith_core::{Operation, Outcome};
+
+    let mut engine = Engine::default();
+    let pin_coords: [(&str, [f64; 2]); 8] = [
+        ("1", [-0.975, -0.975]),
+        ("2", [-0.975, -0.325]),
+        ("3", [-0.975, 0.325]),
+        ("4", [-0.975, 0.975]),
+        ("5", [0.975, 0.975]),
+        ("6", [0.975, 0.325]),
+        ("7", [0.975, -0.325]),
+        ("8", [0.975, -0.975]),
+    ];
+    let terminals: Vec<PackageTerminal> = pin_coords
+        .iter()
+        .enumerate()
+        .map(|(i, (desig, _))| PackageTerminal {
+            id: PackageTerminalId((i as u32) + 1),
+            designation: (*desig).to_owned(),
+        })
+        .collect();
+    let leads: Vec<PackageLead> = pin_coords
+        .iter()
+        .enumerate()
+        .map(|(i, (_, xy))| PackageLead {
+            terminal: PackageTerminalId((i as u32) + 1),
+            contact: PointNm::from_mm_f64_rounded(*xy).unwrap_or_default(),
+        })
+        .collect();
+    let pkg_def = PackageDefinition {
+        next_local: 9,
+        terminals,
+        envelope_nm: [
+            Nm::from_mm_f64_rounded(2.50).unwrap_or_default(),
+            Nm::from_mm_f64_rounded(2.50).unwrap_or_default(),
+            Nm::from_mm_f64_rounded(0.93).unwrap_or_default(),
+        ],
+        leads,
+        ..PackageDefinition::default()
+    };
+    let rev = engine.revision();
+    let Outcome::DraftCreated { id: package_id } = engine.apply(
+        rev,
+        Operation::Library(LibraryCommand::NewDraft {
+            meta: DefinitionMeta {
+                name: "BME280 LGA-8".into(),
+                description: String::new(),
+                provenance: String::new(),
+            },
+            definition: Definition::Package(pkg_def),
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated for package".into());
+    };
+
+    let mut session = Session::new(engine);
+    let rev0 = session.engine().revision();
+
+    // 1. dry_run: true without mutating project (both without package and with package)
+    let dry_no_pkg = call(
+        &mut session,
+        "library.author_part_file",
+        json!({
+            "name": "Bosch BME280 LGA-8",
+            "spec": bme280_spec_json(),
+            "dry_run": true
+        }),
+    );
+    assert_eq!(dry_no_pkg["ok"], true, "{dry_no_pkg}");
+    assert_eq!(dry_no_pkg["result"]["leads_total"], 0);
+    assert_eq!(session.engine().revision(), rev0);
+
+    let dry = call(
+        &mut session,
+        "library.author_part_file",
+        json!({
+            "package": package_id.0,
+            "name": "Bosch BME280 LGA-8",
+            "spec": bme280_spec_json(),
+            "dry_run": true
+        }),
+    );
+    assert_eq!(dry["ok"], true, "{dry}");
+    assert_eq!(dry["result"]["dry_run"], true);
+    assert_eq!(dry["result"]["report"]["ok"], true);
+    assert_eq!(dry["result"]["leads_matched"], 8);
+    assert_eq!(dry["result"]["leads_total"], 8);
+    assert_eq!(dry["result"]["unmatched_leads"], json!([]));
+    assert!(
+        dry["result"]["bytes_len"].as_u64().unwrap_or(0) > 0,
+        "{dry}"
+    );
+    assert_eq!(session.engine().revision(), rev0);
+
+    // 1b. dry_run: false without expected_revision is refused cleanly
+    let missing_rev = call(
+        &mut session,
+        "library.author_part_file",
+        json!({
+            "package": package_id.0,
+            "name": "Bosch BME280 LGA-8",
+            "spec": bme280_spec_json(),
+            "dry_run": false
+        }),
+    );
+    assert_eq!(missing_rev["ok"], false, "{missing_rev}");
+    assert_eq!(session.engine().revision(), rev0);
+
+    // 2. Blocking finding (floating body) is refused cleanly
+    let bad = call(
+        &mut session,
+        "library.author_part_file",
+        json!({
+            "package": package_id.0,
+            "name": "Floating Bad",
+            "spec": {
+                "title": "Floating",
+                "operations": [{
+                    "op": "box",
+                    "name": "body",
+                    "corner": [-1.0, -1.0, 0.5],
+                    "length": 2.0,
+                    "width": 2.0,
+                    "height": 1.0,
+                    "material": "epoxy-mould"
+                }]
+            },
+            "dry_run": true
+        }),
+    );
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert!(
+        bad.to_string().contains("part_file.seating"),
+        "expected part_file.seating in refusal: {bad}"
+    );
+    assert_eq!(session.engine().revision(), rev0);
+
+    // 3. dry_run: false attaches model + derived.surfaces + derived.leads in one atomic undo step
+    let attached = call(
+        &mut session,
+        "library.author_part_file",
+        json!({
+            "package": package_id.0,
+            "name": "Bosch BME280 LGA-8",
+            "spec": bme280_spec_json(),
+            "dry_run": false,
+            "expected_revision": rev0
+        }),
+    );
+    assert_eq!(attached["ok"], true, "{attached}");
+    assert_eq!(session.engine().revision(), rev0 + 1);
+    assert_eq!(attached["result"]["leads_matched"], 8);
+    assert_eq!(attached["result"]["leads_total"], 8);
+    assert_eq!(attached["result"]["unmatched_leads"], json!([]));
+
+    let Some(PackageModel::PartFile(part)) = model(&session, package_id.0) else {
+        return Err("package should hold PackageModel::PartFile".into());
+    };
+    assert_eq!(part.derived.bodies, 10);
+    assert_eq!(part.derived.surfaces.len(), 1);
+    assert_eq!(part.derived.surfaces[0].name, "top");
+    assert_eq!(part.derived.leads.len(), 8);
+    let bound_terms: std::collections::BTreeSet<&str> = part
+        .derived
+        .leads
+        .iter()
+        .map(|l| l.terminal.as_str())
+        .collect();
+    assert_eq!(bound_terms.len(), 8, "{bound_terms:?}");
+    let bounds = part.derived.bounds();
+    assert!((bounds[1][0] - bounds[0][0] - 2.50).abs() < 1e-3);
+    assert!((bounds[1][1] - bounds[0][1] - 2.50).abs() < 1e-3);
+    assert!((bounds[1][2] - bounds[0][2] - 0.93).abs() < 1e-3);
+
+    // 4. Undo removes the attached part file in one step
+    let undone = call(
+        &mut session,
+        "project.undo",
+        json!({"expected_revision": rev0 + 1}),
+    );
+    assert_eq!(undone["ok"], true, "{undone}");
+    assert!(!matches!(
+        model(&session, package_id.0),
+        Some(PackageModel::PartFile(_))
+    ));
+    Ok(())
+}

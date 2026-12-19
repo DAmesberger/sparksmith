@@ -368,8 +368,9 @@ fn catalog_matches_the_request_type() -> TestResult {
     // layout.tune_pairs, layout.fanout, plan.sample_placements, bom.supply_sync,
     // plan.apply_option and block.arrange; then block.instantiate_from_library;
     // then assist.workflow_start, assist.workflow_submit and assist.workflow_status;
-    // then assembly.ports, assembly.check, assembly.mate, assembly.connect and assembly.bridge_net.
-    assert_eq!(catalog.len(), 113);
+    // then assembly.ports, assembly.check, assembly.mate, assembly.connect and assembly.bridge_net;
+    // then library.author_part_file.
+    assert_eq!(catalog.len(), 114);
     let schema = serde_json::to_string(&schemas())?;
     for command in &catalog {
         assert!(
@@ -1081,12 +1082,22 @@ fn every_document_changing_request_requires_an_expected_revision() {
         "assembly.connect",
         "assembly.bridge_net",
     ];
+    let optional_for_dry_run = ["library.author_part_file"];
     for info in Request::catalog() {
         let required = info.params["required"]
             .as_array()
             .is_some_and(|names| names.iter().any(|n| n == "expected_revision"));
         let changes = !matches!(info.class, Class::Read | Class::Show)
             && !no_document_change.contains(&info.id);
+        if optional_for_dry_run.contains(&info.id) {
+            assert!(
+                info.params["properties"].get("expected_revision").is_some()
+                    && info.params["properties"].get("dry_run").is_some(),
+                "{} must declare both expected_revision and dry_run",
+                info.id
+            );
+            continue;
+        }
         assert_eq!(required, changes, "{}", info.id);
     }
 }

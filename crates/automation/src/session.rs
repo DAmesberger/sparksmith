@@ -546,6 +546,9 @@ pub enum Request {
     /// Lean parts: a package draft uses a part file at values.
     #[serde(rename = "library.use_part_file")]
     UsePartFile(part_files::UsePartFileParams),
+    /// Native CAD authoring: build, check, and attach a SolidCraft part file.
+    #[serde(rename = "library.author_part_file")]
+    AuthorPartFile(part_files::AuthorPartFileParams),
     /// Lean parts: new values for a package draft's part file.
     #[serde(rename = "library.set_part_values")]
     SetPartValues(part_files::SetPartValuesParams),
@@ -822,6 +825,7 @@ declare_requests! {
     MarkingSurfaces "library.marking_surfaces" Read "List marking surfaces" [in library, link, needs(Solidcraft)],
     CheckPartFile "library.check_part_file" Read "Check a part file" [in model3d, link, needs(Solidcraft)],
     UsePartFile "library.use_part_file" Edit "Use a part file as the model" [in model3d, link, needs(Solidcraft), returns(none, draft_created)],
+    AuthorPartFile "library.author_part_file" Edit "Author a SolidCraft part file" [in library, link, needs(Solidcraft), returns(none, draft_created)],
     SetPartValues "library.set_part_values" Edit "Set part file values" [in model3d, link, needs(Solidcraft), returns(none)],
     PartFiles "library.part_files" Read "List part files" [in model3d, link],
     Generators "library.generators" Read "List generator modules" [in generators],
@@ -1267,6 +1271,11 @@ impl Request {
                 UsePartFile,
                 "Make a SolidCraft part file a package draft's 3D model, at literal parameter values.",
                 "Make a SolidCraft part file (path with its licence, or a builtin) a package draft's 3D model at literal parameter values: checked, packed as a solidcraft Model (or the same file's reused) and set as the package's model with the evaluated bounds, marking surfaces and declared datums (the package's, marked as the part file's), in one undo step at expected_revision; refused whole on a blocking finding. Footprint, terminals and keep-outs stay the package's. Returns the outcome and the check report.",
+            ),
+            entry!(
+                AuthorPartFile,
+                "Author a bounded SolidCraft part file from a CAD spec, check conventions, and attach it.",
+                "Build a deterministic SolidCraft .solidcraft part file from a bounded PartFileSpec (boxes, cylinders, extruded polygons, fillets, chamfers, rectangular patterns, Sparksmith material appearances, marking planes, pin1, opening datums), evaluate Sparksmith conventions, report lead-body binding against the package draft's leads or footprint pads, refuse any blocking findings, and when dry_run is false pack and attach it as the package draft's 3D model in one undo step at expected_revision.",
             ),
             entry!(
                 SetPartValues,
@@ -2670,6 +2679,7 @@ impl Session {
             Request::MarkingSurfaces(params) => return self.marking_surfaces(params),
             Request::CheckPartFile(params) => return self.check_part_file(params),
             Request::UsePartFile(params) => return self.use_part_file(params),
+            Request::AuthorPartFile(params) => return self.author_part_file(params),
             Request::SetPartValues(params) => return self.set_part_values(params),
             Request::PartFiles(_) => return self.part_files(),
             Request::Generators(params) => return self.generators(&params),

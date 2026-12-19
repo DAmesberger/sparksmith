@@ -303,6 +303,27 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
             required(&mut r, "part", cx.typed::<PartReport>());
             r
         }
+        AuthorPartFile => {
+            let mut done = cx.edit();
+            required(&mut done, "part", cx.typed::<PartReport>());
+            required(&mut done, "leads_matched", count.clone());
+            required(&mut done, "leads_total", count.clone());
+            required(&mut done, "unmatched_leads", texts.clone());
+            required(&mut done, "bytes_len", count.clone());
+            let dry = object(
+                &[
+                    ("ok", flag),
+                    ("dry_run", json!({"const": true})),
+                    ("report", cx.typed::<PartReport>()),
+                    ("leads_matched", count.clone()),
+                    ("leads_total", count.clone()),
+                    ("unmatched_leads", texts),
+                    ("bytes_len", count),
+                ],
+                &[],
+            );
+            json!({"anyOf": [done, dry]})
+        }
         PartFiles => {
             let place = object(
                 &[
