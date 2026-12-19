@@ -564,6 +564,80 @@ fn author_part_file_dry_run_and_attach_persists_model_surfaces_and_leads() -> Te
     );
     assert_eq!(session.engine().revision(), rev0);
 
+    // 2b. Missing Pin 1 (7/8 leads matched): dry_run reports ok:false + unmatched_leads:["1"],
+    // and dry_run:false refuses cleanly with zero mutation and unchanged revision.
+    let mut ops: Vec<Value> = pin_coords[1..]
+        .iter()
+        .map(|(desig, [x, y])| {
+            json!({
+                "op": "box",
+                "name": format!("pad_{desig}"),
+                "body_name": format!("pad_{desig}"),
+                "corner": [x - 0.175, y - 0.175, 0.0],
+                "length": 0.35,
+                "width": 0.35,
+                "height": 0.02,
+                "material": "gold"
+            })
+        })
+        .collect();
+    ops.push(json!({
+        "op": "box",
+        "name": "substrate",
+        "body_name": "substrate",
+        "corner": [-1.25, -1.25, 0.02],
+        "length": 2.50,
+        "width": 2.50,
+        "height": 0.23,
+        "material": "solder-mask-green"
+    }));
+    let missing_pin1_spec = json!({
+        "title": "Bosch BME280 Missing Pin 1",
+        "operations": ops
+    });
+    let dry_missing = call(
+        &mut session,
+        "library.author_part_file",
+        json!({
+            "package": package_id.0,
+            "name": "Bosch BME280 Missing Pin 1",
+            "spec": missing_pin1_spec.clone(),
+            "dry_run": true
+        }),
+    );
+    assert_eq!(dry_missing["ok"], true, "{dry_missing}");
+    assert_eq!(dry_missing["result"]["ok"], false, "{dry_missing}");
+    assert_eq!(dry_missing["result"]["leads_matched"], 7, "{dry_missing}");
+    assert_eq!(dry_missing["result"]["leads_total"], 8, "{dry_missing}");
+    assert_eq!(
+        dry_missing["result"]["unmatched_leads"],
+        json!(["1"]),
+        "{dry_missing}"
+    );
+    assert_eq!(session.engine().revision(), rev0);
+
+    let attach_missing = call(
+        &mut session,
+        "library.author_part_file",
+        json!({
+            "package": package_id.0,
+            "name": "Bosch BME280 Missing Pin 1",
+            "spec": missing_pin1_spec,
+            "dry_run": false,
+            "expected_revision": rev0
+        }),
+    );
+    assert_eq!(attach_missing["ok"], false, "{attach_missing}");
+    assert!(
+        attach_missing.to_string().contains("part_file.leads"),
+        "expected part_file.leads refusal: {attach_missing}"
+    );
+    assert_eq!(session.engine().revision(), rev0);
+    assert!(!matches!(
+        model(&session, package_id.0),
+        Some(PackageModel::PartFile(_))
+    ));
+
     // 3. dry_run: false attaches model + derived.surfaces + derived.leads in one atomic undo step
     let attached = call(
         &mut session,

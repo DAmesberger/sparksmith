@@ -10,6 +10,7 @@
     "envelope_mm": {"type": "list", "help": "Nominal body envelope [length_x, width_y, height_z] in millimetres"},
     "envelope_max_mm": {"type": "list", "help": "Maximum-tolerance body envelope [length_x, width_y, height_z] in millimetres (>= envelope_mm)", "optional": true},
     "terminals": {"type": "list", "help": "1..=512 objects {\"designation\": \"1\", \"contact_mm\": [x_mm, y_mm]} giving each terminal's exact seating-plane contact at z = 0"},
+    "logical_terminals": {"type": "list", "help": "Optional partition of permanently internally tied physical terminals into logical electrical terminals: [{\"name\": \"A\", \"terminals\": [\"1\", \"2\"]}, ...] covering every designation in terminals exactly once", "optional": true},
     "pads": {"type": "list", "help": "Standard pad objects: {\"number\", \"at\": [x,y], \"size\": [w,h], optional \"shape\" (rect|rounded|oblong|circle), \"rotation_deg\", \"side\" (top|bottom), \"drill\" (mm for PTH), \"terminal\", \"mechanical\"}", "optional": true},
     "custom_pads": {"type": "list", "help": "Custom polygon pads: {\"number\", \"at\": [x,y], \"outline\": [[x,y], ...] (3..=64 pad-local mm vertices), optional \"side\", \"terminal\", \"mechanical\", \"exposed_thermal\", \"paste_windows\": [{\"at\":[x,y],\"size\":[w,h]}]}", "optional": true},
     "slots": {"type": "list", "help": "Milled slot objects: {\"number\", \"at\": [x,y], \"slot\": [w,h], optional \"land\": [w,h], \"plated\", \"terminal\"}", "optional": true},

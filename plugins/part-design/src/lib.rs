@@ -1650,9 +1650,13 @@ fn request_for(state: &State, entry: &Open) -> Request {
         _ => Request::Decide {
             id: entry.id,
             decision: generator_decision(state, None, Status::Person),
-            // The drawing when only near fits are offered; else the first
-            // preset that fits.
-            recommended: if state.near.is_empty() {
+            // When mounting style was omitted on a hybrid SMT/THT/mixed family,
+            // leave `recommended` empty so neither interactive nor unattended
+            // (`--accept-recommended`) runs can silently choose an unverified preset.
+            // Otherwise recommend the drawing for near fits, or the first exact fit.
+            recommended: if hybrid_mounting_unconfirmed(state) {
+                String::new()
+            } else if state.near.is_empty() {
                 state
                     .choices
                     .first()
@@ -1663,6 +1667,17 @@ fn request_for(state: &State, entry: &Open) -> Request {
             },
         },
     }
+}
+
+/// True when `mounting` was omitted and either the reported package form or
+/// any matched candidate generator spans SMT/through-hole/mixed mounting styles.
+fn hybrid_mounting_unconfirmed(state: &State) -> bool {
+    state.mounting.is_empty()
+        && (forms::is_hybrid_mounting_form(&state.form)
+            || state
+                .choices
+                .iter()
+                .any(|c| forms::is_hybrid_mounting_generator(&c.generator)))
 }
 
 /// The part number: the last word of the part's name ("Texas Instruments
@@ -4313,8 +4328,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .skip(from)
                         .take(CHOICES_SHOWN)
                         .collect();
-                    let hybrid_needs_confirm = state.mounting.is_empty()
-                        && forms::is_hybrid_mounting_form(&state.form);
+                    let hybrid_needs_confirm = hybrid_mounting_unconfirmed(&state);
                     match (whole, state.choices_total) {
                         (false, _) => decided(
                             &mut state,
@@ -4904,6 +4918,20 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             limit,
                             "Give the pitch as a number with its unit, for example 0.95mm.".into(),
                         ),
+                        // Hybrid SMT/through-hole/mixed families (tactile switches,
+                        // connectors, headers, etc.) require explicit `mounting` evidence
+                        // from the drawing before matching presets.
+                        Some(_)
+                            if state.mounting.is_empty()
+                                && !state.custom_requested
+                                && forms::is_hybrid_mounting_form(&state.form) =>
+                        {
+                            let why = format!(
+                                "The form \"{}\" exists in surface-mount, through-hole, and mixed variants. Give `mounting` explicitly from the drawing (\"surface_mount\", \"through_hole\", or \"mixed\").",
+                                state.form
+                            );
+                            refused(&mut state, "package", Phase::Package, limit, why)
+                        }
                         // No package code printed: said so, unverified (the
                         // page cannot show an absence), and the generator is
                         // found by the part number.
@@ -5806,9 +5834,18 @@ mod tests {
             Phase::Choosing,
             "hybrid form with unknown mounting must ask confirmation, never auto-select"
         );
-        let Some(Request::Decide { decision, .. }) = reqs.first() else {
+        let Some(Request::Decide {
+            decision,
+            recommended,
+            ..
+        }) = reqs.first()
+        else {
             return Err(format!("expected choose card: {reqs:?}"));
         };
+        assert!(
+            recommended.is_empty(),
+            "hybrid form with omitted mounting must have NO recommendation (even for --accept-recommended), got: {recommended:?}"
+        );
         assert!(
             decision.question.contains("mounting style"),
             "choose question must warn about unstated mounting style: {}",

@@ -5357,6 +5357,10 @@ fn tht_b3f_1000_rejects_smt_preset_and_authors_custom_tht_package() -> Fallible 
                         {"designation": "3", "contact_mm": [-3.25, -2.25]},
                         {"designation": "4", "contact_mm": [ 3.25, -2.25]}
                     ],
+                    "logical_terminals": [
+                        {"name": "A", "terminals": ["1", "2"]},
+                        {"name": "B", "terminals": ["3", "4"]}
+                    ],
                     "pads": [
                         {"number": "1", "at": [-3.25,  2.25], "size": [1.80, 1.80], "shape": "circle", "drill": 1.00, "terminal": "1"},
                         {"number": "2", "at": [ 3.25,  2.25], "size": [1.80, 1.80], "shape": "circle", "drill": 1.00, "terminal": "2"},
@@ -5404,6 +5408,97 @@ fn tht_b3f_1000_rejects_smt_preset_and_authors_custom_tht_package() -> Fallible 
     assert!(
         ran.record.contains("\"prompt\":\"pin-table\""),
         "custom THT switch must proceed to pin-table:\n{}",
+        ran.record
+    );
+    let comp = session
+        .engine()
+        .drafts()
+        .items
+        .iter()
+        .find_map(|d| match &d.definition {
+            sparksmith_core::library::Definition::Component(c) => Some(c),
+            _ => None,
+        })
+        .ok_or("missing custom switch component draft")?;
+    assert_eq!(comp.terminals.len(), 2, "4 physical switch contacts must group into 2 logical terminals");
+    let binding = session
+        .engine()
+        .drafts()
+        .items
+        .iter()
+        .find_map(|d| match &d.definition {
+            sparksmith_core::library::Definition::Binding(b) => Some(b),
+            _ => None,
+        })
+        .ok_or("missing custom switch binding draft")?;
+    assert_eq!(binding.mappings.len(), 4);
+    Ok(())
+}
+
+/// Regression for RC9 omitted-mounting blocker (jobs/041 Omron B3F-1000):
+/// omitting `mounting` on a hybrid form (`tactile-switch`) refuses `package`
+/// immediately asking for explicit mounting evidence, never reaching
+/// `tactile-b3s-1000` or `package-values` even on headless runs; supplying
+/// `"mounting": "through_hole"` then routes cleanly to `custom-package`.
+#[test]
+fn b3f_1000_omitted_mounting_requires_explicit_mounting_and_never_picks_smt() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let sheet = drawn_datasheet(
+        &dir,
+        "B3F-1000 PIN TABLE 1 A 2 A 3 B 4 B",
+        "B3F-1000 THROUGH-HOLE FOUR 1.0 DIA PITCH 4.50 SPAN 6.50 BODY 6.00 X 6.00",
+    )?;
+    let ran = run(
+        sheet,
+        "Omron B3F-1000",
+        vec![
+            pages("a1", 2),
+            // Attempt 1 omits `mounting` on `tactile-switch` -> MUST refuse asking for mounting!
+            says(
+                "a2",
+                "package",
+                json!({
+                    "code": "none",
+                    "terminals": 4,
+                    "pitch": "4.5mm",
+                    "form": "tactile-switch"
+                }),
+            ),
+            // Attempt 2 supplies explicit `mounting: through_hole` -> MUST route to custom-package!
+            says(
+                "a3",
+                "package",
+                json!({
+                    "code": "none",
+                    "terminals": 4,
+                    "pitch": "4.5mm",
+                    "form": "tactile-switch",
+                    "mounting": "through_hole"
+                }),
+            ),
+        ],
+        &mut session,
+    )?;
+    assert_eq!(
+        recorded(&ran, "package/generator")?,
+        [("check:library.match_generators".to_owned(), "none".to_owned())],
+        "omitted mounting must never settle or select SMT tactile-b3s-1000:\n{}",
+        ran.record
+    );
+    assert!(
+        !ran.record.contains("\"prompt\":\"package-values\""),
+        "omitted mounting must never advance to SMT package-values:\n{}",
+        ran.record
+    );
+    assert!(
+        ran.record.contains("Give `mounting` explicitly"),
+        "omitted mounting on tactile-switch must refuse asking for explicit mounting:\n{}",
+        ran.record
+    );
+    assert!(
+        ran.record.contains("\"prompt\":\"custom-package\""),
+        "explicit through_hole after retry must enter custom-package:\n{}",
         ran.record
     );
     Ok(())
@@ -5457,6 +5552,13 @@ fn ti_ktt0005b_custom_package_authors_stepped_polygon_flange_and_solidcraft_body
                         {"designation": "4", "contact_mm": [-6.70,  1.70]},
                         {"designation": "5", "contact_mm": [-6.70,  3.40]},
                         {"designation": "TAB", "contact_mm": [2.20, 0.00]}
+                    ],
+                    "logical_terminals": [
+                        {"name": "VIN", "terminals": ["1"]},
+                        {"name": "OUT", "terminals": ["2"]},
+                        {"name": "GND", "terminals": ["3", "TAB"]},
+                        {"name": "FB", "terminals": ["4"]},
+                        {"name": "ON_OFF", "terminals": ["5"]}
                     ],
                     "pads": [
                         {"number": "1", "at": [-6.70, -3.40], "size": [2.20, 1.07], "shape": "rect", "terminal": "1"},
@@ -5525,6 +5627,167 @@ fn ti_ktt0005b_custom_package_authors_stepped_polygon_flange_and_solidcraft_body
     assert!(
         ran.record.contains("\"prompt\":\"pin-table\""),
         "custom KTT0005B must proceed cleanly to pin-table:\n{}",
+        ran.record
+    );
+    let comp = session
+        .engine()
+        .drafts()
+        .items
+        .iter()
+        .find_map(|d| match &d.definition {
+            sparksmith_core::library::Definition::Component(c) => Some(c),
+            _ => None,
+        })
+        .ok_or("missing custom KTT0005B component draft")?;
+    assert_eq!(comp.terminals.len(), 5, "pin 3 + TAB must group into 5 logical terminals");
+    let binding = session
+        .engine()
+        .drafts()
+        .items
+        .iter()
+        .find_map(|d| match &d.definition {
+            sparksmith_core::library::Definition::Binding(b) => Some(b),
+            _ => None,
+        })
+        .ok_or("missing custom KTT0005B binding draft")?;
+    assert_eq!(binding.mappings.len(), 6);
+    Ok(())
+}
+
+/// Regression for RC9 jobs/047 (Bosch Sensortec BME280 `0273141185`):
+/// space-grouped `Sales Part Number (SPN) 0 273 141 185` on p.1 settles
+/// `part/number = 0273141185` (preserving leading zero) and
+/// `part/manufacturer = Bosch Sensortec` without swapping identity.
+#[test]
+fn bme280_space_grouped_numeric_mpn_settles_without_swapping_maker() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let path = dir.path().join("bme280.pdf");
+    let p1 = format!(
+        "BME280 Data sheet Sales Part Number (SPN) 0 273 141 185 Bosch Sensortec GmbH PIN TABLE 1 GND P 2 CSB I 3 SDI I/O 4 SCK I 5 SDO I/O 6 VDDIO P 7 GND P 8 VDD P {}",
+        "HUMIDITY PRESSURE TEMPERATURE SENSOR ".repeat(10)
+    );
+    let p2 = format!(
+        "BME280 LGA-8 PACKAGE OUTLINE 2.50 X 2.50 X 0.93 MM PITCH 0.65 MM METAL LID CAVITY {}",
+        "ALL DIMENSIONS IN MILLIMETRES ".repeat(10)
+    );
+    std::fs::write(&path, crate::fixtures::text_pdf(&[&p1, &p2]))?;
+    let ran = run(
+        path.to_string_lossy().into_owned(),
+        "Bosch Sensortec 0273141185",
+        vec![
+            says(
+                "a1",
+                "find-pages",
+                json!({
+                    "document": "bme280.pdf",
+                    "drawing": 2,
+                    "pin_table": 1,
+                    "ordering": 1
+                }),
+            ),
+            says(
+                "a2",
+                "package",
+                json!({
+                    "code": "none",
+                    "terminals": 8,
+                    "pitch": "0.65mm",
+                    "form": "square-lga",
+                    "mounting": "surface_mount"
+                }),
+            ),
+            says(
+                "a3",
+                "custom-package",
+                json!({
+                    "name": "Bosch BME280 LGA-8",
+                    "designator_prefix": "U",
+                    "description": "Vented metal-lid cavity LGA-8",
+                    "provenance": "bme280.pdf p.2",
+                    "package_code": "LGA-8",
+                    "mounting": "surface_mount",
+                    "envelope_mm": [2.50, 2.50, 0.93],
+                    "terminals": [
+                        {"designation": "1", "contact_mm": [ 0.975,  0.975]},
+                        {"designation": "2", "contact_mm": [ 0.975,  0.325]},
+                        {"designation": "3", "contact_mm": [ 0.975, -0.325]},
+                        {"designation": "4", "contact_mm": [ 0.975, -0.975]},
+                        {"designation": "5", "contact_mm": [-0.975, -0.975]},
+                        {"designation": "6", "contact_mm": [-0.975, -0.325]},
+                        {"designation": "7", "contact_mm": [-0.975,  0.325]},
+                        {"designation": "8", "contact_mm": [-0.975,  0.975]}
+                    ],
+                    "pads": [
+                        {"number": "1", "at": [ 1.025,  0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "1"},
+                        {"number": "2", "at": [ 1.025,  0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "2"},
+                        {"number": "3", "at": [ 1.025, -0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "3"},
+                        {"number": "4", "at": [ 1.025, -0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "4"},
+                        {"number": "5", "at": [-1.025, -0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "5"},
+                        {"number": "6", "at": [-1.025, -0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "6"},
+                        {"number": "7", "at": [-1.025,  0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "7"},
+                        {"number": "8", "at": [-1.025,  0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "8"}
+                    ]
+                }),
+            ),
+            says(
+                "a4",
+                "custom-body",
+                json!({
+                    "name": "Bosch BME280 LGA-8",
+                    "spec": {
+                        "title": "Bosch BME280 LGA-8",
+                        "operations": [
+                            {"op": "box", "name": "substrate", "body_name": "substrate", "corner": [-1.25, -1.25, 0.02], "length": 2.50, "width": 2.50, "height": 0.23, "material": "solder-mask-green"},
+                            {"op": "box", "name": "lid", "body_name": "lid", "corner": [-1.20, -1.20, 0.25], "length": 2.40, "width": 2.40, "height": 0.68, "material": "nickel-silver"},
+                            {"op": "box", "name": "p1", "body_name": "lead_1", "corner": [ 0.80,  0.80, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                            {"op": "box", "name": "p2", "body_name": "lead_2", "corner": [ 0.80,  0.15, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                            {"op": "box", "name": "p3", "body_name": "lead_3", "corner": [ 0.80, -0.50, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                            {"op": "box", "name": "p4", "body_name": "lead_4", "corner": [ 0.80, -1.15, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                            {"op": "box", "name": "p5", "body_name": "lead_5", "corner": [-1.15, -1.15, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                            {"op": "box", "name": "p6", "body_name": "lead_6", "corner": [-1.15, -0.50, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                            {"op": "box", "name": "p7", "body_name": "lead_7", "corner": [-1.15,  0.15, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                            {"op": "box", "name": "p8", "body_name": "lead_8", "corner": [-1.15,  0.80, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                            {"op": "marking_plane", "name": "top", "origin": [0.0, 0.0, 0.93], "u": [1.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "size_u": 1.8, "size_v": 1.8},
+                            {"op": "pin1", "at": [0.975, 0.975, 0.0]}
+                        ]
+                    }
+                }),
+            ),
+            says(
+                "a5",
+                "pin-table",
+                json!({
+                    "pins": [
+                        {"number": "1", "name": "GND", "type": "P", "class": "electrical", "functions": [{"label": "GND", "direction": "power_input", "signal": "power", "drive": "none"}]},
+                        {"number": "2", "name": "CSB", "type": "I", "class": "electrical", "functions": [{"label": "CSB", "direction": "input", "signal": "digital", "drive": "none"}]},
+                        {"number": "3", "name": "SDI", "type": "I/O", "class": "electrical", "functions": [{"label": "SDI", "direction": "bidirectional", "signal": "digital", "drive": "push_pull"}]},
+                        {"number": "4", "name": "SCK", "type": "I", "class": "electrical", "functions": [{"label": "SCK", "direction": "input", "signal": "digital", "drive": "none"}]},
+                        {"number": "5", "name": "SDO", "type": "I/O", "class": "electrical", "functions": [{"label": "SDO", "direction": "bidirectional", "signal": "digital", "drive": "push_pull"}]},
+                        {"number": "6", "name": "VDDIO", "type": "P", "class": "electrical", "functions": [{"label": "VDDIO", "direction": "power_input", "signal": "power", "drive": "none"}]},
+                        {"number": "7", "name": "GND", "type": "P", "class": "electrical", "functions": [{"label": "GND", "direction": "power_input", "signal": "power", "drive": "none"}]},
+                        {"number": "8", "name": "VDD", "type": "P", "class": "electrical", "functions": [{"label": "VDD", "direction": "power_input", "signal": "power", "drive": "none"}]}
+                    ],
+                    "peripherals": []
+                }),
+            ),
+            says("a6", "pin-defaults", json!({"defaults": []})),
+            says("a7", "device-modes", json!({"modes": []})),
+            says("a8", "pin-rules", json!({"rules": []})),
+            says("a9", "marking-page", json!({"page": 0})),
+        ],
+        &mut session,
+    )?;
+    assert_eq!(
+        recorded(&ran, "part/number")?,
+        [("rule:printed-on-page".to_owned(), "0273141185".to_owned())],
+        "space-grouped 0 273 141 185 must settle MPN 0273141185 (preserving leading zero):\n{}",
+        ran.record
+    );
+    assert_eq!(
+        recorded(&ran, "part/manufacturer")?,
+        [("rule:printed-on-page".to_owned(), "Bosch Sensortec".to_owned())],
+        "manufacturer must settle as Bosch Sensortec, never 0273141185:\n{}",
         ran.record
     );
     Ok(())

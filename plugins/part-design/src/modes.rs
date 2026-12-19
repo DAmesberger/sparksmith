@@ -777,25 +777,98 @@ fn judge(
     }
 }
 
-/// The words of `text`, lower case: split at white space and at "/" (two
-/// names printed "IO54/MTDO" are two words; a type "I/O" is the words I
-/// and O, found as such), each without the punctuation that bounds a table
-/// cell or a quoted name. Every word check of the pages reads them so
-/// ([`stated`]).
+/// Whether `c` is a CJK ideograph or East Asian syllabary character that can
+/// appear directly adjacent to ASCII signal names without intervening spaces
+/// (e.g. `1、VDD供电3.3～5.5VDC` or `3、NC空脚`).
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+    )
+}
+
+/// Whether `c` separates words in table cells or CJK/fullwidth text.
+fn is_word_separator(c: char) -> bool {
+    c.is_whitespace()
+        || c == '/'
+        || matches!(
+            c as u32,
+            0x3000..=0x303F // CJK Symbols and Punctuation (、 。 「 」 【 】 etc.)
+                | 0xFF01..=0xFF0F // Fullwidth punctuation (! .. /)
+                | 0xFF1A..=0xFF20 // Fullwidth punctuation (: .. @)
+                | 0xFF3B..=0xFF40 // Fullwidth brackets
+                | 0xFF5B..=0xFF65 // Fullwidth braces, ～, halfwidth ideographic punct
+        )
+}
+
+/// Whether `c` is edge punctuation or a quotation mark (ASCII or typographic
+/// Unicode quotes such as `“U”` / `‘K’` / `«U»`) that bounds a cell or quoted
+/// code and should be trimmed from token ends.
+fn is_edge_punct(c: char) -> bool {
+    matches!(
+        c,
+        ',' | ';'
+            | ':'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '.'
+            | '"'
+            | '\''
+            | '\u{2018}' // ‘
+            | '\u{2019}' // ’
+            | '\u{201A}' // ‚
+            | '\u{201C}' // “
+            | '\u{201D}' // ”
+            | '\u{201E}' // „
+            | '\u{00AB}' // «
+            | '\u{00BB}' // »
+            | '\u{2039}' // ‹
+            | '\u{203A}' // ›
+            | '\u{FF02}' // ＂
+            | '\u{FF07}' // ＇
+    )
+}
+
+/// The words of `text`, lower case: split at white space, "/", CJK/fullwidth
+/// punctuation, and transitions between CJK script characters and non-CJK
+/// characters (keeping ASCII-to-ASCII boundaries intact so `IN` never matches
+/// `PIN` and `VIN` never matches `VIN1`), each without the punctuation or
+/// ASCII/Unicode quotes that bound a table cell or quoted name. Every word
+/// check of the pages reads them so ([`stated`]).
 fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| c.is_whitespace() || c == '/')
-        .map(|token| {
-            token
-                .trim_matches(|c: char| {
-                    matches!(
-                        c,
-                        ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.' | '"' | '\''
-                    )
-                })
-                .to_ascii_lowercase()
-        })
-        .filter(|token| !token.is_empty())
-        .collect()
+    let mut out = Vec::new();
+    for raw in text.split(is_word_separator) {
+        if raw.is_empty() {
+            continue;
+        }
+        let mut start = 0usize;
+        let mut prev_cjk: Option<bool> = None;
+        for (idx, ch) in raw.char_indices() {
+            let cur_cjk = is_cjk_char(ch);
+            if let Some(prev) = prev_cjk
+                && prev != cur_cjk
+            {
+                let piece = raw[start..idx].trim_matches(is_edge_punct);
+                if !piece.is_empty() {
+                    out.push(piece.to_ascii_lowercase());
+                }
+                start = idx;
+            }
+            prev_cjk = Some(cur_cjk);
+        }
+        let tail = raw[start..].trim_matches(is_edge_punct);
+        if !tail.is_empty() {
+            out.push(tail.to_ascii_lowercase());
+        }
+    }
+    out
 }
 
 /// Whether `phrase` is printed in `page` as whole words, in order.
@@ -1535,5 +1608,32 @@ mod tests {
             "must close the defaults item: {reqs:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn words_split_cjk_boundaries_and_unicode_quotes_while_keeping_ascii_whole_tokens() {
+        // Job 127 (Aosong DHT11 p.2): ASCII pin names adjacent to CJK punctuation & text.
+        let dht11 = "1、VDD供电3.3～5.5VDC\n2、DATA串行数据，单总线\n3、NC空脚\n4、GND接地，电源负极";
+        assert!(stated(dht11, "VDD"));
+        assert!(stated(dht11, "DATA"));
+        assert!(stated(dht11, "NC"));
+        assert!(stated(dht11, "GND"));
+        assert!(stated("供电VDD引脚 （DATA）", "VDD"));
+        assert!(stated("供电VDD引脚 （DATA）", "DATA"));
+
+        // Whole-token ASCII guards must remain strict.
+        assert!(!stated("PIN1 VIN1 DATA0 NTC INC", "IN"));
+        assert!(!stated("PIN1 VIN1 DATA0 NTC INC", "VIN"));
+        assert!(!stated("PIN1 VIN1 DATA0 NTC INC", "DATA"));
+        assert!(!stated("PIN1 VIN1 DATA0 NTC INC", "NC"));
+
+        // Jobs 047 & 146 (Bosch BME280 p.44 / BMP280 p.40): Unicode curly quotes.
+        let bme = "Product number: T = \u{201C}U\u{201D}\n\u{201C}U\u{201D} is associated with BME280 (L = \u{201C}P\u{201D})";
+        assert!(stated(bme, "U"));
+        assert!(stated(bme, "P"));
+        assert!(!stated(bme, "Z"));
+        let bmp = "T = \u{201C}K\u{201D} or \u{2018}E\u{2019}";
+        assert!(stated(bmp, "K"));
+        assert!(stated(bmp, "E"));
     }
 }

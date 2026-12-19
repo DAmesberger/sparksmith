@@ -37,7 +37,7 @@ use sparksmith_core::library::{
 };
 use sparksmith_core::units::{Angle, Nm, PointNm};
 use sparksmith_core::{LibraryCommand, Operation, Query, QueryResult};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Minimum declared terminals on a custom package.
 const MIN_TERMINALS: usize = 1;
@@ -102,6 +102,18 @@ pub struct CustomPadRow {
     pub paste_windows: Vec<PasteWindowSpec>,
 }
 
+/// One logical electrical component terminal mapping one or more permanently
+/// tied physical package terminals (e.g. switch contacts 1+2 or regulator pin 3 + TAB).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LogicalTerminalSpec {
+    /// Electrical terminal name (e.g. `"A"`, `"B"`, `"GND"`, `"1"`).
+    pub name: String,
+    /// Non-empty list of physical `terminals[].designation` values permanently
+    /// tied to this electrical terminal.
+    pub terminals: Vec<String>,
+}
+
 /// `library.create_custom_package`: atomically create a linked custom
 /// component, symbol, package, footprint and binding directly from datasheet
 /// geometry.
@@ -131,6 +143,12 @@ pub struct CreateCustomPackageParams {
     pub envelope_max_mm: Option<[f64; 3]>,
     /// 1..=512 package terminals with their exact seating-plane contact points.
     pub terminals: Vec<CustomTerminalSpec>,
+    /// Optional explicit logical electrical terminals grouping permanently tied
+    /// physical terminals (e.g. switch pairs 1+2 / 3+4 or regulator pin 3 + TAB).
+    /// When provided, every physical terminal in `terminals` must appear in
+    /// exactly one group. When omitted, each physical terminal maps 1-to-1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logical_terminals: Vec<LogicalTerminalSpec>,
     /// Standard pad rows (`rect`, `rounded`, `oblong`, `circle`, SMD or drilled).
     #[serde(default)]
     pub pads: Vec<PadRow>,
@@ -938,26 +956,126 @@ impl Session {
         };
 
         // Build ComponentDefinition, SymbolDefinition, and BindingDefinition.
-        let n_terms = u32::try_from(package.terminals.len())
-            .map_err(|_| invalid("terminal count overflow"))?;
-        let comp_terminals: Vec<Terminal> = package
-            .terminals
-            .iter()
-            .enumerate()
-            .map(|(idx, pt)| {
-                let id_num = u32::try_from(idx + 1).unwrap_or(1);
-                let fn_num = n_terms.saturating_add(id_num);
-                Terminal {
-                    id: TerminalId(id_num),
-                    name: pt.designation.clone(),
-                    class: TerminalClass::Electrical(TerminalFunctions::fixed(
-                        FunctionId(fn_num),
-                        Direction::Passive,
-                    )),
-                    note: None,
+        // When `logical_terminals` is provided, validate a strict partition of
+        // all physical package terminals onto logical electrical terminals so
+        // permanent internal ties become first-class many-to-one bindings.
+        let (comp_terminals, mappings): (Vec<Terminal>, Vec<TerminalMap>) =
+            if params.logical_terminals.is_empty() {
+                let n_terms = u32::try_from(package.terminals.len())
+                    .map_err(|_| invalid("terminal count overflow"))?;
+                let terms: Vec<Terminal> = package
+                    .terminals
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, pt)| {
+                        let id_num = u32::try_from(idx + 1).unwrap_or(1);
+                        let fn_num = n_terms.saturating_add(id_num);
+                        Terminal {
+                            id: TerminalId(id_num),
+                            name: pt.designation.clone(),
+                            class: TerminalClass::Electrical(TerminalFunctions::fixed(
+                                FunctionId(fn_num),
+                                Direction::Passive,
+                            )),
+                            note: None,
+                        }
+                    })
+                    .collect();
+                let maps: Vec<TerminalMap> = package
+                    .terminals
+                    .iter()
+                    .zip(terms.iter())
+                    .map(|(pt, t)| TerminalMap {
+                        package_terminal: pt.id,
+                        terminal: t.id,
+                        pin_delay: None,
+                    })
+                    .collect();
+                (terms, maps)
+            } else {
+                let n_logical = u32::try_from(params.logical_terminals.len())
+                    .map_err(|_| invalid("logical_terminals count overflow"))?;
+                let mut seen_names = BTreeSet::new();
+                let mut assigned_physical = BTreeMap::<PackageTerminalId, TerminalId>::new();
+                let mut terms = Vec::with_capacity(params.logical_terminals.len());
+                for (idx, group) in params.logical_terminals.iter().enumerate() {
+                    let gname = group.name.trim();
+                    if !is_printable_label(gname) {
+                        return Err(invalid(format!(
+                            "logical_terminals[{idx}].name must be 1..={MAX_LABEL} printable characters"
+                        )));
+                    }
+                    if !seen_names.insert(gname.to_owned()) {
+                        return Err(invalid(format!(
+                            "duplicate logical_terminals name '{gname}'"
+                        )));
+                    }
+                    if group.terminals.is_empty() {
+                        return Err(invalid(format!(
+                            "logical_terminals '{gname}' must list at least one physical terminal"
+                        )));
+                    }
+                    let id_num = u32::try_from(idx + 1).unwrap_or(1);
+                    let fn_num = n_logical.saturating_add(id_num);
+                    let tid = TerminalId(id_num);
+                    for raw_desig in &group.terminals {
+                        let desig = raw_desig.trim();
+                        let Some(pt_id) = package
+                            .terminals
+                            .iter()
+                            .find(|pt| pt.designation == desig)
+                            .map(|pt| pt.id)
+                        else {
+                            return Err(invalid(format!(
+                                "logical_terminals '{gname}' references unknown physical terminal '{desig}'"
+                            )));
+                        };
+                        if assigned_physical.insert(pt_id, tid).is_some() {
+                            return Err(invalid(format!(
+                                "physical terminal '{desig}' appears in more than one logical_terminals entry"
+                            )));
+                        }
+                    }
+                    terms.push(Terminal {
+                        id: tid,
+                        name: gname.to_owned(),
+                        class: TerminalClass::Electrical(TerminalFunctions::fixed(
+                            FunctionId(fn_num),
+                            Direction::Passive,
+                        )),
+                        note: None,
+                    });
                 }
-            })
-            .collect();
+                let unmapped: Vec<&str> = package
+                    .terminals
+                    .iter()
+                    .filter(|pt| !assigned_physical.contains_key(&pt.id))
+                    .map(|pt| pt.designation.as_str())
+                    .collect();
+                if !unmapped.is_empty() {
+                    return Err(invalid(format!(
+                        "logical_terminals must cover every physical terminal; unmapped: {}",
+                        unmapped.join(", ")
+                    )));
+                }
+                let mut maps = Vec::with_capacity(package.terminals.len());
+                for pt in &package.terminals {
+                    let Some(&tid) = assigned_physical.get(&pt.id) else {
+                        return Err(invalid(format!(
+                            "physical terminal '{}' missing logical mapping",
+                            pt.designation
+                        )));
+                    };
+                    maps.push(TerminalMap {
+                        package_terminal: pt.id,
+                        terminal: tid,
+                        pin_delay: None,
+                    });
+                }
+                (terms, maps)
+            };
+        let n_terms = u32::try_from(comp_terminals.len())
+            .map_err(|_| invalid("terminal count overflow"))?;
         let terminal_ids: Vec<TerminalId> = comp_terminals.iter().map(|t| t.id).collect();
         let comp_next_local = n_terms
             .checked_mul(2)
@@ -975,16 +1093,6 @@ impl Session {
 
         let symbol = symbol_blocks::block_symbol(comp_id, &terminal_ids)?;
 
-        let mappings: Vec<TerminalMap> = package
-            .terminals
-            .iter()
-            .zip(terminal_ids.iter())
-            .map(|(pt, &tid)| TerminalMap {
-                package_terminal: pt.id,
-                terminal: tid,
-                pin_delay: None,
-            })
-            .collect();
         let binding = BindingDefinition {
             component: comp_id,
             package: PackageRef::new(pkg_id, Revision::FIRST),
@@ -1247,6 +1355,7 @@ mod tests {
             envelope_mm: [2.50, 2.50, 0.93],
             envelope_max_mm: Some([2.50, 2.50, 1.00]),
             terminals,
+            logical_terminals: Vec::new(),
             pads,
             custom_pads: Vec::new(),
             slots: Vec::new(),
@@ -1421,6 +1530,7 @@ mod tests {
                     contact_mm: [-0.915, -0.500],
                 },
             ],
+            logical_terminals: Vec::new(),
             pads: vec![
                 smd_pad("1", 0.915, -0.550, 0.70, 0.70, Some("1")),
                 smd_pad("2", 0.915, 0.550, 0.70, 0.70, Some("2")),
@@ -1495,6 +1605,16 @@ mod tests {
                     contact_mm: [3.25, -2.25],
                 },
             ],
+            logical_terminals: vec![
+                LogicalTerminalSpec {
+                    name: "A".into(),
+                    terminals: vec!["1".into(), "2".into()],
+                },
+                LogicalTerminalSpec {
+                    name: "B".into(),
+                    terminals: vec!["3".into(), "4".into()],
+                },
+            ],
             pads: vec![
                 pth_pad("1", -3.25, 2.25, 1.80, 1.00, Some("1")),
                 pth_pad("2", 3.25, 2.25, 1.80, 1.00, Some("2")),
@@ -1510,6 +1630,34 @@ mod tests {
         };
         let made = session.execute(Request::CreateCustomPackage(Box::new(params)))?;
         verify_all_five_drafts_pass_check_and_publish(&mut session, &made)?;
+
+        // Verify 4 physical package terminals -> 2 logical component terminals / symbol pins / 4-to-2 binding.
+        let comp_id = rev_id(&made, 0)?;
+        let sym_id = rev_id(&made, 1)?;
+        let pkg_id = rev_id(&made, 2)?;
+        let bind_id = rev_id(&made, 4)?;
+        let Definition::Component(comp) = &session.engine().drafts().get(comp_id).ok_or("comp")?.definition else {
+            return Err("expected component".into());
+        };
+        let Definition::Symbol(sym) = &session.engine().drafts().get(sym_id).ok_or("sym")?.definition else {
+            return Err("expected symbol".into());
+        };
+        let Definition::Package(pkg) = &session.engine().drafts().get(pkg_id).ok_or("pkg")?.definition else {
+            return Err("expected package".into());
+        };
+        let Definition::Binding(bind) = &session.engine().drafts().get(bind_id).ok_or("bind")?.definition else {
+            return Err("expected binding".into());
+        };
+        assert_eq!(pkg.terminals.len(), 4);
+        assert_eq!(comp.terminals.len(), 2);
+        assert_eq!(comp.terminals[0].name, "A");
+        assert_eq!(comp.terminals[1].name, "B");
+        assert_eq!(sym.units[0].pins.len(), 2);
+        assert_eq!(bind.mappings.len(), 4);
+        assert_eq!(bind.mappings[0].terminal, comp.terminals[0].id);
+        assert_eq!(bind.mappings[1].terminal, comp.terminals[0].id);
+        assert_eq!(bind.mappings[2].terminal, comp.terminals[1].id);
+        assert_eq!(bind.mappings[3].terminal, comp.terminals[1].id);
         Ok(())
     }
 
@@ -1589,6 +1737,28 @@ mod tests {
             envelope_mm: [10.16, 9.20, 4.57],
             envelope_max_mm: Some([10.54, 9.65, 4.70]),
             terminals,
+            logical_terminals: vec![
+                LogicalTerminalSpec {
+                    name: "VIN".into(),
+                    terminals: vec!["1".into()],
+                },
+                LogicalTerminalSpec {
+                    name: "OUT".into(),
+                    terminals: vec!["2".into()],
+                },
+                LogicalTerminalSpec {
+                    name: "GND".into(),
+                    terminals: vec!["3".into(), "TAB".into()],
+                },
+                LogicalTerminalSpec {
+                    name: "FB".into(),
+                    terminals: vec!["4".into()],
+                },
+                LogicalTerminalSpec {
+                    name: "ON_OFF".into(),
+                    terminals: vec!["5".into()],
+                },
+            ],
             pads,
             custom_pads: vec![stepped_flange],
             slots: Vec::new(),
@@ -1599,6 +1769,28 @@ mod tests {
         };
         let made = session.execute(Request::CreateCustomPackage(Box::new(params)))?;
         verify_all_five_drafts_pass_check_and_publish(&mut session, &made)?;
+
+        let comp_id = rev_id(&made, 0)?;
+        let bind_id = rev_id(&made, 4)?;
+        let Definition::Component(comp) = &session.engine().drafts().get(comp_id).ok_or("comp")?.definition else {
+            return Err("expected component".into());
+        };
+        let Definition::Binding(bind) = &session.engine().drafts().get(bind_id).ok_or("bind")?.definition else {
+            return Err("expected binding".into());
+        };
+        assert_eq!(comp.terminals.len(), 5);
+        assert_eq!(bind.mappings.len(), 6);
+        let gnd_id = comp
+            .terminals
+            .iter()
+            .find(|t| t.name == "GND")
+            .ok_or("missing GND logical terminal")?
+            .id;
+        assert_eq!(
+            bind.mappings.iter().filter(|m| m.terminal == gnd_id).count(),
+            2,
+            "pin 3 and TAB must both map to GND"
+        );
 
         let fp_id = rev_id(&made, 3)?;
         let fp_draft = session.engine().drafts().get(fp_id).ok_or("footprint draft")?;
@@ -1719,6 +1911,64 @@ mod tests {
             .err()
             .ok_or("expected stale_revision error")?;
         assert_eq!(err.diagnostic().code, "stale_revision");
+
+        // 9. logical_terminals negative controls: duplicate name, unknown terminal,
+        //    duplicate physical assignment, and unmapped physical terminal all refuse cleanly.
+        let mut dup_name = bme280_params(rev, false);
+        dup_name.logical_terminals = vec![
+            LogicalTerminalSpec {
+                name: "A".into(),
+                terminals: vec!["1".into(), "2".into(), "3".into(), "4".into()],
+            },
+            LogicalTerminalSpec {
+                name: "A".into(),
+                terminals: vec!["5".into(), "6".into(), "7".into(), "8".into()],
+            },
+        ];
+        must_refuse(
+            session.execute(Request::CreateCustomPackage(Box::new(dup_name))),
+            "duplicate logical_terminals name",
+        )?;
+        assert!(session.engine().drafts().items.is_empty());
+
+        let mut unknown_term = bme280_params(rev, false);
+        unknown_term.logical_terminals = vec![LogicalTerminalSpec {
+            name: "ALL".into(),
+            terminals: vec!["1".into(), "99".into()],
+        }];
+        must_refuse(
+            session.execute(Request::CreateCustomPackage(Box::new(unknown_term))),
+            "unknown physical terminal",
+        )?;
+        assert!(session.engine().drafts().items.is_empty());
+
+        let mut dup_phys = bme280_params(rev, false);
+        dup_phys.logical_terminals = vec![
+            LogicalTerminalSpec {
+                name: "A".into(),
+                terminals: vec!["1".into(), "2".into(), "3".into(), "4".into()],
+            },
+            LogicalTerminalSpec {
+                name: "B".into(),
+                terminals: vec!["4".into(), "5".into(), "6".into(), "7".into(), "8".into()],
+            },
+        ];
+        must_refuse(
+            session.execute(Request::CreateCustomPackage(Box::new(dup_phys))),
+            "more than one logical_terminals entry",
+        )?;
+        assert!(session.engine().drafts().items.is_empty());
+
+        let mut unmapped_phys = bme280_params(rev, false);
+        unmapped_phys.logical_terminals = vec![LogicalTerminalSpec {
+            name: "PARTIAL".into(),
+            terminals: vec!["1".into(), "2".into(), "3".into()],
+        }];
+        must_refuse(
+            session.execute(Request::CreateCustomPackage(Box::new(unmapped_phys))),
+            "unmapped",
+        )?;
+        assert!(session.engine().drafts().items.is_empty());
         Ok(())
     }
 

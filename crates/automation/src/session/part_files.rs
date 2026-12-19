@@ -678,7 +678,7 @@ impl Session {
         let bytes_len = authored.bytes.len();
         if params.dry_run {
             return Ok(json!({
-                "ok": true,
+                "ok": unmatched_leads.is_empty(),
                 "dry_run": true,
                 "report": authored.report,
                 "leads_matched": leads_matched,
@@ -691,6 +691,12 @@ impl Session {
         let package = params.package.ok_or_else(|| {
             invalid("part_file.package: package is required when dry_run is false".into())
         })?;
+        if leads_total > 0 && !unmatched_leads.is_empty() {
+            return Err(invalid(format!(
+                "part_file.leads: 3D model is missing aligned lead geometry for package terminal(s): {} ({leads_matched}/{leads_total} matched)",
+                unmatched_leads.join(", ")
+            )));
+        }
         let expected_revision = params.expected_revision.ok_or_else(|| {
             invalid("part_file.revision: expected_revision is required when dry_run is false".into())
         })?;

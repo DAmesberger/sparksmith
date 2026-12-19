@@ -79,8 +79,8 @@ pub fn normalize_mounting(raw: &str) -> String {
 
 /// Whether a package form spans both SMT and through-hole real-world parts
 /// (such as tactile switches, headers, or electromechanical connectors), so
-/// a single matched preset must be confirmed rather than silently auto-taken
-/// when the drawing's mounting style was not reported.
+/// explicit `mounting` evidence is required and no preset may be auto-taken or
+/// recommended when mounting is omitted.
 pub fn is_hybrid_mounting_form(form: &str) -> bool {
     matches!(
         form,
@@ -90,12 +90,47 @@ pub fn is_hybrid_mounting_form(form: &str) -> bool {
             | "header"
             | "wire-to-board"
             | "board-to-board"
+            | "usb-c"
+            | "usb-c-receptacle"
+            | "usb-micro-b"
+            | "microsd"
+            | "rj45"
             | "buzzer"
             | "reed-switch"
             | "reed"
             | "barrel-jack"
             | "sma-coax"
+            | "ffc-zif"
             | "standoff"
+            | "radial-electrolytic"
+            | "electrolytic"
+            | "power-inductor"
+    )
+}
+
+/// Whether a generator family produces electromechanical, connector, or
+/// passive parts that exist in both surface-mount and through-hole/mixed
+/// mounting styles, so presets from this family must never be auto-taken or
+/// recommended when `mounting` was omitted.
+pub fn is_hybrid_mounting_generator(generator: &str) -> bool {
+    matches!(
+        generator,
+        "tactile"
+            | "header"
+            | "wire-to-board"
+            | "board-to-board"
+            | "usb-c-receptacle"
+            | "usb-micro-b"
+            | "microsd"
+            | "rj45"
+            | "buzzer"
+            | "reed"
+            | "barrel-jack"
+            | "sma-coax"
+            | "ffc-zif"
+            | "standoff"
+            | "electrolytic"
+            | "power-inductor"
     )
 }
 

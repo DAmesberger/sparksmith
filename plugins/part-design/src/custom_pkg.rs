@@ -75,6 +75,8 @@ pub struct CustomPkgWork {
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub has_envelope_max: bool,
     #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub has_logical_terminals: bool,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
     pub has_pads: bool,
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub has_custom_pads: bool,
@@ -109,6 +111,7 @@ impl CustomPkgWork {
         self.has_package_code = false;
         self.has_mounting = false;
         self.has_envelope_max = false;
+        self.has_logical_terminals = false;
         self.has_pads = false;
         self.has_custom_pads = false;
         self.has_slots = false;
@@ -205,6 +208,9 @@ fn create_package_params(state: &State, dry_run: bool) -> String {
         push_ref(&mut parts, "envelope_max_mm", "/envelope_max_mm");
     }
     push_ref(&mut parts, "terminals", "/terminals");
+    if state.custom.has_logical_terminals {
+        push_ref(&mut parts, "logical_terminals", "/logical_terminals");
+    }
 
     if state.custom.has_pads {
         push_ref(&mut parts, "pads", "/pads");
@@ -309,6 +315,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 "/envelope_mm/0".into(),
                 "/envelope_max_mm/0".into(),
                 "/terminals/*/designation".into(),
+                "/logical_terminals/0/name".into(),
                 "/pads/0/number".into(),
                 "/custom_pads/0/number".into(),
                 "/slots/0/number".into(),
@@ -623,6 +630,8 @@ pub fn replied(
                 envelope_max_mm: Option<IgnoredAny>,
                 #[serde(rename = "/terminals/*/designation", default)]
                 terminals: Vec<String>,
+                #[serde(rename = "/logical_terminals/0/name", default)]
+                logical_terminals: Option<IgnoredAny>,
                 #[serde(rename = "/pads/0/number", default)]
                 pads: Option<IgnoredAny>,
                 #[serde(rename = "/custom_pads/0/number", default)]
@@ -694,6 +703,7 @@ pub fn replied(
             state.custom.has_package_code = has_text(&seen.package_code);
             state.custom.has_mounting = has_text(&seen.mounting);
             state.custom.has_envelope_max = seen.envelope_max_mm.is_some();
+            state.custom.has_logical_terminals = seen.logical_terminals.is_some();
             state.custom.has_pads = seen.pads.is_some();
             state.custom.has_custom_pads = seen.custom_pads.is_some();
             state.custom.has_slots = seen.slots.is_some();
@@ -817,8 +827,7 @@ pub fn replied(
             }
             let checked: BodyCheck = decode!(state, view, "custom body check reply");
             state.custom.body_unmatched = checked.unmatched_leads.clone();
-            let limit = state.attempts_values.max(1);
-            if !checked.unmatched_leads.is_empty() && state.attempt < limit {
+            if !checked.unmatched_leads.is_empty() {
                 return retry_body(
                     state,
                     format!(

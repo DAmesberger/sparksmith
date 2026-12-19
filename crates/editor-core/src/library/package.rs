@@ -263,6 +263,34 @@ impl PackageDefinition {
                         vec![this],
                     ));
                 }
+                if !self.terminals.is_empty() && !part.derived.leads.is_empty() {
+                    let matched: BTreeSet<&str> = part
+                        .derived
+                        .leads
+                        .iter()
+                        .map(|l| l.terminal.as_str())
+                        .collect();
+                    let missing: Vec<&str> = self
+                        .terminals
+                        .iter()
+                        .map(|t| t.designation.as_str())
+                        .filter(|d| !matched.contains(d))
+                        .collect();
+                    if !missing.is_empty() {
+                        // Surface missing 3D lead geometry durably in shared
+                        // validation (`component.check`, review cards, direct
+                        // clients) without breaking legacy published projects
+                        // whose connector shield shells use body materials.
+                        out.push(Finding::new(
+                            FindingCode::PackageLeads,
+                            format!(
+                                "The 3D part file is missing aligned lead geometry for package terminal(s): {}.",
+                                missing.join(", ")
+                            ),
+                            vec![this],
+                        ));
+                    }
+                }
             }
             PackageModel::Envelope { .. } | PackageModel::NoBody => {}
         }
@@ -409,5 +437,46 @@ mod tests {
 
         p.ports[0].contacts[0].terminal = PackageTerminalId(99);
         assert_eq!(codes(&p), ["package.port"]);
+    }
+
+    #[test]
+    fn part_file_missing_lead_emits_package_leads_finding() {
+        use crate::library::package_model::{LeadBody, PartDerived, PartFileModel};
+
+        let mut p = chip();
+        p.model = PackageModel::PartFile(Box::new(PartFileModel {
+            derived: PartDerived {
+                bounds_nm: [[-0.8, -0.4, 0.0].map(nm), [0.8, 0.4, 0.45].map(nm)],
+                bodies: 3,
+                leads: vec![
+                    LeadBody {
+                        body: "pin_1".into(),
+                        terminal: "1".into(),
+                    },
+                    LeadBody {
+                        body: "pin_2".into(),
+                        terminal: "2".into(),
+                    },
+                ],
+                ..PartDerived::default()
+            },
+            ..PartFileModel::default()
+        }));
+        assert_eq!(codes(&p), Vec::<String>::new());
+
+        // Removing terminal 1's lead body must emit a durable `package.leads`
+        // finding (advisory so legacy published projects with body-material
+        // shields still load cleanly, while `author_part_file` refuses attach).
+        if let PackageModel::PartFile(part) = &mut p.model {
+            part.derived.leads.retain(|l| l.terminal != "1");
+        }
+        let mut findings = Vec::new();
+        p.findings(DefinitionId(1), &mut findings);
+        assert_eq!(
+            findings.iter().map(|f| f.code.to_string()).collect::<Vec<_>>(),
+            ["package.leads"]
+        );
+        assert!(findings[0].blocks.is_none());
+        assert!(findings[0].message.contains("1"), "{}", findings[0].message);
     }
 }

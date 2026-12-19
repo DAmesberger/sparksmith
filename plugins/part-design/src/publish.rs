@@ -235,14 +235,14 @@ fn continues(lines: &[Vec<String>], state: &State) -> bool {
 pub(crate) fn rank(lines: &[Vec<String>], run: &[String], rows: &str) -> Option<u32> {
     let mut best = None;
     for line in lines {
-        let Some(at) = (0..line.len()).find(|&k| line[k..].starts_with(run)) else {
+        let Some((at, end)) = printed_span(line, run) else {
             continue;
         };
         let rank = if !rows.is_empty() && shape(line) == rows {
             2
         } else {
             let before = at.checked_sub(1).and_then(|k| line.get(k));
-            let after = line.get(at + run.len());
+            let after = line.get(end);
             let value = |w: Option<&String>| w.is_some_and(|w| class(w) != 'w');
             u32::from(value(before) || value(after))
         };
@@ -277,12 +277,39 @@ fn name_pages(state: &State) -> String {
     }
 }
 
+/// Whether `s` contains at least one ASCII digit.
+fn has_digit(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_digit())
+}
+
+/// Whether `s` contains at least one alphabetic character.
+fn has_letter(s: &str) -> bool {
+    s.chars().any(char::is_alphabetic)
+}
+
 /// A word as a page or a name has it, for comparing: no punctuation at
 /// its ends, any case.
 fn word(token: &str) -> String {
     token
         .trim_matches(|c: char| {
-            matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.' | '®' | '™')
+            matches!(
+                c,
+                ',' | ';'
+                    | ':'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '.'
+                    | '®'
+                    | '™'
+                    | '"'
+                    | '\''
+                    | '\u{2018}'
+                    | '\u{2019}'
+                    | '\u{201C}'
+                    | '\u{201D}'
+            )
         })
         .to_lowercase()
 }
@@ -308,35 +335,91 @@ fn pages_of(text: &str) -> Vec<(u32, Vec<String>)> {
     pages
 }
 
+/// Where `words` stand on `page`, returning the half-open token range
+/// `(start, end)`. Matches exact consecutive tokens first; when every token
+/// in `words` is digit-bearing (e.g. `"0273141185"` or `["0","273","141","185"]`),
+/// also matches consecutive whole tokens on `page` whose exact concatenation
+/// (preserving leading zeros) equals the concatenation of `words`.
+fn printed_span(page: &[String], words: &[String]) -> Option<(usize, usize)> {
+    if words.is_empty() {
+        return None;
+    }
+    if let Some(at) = page.windows(words.len()).position(|w| w == words) {
+        return Some((at, at + words.len()));
+    }
+    if !words.iter().all(|w| has_digit(w)) {
+        return None;
+    }
+    let compact: String = words.iter().map(String::as_str).collect();
+    if compact.is_empty() {
+        return None;
+    }
+    for start in 0..page.len() {
+        let mut joined = String::new();
+        for (offset, tok) in page[start..].iter().enumerate() {
+            if tok.is_empty() || !has_digit(tok) {
+                break;
+            }
+            joined.push_str(tok);
+            if joined.len() == compact.len() {
+                if joined == compact {
+                    return Some((start, start + offset + 1));
+                }
+                break;
+            }
+            if joined.len() > compact.len() || !compact.starts_with(joined.as_str()) {
+                break;
+            }
+        }
+    }
+    None
+}
+
 /// Whether `words` stand on the page one after another.
 fn printed_on(page: &[String], words: &[String]) -> bool {
-    !words.is_empty() && page.windows(words.len()).any(|w| w == words)
+    printed_span(page, words).is_some()
+}
+
+/// Matched runs of `name`'s words with the first matching page and exact
+/// space-joined printed tokens from that page.
+fn printed_runs_quoted(
+    name: &[&str],
+    pages: &[(u32, Vec<String>)],
+    on: &[u32],
+) -> Vec<(String, u32, String)> {
+    let words: Vec<String> = name.iter().map(|w| word(w)).collect();
+    let mut runs: Vec<(usize, usize, u32, String)> = Vec::new();
+    for length in (1..=words.len()).rev() {
+        for from in 0..=words.len() - length {
+            let to = from + length;
+            if runs.iter().any(|(a, b, _, _)| *a <= from && to <= *b) {
+                continue;
+            }
+            let found = pages
+                .iter()
+                .filter(|(page, _)| on.is_empty() || on.contains(page))
+                .find_map(|(page, page_words)| {
+                    printed_span(page_words, &words[from..to])
+                        .map(|(s, e)| (*page, page_words[s..e].join(" ")))
+                });
+            if let Some((page, quote)) = found {
+                runs.push((from, to, page, quote));
+            }
+        }
+    }
+    runs.sort_by_key(|(from, _, _, _)| *from);
+    runs.into_iter()
+        .map(|(from, to, page, quote)| (name[from..to].join(" "), page, quote))
+        .collect()
 }
 
 /// The runs of `name`'s words that a page prints, longest first and none
 /// inside another, each with the first page that prints it. Only pages
 /// `on` are searched, all when it is empty.
 fn printed_runs(name: &[&str], pages: &[(u32, Vec<String>)], on: &[u32]) -> Vec<(String, u32)> {
-    let words: Vec<String> = name.iter().map(|w| word(w)).collect();
-    let mut runs: Vec<(usize, usize, u32)> = Vec::new();
-    for length in (1..=words.len()).rev() {
-        for from in 0..=words.len() - length {
-            let to = from + length;
-            if runs.iter().any(|(a, b, _)| *a <= from && to <= *b) {
-                continue;
-            }
-            let found = pages
-                .iter()
-                .filter(|(page, _)| on.is_empty() || on.contains(page))
-                .find(|(_, page)| printed_on(page, &words[from..to]));
-            if let Some((page, _)) = found {
-                runs.push((from, to, *page));
-            }
-        }
-    }
-    runs.sort_by_key(|(from, _, _)| *from);
-    runs.into_iter()
-        .map(|(from, to, page)| (name[from..to].join(" "), page))
+    printed_runs_quoted(name, pages, on)
+        .into_iter()
+        .map(|(run, page, _)| (run, page))
         .collect()
 }
 
@@ -393,13 +476,20 @@ fn visual_number_decision(state: &State, page: u32) -> Decision {
 }
 
 /// The part number's decision: each run of the name the ordering table
-/// (else the title page) prints, one with a digit first.
+/// (else the title page) prints, excluding digitless manufacturer-only words
+/// whenever `state.part` carries a digit-bearing part/order code.
 fn number_decision(state: &State, text: &str, page: u32) -> Decision {
     let name: Vec<&str> = state.part.split_whitespace().collect();
     let pages = pages_of(text);
-    let mut runs = printed_runs(&name, &pages, &[page]);
+    let mut runs = printed_runs_quoted(&name, &pages, &[page]);
+    if has_digit(&state.part) {
+        // A manufacturer heading like "Bosch Sensortec" must never be offered
+        // or auto-settled as the MPN when the requested part carries a
+        // digit-bearing part/order code (e.g. "0273141185").
+        runs.retain(|(run, _, _)| has_digit(run));
+    }
     // A part number has a digit; a maker's name seldom does.
-    runs.sort_by_key(|(run, _)| !run.chars().any(|c| c.is_ascii_digit()));
+    runs.sort_by_key(|(run, _, _)| !has_digit(run));
     runs.truncate(MAX_CANDIDATES);
     let location = if state.pages.ordering > 0 {
         "ordering table"
@@ -415,10 +505,17 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
         )),
         candidates: runs
             .into_iter()
-            .map(|(run, page)| Candidate {
-                title: crate::pins::cut(format!("{run}, as page {page} prints it")),
-                evidence: vec![on_page(state, page, location, &run)],
-                value: run,
+            .map(|(run, page, quote)| {
+                let shown = if quote.eq_ignore_ascii_case(&run) {
+                    run.clone()
+                } else {
+                    quote
+                };
+                Candidate {
+                    title: crate::pins::cut(format!("{run}, as page {page} prints it")),
+                    evidence: vec![on_page(state, page, location, &shown)],
+                    value: run,
+                }
             })
             .collect(),
         answer: None,
@@ -426,13 +523,15 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
     }
 }
 
-/// The manufacturer's decision: each run of the rest of the name that the
-/// pages read print; the rest as typed when they print none of it.
+/// The manufacturer's decision: each alphabetic run of the rest of the name
+/// that the pages read print; the alphabetic rest as typed when they print
+/// none of it. Pure-digit order codes are never recommended as manufacturers.
 fn maker_decision(state: &State, text: &str) -> Decision {
     let rest = rest_of(&state.part, &state.mpn);
     let pages = pages_of(text);
     let mut candidates: Vec<Candidate> = printed_runs(&rest, &pages, &[])
         .into_iter()
+        .filter(|(run, _)| has_letter(run))
         .take(MAX_CANDIDATES)
         .map(|(run, page)| Candidate {
             title: crate::pins::cut(format!("{run}, as page {page} prints it")),
@@ -441,7 +540,7 @@ fn maker_decision(state: &State, text: &str) -> Decision {
         })
         .collect();
     let typed = rest.join(" ");
-    if !typed.is_empty() && !candidates.iter().any(|c| c.value == typed) {
+    if !typed.is_empty() && has_letter(&typed) && !candidates.iter().any(|c| c.value == typed) {
         candidates.push(Candidate {
             title: crate::pins::cut(format!("{typed}, as you typed it")),
             evidence: vec![Evidence {
@@ -1657,9 +1756,12 @@ fn single_verified(decision: &Decision) -> Option<(&Candidate, u32)> {
 }
 
 /// Settle `part/number` automatically when it has one verified datasheet
-/// candidate; otherwise ask the person to choose.
+/// candidate (and never auto-settle a digitless word when `state.part` has a
+/// digit-bearing code); otherwise ask the person to choose.
 fn settle_number(state: &mut State, decision: Decision) -> Vec<Request> {
-    if let Some((only, page)) = single_verified(&decision) {
+    if let Some((only, page)) = single_verified(&decision)
+        && (!has_digit(&state.part) || has_digit(&only.value))
+    {
         let value = only.value.clone();
         let mut settled = decision;
         settled.answer = Some(answer(
@@ -1682,10 +1784,12 @@ fn settle_number(state: &mut State, decision: Decision) -> Vec<Request> {
 }
 
 /// Settle `part/manufacturer` automatically when it has one verified
-/// datasheet candidate (not merely a `Source::Person` fallback); otherwise
-/// ask the person to confirm.
+/// datasheet candidate with alphabetic letters (not merely a `Source::Person`
+/// fallback or a pure numeric code); otherwise ask the person to confirm.
 fn settle_maker(state: &mut State, decision: Decision, by: &str) -> Vec<Request> {
-    if let Some((only, page)) = single_verified(&decision) {
+    if let Some((only, page)) = single_verified(&decision)
+        && has_letter(&only.value)
+    {
         let value = only.value.clone();
         let mut settled = decision;
         settled.answer = Some(answer(
@@ -2608,6 +2712,70 @@ mod tests {
         assert!(single_verified(&make(vec![person.clone()])).is_none());
         assert!(single_verified(&make(vec![doc, person])).is_none());
         assert!(single_verified(&make(Vec::new())).is_none());
+    }
+
+    #[test]
+    fn space_grouped_numeric_order_code_matches_and_never_swaps_maker_for_mpn()
+    -> Result<(), String> {
+        let mut state = crate::tests::started("Bosch Sensortec 0273141185")?;
+        state.pages.document = "bme280.pdf".into();
+        state.pages.ordering = 0;
+
+        let p1 = page(
+            1,
+            "BME280 – Data sheet\nSales Part Number (SPN) 0 273 141 185\nBosch Sensortec GmbH",
+        );
+        // 1. Space-grouped "0 273 141 185" matches "0273141185" preserving leading zero,
+        //    excluding digitless "Bosch Sensortec" from part/number.
+        let decision = number_decision(&state, &p1, 1);
+        assert_eq!(decision.candidates.len(), 1, "{:?}", decision.candidates);
+        assert_eq!(decision.candidates[0].value, "0273141185");
+        assert_eq!(decision.candidates[0].evidence[0].quote, "0 273 141 185");
+
+        let reqs = settle_number(&mut state, decision);
+        assert_eq!(state.mpn, "0273141185");
+        assert!(reqs.iter().any(|r| matches!(r, Request::Record { .. })));
+
+        // 2. Manufacturer decision then resolves "Bosch Sensortec" from page 1.
+        let maker = maker_decision(&state, &p1);
+        assert_eq!(maker.candidates.len(), 1, "{:?}", maker.candidates);
+        assert_eq!(maker.candidates[0].value, "Bosch Sensortec");
+
+        // 3. Negative control: page printing ONLY "Bosch Sensortec" (no order code)
+        //    produces zero MPN candidates (never auto-settles manufacturer as MPN).
+        let maker_only = page(1, "Bosch Sensortec\nHumidity and Pressure Sensor");
+        let empty = number_decision(&state, &maker_only, 1);
+        assert!(
+            empty.candidates.is_empty(),
+            "digitless manufacturer must not be offered as MPN: {:?}",
+            empty.candidates
+        );
+
+        // 4. Negative control: even if state.mpn were wrong, a pure-digit code is
+        //    never recommended as manufacturer.
+        state.mpn = "Bosch Sensortec".into();
+        let no_digit_maker = maker_decision(&state, &maker_only);
+        assert!(
+            no_digit_maker.candidates.is_empty(),
+            "pure-digit order code must never be recommended as manufacturer: {:?}",
+            no_digit_maker.candidates
+        );
+
+        // 5. Exact token-boundary guard: leading/trailing extra digits must NOT match.
+        let bad_pages = pages_of(&page(1, "SPN 0 273 141 1850 and 90 273 141 185"));
+        assert!(printed_runs(&["0273141185"], &bad_pages, &[]).is_empty());
+        assert!(
+            printed_runs(&["273"], &pages_of(&page(1, "0273141185")), &[]).is_empty(),
+            "partial numeric token must not match inside longer code"
+        );
+        // Leading zero is preserved: "273141185" must NOT match "0 273 141 185" as full 10-digit code,
+        // while "0 273 141 185" matches unspaced "0273141185" bidirectionally.
+        let unspaced = pages_of(&page(1, "SPN 0273141185"));
+        assert_eq!(
+            printed_runs(&["0", "273", "141", "185"], &unspaced, &[]),
+            [("0 273 141 185".to_string(), 1)]
+        );
+        Ok(())
     }
 }
 
