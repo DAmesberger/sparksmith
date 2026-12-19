@@ -237,6 +237,8 @@ const NON_IDENTITY_COLUMN_LOCATION: &str =
     "non-order-code column in ordering table (confirm identity)";
 const MARKING_RESOLVED_LOCATION: &str =
     "ordering table (matched marking; confirm orderable part number)";
+const PACKAGE_MISMATCH_LOCATION: &str =
+    "ordering table (package conflicts with drafted package; confirm identity)";
 const FALLBACK_REVIEW_LOCATION: &str = "page text outside ordering table (confirm identity)";
 
 fn is_review_only_location(location: &str) -> bool {
@@ -246,6 +248,7 @@ fn is_review_only_location(location: &str) -> bool {
             | NON_MPN_LABEL_LOCATION
             | NON_IDENTITY_COLUMN_LOCATION
             | MARKING_RESOLVED_LOCATION
+            | PACKAGE_MISMATCH_LOCATION
             | FALLBACK_REVIEW_LOCATION
     ) || location.contains("visual review")
 }
@@ -844,11 +847,10 @@ fn package_family(text: &str) -> Option<&'static str> {
         if t.starts_with("sot-89") || t.starts_with("sot89") {
             return Some("sot89");
         }
-        if t.starts_with("sot-23")
-            || t.starts_with("sot23")
-            || matches!(t, "sot25" | "sot26" | "sc70")
-            || t.starts_with("sc-70")
-        {
+        if t == "sc70" || t.starts_with("sc-70") {
+            return Some("sc70");
+        }
+        if t.starts_with("sot-23") || t.starts_with("sot23") || matches!(t, "sot25" | "sot26") {
             return Some("sot23");
         }
         if t.starts_with("pdip") || t.starts_with("cdip") || t == "dip" || t.starts_with("dip-") {
@@ -952,6 +954,56 @@ fn extract_row_pins(line: &PageLine, pkg_chunk: RowChunk) -> Option<u32> {
     None
 }
 
+/// Extract the row's package family and explicit pin count from non-skipped
+/// chunks of an ordering-table data row.
+fn extract_row_package_info(
+    line: &PageLine,
+    chunks: &[RowChunk],
+    skip_a: usize,
+    skip_b: Option<usize>,
+) -> (Option<&'static str>, Option<u32>) {
+    for (idx, ch) in chunks.iter().enumerate() {
+        if idx == skip_a || skip_b == Some(idx) {
+            continue;
+        }
+        if let Some(ws) = line.words.get(ch.start..ch.end)
+            && let Some(fam) = ws.iter().find_map(|w| package_family(w))
+        {
+            return (Some(fam), extract_row_pins(line, *ch));
+        }
+    }
+    (None, None)
+}
+
+/// Format a structured package/pin-count conflict description when an ordering
+/// table row conflicts with the already-drafted package (`state.code`/`state.preset`
+/// and `state.terminals`). Returns `None` when compatible or indeterminate.
+fn package_conflict_detail(
+    drafted_pkg: Option<&'static str>,
+    drafted_pins: Option<u32>,
+    row_pkg: Option<&'static str>,
+    row_pins: Option<u32>,
+) -> Option<String> {
+    let pkg_bad = drafted_pkg.is_some_and(|want| row_pkg.is_some_and(|got| got != want));
+    let pins_bad = drafted_pins.is_some_and(|want| row_pins.is_some_and(|got| got != want));
+    if !pkg_bad && !pins_bad {
+        return None;
+    }
+    let row_desc = match (row_pkg, row_pins) {
+        (Some(p), Some(n)) => format!("{p}-{n}"),
+        (Some(p), None) => p.to_string(),
+        (None, Some(n)) => format!("{n}-pin"),
+        (None, None) => "unknown".into(),
+    };
+    let want_desc = match (drafted_pkg, drafted_pins) {
+        (Some(p), Some(n)) => format!("{p}-{n}"),
+        (Some(p), None) => p.to_string(),
+        (None, Some(n)) => format!("{n}-pin"),
+        (None, None) => "drafted package".into(),
+    };
+    Some(format!("row {row_desc} conflicts with drafted {want_desc}"))
+}
+
 /// One orderable candidate resolved from a row whose `Marking` column matched
 /// the user's input, together with the row's package family, pin count, and
 /// lifecycle flag.
@@ -968,8 +1020,11 @@ struct MarkingResolution {
 /// governed by an [`OrderingSchema`].
 enum RowColumnMatch {
     /// Match sits in the ordering table's `Identity` (`Order code` / `Part Number`
-    /// / `Product Number`) column.
-    Identity,
+    /// / `Product Number`) column; carries the row's package family and pin count.
+    Identity {
+        row_package: Option<&'static str>,
+        row_pins: Option<u32>,
+    },
     /// Match sits in the `Marking` column; carries the row's original-case
     /// orderable part number, row package family, pin count, and obsolete/NRND flag.
     Marking {
@@ -1074,22 +1129,16 @@ fn classify_in_ordering_row(
         (id_idx, kind)
     };
     match col_kind {
-        ColKind::Identity => RowColumnMatch::Identity,
-        ColKind::Marking => {
-            let mut row_package = None;
-            let mut row_pins = None;
-            for (idx, ch) in chunks.iter().enumerate() {
-                if idx == id_chunk_idx || idx == c_idx {
-                    continue;
-                }
-                if let Some(ws) = line.words.get(ch.start..ch.end)
-                    && let Some(fam) = ws.iter().find_map(|w| package_family(w))
-                {
-                    row_package = Some(fam);
-                    row_pins = extract_row_pins(line, *ch);
-                    break;
-                }
+        ColKind::Identity => {
+            let (row_package, row_pins) = extract_row_package_info(line, &chunks, id_chunk_idx, None);
+            RowColumnMatch::Identity {
+                row_package,
+                row_pins,
             }
+        }
+        ColKind::Marking => {
+            let (row_package, row_pins) =
+                extract_row_package_info(line, &chunks, id_chunk_idx, Some(c_idx));
             let obsolete = line
                 .words
                 .iter()
@@ -1175,7 +1224,7 @@ fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u
                         .schema
                         .as_ref()
                         .map(|s| classify_in_ordering_row(line, s, abs_at, abs_end));
-                    let in_id_col = matches!(row_match, Some(RowColumnMatch::Identity));
+                    let in_id_col = matches!(row_match, Some(RowColumnMatch::Identity { .. }));
                     if matches!(
                         row_match,
                         Some(RowColumnMatch::Marking { .. } | RowColumnMatch::OtherNonIdentity)
@@ -1519,6 +1568,7 @@ struct MatchedRun {
     quote: String,
     status: MatchStatus,
     explicit_label: bool,
+    identity_packages: Vec<(Option<&'static str>, Option<u32>)>,
     resolved_from_marking: Vec<MarkingResolution>,
 }
 
@@ -1537,6 +1587,7 @@ struct BestMatch {
     quote: String,
     status: MatchStatus,
     explicit: bool,
+    identity_packages: Vec<(Option<&'static str>, Option<u32>)>,
     resolved: Vec<MarkingResolution>,
 }
 
@@ -1563,6 +1614,7 @@ fn printed_runs_quoted(
                     let mut saw_verified_identity = false;
                     let mut saw_non_identity_col = false;
                     let mut non_id_quote: Option<String> = None;
+                    let mut identity_packages: Vec<(Option<&'static str>, Option<u32>)> = Vec::new();
                     let mut resolved: Vec<MarkingResolution> = Vec::new();
                     for line in &p.lines {
                         let mut offset = 0usize;
@@ -1581,8 +1633,16 @@ fn printed_runs_quoted(
                                     .as_ref()
                                     .map(|sch| classify_in_ordering_row(line, sch, abs_start, abs_end));
                                 let (status, explicit) = match row_match {
-                                    Some(RowColumnMatch::Identity) => {
+                                    Some(RowColumnMatch::Identity {
+                                        row_package,
+                                        row_pins,
+                                    }) => {
                                         saw_verified_identity = true;
+                                        if (row_package.is_some() || row_pins.is_some())
+                                            && !identity_packages.contains(&(row_package, row_pins))
+                                        {
+                                            identity_packages.push((row_package, row_pins));
+                                        }
                                         (MatchStatus::Verified, true)
                                     }
                                     Some(RowColumnMatch::Marking {
@@ -1673,6 +1733,7 @@ fn printed_runs_quoted(
                                 quote,
                                 status,
                                 explicit,
+                                identity_packages,
                                 resolved,
                             });
                         }
@@ -1686,6 +1747,7 @@ fn printed_runs_quoted(
                         quote: p.words[at..at + slice.len()].join(" "),
                         status: MatchStatus::Verified,
                         explicit: false,
+                        identity_packages: Vec::new(),
                         resolved: Vec::new(),
                     });
                 }
@@ -1703,6 +1765,7 @@ fn printed_runs_quoted(
             quote: m.quote,
             status: m.status,
             explicit_label: m.explicit,
+            identity_packages: m.identity_packages,
             resolved_from_marking: m.resolved,
         })
         .collect()
@@ -1806,13 +1869,8 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
         if m.status == MatchStatus::NonIdentityColumn && !m.resolved_from_marking.is_empty() {
             let mut resolved = m.resolved_from_marking;
             let conflicts_draft = |r: &MarkingResolution| {
-                let pkg_bad = drafted_pkg.is_some_and(|want| {
-                    r.row_package.is_some_and(|got| got != want)
-                });
-                let pins_bad = drafted_pins.is_some_and(|want| {
-                    r.row_pins.is_some_and(|got| got != want)
-                });
-                pkg_bad || pins_bad
+                package_conflict_detail(drafted_pkg, drafted_pins, r.row_package, r.row_pins)
+                    .is_some()
             };
             // Filter out rows whose package family or pin count conflicts with
             // the already-drafted package BEFORE truncating to MAX_CANDIDATES,
@@ -1835,39 +1893,43 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
                 {
                     continue;
                 }
+                let conflict = package_conflict_detail(
+                    drafted_pkg,
+                    drafted_pins,
+                    item.row_package,
+                    item.row_pins,
+                );
                 let row_desc = match (item.row_package, item.row_pins) {
                     (Some(p), Some(n)) => format!("{p}-{n}"),
                     (Some(p), None) => p.to_string(),
                     (None, Some(n)) => format!("{n}-pin"),
                     (None, None) => String::new(),
                 };
-                let pkg_note = if conflicts_draft(&item) {
-                    let want_desc = match (drafted_pkg, drafted_pins) {
-                        (Some(p), Some(n)) => format!("{p}-{n}"),
-                        (Some(p), None) => p.to_string(),
-                        (None, Some(n)) => format!("{n}-pin"),
-                        (None, None) => "drafted package".into(),
-                    };
-                    format!(", {row_desc} conflicts with drafted {want_desc}")
+                let pkg_note = if let Some(ref detail) = conflict {
+                    format!(", {detail}")
                 } else if !row_desc.is_empty() {
                     format!(", {row_desc}")
                 } else {
                     String::new()
                 };
+                let mut evidence = vec![
+                    on_page(
+                        state,
+                        m.page,
+                        MARKING_RESOLVED_LOCATION,
+                        &format!("{} (marking: {})", item.orderable, item.marking),
+                    ),
+                    on_page(state, m.page, NON_IDENTITY_COLUMN_LOCATION, &item.marking),
+                ];
+                if let Some(detail) = conflict {
+                    evidence.push(on_page(state, m.page, PACKAGE_MISMATCH_LOCATION, &detail));
+                }
                 candidates.push(Candidate {
                     title: crate::pins::cut(format!(
                         "{} (orderable part number for marking \"{}\"{pkg_note} on page {} — confirm identity)",
                         item.orderable, item.marking, m.page
                     )),
-                    evidence: vec![
-                        on_page(
-                            state,
-                            m.page,
-                            MARKING_RESOLVED_LOCATION,
-                            &format!("{} (marking: {})", item.orderable, item.marking),
-                        ),
-                        on_page(state, m.page, NON_IDENTITY_COLUMN_LOCATION, &item.marking),
-                    ],
+                    evidence,
                     value: item.orderable,
                 });
             }
@@ -1878,6 +1940,7 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
         } else {
             m.quote.clone()
         };
+        let mut extra_evidence: Vec<Evidence> = Vec::new();
         let (location, title) = match m.status {
             MatchStatus::NonIdentityColumn => (
                 NON_IDENTITY_COLUMN_LOCATION,
@@ -1901,10 +1964,33 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
                 ),
             ),
             MatchStatus::Verified => {
+                // Direct MPN package/pin-count verification: when every
+                // ordering-table row for this exact MPN states a package or
+                // pin count that conflicts with the already-drafted package,
+                // never auto-settle and attach structured mismatch evidence.
+                let direct_conflict = (!m.identity_packages.is_empty()
+                    && m.identity_packages.iter().all(|&(rp, rn)| {
+                        package_conflict_detail(drafted_pkg, drafted_pins, rp, rn).is_some()
+                    }))
+                .then(|| {
+                    m.identity_packages.iter().find_map(|&(rp, rn)| {
+                        package_conflict_detail(drafted_pkg, drafted_pins, rp, rn)
+                    })
+                })
+                .flatten();
                 let anchored = fallback_anchored_table
                     || m.explicit_label
                     || (fallback_ordering_page && has_letter(&m.value));
-                if fallback_page && !anchored {
+                if let Some(detail) = direct_conflict {
+                    extra_evidence.push(on_page(state, m.page, "ordering table", &shown));
+                    (
+                        PACKAGE_MISMATCH_LOCATION,
+                        format!(
+                            "{} ({detail} on page {} — confirm identity)",
+                            m.value, m.page
+                        ),
+                    )
+                } else if fallback_page && !anchored {
                     (
                         FALLBACK_REVIEW_LOCATION,
                         format!(
@@ -1928,9 +2014,20 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
                 }
             }
         };
+        let mut evidence = if location == PACKAGE_MISMATCH_LOCATION {
+            let detail = m
+                .identity_packages
+                .iter()
+                .find_map(|&(rp, rn)| package_conflict_detail(drafted_pkg, drafted_pins, rp, rn))
+                .unwrap_or_else(|| shown.clone());
+            vec![on_page(state, m.page, PACKAGE_MISMATCH_LOCATION, &detail)]
+        } else {
+            vec![on_page(state, m.page, location, &shown)]
+        };
+        evidence.extend(extra_evidence);
         candidates.push(Candidate {
             title: crate::pins::cut(title),
-            evidence: vec![on_page(state, m.page, location, &shown)],
+            evidence,
             value: m.value,
         });
     }
@@ -2877,12 +2974,16 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 && decision.candidates.first().is_some_and(|c| {
                     c.evidence
                         .iter()
-                        .all(|e| is_review_only_location(&e.location))
+                        .any(|e| e.location == PACKAGE_MISMATCH_LOCATION)
+                        || c.evidence
+                            .iter()
+                            .all(|e| is_review_only_location(&e.location))
                 })
             {
                 // Review-only MPN matches (unlabelled numbers, non-MPN metadata
-                // fields like Document number / Table, unanchored fallback hits,
-                // or visual-only pages) must emit NO automatic recommendation.
+                // fields like Document number / Table, package/pin-count
+                // mismatches, unanchored fallback hits, or visual-only pages)
+                // must emit NO automatic recommendation.
                 String::new()
             } else {
                 decision
@@ -3193,6 +3294,13 @@ fn single_verified(decision: &Decision) -> Option<(&Candidate, u32)> {
         return None;
     }
     let only = &decision.candidates[0];
+    if only
+        .evidence
+        .iter()
+        .any(|e| e.location == PACKAGE_MISMATCH_LOCATION)
+    {
+        return None;
+    }
     let page = only
         .evidence
         .iter()
@@ -4071,13 +4179,17 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
                 .find(|e| e.location == NON_IDENTITY_COLUMN_LOCATION)
                 .map(|e| e.quote.clone())
                 .unwrap_or_default();
-            if taken.title.contains("conflicts with drafted") {
+            if let Some(mismatch) = taken
+                .evidence
+                .iter()
+                .find(|e| e.location == PACKAGE_MISMATCH_LOCATION)
+            {
                 state.flag(
                     "part.package_mismatch",
                     None,
                     format!(
                         "Selected orderable part {} conflicts with the drafted package ({}); verify footprint compatibility before publishing.",
-                        state.mpn, state.code
+                        state.mpn, mismatch.quote
                     ),
                 );
             }
@@ -4737,6 +4849,93 @@ mod tests {
         ams_ok.pages.document = "ams.pdf".into();
         ams_ok.pages.ordering = 1;
         assert!(single_verified(&number_decision(&ams_ok, &p1_ams, 1)).is_some());
+
+        // 7. RC15 direct-MPN package/pin-count mismatch controls:
+        //    - SN74HC595DBR (SSOP-16) on drafted SOIC-16 -> stops with recommended == ""
+        //      and structured PACKAGE_MISMATCH_LOCATION; explicit choice flags part.package_mismatch.
+        //    - W25Q128JVFIQ (SOIC-16) on drafted SOIC-8 -> stops with recommended == ""
+        //      and flags part.package_mismatch on choice.
+        //    - W25Q128JVPIQ (WSON-8) on drafted SOIC-8 -> stops with recommended == ""
+        //      and flags part.package_mismatch on choice.
+        //    - Matching direct MPNs (SN74HC595DR on SOIC-16, W25Q128JVSIQ on SOIC-8)
+        //      still auto-settle cleanly with zero warnings.
+        let p76_wson = page(
+            76,
+            "W25Q128JV-IQ DENSITY PRODUCT NUMBER TOP SIDE MARKING\n\
+             S\n\
+             SOIC-8 208-mil 128M-bit W25Q128JVSIQ 25Q128JVSQ\n\
+             F\n\
+             SOIC-16 300-mil 128M-bit W25Q128JVFIQ 25Q128JVFQ\n\
+             P\n\
+             WSON-8 6x5-mm 128M-bit W25Q128JVPIQ 25Q128JVPQ",
+        );
+        for (part, mpn, text, ord_page, draft_code, draft_pins) in [
+            ("Texas Instruments SN74HC595DBR", "SN74HC595DBR", &p17_ti, 17, "SOIC-16", 16),
+            ("Winbond W25Q128JVFIQ", "W25Q128JVFIQ", &p76_wson, 76, "SOIC-8", 8),
+            ("Winbond W25Q128JVPIQ", "W25Q128JVPIQ", &p76_wson, 76, "SOIC-8", 8),
+        ] {
+            let mut st = crate::tests::started(part)?;
+            st.pages.document = "doc.pdf".into();
+            st.pages.ordering = ord_page;
+            st.code = draft_code.into();
+            st.terminals = draft_pins;
+            let dec = number_decision(&st, text, ord_page);
+            assert!(
+                single_verified(&dec).is_none(),
+                "conflicting direct MPN {part} against {draft_code} must NEVER auto-verify: {:?}",
+                dec.candidates
+            );
+            assert!(
+                dec.candidates[0]
+                    .evidence
+                    .iter()
+                    .any(|e| e.location == PACKAGE_MISMATCH_LOCATION),
+                "conflicting direct MPN {part} must carry structured PACKAGE_MISMATCH_LOCATION: {:?}",
+                dec.candidates
+            );
+            let reqs = settle_number(&mut st, dec);
+            assert!(st.mpn.is_empty());
+            let Some(Request::Decide { recommended, .. }) = reqs.first() else {
+                return Err(format!("expected review-only Decide for {part}, got {reqs:?}"));
+            };
+            assert!(
+                recommended.is_empty(),
+                "conflicting direct MPN {part} must emit recommended == \"\", got {recommended:?}"
+            );
+            // Mutate rendered title before choice to prove warning relies on structured
+            // evidence location, NOT title text.
+            if let Some(asking) = st.asking.as_mut() {
+                asking.candidates[0].title = "custom title".into();
+            }
+            let _ = answered(&mut st, "pub-number", &format!(r#"{{"value":"{mpn}"}}"#));
+            assert!(
+                st.review_notes
+                    .iter()
+                    .any(|n| n.code == "part.package_mismatch" && n.message.contains("conflicts with drafted")),
+                "choosing conflicting direct MPN {part} must record part.package_mismatch: {:?}",
+                st.review_notes
+            );
+        }
+        // Matching direct MPNs with matching drafted package still auto-settle cleanly.
+        for (part, expected, text, ord_page, draft_code, draft_pins) in [
+            ("Texas Instruments SN74HC595DR", "SN74HC595DR", &p17_ti, 17, "SOIC-16", 16),
+            ("Winbond W25Q128JVSIQ", "W25Q128JVSIQ", &p76_wson, 76, "SOIC-8", 8),
+        ] {
+            let mut st = crate::tests::started(part)?;
+            st.pages.document = "doc.pdf".into();
+            st.pages.ordering = ord_page;
+            st.code = draft_code.into();
+            st.terminals = draft_pins;
+            let dec = number_decision(&st, text, ord_page);
+            assert!(
+                single_verified(&dec).is_some(),
+                "matching direct MPN {part} on {draft_code} must auto-verify: {:?}",
+                dec.candidates
+            );
+            let _ = settle_number(&mut st, dec);
+            assert_eq!(st.mpn, expected);
+            assert!(st.review_notes.is_empty());
+        }
         Ok(())
     }
 }
