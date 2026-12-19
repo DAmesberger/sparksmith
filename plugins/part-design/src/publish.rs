@@ -380,10 +380,12 @@ struct OrderingSchema {
     identity_col: usize,
 }
 
-/// Strip trailing footnote superscript digits from an alphabetic header word
-/// (e.g. `"number2"` -> `"number"`, `"flash3"` -> `"flash"`, `"temp.5"` -> `"temp"`).
+/// Strip trailing footnote superscript digits, dots, and line-wrap slashes
+/// from an alphabetic header word (e.g. `"number2"` -> `"number"`,
+/// `"flash3"` -> `"flash"`, `"temp.5"` -> `"temp"`, `"finish/"` -> `"finish"`,
+/// `"rating/"` -> `"rating"`).
 fn header_word(w: &str) -> String {
-    let trimmed = w.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let trimmed = w.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '/');
     if trimmed.len() >= 2 && trimmed.chars().all(|c| c.is_ascii_alphabetic() || c == '-' || c == '/') {
         trimmed.to_string()
     } else {
@@ -581,11 +583,15 @@ fn scan_header_columns(tokens: &[String], out: &mut Vec<ColKind>) -> usize {
 /// the last line consumed by the header.
 fn parse_ordering_header_at(lines: &[PageLine], start: usize) -> Option<(OrderingSchema, usize)> {
     let first = &lines[start];
-    if first.words.len() < 2 || first.words.len() > 20 || is_prose_header_line(&first.words) {
+    if first.words.len() < 2 || first.words.len() > 36 || is_prose_header_line(&first.words) {
         return None;
     }
     // Data rows starting with status keywords or numeric measurements are never headers.
-    if first.words.iter().any(|w| matches!(w.as_str(), "active" | "obsolete" | "nrnd")) {
+    if first
+        .words
+        .iter()
+        .any(|w| matches!(w.as_str(), "active" | "obsolete" | "nrnd"))
+    {
         return None;
     }
     let norm0: Vec<String> = first.words.iter().map(|w| header_word(w)).collect();
@@ -599,18 +605,21 @@ fn parse_ordering_header_at(lines: &[PageLine], start: usize) -> Option<(Orderin
         return None;
     }
     let mut end = start;
-    // If the header started with `Identity` + a short set of columns (e.g. TI's
-    // wrapped multi-line header `Orderable part number Status` followed by
-    // `(1)`, `Material type`, ..., `Part marking`), absorb consecutive wrapped
-    // header continuation lines.
-    if cols.len() <= 3 && cols.first() == Some(&ColKind::Identity) {
+    // Absorb consecutive wrapped header continuation lines (e.g. TI's
+    // multi-line header `Orderable part number Status` -> `(1)` ->
+    // `Material type` -> `Lead finish/` -> `Ball material` -> `MSL rating/`
+    // -> `Peak reflow` -> `Op temp (°C) Part marking` -> `(6)`).
+    if cols.first() == Some(&ColKind::Identity) {
         let mut idx = start + 1;
-        while idx < lines.len() && idx <= start + 16 {
+        while idx < lines.len() && idx <= start + 24 {
             let line = &lines[idx];
             if line.words.is_empty()
-                || line.words.len() > 14
+                || line.words.len() > 24
                 || is_prose_header_line(&line.words)
-                || line.words.iter().any(|w| matches!(w.as_str(), "active" | "obsolete" | "nrnd"))
+                || line
+                    .words
+                    .iter()
+                    .any(|w| matches!(w.as_str(), "active" | "obsolete" | "nrnd"))
             {
                 break;
             }
@@ -639,7 +648,9 @@ fn parse_ordering_header_at(lines: &[PageLine], start: usize) -> Option<(Orderin
 }
 
 /// Whether a line terminates an active ordering table (footnote prose, section
-/// heading, or "Continued" trailer).
+/// heading, or "Continued" trailer). Never terminates on a data row containing
+/// `|` separators, status keywords (`Active`/`Obsolete`/`NRND`/`Production`),
+/// or a leading alphanumeric part code (e.g. TI's `N/A for Pkg Type` rows).
 fn ends_ordering_table(line: &PageLine) -> bool {
     if line.words.is_empty() {
         return false;
@@ -647,9 +658,40 @@ fn ends_ordering_table(line: &PageLine) -> bool {
     if line.words[0] == "continued" {
         return true;
     }
-    // Prose sentence or footnote (e.g. "1. The marking code can be rotated...").
+    if class(&line.words[0]) == 'c'
+        || line.words.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "|" | "active" | "obsolete" | "nrnd" | "production"
+            )
+        })
+    {
+        return false;
+    }
+    // Genuine prose sentence or footnote (e.g. "1. The marking code can be rotated...").
     let prose_words = line.words.iter().filter(|w| class(w) == 'w').count();
-    prose_words >= 7 && is_prose_header_line(&line.words)
+    let has_sentence_word = line.words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "the"
+                | "this"
+                | "that"
+                | "however"
+                | "please"
+                | "following"
+                | "provides"
+                | "uses"
+                | "can"
+                | "shall"
+                | "should"
+                | "must"
+                | "are"
+                | "is"
+                | "was"
+                | "were"
+        )
+    });
+    prose_words >= 7 && prose_words * 5 >= line.words.len() * 4 && has_sentence_word
 }
 
 /// One logical column chunk on a table data row: half-open token range in `line.words`.
@@ -4247,38 +4289,76 @@ mod tests {
         assert!(single_verified(&ap_mark_dec).is_none());
         assert_eq!(ap_mark_dec.candidates[0].value, "AP2112K-3.3TRG1");
 
-        // 4. TI wrapped multi-line header: ambiguous marking `HC595` offers multiple orderables
-        //    with recommended == ""; exact orderable `SN74HC595DR` and same-marking `NE555P` pass.
+        // 4. Real TI wrapped multi-line header (verbatim extraction including
+        //    `Lead finish/`, `Ball material`, `(4)`, `MSL rating/`, `Peak reflow`,
+        //    `(5)`, blank lines, and `N/A for Pkg Type` military rows before
+        //    commercial rows):
+        //    - ambiguous marking `HC595` stops with recommended == "" and resolves
+        //      to orderable part numbers;
+        //    - MSL rating `Level-1-260C-UNLIM` stops review-only with recommended == "";
+        //    - real orderables `SN74HC595DR` and `NE555P` auto-verify cleanly.
         let p17_ti = page(
             17,
-            "Orderable part number Status\n\
+            "PACKAGE OPTION ADDENDUM\n\
+             www.ti.com 18-Sep-2026\n\
+             \n\
+             PACKAGING INFORMATION\n\
+             Orderable part number Status\n\
              (1)\n\
              Material type\n\
              (2)\n\
              Package | Pins Package qty | Carrier RoHS\n\
+             (3)\n\
+             Lead finish/\n\
+             Ball material\n\
+             (4)\n\
+             \n\
+             MSL rating/\n\
+             Peak reflow\n\
+             (5)\n\
+             \n\
              Op temp (°C) Part marking\n\
              (6)\n\
-             SN74HC595DBR Active Production SSOP (DB) | 16 2000 | LARGE T&R Yes NIPDAU -40 to 85 HC595\n\
-             SN74HC595DR Active Production SOIC (D) | 16 2500 | LARGE T&R Yes NIPDAU -40 to 85 HC595\n\
-             NE555P Active Production PDIP (P) | 8 50 | TUBE Yes NIPDAU 0 to 70 NE555P",
+             \n\
+             5962-86816012A NRND Production LCCC (FK) | 20 55 | TUBE No SNPB N/A for Pkg Type -55 to 125 5962-\n\
+             86816012A\n\
+             SNJ54HC\n\
+             595FK\n\
+             SN54HC595J NRND Production CDIP (J) | 16 25 | TUBE No SNPB N/A for Pkg Type -55 to 125 SN54HC595J\n\
+             SN74HC595DBR Active Production SSOP (DB) | 16 2000 | LARGE T&R Yes NIPDAU Level-1-260C-UNLIM -40 to 85 HC595\n\
+             SN74HC595DR Active Production SOIC (D) | 16 2500 | LARGE T&R Yes NIPDAU | SN Level-1-260C-UNLIM -40 to 85 HC595\n\
+             NE555P Active Production PDIP (P) | 8 50 | TUBE Yes NIPDAU N/A for Pkg Type 0 to 70 NE555P",
         );
-        for part in ["TI SN74HC595DR", "TI NE555P"] {
+        for part in ["Texas Instruments SN74HC595DR", "Texas Instruments NE555P"] {
             let mut st = crate::tests::started(part)?;
             st.pages.document = "ti.pdf".into();
             st.pages.ordering = 17;
             let dec = number_decision(&st, &p17_ti, 17);
             assert!(single_verified(&dec).is_some(), "{part}: {:?}", dec.candidates);
         }
-        let mut ti_mark = crate::tests::started("TI HC595")?;
+        let mut ti_mark = crate::tests::started("Texas Instruments HC595")?;
         ti_mark.pages.document = "ti.pdf".into();
         ti_mark.pages.ordering = 17;
         let ti_mark_dec = number_decision(&ti_mark, &p17_ti, 17);
-        assert!(single_verified(&ti_mark_dec).is_none());
+        assert!(single_verified(&ti_mark_dec).is_none(), "{:?}", ti_mark_dec.candidates);
         let values: Vec<&str> = ti_mark_dec.candidates.iter().map(|c| c.value.as_str()).collect();
         assert_eq!(values, ["SN74HC595DBR", "SN74HC595DR"]);
         let ti_reqs = settle_number(&mut ti_mark, ti_mark_dec);
+        assert!(ti_mark.mpn.is_empty());
         let Some(Request::Decide { recommended, .. }) = ti_reqs.first() else {
             return Err(format!("expected Decide for TI ambiguous marking, got {ti_reqs:?}"));
+        };
+        assert!(recommended.is_empty());
+
+        let mut ti_msl = crate::tests::started("Texas Instruments Level-1-260C-UNLIM")?;
+        ti_msl.pages.document = "ti.pdf".into();
+        ti_msl.pages.ordering = 17;
+        let ti_msl_dec = number_decision(&ti_msl, &p17_ti, 17);
+        assert!(single_verified(&ti_msl_dec).is_none(), "{:?}", ti_msl_dec.candidates);
+        let ti_msl_reqs = settle_number(&mut ti_msl, ti_msl_dec);
+        assert!(ti_msl.mpn.is_empty());
+        let Some(Request::Decide { recommended, .. }) = ti_msl_reqs.first() else {
+            return Err(format!("expected Decide for TI MSL rating, got {ti_msl_reqs:?}"));
         };
         assert!(recommended.is_empty());
 
