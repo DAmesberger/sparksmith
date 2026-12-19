@@ -28,6 +28,8 @@ use sparksmith_core::library::{Basis, Provenance};
 use sparksmith_core::library::{Definition, PackageDefinition, PackageModel};
 use sparksmith_core::{Engine, Operation};
 use sparksmith_solidcraft::models::part_file::{self, PartReport, PartValues};
+use sparksmith_solidcraft::models::part_file_author::{self, PartFileSpec};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 pub use super::shipped_parts::{BuiltinPart, builtin_parts};
@@ -140,6 +142,33 @@ pub struct SetPartValuesParams {
     #[schemars(with = "WireValues")]
     pub values: PartValues,
     pub expected_revision: u64,
+}
+
+/// `library.author_part_file`: author a SolidCraft `.solidcraft` part file
+/// from a bounded [`PartFileSpec`], convention-check it, and optionally
+/// pack and attach it to a package draft in one undo step.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorPartFileParams {
+    /// The package draft that receives the authored part file (required when `dry_run` is false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<DefinitionId>,
+    /// Model name (used to derive the packed `<slug>.solidcraft` filename).
+    pub name: String,
+    /// SPDX licence (defaults to `"CC0-1.0"` for original CAD geometry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licence: Option<String>,
+    /// Redistribution policy (defaults to `permitted` when `licence` defaults to `"CC0-1.0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redistribution: Option<Redistribution>,
+    /// Bounded CAD and convention specification to build.
+    pub spec: PartFileSpec,
+    /// When true, build and check without mutating the project.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Expected project revision (required when `dry_run` is false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
 }
 
 fn invalid(message: String) -> crate::Error {
@@ -276,9 +305,32 @@ pub fn footprint_contacts(
         .collect()
 }
 
+/// Lead contacts of `package` in the model frame: the package's footprint
+/// pads transformed into the model frame when a footprint exists, otherwise
+/// explicit `package.leads`.
+fn package_lead_contacts(
+    engine: &Engine,
+    package_id: DefinitionId,
+    package: &PackageDefinition,
+) -> Vec<(String, [f64; 2])> {
+    let from_footprint = footprint_contacts(engine, package_id, package);
+    if !from_footprint.is_empty() {
+        return from_footprint;
+    }
+    package
+        .leads
+        .iter()
+        .filter_map(|lead| {
+            let terminal = package.terminal(lead.terminal)?;
+            Some((terminal.designation.clone(), lead.contact.to_mm_f64()))
+        })
+        .collect()
+}
+
 /// What `part` evaluated to, with its lead bodies bound to the terminals of
-/// `package`'s footprint pads (slice B2): each lead body over a pad takes
-/// that pad's terminal; a body over pads of two terminals stays unbound.
+/// `package`'s explicit leads or footprint pads (slice B2): each lead body
+/// over a contact takes that contact's terminal; a body over contacts of
+/// two terminals stays unbound.
 fn with_leads(
     engine: &Engine,
     package_id: DefinitionId,
@@ -292,10 +344,36 @@ fn with_leads(
     if !has_leads {
         return Ok(derived);
     }
-    let contacts = footprint_contacts(engine, package_id, package);
+    let contacts = package_lead_contacts(engine, package_id, package);
     let leads = part_file::lead_bodies(part, &contacts, false)
         .map_err(|e| invalid(format!("part_file.leads: {e}")))?;
     Ok(sparksmith_core::library::package_model::PartDerived { leads, ..derived })
+}
+
+/// Derive a safe ASCII filename slug from a model name.
+fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 64 {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "part".to_owned()
+    } else {
+        slug
+    }
 }
 
 /// A Model revision's definition, published or the pending revision of a
@@ -549,6 +627,102 @@ impl Session {
             set_part_values_operation(&self.engine, params.package, &params.values)?;
         let mut reply = self.apply(params.expected_revision, operation)?;
         reply["part"] = serde_json::to_value(report)?;
+        Ok(reply)
+    }
+
+    pub(super) fn author_part_file(&mut self, params: AuthorPartFileParams) -> Result<Value> {
+        if params.name.trim().is_empty()
+            || params.name.len() > part_file_author::MAX_NAME_LEN
+            || params.name.chars().any(char::is_control)
+        {
+            return Err(invalid(format!(
+                "part_file.name: name must be 1..={} printable characters",
+                part_file_author::MAX_NAME_LEN
+            )));
+        }
+
+        let authored = part_file_author::build_and_check(&params.spec)?;
+        let blocking: Vec<String> = authored
+            .report
+            .findings
+            .iter()
+            .filter(|f| f.blocking)
+            .map(|f| format!("{}: {}", f.code, f.message))
+            .collect();
+        if !blocking.is_empty() {
+            return Err(invalid(blocking.join("; ")));
+        }
+
+        let (leads_matched, leads_total, unmatched_leads) = if let Some(pkg_id) = params.package {
+            let package = package_draft(&self.engine, pkg_id)?;
+            let contacts = package_lead_contacts(&self.engine, pkg_id, &package);
+            let total = contacts.len();
+            let bound = part_file::lead_bodies(&authored.evaluated, &contacts, false)
+                .map_err(|e| invalid(format!("part_file.leads: {e}")))?;
+            let matched_terms: BTreeSet<&str> =
+                bound.iter().map(|l| l.terminal.as_str()).collect();
+            let mut matched = 0usize;
+            let mut unmatched = Vec::new();
+            for (designation, _) in &contacts {
+                if matched_terms.contains(designation.as_str()) {
+                    matched += 1;
+                } else if !unmatched.contains(designation) {
+                    unmatched.push(designation.clone());
+                }
+            }
+            (matched, total, unmatched)
+        } else {
+            (0, 0, Vec::new())
+        };
+
+        let bytes_len = authored.bytes.len();
+        if params.dry_run {
+            return Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "report": authored.report,
+                "leads_matched": leads_matched,
+                "leads_total": leads_total,
+                "unmatched_leads": unmatched_leads,
+                "bytes_len": bytes_len,
+            }));
+        }
+
+        let package = params.package.ok_or_else(|| {
+            invalid("part_file.package: package is required when dry_run is false".into())
+        })?;
+        let expected_revision = params.expected_revision.ok_or_else(|| {
+            invalid("part_file.revision: expected_revision is required when dry_run is false".into())
+        })?;
+
+        let (licence, redistribution) = match params.licence.filter(|l| !l.trim().is_empty()) {
+            Some(l) => (Some(l), params.redistribution),
+            None => (
+                Some("CC0-1.0".to_owned()),
+                Some(params.redistribution.unwrap_or(Redistribution::Permitted)),
+            ),
+        };
+        let slug = slugify(&params.name);
+        let file = PartFileBytes {
+            bytes: authored.bytes,
+            file_name: format!("{slug}.solidcraft"),
+            builtin: None,
+        };
+        let request = UsePartFile {
+            package,
+            file,
+            values: PartValues::new(),
+            name: Some(params.name),
+            licence,
+            redistribution,
+        };
+        let (operation, report) = use_part_file_operation(&self.engine, &request)?;
+        let mut reply = self.apply(expected_revision, operation)?;
+        reply["part"] = serde_json::to_value(report)?;
+        reply["leads_matched"] = json!(leads_matched);
+        reply["leads_total"] = json!(leads_total);
+        reply["unmatched_leads"] = json!(unmatched_leads);
+        reply["bytes_len"] = json!(bytes_len);
         Ok(reply)
     }
 }

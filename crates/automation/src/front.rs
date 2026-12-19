@@ -589,6 +589,13 @@ pub(crate) fn read(call: &Call) -> Result<Target, Box<Error>> {
                         ));
                     }
                     (None, Some(given)) => given.as_u64(),
+                    (None, None)
+                        if meta.revision_optional
+                            && (call.dry_run
+                                || object.get("dry_run") == Some(&Value::Bool(true))) =>
+                    {
+                        None
+                    }
                     (None, None) => return Err(revision_missing(name)),
                 }
             } else {
