@@ -919,6 +919,12 @@ fn drafted_package_family(state: &State) -> Option<&'static str> {
 /// (e.g. `SOIC (D) | 16` -> 16).
 fn package_token_pins(token: &str) -> Option<u32> {
     let low = token.to_lowercase();
+    if low == "sot25" {
+        return Some(5);
+    }
+    if low == "sot26" {
+        return Some(6);
+    }
     let (_, tail) = low.rsplit_once('-')?;
     let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() {
@@ -955,7 +961,9 @@ fn extract_row_pins(line: &PageLine, pkg_chunk: RowChunk) -> Option<u32> {
 }
 
 /// Extract the row's package family and explicit pin count from non-skipped
-/// chunks of an ordering-table data row.
+/// chunks of an ordering-table data row, falling back to `line.carried_package`
+/// when the package cell was merged across rows or wrapped onto a preceding line
+/// (e.g. Diodes `SO-8 -40 to +85°C` banner rows or Winbond `TFBGA-24 8x6-mm`).
 fn extract_row_package_info(
     line: &PageLine,
     chunks: &[RowChunk],
@@ -972,7 +980,53 @@ fn extract_row_package_info(
             return (Some(fam), extract_row_pins(line, *ch));
         }
     }
-    (None, None)
+    line.carried_package
+}
+
+/// Inspect `line` under an active `schema` to distinguish a package banner /
+/// wrapped package line (`SOT25 -40 to +85°C`, `SO-8 -40 to +85°C`,
+/// `TFBGA-24 8x6-mm`) from a complete orderable data row that carries its own
+/// inline package. Returns:
+/// - `Some((Some(fam), pins))` when `line` is a package banner/wrapped line
+///   whose package should carry down to subsequent rows;
+/// - `Some((None, None))` when `line` is a complete data row with its own
+///   inline package (clearing any prior carried banner so it never bleeds);
+/// - `None` when `line` has no package declaration (leaving carried state as-is).
+fn line_carried_package_update(
+    line: &PageLine,
+    schema: &OrderingSchema,
+) -> Option<(Option<&'static str>, Option<u32>)> {
+    let chunks = row_chunks(line);
+    let mut found_pkg = None;
+    for ch in &chunks {
+        if let Some(ws) = line.words.get(ch.start..ch.end)
+            && let Some(fam) = ws.iter().find_map(|w| package_family(w))
+        {
+            found_pkg = Some((fam, extract_row_pins(line, *ch)));
+            break;
+        }
+    }
+    let (fam, pins) = found_pkg?;
+    let cols_after = schema.cols.len().saturating_sub(schema.identity_col + 1);
+    let is_complete_data_row = if schema.identity_col == 0 {
+        chunks.len() >= 2
+            && line
+                .words
+                .first()
+                .is_some_and(|w| package_family(w).is_none() && has_digit(w))
+    } else if cols_after == 0 {
+        chunks.len() >= 2
+            && chunks.last().and_then(|c| line.words.get(c.start)).is_some_and(|w| {
+                package_family(w).is_none() && has_digit(w)
+            })
+    } else {
+        chunks.len() > cols_after + 1
+    };
+    if is_complete_data_row {
+        Some((None, None))
+    } else {
+        Some((Some(fam), pins))
+    }
 }
 
 /// Format a structured package/pin-count conflict description when an ordering
@@ -1422,13 +1476,15 @@ fn split_line_tokens(line: &str) -> Option<PageLine> {
         word_cell,
         cells,
         schema: None,
+        carried_package: (None, None),
     })
 }
 
 /// One line of extracted page text: its full word sequence, original-case
 /// words, parenthetical token flags, layout cells split on tabs / 2+ spaces,
-/// and the active ordering-table column schema (if this line is a data row
-/// inside a detected ordering table).
+/// the active ordering-table column schema (if this line is a data row inside
+/// a detected ordering table), and any rowspanned/wrapped package context
+/// carried from an immediately preceding package banner line.
 struct PageLine {
     words: Vec<String>,
     orig_words: Vec<String>,
@@ -1436,6 +1492,7 @@ struct PageLine {
     word_cell: Vec<usize>,
     cells: Vec<Vec<String>>,
     schema: Option<OrderingSchema>,
+    carried_package: (Option<&'static str>, Option<u32>),
 }
 
 /// Parsed tokens of one page: flattened words (for non-numeric multi-word
@@ -1474,20 +1531,27 @@ fn pages_of(text: &str) -> Vec<PageTokens> {
     }
     for p in &mut pages {
         let mut active: Option<OrderingSchema> = None;
+        let mut carried: (Option<&'static str>, Option<u32>) = (None, None);
         let mut idx = 0usize;
         while idx < p.lines.len() {
             if let Some((schema, header_end)) = parse_ordering_header_at(&p.lines, idx) {
                 active = Some(schema);
+                carried = (None, None);
                 idx = header_end + 1;
                 continue;
             }
             if active.is_some() && ends_ordering_table(&p.lines[idx]) {
                 active = None;
+                carried = (None, None);
                 idx += 1;
                 continue;
             }
             if let Some(schema) = &active {
+                if let Some(next_carried) = line_carried_package_update(&p.lines[idx], schema) {
+                    carried = next_carried;
+                }
                 p.lines[idx].schema = Some(schema.clone());
+                p.lines[idx].carried_package = carried;
             }
             idx += 1;
         }
@@ -4867,12 +4931,31 @@ mod tests {
              F\n\
              SOIC-16 300-mil 128M-bit W25Q128JVFIQ 25Q128JVFQ\n\
              P\n\
-             WSON-8 6x5-mm 128M-bit W25Q128JVPIQ 25Q128JVPQ",
+             WSON-8 6x5-mm 128M-bit W25Q128JVPIQ 25Q128JVPQ\n\
+             B(1)\n\
+             TFBGA-24 8x6-mm\n\
+             (5x5 Ball Array)\n\
+             128M-bit W25Q128JVBIQ 25Q128JVBQ",
+        );
+        let p12_ap_full = page(
+            12,
+            "Package Temperature\n\
+             Range Condition Part Number Marking ID Packing\n\
+             SOT25 -40 to +85°C\n\
+             1.2V AP2112K-1.2TRG1 G3L 3000/7‖/Tape & Reel\n\
+             3.3V AP2112K-3.3TRG1 G3P 3000/7‖/Tape & Reel\n\
+             SO-8 -40 to +85°C\n\
+             1.2V AP2112M-1.2TRG1 2112M-1.2G1 4000/13‖/Tape & Reel\n\
+             2.5V AP2112M-2.5TRG1 2112M-2.5G1 4000/13‖/Tape & Reel\n\
+             3.3V AP2112M-3.3TRG1 2112M-3.3G1 4000/13‖/Tape & Reel",
         );
         for (part, mpn, text, ord_page, draft_code, draft_pins) in [
             ("Texas Instruments SN74HC595DBR", "SN74HC595DBR", &p17_ti, 17, "SOIC-16", 16),
             ("Winbond W25Q128JVFIQ", "W25Q128JVFIQ", &p76_wson, 76, "SOIC-8", 8),
             ("Winbond W25Q128JVPIQ", "W25Q128JVPIQ", &p76_wson, 76, "SOIC-8", 8),
+            ("Winbond W25Q128JVBIQ", "W25Q128JVBIQ", &p76_wson, 76, "SOIC-8", 8),
+            ("Diodes Incorporated AP2112M-2.5TRG1", "AP2112M-2.5TRG1", &p12_ap_full, 12, "SOT25", 5),
+            ("Diodes Incorporated AP2112M-3.3TRG1", "AP2112M-3.3TRG1", &p12_ap_full, 12, "SOT25", 5),
         ] {
             let mut st = crate::tests::started(part)?;
             st.pages.document = "doc.pdf".into();
@@ -4920,6 +5003,7 @@ mod tests {
         for (part, expected, text, ord_page, draft_code, draft_pins) in [
             ("Texas Instruments SN74HC595DR", "SN74HC595DR", &p17_ti, 17, "SOIC-16", 16),
             ("Winbond W25Q128JVSIQ", "W25Q128JVSIQ", &p76_wson, 76, "SOIC-8", 8),
+            ("Diodes Incorporated AP2112K-3.3TRG1", "AP2112K-3.3TRG1", &p12_ap_full, 12, "SOT25", 5),
         ] {
             let mut st = crate::tests::started(part)?;
             st.pages.document = "doc.pdf".into();
