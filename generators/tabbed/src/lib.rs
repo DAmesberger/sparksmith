@@ -50,8 +50,10 @@ const PRESETS: &str = include_str!("../presets.json");
 /// The generator's version (`Description::version`): 5 sets the marking
 /// text at the height its preset gives (`marking_height`); 6 gives the
 /// WS2812B preset its pin table (`pin_table`); 8 adds flat straight
-/// projecting leads (`construction: flat`) and the SOT-666 preset.
-const VERSION: u32 = 8;
+/// projecting leads (`construction: flat`) and the SOT-666 preset; 9 fixes
+/// the PLCC LED default name and adds the pin-1 indicator dot and `pin1`
+/// point to flat straight-lead models.
+const VERSION: u32 = 9;
 
 /// Most leads on one side, and most grid positions between neighbours.
 pub const MAX_LEADS_PER_SIDE: i64 = 16;
@@ -1028,25 +1030,31 @@ fn model(d: &Dims) -> v1::Model {
     }
 }
 
-/// A default name from the values: the lead counts and the body.
+/// A default name from the values: the package family, lead counts and body.
 fn name(d: &Dims) -> String {
     let body = format!("{} × {} mm", mm(d.body_length), mm(d.body_width));
     let pitch = mm(d.pitch);
-    match d.tab {
-        Tab::None if d.construction == Construction::Flat => format!(
+    match (d.tab, d.construction) {
+        (Tab::None, Construction::LedPlcc) => format!(
+            "PLCC-{} LED ({} + {}), {pitch} mm grid, {body}",
+            d.leads[0] + d.leads[1],
+            d.leads[0],
+            d.leads[1]
+        ),
+        (Tab::None, Construction::Flat) => format!(
             "SOT flat {} leads ({} + {}), {pitch} mm grid, {body}",
             d.leads[0] + d.leads[1],
             d.leads[0],
             d.leads[1]
         ),
-        Tab::None => format!(
+        (Tab::None, Construction::Moulded) => format!(
             "SOT {} leads ({} + {}), {pitch} mm grid, {body}",
             d.leads[0] + d.leads[1],
             d.leads[0],
             d.leads[1]
         ),
-        Tab::Lead => format!("SOT {} leads and tab, {pitch} mm grid, {body}", d.leads[0]),
-        Tab::Flange => format!(
+        (Tab::Lead, _) => format!("SOT {} leads and tab, {pitch} mm grid, {body}", d.leads[0]),
+        (Tab::Flange, _) => format!(
             "DPAK {} leads and flange, {pitch} mm grid, {body}",
             d.leads[0]
         ),

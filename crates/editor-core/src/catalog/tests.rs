@@ -2375,3 +2375,510 @@ fn mpn_filter_excludes_generic_component_without_part_and_matches_real_part() ->
     );
     Ok(())
 }
+
+/// Regression for v0.3.3-rc1 `audit.json`: draft Parts whose generated package
+/// is named `"<MPN> package"` must match conventional `pkg:` filters across all
+/// 10 audited package families (from preset, provenance, description, or
+/// no-preset generator parameters) without cross-matching differing pin counts
+/// (e.g. `SOIC-8` vs `SOIC-16`, `SOT23-6L` vs `SOT-666`, `DIP-8` vs `DIP-18`).
+#[test]
+fn pkg_filter_matches_draft_parts_with_mpn_named_packages_without_false_positives() -> TestResult {
+    use crate::library::bundle::{AssetBytes, PackedAsset};
+    use crate::library::generated::{
+        GeneratedFrom, GeneratedPart, GeneratorParams, GeneratorScope, MODULE_MEDIA_TYPE,
+        ParamValue, expand::KeyIds,
+    };
+    use crate::library::{Definition, Published, drafts};
+    use crate::{Engine, LibraryCommand, NewBoard, Operation, Outcome};
+
+    let _context = crate::library::standards::Context::fixture()?.enter();
+    let mut project = Project::new(&NewBoard::fixture());
+    let dummy_wasm = AssetBytes::from(b"\0asm\x01\0\0\0".to_vec());
+    let dummy_module_hash = dummy_wasm.hash();
+    project.library.assets.push(PackedAsset {
+        hash: dummy_module_hash,
+        media_type: MODULE_MEDIA_TYPE.into(),
+        data: dummy_wasm,
+    });
+    let mut draft_store = Drafts::default();
+
+    struct Case<'a> {
+        mpn: &'a str,
+        mfr: &'a str,
+        pins: u32,
+        pitch: f64,
+        desc: &'a str,
+        prov: &'a str,
+        gen_id: &'a str,
+        preset: Option<&'a str>,
+        params: Vec<(&'a str, ParamValue)>,
+        must_match: &'a [&'a str],
+        must_not_match: &'a [&'a str],
+    }
+
+    let cases = [
+        Case {
+            mpn: "AMS1117-3.3",
+            mfr: "AMS",
+            pins: 4,
+            pitch: 2.3,
+            desc: "SOT-223, 3 leads at 2.30 mm and a tab opposite, body 6.50 × 3.50 mm.",
+            prov: "Made by the generator ‘Tabbed small-outline and power packages’ from the preset ‘SOT-223’.",
+            gen_id: "tabbed",
+            preset: Some("SOT-223"),
+            params: vec![],
+            must_match: &["pkg:SOT-223", "pkg:sot223", "pkg:TO-261"],
+            must_not_match: &["pkg:SOT-666", "pkg:SOIC-8"],
+        },
+        Case {
+            mpn: "USBLC6-2SC6",
+            mfr: "STMicroelectronics",
+            pins: 6,
+            pitch: 0.95,
+            desc: "SOT 6 leads (3 + 3), 0.95 mm grid, 2.925 × 1.625 mm (customised).",
+            prov: "Made by the generator ‘Tabbed small-outline and power packages’ from the preset ‘SOT-23-6’.",
+            gen_id: "tabbed",
+            preset: Some("SOT-23-6"),
+            params: vec![],
+            must_match: &["pkg:SOT-23-6", "pkg:SOT23-6L"],
+            must_not_match: &["pkg:SOT-666", "pkg:SOT-23-5"],
+        },
+        Case {
+            mpn: "SC0914(7)",
+            mfr: "Raspberry Pi",
+            pins: 57,
+            pitch: 0.4,
+            desc: "",
+            prov: "Made by the generator ‘No-lead packages (DFN, QFN)’ (no-lead version 10).",
+            gen_id: "no-lead",
+            preset: None,
+            params: vec![
+                ("sides", ParamValue::Text("four".into())),
+                ("terminals", ParamValue::Int(14)),
+                ("terminals_short", ParamValue::Int(14)),
+                ("construction", ParamValue::Text("sawn".into())),
+            ],
+            must_match: &["pkg:QFN-56", "pkg:qfn56", "pkg:VQFN-56"],
+            must_not_match: &["pkg:QFN-48", "pkg:DFN-56"],
+        },
+        Case {
+            mpn: "WS2812B-V7",
+            mfr: "Worldsemi",
+            pins: 4,
+            pitch: 3.3,
+            desc: "PLCC-4 LED (2 + 2), 3.3 mm grid, 5.0 × 5.0 mm (customised).",
+            prov: "Made by the generator ‘Tabbed small-outline and power packages’ from the preset ‘PLCC4 5050 addressable LED (WS2812B)’.",
+            gen_id: "tabbed",
+            preset: Some("PLCC4 5050 addressable LED (WS2812B)"),
+            params: vec![
+                ("construction", ParamValue::Text("led_plcc".into())),
+                ("leads_s", ParamValue::Int(2)),
+                ("leads_n", ParamValue::Int(2)),
+            ],
+            must_match: &["pkg:5050", "pkg:PLCC-4", "pkg:PLCC4"],
+            must_not_match: &["pkg:2020", "pkg:SOT-23"],
+        },
+        Case {
+            mpn: "SN74HC595DR",
+            mfr: "Texas Instruments",
+            pins: 16,
+            pitch: 1.27,
+            desc: "Small outline, 16 gull-wing leads at 1.27 mm, body 9.90 × 3.90 mm.",
+            prov: "Made by the generator ‘Gull-wing packages’ from the preset ‘SOIC-16 3.9 mm’.",
+            gen_id: "gull-wing",
+            preset: Some("SOIC-16 3.9 mm"),
+            params: vec![],
+            must_match: &["pkg:SOIC-16", "pkg:soic16", "pkg:SO-16"],
+            must_not_match: &["pkg:SOIC-8", "pkg:SOIC-1"],
+        },
+        Case {
+            mpn: "LM358DR",
+            mfr: "Texas Instruments",
+            pins: 8,
+            pitch: 1.27,
+            desc: "SO-8 1.27 mm, 4.905 × 3.895 mm body (customised).",
+            prov: "Made by the generator ‘Gull-wing packages’ from the preset ‘SOIC-8 3.9 mm’.",
+            gen_id: "gull-wing",
+            preset: Some("SOIC-8 3.9 mm"),
+            params: vec![],
+            must_match: &["pkg:SOIC-8", "pkg:SO-8"],
+            must_not_match: &["pkg:SOIC-16"],
+        },
+        Case {
+            mpn: "USBLC6-2P6",
+            mfr: "STMicroelectronics",
+            pins: 6,
+            pitch: 0.5,
+            desc: "SOT flat 6 leads (3 + 3), 0.5 mm grid, 1.6 × 1.2 mm (customised).",
+            prov: "Made by the generator ‘Tabbed small-outline and power packages’ from the preset ‘SOT-666’.",
+            gen_id: "tabbed",
+            preset: Some("SOT-666"),
+            params: vec![],
+            must_match: &["pkg:SOT-666", "pkg:sot666"],
+            must_not_match: &["pkg:SOT23-6L", "pkg:SOT-23-6"],
+        },
+        Case {
+            mpn: "AP2112K-3.3TRG1",
+            mfr: "Diodes Incorporated",
+            pins: 5,
+            pitch: 0.95,
+            desc: "Diodes AP2112K-3.3: 3.3 V, 600 mA CMOS LDO regulator in Diodes' SOT25 (SOT-23-5).",
+            prov: "Made by the generator ‘Tabbed small-outline and power packages’ from the preset ‘3.3 V 600 mA LDO regulator, SOT25 (Diodes AP2112K-3.3)’.",
+            gen_id: "tabbed",
+            preset: Some("3.3 V 600 mA LDO regulator, SOT25 (Diodes AP2112K-3.3)"),
+            params: vec![],
+            must_match: &["pkg:SOT-23-5", "pkg:SOT25", "pkg:sot235"],
+            must_not_match: &["pkg:SOT-23-6", "pkg:SOT-666"],
+        },
+        Case {
+            mpn: "ULN2803A",
+            mfr: "Texas Instruments",
+            pins: 18,
+            pitch: 2.54,
+            desc: "DIP-18, rows 7.62 mm apart, body 23.24 × 7.10 mm (customised).",
+            prov: "Made by the generator ‘Through-hole packages’ from the preset ‘DIP-18 300 mil’.",
+            gen_id: "tht",
+            preset: Some("DIP-18 300 mil"),
+            params: vec![],
+            must_match: &["pkg:DIP-18", "pkg:dip18"],
+            must_not_match: &["pkg:DIP-8", "pkg:DIP-16"],
+        },
+        Case {
+            mpn: "ESP32-S3-WROOM-1-N16R8",
+            mfr: "Espressif",
+            pins: 41,
+            pitch: 1.27,
+            desc: "Espressif ESP32-S3-WROOM-1: 18 × 25.5 × 3.1 mm castellated module.",
+            prov: "Made by the generator ‘Radio and processor modules’ from the preset ‘ESP32-S3-WROOM-1’.",
+            gen_id: "module",
+            preset: Some("ESP32-S3-WROOM-1"),
+            params: vec![],
+            must_match: &["pkg:WROOM", "pkg:ESP32-S3-WROOM-1"],
+            must_not_match: &["pkg:SOIC-16"],
+        },
+    ];
+
+    let mut comp_ids = Vec::new();
+    for (case_idx, c) in cases.iter().enumerate() {
+        let comp_id = project.allocate_definition()?;
+        let sym_id = project.allocate_definition()?;
+        let pkg_id = project.allocate_definition()?;
+        let fp_id = project.allocate_definition()?;
+        let bind_id = project.allocate_definition()?;
+        let pkg_name = format!("{} package", c.mpn);
+        let defs = build_multi_pin_definitions(
+            comp_id,
+            sym_id,
+            pkg_id,
+            fp_id,
+            bind_id,
+            Revision::FIRST,
+            c.mpn,
+            &pkg_name,
+            c.pins,
+            c.pitch,
+            [5.0, 5.0, 1.0],
+        )?;
+        for mut edit in defs {
+            edit.meta.description = c.desc.into();
+            edit.meta.provenance = c.prov.into();
+            // Publish rev 1 (simulating generated base), then open rev 2 draft.
+            let rev1_meta = edit.meta.clone();
+            let rev1_def = edit.definition.clone();
+            match rev1_def {
+                Definition::Component(d) => project.library.components.push(Published {
+                    id: edit.id,
+                    revision: Revision::FIRST,
+                    meta: rev1_meta,
+                    definition: d,
+                }),
+                Definition::Symbol(d) => project.library.symbols.push(Published {
+                    id: edit.id,
+                    revision: Revision::FIRST,
+                    meta: rev1_meta,
+                    definition: d,
+                }),
+                Definition::Package(d) => project.library.packages.push(Published {
+                    id: edit.id,
+                    revision: Revision::FIRST,
+                    meta: rev1_meta,
+                    definition: d,
+                }),
+                Definition::Footprint(d) => project.library.footprints.push(Published {
+                    id: edit.id,
+                    revision: Revision::FIRST,
+                    meta: rev1_meta,
+                    definition: d,
+                }),
+                Definition::Binding(d) => project.library.bindings.push(Published {
+                    id: edit.id,
+                    revision: Revision::FIRST,
+                    meta: rev1_meta,
+                    definition: d,
+                }),
+                _ => {}
+            }
+            // Retarget draft rev 2 references to rev 2, mirroring an edited generated draft.
+            let r2 = Revision(2);
+            match &mut edit.definition {
+                Definition::Component(comp) => {
+                    comp.representations = vec![SymbolRef::new(sym_id, r2)];
+                    comp.implementations = vec![BindingRef::new(bind_id, r2)];
+                }
+                Definition::Footprint(fp) => fp.package = PackageRef::new(pkg_id, r2),
+                Definition::Binding(b) => {
+                    b.component = comp_id;
+                    b.package = PackageRef::new(pkg_id, r2);
+                    b.footprints = vec![FootprintRef::new(fp_id, r2)];
+                }
+                _ => {}
+            }
+            drafts::create(
+                &mut draft_store,
+                &project.library,
+                edit.id,
+                Some(Revision::FIRST),
+                edit.meta,
+                edit.definition,
+            )?;
+        }
+        let mut params: GeneratorParams = c
+            .params
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect();
+        params.insert("case_index".into(), ParamValue::Int(case_idx as i64));
+        project.library.generated.push(GeneratedPart {
+            root: DefinitionRef {
+                kind: DefinitionKind::Component,
+                id: comp_id,
+                revision: Revision::FIRST,
+            },
+            expansion: vec![
+                DefinitionRef {
+                    kind: DefinitionKind::Component,
+                    id: comp_id,
+                    revision: Revision::FIRST,
+                },
+                DefinitionRef {
+                    kind: DefinitionKind::Symbol,
+                    id: sym_id,
+                    revision: Revision::FIRST,
+                },
+                DefinitionRef {
+                    kind: DefinitionKind::Package,
+                    id: pkg_id,
+                    revision: Revision::FIRST,
+                },
+                DefinitionRef {
+                    kind: DefinitionKind::Footprint,
+                    id: fp_id,
+                    revision: Revision::FIRST,
+                },
+                DefinitionRef {
+                    kind: DefinitionKind::Binding,
+                    id: bind_id,
+                    revision: Revision::FIRST,
+                },
+            ],
+            from: GeneratedFrom {
+                generator: c.gen_id.into(),
+                version: 1,
+                module: dummy_module_hash,
+                bundle: None,
+                abi: 1,
+                scope: GeneratorScope::Component,
+                params,
+                result: ContentHash([1; 32]),
+                ids: KeyIds::default(),
+                preset: c.preset.map(str::to_owned),
+            },
+        });
+        comp_ids.push(comp_id);
+    }
+
+    let mut engine = Engine::from_file(EditorFile {
+        version: FILE_VERSION,
+        project,
+        drafts: draft_store,
+    })?;
+
+    let mut part_ids = Vec::new();
+    for (c, comp_id) in cases.iter().zip(comp_ids) {
+        let outcome = engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::DraftPart {
+                component: comp_id,
+                manufacturer: c.mfr.into(),
+                mpn: c.mpn.into(),
+                binding: None,
+                datasheet: None,
+            }),
+        )?;
+        let Outcome::DraftCreated { id: part_id } = outcome else {
+            return Err("expected DraftCreated".into());
+        };
+        part_ids.push(part_id);
+    }
+
+    let idx = Index::of_project(engine.project(), engine.drafts())?;
+    for (c, part_id) in cases.iter().zip(&part_ids) {
+        for q in c.must_match {
+            let full = format!("kind:part {q}");
+            let hit = search_with_drafts(&idx, &full, true)?;
+            assert!(
+                hit.results.iter().any(|h| h.entry.lineage == *part_id),
+                "expected {} ({part_id}) to match `{full}`, got: {:?}",
+                c.mpn,
+                hit.results
+                    .iter()
+                    .map(|h| (&h.entry.mpn, &h.entry.packages))
+                    .collect::<Vec<_>>()
+            );
+        }
+        for q in c.must_not_match {
+            let full = format!("kind:part {q}");
+            let hit = search_with_drafts(&idx, &full, true)?;
+            assert!(
+                !hit.results.iter().any(|h| h.entry.lineage == *part_id),
+                "expected {} ({part_id}) NOT to match `{full}`, got packages: {:?}",
+                c.mpn,
+                hit.results
+                    .iter()
+                    .find(|h| h.entry.lineage == *part_id)
+                    .map(|h| &h.entry.packages)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Regression for v0.3.3-rc1 `033/queries.jsonl` + `results.jsonl`: bare text
+/// search (exact or compact alphanumeric) matching a `Component` with
+/// `badges.mpn == false` and `mpn: None` must NEVER report a `MatchChipKind::Mpn`
+/// match reason, while a `Part` carrying that MPN still reports `MatchChipKind::Mpn`.
+#[test]
+fn bare_text_search_on_component_never_claims_mpn_match_chip() -> TestResult {
+    use crate::library::{Definition, Published};
+    use crate::{Engine, LibraryCommand, NewBoard, Operation, Outcome};
+
+    let _context = crate::library::standards::Context::fixture()?.enter();
+    let mut project = Project::new(&NewBoard::fixture());
+    let comp_id = project.allocate_definition()?;
+    let sym_id = project.allocate_definition()?;
+    let pkg_id = project.allocate_definition()?;
+    let fp_id = project.allocate_definition()?;
+    let bind_id = project.allocate_definition()?;
+
+    let defs = build_multi_pin_definitions(
+        comp_id,
+        sym_id,
+        pkg_id,
+        fp_id,
+        bind_id,
+        Revision::FIRST,
+        "USBLC6-2P6",
+        "USBLC6-2P6 package",
+        6,
+        0.5,
+        [1.6, 1.6, 0.535],
+    )?;
+    for edit in defs {
+        match edit.definition {
+            Definition::Component(d) => project.library.components.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            Definition::Symbol(d) => project.library.symbols.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            Definition::Package(d) => project.library.packages.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            Definition::Footprint(d) => project.library.footprints.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            Definition::Binding(d) => project.library.bindings.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            _ => {}
+        }
+    }
+
+    let mut engine = Engine::from_file(EditorFile {
+        version: FILE_VERSION,
+        project,
+        drafts: Drafts::default(),
+    })?;
+    let outcome = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_id,
+            manufacturer: "STMicroelectronics".into(),
+            mpn: "USBLC6-2P6".into(),
+            binding: None,
+            datasheet: None,
+        }),
+    )?;
+    let Outcome::DraftCreated { id: part_id } = outcome else {
+        return Err("expected DraftCreated".into());
+    };
+
+    let idx = Index::of_project(engine.project(), engine.drafts())?;
+    for query in ["USBLC6-2P6", "USBLC62P6"] {
+        // With drafts excluded: only the published Component appears, badges.mpn == false,
+        // and it must NEVER emit an Mpn match chip.
+        let without_drafts = search_with_drafts(&idx, query, false)?;
+        assert_eq!(without_drafts.total, 1, "query `{query}`");
+        let comp_hit = &without_drafts.results[0];
+        assert_eq!(comp_hit.entry.kind, DefinitionKind::Component);
+        assert!(!comp_hit.entry.badges.mpn);
+        assert!(
+            !comp_hit.matched.iter().any(|c| c.kind == MatchChipKind::Mpn),
+            "Component with badges.mpn == false must not claim MPN match on `{query}`: {:?}",
+            comp_hit.matched
+        );
+
+        // With drafts included: both Part and Component appear; Part claims Mpn,
+        // Component does NOT claim Mpn, and Part ranks above Component.
+        let with_drafts = search_with_drafts(&idx, query, true)?;
+        assert_eq!(with_drafts.total, 2, "query `{query}`");
+        let part_hit = with_drafts
+            .results
+            .iter()
+            .find(|h| h.entry.lineage == part_id)
+            .ok_or("missing draft Part")?;
+        let comp_hit = with_drafts
+            .results
+            .iter()
+            .find(|h| h.entry.lineage == comp_id)
+            .ok_or("missing Component")?;
+        assert!(part_hit.entry.badges.mpn);
+        assert!(
+            part_hit.matched.iter().any(|c| c.kind == MatchChipKind::Mpn),
+            "Part must report Mpn match chip on `{query}`: {:?}",
+            part_hit.matched
+        );
+        assert!(!comp_hit.entry.badges.mpn);
+        assert!(
+            !comp_hit.matched.iter().any(|c| c.kind == MatchChipKind::Mpn),
+            "Component must NEVER report Mpn match chip on `{query}`: {:?}",
+            comp_hit.matched
+        );
+    }
+    Ok(())
+}

@@ -2,7 +2,7 @@
   "format": 1,
   "name": "tabbed-flat-rows",
   "title": "Flat straight-lead small-outline package",
-  "summary": "Flat straight-lead small-outline package (SOT-666, SOT-563, SC-89): a transfer-moulded body on its seating plane in two drafted halves with rounded corners and top edges, and two rows of straight flat projecting leads sitting directly on the seating plane without gull-wing bends, the −y and +y rows each a pattern with its own count and grid step; matte-tin leads; a marking-top surface on the top face (pitch, body_length, body_width, body_height, standoff, span, lead_width, lead_thickness, foot_length and the rows' counts and steps; draft, rounds and marking area derived).",
+  "summary": "Flat straight-lead small-outline package (SOT-666, SOT-563, SC-89): a transfer-moulded body on its seating plane in two drafted halves with rounded corners and top edges, a laser-marked pin-1 dot and pin1 point on the top face near pin 1, and two rows of straight flat projecting leads sitting directly on the seating plane without gull-wing bends, the −y and +y rows each a pattern with its own count and grid step; matte-tin leads; a marking-top surface on the top face (pitch, body_length, body_width, body_height, standoff, span, lead_width, lead_thickness, foot_length and the rows' counts and steps; draft, rounds, pin-1 dot and marking area derived).",
   "use": "package_body",
   "prefix": "U",
   "lands": [],

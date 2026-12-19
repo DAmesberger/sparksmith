@@ -3286,6 +3286,30 @@ fn author_tabbed_flat_rows() -> Vec<u8> {
             "overall length of one flat lead along y",
         ),
         (
+            "mark_radius",
+            "min(max(0.08 * min(body_length, body_width), 0.04 mm), 0.3 mm)",
+            "mm",
+            "pin-1 laser dot radius",
+        ),
+        (
+            "mark_depth",
+            "0.005 mm",
+            "mm",
+            "pin-1 laser dot depth",
+        ),
+        (
+            "pin1_x",
+            "- body_length / 2 + draft_inset + edge_round + 2 * mark_radius",
+            "mm",
+            "pin-1 indicator centre x on the body top face",
+        ),
+        (
+            "pin1_y",
+            "- body_width / 2 + draft_inset + edge_round + 2 * mark_radius",
+            "mm",
+            "pin-1 indicator centre y on the body top face",
+        ),
+        (
             "marking_top_u",
             "0.8 * (body_length - 2 * draft_inset)",
             "mm",
@@ -3395,6 +3419,50 @@ fn author_tabbed_flat_rows() -> Vec<u8> {
             ),
         );
     }
+    // Pin-1 laser dot on the (−x, −y) top-face corner near pin 1: shallow
+    // ablated recess with a recessed marked disc (avoids z-fighting with the
+    // top face) plus the `pin1` construction point on the top face.
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({
+            "name": "pin 1 mark",
+            "base": ["pin1_x", "pin1_y", "standoff + body_height - mark_depth"],
+            "radius": "mark_radius",
+            "height": "2 * mark_depth",
+            "axis": "Z",
+            "operation": "cut",
+            "targets": ["body"]
+        }),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({
+            "name": "pin 1 dot",
+            "base": ["pin1_x", "pin1_y", "standoff + body_height - mark_depth"],
+            "radius": "mark_radius",
+            "height": "mark_depth / 2",
+            "axis": "Z",
+            "body_name": "pin 1 dot"
+        }),
+    );
+    run(
+        &mut s,
+        "sketch.create",
+        json!({"plane": "XY", "offset": "standoff + body_height", "name": "pin 1 sketch"}),
+    );
+    run(
+        &mut s,
+        "sketch.point",
+        json!({"point": ["pin1_x", "pin1_y"], "id": "p1"}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "construct.point.vertex",
+        json!({"point": {"sketch": "pin 1 sketch", "point": "p1"}, "name": "pin1"}),
+    );
     // Assign tin look to all 16 possible leads on each side, then restore.
     let mut changes = serde_json::Map::new();
     for &(row, _) in lead_rows {
@@ -3410,11 +3478,12 @@ fn author_tabbed_flat_rows() -> Vec<u8> {
         .bodies
         .iter()
         .map(|b| b.name.clone())
-        .filter(|n| n != "body")
+        .filter(|n| n != "body" && n != "pin 1 dot")
         .collect();
     assert_eq!(leads.len(), 32, "{leads:?}");
     let leads: Vec<&str> = leads.iter().map(String::as_str).collect();
     assign_look(&mut s, &["body"], MaterialId::EpoxyMould);
+    assign_look(&mut s, &["pin 1 dot"], MaterialId::EpoxyLaserMarked);
     assign_look(&mut s, &leads, MaterialId::TinMatte);
     let mut changes = serde_json::Map::new();
     for &(row, _) in lead_rows {
