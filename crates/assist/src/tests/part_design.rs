@@ -5790,6 +5790,118 @@ fn bme280_space_grouped_numeric_mpn_settles_without_swapping_maker() -> Fallible
         "manufacturer must settle as Bosch Sensortec, never 0273141185:\n{}",
         ran.record
     );
+
+    // Negative control (RC10 HOLD): dropping the leading zero ("273141185") or
+    // giving a single interior group ("273") against "0 273 141 185" must NOT
+    // settle part/number or create a Part draft.
+    for bad_part in ["Bosch Sensortec 273141185", "Bosch Sensortec 273"] {
+        let mut neg_session = profiled_session();
+        let neg = run(
+            path.to_string_lossy().into_owned(),
+            bad_part,
+            vec![
+                says(
+                    "a1",
+                    "find-pages",
+                    json!({"document": "bme280.pdf", "drawing": 2, "pin_table": 1, "ordering": 1}),
+                ),
+                says(
+                    "a2",
+                    "package",
+                    json!({"code": "none", "terminals": 8, "pitch": "0.65mm", "form": "square-lga", "mounting": "surface_mount"}),
+                ),
+                says(
+                    "a3",
+                    "custom-package",
+                    json!({
+                        "name": "Bosch BME280 LGA-8",
+                        "designator_prefix": "U",
+                        "description": "Vented metal-lid cavity LGA-8",
+                        "provenance": "bme280.pdf p.2",
+                        "package_code": "LGA-8",
+                        "mounting": "surface_mount",
+                        "envelope_mm": [2.50, 2.50, 0.93],
+                        "terminals": [
+                            {"designation": "1", "contact_mm": [ 0.975,  0.975]},
+                            {"designation": "2", "contact_mm": [ 0.975,  0.325]},
+                            {"designation": "3", "contact_mm": [ 0.975, -0.325]},
+                            {"designation": "4", "contact_mm": [ 0.975, -0.975]},
+                            {"designation": "5", "contact_mm": [-0.975, -0.975]},
+                            {"designation": "6", "contact_mm": [-0.975, -0.325]},
+                            {"designation": "7", "contact_mm": [-0.975,  0.325]},
+                            {"designation": "8", "contact_mm": [-0.975,  0.975]}
+                        ],
+                        "pads": [
+                            {"number": "1", "at": [ 1.025,  0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "1"},
+                            {"number": "2", "at": [ 1.025,  0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "2"},
+                            {"number": "3", "at": [ 1.025, -0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "3"},
+                            {"number": "4", "at": [ 1.025, -0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "4"},
+                            {"number": "5", "at": [-1.025, -0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "5"},
+                            {"number": "6", "at": [-1.025, -0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "6"},
+                            {"number": "7", "at": [-1.025,  0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "7"},
+                            {"number": "8", "at": [-1.025,  0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "8"}
+                        ]
+                    }),
+                ),
+                says(
+                    "a4",
+                    "custom-body",
+                    json!({
+                        "name": "Bosch BME280 LGA-8",
+                        "spec": {
+                            "title": "Bosch BME280 LGA-8",
+                            "operations": [
+                                {"op": "box", "name": "substrate", "body_name": "substrate", "corner": [-1.25, -1.25, 0.02], "length": 2.50, "width": 2.50, "height": 0.23, "material": "solder-mask-green"},
+                                {"op": "box", "name": "lid", "body_name": "lid", "corner": [-1.20, -1.20, 0.25], "length": 2.40, "width": 2.40, "height": 0.68, "material": "nickel-silver"},
+                                {"op": "box", "name": "p1", "body_name": "lead_1", "corner": [ 0.80,  0.80, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                                {"op": "box", "name": "p2", "body_name": "lead_2", "corner": [ 0.80,  0.15, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                                {"op": "box", "name": "p3", "body_name": "lead_3", "corner": [ 0.80, -0.50, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                                {"op": "box", "name": "p4", "body_name": "lead_4", "corner": [ 0.80, -1.15, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                                {"op": "box", "name": "p5", "body_name": "lead_5", "corner": [-1.15, -1.15, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                                {"op": "box", "name": "p6", "body_name": "lead_6", "corner": [-1.15, -0.50, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                                {"op": "box", "name": "p7", "body_name": "lead_7", "corner": [-1.15,  0.15, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                                {"op": "box", "name": "p8", "body_name": "lead_8", "corner": [-1.15,  0.80, 0.0], "length": 0.35, "width": 0.35, "height": 0.02, "material": "gold"},
+                                {"op": "marking_plane", "name": "top", "origin": [0.0, 0.0, 0.93], "u": [1.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "size_u": 1.8, "size_v": 1.8},
+                                {"op": "pin1", "at": [0.975, 0.975, 0.0]}
+                            ]
+                        }
+                    }),
+                ),
+                says(
+                    "a5",
+                    "pin-table",
+                    json!({
+                        "pins": [
+                            {"number": "1", "name": "GND", "type": "P", "class": "electrical", "functions": [{"label": "GND", "direction": "power_input", "signal": "power", "drive": "none"}]},
+                            {"number": "2", "name": "CSB", "type": "I", "class": "electrical", "functions": [{"label": "CSB", "direction": "input", "signal": "digital", "drive": "none"}]},
+                            {"number": "3", "name": "SDI", "type": "I/O", "class": "electrical", "functions": [{"label": "SDI", "direction": "bidirectional", "signal": "digital", "drive": "push_pull"}]},
+                            {"number": "4", "name": "SCK", "type": "I", "class": "electrical", "functions": [{"label": "SCK", "direction": "input", "signal": "digital", "drive": "none"}]},
+                            {"number": "5", "name": "SDO", "type": "I/O", "class": "electrical", "functions": [{"label": "SDO", "direction": "bidirectional", "signal": "digital", "drive": "push_pull"}]},
+                            {"number": "6", "name": "VDDIO", "type": "P", "class": "electrical", "functions": [{"label": "VDDIO", "direction": "power_input", "signal": "power", "drive": "none"}]},
+                            {"number": "7", "name": "GND", "type": "P", "class": "electrical", "functions": [{"label": "GND", "direction": "power_input", "signal": "power", "drive": "none"}]},
+                            {"number": "8", "name": "VDD", "type": "P", "class": "electrical", "functions": [{"label": "VDD", "direction": "power_input", "signal": "power", "drive": "none"}]}
+                        ],
+                        "peripherals": []
+                    }),
+                ),
+                says("a6", "pin-defaults", json!({"defaults": []})),
+                says("a7", "device-modes", json!({"modes": []})),
+                says("a8", "pin-rules", json!({"rules": []})),
+                says("a9", "marking-page", json!({"page": 0})),
+            ],
+            &mut neg_session,
+        )?;
+        assert!(
+            recorded(&neg, "part/number")?.is_empty(),
+            "partial numeric MPN ({bad_part}) must NOT settle part/number:\n{}",
+            neg.record
+        );
+        assert!(
+            !neg.record.contains("\"id\":\"part/publish\""),
+            "partial numeric MPN ({bad_part}) must NEVER reach part/publish:\n{}",
+            neg.record
+        );
+    }
     Ok(())
 }
 

@@ -228,43 +228,68 @@ fn continues(lines: &[Vec<String>], state: &State) -> bool {
         })
 }
 
-/// How a page prints the part number `run` (its words), at its best: 2 in
-/// a row of the ordering table's shape; 1 as a value among values (a code
-/// or a number beside it, as in a table's row); 0 in prose (words on both
-/// sides, as an application note names a part). `None`: not printed.
-pub(crate) fn rank(lines: &[Vec<String>], run: &[String], rows: &str) -> Option<u32> {
+/// The best rank `page` of `text` prints one of `decision`'s numbers at:
+/// its runs with a digit, as [`number_decision`] holds a part number has
+/// (the maker's name, printed on the title page, is no hit). Respects both
+/// line and multi-space/tab cell boundaries so adjacent columns are never
+/// concatenated into a false match.
+fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u32> {
+    let raw_lines = raw_lines_of(text, page);
     let mut best = None;
-    for line in lines {
-        let Some((at, end)) = printed_span(line, run) else {
-            continue;
-        };
-        let rank = if !rows.is_empty() && shape(line) == rows {
-            2
-        } else {
-            let before = at.checked_sub(1).and_then(|k| line.get(k));
-            let after = line.get(end);
-            let value = |w: Option<&String>| w.is_some_and(|w| class(w) != 'w');
-            u32::from(value(before) || value(after))
-        };
-        best = best.max(Some(rank));
+    for candidate in decision
+        .candidates
+        .iter()
+        .filter(|c| has_digit(&c.value))
+    {
+        let run: Vec<String> = candidate.value.split_whitespace().map(word).collect();
+        for raw in &raw_lines {
+            let line_words: Vec<String> = raw
+                .split_whitespace()
+                .map(word)
+                .filter(|w| !w.is_empty())
+                .collect();
+            let cells = split_cells(raw);
+            let mut offset = 0usize;
+            for cell in &cells {
+                if let Some((at, end)) = printed_span_in_cell(cell, &run) {
+                    let abs_at = offset + at;
+                    let abs_end = offset + end;
+                    let score = if !rows.is_empty() && shape(&line_words) == rows {
+                        2
+                    } else {
+                        let before = abs_at.checked_sub(1).and_then(|k| line_words.get(k));
+                        let after = line_words.get(abs_end);
+                        let value = |w: Option<&String>| w.is_some_and(|w| class(w) != 'w');
+                        u32::from(value(before) || value(after))
+                    };
+                    best = best.max(Some(score));
+                }
+                offset += cell.len();
+            }
+        }
     }
     best
 }
 
-/// The best rank `page` of `text` prints one of `decision`'s numbers at:
-/// its runs with a digit, as [`number_decision`] holds a part number has
-/// (the maker's name, printed on the title page, is no hit).
-fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u32> {
-    let lines = lines_of(text, page);
-    decision
-        .candidates
-        .iter()
-        .filter(|c| c.value.chars().any(|c| c.is_ascii_digit()))
-        .filter_map(|c| {
-            let run: Vec<String> = c.value.split_whitespace().map(word).collect();
-            rank(&lines, &run, rows)
-        })
-        .max()
+/// Raw non-empty lines belonging to `page` of `text`.
+fn raw_lines_of(text: &str, page: u32) -> Vec<&str> {
+    let mut on = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(number) = line
+            .trim()
+            .strip_prefix("=== page ")
+            .and_then(|rest| rest.strip_suffix(" ==="))
+            .and_then(|n| n.trim().parse::<u32>().ok())
+        {
+            on = number == page;
+            continue;
+        }
+        if on && !line.trim().is_empty() {
+            out.push(line);
+        }
+    }
+    out
 }
 
 /// The pages read for the names: the title page and the ordering table.
@@ -314,10 +339,69 @@ fn word(token: &str) -> String {
         .to_lowercase()
 }
 
-/// The words of each page of `text`, as the document-text entry marks
-/// pages (`=== page N ===`).
-fn pages_of(text: &str) -> Vec<(u32, Vec<String>)> {
-    let mut pages: Vec<(u32, Vec<String>)> = Vec::new();
+/// Whether `s` is non-empty and consists solely of ASCII digits.
+fn is_pure_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Split one line of extracted page text into layout cells at tabs (`\t`) or
+/// runs of 2+ consecutive spaces (`  `), tokenizing each cell with [`word`].
+/// Single-spaced digit groups such as `"0 273 141 185"` stay in one cell,
+/// while adjacent table columns and separate lines remain distinct cells so
+/// compact matching never combines unrelated fields.
+fn split_cells(line: &str) -> Vec<Vec<String>> {
+    let mut cells = Vec::new();
+    let mut current = Vec::new();
+    let mut token = String::new();
+    let mut spaces = 0usize;
+    let flush_token = |token: &mut String, current: &mut Vec<String>| {
+        if !token.is_empty() {
+            let w = word(token);
+            token.clear();
+            if !w.is_empty() {
+                current.push(w);
+            }
+        }
+    };
+    let flush_cell = |current: &mut Vec<String>, cells: &mut Vec<Vec<String>>| {
+        if !current.is_empty() {
+            cells.push(core::mem::take(current));
+        }
+    };
+    for ch in line.chars() {
+        if ch == '\t' {
+            flush_token(&mut token, &mut current);
+            flush_cell(&mut current, &mut cells);
+            spaces = 0;
+        } else if ch.is_whitespace() {
+            flush_token(&mut token, &mut current);
+            spaces = spaces.saturating_add(1);
+            if spaces >= 2 {
+                flush_cell(&mut current, &mut cells);
+            }
+        } else {
+            spaces = 0;
+            token.push(ch);
+        }
+    }
+    flush_token(&mut token, &mut current);
+    flush_cell(&mut current, &mut cells);
+    cells
+}
+
+/// Parsed tokens of one page: both flattened page words (for non-numeric
+/// multi-word names/quotes) and line/cell-scoped token lists (for numeric and
+/// space-grouped identifier matching without crossing line or column gaps).
+struct PageTokens {
+    page: u32,
+    words: Vec<String>,
+    cells: Vec<Vec<String>>,
+}
+
+/// The words and layout cells of each page of `text`, as the document-text
+/// entry marks pages (`=== page N ===`).
+fn pages_of(text: &str) -> Vec<PageTokens> {
+    let mut pages: Vec<PageTokens> = Vec::new();
     for line in text.lines() {
         if let Some(number) = line
             .trim()
@@ -325,28 +409,53 @@ fn pages_of(text: &str) -> Vec<(u32, Vec<String>)> {
             .and_then(|rest| rest.strip_suffix(" ==="))
             .and_then(|n| n.trim().parse::<u32>().ok())
         {
-            pages.push((number, Vec::new()));
+            pages.push(PageTokens {
+                page: number,
+                words: Vec::new(),
+                cells: Vec::new(),
+            });
             continue;
         }
-        if let Some((_, words)) = pages.last_mut() {
-            words.extend(line.split_whitespace().map(word).filter(|w| !w.is_empty()));
+        if let Some(cur) = pages.last_mut() {
+            let cells = split_cells(line);
+            for cell in cells {
+                cur.words.extend(cell.iter().cloned());
+                cur.cells.push(cell);
+            }
         }
     }
     pages
 }
 
-/// Where `words` stand on `page`, returning the half-open token range
-/// `(start, end)`. Matches exact consecutive tokens first; when every token
-/// in `words` is digit-bearing (e.g. `"0273141185"` or `["0","273","141","185"]`),
-/// also matches consecutive whole tokens on `page` whose exact concatenation
-/// (preserving leading zeros) equals the concatenation of `words`.
-fn printed_span(page: &[String], words: &[String]) -> Option<(usize, usize)> {
+/// Whole contiguous numeric identifier boundary check inside one cell:
+/// rejects matches immediately preceded or followed by another pure-digit
+/// group in the same cell (preventing prefix/suffix/interior matches such as
+/// `273141185`, `0273141`, `273141`, or `273` inside `0 273 141 185`).
+fn numeric_boundaries_ok(cell: &[String], start: usize, end: usize) -> bool {
+    let left_ok = start == 0 || !is_pure_digits(&cell[start - 1]);
+    let right_ok = end == cell.len() || !is_pure_digits(&cell[end]);
+    left_ok && right_ok
+}
+
+/// Where `words` stand inside one layout `cell`, returning the half-open token
+/// range `(start, end)`. Enforces whole contiguous numeric identifier
+/// boundaries on BOTH exact and compact space-grouped matches, preserving
+/// leading zeros and never matching partial prefixes, suffixes, or interiors.
+fn printed_span_in_cell(cell: &[String], words: &[String]) -> Option<(usize, usize)> {
     if words.is_empty() {
         return None;
     }
-    if let Some(at) = page.windows(words.len()).position(|w| w == words) {
-        return Some((at, at + words.len()));
+    let pure_numeric_query = words.iter().all(|w| is_pure_digits(w));
+    // 1. Exact contiguous token window match.
+    for at in 0..=cell.len().saturating_sub(words.len()) {
+        if cell.get(at..at + words.len()) == Some(words)
+            && (!pure_numeric_query || numeric_boundaries_ok(cell, at, at + words.len()))
+        {
+            return Some((at, at + words.len()));
+        }
     }
+    // 2. Space-grouped compact match for digit-bearing identifiers
+    //    (e.g. "0273141185" <-> ["0", "273", "141", "185"]).
     if !words.iter().all(|w| has_digit(w)) {
         return None;
     }
@@ -354,16 +463,17 @@ fn printed_span(page: &[String], words: &[String]) -> Option<(usize, usize)> {
     if compact.is_empty() {
         return None;
     }
-    for start in 0..page.len() {
+    for start in 0..cell.len() {
         let mut joined = String::new();
-        for (offset, tok) in page[start..].iter().enumerate() {
+        for (offset, tok) in cell[start..].iter().enumerate() {
             if tok.is_empty() || !has_digit(tok) {
                 break;
             }
             joined.push_str(tok);
             if joined.len() == compact.len() {
-                if joined == compact {
-                    return Some((start, start + offset + 1));
+                let end = start + offset + 1;
+                if joined == compact && numeric_boundaries_ok(cell, start, end) {
+                    return Some((start, end));
                 }
                 break;
             }
@@ -375,16 +485,17 @@ fn printed_span(page: &[String], words: &[String]) -> Option<(usize, usize)> {
     None
 }
 
-/// Whether `words` stand on the page one after another.
+/// Whether `words` stand on `page` one after another (exact contiguous words).
 fn printed_on(page: &[String], words: &[String]) -> bool {
-    printed_span(page, words).is_some()
+    !words.is_empty() && page.windows(words.len()).any(|w| w == words)
 }
 
 /// Matched runs of `name`'s words with the first matching page and exact
-/// space-joined printed tokens from that page.
+/// space-joined printed tokens from that page. Digit-bearing runs match
+/// strictly inside a single line/cell with whole numeric identifier boundaries.
 fn printed_runs_quoted(
     name: &[&str],
-    pages: &[(u32, Vec<String>)],
+    pages: &[PageTokens],
     on: &[u32],
 ) -> Vec<(String, u32, String)> {
     let words: Vec<String> = name.iter().map(|w| word(w)).collect();
@@ -395,12 +506,24 @@ fn printed_runs_quoted(
             if runs.iter().any(|(a, b, _, _)| *a <= from && to <= *b) {
                 continue;
             }
+            let slice = &words[from..to];
+            let has_any_digit = slice.iter().any(|w| has_digit(w));
             let found = pages
                 .iter()
-                .filter(|(page, _)| on.is_empty() || on.contains(page))
-                .find_map(|(page, page_words)| {
-                    printed_span(page_words, &words[from..to])
-                        .map(|(s, e)| (*page, page_words[s..e].join(" ")))
+                .filter(|p| on.is_empty() || on.contains(&p.page))
+                .find_map(|p| {
+                    if has_any_digit {
+                        p.cells.iter().find_map(|cell| {
+                            printed_span_in_cell(cell, slice)
+                                .map(|(s, e)| (p.page, cell[s..e].join(" ")))
+                        })
+                    } else if let Some(at) =
+                        p.words.windows(slice.len()).position(|w| w == slice)
+                    {
+                        Some((p.page, p.words[at..at + slice.len()].join(" ")))
+                    } else {
+                        None
+                    }
                 });
             if let Some((page, quote)) = found {
                 runs.push((from, to, page, quote));
@@ -416,7 +539,7 @@ fn printed_runs_quoted(
 /// The runs of `name`'s words that a page prints, longest first and none
 /// inside another, each with the first page that prints it. Only pages
 /// `on` are searched, all when it is empty.
-fn printed_runs(name: &[&str], pages: &[(u32, Vec<String>)], on: &[u32]) -> Vec<(String, u32)> {
+fn printed_runs(name: &[&str], pages: &[PageTokens], on: &[u32]) -> Vec<(String, u32)> {
     printed_runs_quoted(name, pages, on)
         .into_iter()
         .map(|(run, page, _)| (run, page))
@@ -628,13 +751,14 @@ pub fn maker_modelled(state: &mut State, answers: &[String], said: String) -> Ve
 pub fn maker_unborne(state: &State, text: &str) -> Option<String> {
     let maker = &state.maker;
     let pages = pages_of(text);
-    let Some((_, words)) = pages.iter().find(|(page, _)| *page == maker.page) else {
+    let Some(page) = pages.iter().find(|p| p.page == maker.page) else {
         return Some(format!(
             "page {} is not one of the pages read ({}); cite one of them.",
             maker.page,
             name_pages(state)
         ));
     };
+    let words = &page.words;
     let quote: Vec<String> = maker
         .quote
         .split_whitespace()
@@ -2774,6 +2898,49 @@ mod tests {
         assert_eq!(
             printed_runs(&["0", "273", "141", "185"], &unspaced, &[]),
             [("0 273 141 185".to_string(), 1)]
+        );
+
+        // 6. RC10 negative controls: partial suffix, prefix, interior, and single-token
+        //    slices of grouped "0 273 141 185" MUST ALL BE REJECTED (both compact and exact!).
+        let grouped = pages_of(&page(
+            44,
+            "BME280 (part number 0 273 141 185)\nSales Part Number (SPN) 0 273 141 185",
+        ));
+        for partial in [
+            vec!["273141185"],             // missing leading zero (suffix)
+            vec!["273", "141", "185"],     // spaced suffix
+            vec!["0273141"],               // missing tail (prefix)
+            vec!["0", "273", "141"],       // spaced prefix
+            vec!["273141"],                // interior compact
+            vec!["273", "141"],            // interior spaced
+            vec!["273"],                   // single-token exact interior
+            vec!["0"],                     // single-token exact leading
+            vec!["185"],                   // single-token exact trailing
+            vec!["00273141185"],           // extra leading zero
+            vec!["0273141186"],            // wrong last digit
+        ] {
+            assert!(
+                printed_runs(&partial, &grouped, &[]).is_empty(),
+                "partial/wrong numeric code {partial:?} must NEVER match 0 273 141 185"
+            );
+        }
+
+        // 7. Line and multi-space/tab cell boundaries: never combine adjacent lines or columns,
+        //    while allowing exact whole-cell match beside separate numeric columns.
+        let across_lines = pages_of(&page(1, "Part 0 273\n141 185"));
+        assert!(printed_runs(&["0273141185"], &across_lines, &[]).is_empty());
+        let across_cols = pages_of(&page(1, "100   0 273 141 185   1000"));
+        assert_eq!(
+            printed_runs(&["0273141185"], &across_cols, &[]),
+            [("0273141185".to_string(), 1)]
+        );
+        assert!(
+            printed_runs(&["1000273141185"], &across_cols, &[]).is_empty(),
+            "must never concatenate adjacent table columns across multi-space gap"
+        );
+        assert!(
+            printed_runs(&["02731411851000"], &across_cols, &[]).is_empty(),
+            "must never concatenate adjacent table columns across multi-space gap"
         );
         Ok(())
     }
