@@ -896,6 +896,11 @@ pub struct State {
     /// The part number and the manufacturer, as the person confirmed them.
     #[serde(default)]
     pub mpn: String,
+    /// The matched marking/input span consumed when [`Self::mpn`] was resolved
+    /// from an ordering table's marking column, so manufacturer extraction
+    /// strips the marking from [`Self::part`] instead of offering it as maker.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mpn_source: String,
     #[serde(default)]
     pub manufacturer: String,
     /// The Part's draft, the drafts it is published with and those of
@@ -3089,6 +3094,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 name_text: String::new(),
                 asking: None,
                 mpn: String::new(),
+                mpn_source: String::new(),
                 manufacturer: String::new(),
                 part_draft: 0,
                 publish_with: Vec::new(),

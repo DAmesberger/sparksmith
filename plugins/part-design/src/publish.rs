@@ -803,6 +803,167 @@ fn row_chunks(line: &PageLine) -> Vec<RowChunk> {
     chunks
 }
 
+/// Canonical package family tag extracted from a package code, preset name, or
+/// ordering-table row (e.g. `"SOIC-16"` / `"SOIC (D)"` -> `"soic"`,
+/// `"SSOP (DB)"` -> `"ssop"`, `"TSSOP-16"` -> `"tssop"`, `"PDIP-8"` -> `"dip"`,
+/// `"SOT23-6L"` / `"SOT-23-6"` / `"SOT25"` -> `"sot23"`, `"WSON-8"` -> `"son"`).
+fn package_family(text: &str) -> Option<&'static str> {
+    let low = text.to_lowercase();
+    for token in low.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        let t = token.trim_matches('-');
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with("tssop") {
+            return Some("tssop");
+        }
+        if t.starts_with("vssop") {
+            return Some("vssop");
+        }
+        if t.starts_with("msop") {
+            return Some("msop");
+        }
+        if t.starts_with("qsop") {
+            return Some("qsop");
+        }
+        if t.starts_with("ssop") {
+            return Some("ssop");
+        }
+        if t.starts_with("soic")
+            || matches!(t, "so-8" | "so-14" | "so-16" | "sop")
+            || t.starts_with("sop-")
+        {
+            return Some("soic");
+        }
+        if t.starts_with("sot-666") || t == "sot666" {
+            return Some("sot666");
+        }
+        if t.starts_with("sot-223") || t == "sot223" {
+            return Some("sot223");
+        }
+        if t.starts_with("sot-89") || t.starts_with("sot89") {
+            return Some("sot89");
+        }
+        if t.starts_with("sot-23")
+            || t.starts_with("sot23")
+            || matches!(t, "sot25" | "sot26" | "sc70")
+            || t.starts_with("sc-70")
+        {
+            return Some("sot23");
+        }
+        if t.starts_with("pdip") || t.starts_with("cdip") || t == "dip" || t.starts_with("dip-") {
+            return Some("dip");
+        }
+        if t.starts_with("wson")
+            || t.starts_with("uson")
+            || t.starts_with("vson")
+            || t.starts_with("son-")
+        {
+            return Some("son");
+        }
+        if t.starts_with("qfn")
+            || t.starts_with("vqfn")
+            || t.starts_with("wqfn")
+            || t.starts_with("uqfn")
+            || t.starts_with("dfn")
+        {
+            return Some("qfn");
+        }
+        if t.starts_with("tqfp") || t.starts_with("lqfp") || t.starts_with("qfp") {
+            return Some("qfp");
+        }
+        if t.starts_with("tfbga")
+            || t.starts_with("fbga")
+            || t.starts_with("vfbga")
+            || t.starts_with("bga")
+        {
+            return Some("bga");
+        }
+        if t.starts_with("wlcsp") || t.starts_with("csp") {
+            return Some("csp");
+        }
+        if t.starts_with("lga") {
+            return Some("lga");
+        }
+        if t.starts_with("plcc") {
+            return Some("plcc");
+        }
+        if t.starts_with("lccc") {
+            return Some("lccc");
+        }
+        if t == "cfp" {
+            return Some("cfp");
+        }
+        if t.starts_with("ddpak") || t.starts_with("to-263") || t == "to263" {
+            return Some("to263");
+        }
+        if t.starts_with("dpak") || t.starts_with("to-252") || t == "to252" {
+            return Some("to252");
+        }
+        if t.starts_with("to-220") || t == "to220" {
+            return Some("to220");
+        }
+    }
+    None
+}
+
+fn drafted_package_family(state: &State) -> Option<&'static str> {
+    package_family(&state.code).or_else(|| package_family(&state.preset))
+}
+
+/// Extract an explicit pin count from a package code token (e.g. `SOIC-8` -> 8,
+/// `SOIC-16` -> 16, `SOT23-6L` -> 6, `WSON-8` -> 8, `TFBGA-24` -> 24) or from
+/// a `Package | Pins` separator immediately following the package chunk
+/// (e.g. `SOIC (D) | 16` -> 16).
+fn package_token_pins(token: &str) -> Option<u32> {
+    let low = token.to_lowercase();
+    let (_, tail) = low.rsplit_once('-')?;
+    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let rest = &tail[digits.len()..];
+    if !rest.is_empty() && !matches!(rest, "l" | "p" | "n" | "ep") {
+        return None;
+    }
+    let n = digits.parse::<u32>().ok()?;
+    (2..=512).contains(&n).then_some(n)
+}
+
+fn extract_row_pins(line: &PageLine, pkg_chunk: RowChunk) -> Option<u32> {
+    if let Some(ws) = line.words.get(pkg_chunk.start..pkg_chunk.end) {
+        for w in ws {
+            if package_family(w).is_some()
+                && let Some(n) = package_token_pins(w)
+            {
+                return Some(n);
+            }
+        }
+    }
+    // Check TI-style `Package (Code) | Pins` right after the package chunk.
+    if line.words.get(pkg_chunk.end).map(String::as_str) == Some("|")
+        && let Some(next) = line.words.get(pkg_chunk.end + 1)
+        && is_pure_digits(next)
+        && let Ok(n) = next.parse::<u32>()
+        && (2..=512).contains(&n)
+    {
+        return Some(n);
+    }
+    None
+}
+
+/// One orderable candidate resolved from a row whose `Marking` column matched
+/// the user's input, together with the row's package family, pin count, and
+/// lifecycle flag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MarkingResolution {
+    orderable: String,
+    marking: String,
+    row_package: Option<&'static str>,
+    row_pins: Option<u32>,
+    obsolete: bool,
+}
+
 /// Classification of a match span `(abs_start..abs_end)` inside a data row
 /// governed by an [`OrderingSchema`].
 enum RowColumnMatch {
@@ -810,8 +971,13 @@ enum RowColumnMatch {
     /// / `Product Number`) column.
     Identity,
     /// Match sits in the `Marking` column; carries the row's original-case
-    /// orderable part number from the `Identity` column (when present).
-    Marking { orderable: Option<String> },
+    /// orderable part number, row package family, pin count, and obsolete/NRND flag.
+    Marking {
+        orderable: Option<String>,
+        row_package: Option<&'static str>,
+        row_pins: Option<u32>,
+        obsolete: bool,
+    },
     /// Match sits in another non-identity column (`Package`, `Base qty`, `Flash`,
     /// `Density`, `MSL`, etc.).
     OtherNonIdentity,
@@ -909,11 +1075,34 @@ fn classify_in_ordering_row(
     };
     match col_kind {
         ColKind::Identity => RowColumnMatch::Identity,
-        ColKind::Marking => RowColumnMatch::Marking {
-            orderable: chunks
-                .get(id_chunk_idx)
-                .and_then(|ch| chunk_identity_value(line, *ch)),
-        },
+        ColKind::Marking => {
+            let mut row_package = None;
+            let mut row_pins = None;
+            for (idx, ch) in chunks.iter().enumerate() {
+                if idx == id_chunk_idx || idx == c_idx {
+                    continue;
+                }
+                if let Some(ws) = line.words.get(ch.start..ch.end)
+                    && let Some(fam) = ws.iter().find_map(|w| package_family(w))
+                {
+                    row_package = Some(fam);
+                    row_pins = extract_row_pins(line, *ch);
+                    break;
+                }
+            }
+            let obsolete = line
+                .words
+                .iter()
+                .any(|w| matches!(w.as_str(), "obsolete" | "nrnd" | "eol"));
+            RowColumnMatch::Marking {
+                orderable: chunks
+                    .get(id_chunk_idx)
+                    .and_then(|ch| chunk_identity_value(line, *ch)),
+                row_package,
+                row_pins,
+                obsolete,
+            }
+        }
         ColKind::Package | ColKind::Other => RowColumnMatch::OtherNonIdentity,
     }
 }
@@ -1330,7 +1519,7 @@ struct MatchedRun {
     quote: String,
     status: MatchStatus,
     explicit_label: bool,
-    resolved_from_marking: Vec<(String, String)>,
+    resolved_from_marking: Vec<MarkingResolution>,
 }
 
 /// Matched runs of `name`'s words with the best matching page, exact
@@ -1348,7 +1537,7 @@ struct BestMatch {
     quote: String,
     status: MatchStatus,
     explicit: bool,
-    resolved: Vec<(String, String)>,
+    resolved: Vec<MarkingResolution>,
 }
 
 fn printed_runs_quoted(
@@ -1374,7 +1563,7 @@ fn printed_runs_quoted(
                     let mut saw_verified_identity = false;
                     let mut saw_non_identity_col = false;
                     let mut non_id_quote: Option<String> = None;
-                    let mut resolved: Vec<(String, String)> = Vec::new();
+                    let mut resolved: Vec<MarkingResolution> = Vec::new();
                     for line in &p.lines {
                         let mut offset = 0usize;
                         for cell in &line.cells {
@@ -1396,18 +1585,32 @@ fn printed_runs_quoted(
                                         saw_verified_identity = true;
                                         (MatchStatus::Verified, true)
                                     }
-                                    Some(RowColumnMatch::Marking { orderable }) => {
+                                    Some(RowColumnMatch::Marking {
+                                        orderable,
+                                        row_package,
+                                        row_pins,
+                                        obsolete,
+                                    }) => {
                                         saw_non_identity_col = true;
                                         if non_id_quote.is_none() {
                                             non_id_quote = Some(orig_quote.clone());
                                         }
+                                        // Collect up to 64 rows so package-matched candidates
+                                        // later in the table are never truncated away by earlier
+                                        // conflicting-package rows before filtering.
                                         if let Some(mpn) = orderable
-                                            && resolved.len() < MAX_CANDIDATES
+                                            && resolved.len() < 64
                                             && !resolved
                                                 .iter()
-                                                .any(|(m, _)| m.eq_ignore_ascii_case(&mpn))
+                                                .any(|r| r.orderable.eq_ignore_ascii_case(&mpn))
                                         {
-                                            resolved.push((mpn, orig_quote.clone()));
+                                            resolved.push(MarkingResolution {
+                                                orderable: mpn,
+                                                marking: orig_quote.clone(),
+                                                row_package,
+                                                row_pins,
+                                                obsolete,
+                                            });
                                         }
                                         (MatchStatus::NonIdentityColumn, false)
                                     }
@@ -1593,37 +1796,79 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
             .iter()
             .find(|p| p.page == page)
             .is_some_and(|p| page_has_ordering_heading(&p.words));
+    let drafted_pkg = drafted_package_family(state);
+    let drafted_pins = (state.terminals > 0).then_some(state.terminals);
     let mut candidates: Vec<Candidate> = Vec::new();
     for m in runs {
         if candidates.len() >= MAX_CANDIDATES {
             break;
         }
         if m.status == MatchStatus::NonIdentityColumn && !m.resolved_from_marking.is_empty() {
-            for (orderable, marking_quote) in m.resolved_from_marking {
+            let mut resolved = m.resolved_from_marking;
+            let conflicts_draft = |r: &MarkingResolution| {
+                let pkg_bad = drafted_pkg.is_some_and(|want| {
+                    r.row_package.is_some_and(|got| got != want)
+                });
+                let pins_bad = drafted_pins.is_some_and(|want| {
+                    r.row_pins.is_some_and(|got| got != want)
+                });
+                pkg_bad || pins_bad
+            };
+            // Filter out rows whose package family or pin count conflicts with
+            // the already-drafted package BEFORE truncating to MAX_CANDIDATES,
+            // whenever at least one compatible row exists.
+            if (drafted_pkg.is_some() || drafted_pins.is_some())
+                && resolved.iter().any(|r| !conflicts_draft(r))
+            {
+                resolved.retain(|r| !conflicts_draft(r));
+            }
+            // Prefer package- and pin-compatible, Active rows ahead of
+            // conflicting or Obsolete/NRND rows, preserving table order.
+            resolved.sort_by_key(|r| (conflicts_draft(r), r.obsolete));
+            for item in resolved {
                 if candidates.len() >= MAX_CANDIDATES {
                     break;
                 }
                 if candidates
                     .iter()
-                    .any(|c| c.value.eq_ignore_ascii_case(&orderable))
+                    .any(|c| c.value.eq_ignore_ascii_case(&item.orderable))
                 {
                     continue;
                 }
+                let row_desc = match (item.row_package, item.row_pins) {
+                    (Some(p), Some(n)) => format!("{p}-{n}"),
+                    (Some(p), None) => p.to_string(),
+                    (None, Some(n)) => format!("{n}-pin"),
+                    (None, None) => String::new(),
+                };
+                let pkg_note = if conflicts_draft(&item) {
+                    let want_desc = match (drafted_pkg, drafted_pins) {
+                        (Some(p), Some(n)) => format!("{p}-{n}"),
+                        (Some(p), None) => p.to_string(),
+                        (None, Some(n)) => format!("{n}-pin"),
+                        (None, None) => "drafted package".into(),
+                    };
+                    format!(", {row_desc} conflicts with drafted {want_desc}")
+                } else if !row_desc.is_empty() {
+                    format!(", {row_desc}")
+                } else {
+                    String::new()
+                };
                 candidates.push(Candidate {
                     title: crate::pins::cut(format!(
-                        "{orderable} (orderable part number for marking \"{marking_quote}\" on page {} — confirm identity)",
-                        m.page
+                        "{} (orderable part number for marking \"{}\"{pkg_note} on page {} — confirm identity)",
+                        item.orderable, item.marking, m.page
                     )),
                     evidence: vec![
                         on_page(
                             state,
                             m.page,
                             MARKING_RESOLVED_LOCATION,
-                            &format!("{orderable} (marking: {marking_quote})"),
+                            &format!("{} (marking: {})", item.orderable, item.marking),
                         ),
-                        on_page(state, m.page, NON_IDENTITY_COLUMN_LOCATION, &marking_quote),
+                        on_page(state, m.page, NON_IDENTITY_COLUMN_LOCATION, &item.marking),
                     ],
-                    value: orderable,
+                    value: item.orderable,
                 });
             }
             continue;
@@ -1706,7 +1951,12 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
 /// that the pages read print; the alphabetic rest as typed when they print
 /// none of it. Pure-digit order codes are never recommended as manufacturers.
 fn maker_decision(state: &State, text: &str) -> Decision {
-    let rest = rest_of(&state.part, &state.mpn);
+    let consumed = if state.mpn_source.is_empty() {
+        state.mpn.as_str()
+    } else {
+        state.mpn_source.as_str()
+    };
+    let rest = rest_of(&state.part, consumed);
     let pages = pages_of(text);
     let mut candidates: Vec<Candidate> = printed_runs(&rest, &pages, &[])
         .into_iter()
@@ -3815,6 +4065,22 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
     requests.extend(match what {
         "pub-number" => {
             state.mpn = taken.value.clone();
+            state.mpn_source = taken
+                .evidence
+                .iter()
+                .find(|e| e.location == NON_IDENTITY_COLUMN_LOCATION)
+                .map(|e| e.quote.clone())
+                .unwrap_or_default();
+            if taken.title.contains("conflicts with drafted") {
+                state.flag(
+                    "part.package_mismatch",
+                    None,
+                    format!(
+                        "Selected orderable part {} conflicts with the drafted package ({}); verify footprint compatibility before publishing.",
+                        state.mpn, state.code
+                    ),
+                );
+            }
             ask(state, "pub-reread", Phase::Manufacturer)
         }
         "pub-maker" => {
@@ -4349,6 +4615,86 @@ mod tests {
             return Err(format!("expected Decide for TI ambiguous marking, got {ti_reqs:?}"));
         };
         assert!(recommended.is_empty());
+
+        // With drafted package `SOIC-16`, conflicting `SSOP (DB)` rows are filtered out
+        // and only `SOIC` orderables are offered; choosing `SN74HC595DR` then consumes
+        // `HC595` via `mpn_source` so `maker_decision` offers `Texas Instruments`,
+        // NEVER `HC595` or `Texas Instruments HC595`.
+        let mut ti_soic = crate::tests::started("Texas Instruments HC595")?;
+        ti_soic.pages.document = "ti.pdf".into();
+        ti_soic.pages.ordering = 17;
+        ti_soic.code = "SOIC-16".into();
+        ti_soic.terminals = 16;
+        let ti_soic_dec = number_decision(&ti_soic, &p17_ti, 17);
+        let soic_vals: Vec<&str> = ti_soic_dec.candidates.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(
+            soic_vals,
+            ["SN74HC595DR"],
+            "drafted SOIC-16 must filter out SSOP SN74HC595DBR: {:?}",
+            ti_soic_dec.candidates
+        );
+        // Same-family pin-count mismatch (SOIC-8 vs SOIC-16) filters by drafted terminals too.
+        let p_pins = page(
+            1,
+            "Order code Package Marking\n\
+             DEV-8S SOIC-8 MK1\n\
+             DEV-16S SOIC-16 MK1",
+        );
+        let mut pin_chk = crate::tests::started("Vendor MK1")?;
+        pin_chk.pages.document = "p.pdf".into();
+        pin_chk.pages.ordering = 1;
+        pin_chk.code = "SOIC-16".into();
+        pin_chk.terminals = 16;
+        let pin_dec = number_decision(&pin_chk, &p_pins, 1);
+        let pin_vals: Vec<&str> = pin_dec.candidates.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(pin_vals, ["DEV-16S"], "{:?}", pin_dec.candidates);
+        let _ = settle_number(&mut ti_soic, ti_soic_dec);
+        let _ = answered(&mut ti_soic, "pub-number", r#"{"value":"SN74HC595DR"}"#);
+        assert_eq!(ti_soic.mpn, "SN74HC595DR");
+        assert_eq!(ti_soic.mpn_source, "HC595");
+        let ti_maker_dec = maker_decision(&ti_soic, &p17_ti);
+        let maker_vals: Vec<&str> = ti_maker_dec.candidates.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(
+            maker_vals,
+            ["Texas Instruments"],
+            "maker after marking choice must strip HC595 and offer Texas Instruments: {:?}",
+            ti_maker_dec.candidates
+        );
+
+        // Active rows rank ahead of Obsolete rows (e.g. LM358DR before Obsolete LM358D).
+        let p39_lm = page(
+            39,
+            "Orderable part number Status\n\
+             (1)\n\
+             Material type\n\
+             (2)\n\
+             Package | Pins Package qty | Carrier RoHS\n\
+             (3)\n\
+             Lead finish/\n\
+             Ball material\n\
+             (4)\n\
+             MSL rating/\n\
+             Peak reflow\n\
+             (5)\n\
+             Op temp (°C) Part marking\n\
+             (6)\n\
+             LM358D Obsolete Production SOIC (D) | 8 - - Call TI Call TI 0 to 70 LM358\n\
+             LM358DR Active Production SOIC (D) | 8 2500 | LARGE T&R Yes NIPDAU Level-1-260C-UNLIM 0 to 70 LM358",
+        );
+        let mut lm = crate::tests::started("Texas Instruments LM358")?;
+        lm.pages.document = "lm358.pdf".into();
+        lm.pages.ordering = 39;
+        lm.code = "SOIC-8".into();
+        let lm_dec = number_decision(&lm, &p39_lm, 39);
+        assert!(single_verified(&lm_dec).is_none());
+        let lm_vals: Vec<&str> = lm_dec.candidates.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(lm_vals, ["LM358DR", "LM358D"]);
+        let _ = settle_number(&mut lm, lm_dec);
+        let _ = answered(&mut lm, "pub-number", r#"{"value":"LM358DR"}"#);
+        assert_eq!(lm.mpn_source, "LM358");
+        let lm_maker = maker_decision(&lm, &p39_lm);
+        let lm_maker_vals: Vec<&str> = lm_maker.candidates.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(lm_maker_vals, ["Texas Instruments"]);
 
         let mut ti_msl = crate::tests::started("Texas Instruments Level-1-260C-UNLIM")?;
         ti_msl.pages.document = "ti.pdf".into();
