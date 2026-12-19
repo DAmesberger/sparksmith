@@ -862,13 +862,33 @@ fn bare_number_matches_unit(tokens: &[&str], idx: usize, unit: &str) -> bool {
         let tok = tokens[j];
         if parse_bare_decimal(tok).is_some()
             || tok.ends_with('%')
+            || tok.eq_ignore_ascii_case("to")
             || matches!(
                 tok,
-                "/" | "to" | "-" | "--" | "\u{2013}" | "\u{2014}" | "\u{2212}" | "\u{00b1}" | "N/A" | "n/a"
+                "/" | "~"
+                    | "\u{ff5e}"
+                    | ".."
+                    | "..."
+                    | "\u{2026}"
+                    | "-"
+                    | "--"
+                    | "\u{2012}"
+                    | "\u{2013}"
+                    | "\u{2014}"
+                    | "\u{2212}"
+                    | "\u{00b1}"
+                    | "N/A"
+                    | "n/a"
             )
             || tokens.get(j + 1).is_some_and(|next| next.ends_with('%'))
         {
             continue;
+        }
+        if let Some((num, tok_unit)) = split_number_unit(tok)
+            && !tok_unit.is_empty()
+            && parse_bare_decimal(num).is_some()
+        {
+            return tok_unit.trim_end_matches([',', ';', '.']) == unit;
         }
         return tok.trim_end_matches([',', ';', '.']) == unit;
     }
@@ -1187,17 +1207,20 @@ fn find_bounded_token(
         let right = &haystack[end..];
         let signed = token.starts_with(['+', '-', '\u{2212}', '\u{2013}', '\u{2012}', '±'])
             || token.starts_with("+/-");
+        let dot_prefix = left.trim_end().ends_with('.') && !left.trim_end().ends_with("..");
         let left_ok = if is_unit {
             !left.ends_with(char::is_alphabetic)
         } else if signed {
             !left.ends_with(char::is_alphanumeric)
-                && !left.trim_end().ends_with(['.', '±', '<', '>', '≤', '≥'])
+                && !dot_prefix
+                && !left.trim_end().ends_with(['±', '<', '>', '≤', '≥'])
                 && !left.ends_with(['+', '-', '\u{2212}', '\u{2013}', '\u{2012}'])
                 && !is_condition_rhs(left, norm_label, conditions)
         } else {
             !left.ends_with(char::is_alphanumeric)
+                && !dot_prefix
                 && !left.trim_end().ends_with([
-                    '-', '\u{2212}', '+', '.', '±', '\u{2013}', '\u{2012}', '<', '>', '≤', '≥',
+                    '-', '\u{2212}', '+', '±', '\u{2013}', '\u{2012}', '<', '>', '≤', '≥',
                 ])
                 && !is_condition_rhs(left, norm_label, conditions)
         };
@@ -1245,15 +1268,18 @@ fn match_value_on_line(
             let right = &line[end..];
             let signed = value.starts_with(['+', '-', '\u{2212}', '\u{2013}', '\u{2012}', '±'])
                 || value.starts_with("+/-");
+            let dot_prefix = left.trim_end().ends_with('.') && !left.trim_end().ends_with("..");
             let left_ok = if signed {
                 !left.ends_with(char::is_alphanumeric)
-                    && !left.trim_end().ends_with(['.', '±', '<', '>', '≤', '≥'])
+                    && !dot_prefix
+                    && !left.trim_end().ends_with(['±', '<', '>', '≤', '≥'])
                     && !left.ends_with(['+', '-', '\u{2212}', '\u{2013}', '\u{2012}'])
                     && !is_condition_rhs(left, norm_label, conditions)
             } else {
                 !left.ends_with(char::is_alphanumeric)
+                    && !dot_prefix
                     && !left.trim_end().ends_with([
-                        '-', '\u{2212}', '+', '.', '±', '\u{2013}', '\u{2012}', '<', '>', '≤', '≥',
+                        '-', '\u{2212}', '+', '±', '\u{2013}', '\u{2012}', '<', '>', '≤', '≥',
                     ])
                     && !is_condition_rhs(left, norm_label, conditions)
             };
@@ -2685,6 +2711,25 @@ FR = 104MHz, fR = 50MHz 2.7 3.0 V";
         let mut wb_wrong_fr = wb_133.clone();
         wb_wrong_fr.value = "50MHz".into();
         assert!(!cited(&wb_wrong_fr, winbond_p61, "W25Q128JVSIQ"));
+
+        // Exact ESP32-S3-WROOM-1 p2 range with tilde separator (`3.0 ~ 3.6 V`)
+        // plus `..` and `…` separators aligned with `split_range_text`.
+        for sep in ["~", "..", "…", "to", "TO"] {
+            let line = format!("Operating voltage/Power supply: 3.0 {sep} 3.6 V");
+            let mut esp_vcc = row(
+                "Supply voltage",
+                "minimum_rating",
+                "3.0–3.6 V",
+                "Operating voltage/Power supply",
+                2,
+                &line,
+            );
+            esp_vcc.kind = "operating_range".into();
+            assert!(
+                cited(&esp_vcc, &line, "ESP32-S3-WROOM-1-N16R8"),
+                "expected separator `{sep}` to pass for `{line}`"
+            );
+        }
     }
 
     #[test]
