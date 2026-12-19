@@ -4,6 +4,8 @@
     "code": {"type": "text", "help": "The package's code as the datasheet writes it; none when the pages print no package code (a module)"},
     "terminals": {"type": "integer", "help": "How many terminals the package has, exposed pads included, as these pages state it; leave it out when they do not state the count (the pin table is read later): never a guess or a 0", "optional": true},
     "pitch": {"type": "text", "help": "The lead pitch as the drawing states it, with its unit (for example 0.95mm); leave it out when the drawing states none", "optional": true},
-    "form": {"type": "text", "help": "The form the drawing shows, by its key from the list given; give `unsupported` (or a short hyphenated name such as `square-lga`) when the drawing was read cleanly but none of those forms matches; leave it out (or give `unread`) only when the drawing could not be read", "optional": true}
+    "form": {"type": "text", "help": "The form the drawing shows, by its key from the list given; give `unsupported` (or a short hyphenated name such as `square-lga`) when the drawing was read cleanly but none of those forms matches; leave it out (or give `unread`) only when the drawing could not be read", "optional": true},
+    "mounting": {"type": "text", "help": "Physical PCB mounting style shown on the drawing: `surface_mount`, `through_hole`, or `mixed`; leave out only when the pages do not show how the terminals mount", "optional": true},
+    "custom_package": {"type": "boolean", "help": "Set true only when a shipped generator partially matches the form/code yet the datasheet requires custom polygonal copper or non-parametric geometry (for example a stepped thermal flange)", "optional": true}
   }
 }

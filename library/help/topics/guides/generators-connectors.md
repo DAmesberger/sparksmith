@@ -2,7 +2,7 @@
 {
   "covers": {
     "entry/library.generate_part": "d32cc5d806b69903",
-    "entry/library.match_generators": "2a611b045d2d36be"
+    "entry/library.match_generators": "236dbc2a6306138d"
   },
   "id": "guide/generators-connectors",
   "keywords": [
@@ -76,6 +76,6 @@ Connector and fastener generators automatically emit part-owned 3D `MatingPort`s
 | [[generator/fiducial]] | Global and local fiducials, on one side or both |
 | [[generator/tie]] | Net ties and solder or zero-ohm jumpers, open or closed |
 
-A connector's pins are mapped explicitly on the Mapping tab, like any part; see [[guide/pinout-editor]].
+A connector's pins are mapped explicitly on the Mapping tab, like any part; see [[guide/pinout-editor]]. When matching presets programmatically via `library.match_generators`, pass `mounting` (`surface_mount`, `through_hole`, or `mixed`) so SMD and through-hole presets never cross-match; packages not covered by a shipped generator can be authored ground-up with `library.create_custom_package` and `library.author_part_file`.
 
 A net tie joins two to eight nets on purpose, at one stated place; see [[term/tie]]. A copper tie is always closed. A solder jumper or zero-ohm link follows the part's population in the active assembly variant.

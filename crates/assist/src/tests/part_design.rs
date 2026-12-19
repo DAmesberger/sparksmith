@@ -685,9 +685,7 @@ fn an_unnamed_code_on_a_known_shape_finds_its_generator_by_the_shape() -> Fallib
 /// A code no preset names decides nothing by itself (library.match_generators):
 /// the shape does. Seven leads on a 1.1 mm pitch is a shape no preset
 /// has, and no preset the code names comes near, so a rule sends the
-/// package to its drawing, with no card. Working it out from the drawing
-/// is not built yet: the run says the package was not made, and claims
-/// nothing more.
+/// package straight into ground-up custom package authoring, with no card.
 #[test]
 fn a_package_no_preset_knows_goes_to_its_drawing_and_is_not_claimed_made() -> Fallible {
     let dir = tempfile::tempdir()?;
@@ -700,16 +698,13 @@ fn a_package_no_preset_knows_goes_to_its_drawing_and_is_not_claimed_made() -> Fa
     )?;
     let (outcome, result) = result(&ran.outcome)?;
     assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
-    assert_eq!(result["path"], "from-drawing", "{result}");
-    assert_eq!(result["generator"], "none", "{result}");
+    assert_eq!(result["path"], "custom", "{result}");
+    assert_eq!(result["generator"], "custom", "{result}");
     assert!(ran.person.shown.is_empty(), "a rule decided it");
-    let End::Ended(ended) = &ran.outcome.end else {
-        return Err("the run ended".into());
-    };
     assert!(
-        ended.summary.contains("was not made") && !ended.summary.contains("worked out"),
-        "{}",
-        ended.summary
+        ran.record.contains("\"prompt\":\"custom-package\""),
+        "expected ground-up custom-package step:\n{}",
+        ran.record
     );
     Ok(())
 }
@@ -888,7 +883,7 @@ fn a_pitch_no_preset_of_that_code_has_offers_the_near_preset_beside_the_drawing(
     )?;
     let (outcome, first) = result(&ran.outcome)?;
     assert_eq!(outcome, Outcome::Partial, "{first}\n{}", ran.record);
-    assert_eq!(first["path"], "from-drawing", "{first}\n{}", ran.record);
+    assert_eq!(first["path"], "custom", "{first}\n{}", ran.record);
     assert_eq!(ran.person.shown, ["package/generator"], "{}", ran.record);
     let card = decided(&ran, "package/generator")?;
     let candidates = card["candidates"].as_array().ok_or("candidates")?;
@@ -1140,7 +1135,7 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
              | package.code 0/0/0/1, package.generator 1/0/0/0",
             "exr6-generator: partial generator requests=9 right=false missing=[] \
              | marking.text 1/0/0/0, package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0",
-            "exr6-no-generator: partial from-drawing requests=2 right=false missing=[] \
+            "exr6-no-generator: partial custom requests=10 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
             // A pitch the page does not print went back to the model: one
             // more model request, and nothing for the person.
@@ -1212,7 +1207,7 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
     // rules (P4, none stated) in each of the fourteen cases whose pins are
     // applied; and two for its marking: the page, which no heading names,
     // and the lines (one, the page, where the datasheet shows no marking).
-    assert_eq!(backend.wire.posts.len(), 137);
+    assert_eq!(backend.wire.posts.len(), 145);
     Ok(())
 }
 
@@ -2387,7 +2382,7 @@ fn an_answer_with_a_field_it_does_not_have_is_corrected_in_one_more_request() ->
         .find(|text| text.contains("remove the field `note`"))
         .ok_or_else(|| format!("no request carried the refusal\n{}", ran.record))?;
     assert!(
-        corrected.contains("this answer has only the fields code, form, pitch, terminals"),
+        corrected.contains("this answer has only the fields code, custom_package, form, mounting, pitch, terminals"),
         "{corrected}"
     );
     // One attempt, two requests: the package step's model row.
@@ -2703,9 +2698,10 @@ fn every_fitting_preset_can_be_offered_and_the_card_says_how_many_more() -> Fall
             .collect()
     };
     let (first, second) = (values(&cards[0]), values(&cards[1]));
-    // Twelve presets, the next page, and none.
-    assert_eq!(first.len(), 14, "{first:?}");
+    // Twelve presets, the next page, none, and custom package.
+    assert_eq!(first.len(), 15, "{first:?}");
     assert_eq!(first[12], "more");
+    assert_eq!(first[14], "custom");
     let more = &cards[0]["candidates"][12]["title"];
     assert!(
         more.as_str()
@@ -2716,7 +2712,7 @@ fn every_fitting_preset_can_be_offered_and_the_card_says_how_many_more() -> Fall
     assert!(
         second
             .iter()
-            .all(|v| v == "more" || v == "none" || !first.contains(v)),
+            .all(|v| v == "more" || v == "none" || v == "custom" || !first.contains(v)),
         "{second:?}"
     );
     // Keeping only the active page of presets keeps state well under 24 KiB
@@ -4863,8 +4859,8 @@ fn a_drawing_length_not_printed_on_the_page_goes_back() -> Fallible {
     Ok(())
 }
 
-/// A form no family of the bundle makes ends the run saying so; nothing
-/// is made from the drawing, and the family stays an open question.
+/// A readable drawing whose form no parametric family covers routes into
+/// ground-up custom package authoring instead of stopping unmade.
 #[test]
 fn a_form_no_family_makes_ends_saying_the_package_was_not_made() -> Fallible {
     let dir = tempfile::tempdir()?;
@@ -4880,22 +4876,12 @@ fn a_form_no_family_makes_ends_saying_the_package_was_not_made() -> Fallible {
     )?;
     let (outcome, result) = result(&ran.outcome)?;
     assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
-    assert_eq!(result["path"], "from-drawing", "{result}");
-    let End::Ended(ended) = &ran.outcome.end else {
-        return Err("the run ended".into());
-    };
+    assert_eq!(result["path"], "custom", "{result}");
     assert!(
-        ended.summary.contains("not made from its drawing")
-            && ended.summary.contains("castellated-module"),
-        "{}",
-        ended.summary
+        ran.record.contains("\"prompt\":\"custom-package\""),
+        "expected ground-up custom-package step:\n{}",
+        ran.record
     );
-    let family = ran
-        .outcome
-        .ledger
-        .get("package/family")
-        .ok_or("the family question")?;
-    assert_eq!(family.status, Status::Open);
     Ok(())
 }
 
@@ -5054,11 +5040,12 @@ fn a_dual_flat_lead_package_routes_to_tabbed_flat_construction() -> Fallible {
 /// (a) With `form = "ball-grid"`, `code = "none"`, 8 terminals, 0.65 mm pitch,
 /// gull-wing TSSOP-8 and MSOP-8 presets are NEVER recommended or offered.
 /// (b) With an unsupported square-contact LGA form (`square-lga`), gull-wing
-/// presets are NEVER recommended and the run fails closed cleanly with
-/// `package_diagnostic = "unsupported_package_form"` (zero retries, distinct
-/// from `unread_drawing`).
+/// presets are NEVER recommended and the run routes cleanly into ground-up
+/// custom package + native SolidCraft 3D body authoring (`custom-package` ->
+/// `custom-body` -> `pins` -> draft Part), preserving exact 0.05 mm outward
+/// land shift and 8/8 SolidCraft lead-body registration.
 #[test]
-fn lga_never_recommends_gull_wing_and_square_lga_fails_closed_as_unsupported_form() -> Fallible {
+fn lga_never_recommends_gull_wing_and_square_lga_authors_custom_package_and_solidcraft_body() -> Fallible {
     let dir = tempfile::tempdir()?;
     // (a) form = "ball-grid" filters out gull-wing TSSOP-8 / MSOP-8.
     let mut session_a = profiled_session();
@@ -5094,51 +5081,123 @@ fn lga_never_recommends_gull_wing_and_square_lga_fails_closed_as_unsupported_for
         ran_a.person.shown
     );
 
-    // (b) Unsupported square-contact LGA fails closed cleanly with unsupported_package_form.
+    // (b) Unsupported square-contact LGA (Bosch BME280) blocks gull-wing and
+    //     completes ground-up custom package + SolidCraft 3D body authoring.
     let mut session_b = profiled_session();
     let sheet_b = drawn_datasheet(
         &dir,
         "LGA-8 PIN TABLE 1 GND 2 CSB 3 SDI 4 SCK 5 SDO 6 VDDIO 7 GND 8 VDD",
-        "METAL LID SQUARE LGA 8 PADS PITCH 0.65 BODY 2.50 X 2.50",
+        "METAL LID SQUARE LGA 8 PADS PITCH 0.65 BODY 2.50 X 2.50 HEIGHT 0.93",
     )?;
+    let bme_terminals = json!([
+        {"designation": "1", "contact_mm": [0.975,  0.975]},
+        {"designation": "2", "contact_mm": [0.975,  0.325]},
+        {"designation": "3", "contact_mm": [0.975, -0.325]},
+        {"designation": "4", "contact_mm": [0.975, -0.975]},
+        {"designation": "5", "contact_mm": [-0.975, -0.975]},
+        {"designation": "6", "contact_mm": [-0.975, -0.325]},
+        {"designation": "7", "contact_mm": [-0.975,  0.325]},
+        {"designation": "8", "contact_mm": [-0.975,  0.975]}
+    ]);
+    let bme_pads = json!([
+        {"number": "1", "at": [1.025,  0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "1"},
+        {"number": "2", "at": [1.025,  0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "2"},
+        {"number": "3", "at": [1.025, -0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "3"},
+        {"number": "4", "at": [1.025, -0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "4"},
+        {"number": "5", "at": [-1.025, -0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "5"},
+        {"number": "6", "at": [-1.025, -0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "6"},
+        {"number": "7", "at": [-1.025,  0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "7"},
+        {"number": "8", "at": [-1.025,  0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "8"}
+    ]);
+    let bme_body_ops = json!([
+        {"op": "box", "name": "substrate", "body_name": "substrate", "corner": [-1.25, -1.25, 0.05], "length": 2.50, "width": 2.50, "height": 0.20, "material": "solder-mask-green"},
+        {"op": "box", "name": "lid", "body_name": "lid", "corner": [-1.25, -1.25, 0.25], "length": 2.50, "width": 2.50, "height": 0.68, "material": "nickel-silver"},
+        {"op": "cylinder", "name": "vent", "center": [0.75, -0.75, 0.70], "radius": 0.15, "height": 0.30, "operation": "cut", "targets": ["lid"]},
+        {"op": "box", "name": "c1", "body_name": "lead_1", "corner": [0.80,  0.80, 0.0], "length": 0.35, "width": 0.35, "height": 0.05, "material": "gold"},
+        {"op": "box", "name": "c2", "body_name": "lead_2", "corner": [0.80,  0.15, 0.0], "length": 0.35, "width": 0.35, "height": 0.05, "material": "gold"},
+        {"op": "box", "name": "c3", "body_name": "lead_3", "corner": [0.80, -0.50, 0.0], "length": 0.35, "width": 0.35, "height": 0.05, "material": "gold"},
+        {"op": "box", "name": "c4", "body_name": "lead_4", "corner": [0.80, -1.15, 0.0], "length": 0.35, "width": 0.35, "height": 0.05, "material": "gold"},
+        {"op": "box", "name": "c5", "body_name": "lead_5", "corner": [-1.15, -1.15, 0.0], "length": 0.35, "width": 0.35, "height": 0.05, "material": "gold"},
+        {"op": "box", "name": "c6", "body_name": "lead_6", "corner": [-1.15, -0.50, 0.0], "length": 0.35, "width": 0.35, "height": 0.05, "material": "gold"},
+        {"op": "box", "name": "c7", "body_name": "lead_7", "corner": [-1.15,  0.15, 0.0], "length": 0.35, "width": 0.35, "height": 0.05, "material": "gold"},
+        {"op": "box", "name": "c8", "body_name": "lead_8", "corner": [-1.15,  0.80, 0.0], "length": 0.35, "width": 0.35, "height": 0.05, "material": "gold"},
+        {"op": "marking_plane", "name": "marking-top", "origin": [0.0, 0.0, 0.93], "u": [1.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "size_u": 2.0, "size_v": 2.0},
+        {"op": "pin1", "at": [0.975, 0.975, 0.0]},
+        {"op": "datum_opening", "name": "vent", "origin": [0.75, -0.75, 0.93], "u": [1.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "size_u": 0.30, "size_v": 0.30, "radius": 0.15}
+    ]);
     let ran_b = run(
         sheet_b,
         "Bosch Sensortec 0273141185",
         vec![
             pages("a1", 2),
-            package_form("a2", "none", 8, "0.65mm", "square-lga"),
+            says(
+                "a2",
+                "package",
+                json!({
+                    "code": "none",
+                    "terminals": 8,
+                    "pitch": "0.65mm",
+                    "form": "square-lga",
+                    "mounting": "surface_mount"
+                }),
+            ),
+            says(
+                "a3",
+                "custom-package",
+                json!({
+                    "name": "Bosch BME280 LGA-8",
+                    "designator_prefix": "U",
+                    "description": "Vented metal-lid LGA-8",
+                    "provenance": "BME280 datasheet p.2",
+                    "package_code": "LGA-8",
+                    "mounting": "surface_mount",
+                    "envelope_mm": [2.50, 2.50, 0.93],
+                    "envelope_max_mm": [2.50, 2.50, 1.00],
+                    "terminals": bme_terminals,
+                    "pads": bme_pads
+                }),
+            ),
+            says(
+                "a4",
+                "custom-body",
+                json!({
+                    "name": "Bosch BME280 LGA-8",
+                    "spec": {
+                        "title": "Bosch BME280 LGA-8",
+                        "operations": bme_body_ops
+                    }
+                }),
+            ),
         ],
         &mut session_b,
     )?;
-    let (outcome, res) = result(&ran_b.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{res}\n{}", ran_b.record);
-    assert_eq!(res["path"], "from-drawing", "{res}");
-    assert_eq!(res["package_diagnostic"], "unsupported_package_form", "{res}");
-    let End::Ended(ended) = &ran_b.outcome.end else {
-        return Err("the run ended".into());
-    };
-    assert!(
-        ended.summary.contains("unsupported_package_form")
-            && !ended.summary.contains("not read"),
-        "{}",
-        ended.summary
-    );
     assert_eq!(
         recorded(&ran_b, "package/generator")?,
         [("check:library.match_generators".to_owned(), "none".to_owned())],
         "square-lga must never recommend or select gull-wing presets:\n{}",
         ran_b.record
     );
-    assert!(
-        ran_b.person.shown.is_empty(),
-        "square-lga must fail closed with no incompatible preset card: {:?}",
-        ran_b.person.shown
+    assert_eq!(
+        recorded(&ran_b, "package/custom")?.len(),
+        1,
+        "square-lga must settle package/custom:\n{}",
+        ran_b.record
     );
     assert_eq!(
-        ran_b.sent.len(),
-        2,
-        "must not retry extraction after unsupported_package_form: {:?}",
-        ran_b.sent
+        recorded(&ran_b, "package/body")?,
+        [("model".to_owned(), "solidcraft".to_owned())],
+        "square-lga must attach validated SolidCraft 3D body:\n{}",
+        ran_b.record
+    );
+    assert!(
+        ran_b.record.contains("\"prompt\":\"pin-table\""),
+        "after custom package + SolidCraft body, workflow must advance seamlessly to pin-table:\n{}",
+        ran_b.record
+    );
+    assert!(
+        session_b.engine().drafts().items.len() >= 6,
+        "expected Component + Symbol + Package + Footprint + Binding + Model drafts, got {}",
+        session_b.engine().drafts().items.len()
     );
     Ok(())
 }
@@ -5211,9 +5270,9 @@ fn unread_drawing_diagnostic_is_distinct_from_unsupported_package_form() -> Fall
 /// Regression for jobs/075 (absent package form with numeric package code
 /// `2020`, 4 terminals, 1.00 mm pitch): MUST NOT recommend unrelated
 /// `wire-to-board` connector presets from weak pitch/pin-count coincidence,
-/// and fails closed cleanly as `unsupported_package_form`.
+/// and routes directly into ground-up custom package authoring.
 #[test]
-fn absent_form_never_recommends_unrelated_connectors_and_fails_closed() -> Fallible {
+fn absent_form_never_recommends_unrelated_connectors_and_routes_to_custom() -> Fallible {
     let dir = tempfile::tempdir()?;
     let mut session = profiled_session();
     let sheet = drawn_datasheet(
@@ -5234,10 +5293,6 @@ fn absent_form_never_recommends_unrelated_connectors_and_fails_closed() -> Falli
         ],
         &mut session,
     )?;
-    let (outcome, res) = result(&ran.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{res}\n{}", ran.record);
-    assert_eq!(res["path"], "from-drawing", "{res}");
-    assert_eq!(res["package_diagnostic"], "unsupported_package_form", "{res}");
     assert_eq!(
         recorded(&ran, "package/generator")?,
         [("check:library.match_generators".to_owned(), "none".to_owned())],
@@ -5248,6 +5303,229 @@ fn absent_form_never_recommends_unrelated_connectors_and_fails_closed() -> Falli
         ran.person.shown.is_empty(),
         "no unrelated connector choice card should be shown: {:?}",
         ran.person.shown
+    );
+    assert!(
+        ran.record.contains("\"prompt\":\"custom-package\""),
+        "absent form with readable 2020 drawing must route to custom-package:\n{}",
+        ran.record
+    );
+    Ok(())
+}
+
+/// Regression for jobs/041 (Omron B3F-1000 4-pin THT tactile switch):
+/// `mounting = "through_hole"` hard-rejects SMT preset `tactile-b3s-1000`
+/// and completes ground-up custom THT package + SolidCraft body authoring.
+#[test]
+fn tht_b3f_1000_rejects_smt_preset_and_authors_custom_tht_package() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let sheet = drawn_datasheet(
+        &dir,
+        "B3F-1000 PIN TABLE 1 COM1 2 COM1B 3 COM2 4 COM2B",
+        "B3F-1000 4 THROUGH-HOLE DRILL 1.00 PITCH 4.50 SPAN 6.50 BODY 6.00 X 6.00 HEIGHT 4.30",
+    )?;
+    let ran = run(
+        sheet,
+        "Omron B3F-1000",
+        vec![
+            pages("a1", 2),
+            says(
+                "a2",
+                "package",
+                json!({
+                    "code": "B3F-1000",
+                    "terminals": 4,
+                    "pitch": "4.5mm",
+                    "form": "tactile-switch",
+                    "mounting": "through_hole"
+                }),
+            ),
+            says(
+                "a3",
+                "custom-package",
+                json!({
+                    "name": "Omron B3F-1000 THT",
+                    "designator_prefix": "SW",
+                    "description": "6x6mm 4-pin through-hole tactile switch",
+                    "provenance": "Omron B3F datasheet p.2",
+                    "package_code": "B3F-1000",
+                    "mounting": "through_hole",
+                    "envelope_mm": [6.00, 6.00, 4.30],
+                    "terminals": [
+                        {"designation": "1", "contact_mm": [-3.25,  2.25]},
+                        {"designation": "2", "contact_mm": [ 3.25,  2.25]},
+                        {"designation": "3", "contact_mm": [-3.25, -2.25]},
+                        {"designation": "4", "contact_mm": [ 3.25, -2.25]}
+                    ],
+                    "pads": [
+                        {"number": "1", "at": [-3.25,  2.25], "size": [1.80, 1.80], "shape": "circle", "drill": 1.00, "terminal": "1"},
+                        {"number": "2", "at": [ 3.25,  2.25], "size": [1.80, 1.80], "shape": "circle", "drill": 1.00, "terminal": "2"},
+                        {"number": "3", "at": [-3.25, -2.25], "size": [1.80, 1.80], "shape": "circle", "drill": 1.00, "terminal": "3"},
+                        {"number": "4", "at": [ 3.25, -2.25], "size": [1.80, 1.80], "shape": "circle", "drill": 1.00, "terminal": "4"}
+                    ]
+                }),
+            ),
+            says(
+                "a4",
+                "custom-body",
+                json!({
+                    "name": "Omron B3F-1000 THT",
+                    "spec": {
+                        "title": "Omron B3F-1000 THT",
+                        "operations": [
+                            {"op": "box", "name": "housing", "body_name": "housing", "corner": [-3.0, -3.0, 0.0], "length": 6.0, "width": 6.0, "height": 3.5, "material": "pbt"},
+                            {"op": "cylinder", "name": "plunger", "body_name": "plunger", "center": [0.0, 0.0, 3.5], "radius": 1.75, "height": 0.8, "material": "pom-white"},
+                            {"op": "cylinder", "name": "pin1", "body_name": "lead_1", "center": [-3.25,  2.25, -3.5], "radius": 0.35, "height": 4.2, "material": "tin-matte"},
+                            {"op": "cylinder", "name": "pin2", "body_name": "lead_2", "center": [ 3.25,  2.25, -3.5], "radius": 0.35, "height": 4.2, "material": "tin-matte"},
+                            {"op": "cylinder", "name": "pin3", "body_name": "lead_3", "center": [-3.25, -2.25, -3.5], "radius": 0.35, "height": 4.2, "material": "tin-matte"},
+                            {"op": "cylinder", "name": "pin4", "body_name": "lead_4", "center": [ 3.25, -2.25, -3.5], "radius": 0.35, "height": 4.2, "material": "tin-matte"},
+                            {"op": "marking_plane", "name": "marking-top", "origin": [0.0, 0.0, 3.5], "u": [1.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "size_u": 2.0, "size_v": 2.0},
+                            {"op": "pin1", "at": [-3.25, 2.25, 0.0]}
+                        ]
+                    }
+                }),
+            ),
+        ],
+        &mut session,
+    )?;
+    assert_eq!(
+        recorded(&ran, "package/generator")?,
+        [("check:library.match_generators".to_owned(), "none".to_owned())],
+        "through-hole B3F-1000 must never match SMT tactile-b3s-1000:\n{}",
+        ran.record
+    );
+    assert_eq!(recorded(&ran, "package/custom")?.len(), 1, "{}", ran.record);
+    assert_eq!(
+        recorded(&ran, "package/body")?,
+        [("model".to_owned(), "solidcraft".to_owned())],
+        "{}",
+        ran.record
+    );
+    assert!(
+        ran.record.contains("\"prompt\":\"pin-table\""),
+        "custom THT switch must proceed to pin-table:\n{}",
+        ran.record
+    );
+    Ok(())
+}
+
+/// Regression for jobs/139 (TI LM2596S-5.0/NOPB `KTT0005B` DDPAK/TO-263-5):
+/// Explicit `custom_package: true` routes directly into custom authoring with
+/// an 8-vertex `PadShape::Custom` stepped exposed thermal flange + 4 paste
+/// windows and an `extrude_polygon` SolidCraft 3D body.
+#[test]
+fn ti_ktt0005b_custom_package_authors_stepped_polygon_flange_and_solidcraft_body() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let sheet = drawn_datasheet(
+        &dir,
+        "KTT0005B PIN TABLE 1 VIN 2 OUT 3 GND 4 FB 5 ON_OFF TAB GND",
+        "KTT0005B DDPAK TO-263-5 STEPPED THERMAL FLANGE PITCH 1.70",
+    )?;
+    let ran = run(
+        sheet,
+        "Texas Instruments LM2596S-5.0/NOPB",
+        vec![
+            pages("a1", 2),
+            says(
+                "a2",
+                "package",
+                json!({
+                    "code": "KTT0005B",
+                    "terminals": 6,
+                    "pitch": "1.70mm",
+                    "form": "small-outline-transistor",
+                    "mounting": "surface_mount",
+                    "custom_package": true
+                }),
+            ),
+            says(
+                "a3",
+                "custom-package",
+                json!({
+                    "name": "TI KTT0005B DDPAK-5",
+                    "designator_prefix": "U",
+                    "description": "DDPAK/TO-263-5 with stepped thermal flange",
+                    "provenance": "TI LM2596S datasheet p.2",
+                    "package_code": "KTT0005B",
+                    "mounting": "surface_mount",
+                    "envelope_mm": [15.24, 10.16, 4.57],
+                    "terminals": [
+                        {"designation": "1", "contact_mm": [-6.70, -3.40]},
+                        {"designation": "2", "contact_mm": [-6.70, -1.70]},
+                        {"designation": "3", "contact_mm": [-6.70,  0.00]},
+                        {"designation": "4", "contact_mm": [-6.70,  1.70]},
+                        {"designation": "5", "contact_mm": [-6.70,  3.40]},
+                        {"designation": "TAB", "contact_mm": [2.20, 0.00]}
+                    ],
+                    "pads": [
+                        {"number": "1", "at": [-6.70, -3.40], "size": [2.20, 1.07], "shape": "rect", "terminal": "1"},
+                        {"number": "2", "at": [-6.70, -1.70], "size": [2.20, 1.07], "shape": "rect", "terminal": "2"},
+                        {"number": "3", "at": [-6.70,  0.00], "size": [2.20, 1.07], "shape": "rect", "terminal": "3"},
+                        {"number": "4", "at": [-6.70,  1.70], "size": [2.20, 1.07], "shape": "rect", "terminal": "4"},
+                        {"number": "5", "at": [-6.70,  3.40], "size": [2.20, 1.07], "shape": "rect", "terminal": "5"}
+                    ],
+                    "custom_pads": [
+                        {
+                            "number": "TAB",
+                            "at": [2.20, 0.00],
+                            "outline": [
+                                [-4.2, -4.4], [2.0, -4.4], [2.0, -5.4], [4.6, -5.4],
+                                [ 4.6,  5.4], [2.0,  5.4], [2.0,  4.4], [-4.2, 4.4]
+                            ],
+                            "terminal": "TAB",
+                            "exposed_thermal": true,
+                            "paste_windows": [
+                                {"at": [-1.50, -2.00], "size": [3.20, 3.00]},
+                                {"at": [-1.50,  2.00], "size": [3.20, 3.00]},
+                                {"at": [ 2.60, -2.20], "size": [2.80, 3.40]},
+                                {"at": [ 2.60,  2.20], "size": [2.80, 3.40]}
+                            ]
+                        }
+                    ]
+                }),
+            ),
+            says(
+                "a4",
+                "custom-body",
+                json!({
+                    "name": "TI KTT0005B DDPAK-5",
+                    "spec": {
+                        "title": "TI KTT0005B DDPAK-5",
+                        "operations": [
+                            {"op": "extrude_polygon", "name": "flange", "body_name": "lead_tab", "z": 0.0, "points": [[-2.0, -4.4], [4.2, -4.4], [4.2, -5.4], [6.8, -5.4], [6.8, 5.4], [4.2, 5.4], [4.2, 4.4], [-2.0, 4.4]], "height": 1.27, "material": "tin-matte"},
+                            {"op": "box", "name": "body", "body_name": "body", "corner": [-3.0, -5.08, 0.30], "length": 8.6, "width": 10.16, "height": 4.27, "material": "epoxy-mould"},
+                            {"op": "box", "name": "l1", "body_name": "lead_1", "corner": [-7.5, -3.85, 0.0], "length": 4.5, "width": 0.9, "height": 0.5, "material": "tin-matte"},
+                            {"op": "box", "name": "l2", "body_name": "lead_2", "corner": [-7.5, -2.15, 0.0], "length": 4.5, "width": 0.9, "height": 0.5, "material": "tin-matte"},
+                            {"op": "box", "name": "l3", "body_name": "lead_3", "corner": [-7.5, -0.45, 0.0], "length": 4.5, "width": 0.9, "height": 0.5, "material": "tin-matte"},
+                            {"op": "box", "name": "l4", "body_name": "lead_4", "corner": [-7.5,  1.25, 0.0], "length": 4.5, "width": 0.9, "height": 0.5, "material": "tin-matte"},
+                            {"op": "box", "name": "l5", "body_name": "lead_5", "corner": [-7.5,  2.95, 0.0], "length": 4.5, "width": 0.9, "height": 0.5, "material": "tin-matte"},
+                            {"op": "marking_plane", "name": "marking-top", "origin": [1.3, 0.0, 4.57], "u": [1.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "size_u": 7.0, "size_v": 8.0},
+                            {"op": "pin1", "at": [-6.70, -3.40, 0.0]}
+                        ]
+                    }
+                }),
+            ),
+        ],
+        &mut session,
+    )?;
+    assert_eq!(
+        recorded(&ran, "package/generator")?,
+        [("model".to_owned(), "custom".to_owned())],
+        "explicit custom_package must route directly to custom:\n{}",
+        ran.record
+    );
+    assert_eq!(recorded(&ran, "package/custom")?.len(), 1, "{}", ran.record);
+    assert_eq!(
+        recorded(&ran, "package/body")?,
+        [("model".to_owned(), "solidcraft".to_owned())],
+        "{}",
+        ran.record
+    );
+    assert!(
+        ran.record.contains("\"prompt\":\"pin-table\""),
+        "custom KTT0005B must proceed cleanly to pin-table:\n{}",
+        ran.record
     );
     Ok(())
 }

@@ -13,7 +13,115 @@
     "result": {
       "code": "XQ-77",
       "terminals": 7,
-      "pitch": "1.1mm"
+      "pitch": "1.1mm",
+      "mounting": "surface_mount"
+    }
+  },
+  {
+    "step": "custom-package",
+    "result": {
+      "name": "Exemplar XQ-77",
+      "designator_prefix": "U",
+      "description": "Small outline package with 7 leads on 1.1 mm pitch",
+      "provenance": "exr6.pdf p.2",
+      "package_code": "XQ-77",
+      "mounting": "surface_mount",
+      "envelope_mm": [4.2, 1.6, 1.45],
+      "terminals": [
+        {"designation": "1", "contact_mm": [-1.65, -1.2]},
+        {"designation": "2", "contact_mm": [-0.55, -1.2]},
+        {"designation": "3", "contact_mm": [0.55, -1.2]},
+        {"designation": "4", "contact_mm": [1.65, -1.2]},
+        {"designation": "5", "contact_mm": [1.10, 1.2]},
+        {"designation": "6", "contact_mm": [0.00, 1.2]},
+        {"designation": "7", "contact_mm": [-1.10, 1.2]}
+      ],
+      "pads": [
+        {"number": "1", "at": [-1.65, -1.2], "size": [0.6, 1.0], "shape": "rect", "terminal": "1"},
+        {"number": "2", "at": [-0.55, -1.2], "size": [0.6, 1.0], "shape": "rect", "terminal": "2"},
+        {"number": "3", "at": [0.55, -1.2], "size": [0.6, 1.0], "shape": "rect", "terminal": "3"},
+        {"number": "4", "at": [1.65, -1.2], "size": [0.6, 1.0], "shape": "rect", "terminal": "4"},
+        {"number": "5", "at": [1.10, 1.2], "size": [0.6, 1.0], "shape": "rect", "terminal": "5"},
+        {"number": "6", "at": [0.00, 1.2], "size": [0.6, 1.0], "shape": "rect", "terminal": "6"},
+        {"number": "7", "at": [-1.10, 1.2], "size": [0.6, 1.0], "shape": "rect", "terminal": "7"}
+      ]
+    }
+  },
+  {
+    "step": "custom-body",
+    "result": {
+      "name": "Exemplar XQ-77",
+      "spec": {
+        "title": "Exemplar XQ-77",
+        "operations": [
+          {"op": "box", "name": "body", "body_name": "body", "corner": [-2.1, -0.8, 0.1], "length": 4.2, "width": 1.6, "height": 1.35, "material": "epoxy-mould"},
+          {"op": "box", "name": "l1", "body_name": "lead_1", "corner": [-1.85, -1.45, 0.0], "length": 0.4, "width": 0.65, "height": 0.25, "material": "tin-matte"},
+          {"op": "box", "name": "l2", "body_name": "lead_2", "corner": [-0.75, -1.45, 0.0], "length": 0.4, "width": 0.65, "height": 0.25, "material": "tin-matte"},
+          {"op": "box", "name": "l3", "body_name": "lead_3", "corner": [0.35, -1.45, 0.0], "length": 0.4, "width": 0.65, "height": 0.25, "material": "tin-matte"},
+          {"op": "box", "name": "l4", "body_name": "lead_4", "corner": [1.45, -1.45, 0.0], "length": 0.4, "width": 0.65, "height": 0.25, "material": "tin-matte"},
+          {"op": "box", "name": "l5", "body_name": "lead_5", "corner": [0.90, 0.80, 0.0], "length": 0.4, "width": 0.65, "height": 0.25, "material": "tin-matte"},
+          {"op": "box", "name": "l6", "body_name": "lead_6", "corner": [-0.20, 0.80, 0.0], "length": 0.4, "width": 0.65, "height": 0.25, "material": "tin-matte"},
+          {"op": "box", "name": "l7", "body_name": "lead_7", "corner": [-1.30, 0.80, 0.0], "length": 0.4, "width": 0.65, "height": 0.25, "material": "tin-matte"},
+          {"op": "marking_plane", "name": "marking-top", "origin": [0.0, 0.0, 1.45], "u": [1.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "size_u": 3.5, "size_v": 1.2},
+          {"op": "pin1", "at": [-1.65, -1.2, 0.0]}
+        ]
+      }
+    }
+  },
+  {
+    "step": "pin-table",
+    "result": {
+      "pins": [
+        {"number": "1", "name": "IN", "type": "P", "functions": [{"label": "IN", "direction": "power_input"}]},
+        {"number": "2", "name": "GND", "type": "P", "functions": [{"label": "GND", "direction": "power_input"}]},
+        {"number": "3", "name": "EN", "type": "I", "functions": [{"label": "EN", "direction": "input"}]},
+        {"number": "4", "name": "NC", "type": "-", "functions": []},
+        {"number": "5", "name": "OUT", "type": "O", "functions": [{"label": "OUT", "direction": "power_output"}]},
+        {"number": "6", "name": "FB", "type": "I", "functions": [{"label": "FB", "direction": "input"}]},
+        {"number": "7", "name": "NC", "type": "-", "functions": []}
+      ],
+      "peripherals": []
+    }
+  },
+  {
+    "step": "pin-defaults",
+    "result": {
+      "defaults": []
+    }
+  },
+  {
+    "step": "device-modes",
+    "result": {
+      "modes": []
+    }
+  },
+  {
+    "step": "pin-rules",
+    "result": {
+      "rules": []
+    }
+  },
+  {
+    "step": "marking-page",
+    "result": {
+      "document": "exr6.pdf",
+      "page": 3,
+      "quote": "TOP MARKING"
+    }
+  },
+  {
+    "step": "marking",
+    "result": {
+      "lines": [
+        {
+          "parts": [
+            {
+              "text": "EX6",
+              "kind": "text"
+            }
+          ]
+        }
+      ]
     }
   }
 ]

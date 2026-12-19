@@ -2521,8 +2521,10 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             }
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Package {
-                revision: Exact,
+            #[serde(rename_all = "snake_case")]
+            enum Package {
+                Draft(u64),
+                Revision(Exact),
             }
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -2531,16 +2533,19 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 package: Package,
                 variant: &'a str,
             }
+            let package = if state.custom.active {
+                Package::Draft(state.package_id)
+            } else {
+                Package::Revision(Exact {
+                    id: state.package_id,
+                    revision: state.package_revision,
+                })
+            };
             call(
                 "library.compare_pins",
                 json(&Compare {
                     handle: &state.pin_doc,
-                    package: Package {
-                        revision: Exact {
-                            id: state.package_id,
-                            revision: state.package_revision,
-                        },
-                    },
+                    package,
                     variant: &state.code,
                 }),
                 &["/duplicated", "/missing", "/ok", "/terminals", "/words"],
@@ -2557,8 +2562,10 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             }
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Package {
-                revision: Exact,
+            #[serde(rename_all = "snake_case")]
+            enum Package {
+                Draft(u64),
+                Revision(Exact),
             }
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -2592,6 +2599,14 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 package: Package,
                 variant: &'a str,
             }
+            let package = if state.custom.active {
+                Package::Draft(state.package_id)
+            } else {
+                Package::Revision(Exact {
+                    id: state.package_id,
+                    revision: state.package_revision,
+                })
+            };
             call(
                 "library.compare_pins",
                 json(&Compare {
@@ -2609,12 +2624,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                         }],
                         pins: Vec::new(),
                     },
-                    package: Package {
-                        revision: Exact {
-                            id: state.package_id,
-                            revision: state.package_revision,
-                        },
-                    },
+                    package,
                     variant: &state.code,
                 }),
                 &["/terminals"],

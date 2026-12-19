@@ -50,7 +50,7 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "00a2fc271e98d373863042fb78425914c0ca9fe71cf5d60d71bc91bddeba9c0a"
+    "sha256": "22735afd355b0bce2fd42fed720b49c14707dfffc6816da1366fd726b0f65ccf"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
@@ -59,6 +59,8 @@
     {"kind": "package.generator", "title": "The generator that makes the package"},
     {"kind": "package.values", "title": "The values the drawing states for the package", "verifiers": ["generator-accepts", "stated-on-page", "lands-match-drawing", "lands-from-land-pattern"]},
     {"kind": "package.lands", "title": "The drawing's values or the generated lands"},
+    {"kind": "package.custom", "title": "Custom package geometry and footprint from the drawing", "verifiers": ["custom-package-valid"]},
+    {"kind": "package.body", "title": "Native SolidCraft 3D body for the custom package", "verifiers": ["solidcraft-valid", "leads-match-contacts"]},
     {"kind": "pin.table", "title": "The pins and their functions", "verifiers": ["pin-count", "on-page", "role-capacity", "pin-preview"]},
     {"kind": "pin.direction", "title": "Which way each function of a pin goes", "verifiers": ["type-direction", "vote", "person"]},
     {"kind": "pin.default", "title": "Which function each pin takes by default", "verifiers": ["on-page", "is-a-function", "rules-hold"]},

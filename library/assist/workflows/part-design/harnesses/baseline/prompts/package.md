@@ -26,7 +26,14 @@ Preset-backed forms (for modules, through-hole, passives, and electromechanical 
 - smd-crystal: rectangular SMD crystal or oscillator package (2-pad or 4-pad)
 - Connectors, switches, and mechanical parts by family key when applicable: `pin-header`, `wire-to-board`, `board-to-board`, `usb-c`, `usb-micro-b`, `microsd`, `rj45`, `barrel-jack`, `sma-coax`, `ffc-zif`, `tactile-switch`, `buzzer`, `reed-switch`, `standoff`, `fiducial`
 
-When you read the drawing cleanly but the package's lead or body geometry is not one of the forms above (for example square-contact or metal-lid cavity LGA, or another unsupported shape), give `form` as `unsupported` or a short hyphenated name of the actual form (for example `square-lga`). Leave `form` out (or give `unread`) only when the drawing itself could not be read.
+When you read the drawing cleanly but the package's lead or body geometry is not one of the forms above (for example square-contact or metal-lid cavity LGA, castellated edge LED, vented THT sensor, or another bespoke shape), give `form` as `unsupported` or a short hyphenated name of the actual form (for example `square-lga`, `castellated-led`, `vented-tht-sensor`). Leave `form` out (or give `unread`) only when the drawing itself could not be read.
+
+Also give the package's physical PCB mounting style in `mounting` whenever the drawing or land pattern shows it:
+- `surface_mount`: all electrical contacts solder to surface PCB pads (unplated plastic locating pegs or alignment holes do NOT make a part through-hole)
+- `through_hole`: electrical terminals pass through plated drilled holes or plated milled slots in the PCB
+- `mixed`: electrical terminals combine both surface-mount pads and plated through-hole pins/tabs
+
+Set `custom_package` to `true` ONLY when a shipped generator family partially matches the form or code, yet the datasheet requires custom copper or mechanical geometry that no parametric generator can express (for example a stepped/polygonal exposed thermal flange like TI DDPAK/TO-263 KTT0005B, custom solder-paste windows, or asymmetric sensor/switch pads). Omit `custom_package` (or give `false`) when a normal preset or parametric family fits, or when `form` is already unsupported (unsupported forms automatically route to ground-up custom authoring).
 
 {{note}}
 

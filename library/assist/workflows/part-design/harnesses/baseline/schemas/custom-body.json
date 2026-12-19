@@ -1,0 +1,22 @@
+{
+  "help": "Native parametric SolidCraft 3D body specification for a custom package.",
+  "fields": {
+    "name": {"type": "text", "help": "Model display name (defaults to the part name)", "optional": true},
+    "spec": {"type": "object", "help": "SolidCraft PartFileSpec: {\"title\": string, optional \"parameters\": [{\"name\", \"value_mm\"|\"value_deg\"|\"value_number\"|\"value_count\", \"comment\"?}], \"operations\": [SolidOp, ...]}", "optional": true},
+    "skip": {"type": "boolean", "help": "Set true only if the datasheet provides no 3D body geometry; the package keeps its envelope fallback with a review warning", "optional": true},
+    "reason": {"type": "text", "help": "Required when skip is true: why no 3D body could be authored", "optional": true}
+  },
+  "example": {
+    "name": "Bosch BME280 LGA-8",
+    "spec": {
+      "title": "Bosch BME280 LGA-8",
+      "operations": [
+        {"op": "box", "name": "substrate", "body_name": "substrate", "corner": [-1.25, -1.25, 0.0], "length": 2.50, "width": 2.50, "height": 0.25, "material": "solder-mask-green"},
+        {"op": "box", "name": "lid", "body_name": "lid", "corner": [-1.25, -1.25, 0.25], "length": 2.50, "width": 2.50, "height": 0.68, "material": "nickel-silver"},
+        {"op": "cylinder", "name": "vent", "center": [0.75, -0.75, 0.70], "radius": 0.15, "height": 0.30, "operation": "cut", "targets": ["lid"]},
+        {"op": "marking_plane", "name": "marking-top", "origin": [0.0, 0.0, 0.93], "u": [1.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "size_u": 2.0, "size_v": 2.0},
+        {"op": "pin1", "at": [0.975, 0.975, 0.0]}
+      ]
+    }
+  }
+}

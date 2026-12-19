@@ -21,6 +21,17 @@
       "attempts": 3
     },
     "package.lands": {"methods": ["person"]},
+    "package.custom": {
+      "methods": [{"model": {"prompt": "custom-package", "schema": "custom-package"}}],
+      "pass": ["custom-package-valid"],
+      "attempts": 3
+    },
+    "package.body": {
+      "methods": [{"model": {"prompt": "custom-body", "schema": "custom-body"}}],
+      "pass": ["solidcraft-valid", "leads-match-contacts"],
+      "unverified": "mark",
+      "attempts": 3
+    },
     "pin.table": {
       "methods": [
         {"model": {"prompt": "pin-table", "schema": "pin-table"}},

@@ -2630,6 +2630,20 @@
     }
   },
   {
+    "id": "entry/library.author_part_file",
+    "title": "Author a SolidCraft part file",
+    "summary": "Author a bounded SolidCraft part file from a CAD spec, check conventions, and attach it.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "37a72eadb09c15c4",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.body_fit",
     "title": "Fit a generated body to a part",
     "summary": "A placed part's package and pads by designator; with a generator, the 3D body it makes fitted to those pads, changing nothing.",
@@ -2710,6 +2724,20 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "650e960000b24a77",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.create_custom_package",
+    "title": "Create a custom package and footprint",
+    "summary": "Atomically create a linked custom component, symbol, package, footprint and binding from datasheet geometry.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "00b32f7cbebbbffa",
       "examples": []
     }
   },
@@ -3138,7 +3166,7 @@
       "module": "generators",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "2a611b045d2d36be",
+      "schema_digest": "236dbc2a6306138d",
       "examples": []
     }
   },

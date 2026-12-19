@@ -90,6 +90,7 @@ impl State {
 }
 
 mod blueprints;
+mod custom_pkg;
 mod devmodes;
 mod forms;
 mod lengths;
@@ -355,6 +356,8 @@ pub enum Phase {
     Checking,
     Comparing,
     Asking,
+    CustomPackage,
+    CustomBody,
     PinText,
     Pins,
     PinCite,
@@ -562,6 +565,17 @@ pub struct State {
     /// when it gave none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub form: String,
+    /// Physical PCB mounting style read off the mechanical drawing
+    /// (`surface_mount`, `through_hole`, or `mixed`); empty when not stated.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mounting: String,
+    /// True when the model explicitly requested ground-up custom package
+    /// authoring (e.g. stepped/polygonal thermal copper beyond any generator).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom_requested: bool,
+    /// Ground-up custom package & native SolidCraft 3D body authoring state.
+    #[serde(default, skip_serializing_if = "custom_pkg::CustomPkgWork::is_default")]
+    pub custom: custom_pkg::CustomPkgWork,
     /// Whether the mechanical drawing was read cleanly (code verified on the
     /// page or geometry values extracted), distinguishing an unsupported
     /// package form from an unread drawing.
@@ -1172,6 +1186,11 @@ fn generator_decision(state: &State, answer: Option<Answer>, status: Status) -> 
         },
         evidence: Vec::new(),
     };
+    let custom_candidate = Candidate {
+        value: custom_pkg::CUSTOM_CHOICE.into(),
+        title: "Build a custom package from the drawing (custom pads, terminals & 3D body)".into(),
+        evidence: Vec::new(),
+    };
     // With near fits the drawing comes first: it is recommended, since a
     // near preset differs from the drawing by what it misses.
     let mut candidates: Vec<Candidate> = if near {
@@ -1225,12 +1244,18 @@ fn generator_decision(state: &State, answer: Option<Answer>, status: Status) -> 
     if !near {
         candidates.push(drawing);
     }
+    candidates.push(custom_candidate);
     Decision {
         id: "package/generator".into(),
         kind: KIND_GENERATOR.into(),
         question: if near {
             format!(
                 "No preset fits the package {} of {}. Work it out from its drawing, or take a preset that misses one value?",
+                state.code, state.part
+            )
+        } else if state.mounting.is_empty() && forms::is_hybrid_mounting_form(&state.form) {
+            format!(
+                "The drawing's mounting style (surface-mount vs through-hole) was not stated for {} ({}). Confirm a matching preset or build a custom package from the drawing?",
                 state.code, state.part
             )
         } else {
@@ -1332,8 +1357,8 @@ fn request_for(state: &State, entry: &Open) -> Request {
             want: vec!["/params".into()],
         },
         "match" => {
-            // What is known of the package: its code, its terminals and
-            // its pitch.
+            // What is known of the package: its code, its terminals, its pitch,
+            // and its PCB mounting style (surface_mount | through_hole | mixed).
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct Known<'a> {
@@ -1347,6 +1372,8 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 terminals: Option<u32>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 pitch: Option<&'a str>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                mounting: Option<&'a str>,
             }
             call(
                 "library.match_generators",
@@ -1355,6 +1382,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
                     part_number: state.code_none.then_some(part_number(&state.part)),
                     terminals: (state.terminals > 0).then_some(state.terminals),
                     pitch: (!state.pitch.is_empty()).then_some(state.pitch.as_str()),
+                    mounting: (!state.mounting.is_empty()).then_some(state.mounting.as_str()),
                 }),
                 &[
                     "/presets/0/why",
@@ -1552,6 +1580,9 @@ fn request_for(state: &State, entry: &Open) -> Request {
                     "/elsewhere",
                 ],
             )
+        }
+        what if what.starts_with("custom-") => {
+            custom_pkg::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
         what if what.starts_with("mode-") => {
             modes::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
@@ -1872,9 +1903,12 @@ pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
 }
 
 /// The path the package took, as the result names it: made by a preset's
-/// generator, or by a family from its drawing with no preset.
+/// generator, by a family from its drawing with no preset, or ground-up as a
+/// custom package.
 pub fn package_path(state: &State) -> &'static str {
-    if state.family.is_some() {
+    if state.custom.active {
+        custom_pkg::PATH_CUSTOM
+    } else if state.family.is_some() {
         PATH_FROM_DRAWING
     } else {
         "generator"
@@ -2078,6 +2112,14 @@ fn decided(
     state.near.clear();
     state.choices_total = 0;
     state.match_handle.clear();
+    if choice == custom_pkg::CUSTOM_CHOICE {
+        if state.drawing_read && !forms::is_unread_form(&state.form) {
+            requests.extend(custom_pkg::start(state));
+        } else {
+            requests.extend(unmade_from_drawing(state, forms::UnmadeReason::UnreadDrawing));
+        }
+        return requests;
+    }
     match taken {
         // The generator as a tool: its parameters first, then the values
         // the drawing states.
@@ -2087,9 +2129,10 @@ fn decided(
             state.preset = taken.preset;
             requests.extend(ask(state, "describe", Phase::Describing));
         }
-        // The package goes to its drawing: the family that makes its form,
-        // with no preset. An unsupported form or unread drawing ends the run
-        // cleanly without retrying extraction.
+        // The package goes to its drawing: check whether a parametric family in
+        // `forms.json` makes its form; otherwise, if the drawing was read
+        // cleanly, enter ground-up custom package authoring. Unread drawings
+        // still fail closed without retrying extraction.
         None if !state.form.is_empty()
             && state
                 .form_generators
@@ -2097,6 +2140,9 @@ fn decided(
                 .is_none_or(|allowed| !allowed.is_empty()) =>
         {
             requests.extend(ask(state, "forms", Phase::Describing));
+        }
+        None if state.drawing_read && !forms::is_unread_form(&state.form) => {
+            requests.extend(custom_pkg::start(state));
         }
         None => {
             let reason = forms::diagnose_unmade(&state.form, state.drawing_read);
@@ -2110,6 +2156,16 @@ fn decided(
 /// allow-list from `data/maps/forms.json` first whenever a form was reported
 /// so incompatible lead forms are never offered or recommended.
 fn start_matching(state: &mut State) -> Vec<Request> {
+    if state.custom_requested && state.drawing_read && !forms::is_unread_form(&state.form) {
+        return decided(
+            state,
+            custom_pkg::CUSTOM_CHOICE,
+            "model",
+            "The mechanical drawing requires custom package geometry beyond shipped generators."
+                .into(),
+            Confidence::Medium,
+        );
+    }
     if !state.form.is_empty()
         && (forms::is_unread_form(&state.form) || forms::is_generic_unsupported(&state.form))
     {
@@ -2894,6 +2950,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 match_handle: String::new(),
                 near: Vec::new(),
                 form: String::new(),
+                mounting: String::new(),
+                custom_requested: false,
+                custom: custom_pkg::CustomPkgWork::default(),
                 drawing_read: false,
                 form_generators: None,
                 form_constraints: BTreeMap::new(),
@@ -3108,6 +3167,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
             }
             let requests = match (entry.what.as_str(), refusal) {
                 (ENDING, _) => ended(&mut state, &view, cut),
+                (what, refusal) if what.starts_with("custom-") => {
+                    custom_pkg::replied(&mut state, what, handle, &view, refusal.as_ref())
+                }
                 (what, refusal) if what.starts_with("mark-") => {
                     marking::replied(&mut state, what, entry.sheet, handle, &view, refusal)
                 }
@@ -3642,7 +3704,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         if state.terminals == 0 {
                             state.terminals = counted.terminals;
                         }
-                        ask(&mut state, "pin-draft", Phase::PinPreview)
+                        if state.custom.active && state.component_draft > 0 {
+                            ask(&mut state, "pin-preview", Phase::PinPreview)
+                        } else {
+                            ask(&mut state, "pin-draft", Phase::PinPreview)
+                        }
                     } else {
                         // What is still open first, so it survives a cut note.
                         let open = if counted.missing.is_empty() {
@@ -4118,7 +4184,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 || !blind
                                 || state.terminals > 0
                                 || !state.pitch.is_empty()
-                                || !state.form.is_empty());
+                                || !state.form.is_empty()
+                                || !state.mounting.is_empty());
                         let mut requests = vec![Request::Record {
                             decisions: vec![settled],
                         }];
@@ -4246,6 +4313,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .skip(from)
                         .take(CHOICES_SHOWN)
                         .collect();
+                    let hybrid_needs_confirm = state.mounting.is_empty()
+                        && forms::is_hybrid_mounting_form(&state.form);
                     match (whole, state.choices_total) {
                         (false, _) => decided(
                             &mut state,
@@ -4269,11 +4338,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 "No shipped generator preset supports this package form.".into()
                             } else if state.code_none {
                                 format!(
-                                    "No preset compatible with this package's form leads the part number {}, and the pages print no package code.",
+                                    "No preset compatible with this package's form and mounting leads the part number {}, and the pages print no package code.",
                                     part_number(&state.part)
                                 )
                             } else {
-                                "No preset carries this package's code with a compatible form, terminal count and pitch.".into()
+                                "No preset carries this package's code with a compatible form, mounting style, terminal count and pitch.".into()
                             };
                             decided(
                                 &mut state,
@@ -4283,7 +4352,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 Confidence::Medium,
                             )
                         }
-                        (true, 1) if !paging => {
+                        (true, 1) if !paging && !hybrid_needs_confirm => {
                             let choice = state.choices[0].value();
                             let (why, confidence) = if state.code_none {
                                 (
@@ -4348,6 +4417,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             }];
                             requests.extend(ask(&mut state, "describe", Phase::Describing));
                             requests
+                        }
+                        _ if state.drawing_read && !forms::is_unread_form(&state.form) => {
+                            custom_pkg::start(&mut state)
                         }
                         _ => {
                             let reason = forms::diagnose_unmade(&state.form, state.drawing_read);
@@ -4799,12 +4871,18 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         pitch: String,
                         #[serde(default)]
                         form: String,
+                        #[serde(default)]
+                        mounting: String,
+                        #[serde(default)]
+                        custom_package: bool,
                     }
                     let package = answers
                         .first()
                         .and_then(|text| codec::read::<Package>(text.as_bytes(), limit).ok());
                     if let Some(package) = &package {
                         state.form = forms::normalize_form(&package.form);
+                        state.mounting = forms::normalize_mounting(&package.mounting);
+                        state.custom_requested = package.custom_package;
                         state.form_generators = None;
                         state.form_constraints.clear();
                         state.form_diagnostic.clear();
@@ -4868,7 +4946,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             state.drawing_read = !forms::is_unread_form(&state.form)
                                 && (state.terminals > 0
                                     || !state.pitch.is_empty()
-                                    || !state.form.is_empty());
+                                    || !state.form.is_empty()
+                                    || !state.mounting.is_empty());
                             let mut requests = vec![Request::Record {
                                 decisions: vec![none],
                             }];
@@ -4883,6 +4962,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         }
                         _ => refused(&mut state, "package", Phase::Package, limit, said),
                     }
+                }
+                what if what.starts_with("custom-") => {
+                    custom_pkg::modelled(&mut state, what, &handles, said)
                 }
                 what if what.starts_with("mark-") => {
                     marking::modelled(&mut state, what, &answers, said)
@@ -5141,8 +5223,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
             let choice = codec::read::<Chosen>(values.as_bytes(), limit)
                 .map(|chosen| chosen.value)
                 .unwrap_or_default();
-            let offered =
-                choice == FROM_DRAWING || state.choices.iter().any(|c| c.value() == choice);
+            let offered = choice == FROM_DRAWING
+                || choice == custom_pkg::CUSTOM_CHOICE
+                || state.choices.iter().any(|c| c.value() == choice);
             let requests = if choice == MORE_CHOICES {
                 // The next page of fitting presets, read from the held reply.
                 state.choice_page = state.choice_page.saturating_add(1);
@@ -5580,15 +5663,14 @@ mod tests {
         };
         assert_eq!(forms_want, &vec!["/forms/castellated-module".to_string()]);
         let (state, reqs) = step(Some(state), reply_ok(*forms_id, "{}"))?;
-        assert_eq!(state.form_diagnostic, "unsupported_package_form");
+        assert!(state.custom.active, "readable drawing with no preset/family routes to custom package");
+        assert_eq!(state.phase, Phase::CustomPackage);
         assert!(
             reqs.iter().any(|r| matches!(
                 r,
-                Request::Done { outcome: Outcome::Partial, summary, result }
-                    if summary.contains("unsupported_package_form")
-                        && result.contains("\"package_diagnostic\":\"unsupported_package_form\"")
+                Request::Call { entry, .. } if entry == "assist.document_text"
             )),
-            "expected Done with unsupported_package_form: {reqs:?}"
+            "expected custom-pkg-pages read: {reqs:?}"
         );
 
         // 2. ball-grid STILL blocks gull-wing
@@ -5617,7 +5699,7 @@ mod tests {
         assert!(state.preset.is_empty(), "gull-wing must never match ball-grid");
         assert!(state.generator.is_empty());
 
-        // 3. square-lga STILL fails closed with unsupported_package_form
+        // 3. square-lga blocks incompatible no-lead preset and routes to ground-up custom package
         let mut state = started("Example LGA-16")?;
         state.form = "square-lga".into();
         state.drawing_read = true;
@@ -5638,18 +5720,17 @@ mod tests {
             ),
         )?;
         assert!(state.preset.is_empty());
-        assert_eq!(state.form_diagnostic, "unsupported_package_form");
+        assert!(state.custom.active, "readable square-lga must enter ground-up custom package");
+        assert_eq!(state.phase, Phase::CustomPackage);
         assert!(
             reqs.iter().any(|r| matches!(
                 r,
-                Request::Done { outcome: Outcome::Partial, summary, result }
-                    if summary.contains("unsupported_package_form")
-                        && result.contains("\"package_diagnostic\":\"unsupported_package_form\"")
+                Request::Call { entry, .. } if entry == "assist.document_text"
             )),
-            "expected Done with unsupported_package_form: {reqs:?}"
+            "expected custom-pkg-pages read: {reqs:?}"
         );
 
-        // 4. Empty form + weak match wire-to-board STILL blocked (Rank 075 guard)
+        // 4. Empty form + weak match wire-to-board STILL blocked (Rank 075 guard) -> routes to custom package
         let mut state = started("Worldsemi WS2812B-2020")?;
         state.form.clear();
         state.drawing_read = true;
@@ -5678,6 +5759,307 @@ mod tests {
         assert!(
             state.preset.is_empty(),
             "weak wire-to-board match must remain blocked when form is absent"
+        );
+        assert!(state.custom.active);
+        assert_eq!(state.phase, Phase::CustomPackage);
+        Ok(())
+    }
+
+    #[test]
+    fn mounting_forwarding_hybrid_confirmation_and_custom_package_lifecycle() -> Result<(), String> {
+        let reply_ok = |id: u32, view: &str| Event::Reply {
+            id,
+            handle: String::new(),
+            view: view.into(),
+            cut: false,
+            revision: Some(7),
+            refusal: None,
+        };
+
+        // 1. Unknown mounting on hybrid form `tactile-switch` with 1 SMT preset
+        //    must ask the person to confirm rather than auto-selecting SMT.
+        let mut state = started("Omron B3F-1000")?;
+        state.code = "B3F-1000".into();
+        state.form = "tactile-switch".into();
+        state.mounting.clear();
+        state.drawing_read = true;
+        let reqs = start_matching(&mut state);
+        let Some(Request::Data { id: fc_id, .. }) = reqs.first() else {
+            return Err("expected form-check".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(*fc_id, r#"{"/preset_forms/tactile-switch":["tactile"]}"#),
+        )?;
+        let Some(Request::Call { id: m_id, .. }) = reqs.first() else {
+            return Err("expected match".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(
+                *m_id,
+                r#"{"/presets/0/why":"4 terminals, 4.5 mm pitch","/presets/*/fits":[true],"/presets/*/generator":["tactile"],"/presets/*/preset":["tactile-b3s-1000"],"/presets/*/mounting":["surface_mount"]}"#,
+            ),
+        )?;
+        assert_eq!(
+            state.phase,
+            Phase::Choosing,
+            "hybrid form with unknown mounting must ask confirmation, never auto-select"
+        );
+        let Some(Request::Decide { decision, .. }) = reqs.first() else {
+            return Err(format!("expected choose card: {reqs:?}"));
+        };
+        assert!(
+            decision.question.contains("mounting style"),
+            "choose question must warn about unstated mounting style: {}",
+            decision.question
+        );
+        assert!(
+            decision
+                .candidates
+                .iter()
+                .any(|c| c.value == custom_pkg::CUSTOM_CHOICE),
+            "choose card must offer direct custom package authoring: {:?}",
+            decision.candidates
+        );
+
+        // 2. Explicit through_hole mounting forwards `"mounting":"through_hole"`
+        //    to library.match_generators and routes to custom package when 0 fit.
+        let mut state = started("Omron B3F-1000")?;
+        state.code = "B3F-1000".into();
+        state.form = "tactile-switch".into();
+        state.mounting = "through_hole".into();
+        state.terminals = 4;
+        state.pitch = "4.5mm".into();
+        state.drawing_read = true;
+        state.pages = Pages {
+            document: "b3f.pdf".into(),
+            pin_table: 1,
+            drawing: 4,
+            ..Pages::default()
+        };
+        let reqs = start_matching(&mut state);
+        let Some(Request::Data { id: fc_id, .. }) = reqs.first() else {
+            return Err("expected form-check".into());
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(*fc_id, r#"{"/preset_forms/tactile-switch":["tactile"]}"#),
+        )?;
+        let Some(Request::Call {
+            id: m_id, params, ..
+        }) = reqs.first()
+        else {
+            return Err("expected match".into());
+        };
+        assert!(
+            params.contains(r#""mounting":"through_hole""#),
+            "match_generators must forward mounting style: {params}"
+        );
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(
+                *m_id,
+                r#"{"/presets/0/why":"surface-mount preset, not through-hole","/presets/*/fits":[false],"/presets/*/generator":["tactile"],"/presets/*/preset":["tactile-b3s-1000"],"/presets/*/mounting":["surface_mount"]}"#,
+            ),
+        )?;
+        let Some(Request::Data { id: forms_id, .. }) =
+            reqs.iter().find(|r| matches!(r, Request::Data { .. }))
+        else {
+            return Err(format!("expected forms lookup: {reqs:?}"));
+        };
+        let (state, reqs) = step(Some(state), reply_ok(*forms_id, "{}"))?;
+        assert!(state.custom.active);
+        assert_eq!(state.phase, Phase::CustomPackage);
+
+        // Drive custom-pkg-pages -> custom-pkg -> inspect -> dry -> apply -> custom-body -> inspect -> dry -> apply -> pin-terminals (draft!)
+        let Some(Request::Call { id: pages_id, .. }) = reqs.first() else {
+            return Err(format!("expected custom-pkg-pages: {reqs:?}"));
+        };
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *pages_id,
+                handle: "blob:pages".into(),
+                view: String::new(),
+                cut: false,
+                revision: Some(7),
+                refusal: None,
+            },
+        )?;
+        let Some(Request::Model {
+            id: pkg_model_id,
+            prompt,
+            ..
+        }) = reqs.first()
+        else {
+            return Err(format!("expected custom-pkg model request: {reqs:?}"));
+        };
+        assert_eq!(prompt, "custom-package");
+        let (state, reqs) = step(
+            Some(state),
+            Event::Model {
+                id: *pkg_model_id,
+                answers: vec![String::new()],
+                handles: vec!["blob:pkg1".into()],
+                refusals: Vec::new(),
+                usage: Usage::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        let Some(Request::Data { id: inspect_id, .. }) = reqs.first() else {
+            return Err(format!("expected custom-pkg-inspect: {reqs:?}"));
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(
+                *inspect_id,
+                r#"{"/name":"Omron B3F-1000","/designator_prefix":"SW","/provenance":"b3f.pdf p.4","/mounting":"through_hole","/envelope_mm/0":6,"/terminals/*/designation":["1","2","3","4"],"/pads/0/number":"1"}"#,
+            ),
+        )?;
+        let Some(Request::Call {
+            id: dry_id,
+            entry,
+            params,
+            dry_run,
+            ..
+        }) = reqs.first()
+        else {
+            return Err(format!("expected custom-pkg-dry: {reqs:?}"));
+        };
+        assert_eq!(entry, "library.create_custom_package");
+        assert!(*dry_run);
+        assert!(params.contains(r#""$ref":"blob:pkg1""#), "{params}");
+        assert!(params.contains(r#""expected_revision":7"#), "{params}");
+        let (state, reqs) = step(Some(state), reply_ok(*dry_id, r#"{"/dry_run":true}"#))?;
+        let Some(Request::Call {
+            id: apply_id,
+            entry,
+            dry_run,
+            ..
+        }) = reqs.first()
+        else {
+            return Err(format!("expected custom-pkg-apply: {reqs:?}"));
+        };
+        assert_eq!(entry, "library.create_custom_package");
+        assert!(!*dry_run);
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *apply_id,
+                handle: String::new(),
+                view: r#"{"/outcome/report/root":{"kind":"component","id":10,"revision":1},"/outcome/report/revisions":[{"kind":"component","id":10,"revision":1},{"kind":"package","id":12,"revision":1},{"kind":"footprint","id":13,"revision":1}]}"#.into(),
+                cut: false,
+                revision: Some(8),
+                refusal: None,
+            },
+        )?;
+        assert_eq!(state.root_id, 10);
+        assert_eq!(state.component_draft, 10);
+        assert_eq!(state.package_id, 12);
+        assert_eq!(state.phase, Phase::CustomBody);
+        let Some(Request::Model {
+            id: body_model_id,
+            prompt,
+            context,
+            ..
+        }) = reqs.iter().find(|r| matches!(r, Request::Model { .. }))
+        else {
+            return Err(format!("expected custom-body model request: {reqs:?}"));
+        };
+        assert_eq!(prompt, "custom-body");
+        assert!(context.iter().any(|c| c == "blob:pkg1"));
+        let (state, reqs) = step(
+            Some(state),
+            Event::Model {
+                id: *body_model_id,
+                answers: vec![String::new()],
+                handles: vec!["blob:body1".into()],
+                refusals: Vec::new(),
+                usage: Usage::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        let Some(Request::Data { id: binspect_id, .. }) = reqs.first() else {
+            return Err(format!("expected custom-body-inspect: {reqs:?}"));
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(
+                *binspect_id,
+                r#"{"/name":"Omron B3F-1000","/spec/title":"B3F-1000","/spec/operations/0/op":"box"}"#,
+            ),
+        )?;
+        let Some(Request::Call {
+            id: bdry_id,
+            entry,
+            dry_run,
+            ..
+        }) = reqs.first()
+        else {
+            return Err(format!("expected custom-body-dry: {reqs:?}"));
+        };
+        assert_eq!(entry, "library.author_part_file");
+        assert!(*dry_run);
+        let (state, reqs) = step(
+            Some(state),
+            reply_ok(
+                *bdry_id,
+                r#"{"/ok":true,"/leads_matched":4,"/leads_total":4,"/unmatched_leads":[],"/bytes_len":1024}"#,
+            ),
+        )?;
+        let Some(Request::Call {
+            id: bapply_id,
+            entry,
+            params,
+            dry_run,
+            ..
+        }) = reqs.first()
+        else {
+            return Err(format!("expected custom-body-apply: {reqs:?}"));
+        };
+        assert_eq!(entry, "library.author_part_file");
+        assert!(!*dry_run);
+        assert!(params.contains(r#""package":12"#), "{params}");
+        let (state, reqs) = step(
+            Some(state),
+            Event::Reply {
+                id: *bapply_id,
+                handle: String::new(),
+                view: r#"{"/leads_matched":4,"/leads_total":4,"/unmatched_leads":[],"/bytes_len":1024}"#.into(),
+                cut: false,
+                revision: Some(9),
+                refusal: None,
+            },
+        )?;
+        assert!(state.custom.body_attached);
+        assert_eq!(state.phase, Phase::PinText);
+        // Verify pin-terminals uses draft package target!
+        let Some(Request::Call { entry, params, .. }) =
+            reqs.iter().find(|r| matches!(r, Request::Call { .. }))
+        else {
+            return Err(format!("expected pin-terminals call: {reqs:?}"));
+        };
+        assert_eq!(entry, "library.compare_pins");
+        assert!(
+            params.contains(r#""package":{"draft":12}"#),
+            "custom package pin-terminals must target draft package 12: {params}"
+        );
+
+        // 3. Explicit custom_package: true (e.g. TI LM2596S KTT0005B stepped flange)
+        //    routes directly to CustomPackage without preset matching.
+        let mut state = started("Texas Instruments LM2596S-5.0/NOPB")?;
+        state.code = "KTT0005B".into();
+        state.form = "small-outline-transistor".into();
+        state.mounting = "surface_mount".into();
+        state.custom_requested = true;
+        state.drawing_read = true;
+        let reqs = start_matching(&mut state);
+        assert!(state.custom.active);
+        assert_eq!(state.phase, Phase::CustomPackage);
+        assert!(
+            reqs.iter().any(|r| matches!(r, Request::Call { entry, .. } if entry == "assist.document_text")),
+            "{reqs:?}"
         );
         Ok(())
     }

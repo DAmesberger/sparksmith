@@ -50,6 +50,55 @@ pub fn is_unread_form(form: &str) -> bool {
     matches!(form, UNREAD_FORM | "unread-drawing" | "unread_drawing")
 }
 
+/// Normalize a model-provided PCB mounting style into `"surface_mount"`,
+/// `"through_hole"`, or `"mixed"`, or empty when absent/unrecognized.
+pub fn normalize_mounting(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return String::new();
+    }
+    let mut key = String::with_capacity(trimmed.len());
+    for c in trimmed.chars() {
+        if c.is_ascii_alphanumeric() {
+            key.push(c.to_ascii_lowercase());
+        } else if matches!(c, '-' | '_' | ' ') {
+            key.push('_');
+        } else {
+            return String::new();
+        }
+    }
+    match key.as_str() {
+        "surface_mount" | "surfacemount" | "smt" | "smd" => String::from("surface_mount"),
+        "through_hole" | "throughhole" | "tht" | "pth" | "thru_hole" => {
+            String::from("through_hole")
+        }
+        "mixed" | "hybrid" | "smt_tht" | "tht_smt" => String::from("mixed"),
+        _ => String::new(),
+    }
+}
+
+/// Whether a package form spans both SMT and through-hole real-world parts
+/// (such as tactile switches, headers, or electromechanical connectors), so
+/// a single matched preset must be confirmed rather than silently auto-taken
+/// when the drawing's mounting style was not reported.
+pub fn is_hybrid_mounting_form(form: &str) -> bool {
+    matches!(
+        form,
+        "tactile-switch"
+            | "tactile"
+            | "pin-header"
+            | "header"
+            | "wire-to-board"
+            | "board-to-board"
+            | "buzzer"
+            | "reed-switch"
+            | "reed"
+            | "barrel-jack"
+            | "sma-coax"
+            | "standoff"
+    )
+}
+
 /// Whether `form` is a generic sentinel meaning "unsupported package form"
 /// rather than a specific package form key.
 pub fn is_generic_unsupported(form: &str) -> bool {

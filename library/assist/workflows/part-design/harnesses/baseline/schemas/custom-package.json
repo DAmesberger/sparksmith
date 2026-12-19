@@ -1,0 +1,37 @@
+{
+  "help": "Ground-up custom package terminals, envelope, mounting style, and PCB footprint pad geometry read from the datasheet.",
+  "fields": {
+    "name": {"type": "text", "help": "Display name of the custom component/package (e.g. \"Bosch BME280 LGA-8\")", "optional": true},
+    "designator_prefix": {"type": "text", "help": "Component designator prefix: 1 to 8 uppercase ASCII letters (e.g. \"U\", \"D\", \"SW\", \"J\")"},
+    "description": {"type": "text", "help": "Concise mechanical/package description from the datasheet", "optional": true},
+    "provenance": {"type": "text", "help": "Exact datasheet filename and page numbers (e.g. \"BME280 datasheet pp. 42-43\")", "optional": true},
+    "package_code": {"type": "text", "help": "Canonical package code or family name printed in the datasheet (e.g. \"LGA-8\", \"KTT0005B\")", "optional": true},
+    "mounting": {"type": "text", "help": "Physical PCB mounting style: \"surface_mount\", \"through_hole\", or \"mixed\"", "optional": true},
+    "envelope_mm": {"type": "list", "help": "Nominal body envelope [length_x, width_y, height_z] in millimetres"},
+    "envelope_max_mm": {"type": "list", "help": "Maximum-tolerance body envelope [length_x, width_y, height_z] in millimetres (>= envelope_mm)", "optional": true},
+    "terminals": {"type": "list", "help": "1..=512 objects {\"designation\": \"1\", \"contact_mm\": [x_mm, y_mm]} giving each terminal's exact seating-plane contact at z = 0"},
+    "pads": {"type": "list", "help": "Standard pad objects: {\"number\", \"at\": [x,y], \"size\": [w,h], optional \"shape\" (rect|rounded|oblong|circle), \"rotation_deg\", \"side\" (top|bottom), \"drill\" (mm for PTH), \"terminal\", \"mechanical\"}", "optional": true},
+    "custom_pads": {"type": "list", "help": "Custom polygon pads: {\"number\", \"at\": [x,y], \"outline\": [[x,y], ...] (3..=64 pad-local mm vertices), optional \"side\", \"terminal\", \"mechanical\", \"exposed_thermal\", \"paste_windows\": [{\"at\":[x,y],\"size\":[w,h]}]}", "optional": true},
+    "slots": {"type": "list", "help": "Milled slot objects: {\"number\", \"at\": [x,y], \"slot\": [w,h], optional \"land\": [w,h], \"plated\", \"terminal\"}", "optional": true},
+    "holes": {"type": "list", "help": "Unplated locating/mounting holes: {\"number\", \"at\": [x,y], \"diameter\": mm}", "optional": true},
+    "courtyard_mm": {"type": "list", "help": "Optional explicit datasheet courtyard [width_x, height_y] in mm enclosing max envelope and all pads", "optional": true}
+  },
+  "example": {
+    "name": "Bosch BME280 LGA-8",
+    "designator_prefix": "U",
+    "description": "Metal-lid cavity LGA-8 2.50x2.50x0.93mm",
+    "provenance": "BME280 datasheet pp. 42-43",
+    "package_code": "LGA-8",
+    "mounting": "surface_mount",
+    "envelope_mm": [2.50, 2.50, 0.93],
+    "envelope_max_mm": [2.50, 2.50, 1.00],
+    "terminals": [
+      {"designation": "1", "contact_mm": [0.975, 0.975]},
+      {"designation": "2", "contact_mm": [0.975, 0.325]}
+    ],
+    "pads": [
+      {"number": "1", "at": [1.025, 0.975], "size": [0.50, 0.35], "shape": "rect", "terminal": "1"},
+      {"number": "2", "at": [1.025, 0.325], "size": [0.50, 0.35], "shape": "rect", "terminal": "2"}
+    ]
+  }
+}
