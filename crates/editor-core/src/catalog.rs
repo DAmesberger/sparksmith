@@ -1356,6 +1356,55 @@ pub fn entries(project: &Project, drafts: &Drafts) -> Vec<CatalogEntry> {
     out
 }
 
+/// Build draft-overlay entries for published project lineages that ALSO have
+/// unpublished draft changes in `drafts`. Each pair `(pub_idx, overlay)`
+/// identifies the published entry in `base` that `overlay` replaces when
+/// searching with `include_drafts: true`, indexing the pending draft's updated
+/// `meta`, `specs`, `fields`, `packages`, `shapes`, `badges`, `manufacturer`,
+/// `mpn`, and `implements`.
+fn draft_overlays(
+    project: &Project,
+    drafts: &Drafts,
+    base: &[CatalogEntry],
+) -> Vec<(usize, CatalogEntry)> {
+    let library = &project.library;
+    let lookup = CatalogLookup::with_drafts(library, drafts);
+    let draft_implemented: BTreeSet<DefinitionId> = drafts
+        .items
+        .iter()
+        .filter_map(|d| match &d.definition {
+            crate::library::Definition::Part(part) => Some(part.component.id),
+            _ => None,
+        })
+        .collect();
+    let mut overlays = Vec::new();
+    for (idx, pub_entry) in base.iter().enumerate() {
+        if pub_entry.source != Source::Project || pub_entry.revision.is_none() || !pub_entry.draft {
+            continue;
+        }
+        let Some(draft) = drafts.get(pub_entry.lineage) else {
+            continue;
+        };
+        let mut overlay = match (pub_entry.kind, &draft.definition) {
+            (DefinitionKind::Part, crate::library::Definition::Part(part)) => {
+                part_entry(lookup, draft.id, pub_entry.revision, &draft.meta, part)
+            }
+            (DefinitionKind::Component, crate::library::Definition::Component(component)) => {
+                let mut e = entry_of(lookup, draft.id, pub_entry.revision, &draft.meta, component);
+                e.badges.mpn = pub_entry.badges.mpn || draft_implemented.contains(&draft.id);
+                e
+            }
+            _ => continue,
+        };
+        overlay.draft = true;
+        overlay.used = pub_entry.used;
+        overlay.origin = pub_entry.origin;
+        overlay.update = pub_entry.update.clone();
+        overlays.push((idx, overlay));
+    }
+    overlays
+}
+
 /// How a result matched its text, best first.
 #[derive(
     Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
@@ -2026,21 +2075,66 @@ impl Default for SearchOptions {
     }
 }
 
+/// Visibility of one indexed entry depending on `include_drafts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryVisibility {
+    /// Published entry without a draft overlay: visible regardless of `include_drafts`.
+    Always,
+    /// Published entry superseded by a draft overlay: visible only when `include_drafts == false`.
+    PublishedOnly,
+    /// Unpublished draft entry (draft-only lineage or draft overlay of a published lineage):
+    /// visible only when `include_drafts == true`, counted as hidden otherwise (unless its
+    /// published twin already matched).
+    DraftOnly { replaces: Option<usize> },
+}
+
 /// Entries with their folded text, pre-built BM25F/trigram ranking index,
 /// and the vocabulary their fields use.
 pub struct Index {
     entries: Vec<CatalogEntry>,
+    /// Number of base entries (published + draft-only); indices `base_len..`
+    /// hold draft overlays for published lineages with unpublished changes.
+    base_len: usize,
+    visibility: Vec<EntryVisibility>,
     folded: Vec<Folded>,
     rank: rank::RankIndex,
     vocabulary: Vocabulary,
 }
 
 impl Index {
-    pub fn new(mut entries: Vec<CatalogEntry>, vocabulary: Vocabulary) -> Result<Self> {
-        if entries.len() > MAX_INDEX_ENTRIES {
+    pub fn new(entries: Vec<CatalogEntry>, vocabulary: Vocabulary) -> Result<Self> {
+        Self::with_overlays(entries, Vec::new(), vocabulary)
+    }
+
+    fn with_overlays(
+        mut entries: Vec<CatalogEntry>,
+        overlays: Vec<(usize, CatalogEntry)>,
+        vocabulary: Vocabulary,
+    ) -> Result<Self> {
+        let base_len = entries.len();
+        if base_len > MAX_INDEX_ENTRIES {
             return Err(Error::Limit(format!(
                 "a catalog index holds at most {MAX_INDEX_ENTRIES} entries"
             )));
+        }
+        let mut visibility: Vec<EntryVisibility> = entries
+            .iter()
+            .map(|entry| {
+                if entry.revision.is_none() {
+                    EntryVisibility::DraftOnly { replaces: None }
+                } else {
+                    EntryVisibility::Always
+                }
+            })
+            .collect();
+        for (pub_idx, overlay) in overlays {
+            if let Some(slot) = visibility.get_mut(pub_idx) {
+                *slot = EntryVisibility::PublishedOnly;
+                entries.push(overlay);
+                visibility.push(EntryVisibility::DraftOnly {
+                    replaces: Some(pub_idx),
+                });
+            }
         }
         for entry in &mut entries {
             if !entry.reference_blocks.is_empty() {
@@ -2051,6 +2145,8 @@ impl Index {
         let rank = rank::RankIndex::build(&entries);
         Ok(Self {
             entries,
+            base_len,
+            visibility,
             folded,
             rank,
             vocabulary,
@@ -2059,7 +2155,13 @@ impl Index {
 
     /// The project's own index.
     pub fn of_project(project: &Project, drafts: &Drafts) -> Result<Self> {
-        Self::new(entries(project, drafts), Vocabulary::of(&project.library))
+        let base = entries(project, drafts);
+        let overlays = draft_overlays(project, drafts, &base);
+        Self::with_overlays(
+            base,
+            overlays,
+            Vocabulary::of_with_drafts(&project.library, drafts),
+        )
     }
 
     /// The project's entries followed by each source's, in `sources` order,
@@ -2100,7 +2202,8 @@ impl Index {
                 .find(|u| u.local.id == entry.lineage && entry.source == Source::Project)
                 .cloned();
         }
-        let mut vocabulary = Vocabulary::of(library);
+        let overlays = draft_overlays(project, drafts, &all);
+        let mut vocabulary = Vocabulary::of_with_drafts(library, drafts);
         for (index, source) in sources.iter().enumerate() {
             for field in Vocabulary::of(&source.fields).fields {
                 let Some(id) = merged_field_id(library, source, index, field.field) else {
@@ -2141,11 +2244,11 @@ impl Index {
                 all.push(entry);
             }
         }
-        Self::new(all, vocabulary)
+        Self::with_overlays(all, overlays, vocabulary)
     }
 
     pub fn entries(&self) -> &[CatalogEntry] {
-        &self.entries
+        &self.entries[..self.base_len]
     }
     pub fn vocabulary(&self) -> &Vocabulary {
         &self.vocabulary
@@ -2167,6 +2270,7 @@ impl Index {
     ) -> (Vec<(usize, EvalHit)>, Vec<Hidden>) {
         let mut out = Vec::new();
         let mut drafts = 0usize;
+        let mut matched_published: BTreeSet<usize> = BTreeSet::new();
         let plan = EvalPlan {
             query,
             meanings,
@@ -2174,13 +2278,28 @@ impl Index {
             skip,
         };
         for (i, (entry, folded)) in self.entries.iter().zip(&self.folded).enumerate() {
+            let vis = self.visibility[i];
+            if include_drafts && matches!(vis, EntryVisibility::PublishedOnly) {
+                continue;
+            }
             let Some(eval) = evaluate(entry, folded, i, &self.rank, &plan) else {
                 continue;
             };
-            if entry.revision.is_none() && !include_drafts {
-                drafts += 1;
-            } else {
-                out.push((i, eval));
+            match vis {
+                EntryVisibility::Always => {
+                    out.push((i, eval));
+                }
+                EntryVisibility::PublishedOnly => {
+                    matched_published.insert(i);
+                    out.push((i, eval));
+                }
+                EntryVisibility::DraftOnly { replaces } => {
+                    if include_drafts {
+                        out.push((i, eval));
+                    } else if replaces.is_none_or(|pub_idx| !matched_published.contains(&pub_idx)) {
+                        drafts += 1;
+                    }
+                }
             }
         }
         let hidden = (drafts > 0)

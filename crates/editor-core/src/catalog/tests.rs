@@ -3100,3 +3100,203 @@ fn bare_text_search_on_component_never_claims_mpn_match_chip() -> TestResult {
     }
     Ok(())
 }
+
+/// Regression for rank 131: published Part `39@1` with empty specs plus a
+/// pending draft Part reusing lineage `39` (`39@2`) that adds a `3.0–3.6 V`
+/// Supply voltage spec (on a draft-only field). With `include_drafts: true`,
+/// catalog search overlays the pending draft onto lineage `39` so `V:3.3V`,
+/// `V:3.0V`, and `V:3.6V` all match without duplicating the lineage; with
+/// `include_drafts: false`, the published `39@1` remains unchanged (empty specs)
+/// and `V:3.3V` reports the pending draft as hidden.
+#[test]
+fn include_drafts_overlays_pending_draft_part_specs_onto_published_lineage() -> TestResult {
+    use crate::commands::{LibraryCommand, Outcome, PartDatasheet, PrintedRating};
+    use crate::fields::{RatingKind, SpecMeaning};
+    use crate::library::{Definition, Published};
+    use crate::{Operation, Query, QueryResult};
+
+    let mut project = crate::model::Project::new(&crate::NewBoard::fixture());
+    let comp_id = project.allocate_definition()?;
+    let sym_id = project.allocate_definition()?;
+    let pkg_id = project.allocate_definition()?;
+    let fp_id = project.allocate_definition()?;
+    let bind_id = project.allocate_definition()?;
+    let part_id = project.allocate_definition()?;
+
+    for edit in build_multi_pin_definitions(
+        comp_id,
+        sym_id,
+        pkg_id,
+        fp_id,
+        bind_id,
+        Revision::FIRST,
+        "ESP32-S3-WROOM-1",
+        "Castellated-41",
+        41,
+        1.27,
+        [18.0, 25.5, 3.1],
+    )? {
+        match edit.definition {
+            Definition::Component(d) => project.library.components.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            Definition::Symbol(d) => project.library.symbols.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            Definition::Package(d) => project.library.packages.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            Definition::Footprint(d) => project.library.footprints.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            Definition::Binding(d) => project.library.bindings.push(Published {
+                id: edit.id,
+                revision: Revision::FIRST,
+                meta: edit.meta,
+                definition: d,
+            }),
+            _ => {}
+        }
+    }
+
+    // Published Part rev 1 with empty specs.
+    project.library.parts.push(Published {
+        id: part_id,
+        revision: Revision::FIRST,
+        meta: DefinitionMeta {
+            name: "Espressif Systems ESP32-S3-WROOM-1-N16R8".into(),
+            description: String::new(),
+            provenance: "preset".into(),
+        },
+        definition: PartDefinition {
+            manufacturer: "Espressif Systems".into(),
+            mpn: "ESP32-S3-WROOM-1-N16R8".into(),
+            component: ComponentRef::new(comp_id, Revision::FIRST),
+            binding: BindingRef::new(bind_id, Revision::FIRST),
+            ..PartDefinition::default()
+        },
+    });
+
+    let mut engine = Engine::from_file(EditorFile {
+        version: FILE_VERSION,
+        project,
+        drafts: Drafts::default(),
+    })?;
+
+    // Open a draft of the component (matching part-design workflow), then draft rev 2
+    // of the Part reusing lineage `part_id` with a 3.0–3.6 V Supply voltage spec.
+    engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftFrom {
+            revision: DefinitionRef {
+                kind: DefinitionKind::Component,
+                id: comp_id,
+                revision: Revision::FIRST,
+            },
+        }),
+    )?;
+    let Outcome::DraftCreated { id: drafted_id } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_id,
+            manufacturer: "Espressif".into(),
+            mpn: "ESP32-S3-WROOM-1-N16R8".into(),
+            binding: None,
+            datasheet: Some(Box::new(PartDatasheet {
+                title: "esp32-s3-wroom-1.pdf".into(),
+                ratings: vec![PrintedRating {
+                    field: "Supply voltage".into(),
+                    value: "3.0–3.6 V".into(),
+                    meaning: SpecMeaning::MinimumRating,
+                    kind: Some(RatingKind::OperatingRange),
+                    conditions: Vec::new(),
+                    citation: None,
+                }],
+            })),
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated".into());
+    };
+    assert_eq!(drafted_id, part_id, "must reuse published Part lineage");
+
+    let run_query = |q: &str, include_drafts: bool| -> std::result::Result<SearchReport, Box<dyn std::error::Error>> {
+        let QueryResult::Search(report) = engine.query(Query::Search {
+            query: q.into(),
+            limit: None,
+            include_drafts,
+            filters: Vec::new(),
+            natural_language: false,
+        })?
+        else {
+            return Err("expected SearchReport".into());
+        };
+        Ok(report)
+    };
+
+    // With include_drafts: true, typed voltage predicates find the pending draft overlay.
+    for q in ["V:3.0V", "V:3.3V", "V:3.6V"] {
+        let report = run_query(q, true)?;
+        assert_eq!(report.total, 1, "expected 1 hit for `{q}`: {report:?}");
+        let entry = &report.results[0].entry;
+        assert_eq!(entry.lineage, part_id);
+        assert!(entry.draft);
+        assert_eq!(entry.revision, Some(Revision::FIRST));
+        assert_eq!(entry.fields.len(), 1);
+        assert_eq!(entry.fields[0].label, "Supply voltage");
+    }
+    assert_eq!(run_query("V:5V", true)?.total, 0);
+
+    // Exact MPN search with include_drafts: true returns ONE overlaid Part (no duplicate) with specs.
+    let mpn_draft = run_query("mpn:ESP32-S3-WROOM-1-N16R8", true)?;
+    assert_eq!(mpn_draft.total, 1);
+    assert!(mpn_draft.hidden.is_empty());
+    assert_eq!(mpn_draft.results[0].entry.lineage, part_id);
+    assert!(mpn_draft.results[0].entry.draft);
+    assert_eq!(mpn_draft.results[0].entry.fields.len(), 1);
+
+    // With include_drafts: false, published 39@1 is returned unchanged (empty specs),
+    // and V:3.3V finds 0 visible + 1 hidden unpublished draft.
+    let v_pub = run_query("V:3.3V", false)?;
+    assert_eq!(v_pub.total, 0);
+    assert_eq!(
+        v_pub.hidden,
+        [Hidden {
+            reason: "unpublished draft".into(),
+            count: 1
+        }]
+    );
+
+    let mpn_pub = run_query("mpn:ESP32-S3-WROOM-1-N16R8", false)?;
+    assert_eq!(mpn_pub.total, 1);
+    assert!(
+        mpn_pub.hidden.is_empty(),
+        "already-visible lineage must not also be counted as hidden"
+    );
+    assert_eq!(mpn_pub.results[0].entry.lineage, part_id);
+    assert_eq!(mpn_pub.results[0].entry.revision, Some(Revision::FIRST));
+    assert!(mpn_pub.results[0].entry.draft);
+    assert!(mpn_pub.results[0].entry.fields.is_empty());
+
+    // Index::entries() remains deduplicated (no duplicate lineage rows).
+    let idx = Index::of_project(engine.project(), engine.drafts())?;
+    let part_rows = idx
+        .entries()
+        .iter()
+        .filter(|e| e.lineage == part_id)
+        .count();
+    assert_eq!(part_rows, 1);
+    Ok(())
+}

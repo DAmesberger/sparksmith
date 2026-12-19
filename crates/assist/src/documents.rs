@@ -288,6 +288,12 @@ struct LayoutTextOutput {
 /// Minimum horizontal gap (as a fraction of em size) that inserts a space.
 const WORD_GAP_RATIO: f64 = 0.18;
 
+/// Minimum vertical baseline gap (as a fraction of em size) that inserts a
+/// blank line (paragraph / table-row break). Tighter vertical jumps — such as
+/// wrapped multi-line table cells and 1.5x–2.0x body leading — emit a single
+/// `\n` so multi-line cells stay in one paragraph.
+const PARAGRAPH_GAP_RATIO: f64 = 2.2;
+
 /// Proportional advance estimate (in em units) for one Unicode scalar when a
 /// PDF font omits `/Widths` or reports `width <= 0.0` (common in embedded CAD
 /// and subsetted CID fonts). Used only when the font supplies no positive
@@ -431,7 +437,7 @@ impl pdf_extract::OutputDev for LayoutTextOutput {
             let ref_fs = fs.max(self.last_font_size).max(1.0);
             let dy = (y - self.last_y).abs();
             let mut broke_line = false;
-            if dy > ref_fs * 1.5 {
+            if dy > ref_fs * PARAGRAPH_GAP_RATIO {
                 self.out.push_str("\n\n");
                 broke_line = true;
             } else if dy > ref_fs * 0.5 && (x < self.last_end || dy > ref_fs * 0.8) {
@@ -2043,6 +2049,58 @@ BT /F1 12 Tf 72 720 Td (2 Pin configuration) Tj \
             .render_page_png("diagram.pdf", 2)
             .map_err(Error::Protocol)?;
         assert_eq!(png.get(0..8), Some(&b"\x89PNG\r\n\x1a\n"[..]));
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_table_cells_stay_in_paragraph_while_row_breaks_split() -> Result<()> {
+        // Synthetic electrical-characteristics table with:
+        // - wrapped multi-line table cells separated by ~1.51 * fs and ~1.8 * fs
+        //   (must emit single '\n', NOT '\n\n')
+        // - a genuine next table row separated by ~2.7 * fs (must emit '\n\n').
+        // Font size is 8.04 pt (matching typical datasheet tables).
+        let stream = "\
+BT /F1 8.04 Tf \
+1 0 0 1 91.10 623.38 Tm (VOUT) Tj \
+1 0 0 1 148.10 623.26 Tm (Output Voltage) Tj \
+1 0 0 1 422.50 629.38 Tm (VOUT) Tj \
+1 0 0 1 418.66 617.26 Tm (*98.5%) Tj \
+1 0 0 1 464.98 623.26 Tm (3.3) Tj \
+1 0 0 1 502.32 629.38 Tm (VOUT) Tj \
+1 0 0 1 496.20 617.26 Tm (*101.5%) Tj \
+1 0 0 1 551.28 623.26 Tm (V) Tj \
+1 0 0 1 84.14 601.42 Tm (IOUTMAX) Tj \
+1 0 0 1 148.10 601.30 Tm (Maximum Output Current) Tj \
+1 0 0 1 424.90 601.30 Tm (600) Tj \
+1 0 0 1 547.92 601.30 Tm (mA) Tj \
+1 0 0 1 84.14 587.00 Tm (Ambient) Tj \
+1 0 0 1 84.14 574.50 Tm (Temperature) Tj \
+1 0 0 1 200.00 574.50 Tm (-40 85 C) Tj \
+ET";
+        let pdf = raw_stream_pdf(&[stream]);
+        let pages = extract_page_text(Arc::new(pdf)).map_err(Error::Protocol)?;
+        assert_eq!(pages.len(), 1);
+        let text = &pages[0];
+
+        let paragraphs: Vec<&str> = text.split("\n\n").collect();
+        assert!(
+            paragraphs.iter().any(|p| p.contains("Output Voltage")
+                && p.contains("*98.5%")
+                && p.contains("3.3")
+                && p.contains("*101.5%")
+                && p.contains(" V")),
+            "wrapped table cell was split across a blank line:\n{text}"
+        );
+        assert!(
+            paragraphs.iter().any(|p| p.contains("IOUTMAX") && !p.contains("Output Voltage")),
+            "distinct table row at 2.7*fs gap lost its blank-line separation:\n{text}"
+        );
+        assert!(
+            paragraphs
+                .iter()
+                .any(|p| p.contains("Ambient\nTemperature -40 85 C")),
+            "wrapped 2-line label at 1.55*fs gap was split across a blank line:\n{text}"
+        );
         Ok(())
     }
 }
