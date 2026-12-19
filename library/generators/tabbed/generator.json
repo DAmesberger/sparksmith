@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "tabbed.wasm",
-    "sha256": "be1e40df1c295c152332af85c5090ed4e079ad8b80dd3f805016b80c830a0ed2"
+    "sha256": "fe1731f762a1db3fa8051dd331116f42c012abf8f0ae6414b93b8f370d68d6f3"
   },
   "name": "tabbed",
   "parts": [
@@ -17,7 +17,7 @@
       "file": "parts/tabbed-flat-rows.solidcraft",
       "licence": "MIT OR Apache-2.0",
       "provenance": "Original work, saved through SolidCraft's commands by `AUTHOR_ONLY=tabbed-flat-rows cargo test -p sparksmith-solidcraft --test author_parts -- --ignored`, at the SOT-666 starter values; the tabbed generator gives every input its value. Outline proportions follow STMicroelectronics DS4260 Rev 7 (SOT-666) and JEDEC flat-lead small-outline conventions; mould draft and rounds are estimated. Looked at, never copied: no vendor drawing, CAD model or EDA library data copied.",
-      "sha256": "202db2b95fdc125e2663fe45a2dc54ac4e1075fc0bc50ae5e28d6aeba1e1b2f9",
+      "sha256": "9e28de04215aa65e77b184780cd355dfb333863764c4a9b18fc9971574baddb7",
       "title": "Flat straight-lead small-outline package"
     },
     {

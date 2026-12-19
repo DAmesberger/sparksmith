@@ -158,6 +158,34 @@
       "model": false
     },
     {
+      "name": "mark_radius",
+      "expr": "min(max(0.08 * min(body_length, body_width), 0.04 mm), 0.3 mm)",
+      "unit": "mm",
+      "comment": "pin-1 laser dot radius",
+      "model": false
+    },
+    {
+      "name": "mark_depth",
+      "expr": "0.005 mm",
+      "unit": "mm",
+      "comment": "pin-1 laser dot depth",
+      "model": false
+    },
+    {
+      "name": "pin1_x",
+      "expr": "- body_length / 2 + draft_inset + edge_round + 2 * mark_radius",
+      "unit": "mm",
+      "comment": "pin-1 indicator centre x on the body top face",
+      "model": false
+    },
+    {
+      "name": "pin1_y",
+      "expr": "- body_width / 2 + draft_inset + edge_round + 2 * mark_radius",
+      "unit": "mm",
+      "comment": "pin-1 indicator centre y on the body top face",
+      "model": false
+    },
+    {
       "name": "marking_top_u",
       "expr": "0.8 * (body_length - 2 * draft_inset)",
       "unit": "mm",
@@ -779,10 +807,109 @@
     },
     {
       "id": 13,
+      "name": "pin 1 mark",
+      "suppressed": false,
+      "param_names": [
+        "d28",
+        "d29"
+      ],
+      "participants": [
+        "body"
+      ],
+      "type": "cylinder",
+      "base": [
+        "pin1_x",
+        "pin1_y",
+        "standoff + body_height - mark_depth"
+      ],
+      "axis": [0.0, 0.0, 1.0],
+      "radius": "mark_radius",
+      "height": "2 * mark_depth",
+      "operation": "cut"
+    },
+    {
+      "id": 14,
+      "name": "pin 1 dot",
+      "suppressed": false,
+      "body_names": [
+        "pin 1 dot"
+      ],
+      "requested_body_names": [
+        "pin 1 dot"
+      ],
+      "param_names": [
+        "d30",
+        "d31"
+      ],
+      "type": "cylinder",
+      "base": [
+        "pin1_x",
+        "pin1_y",
+        "standoff + body_height - mark_depth"
+      ],
+      "axis": [0.0, 0.0, 1.0],
+      "radius": "mark_radius",
+      "height": "mark_depth / 2",
+      "operation": "new_body"
+    },
+    {
+      "id": 15,
+      "name": "pin 1 sketch",
+      "suppressed": false,
+      "param_names": [
+        "d32"
+      ],
+      "type": "sketch",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "origin",
+          "name": "XY"
+        },
+        "distance": "standoff + body_height"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "p1",
+            "pos": [-0.5453512704568424, -0.3453512704568423],
+            "fixed": true,
+            "exprs": {
+              "x": "pin1_x",
+              "y": "pin1_y"
+            }
+          }
+        ],
+        "curves": [],
+        "constraints": [],
+        "counters": {}
+      }
+    },
+    {
+      "id": 16,
+      "name": "pin1",
+      "suppressed": false,
+      "type": "construction_point",
+      "def": {
+        "type": "at",
+        "point": {
+          "type": "sketch_point",
+          "sketch": 15,
+          "point": "p1"
+        }
+      }
+    },
+    {
+      "id": 17,
       "name": "marking-top",
       "suppressed": false,
       "param_names": [
-        "d28"
+        "d33"
       ],
       "type": "construction_plane",
       "plane": {
@@ -801,7 +928,7 @@
       }
     }
   ],
-  "next_id": 14,
+  "next_id": 18,
   "next_component_color_index": 0,
   "appearances": {
     "bodies": {
@@ -812,6 +939,16 @@
         "pbr": {
           "metallic": 0.0,
           "roughness": 0.45,
+          "dielectric_ior": 1.55
+        }
+      },
+      "pin 1 dot": {
+        "name": "epoxy-laser-marked",
+        "color": [134, 134, 137],
+        "opacity": 1.0,
+        "pbr": {
+          "metallic": 0.0,
+          "roughness": 0.75,
           "dielectric_ior": 1.55
         }
       },
