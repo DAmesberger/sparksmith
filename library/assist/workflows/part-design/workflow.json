@@ -50,7 +50,7 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "68e5c8ae8d99a885280792633b0c0b10db65499b333380f727795bbf2fb33c11"
+    "sha256": "77e936feed6bc9a79fc1e9ab81c6b7d763a62b6b4dac883a5ce1ce49e7b54364"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},

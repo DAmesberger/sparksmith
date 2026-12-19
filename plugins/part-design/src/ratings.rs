@@ -852,9 +852,33 @@ fn is_condition_operator(tok: &str) -> bool {
         || tok.ends_with(['=', '<', '>', '≤', '≥'])
 }
 
+/// True when the bare numeric token at `idx` belongs to a column whose
+/// trailing unit matches `unit` (skipping sibling numeric columns, slash/range
+/// separators, and `%` multipliers such as `VOUT *101.5%`), so unrelated
+/// column values (e.g. `3.0 3.6 V` on a `FR = 133MHz` row) are never mixed
+/// into `MHz` column checks.
+fn bare_number_matches_unit(tokens: &[&str], idx: usize, unit: &str) -> bool {
+    for j in (idx + 1)..tokens.len() {
+        let tok = tokens[j];
+        if parse_bare_decimal(tok).is_some()
+            || tok.ends_with('%')
+            || matches!(
+                tok,
+                "/" | "to" | "-" | "--" | "\u{2013}" | "\u{2014}" | "\u{2212}" | "\u{00b1}" | "N/A" | "n/a"
+            )
+            || tokens.get(j + 1).is_some_and(|next| next.ends_with('%'))
+        {
+            continue;
+        }
+        return tok.trim_end_matches([',', ';', '.']) == unit;
+    }
+    false
+}
+
 /// Extract numeric column values from `quote_slice` for range-bound and
 /// multi-variant column validation, skipping condition assignments (e.g.
-/// `TA = 25 °C`, `VIN = 4.3 V`) and parenthesized footnote markers (`(1)`).
+/// `TA = 25 °C`, `VIN = 4.3 V`), parenthesized footnote markers (`(1)`), and
+/// bare numbers belonging to columns with a different unit.
 fn extract_range_row_numbers(quote_slice: &str, unit: &str) -> Vec<Decimal> {
     let tokens: Vec<&str> = quote_slice.split_whitespace().collect();
     let mut out = Vec::new();
@@ -873,7 +897,7 @@ fn extract_range_row_numbers(quote_slice: &str, unit: &str) -> Vec<Decimal> {
             let followed_by_cond_unit = tokens
                 .get(i + 2)
                 .is_some_and(|t| matches!(*t, "≤" | "≥" | "<" | ">"));
-            if !followed_by_cond_unit {
+            if !followed_by_cond_unit && bare_number_matches_unit(&tokens, i, unit) {
                 out.push(v);
             }
             continue;
@@ -1104,9 +1128,9 @@ fn single_value_column_ok(
 }
 
 /// True when `left` ends with a condition assignment (`<SYM> =` or `<SYM> @`,
-/// e.g. `VIN = `, `IOUT = `, `TA = `) whose left-hand symbol is not the rating's
-/// own label or explicitly appears in `conditions`, so a test condition value
-/// like `VIN = 4.3V` can never be used as the rating value.
+/// e.g. `VIN = `, `IOUT = `, `TA = `, `fR = `) whose left-hand symbol is not
+/// the rating's own printed label (preserving symbol case so `FR` and `fR` stay
+/// distinct) or explicitly appears as a condition assignment in `conditions`.
 fn is_condition_rhs(left: &str, norm_label: &str, conditions: &[String]) -> bool {
     let trimmed = left.trim_end();
     let Some(before_op) = trimmed
@@ -1123,13 +1147,16 @@ fn is_condition_rhs(left: &str, norm_label: &str, conditions: &[String]) -> bool
     if lhs.is_empty() {
         return true;
     }
-    let lhs_compact = compact_condition(lhs);
-    if !lhs_compact.is_empty()
-        && conditions.iter().any(|c| {
-            let cc = compact_condition(c.trim().trim_start_matches('@').trim());
-            cc.contains(&format!("{lhs_compact}="))
+    if conditions.iter().any(|c| {
+        c.split('=').next().is_some_and(|cond_lhs| {
+            c.contains('=')
+                && cond_lhs
+                    .split_whitespace()
+                    .next_back()
+                    .map(|t| t.trim_matches(['(', ')', '[', ']', ',', ';', ':', '@']))
+                    .is_some_and(|sym| sym == lhs)
         })
-    {
+    }) {
         return true;
     }
     let label_last = norm_label
@@ -1137,7 +1164,7 @@ fn is_condition_rhs(left: &str, norm_label: &str, conditions: &[String]) -> bool
         .next_back()
         .map(|t| t.trim_matches(['(', ')', '[', ']', ',', ';', ':']))
         .unwrap_or("");
-    !lhs.eq_ignore_ascii_case(label_last)
+    lhs != label_last
 }
 
 /// Check that a token appears in `haystack` starting at or after `from` with
@@ -2620,6 +2647,44 @@ Output Voltage 2.5 3.3 3.6 4.5 5.0 5.5 V";
         );
         cond_only.conditions = vec!["VIN = 3.3V".into()];
         assert!(!cited(&cond_only, "Output Voltage VIN = 3.3V", "EXR-6"));
+
+        // Exact Winbond W25Q128JV p61 rows: case-sensitive `FR` vs `fR` symbols and
+        // `3.0 3.6 V` voltage column must not block `FR = 133MHz` / `FR = 104MHz`,
+        // while stealing `fR = 50MHz` under `label = "FR"` stays rejected.
+        let winbond_p61 = "\
+9.2 Operating Ranges
+PARAMETER SYMBOL CONDITIONS MIN MAX UNIT
+FR = 133MHz, fR = 50MHz 3.0 3.6 V
+Supply Voltage(1) VCC
+FR = 104MHz, fR = 50MHz 2.7 3.0 V";
+        let mut wb_133 = row(
+            "Frequency",
+            "maximum_limit",
+            "133MHz",
+            "FR",
+            61,
+            "FR = 133MHz,  fR = 50MHz 3.0 3.6 V",
+        );
+        wb_133.kind = "limit".into();
+        wb_133.conditions = vec!["3.0 3.6 V".into(), "fR = 50MHz".into()];
+        assert!(cited(&wb_133, winbond_p61, "W25Q128JVSIQ"));
+
+        let mut wb_104 = row(
+            "Frequency",
+            "maximum_limit",
+            "104MHz",
+            "FR",
+            61,
+            "FR = 104MHz,  fR = 50MHz 2.7 3.0 V",
+        );
+        wb_104.kind = "limit".into();
+        wb_104.conditions = vec!["2.7 3.0 V".into(), "fR = 50MHz".into()];
+        assert!(cited(&wb_104, winbond_p61, "W25Q128JVSIQ"));
+
+        // Stealing `fR = 50MHz` as `FR` must be rejected.
+        let mut wb_wrong_fr = wb_133.clone();
+        wb_wrong_fr.value = "50MHz".into();
+        assert!(!cited(&wb_wrong_fr, winbond_p61, "W25Q128JVSIQ"));
     }
 
     #[test]

@@ -430,11 +430,15 @@ fn a_message_with_an_at_file_fills_one_card_and_enter_runs_it() -> Fallible {
         assert_eq!(ax.app.workflow_cards.offers(), 1);
         ax.find(Role::TextInput, "Part name")?;
         // The model was told the file and its path with the message.
+        let pdf_path = pdf.display().to_string();
         let told = ax.app.assistant.history.iter().any(|m| {
             m.role == Speaker::User
                 && m.content.iter().any(|p| {
+                    matches!(p, Part::Text { text, .. } if text.contains("it's the EXR-22"))
+                })
+                && m.content.iter().any(|p| {
                     matches!(p, Part::Text { text, .. }
-                    if text.contains("@exr22.pdf: ") && text.contains("it's the EXR-22"))
+                    if text.contains("@exr22.pdf") && text.contains(&pdf_path))
                 })
         });
         assert!(told, "{:?}", ax.app.assistant.history);

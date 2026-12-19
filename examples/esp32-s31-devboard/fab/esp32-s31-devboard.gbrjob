@@ -77,9 +77,9 @@
     "Finish": "ENIG",
     "LayerNumber": 4,
     "ProjectId": {
-      "GUID": "9f292f3b-1890-8e7a-acc2-6d2ea56ca40c",
+      "GUID": "2ff2ca10-cb75-8dae-8c1c-a9aeb02a4f65",
       "Name": "ESP32-S31 dev board",
-      "Revision": "9f292f3b18907e7a"
+      "Revision": "2ff2ca10cb758dae"
     },
     "Size": {
       "X": 40.0,
