@@ -693,7 +693,15 @@ pub fn detect_continue_intent(message: &str) -> Option<StartStep> {
     }
 
     if mentions_board_or_workflow {
-        return Some(StartStep::AutoDetect);
+        let explicit_workflow = lower.contains("build-board")
+            || lower.contains("build board")
+            || contains_word_phrase(&lower, "workflow");
+        let starts_with_readonly_action = ["inspect ", "check ", "review ", "audit ", "explain "]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix));
+        if explicit_workflow || !starts_with_readonly_action {
+            return Some(StartStep::AutoDetect);
+        }
     }
 
     None
