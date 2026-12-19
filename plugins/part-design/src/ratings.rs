@@ -1187,6 +1187,111 @@ fn is_condition_rhs(left: &str, norm_label: &str, conditions: &[String]) -> bool
     lhs != label_last
 }
 
+fn is_grade_qualifier_word(word: &str) -> bool {
+    let clean = word
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "version"
+            | "versions"
+            | "grade"
+            | "grades"
+            | "variant"
+            | "variants"
+            | "option"
+            | "options"
+            | "commercial"
+            | "industrial"
+            | "automotive"
+            | "extended"
+            | "military"
+    )
+}
+
+fn is_non_ambient_thermal_line(line: &str) -> bool {
+    line.split_whitespace().any(|w| {
+        let clean = w
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        matches!(
+            clean.as_str(),
+            "storage" | "junction" | "case" | "lead" | "solder" | "soldering" | "tstg" | "tj"
+        )
+    })
+}
+
+/// Reject selecting one hardware grade/version option (e.g.
+/// `105 °C version: –40 ~ 105 °C` or `Industrial Plus –40 +105 °C`) without
+/// direct MPN evidence on the line, or selecting a temperature range when
+/// adjacent lines in the same paragraph list competing operating-temperature
+/// ranges with different bounds and no direct MPN match.
+fn unqualified_grade_variant_ok(
+    row: &Rating,
+    norm_value: &str,
+    line: &str,
+    page_lines: &[&str],
+    quote_line: usize,
+    mpn: &str,
+) -> bool {
+    if line.split_whitespace().any(|w| matches_mpn(w, mpn)) {
+        return true;
+    }
+    if row.label.split_whitespace().any(is_grade_qualifier_word)
+        || line.split_whitespace().any(is_grade_qualifier_word)
+    {
+        return false;
+    }
+    let Some((lo, hi, unit)) = parse_range_endpoints(norm_value) else {
+        return true;
+    };
+    let is_temp = unit == "°C";
+    let competes_with_sibling = |idx: usize| -> bool {
+        let sib = normalize_evidence(page_lines[idx]);
+        if sib.is_empty() || sib.split_whitespace().any(|w| matches_mpn(w, mpn)) {
+            return false;
+        }
+        let has_grade_word = sib.split_whitespace().any(is_grade_qualifier_word);
+        if !has_grade_word && (!is_temp || is_non_ambient_thermal_line(&sib)) {
+            return false;
+        }
+        let nums = extract_range_row_numbers(&sib, unit);
+        if nums.len() >= 2 {
+            let sib_lo = nums[0];
+            let sib_hi = nums[nums.len() - 1];
+            if sib_lo < sib_hi && (sib_lo != lo || sib_hi != hi) {
+                return true;
+            }
+        }
+        false
+    };
+    let mut up = quote_line;
+    let mut steps = 0usize;
+    while up > 0 && steps < 4 {
+        up -= 1;
+        if page_lines[up].trim().is_empty() {
+            break;
+        }
+        if competes_with_sibling(up) {
+            return false;
+        }
+        steps += 1;
+    }
+    let mut down = quote_line + 1;
+    steps = 0;
+    while down < page_lines.len() && steps < 4 {
+        if page_lines[down].trim().is_empty() {
+            break;
+        }
+        if competes_with_sibling(down) {
+            return false;
+        }
+        down += 1;
+        steps += 1;
+    }
+    true
+}
+
 /// Check that a token appears in `haystack` starting at or after `from` with
 /// safe numeric/unit boundaries so `13.3` never matches `3.3`, `− 3.3` never
 /// matches `3.3`, `VIN = 4.3V` never matches `4.3`, and `Vpp` / `mV` never
@@ -1432,6 +1537,14 @@ fn cited(row: &Rating, page: &str, mpn: &str) -> bool {
                 &row.meaning,
                 &line[quote_start..quote_end],
                 layout,
+            )
+            || !unqualified_grade_variant_ok(
+                row,
+                &norm_value,
+                line,
+                &page_lines,
+                quote_line,
+                mpn,
             )
         {
             return false;
@@ -2730,6 +2843,85 @@ FR = 104MHz, fR = 50MHz 2.7 3.0 V";
                 "expected separator `{sep}` to pass for `{line}`"
             );
         }
+
+        // Adjacent temperature grade/version bullets without direct MPN evidence
+        // (ESP32-S3-WROOM-1 p2) must be rejected so N16R8 cannot save the H4 105 °C grade,
+        // while the MPN-specific row in Table 1-1 passes and Supply voltage stays accepted.
+        let esp_p2 = "\
+Operating Conditions
+• Operating voltage/Power supply: 3.0 ~ 3.6 V
+• Operating ambient temperature:
+– 65 °C version: –40 ~ 65 °C
+– 85 °C version: –40 ~ 85 °C
+– 105 °C version: –40 ~ 105 °C";
+        let mut esp_p2_vcc = row(
+            "Supply voltage",
+            "minimum_rating",
+            "3.0–3.6 V",
+            "Operating voltage/Power supply",
+            2,
+            "Operating voltage/Power supply: 3.0 ~ 3.6 V",
+        );
+        esp_p2_vcc.kind = "operating_range".into();
+        assert!(cited(&esp_p2_vcc, esp_p2, "ESP32-S3-WROOM-1-N16R8"));
+
+        for (label, quote, val) in [
+            ("105 °C version", "105 °C version: –40 ~ 105 °C", "-40 to 105 °C"),
+            ("85 °C version", "85 °C version: –40 ~ 85 °C", "-40 to 85 °C"),
+            ("65 °C version", "65 °C version: –40 ~ 65 °C", "-40 to 65 °C"),
+        ] {
+            let mut grade = row("Operating temperature", "minimum_rating", val, label, 2, quote);
+            grade.kind = "operating_range".into();
+            assert!(
+                !cited(&grade, esp_p2, "ESP32-S3-WROOM-1-N16R8"),
+                "unqualified grade `{quote}` must be rejected without MPN match"
+            );
+            grade.conditions = vec![label.into()];
+            assert!(
+                !cited(&grade, esp_p2, "ESP32-S3-WROOM-1-N16R8"),
+                "unqualified grade `{quote}` must stay rejected even if copied into conditions"
+            );
+        }
+
+        // Direct MPN-qualified row in Table 1-1 passes for N16R8 and rejects H4.
+        let esp_t1 = "\
+ESP32-S3-WROOM-1-H4 –40 ~ 105 °C
+ESP32-S3-WROOM-1-N16R8 –40 ~ 65 °C";
+        let mut n16r8_temp = row(
+            "Operating temperature",
+            "minimum_rating",
+            "-40 to 65 °C",
+            "ESP32-S3-WROOM-1-N16R8",
+            3,
+            "ESP32-S3-WROOM-1-N16R8 –40 ~ 65 °C",
+        );
+        n16r8_temp.kind = "operating_range".into();
+        assert!(cited(&n16r8_temp, esp_t1, "ESP32-S3-WROOM-1-N16R8"));
+        let mut h4_temp = row(
+            "Operating temperature",
+            "minimum_rating",
+            "-40 to 105 °C",
+            "ESP32-S3-WROOM-1-H4",
+            3,
+            "ESP32-S3-WROOM-1-H4 –40 ~ 105 °C",
+        );
+        h4_temp.kind = "operating_range".into();
+        assert!(!cited(&h4_temp, esp_t1, "ESP32-S3-WROOM-1-N16R8"));
+
+        // Winbond p61 Industrial / Industrial Plus without MPN match are also rejected.
+        let wb_temp_page = "\
+Ambient Temperature, Industrial –40 +85 °C
+Operating Industrial Plus –40 +105 °C";
+        let mut wb_ind_plus = row(
+            "Operating temperature",
+            "minimum_rating",
+            "-40 to +105 °C",
+            "Industrial Plus",
+            61,
+            "Industrial Plus –40 +105 °C",
+        );
+        wb_ind_plus.kind = "operating_range".into();
+        assert!(!cited(&wb_ind_plus, wb_temp_page, "W25Q128JVSIQ"));
     }
 
     #[test]
