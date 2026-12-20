@@ -89,6 +89,13 @@ pub enum LibraryCommand {
         mpn: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binding: Option<DefinitionId>,
+        /// Optional concise factual device description for the Part's metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// Optional verified datasheet package code (e.g. `"VSSOP (DGS)"`) to
+        /// record on the pinned package draft's metadata when drafted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package_code: Option<String>,
         /// Optional datasheet and rated quantities. New fields are selected
         /// on the component draft in the same undo step.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -799,6 +806,8 @@ pub(crate) fn publish_orderable(
             mpn,
             None,
             None,
+            None,
+            None,
         )?);
     }
     if ids.is_empty() {
@@ -1022,15 +1031,81 @@ fn manufacturers_compatible(a: &str, b: &str) -> bool {
         || (words_b.len() < words_a.len() && words_a.starts_with(&words_b))
 }
 
+/// Record a verified datasheet package code (`Package code: <code>`) in the
+/// open Package draft pinned by `binding`, preserving any existing mechanical
+/// summary without duplicating the line. No-op when the package has no open draft.
+fn record_package_code_on_draft(
+    document: &mut Document,
+    binding: BindingRef,
+    code: &str,
+) -> Result<()> {
+    let pkg_ref = document
+        .drafts
+        .get(binding.id)
+        .filter(|d| d.pending() == Some(binding.revision))
+        .and_then(|d| match &d.definition {
+            Definition::Binding(b) => Some(b.package),
+            _ => None,
+        })
+        .or_else(|| {
+            document
+                .project
+                .library
+                .binding(binding)
+                .map(|b| b.definition.package)
+        });
+    let Some(pkg_ref) = pkg_ref else {
+        return Ok(());
+    };
+    let Some((mut pkg_meta, pkg_def)) = document.drafts.get(pkg_ref.id).and_then(|d| {
+        matches!(&d.definition, Definition::Package(_))
+            .then(|| (d.meta.clone(), d.definition.clone()))
+    }) else {
+        return Ok(());
+    };
+    const PREFIX: &str = "Package code:";
+    let already_recorded = pkg_meta.description.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed
+            .get(..PREFIX.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+            && trimmed[PREFIX.len()..].trim().eq_ignore_ascii_case(code)
+    });
+    if already_recorded {
+        return Ok(());
+    }
+    let code_line = format!("{PREFIX} {code}");
+    let updated = if pkg_meta.description.trim().is_empty() {
+        code_line
+    } else {
+        format!("{}\n{code_line}", pkg_meta.description.trim_end())
+    };
+    if updated.len() <= library::MAX_NOTE {
+        pkg_meta.description = updated;
+        drafts::edit(
+            Arc::make_mut(&mut document.drafts),
+            vec![DraftEdit {
+                id: pkg_ref.id,
+                meta: pkg_meta,
+                definition: pkg_def,
+            }],
+        )?;
+    }
+    Ok(())
+}
+
 /// `library.draft_part`: a new Part draft named "<manufacturer> <mpn>"
 /// pinning `component`'s draft (its pending revision) or latest revision
 /// and the binding that revision lists.
+#[allow(clippy::too_many_arguments)]
 fn draft_part_id(
     document: &mut Document,
     component: DefinitionId,
     manufacturer: &str,
     mpn: &str,
     binding: Option<DefinitionId>,
+    description: Option<&str>,
+    package_code: Option<&str>,
     datasheet: Option<&PartDatasheet>,
 ) -> Result<DefinitionId> {
     let (manufacturer, mpn) = (manufacturer.trim(), mpn.trim());
@@ -1132,7 +1207,7 @@ fn draft_part_id(
         (None, find_published(&compatible_part))
     };
 
-    let (meta, mut part) = match (&existing_draft, &existing_published) {
+    let (mut meta, mut part) = match (&existing_draft, &existing_published) {
         (Some((_, meta, existing)), _) | (_, Some((_, _, meta, existing))) => {
             let mut meta = meta.clone();
             meta.name = format!("{manufacturer} {mpn}");
@@ -1158,6 +1233,32 @@ fn draft_part_id(
             },
         ),
     };
+    if let Some(raw_desc) = description {
+        let trimmed = raw_desc.trim();
+        if !trimmed.is_empty() {
+            if trimmed
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            {
+                return Err(Error::Invalid(
+                    "library.draft_part: description must not contain control characters".into(),
+                ));
+            }
+            meta.description = trimmed.to_owned();
+        }
+    }
+    if let Some(raw_code) = package_code {
+        let code = raw_code.trim();
+        if !code.is_empty() {
+            if code.len() > 128 || !crate::ids::printable(code) {
+                return Err(Error::Invalid(
+                    "library.draft_part: package_code must be printable and at most 128 bytes"
+                        .into(),
+                ));
+            }
+            record_package_code_on_draft(document, binding, code)?;
+        }
+    }
     if let Some(sheet) = datasheet {
         apply_datasheet(document, &mut part, body, sheet)?;
     }
@@ -1350,6 +1451,8 @@ pub(crate) fn apply_library(
             manufacturer,
             mpn,
             binding,
+            description,
+            package_code,
             datasheet,
         } => {
             let id = draft_part_id(
@@ -1358,6 +1461,8 @@ pub(crate) fn apply_library(
                 &manufacturer,
                 &mpn,
                 binding,
+                description.as_deref(),
+                package_code.as_deref(),
                 datasheet.as_deref(),
             )?;
             Ok(Outcome::DraftCreated { id })

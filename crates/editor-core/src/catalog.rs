@@ -1020,6 +1020,9 @@ fn append_package_labels(
     if let Some(code) = generated.and_then(|g| derived_generator_package_code(&g.from)) {
         push_package_label_if_new(packages, &code);
     }
+    for code in package_norm::extract_declared_package_codes(&pkg_meta.description) {
+        push_package_label_if_new(packages, &code);
+    }
     for code in package_norm::extract_codes(&pkg_meta.description) {
         push_package_label_if_new(packages, &code);
     }

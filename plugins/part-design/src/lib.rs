@@ -997,6 +997,10 @@ pub struct State {
     /// none ([`publish::MakerRead`]).
     #[serde(default)]
     pub maker: publish::MakerRead,
+    /// Concise, factual one-line device description extracted from the
+    /// datasheet for the drafted manufacturer Part's metadata.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
 }
 
 /// A reply, an answer or a child's result the plugin reads, decoded; or
@@ -1804,6 +1808,29 @@ fn cut_to(text: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}…", &text[..end])
+}
+
+/// Sanitize an optional factual 1-line device description extracted from the
+/// datasheet: reject non-whitespace control characters, collapse inline
+/// whitespace, and bound cleanly to 240 bytes.
+pub(crate) fn clean_description(raw: &str) -> Option<String> {
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return None;
+    }
+    let mut collapsed = String::with_capacity(raw.len());
+    for word in raw.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(cut_to(&collapsed, 240))
 }
 
 /// The run's one-sentence summary at its end: what became of the part,
@@ -3131,6 +3158,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 number_search: 0,
                 number_best: [0, 0],
                 maker: publish::MakerRead::new(attempts(publish::KIND_MAKER)),
+                description: String::new(),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -4710,6 +4738,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         ratings: Vec<u32>,
                         #[serde(default)]
                         reference_circuit: u32,
+                        #[serde(default)]
+                        description: Option<String>,
                     }
                     let found = answers
                         .first()
@@ -4852,6 +4882,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 Some(why) => refused(&mut state, "pages", Phase::Pages, limit, why),
                                 None => {
                                     state.pages = pages;
+                                    if let Some(desc) = found
+                                        .description
+                                        .as_deref()
+                                        .and_then(clean_description)
+                                    {
+                                        state.description = desc;
+                                    }
                                     let settled = decision(
                                         "pages",
                                         KIND_PAGES,
@@ -6355,5 +6392,18 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn clean_description_bounds_whitespace_and_rejects_control_chars() {
+        assert_eq!(clean_description("   \n\t "), None);
+        assert_eq!(clean_description("bad\x07bell"), None);
+        assert_eq!(
+            clean_description("  36-V, 16-bit\n  I2C\tcurrent monitor  "),
+            Some("36-V, 16-bit I2C current monitor".into())
+        );
+        let long = "a".repeat(300);
+        let cleaned = clean_description(&long);
+        assert!(cleaned.as_deref().is_some_and(|s| s.len() <= 240));
     }
 }

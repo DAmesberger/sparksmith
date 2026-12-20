@@ -373,6 +373,7 @@ enum ColKind {
     Identity,
     Marking,
     Package,
+    Pins,
     Other,
 }
 
@@ -381,6 +382,10 @@ enum ColKind {
 struct OrderingSchema {
     cols: Vec<ColKind>,
     identity_col: usize,
+}
+
+fn col_of(schema: &OrderingSchema, kind: ColKind) -> Option<usize> {
+    schema.cols.iter().position(|c| *c == kind)
 }
 
 /// Strip trailing footnote superscript digits, dots, and line-wrap slashes
@@ -489,15 +494,23 @@ fn scan_header_columns(tokens: &[String], out: &mut Vec<ColKind>) -> usize {
         }
         if matches!(
             (t0, t1),
+            ("pin" | "lead", "count")
+        ) {
+            out.push(ColKind::Pins);
+            matched += 1;
+            i += 2;
+            continue;
+        }
+        if matches!(
+            (t0, t1),
             ("package" | "base" | "reel" | "order" | "packing" | "min" | "standard" | "std" | "spq", "qty" | "quantity")
                 | ("delivery", "mode" | "type")
                 | ("material", "type")
-                | ("lead", "finish" | "free" | "count")
+                | ("lead", "finish" | "free")
                 | ("ball", "material")
                 | ("msl", "rating" | "level")
                 | ("peak", "reflow")
                 | ("op" | "operating" | "ambient" | "junction" | "temp" | "temperature", "temp" | "temperature" | "range")
-                | ("pin", "count")
                 | ("packing" | "packaging", "type" | "mode" | "method" | "qty" | "quantity")
                 | ("output" | "supply", "voltage")
                 | ("eco", "plan")
@@ -536,13 +549,18 @@ fn scan_header_columns(tokens: &[String], out: &mut Vec<ColKind>) -> usize {
             i += 1;
             continue;
         }
+        if t0 == "pins" {
+            out.push(ColKind::Pins);
+            matched += 1;
+            i += 1;
+            continue;
+        }
         if matches!(
             t0,
             "density"
                 | "weight"
                 | "qty"
                 | "quantity"
-                | "pins"
                 | "packing"
                 | "packaging"
                 | "carrier"
@@ -847,11 +865,27 @@ fn package_family(text: &str) -> Option<&'static str> {
         if t.starts_with("sot-89") || t.starts_with("sot89") {
             return Some("sot89");
         }
-        if t == "sc70" || t.starts_with("sc-70") {
+        if t.starts_with("sc70")
+            || t.starts_with("sc-70")
+            || t.starts_with("sot-353")
+            || t.starts_with("sot-363")
+            || matches!(t, "sot353" | "sot363")
+        {
             return Some("sc70");
         }
-        if t.starts_with("sot-23") || t.starts_with("sot23") || matches!(t, "sot25" | "sot26") {
+        if t.starts_with("sot-23")
+            || t.starts_with("sot23")
+            || t.starts_with("tsot-23")
+            || t.starts_with("tsot23")
+            || matches!(t, "sot25" | "sot26")
+        {
             return Some("sot23");
+        }
+        if t.starts_with("sod-123") || t == "sod123" {
+            return Some("sod123");
+        }
+        if t.starts_with("do-214") || t.starts_with("do214") {
+            return Some("do214");
         }
         if t.starts_with("pdip") || t.starts_with("cdip") || t == "dip" || t.starts_with("dip-") {
             return Some("dip");
@@ -896,13 +930,13 @@ fn package_family(text: &str) -> Option<&'static str> {
         if t == "cfp" {
             return Some("cfp");
         }
-        if t.starts_with("ddpak") || t.starts_with("to-263") || t == "to263" {
+        if t.starts_with("ddpak") || t.starts_with("to-263") || t.starts_with("to263") {
             return Some("to263");
         }
-        if t.starts_with("dpak") || t.starts_with("to-252") || t == "to252" {
+        if t.starts_with("dpak") || t.starts_with("to-252") || t.starts_with("to252") {
             return Some("to252");
         }
-        if t.starts_with("to-220") || t == "to220" {
+        if t.starts_with("to-220") || t.starts_with("to220") {
             return Some("to220");
         }
     }
@@ -913,24 +947,13 @@ fn drafted_package_family(state: &State) -> Option<&'static str> {
     package_family(&state.code).or_else(|| package_family(&state.preset))
 }
 
-/// Extract an explicit pin count from a package code token (e.g. `SOIC-8` -> 8,
-/// `SOIC-16` -> 16, `SOT23-6L` -> 6, `WSON-8` -> 8, `TFBGA-24` -> 24) or from
-/// a `Package | Pins` separator immediately following the package chunk
-/// (e.g. `SOIC (D) | 16` -> 16).
-fn package_token_pins(token: &str) -> Option<u32> {
-    let low = token.to_lowercase();
-    if low == "sot25" {
-        return Some(5);
-    }
-    if low == "sot26" {
-        return Some(6);
-    }
-    let (_, tail) = low.rsplit_once('-')?;
-    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+/// Parse a pin-count suffix segment such as `"16"`, `"6l"`, `"8ep"`, `"5"`.
+fn parse_pin_segment(segment: &str) -> Option<u32> {
+    let digits: String = segment.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return None;
     }
-    let rest = &tail[digits.len()..];
+    let rest = &segment[digits.len()..];
     if !rest.is_empty() && !matches!(rest, "l" | "p" | "n" | "ep") {
         return None;
     }
@@ -938,7 +961,82 @@ fn package_token_pins(token: &str) -> Option<u32> {
     (2..=512).contains(&n).then_some(n)
 }
 
-fn extract_row_pins(line: &PageLine, pkg_chunk: RowChunk) -> Option<u32> {
+/// Extract an explicit pin count from a package code token while distinguishing
+/// JEDEC numeric outline family numbers (`TO-220`, `TO-263`, `TO-252`,
+/// `SOT-23`, `SOT-223`, `SOT-89`, `SC-70`, `SOD-123`, `DO-214`) from actual
+/// pin counts (`SOT-23-5` -> 5, `TO-220-3` -> 3, `SOIC-16` -> 16,
+/// `SOT23-6L` -> 6, `SOT25` -> 5, `SOT353` -> 5).
+fn package_token_pins(token: &str) -> Option<u32> {
+    let low = token.trim_matches('-').to_lowercase();
+    match low.as_str() {
+        "sot25" | "sot353" => return Some(5),
+        "sot26" | "sot363" => return Some(6),
+        _ => {}
+    }
+    let parts: Vec<&str> = low.split('-').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    if matches!(parts[0], "to" | "sot" | "tsot" | "sc" | "sod" | "do") {
+        // 2-segment JEDEC numeric outline (`TO-220`, `SOT-23`, `SC-70`, `SOD-123`, `DO-214`)
+        // encodes the outline family number, NOT a pin count. Only a 3rd segment
+        // (`SOT-23-5`, `SC-70-6`, `TO-263-5`, `TO-220-3`) encodes a pin count.
+        let pin_seg = parts.get(2)?;
+        return parse_pin_segment(pin_seg);
+    }
+    parse_pin_segment(parts[1])
+}
+
+/// Parse a standalone pure-digit pin-count chunk (`"3"`, `"5"`, `"16"`).
+fn chunk_pin_count(line: &PageLine, chunk: RowChunk) -> Option<u32> {
+    if chunk.end != chunk.start + 1 {
+        return None;
+    }
+    let tok = line.words.get(chunk.start)?;
+    if !is_pure_digits(tok) {
+        return None;
+    }
+    let n = tok.parse::<u32>().ok()?;
+    (2..=512).contains(&n).then_some(n)
+}
+
+fn extract_row_pins(
+    line: &PageLine,
+    chunks: &[RowChunk],
+    pkg_chunk: RowChunk,
+    pkg_chunk_idx: usize,
+    schema: Option<&OrderingSchema>,
+) -> Option<u32> {
+    // 1. Prioritize an explicit TI-style `Package (Code) | Pins` cell right
+    //    after the package chunk (e.g. `TO-220 (NDE) | 3`, `SOT-23 (DBV) | 5`).
+    if line.words.get(pkg_chunk.end).map(String::as_str) == Some("|")
+        && let Some(next) = line.words.get(pkg_chunk.end + 1)
+        && is_pure_digits(next)
+        && let Ok(n) = next.parse::<u32>()
+        && (2..=512).contains(&n)
+    {
+        return Some(n);
+    }
+    // 2. Prioritize an explicit `Pins` / `Pin Count` / `Lead Count` column in
+    //    the table schema before falling back to package-token parsing.
+    if let Some(s) = schema
+        && let Some(pins_col) = col_of(s, ColKind::Pins)
+    {
+        if chunks.len() == s.cols.len()
+            && let Some(&ch) = chunks.get(pins_col)
+            && let Some(n) = chunk_pin_count(line, ch)
+        {
+            return Some(n);
+        }
+        if pins_col > 0
+            && s.cols.get(pins_col - 1) == Some(&ColKind::Package)
+            && let Some(&ch) = chunks.get(pkg_chunk_idx + 1)
+            && let Some(n) = chunk_pin_count(line, ch)
+        {
+            return Some(n);
+        }
+    }
+    // 3. Fall back to pin count encoded directly inside the package token.
     if let Some(ws) = line.words.get(pkg_chunk.start..pkg_chunk.end) {
         for w in ws {
             if package_family(w).is_some()
@@ -947,15 +1045,6 @@ fn extract_row_pins(line: &PageLine, pkg_chunk: RowChunk) -> Option<u32> {
                 return Some(n);
             }
         }
-    }
-    // Check TI-style `Package (Code) | Pins` right after the package chunk.
-    if line.words.get(pkg_chunk.end).map(String::as_str) == Some("|")
-        && let Some(next) = line.words.get(pkg_chunk.end + 1)
-        && is_pure_digits(next)
-        && let Ok(n) = next.parse::<u32>()
-        && (2..=512).contains(&n)
-    {
-        return Some(n);
     }
     None
 }
@@ -967,6 +1056,7 @@ fn extract_row_pins(line: &PageLine, pkg_chunk: RowChunk) -> Option<u32> {
 fn extract_row_package_info(
     line: &PageLine,
     chunks: &[RowChunk],
+    schema: Option<&OrderingSchema>,
     skip_a: usize,
     skip_b: Option<usize>,
 ) -> (Option<&'static str>, Option<u32>) {
@@ -977,7 +1067,7 @@ fn extract_row_package_info(
         if let Some(ws) = line.words.get(ch.start..ch.end)
             && let Some(fam) = ws.iter().find_map(|w| package_family(w))
         {
-            return (Some(fam), extract_row_pins(line, *ch));
+            return (Some(fam), extract_row_pins(line, chunks, *ch, idx, schema));
         }
     }
     line.carried_package
@@ -998,11 +1088,14 @@ fn line_carried_package_update(
 ) -> Option<(Option<&'static str>, Option<u32>)> {
     let chunks = row_chunks(line);
     let mut found_pkg = None;
-    for ch in &chunks {
+    for (idx, ch) in chunks.iter().enumerate() {
         if let Some(ws) = line.words.get(ch.start..ch.end)
             && let Some(fam) = ws.iter().find_map(|w| package_family(w))
         {
-            found_pkg = Some((fam, extract_row_pins(line, *ch)));
+            found_pkg = Some((
+                fam,
+                extract_row_pins(line, &chunks, *ch, idx, Some(schema)),
+            ));
             break;
         }
     }
@@ -1184,7 +1277,8 @@ fn classify_in_ordering_row(
     };
     match col_kind {
         ColKind::Identity => {
-            let (row_package, row_pins) = extract_row_package_info(line, &chunks, id_chunk_idx, None);
+            let (row_package, row_pins) =
+                extract_row_package_info(line, &chunks, Some(schema), id_chunk_idx, None);
             RowColumnMatch::Identity {
                 row_package,
                 row_pins,
@@ -1192,7 +1286,7 @@ fn classify_in_ordering_row(
         }
         ColKind::Marking => {
             let (row_package, row_pins) =
-                extract_row_package_info(line, &chunks, id_chunk_idx, Some(c_idx));
+                extract_row_package_info(line, &chunks, Some(schema), id_chunk_idx, Some(c_idx));
             let obsolete = line
                 .words
                 .iter()
@@ -1206,7 +1300,7 @@ fn classify_in_ordering_row(
                 obsolete,
             }
         }
-        ColKind::Package | ColKind::Other => RowColumnMatch::OtherNonIdentity,
+        ColKind::Package | ColKind::Pins | ColKind::Other => RowColumnMatch::OtherNonIdentity,
     }
 }
 
@@ -5019,6 +5113,154 @@ mod tests {
             let _ = settle_number(&mut st, dec);
             assert_eq!(st.mpn, expected);
             assert!(st.review_notes.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_pins_column_and_jedec_outline_numbers_avoid_false_package_conflicts()
+    -> Result<(), String> {
+        // 1. JEDEC numeric-outline 2-segment and compact non-pin tokens must return None.
+        for outline in [
+            "TO-220", "TO-263", "TO-252", "SOT-23", "SOT-223", "SOT-89", "SC-70", "SOD-123",
+            "DO-214", "TSOT-23", "TO220", "SOT23", "SOT223", "SC70",
+        ] {
+            assert_eq!(
+                package_token_pins(outline),
+                None,
+                "outline-only token {outline} must not be parsed as pin count"
+            );
+        }
+
+        // 2. 3-segment JEDEC, genuine 2-segment pin counts, and compact pin aliases are preserved.
+        for (token, expected) in [
+            ("SOT-23-5", 5),
+            ("SOT-23-6", 6),
+            ("SC-70-6", 6),
+            ("TO-263-5", 5),
+            ("TO-220-3", 3),
+            ("SOIC-16", 16),
+            ("SO-8", 8),
+            ("TSSOP-24", 24),
+            ("WSON-8", 8),
+            ("TFBGA-24", 24),
+            ("DIP-18", 18),
+            ("SOT23-5", 5),
+            ("SOT23-6L", 6),
+            ("SOT89-5", 5),
+            ("SC70-5", 5),
+            ("SOT25", 5),
+            ("SOT26", 6),
+            ("SOT353", 5),
+            ("SOT363", 6),
+        ] {
+            assert_eq!(
+                package_token_pins(token),
+                Some(expected),
+                "expected {token} -> {expected} pins"
+            );
+        }
+
+        // 3. TI Package | Pins rows (TO-220 (NDE) | 3, SOT-23 (DBV) | 5, SOT-223 (DCY) | 4)
+        //    and explicit Pins-column / outline-only rows auto-verify cleanly.
+        let p23_ti_to220 = page(
+            23,
+            "Orderable part number Status Material type Package | Pins Package qty | Carrier RoHS Lead finish/ Ball material MSL rating/ Peak reflow Op temp (°C) Part marking\n\
+             LM7805CT/NOPB Active Production TO-220 (NDE) | 3 45 | TUBE ROHS Exempt SN Level-1-NA-UNLIM 0 to 125 LM340T5\n\
+             LM7805MP/NOPB Active Production SOT-223 (DCY) | 4 1000 | SMALL T&R Yes SN Level-1-260C-UNLIM 0 to 125 N00A\n\
+             LM7805S/NOPB Active Production TO-263 (KTT) | 3 45 | TUBE ROHS Exempt SN Level-3-245C-168 HR 0 to 125 LM340S\n\
+             LM7805MISMATCH/NOPB Active Production TO-220 (NDE) | 5 45 | TUBE ROHS Exempt SN Level-1-NA-UNLIM 0 to 125 LM340X",
+        );
+        let p45_ti_sot23 = page(
+            45,
+            "Orderable part number Status Material type Package | Pins Package qty | Carrier RoHS Lead finish/ Ball material MSL rating/ Peak reflow Op temp (°C) Part marking\n\
+             TPS7A2033PDBVR Active Production SOT-23 (DBV) | 5 3000 | LARGE T&R Yes NIPDAU Level-1-260C-UNLIM -40 to 125 2A5F\n\
+             TPS7A2033BAD3R Active Production SOT-23 (DBV) | 3 3000 | LARGE T&R Yes NIPDAU Level-1-260C-UNLIM -40 to 125 2A53",
+        );
+        let p10_explicit_pins = page(
+            10,
+            "Part Number Package Type Pins Packing\n\
+             EX-TO263-3 TO-263 3 Tube\n\
+             EX-SC70-6 SC-70 6 Reel\n\
+             EX-SOD123-2 SOD-123 2 Reel\n\
+             EX-SOT89-5 SOT89-5 5 Reel",
+        );
+        let p11_outline_only = page(
+            11,
+            "Part Number Package Packing\n\
+             EX-OUT-TO263 TO-263 Tube\n\
+             EX-OUT-SOT223 SOT-223 Reel\n\
+             EX-OUT-SC70 SC-70 Reel\n\
+             EX-OUT-SOD123 SOD-123 Reel\n\
+             EX-SOT89-5 SOT89-5 Reel\n\
+             EX-SO-8 SO-8 Reel\n\
+             EX-TFBGA-24 TFBGA-24 Tray",
+        );
+
+        for (part, expected, text, ord_page, draft_code, draft_pins) in [
+            ("Texas Instruments LM7805CT/NOPB", "LM7805CT/NOPB", &p23_ti_to220, 23, "TO-220 (NDE)", 3),
+            ("Texas Instruments LM7805MP/NOPB", "LM7805MP/NOPB", &p23_ti_to220, 23, "SOT-223", 4),
+            ("Texas Instruments LM7805S/NOPB", "LM7805S/NOPB", &p23_ti_to220, 23, "TO-263", 3),
+            ("Texas Instruments TPS7A2033PDBVR", "TPS7A2033PDBVR", &p45_ti_sot23, 45, "SOT-23 (DBV)", 5),
+            ("Example EX-TO263-3", "EX-TO263-3", &p10_explicit_pins, 10, "TO-263", 3),
+            ("Example EX-SC70-6", "EX-SC70-6", &p10_explicit_pins, 10, "SC-70-6", 6),
+            ("Example EX-SOD123-2", "EX-SOD123-2", &p10_explicit_pins, 10, "SOD-123", 2),
+            ("Example EX-OUT-TO263", "EX-OUT-TO263", &p11_outline_only, 11, "TO-263", 3),
+            ("Example EX-OUT-SOT223", "EX-OUT-SOT223", &p11_outline_only, 11, "SOT-223", 4),
+            ("Example EX-OUT-SC70", "EX-OUT-SC70", &p11_outline_only, 11, "SC-70", 5),
+            ("Example EX-OUT-SOD123", "EX-OUT-SOD123", &p11_outline_only, 11, "SOD-123", 2),
+        ] {
+            let mut st = crate::tests::started(part)?;
+            st.pages.document = "doc.pdf".into();
+            st.pages.ordering = ord_page;
+            st.code = draft_code.into();
+            st.terminals = draft_pins;
+            let dec = number_decision(&st, text, ord_page);
+            assert!(
+                single_verified(&dec).is_some(),
+                "expected {part} against {draft_code} ({draft_pins}-pin) to auto-verify without false conflict: {:?}",
+                dec.candidates
+            );
+            let _ = settle_number(&mut st, dec);
+            assert_eq!(st.mpn, expected);
+            assert!(st.review_notes.is_empty());
+        }
+
+        // 4. Negative controls: true pin-count or package-family mismatches MUST still block.
+        for (part, text, ord_page, draft_code, draft_pins) in [
+            ("Texas Instruments LM7805MISMATCH/NOPB", &p23_ti_to220, 23, "TO-220-3", 3),
+            ("Texas Instruments TPS7A2033BAD3R", &p45_ti_sot23, 45, "SOT-23-5", 5),
+            ("Example EX-SOT89-5", &p11_outline_only, 11, "SOT25", 5),
+            ("Example EX-SO-8", &p11_outline_only, 11, "SOT25", 5),
+            ("Example EX-TFBGA-24", &p11_outline_only, 11, "SOIC-8", 8),
+        ] {
+            let mut st = crate::tests::started(part)?;
+            st.pages.document = "doc.pdf".into();
+            st.pages.ordering = ord_page;
+            st.code = draft_code.into();
+            st.terminals = draft_pins;
+            let dec = number_decision(&st, text, ord_page);
+            assert!(
+                single_verified(&dec).is_none(),
+                "true mismatch {part} against {draft_code} ({draft_pins}-pin) must NOT auto-verify: {:?}",
+                dec.candidates
+            );
+            assert!(
+                dec.candidates[0]
+                    .evidence
+                    .iter()
+                    .any(|e| e.location == PACKAGE_MISMATCH_LOCATION),
+                "true mismatch {part} must carry PACKAGE_MISMATCH_LOCATION: {:?}",
+                dec.candidates
+            );
+            let reqs = settle_number(&mut st, dec);
+            let Some(Request::Decide { recommended, .. }) = reqs.first() else {
+                return Err(format!("expected Decide for mismatch {part}, got {reqs:?}"));
+            };
+            assert!(
+                recommended.is_empty(),
+                "true mismatch {part} must emit empty recommended, got {recommended:?}"
+            );
         }
         Ok(())
     }

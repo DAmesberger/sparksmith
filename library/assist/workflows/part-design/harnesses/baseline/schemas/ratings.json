@@ -4,6 +4,11 @@
     "ratings": {
       "type": "list",
       "help": "Up to sixteen objects with field, meaning (exact_nominal, minimum_rating, maximum_limit or typical), optional kind (nominal, capability, limit, operating_range or typical), page (positive integer), optional location (table/section), label, value including unit/sign/range, optional conditions (list of strings), and quote. Empty when none are unambiguous."
+    },
+    "description": {
+      "type": "text",
+      "help": "Optional concise, factual 1-line device description from the datasheet (max 240 chars).",
+      "optional": true
     }
   }
 }

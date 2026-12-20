@@ -1151,6 +1151,8 @@ fn publish_manufacturer_part(
             manufacturer: manufacturer.into(),
             mpn: mpn.into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )? {

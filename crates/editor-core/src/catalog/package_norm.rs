@@ -166,6 +166,121 @@ fn looks_like_package_code(token: &str) -> bool {
     false
 }
 
+/// Whether `token` on an explicit `"Package code: ..."` metadata line looks like
+/// a vendor package/drawing designator (e.g. `PW`, `DGS`, `DGS10`, `DBV`, `NDE`,
+/// `KTT`, `DGS0010A`, `VSSOP`), rejecting generic prose words and measurements.
+fn looks_like_declared_vendor_code(token: &str, in_parens: bool) -> bool {
+    let low = token.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "no" | "or"
+            | "and"
+            | "the"
+            | "for"
+            | "with"
+            | "pin"
+            | "pins"
+            | "lead"
+            | "leads"
+            | "pkg"
+            | "package"
+            | "type"
+            | "code"
+            | "case"
+            | "body"
+            | "smd"
+            | "smt"
+            | "tht"
+            | "mm"
+            | "mil"
+            | "ic"
+            | "na"
+            | "none"
+    ) {
+        return false;
+    }
+    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+    if has_digit {
+        // Reject measurements / counts such as `3mm`, `10-pin`, `8-lead`, `208mil`.
+        let is_unit_or_count = ["mm", "mil", "um", "pin", "pins", "lead", "leads"]
+            .iter()
+            .any(|suffix| {
+                low.strip_suffix(suffix).is_some_and(|head| {
+                    let h = head.trim_end_matches('-');
+                    !h.is_empty() && h.bytes().all(|b| b.is_ascii_digit())
+                })
+            });
+        return !is_unit_or_count;
+    }
+    let all_alpha = token.bytes().all(|b| b.is_ascii_alphabetic());
+    if !all_alpha {
+        return false;
+    }
+    let all_upper = token.bytes().all(|b| b.is_ascii_uppercase());
+    (all_upper && (2..=8).contains(&token.len()))
+        || (in_parens && (2..=6).contains(&token.len()))
+}
+
+/// Extract package family tokens and vendor drawing designators strictly from
+/// explicit `"Package code: ..."` metadata lines in `text` (e.g.
+/// `"Package code: VSSOP (DGS)"` -> `["VSSOP", "DGS"]`,
+/// `"Package code: TSSOP (PW)"` -> `["TSSOP", "PW"]`,
+/// `"Package code: TO-220 (NDE)"` -> `["TO-220", "NDE"]`).
+/// Never scans free-form prose outside `"Package code:"` lines.
+pub(crate) fn extract_declared_package_codes(text: &str) -> Vec<String> {
+    const PREFIX: &str = "Package code:";
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(head) = trimmed.get(..PREFIX.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(PREFIX) {
+            continue;
+        }
+        let value = trimmed[PREFIX.len()..].trim();
+        let mut depth = 0usize;
+        let mut start: Option<(usize, bool)> = None;
+        for (idx, ch) in value.char_indices() {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                if start.is_none() {
+                    start = Some((idx, depth > 0));
+                }
+            } else {
+                if let Some((s, in_parens)) = start.take() {
+                    let tok = value[s..idx].trim_matches('-');
+                    push_declared_token(&mut out, tok, in_parens);
+                }
+                if ch == '(' || ch == '[' {
+                    depth = depth.saturating_add(1);
+                } else if ch == ')' || ch == ']' {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+        }
+        if let Some((s, in_parens)) = start.take() {
+            let tok = value[s..].trim_matches('-');
+            push_declared_token(&mut out, tok, in_parens);
+        }
+    }
+    out
+}
+
+fn push_declared_token(out: &mut Vec<String>, tok: &str, in_parens: bool) {
+    if tok.len() < 2
+        || tok.len() > 24
+        || !tok.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return;
+    }
+    let recognized = is_known_package(tok)
+        || looks_like_package_code(tok)
+        || looks_like_declared_vendor_code(tok, in_parens);
+    if recognized && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(tok)) {
+        out.push(tok.to_owned());
+    }
+}
+
 /// Extract conventional package codes from free-text package descriptions
 /// (e.g. `"SOT-223"`, `"DIP-18"`, `"QFN-56"`, `"SOT25"`, `"SOT-23-5"`,
 /// `"SO-8"`, `"PLCC-4"`), ignoring plain prose words and bare numbers.
@@ -449,5 +564,56 @@ mod tests {
                 "unexpected {unwanted} in {extracted:?}"
             );
         }
+    }
+
+    #[test]
+    fn msop_vssop_dgs_aliases_and_declared_package_code_extraction() {
+        let _context = crate::library::standards::Context::fixture()
+            .ok()
+            .map(|c| c.enter());
+
+        // MSOP-10 <-> VSSOP-10 <-> DGS <-> DGS10 and family MSOP <-> VSSOP <-> uMAX.
+        for q in ["DGS", "DGS10", "VSSOP", "VSSOP-10", "VSSOP10", "MSOP", "MSOP-10", "uMAX-10"] {
+            assert!(
+                match_entry(&["MSOP-10".into()], &[], q).is_some(),
+                "expected MSOP-10 to match `{q}`"
+            );
+        }
+        // Symmetric family expansion for arbitrary pin counts (e.g. 12-pin).
+        assert!(match_entry(&["MSOP-12".into()], &[], "VSSOP-12").is_some());
+        assert!(match_entry(&["VSSOP-12".into()], &[], "MSOP-12").is_some());
+        // Negative controls: MSOP-10 / VSSOP (DGS) must not match DGK (MSOP-8) or SOIC-8.
+        for q in ["DGK", "MSOP-8", "VSSOP-8", "SOIC-8", "SO-8"] {
+            assert!(
+                match_entry(&["MSOP-10".into(), "VSSOP".into(), "DGS".into()], &[], q).is_none(),
+                "expected MSOP-10 / VSSOP (DGS) NOT to match `{q}`"
+            );
+        }
+
+        // Strict `"Package code: ..."` extraction picks up family + vendor codes only from
+        // declared lines and never extracts arbitrary 2-4 letter prose words.
+        let declared = extract_declared_package_codes(
+            "SO-10 0.5 mm, 3.0 × 3.0 mm body with OCP, UVLO, and IC protection.\n\
+             Package code: VSSOP (DGS)\n\
+             Package code: TSSOP (PW)\n\
+             Package code: SOT-23 (DBV)\n\
+             Package code: TO-220 (NDE)\n\
+             Package code: Plastic Small Outline 10-pin 3mm (DGS10)",
+        );
+        for want in ["VSSOP", "DGS", "TSSOP", "PW", "SOT-23", "DBV", "TO-220", "NDE", "DGS10"] {
+            assert!(
+                declared.iter().any(|c| c.eq_ignore_ascii_case(want)),
+                "missing {want} in {declared:?}"
+            );
+        }
+        for unwanted in ["OCP", "UVLO", "IC", "Plastic", "Small", "Outline", "10-pin", "3mm", "SO-10"] {
+            assert!(
+                !declared.iter().any(|c| c.eq_ignore_ascii_case(unwanted)),
+                "unexpected {unwanted} in {declared:?}"
+            );
+        }
+        assert!(
+            extract_declared_package_codes("High-side current monitor with I2C, UVLO, OCP and ESD.").is_empty()
+        );
     }
 }

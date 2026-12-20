@@ -90,6 +90,7 @@
     { "canonical": "SOIC-14", "aliases": ["SO-14", "SO14", "SOP-14", "SOP14", "SOIC14"] },
     { "canonical": "SOIC-16", "aliases": ["SO-16", "SO16", "SOP-16", "SOP16", "SOIC16"] },
     { "canonical": "MSOP-8", "aliases": ["MSOP8", "VSSOP-8", "VSSOP8", "DGK"] },
+    { "canonical": "MSOP-10", "aliases": ["MSOP10", "VSSOP-10", "VSSOP10", "DGS", "DGS10"] },
     { "canonical": "TSSOP-8", "aliases": ["TSSOP8", "PW-8"] },
     { "canonical": "TSSOP-14", "aliases": ["TSSOP14", "PW-14"] },
     { "canonical": "TSSOP-16", "aliases": ["TSSOP16", "PW-16"] },
@@ -114,6 +115,7 @@
     ["qfp", "lqfp", "tqfp", "pqfp", "hqfp"],
     ["bga", "fbga", "lfbga", "tfbga", "vfbga", "ufbga", "wlcsp", "csp"],
     ["soic", "so", "sop"],
+    ["msop", "vssop", "umax"],
     ["sot-23", "sot23", "tsot-23", "tsot23", "sot25", "sot26", "sc-74a", "dbv"]
   ],
   "unit_aliases": {

@@ -88,6 +88,10 @@ pub fn draft_params(state: &State) -> String {
         manufacturer: &'a str,
         mpn: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        package_code: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         datasheet: Option<Sheet<'a>>,
     }
     #[derive(Serialize)]
@@ -119,10 +123,22 @@ pub fn draft_params(state: &State) -> String {
         citation: Option<Citation>,
     }
     let title = title(&state.pages.document);
+    let description = {
+        let trimmed = state.description.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    };
+    let package_code = if state.code_none {
+        None
+    } else {
+        let trimmed = state.code.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    };
     json(&DraftPart {
         component: state.root_id,
         manufacturer: &state.manufacturer,
         mpn: &state.mpn,
+        description,
+        package_code,
         datasheet: valid_title(&state.pages.document).then(|| Sheet {
             title,
             ratings: state
@@ -224,6 +240,8 @@ pub fn modelled(state: &mut State, answers: &[String], _said: String) -> Vec<Req
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Read {
         ratings: Vec<Rating>,
+        #[serde(default)]
+        description: Option<String>,
     }
     let Some(read) = answers
         .first()
@@ -231,6 +249,14 @@ pub fn modelled(state: &mut State, answers: &[String], _said: String) -> Vec<Req
     else {
         return omit(state, "The model response could not be read.");
     };
+    if state.description.is_empty()
+        && let Some(desc) = read
+            .description
+            .as_deref()
+            .and_then(crate::clean_description)
+    {
+        state.description = desc;
+    }
     if read.ratings.is_empty() {
         return omit(state, "No unambiguous specifications were found.");
     }
@@ -1636,23 +1662,29 @@ pub fn replied(
             let pages = crate::rules::sections(&page.text);
             let rows = core::mem::take(&mut state.ratings.rows);
             state.ratings.text.clear();
-            let mut conflict_keys: Vec<(String, Vec<String>)> = Vec::new();
+            let mut conflict_keys: Vec<(String, String, Vec<String>)> = Vec::new();
             for row in &rows {
-                let key = (row.field.clone(), condition_key(&row.conditions));
+                let key = (
+                    row.field.clone(),
+                    row.meaning.clone(),
+                    condition_key(&row.conditions),
+                );
                 let row_val = compact_condition(&row.value);
                 let has_conflict = rows.iter().any(|other| {
                     other.field == key.0
-                        && condition_key(&other.conditions) == key.1
+                        && other.meaning == key.1
+                        && condition_key(&other.conditions) == key.2
                         && compact_condition(&other.value) != row_val
                 });
                 if has_conflict && !conflict_keys.iter().any(|k| k == &key) {
                     conflict_keys.push(key);
                 }
             }
-            for (field, conds) in &conflict_keys {
+            for (field, meaning, conds) in &conflict_keys {
                 let mut vals: Vec<&str> = Vec::new();
                 for r in &rows {
                     if r.field == *field
+                        && r.meaning == *meaning
                         && condition_key(&r.conditions) == *conds
                         && !vals.contains(&r.value.as_str())
                     {
@@ -1668,15 +1700,19 @@ pub fn replied(
                     "ratings.conflict",
                     None,
                     crate::pins::cut(format!(
-                        "Conflicting ratings for {field}{scope}: {}.",
+                        "Conflicting {meaning} ratings for {field}{scope}: {}.",
                         vals.join(" vs ")
                     )),
                 );
             }
-            let mut kept_keys: Vec<(String, Vec<String>)> = Vec::new();
+            let mut kept_keys: Vec<(String, String, Vec<String>)> = Vec::new();
             let mut omitted_any = !conflict_keys.is_empty();
             for row in &rows {
-                let key = (row.field.clone(), condition_key(&row.conditions));
+                let key = (
+                    row.field.clone(),
+                    row.meaning.clone(),
+                    condition_key(&row.conditions),
+                );
                 if conflict_keys.iter().any(|k| k == &key) {
                     continue;
                 }
@@ -3002,6 +3038,140 @@ Operating Industrial Plus –40 +105 °C";
                 .any(|n| n.code == "ratings.omitted" || n.code == "ratings.incomplete"),
             "{:?}",
             state.review_notes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn typical_and_max_same_field_ratings_coexist_while_same_meaning_conflicts_still_flag()
+    -> Result<(), String> {
+        use crate::{Event, step};
+        let reply = |id, view: &str| Event::Reply {
+            id,
+            view: view.into(),
+            handle: "doc_ina".into(),
+            cut: false,
+            revision: None,
+            refusal: None,
+        };
+
+        // 1. Typical (330 µA) + Maximum (420 µA) Quiescent current under identical conditions
+        //    must BOTH be preserved with zero ratings.conflict, and description + package_code
+        //    must flow cleanly into library.draft_part.
+        let mut state = crate::tests::started("Texas Instruments INA226AIDGSR")?;
+        state.pages.document = "ina226.pdf".into();
+        state.pages.ratings = vec![6];
+        state.manufacturer = "Texas Instruments".into();
+        state.mpn = "INA226AIDGSR".into();
+        state.code = "VSSOP (DGS)".into();
+        state.root_id = 25;
+        state.open.clear();
+
+        let reqs = start(&mut state);
+        let [Request::Call { id, .. }] = reqs.as_slice() else {
+            return Err(format!("expected ratings-read, got {reqs:?}"));
+        };
+        let (state, reqs) = step(Some(state), reply(*id, "{}"))?;
+        let [Request::Model { id, .. }] = reqs.as_slice() else {
+            return Err(format!("expected ratings-model, got {reqs:?}"));
+        };
+        let (state, reqs) = step(
+            Some(state),
+            Event::Model {
+                id: *id,
+                answers: vec![
+                    r#"{"description":"36-V, 16-bit, ultra-precise I2C output current/voltage/power monitor with alert","ratings":[{"field":"Quiescent current","meaning":"typical","kind":"typical","page":6,"location":"5.5","label":"Quiescent current","value":"330 µA","conditions":["TA = 25 °C","VS = 3.3 V"],"quote":"Quiescent current TA = 25 °C, VS = 3.3 V 330 420 µA"},{"field":"Quiescent current","meaning":"maximum_limit","kind":"limit","page":6,"location":"5.5","label":"Quiescent current","value":"420 µA","conditions":["TA = 25 °C","VS = 3.3 V"],"quote":"Quiescent current TA = 25 °C, VS = 3.3 V 330 420 µA"}]}"#.into(),
+                ],
+                handles: vec!["ans".into()],
+                refusals: Vec::new(),
+                usage: Default::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        let [Request::Data { id, .. }] = reqs.as_slice() else {
+            return Err(format!("expected ratings-cite, got {reqs:?}"));
+        };
+        let (state, reqs) = step(
+            Some(state),
+            reply(
+                *id,
+                r#"{"/text":"=== page 6 ===\nParameter Test Conditions Min Typ Max Unit\nIQ Quiescent current TA = 25 °C, VS = 3.3 V 330 420 µA"}"#,
+            ),
+        )?;
+        let [
+            Request::Call {
+                entry,
+                params,
+                dry_run: true,
+                ..
+            },
+        ] = reqs.as_slice()
+        else {
+            return Err(format!("expected dry_run draft_part, got {reqs:?}"));
+        };
+        assert_eq!(entry, "library.draft_part");
+        assert!(params.contains("330 µA") && params.contains("420 µA"), "{params}");
+        assert!(params.contains(r#""meaning":"typical""#), "{params}");
+        assert!(params.contains(r#""meaning":"maximum_limit""#), "{params}");
+        assert!(
+            params.contains(r#""package_code":"VSSOP (DGS)""#),
+            "expected package_code in draft_part params: {params}"
+        );
+        assert!(
+            params.contains(r#""description":"36-V, 16-bit, ultra-precise I2C output current/voltage/power monitor with alert""#),
+            "expected description in draft_part params: {params}"
+        );
+        assert!(
+            !state.review_notes.iter().any(|n| n.code == "ratings.conflict"),
+            "distinct meanings must not trigger ratings.conflict: {:?}",
+            state.review_notes
+        );
+
+        // 2. Negative control: two conflicting maximum_limit values for the same field
+        //    and operating conditions MUST still trigger ratings.conflict!
+        let mut st_bad = crate::tests::started("Texas Instruments INA226AIDGSR")?;
+        st_bad.pages.document = "ina226.pdf".into();
+        st_bad.pages.ratings = vec![6];
+        st_bad.manufacturer = "Texas Instruments".into();
+        st_bad.mpn = "INA226AIDGSR".into();
+        st_bad.root_id = 25;
+        st_bad.open.clear();
+
+        let reqs = start(&mut st_bad);
+        let [Request::Call { id, .. }] = reqs.as_slice() else {
+            return Err("expected ratings-read".into());
+        };
+        let (st_bad, reqs) = step(Some(st_bad), reply(*id, "{}"))?;
+        let [Request::Model { id, .. }] = reqs.as_slice() else {
+            return Err("expected ratings-model".into());
+        };
+        let (st_bad, reqs) = step(
+            Some(st_bad),
+            Event::Model {
+                id: *id,
+                answers: vec![
+                    r#"{"ratings":[{"field":"Quiescent current","meaning":"maximum_limit","kind":"limit","page":6,"location":"5.5","label":"Quiescent current","value":"400 µA","conditions":["TA = 25 °C"],"quote":"Quiescent current TA = 25 °C 400 µA"},{"field":"Quiescent current","meaning":"maximum_limit","kind":"limit","page":6,"location":"5.5","label":"Quiescent current","value":"420 µA","conditions":["TA = 25 °C"],"quote":"Quiescent current TA = 25 °C 420 µA"}]}"#.into(),
+                ],
+                handles: vec!["ans".into()],
+                refusals: Vec::new(),
+                usage: Default::default(),
+                samples: Vec::new(),
+            },
+        )?;
+        let [Request::Data { id, .. }] = reqs.as_slice() else {
+            return Err("expected ratings-cite".into());
+        };
+        let (st_bad, _reqs) = step(
+            Some(st_bad),
+            reply(
+                *id,
+                r#"{"/text":"=== page 6 ===\nQuiescent current TA = 25 °C 400 µA\nQuiescent current TA = 25 °C 420 µA"}"#,
+            ),
+        )?;
+        assert!(
+            st_bad.review_notes.iter().any(|n| n.code == "ratings.conflict"),
+            "same-meaning conflicting ratings must trigger ratings.conflict: {:?}",
+            st_bad.review_notes
         );
         Ok(())
     }

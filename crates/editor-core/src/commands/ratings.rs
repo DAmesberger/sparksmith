@@ -358,7 +358,7 @@ pub(crate) fn apply_datasheet(
         let conditions = collect_conditions(&rating.conditions, inline_conditions)?;
         let citation = validate_citation(rating.citation.as_ref())?;
         let cond_key = condition_key(&conditions);
-        if !seen_specs.insert((field.id, cond_key.clone())) {
+        if !seen_specs.insert((field.id, rating.meaning, cond_key.clone())) {
             return Err(Error::Invalid(format!(
                 "Repeated rating ‘{}’ for the same operating conditions",
                 rating.field
@@ -372,11 +372,11 @@ pub(crate) fn apply_datasheet(
             conditions,
             citation,
         };
-        if let Some(existing) = part
-            .specs
-            .iter_mut()
-            .find(|s| s.field.id == field.id && condition_key(&s.conditions) == cond_key)
-        {
+        if let Some(existing) = part.specs.iter_mut().find(|s| {
+            s.field.id == field.id
+                && s.meaning == rating.meaning
+                && condition_key(&s.conditions) == cond_key
+        }) {
             *existing = spec;
         } else {
             part.specs.push(spec);
@@ -456,6 +456,8 @@ mod tests {
                 manufacturer: manufacturer.into(),
                 mpn: mpn.into(),
                 binding: None,
+                description: None,
+                package_code: None,
                 datasheet: Some(Box::new(PartDatasheet {
                     title: title.into(),
                     ratings,
@@ -1412,6 +1414,134 @@ mod tests {
             ],
         );
         assert!(dup_same_cond.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn same_field_different_meanings_coexist_while_same_meaning_duplicates_fail() -> Result<()> {
+        // Item 6: Quiescent current Typical (or ExactNominal) + MaximumLimit under identical
+        // operating conditions must both persist and publish without PartSpecDuplicate.
+        for low_meaning in [SpecMeaning::Typical, SpecMeaning::ExactNominal] {
+            let (mut engine, comp) = demo_drafted_component()?;
+            let (part_id, part) = draft_part_with_ratings(
+                &mut engine,
+                comp,
+                "Texas Instruments",
+                "INA226AIDGSR",
+                "ina226.pdf",
+                vec![
+                    PrintedRating {
+                        field: "Quiescent current".into(),
+                        value: "330 µA".into(),
+                        meaning: low_meaning,
+                        kind: (low_meaning == SpecMeaning::Typical).then_some(RatingKind::Typical),
+                        conditions: vec!["TA = 25 °C".into(), "VS = 3.3 V".into()],
+                        citation: Some(SpecCitation {
+                            page: Some(6),
+                            location: Some("5.5".into()),
+                            quote: Some("Quiescent current 330 420 µA".into()),
+                        }),
+                    },
+                    PrintedRating {
+                        field: "Quiescent current".into(),
+                        value: "420 µA".into(),
+                        meaning: SpecMeaning::MaximumLimit,
+                        kind: Some(RatingKind::Limit),
+                        conditions: vec!["TA = 25 °C".into(), "VS = 3.3 V".into()],
+                        citation: Some(SpecCitation {
+                            page: Some(6),
+                            location: Some("5.5".into()),
+                            quote: Some("Quiescent current 330 420 µA".into()),
+                        }),
+                    },
+                ],
+            )?;
+            assert_eq!(part.specs.len(), 2);
+            assert!(part.specs.iter().any(|s| s.meaning == low_meaning));
+            assert!(part.specs.iter().any(|s| s.meaning == SpecMeaning::MaximumLimit));
+            // Publishing succeeds with zero PartSpecDuplicate findings.
+            engine.apply(
+                engine.revision(),
+                Operation::Library(LibraryCommand::Publish {
+                    drafts: vec![comp, part_id],
+                    close: true,
+                }),
+            )?;
+        }
+
+        // Negative control: two MaximumLimit ratings for Quiescent current under identical
+        // conditions must still be rejected by apply_datasheet AND PartDefinition::findings.
+        let (mut engine, comp) = demo_drafted_component()?;
+        let dup = draft_part_with_ratings(
+            &mut engine,
+            comp,
+            "Texas Instruments",
+            "INA226AIDGSR",
+            "ina226.pdf",
+            vec![
+                PrintedRating {
+                    field: "Quiescent current".into(),
+                    value: "400 µA".into(),
+                    meaning: SpecMeaning::MaximumLimit,
+                    kind: Some(RatingKind::Limit),
+                    conditions: vec!["TA = 25 °C".into()],
+                    citation: None,
+                },
+                PrintedRating {
+                    field: "Quiescent current".into(),
+                    value: "420 µA".into(),
+                    meaning: SpecMeaning::MaximumLimit,
+                    kind: Some(RatingKind::Limit),
+                    conditions: vec!["ta=25°c".into()],
+                    citation: None,
+                },
+            ],
+        );
+        assert!(dup.is_err());
+
+        // Also verify PartDefinition::findings directly flags PartSpecDuplicate on same meaning.
+        let (mut engine3, comp3) = demo_drafted_component()?;
+        let (part_id3, mut part3) = draft_part_with_ratings(
+            &mut engine3,
+            comp3,
+            "Texas Instruments",
+            "INA226AIDGSR",
+            "ina226.pdf",
+            vec![PrintedRating {
+                field: "Quiescent current".into(),
+                value: "420 µA".into(),
+                meaning: SpecMeaning::MaximumLimit,
+                kind: Some(RatingKind::Limit),
+                conditions: vec!["TA = 25 °C".into()],
+                citation: None,
+            }],
+        )?;
+        let second = part3.specs[0].clone();
+        part3.specs.push(second);
+        let meta3 = engine3
+            .drafts()
+            .get(part_id3)
+            .ok_or_else(|| Error::NotFound("part draft".into()))?
+            .meta
+            .clone();
+        engine3.apply(
+            engine3.revision(),
+            Operation::Library(LibraryCommand::Edit {
+                edits: vec![DraftEdit {
+                    id: part_id3,
+                    meta: meta3,
+                    definition: Definition::Part(Box::new(part3)),
+                }],
+            }),
+        )?;
+        let pub_res = engine3.apply(
+            engine3.revision(),
+            Operation::Library(LibraryCommand::Publish {
+                drafts: vec![comp3, part_id3],
+                close: true,
+            }),
+        );
+        assert!(pub_res.is_err(), "same (field, meaning, conditions) duplicate must block publish");
         Ok(())
     }
 }

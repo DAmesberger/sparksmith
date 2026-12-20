@@ -419,6 +419,8 @@ fn uncertain_rows_block_publishing_until_a_person_clears_them() -> Fallible<()> 
             manufacturer: "ExampleCo".into(),
             mpn: "EXL-48-QFN".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     );
@@ -790,6 +792,8 @@ fn datasheet_part_selects_typed_fields_atomically() -> Fallible<()> {
             manufacturer: "ExampleCo".into(),
             mpn: "EX-DEMO-R".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: Some(Box::new(PartDatasheet {
                 title: "EX-DEMO-R.pdf".into(),
                 ratings: vec![PrintedRating {
@@ -871,6 +875,8 @@ fn a_component_gets_its_manufacturer_part_as_a_draft() -> Fallible<()> {
             manufacturer: "ExampleCo".into(),
             mpn: " ".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     );
@@ -883,6 +889,8 @@ fn a_component_gets_its_manufacturer_part_as_a_draft() -> Fallible<()> {
             manufacturer: "ExampleCo".into(),
             mpn: "EX-DEMO-1".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )?

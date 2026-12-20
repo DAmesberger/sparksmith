@@ -2110,6 +2110,8 @@ fn draft_part_reuses_existing_lineage_and_populates_catalog_for_jobs_062() -> Te
             manufacturer: "  diodes incorporated ".into(),
             mpn: "ap2112k-3.3trg1 ".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )?;
@@ -2139,6 +2141,8 @@ fn draft_part_reuses_existing_lineage_and_populates_catalog_for_jobs_062() -> Te
             manufacturer: "Diodes Incorporated".into(),
             mpn: "AP2112K-3.3TRG1".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )?;
@@ -2250,6 +2254,8 @@ fn draft_only_part_resolves_draft_component_package_and_footprint_for_jobs_003()
             manufacturer: "STMicroelectronics".into(),
             mpn: "USBLC6-2SC6".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )?;
@@ -2357,6 +2363,8 @@ fn mpn_filter_excludes_generic_component_without_part_and_matches_real_part() ->
             manufacturer: "Texas Instruments".into(),
             mpn: "ULN2803ADWR".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )?;
@@ -2503,6 +2511,8 @@ fn draft_part_reuses_lineage_across_manufacturer_suffix_aliases_only() -> TestRe
             manufacturer: "Espressif".into(),
             mpn: "ESP32-S3-WROOM-1-N16R8".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )?
@@ -2519,6 +2529,8 @@ fn draft_part_reuses_lineage_across_manufacturer_suffix_aliases_only() -> TestRe
             manufacturer: "Espressif Systems (Shanghai) Co., Ltd.".into(),
             mpn: "ESP32-S3-WROOM-1-N16R8".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )?
@@ -2535,6 +2547,8 @@ fn draft_part_reuses_lineage_across_manufacturer_suffix_aliases_only() -> TestRe
             manufacturer: "Diodes".into(),
             mpn: "AP2112K-3.3TRG1".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )?
@@ -2551,6 +2565,8 @@ fn draft_part_reuses_lineage_across_manufacturer_suffix_aliases_only() -> TestRe
             manufacturer: "Onsemi".into(),
             mpn: "AP2112K-3.3TRG1".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )?
@@ -2567,6 +2583,8 @@ fn draft_part_reuses_lineage_across_manufacturer_suffix_aliases_only() -> TestRe
             manufacturer: "Espressif".into(),
             mpn: "ESP32-S3-WROOM-1-N16R8".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )?
@@ -2583,6 +2601,8 @@ fn draft_part_reuses_lineage_across_manufacturer_suffix_aliases_only() -> TestRe
             manufacturer: "Espressif".into(),
             mpn: "ESP32-S3-WROOM-1-N8R8".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )?
@@ -2930,6 +2950,8 @@ fn pkg_filter_matches_draft_parts_with_mpn_named_packages_without_false_positive
                 manufacturer: c.mfr.into(),
                 mpn: c.mpn.into(),
                 binding: None,
+                description: None,
+                package_code: None,
                 datasheet: None,
             }),
         )?;
@@ -3049,6 +3071,8 @@ fn bare_text_search_on_component_never_claims_mpn_match_chip() -> TestResult {
             manufacturer: "STMicroelectronics".into(),
             mpn: "USBLC6-2P6".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: None,
         }),
     )?;
@@ -3214,6 +3238,8 @@ fn include_drafts_overlays_pending_draft_part_specs_onto_published_lineage() -> 
             manufacturer: "Espressif".into(),
             mpn: "ESP32-S3-WROOM-1-N16R8".into(),
             binding: None,
+            description: None,
+            package_code: None,
             datasheet: Some(Box::new(PartDatasheet {
                 title: "esp32-s3-wroom-1.pdf".into(),
                 ratings: vec![PrintedRating {
@@ -3298,5 +3324,189 @@ fn include_drafts_overlays_pending_draft_part_specs_onto_published_lineage() -> 
         .filter(|e| e.lineage == part_id)
         .count();
     assert_eq!(part_rows, 1);
+    Ok(())
+}
+
+/// Regression for Item 5 (jobs/0432 INA226AIDGSR): `library.draft_part` preserves
+/// both a factual non-blank `description` on the Part and the verified datasheet
+/// `package_code` (`Package code: ...`) on the open Package draft so catalog
+/// search matches `pkg:DGS`, `pkg:VSSOP`, `pkg:VSSOP-10`, `pkg:MSOP`,
+/// `pkg:MSOP-10`, vendor drawing codes like `pkg:PW` / `pkg:NDE`, and plain-text
+/// description queries (`"current monitor"`), without false-matching `pkg:DGK`
+/// or `pkg:SOIC-8`.
+#[test]
+fn draft_part_description_and_declared_package_code_are_searchable() -> TestResult {
+    use crate::library::drafts;
+    use crate::{Engine, LibraryCommand, NewBoard, Operation, Outcome};
+
+    let _context = crate::library::standards::Context::fixture()?.enter();
+    let mut project = Project::new(&NewBoard::fixture());
+    let mut draft_store = Drafts::default();
+
+    let comp_dgs = project.allocate_definition()?;
+    let sym_dgs = project.allocate_definition()?;
+    let pkg_dgs = project.allocate_definition()?;
+    let fp_dgs = project.allocate_definition()?;
+    let bind_dgs = project.allocate_definition()?;
+    for mut edit in build_multi_pin_definitions(
+        comp_dgs,
+        sym_dgs,
+        pkg_dgs,
+        fp_dgs,
+        bind_dgs,
+        Revision::FIRST,
+        "INA226AIDGSR",
+        "INA226AIDGSR package",
+        10,
+        0.5,
+        [3.0, 4.9, 0.95],
+    )? {
+        if edit.id == pkg_dgs {
+            edit.meta.description =
+                "SO-10 0.5 mm, 3.0 × 3.0 mm body (customised): envelope 3.0 × 4.9 × 0.95 mm."
+                    .into();
+        }
+        drafts::create(
+            &mut draft_store,
+            &project.library,
+            edit.id,
+            None,
+            edit.meta,
+            edit.definition,
+        )?;
+    }
+
+    let comp_nde = project.allocate_definition()?;
+    let sym_nde = project.allocate_definition()?;
+    let pkg_nde = project.allocate_definition()?;
+    let fp_nde = project.allocate_definition()?;
+    let bind_nde = project.allocate_definition()?;
+    for mut edit in build_multi_pin_definitions(
+        comp_nde,
+        sym_nde,
+        pkg_nde,
+        fp_nde,
+        bind_nde,
+        Revision::FIRST,
+        "LM7805CT/NOPB",
+        "LM7805CT package",
+        3,
+        2.54,
+        [10.16, 4.5, 15.0],
+    )? {
+        if edit.id == pkg_nde {
+            edit.meta.description = "3-lead power package, 2.54 mm pitch.".into();
+        }
+        drafts::create(
+            &mut draft_store,
+            &project.library,
+            edit.id,
+            None,
+            edit.meta,
+            edit.definition,
+        )?;
+    }
+
+    let mut engine = Engine::from_file(EditorFile {
+        version: FILE_VERSION,
+        project,
+        drafts: draft_store,
+    })?;
+
+    let Outcome::DraftCreated { id: part_dgs } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_dgs,
+            manufacturer: "Texas Instruments".into(),
+            mpn: "INA226AIDGSR".into(),
+            binding: None,
+            description: Some(
+                "36-V, 16-bit, ultra-precise I2C output current/voltage/power monitor with alert"
+                    .into(),
+            ),
+            package_code: Some("VSSOP (DGS)".into()),
+            datasheet: None,
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated for INA226AIDGSR".into());
+    };
+
+    // Re-drafting without `description` preserves the existing description, and
+    // repeating the same `package_code` does not duplicate the Package code line.
+    let Outcome::DraftCreated { id: reused_dgs } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_dgs,
+            manufacturer: "Texas Instruments".into(),
+            mpn: "INA226AIDGSR".into(),
+            binding: None,
+            description: None,
+            package_code: Some("VSSOP (DGS)".into()),
+            datasheet: None,
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated on reuse".into());
+    };
+    assert_eq!(reused_dgs, part_dgs);
+    let pkg_desc = &engine
+        .drafts()
+        .get(pkg_dgs)
+        .ok_or("missing pkg draft")?
+        .meta
+        .description;
+    assert!(pkg_desc.contains("SO-10 0.5 mm"), "{pkg_desc}");
+    assert_eq!(
+        pkg_desc.matches("Package code: VSSOP (DGS)").count(),
+        1,
+        "must not duplicate Package code line: {pkg_desc}"
+    );
+
+    let Outcome::DraftCreated { id: part_nde } = engine.apply(
+        engine.revision(),
+        Operation::Library(LibraryCommand::DraftPart {
+            component: comp_nde,
+            manufacturer: "Texas Instruments".into(),
+            mpn: "LM7805CT/NOPB".into(),
+            binding: None,
+            description: Some("1.5-A 5-V fixed positive linear voltage regulator".into()),
+            package_code: Some("TO-220 (NDE)".into()),
+            datasheet: None,
+        }),
+    )?
+    else {
+        return Err("expected DraftCreated for LM7805CT/NOPB".into());
+    };
+
+    let idx = Index::of_project(engine.project(), engine.drafts())?;
+    for query in [
+        "kind:part pkg:DGS",
+        "kind:part pkg:VSSOP",
+        "kind:part pkg:VSSOP-10",
+        "kind:part pkg:MSOP",
+        "kind:part pkg:MSOP-10",
+        "kind:part current monitor",
+    ] {
+        let hit = search_with_drafts(&idx, query, true)?;
+        assert!(
+            hit.results.iter().any(|h| h.entry.lineage == part_dgs),
+            "expected INA226AIDGSR to match `{query}`: {hit:?}"
+        );
+    }
+    for unwanted in ["kind:part pkg:DGK", "kind:part pkg:SOIC-8", "kind:part pkg:NDE"] {
+        let hit = search_with_drafts(&idx, unwanted, true)?;
+        assert!(
+            !hit.results.iter().any(|h| h.entry.lineage == part_dgs),
+            "expected INA226AIDGSR NOT to match `{unwanted}`: {hit:?}"
+        );
+    }
+    for query in ["kind:part pkg:NDE", "kind:part pkg:TO-220", "kind:part linear regulator"] {
+        let hit = search_with_drafts(&idx, query, true)?;
+        assert!(
+            hit.results.iter().any(|h| h.entry.lineage == part_nde),
+            "expected LM7805CT/NOPB to match `{query}`: {hit:?}"
+        );
+    }
     Ok(())
 }

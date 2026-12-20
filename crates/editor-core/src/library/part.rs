@@ -36,7 +36,7 @@ pub struct PartDefinition {
     pub component: ComponentRef,
     /// The physical implementation, listed by `component`.
     pub binding: BindingRef,
-    /// Rated values, at most one per (field lineage, normalized operating conditions), each with its meaning.
+    /// Rated values, at most one per (field lineage, comparison meaning, normalized operating conditions).
     pub specs: Vec<RatedSpec>,
     pub references: Vec<Reference>,
     /// D3: offers are part of the revision.
@@ -270,7 +270,7 @@ impl PartDefinition {
                 ObjectRef::Definition { id: spec.field.id },
             ];
             let cond_key = normalized_spec_conditions(&spec.conditions);
-            if !seen.insert((spec.field.id, cond_key)) {
+            if !seen.insert((spec.field.id, spec.meaning, cond_key)) {
                 let detail = if spec.conditions.is_empty() {
                     format!(
                         "{} has more than one rated value.",
