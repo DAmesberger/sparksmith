@@ -13360,8 +13360,22 @@
         },
         {
           "key": "body_height_max",
-          "label": "Maximum body height (z)",
-          "help": "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+          "label": "Maximum body thickness (z, excluding standoff)",
+          "help": "Maximum moulded body thickness excluding standoff (JEDEC dimension A2); 0 uses body_height. For overall seated height including standoff (dimension A), use overall_height_max.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        },
+        {
+          "key": "overall_height_max",
+          "label": "Maximum overall seated height (z, including standoff)",
+          "help": "Maximum overall seated height from the PCB seating plane to the top of the package (JEDEC dimension A, including standoff); 0 when not given. Preserved in the package's maximum clearance envelope.",
           "type": {
             "length": {
               "min_nm": 0,
@@ -13374,7 +13388,7 @@
         },
         {
           "key": "body_height",
-          "label": "Body height",
+          "label": "Body thickness (excluding standoff)",
           "type": {
             "length": {
               "min_nm": 10000,
@@ -15261,6 +15275,7 @@
       "generator/gull-wing#body_length_max",
       "generator/gull-wing#body_width_max",
       "generator/gull-wing#body_height_max",
+      "generator/gull-wing#overall_height_max",
       "generator/gull-wing#body_height",
       "generator/gull-wing#standoff",
       "generator/gull-wing#span",
@@ -15318,15 +15333,15 @@
   },
   {
     "id": "generator/gull-wing#body_height",
-    "title": "Body height",
-    "summary": "Body height",
+    "title": "Body thickness (excluding standoff)",
+    "summary": "Body thickness (excluding standoff)",
     "since": "0.1.0",
     "facts": {
       "kind": "generator",
       "parameters": [
         {
           "key": "body_height",
-          "label": "Body height",
+          "label": "Body thickness (excluding standoff)",
           "type": {
             "length": {
               "min_nm": 10000,
@@ -15346,16 +15361,16 @@
   },
   {
     "id": "generator/gull-wing#body_height_max",
-    "title": "Maximum body height (z)",
-    "summary": "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+    "title": "Maximum body thickness (z, excluding standoff)",
+    "summary": "Maximum moulded body thickness excluding standoff (JEDEC dimension A2); 0 uses body_height. For overall seated height including standoff (dimension A), use overall_height_max.",
     "since": "0.3.3",
     "facts": {
       "kind": "generator",
       "parameters": [
         {
           "key": "body_height_max",
-          "label": "Maximum body height (z)",
-          "help": "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+          "label": "Maximum body thickness (z, excluding standoff)",
+          "help": "Maximum moulded body thickness excluding standoff (JEDEC dimension A2); 0 uses body_height. For overall seated height including standoff (dimension A), use overall_height_max.",
           "type": {
             "length": {
               "min_nm": 0,
@@ -15940,6 +15955,35 @@
           },
           "default": 0,
           "group": "marking",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/gull-wing"
+    ]
+  },
+  {
+    "id": "generator/gull-wing#overall_height_max",
+    "title": "Maximum overall seated height (z, including standoff)",
+    "summary": "Maximum overall seated height from the PCB seating plane to the top of the package (JEDEC dimension A, including standoff); 0 when not given. Preserved in the package's maximum clearance envelope.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "overall_height_max",
+          "label": "Maximum overall seated height (z, including standoff)",
+          "help": "Maximum overall seated height from the PCB seating plane to the top of the package (JEDEC dimension A, including standoff); 0 when not given. Preserved in the package's maximum clearance envelope.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 1000000000
+            }
+          },
+          "default": 0,
+          "group": "body",
           "tier": "advanced"
         }
       ],
@@ -22071,7 +22115,7 @@
               "ESP32-S3-WROOM-1-N4R8=N4R8",
               "ESP32-S3-WROOM-1-N8R8=N8R8",
               "ESP32-S3-WROOM-1-N16R8=N16R8",
-              "ESP32-S3-WROOM-1-N16R16VA7=N16R16VA7"
+              "ESP32-S3-WROOM-1-N16R16VA=N16R16VA"
             ],
             "mask_colour": "black",
             "pad_length": 850000,
@@ -22087,7 +22131,7 @@
               "Espressif Systems=ESP32-S3-WROOM-1-N4R8",
               "Espressif Systems=ESP32-S3-WROOM-1-N8R8",
               "Espressif Systems=ESP32-S3-WROOM-1-N16R8",
-              "Espressif Systems=ESP32-S3-WROOM-1-N16R16VA7"
+              "Espressif Systems=ESP32-S3-WROOM-1-N16R16VA"
             ],
             "pin_table": [
               "1=GND:power_input",
@@ -22233,7 +22277,7 @@
               "ESP32-S3-WROOM-1U-N4R8=N4R8",
               "ESP32-S3-WROOM-1U-N8R8=N8R8",
               "ESP32-S3-WROOM-1U-N16R8=N16R8",
-              "ESP32-S3-WROOM-1U-N16R16VA7=N16R16VA7"
+              "ESP32-S3-WROOM-1U-N16R16VA=N16R16VA"
             ],
             "mask_colour": "black",
             "pad_length": 850000,
@@ -22249,7 +22293,7 @@
               "Espressif Systems=ESP32-S3-WROOM-1U-N4R8",
               "Espressif Systems=ESP32-S3-WROOM-1U-N8R8",
               "Espressif Systems=ESP32-S3-WROOM-1U-N16R8",
-              "Espressif Systems=ESP32-S3-WROOM-1U-N16R16VA7"
+              "Espressif Systems=ESP32-S3-WROOM-1U-N16R16VA"
             ],
             "pin_table": [
               "1=GND:power_input",
@@ -25852,7 +25896,7 @@
         {
           "key": "body_height_max",
           "label": "Maximum body height (z)",
-          "help": "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+          "help": "Maximum overall seated body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package's maximum clearance envelope.",
           "type": {
             "length": {
               "min_nm": 0,
@@ -28410,7 +28454,7 @@
   {
     "id": "generator/no-lead#body_height_max",
     "title": "Maximum body height (z)",
-    "summary": "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+    "summary": "Maximum overall seated body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package's maximum clearance envelope.",
     "since": "0.3.3",
     "facts": {
       "kind": "generator",
@@ -28418,7 +28462,7 @@
         {
           "key": "body_height_max",
           "label": "Maximum body height (z)",
-          "help": "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+          "help": "Maximum overall seated body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package's maximum clearance envelope.",
           "type": {
             "length": {
               "min_nm": 0,
@@ -39229,7 +39273,7 @@
         },
         {
           "key": "body_height",
-          "label": "Body height (radial, DIP, TO)",
+          "label": "Body thickness (radial, DIP, TO, excluding standoff)",
           "type": {
             "length": {
               "min_nm": 200000,
@@ -39351,8 +39395,8 @@
         },
         {
           "key": "body_height_max",
-          "label": "Maximum body height (radial, DIP, TO)",
-          "help": "Maximum body height from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+          "label": "Maximum body thickness (radial, DIP, TO, excluding standoff)",
+          "help": "Maximum moulded body thickness excluding standoff from the drawing's tolerance; 0 uses body_height. For overall seated height including standoff, use overall_height_max.",
           "type": {
             "length": {
               "min_nm": 0,
@@ -39369,6 +39413,20 @@
               "axial"
             ]
           }
+        },
+        {
+          "key": "overall_height_max",
+          "label": "Maximum overall seated height (z, including standoff)",
+          "help": "Maximum overall seated height from the PCB seating plane to the top of the package (including standoff); 0 when not given. Preserved in the package's maximum clearance envelope.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 100000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
         },
         {
           "key": "symbol",
@@ -40094,6 +40152,7 @@
       "generator/tht#body_width_max",
       "generator/tht#body_diameter_max",
       "generator/tht#body_height_max",
+      "generator/tht#overall_height_max",
       "generator/tht#symbol",
       "generator/tht#resistor_style",
       "generator/tht#marking_height",
@@ -40246,15 +40305,15 @@
   },
   {
     "id": "generator/tht#body_height",
-    "title": "Body height (radial, DIP, TO)",
-    "summary": "Body height (radial, DIP, TO)",
+    "title": "Body thickness (radial, DIP, TO, excluding standoff)",
+    "summary": "Body thickness (radial, DIP, TO, excluding standoff)",
     "since": "0.1.0",
     "facts": {
       "kind": "generator",
       "parameters": [
         {
           "key": "body_height",
-          "label": "Body height (radial, DIP, TO)",
+          "label": "Body thickness (radial, DIP, TO, excluding standoff)",
           "type": {
             "length": {
               "min_nm": 200000,
@@ -40281,16 +40340,16 @@
   },
   {
     "id": "generator/tht#body_height_max",
-    "title": "Maximum body height (radial, DIP, TO)",
-    "summary": "Maximum body height from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+    "title": "Maximum body thickness (radial, DIP, TO, excluding standoff)",
+    "summary": "Maximum moulded body thickness excluding standoff from the drawing's tolerance; 0 uses body_height. For overall seated height including standoff, use overall_height_max.",
     "since": "0.3.3",
     "facts": {
       "kind": "generator",
       "parameters": [
         {
           "key": "body_height_max",
-          "label": "Maximum body height (radial, DIP, TO)",
-          "help": "Maximum body height from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+          "label": "Maximum body thickness (radial, DIP, TO, excluding standoff)",
+          "help": "Maximum moulded body thickness excluding standoff from the drawing's tolerance; 0 uses body_height. For overall seated height including standoff, use overall_height_max.",
           "type": {
             "length": {
               "min_nm": 0,
@@ -40723,6 +40782,35 @@
             "length": {
               "min_nm": 0,
               "max_nm": 20000000
+            }
+          },
+          "default": 0,
+          "group": "body",
+          "tier": "advanced"
+        }
+      ],
+      "presets": []
+    },
+    "related": [
+      "generator/tht"
+    ]
+  },
+  {
+    "id": "generator/tht#overall_height_max",
+    "title": "Maximum overall seated height (z, including standoff)",
+    "summary": "Maximum overall seated height from the PCB seating plane to the top of the package (including standoff); 0 when not given. Preserved in the package's maximum clearance envelope.",
+    "since": "0.3.3",
+    "facts": {
+      "kind": "generator",
+      "parameters": [
+        {
+          "key": "overall_height_max",
+          "label": "Maximum overall seated height (z, including standoff)",
+          "help": "Maximum overall seated height from the PCB seating plane to the top of the package (including standoff); 0 when not given. Preserved in the package's maximum clearance envelope.",
+          "type": {
+            "length": {
+              "min_nm": 0,
+              "max_nm": 100000000
             }
           },
           "default": 0,

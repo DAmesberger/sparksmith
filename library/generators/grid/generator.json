@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "grid.wasm",
-    "sha256": "d24ec824659c99f3d2e4301ccb066f0168b5d754f1f26f1c452ec38bb05fb333"
+    "sha256": "33fbe4013db144ecb4c9eba015afae01dbcc429148e819b705dcd096d2b8f884"
   },
   "name": "grid",
   "parts": [
@@ -10,28 +10,28 @@
       "file": "parts/grid-ball.solidcraft",
       "licence": "MIT OR Apache-2.0",
       "provenance": "Original work: the in-code grid builder's construction (crates/solidcraft-integration/src/models/grid.rs, retired with these files) made parametric in its counts, saved through SolidCraft's commands by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` at a 4 × 5 grid of 0.8 mm on a 5 × 4 mm body; the grid generator gives every parameter its value. Matrix, pitch, body and contact sizes are the generator's (the grid starter rows: JEDEC fine-pitch BGA conventions, typical values); land thickness, edge round and A1 dimple are estimated. No vendor drawing or EDA/CAD library data copied.",
-      "sha256": "f08a33e3b1d6910a9009ccbcdd4708af29697c8f628a911f0036bb8fd4a12224",
+      "sha256": "d5aa30470a1a008f830360a180cff4a8da96b08be6fd1d89871c4622b2f24b0a",
       "title": "Ball grid array"
     },
     {
       "file": "parts/grid-ball-voids.solidcraft",
       "licence": "MIT OR Apache-2.0",
       "provenance": "Original work: the in-code grid builder's construction (crates/solidcraft-integration/src/models/grid.rs, retired with these files) made parametric in its counts, saved through SolidCraft's commands by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` at a 4 × 5 grid of 0.8 mm on a 5 × 4 mm body, rows B–C and columns 2–4 empty; the grid generator gives every parameter its value. Matrix, pitch, body and contact sizes are the generator's (the grid starter rows: JEDEC fine-pitch BGA conventions, typical values); land thickness, edge round and A1 dimple are estimated. No vendor drawing or EDA/CAD library data copied.",
-      "sha256": "6fc6ad306ccc668a8e7cccac414dc1786a96e7e16b4bcc3722fb4b2d59db962e",
+      "sha256": "2e0c18419bbd7aa3f526aae36e4b58b49bfb7afb6bd88f916bb91f76b9b1cd6d",
       "title": "Ball grid array with empty positions"
     },
     {
       "file": "parts/grid-land.solidcraft",
       "licence": "MIT OR Apache-2.0",
       "provenance": "Original work: the in-code grid builder's construction (crates/solidcraft-integration/src/models/grid.rs, retired with these files) made parametric in its counts, saved through SolidCraft's commands by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` at a 4 × 5 grid of 0.8 mm on a 5 × 4 mm body; the grid generator gives every parameter its value. Matrix, pitch, body and contact sizes are the generator's (the grid starter rows: JEDEC fine-pitch BGA conventions, typical values); lands flush with the underside, as the no-lead LGA's after ADXL343 CC-14-1; land thickness, edge round and A1 dimple are estimated. No vendor drawing or EDA/CAD library data copied.",
-      "sha256": "deb51f4b187802139fbf3d71561168564b8722ace03ba9b4c1113f8175eff20f",
+      "sha256": "af57c4faee83e9444885e4080443bde0d7e202786126de7ba581f74a6e5860e5",
       "title": "Land grid array"
     },
     {
       "file": "parts/grid-land-voids.solidcraft",
       "licence": "MIT OR Apache-2.0",
       "provenance": "Original work: the in-code grid builder's construction (crates/solidcraft-integration/src/models/grid.rs, retired with these files) made parametric in its counts, saved through SolidCraft's commands by `cargo test -p sparksmith-solidcraft --test author_parts -- --ignored` at a 4 × 5 grid of 0.8 mm on a 5 × 4 mm body, rows B–C and columns 2–4 empty; the grid generator gives every parameter its value. Matrix, pitch, body and contact sizes are the generator's (the grid starter rows: JEDEC fine-pitch BGA conventions, typical values); lands flush with the underside, as the no-lead LGA's after ADXL343 CC-14-1; land thickness, edge round and A1 dimple are estimated. No vendor drawing or EDA/CAD library data copied.",
-      "sha256": "6ecfdbe31edd8176580ae2aa1aece8c0c23f340099b9d838ac0ba425dbfb78be",
+      "sha256": "64842ba2b53ec7f17ae17629386b8267f57182db6c806d0ecf2983911943cc84",
       "title": "Land grid array with empty positions"
     }
   ]

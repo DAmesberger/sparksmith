@@ -1,10 +1,5 @@
 {
-  "format": "solidcraft/66",
-  "format_pending": [
-    "component-pattern",
-    "path-pattern-start-point",
-    "sheet-unfold-fixed-point"
-  ],
+  "format": "solidcraft/91",
   "name": "Land grid array with empty positions",
   "units": "mm",
   "params": [
@@ -90,6 +85,20 @@
       "expr": "0.03 mm",
       "unit": "mm",
       "comment": "A1 dimple depth",
+      "model": false
+    },
+    {
+      "name": "marking_top_u",
+      "expr": "0.8 * (body_length - 2 * edge_round)",
+      "unit": "mm",
+      "comment": "marking-top size along its u axis",
+      "model": false
+    },
+    {
+      "name": "marking_top_v",
+      "expr": "0.6 * (body_width - 2 * edge_round)",
+      "unit": "mm",
+      "comment": "marking-top size across it",
       "model": false
     },
     {
@@ -547,6 +556,9 @@
       "name": "contact 1",
       "suppressed": false,
       "body_names": [
+        "contact 1"
+      ],
+      "requested_body_names": [
         "contact 1"
       ],
       "param_names": [
@@ -1588,7 +1600,8 @@
       },
       "bodies": [
         "contact 1"
-      ]
+      ],
+      "blend_copies_together": true
     },
     {
       "id": 3,
@@ -1917,6 +1930,9 @@
       "body_names": [
         "body"
       ],
+      "requested_body_names": [
+        "body"
+      ],
       "param_names": [
         "d55",
         "d56",
@@ -1975,7 +1991,8 @@
         "dir2": [0.0, -1.0, 0.0],
         "count2": "rows",
         "spacing2": "row_pitch"
-      }
+      },
+      "blend_copies_together": true
     },
     {
       "id": 22,
@@ -2388,7 +2405,9 @@
         [-2.5, 0.0, 0.8]
       ],
       "radius": "edge_round",
-      "body": "body"
+      "body": "body",
+      "turn": "auto",
+      "overflow": "keep_edges"
     },
     {
       "id": 39,
@@ -2411,9 +2430,32 @@
       "radius": "mark_radius",
       "height": "2 * mark_depth",
       "operation": "cut"
+    },
+    {
+      "id": 40,
+      "name": "marking-top",
+      "suppressed": false,
+      "param_names": [
+        "d115"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "0 mm",
+            "body_height"
+          ],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [0.0, 1.0, 0.0]
+        },
+        "distance": "0 mm"
+      }
     }
   ],
-  "next_id": 40,
+  "next_id": 41,
   "next_component_color_index": 0,
   "appearances": {
     "bodies": {

@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "header.wasm",
-    "sha256": "29eff91000bfaffc7b8fc4405e2395116fda9894a71cd480e45908af57b0dec7"
+    "sha256": "fae4bb3825feddcb5682c1e11da68404e1410e926477193633299adb5a332d19"
   },
   "name": "header",
   "parts": [

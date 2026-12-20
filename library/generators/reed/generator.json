@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "reed.wasm",
-    "sha256": "635e0828f0f76faf6df6ca93f40261ba5dc92ef3a66a31d5577c8df6013c17c1"
+    "sha256": "5d6bcec21d30a1c9bec838d60fcc3227f1b720cc2b32952de917b2801ffe181f"
   },
   "name": "reed",
   "parts": [
