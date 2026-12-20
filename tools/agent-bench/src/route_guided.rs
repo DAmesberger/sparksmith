@@ -5,6 +5,7 @@
 //! replaying a recorded `trace.jsonl`), then evaluates the routed board with
 //! the exact same A5 metrics (`clean_pass`, `drc_new`, `open_connections`,
 //! `vias`, `total_length_mm`, `CraftsmanshipMetrics`) used by `cargo xtask route-bench`.
+use crate::snapshot_host::BenchSnapshotHost;
 use crate::trace::{self, Measured, Observer, Row, Trace};
 use crate::{Result, live};
 use serde::{Deserialize, Serialize};
@@ -56,11 +57,12 @@ impl Tools for GuidedCalls<'_> {
     fn call(&mut self, verb: &str, input: &Value) -> Value {
         let key = json!({"verb": verb, "arguments": input}).to_string();
         let started = Instant::now();
+        let mut host = BenchSnapshotHost;
         let reply = Agent {
             session: self.session,
             grant: &self.grant,
             turn: None,
-            window: None,
+            window: Some(&mut host),
             asker: &mut NoOne,
         }
         .verb(verb, input.clone());
