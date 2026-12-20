@@ -2,7 +2,7 @@
   "format": 1,
   "name": "tht-to-formed",
   "title": "TO package, formed leads",
-  "summary": "Three-lead TO package (TO-92): a moulded block on its standoff, the outer square leads formed out from the pitch at the body to the lead pitch, the middle one straight (lead_pitch, body_pitch, lead_diameter, lead_below, standoff, root, bend_radius, body_length, body_width, body_height, corner_round, edge_round).",
+  "summary": "Three-lead TO package (TO-92): a moulded block on its standoff with an upright marking plane on its front face, the outer square leads formed out from the pitch at the body to the lead pitch, the middle one straight (lead_pitch, body_pitch, lead_diameter, lead_below, standoff, root, bend_radius, body_length, body_width, body_height, corner_round, edge_round).",
   "use": "package_body",
   "prefix": "U",
   "lands": [],

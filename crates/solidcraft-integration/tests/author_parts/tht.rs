@@ -515,6 +515,7 @@ pub fn author_tht_axial() -> Vec<u8> {
         ),
         ("end_round", "0.3 mm", "mm", "round of the body's end edges"),
     ]);
+    params.extend(AXIAL_SLEEVE);
     let mut s = design("Axial through-hole part", &params);
     // The body as the builder drew it: a circle on the YZ plane, extruded
     // along x.
@@ -574,8 +575,64 @@ pub fn author_tht_axial() -> Vec<u8> {
         "end_round",
         &[[-length / 2.0, 0.0, top], [length / 2.0, 0.0, top]],
     );
+    axial_sleeve(&mut s);
     looks(&mut s);
     finish(s)
+}
+
+/// The axial body's cylindrical marking sleeve along x: the middle eight
+/// tenths of the body length on its outer diameter.
+const AXIAL_SLEEVE: [(&str, &str, &str, &str); 3] = [
+    (
+        "marking_sleeve_r",
+        "body_diameter / 2",
+        "mm",
+        "marking-sleeve radius (the body's)",
+    ),
+    (
+        "marking_sleeve_from",
+        "0.1 * body_length",
+        "mm",
+        "marking-sleeve start along x from the −x body end",
+    ),
+    (
+        "marking_sleeve_l",
+        "0.8 * body_length",
+        "mm",
+        "marking-sleeve length along the axis",
+    ),
+];
+
+/// The `marking-sleeve` axis of an axial body: along +x through the body's
+/// centreline (`y = 0`, `z = standoff + body_diameter / 2`), starting at
+/// the −x body end. Built from sketch points on XZ so it follows
+/// `standoff`, `body_diameter` and `body_length`.
+fn axial_sleeve(s: &mut Session) {
+    run(
+        s,
+        "sketch.create",
+        json!({"plane": "XZ", "offset": "0 mm", "name": "marking sleeve axis"}),
+    );
+    run(
+        s,
+        "sketch.point",
+        json!({"point": ["- body_length / 2", "- (standoff + body_diameter / 2)"], "id": "a"}),
+    );
+    run(
+        s,
+        "sketch.point",
+        json!({"point": ["body_length / 2", "- (standoff + body_diameter / 2)"], "id": "b"}),
+    );
+    run(s, "sketch.finish", json!({}));
+    run(
+        s,
+        "construct.axis.two_points",
+        json!({
+            "a": {"sketch": "marking sleeve axis", "point": "a"},
+            "b": {"sketch": "marking sleeve axis", "point": "b"},
+            "name": "marking-sleeve"
+        }),
+    );
 }
 
 /// A round body `name` standing on the XY plane `offset` up: a circle at
@@ -869,6 +926,7 @@ pub fn author_tht_dip() -> Vec<u8> {
             "round of the body's top edges",
         ),
     ]);
+    params.extend(DIP_TOP);
     let mut s = design("Dual in-line package", &params);
     run(
         &mut s,
@@ -923,6 +981,7 @@ pub fn author_tht_dip() -> Vec<u8> {
         [-length / 2.0, -width / 2.0, standoff],
         [length / 2.0, width / 2.0, standoff + height],
     );
+    can_top(&mut s);
     // Looks are kept by body name: every lead the generator can ask for
     // (64 per row) gets the tin look at that count, then the file goes
     // back to four per row.
@@ -931,6 +990,52 @@ pub fn author_tht_dip() -> Vec<u8> {
     looks(&mut s);
     counts(&mut s, "per_row", 4);
     finish(s)
+}
+
+/// The DIP top's marking area: 0.8 × 0.6 of the flat top inside its edge
+/// round, centred.
+const DIP_TOP: [(&str, &str, &str, &str); 2] = [
+    (
+        "marking_top_u",
+        "0.8 * (body_length - 2 * edge_round)",
+        "mm",
+        "marking-top size along its u axis",
+    ),
+    (
+        "marking_top_v",
+        "0.6 * (body_width - 2 * edge_round)",
+        "mm",
+        "marking-top size across it",
+    ),
+];
+
+/// The standing TO block's front-face marking area (`y = -body_width / 2`,
+/// outward normal −y, u along +x, upright along +z): 80 % of the flat face
+/// inside its corner and top-edge rounds, centred on the front wall.
+const TO_FRONT: [(&str, &str, &str, &str); 2] = [
+    (
+        "marking_front_u",
+        "0.8 * (body_length - 2 * corner_round)",
+        "mm",
+        "marking-front size along its u axis",
+    ),
+    (
+        "marking_front_v",
+        "0.8 * (body_height - 2 * edge_round)",
+        "mm",
+        "marking-front size across it",
+    ),
+];
+
+/// The `marking-front` plane on a TO block's front face
+/// (`y = -body_width / 2`), u along +x, v along +z (upright), normal −y.
+fn to_front(s: &mut Session) {
+    run(
+        s,
+        "construct.plane.offset",
+        json!({"base": {"origin": ["0 mm", "- body_width / 2", "standoff + body_height / 2"],
+            "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "offset": "0 mm", "name": "marking-front"}),
+    );
 }
 
 /// The TO block's parameters after the leads'.
@@ -987,6 +1092,7 @@ pub fn author_tht_to() -> Vec<u8> {
         "2.54 mm", "0.8 mm", "3.5 mm", "1 mm", "0.5 mm",
     ]));
     params.extend(to_block_params());
+    params.extend(TO_FRONT);
     let mut s = design("TO package, straight leads", &params);
     to_block(&mut s);
     let corner = json!([
@@ -1023,6 +1129,7 @@ pub fn author_tht_to() -> Vec<u8> {
         [-length / 2.0, -width / 2.0, standoff],
         [length / 2.0, width / 2.0, standoff + height],
     );
+    to_front(&mut s);
     counts(&mut s, "pins", 64);
     assert_eq!(leads(&s).len(), 64);
     looks(&mut s);
@@ -1077,6 +1184,7 @@ pub fn author_tht_to_formed() -> Vec<u8> {
             "round of the body's top edges",
         ),
     ]);
+    params.extend(TO_FRONT);
     let mut s = design("TO package, formed leads", &params);
     to_block(&mut s);
     let names = formed_row(&mut s, 3, [2.54, 1.27, 0.45, 3.0, standoff]);
@@ -1087,6 +1195,7 @@ pub fn author_tht_to_formed() -> Vec<u8> {
         [-length / 2.0, -width / 2.0, standoff],
         [length / 2.0, width / 2.0, standoff + height],
     );
+    to_front(&mut s);
     looks(&mut s);
     finish(s)
 }

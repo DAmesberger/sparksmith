@@ -2254,6 +2254,18 @@ pub fn author_grid(balls: bool, voids: bool) -> Vec<u8> {
         ),
         param("mark_radius", "0.24 mm", "mm", "A1 dimple radius"),
         param("mark_depth", "0.03 mm", "mm", "A1 dimple depth"),
+        param(
+            "marking_top_u",
+            "0.8 * (body_length - 2 * edge_round)",
+            "mm",
+            "marking-top size along its u axis",
+        ),
+        param(
+            "marking_top_v",
+            "0.6 * (body_width - 2 * edge_round)",
+            "mm",
+            "marking-top size across it",
+        ),
     ];
     // The saved cut-out: rows B–C, columns 2–4 (half a pitch outside the
     // contacts there).
@@ -2371,6 +2383,14 @@ pub fn author_grid(balls: bool, voids: bool) -> Vec<u8> {
                     else { "body_height - mark_depth" }],
             "radius": "mark_radius", "height": "2 * mark_depth", "axis": "Z",
             "operation": "cut", "targets": ["body"]}),
+    );
+    marking_plane(
+        &mut s,
+        if balls {
+            "contact_height + body_height"
+        } else {
+            "body_height"
+        },
     );
     // Looks are kept by body name, and the pattern names its copies
     // `contact 1 (2)`, `(3)`, …: every contact the generator can ask for
@@ -6832,5 +6852,251 @@ fn author_parts() {
             eprintln!("  body {}: {:?}", b.name, b.bounds_mm);
         }
         assert!(report.ok, "{name}: {:?}", report.findings);
+    }
+}
+
+#[test]
+fn tht_and_grid_parts_have_explicit_marking_surfaces() {
+    use sparksmith_core::library::marking::surface::SurfaceGeometry;
+    use sparksmith_core::library::package_model::PartValue;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let load = |rel: &str| {
+        let path = root.join(rel);
+        std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    };
+    let approx = |a: f64, b: f64, label: &str| {
+        assert!((a - b).abs() < 1e-4, "{label}: got {a}, expected {b}");
+    };
+    let check_clean = |label: &str, bytes: &[u8], values: &part_file::PartValues| {
+        let part = part_file::evaluate(bytes, values)
+            .unwrap_or_else(|e| panic!("{label}: evaluate failed: {e}"));
+        assert!(!part.blocked(), "{label}: blocked {:?}", part.findings);
+        assert!(
+            part.findings
+                .iter()
+                .all(|f| f.code != "part_file.no_marking" && f.code != "part_file.marking"),
+            "{label}: unexpected marking findings {:?}",
+            part.findings
+        );
+        assert!(
+            !part.surfaces.is_empty(),
+            "{label}: expected at least one marking surface"
+        );
+        part
+    };
+    let nm_val = |mm: f64| PartValue::Nm((mm * 1_000_000.0).round() as i64);
+
+    // 1. TO straight & formed: upright front face at y = -body_width / 2, normal -y, u +x.
+    for (rel, bl, bw, bh, standoff, cr, er) in [
+        (
+            "generators/tht/parts/tht-to.solidcraft",
+            10.0,
+            4.5,
+            15.5,
+            1.0,
+            0.3,
+            0.2,
+        ),
+        (
+            "generators/tht/parts/tht-to-formed.solidcraft",
+            4.8,
+            3.8,
+            4.8,
+            1.0,
+            0.3,
+            0.2,
+        ),
+    ] {
+        let bytes = load(rel);
+        let part = check_clean(rel, &bytes, &BTreeMap::new());
+        let s = &part.surfaces[0];
+        assert_eq!(s.name, "front", "{rel}");
+        let SurfaceGeometry::Plane(area) = &s.geometry else {
+            panic!("{rel}: expected planar marking surface, got {:?}", s.geometry);
+        };
+        let o = area.origin();
+        let sz = area.size();
+        approx(o[0], 0.0, &format!("{rel} origin.x"));
+        approx(o[1], -bw / 2.0, &format!("{rel} origin.y"));
+        approx(o[2], standoff + bh / 2.0, &format!("{rel} origin.z"));
+        approx(area.normal[0], 0.0, &format!("{rel} normal.x"));
+        approx(area.normal[1], -1.0, &format!("{rel} normal.y"));
+        approx(area.normal[2], 0.0, &format!("{rel} normal.z"));
+        approx(area.u_axis[0], 1.0, &format!("{rel} u.x"));
+        approx(area.u_axis[1], 0.0, &format!("{rel} u.y"));
+        approx(area.u_axis[2], 0.0, &format!("{rel} u.z"));
+        approx(sz[0], 0.8 * (bl - 2.0 * cr), &format!("{rel} size.u"));
+        approx(sz[1], 0.8 * (bh - 2.0 * er), &format!("{rel} size.v"));
+    }
+    // TO-92 straight preset dimensions through tht-to.
+    {
+        let bytes = load("generators/tht/parts/tht-to.solidcraft");
+        let mut vals = BTreeMap::new();
+        vals.insert("pins".into(), PartValue::Count(3));
+        vals.insert("lead_pitch".into(), nm_val(1.27));
+        vals.insert("lead_diameter".into(), nm_val(0.45));
+        vals.insert("lead_below".into(), nm_val(3.0));
+        vals.insert("standoff".into(), nm_val(1.0));
+        vals.insert("body_length".into(), nm_val(4.8));
+        vals.insert("body_width".into(), nm_val(3.8));
+        vals.insert("body_height".into(), nm_val(4.8));
+        let part = check_clean("tht-to (TO-92 preset)", &bytes, &vals);
+        let SurfaceGeometry::Plane(area) = &part.surfaces[0].geometry else {
+            panic!("expected plane");
+        };
+        approx(area.origin()[1], -1.9, "TO-92 front y");
+        approx(area.origin()[2], 3.4, "TO-92 front z");
+    }
+
+    // 2. DIP: top face at z = standoff + body_height, normal +z, u +x.
+    {
+        let rel = "generators/tht/parts/tht-dip.solidcraft";
+        let bytes = load(rel);
+        let part = check_clean(rel, &bytes, &BTreeMap::new());
+        let s = &part.surfaces[0];
+        assert_eq!(s.name, "top", "{rel}");
+        let SurfaceGeometry::Plane(area) = &s.geometry else {
+            panic!("{rel}: expected planar marking surface");
+        };
+        let o = area.origin();
+        let sz = area.size();
+        approx(o[0], 0.0, "dip origin.x");
+        approx(o[1], 0.0, "dip origin.y");
+        approx(o[2], 3.8, "dip origin.z");
+        approx(area.normal[2], 1.0, "dip normal.z");
+        approx(area.u_axis[0], 1.0, "dip u.x");
+        approx(sz[0], 0.8 * (9.27 - 0.4), "dip size.u");
+        approx(sz[1], 0.6 * (6.35 - 0.4), "dip size.v");
+
+        // DIP-40 600 mil preset dimensions.
+        let mut vals = BTreeMap::new();
+        vals.insert("per_row".into(), PartValue::Count(20));
+        vals.insert("row_pitch".into(), nm_val(15.24));
+        vals.insert("body_length".into(), nm_val(52.07));
+        vals.insert("body_width".into(), nm_val(13.97));
+        vals.insert("body_height".into(), nm_val(3.81));
+        vals.insert("standoff".into(), nm_val(0.51));
+        let part = check_clean("tht-dip (DIP-40 600 mil)", &bytes, &vals);
+        let SurfaceGeometry::Plane(area) = &part.surfaces[0].geometry else {
+            panic!("expected plane");
+        };
+        approx(area.origin()[2], 4.32, "DIP-40 top z");
+    }
+
+    // 3. Axial: cylindrical sleeve along +x through the body's centreline.
+    {
+        let rel = "generators/tht/parts/tht-axial.solidcraft";
+        let bytes = load(rel);
+        let part = check_clean(rel, &bytes, &BTreeMap::new());
+        let s = &part.surfaces[0];
+        assert_eq!(s.name, "sleeve", "{rel}");
+        let SurfaceGeometry::Cylinder(cyl) = &s.geometry else {
+            panic!("{rel}: expected cylindrical marking surface, got {:?}", s.geometry);
+        };
+        let b = cyl.base();
+        approx(b[0], -0.4 * 6.5, "axial sleeve base.x");
+        approx(b[1], 0.0, "axial sleeve base.y");
+        approx(b[2], 1.25, "axial sleeve base.z");
+        approx(cyl.axis[0], 1.0, "axial sleeve axis.x");
+        approx(cyl.axis[1], 0.0, "axial sleeve axis.y");
+        approx(cyl.axis[2], 0.0, "axial sleeve axis.z");
+        approx(cyl.radius(), 1.25, "axial sleeve radius");
+        approx(cyl.length(), 0.8 * 6.5, "axial sleeve length");
+        assert!(cyl.along_u, "axial sleeve chart u runs along axis");
+
+        // DO-35 preset with a non-zero standoff to prove the axis follows parameters.
+        let mut vals = BTreeMap::new();
+        vals.insert("body_length".into(), nm_val(4.25));
+        vals.insert("body_diameter".into(), nm_val(1.9));
+        vals.insert("lead_pitch".into(), nm_val(7.62));
+        vals.insert("lead_diameter".into(), nm_val(0.5));
+        vals.insert("standoff".into(), nm_val(0.5));
+        let part = check_clean("tht-axial (DO-35 + standoff)", &bytes, &vals);
+        let SurfaceGeometry::Cylinder(cyl) = &part.surfaces[0].geometry else {
+            panic!("expected cylinder");
+        };
+        approx(cyl.base()[0], -0.4 * 4.25, "DO-35 base.x");
+        approx(cyl.base()[2], 0.5 + 0.95, "DO-35 base.z");
+        approx(cyl.radius(), 0.95, "DO-35 radius");
+        approx(cyl.length(), 0.8 * 4.25, "DO-35 length");
+    }
+
+    // 4. Radial parts remain clean as well.
+    for rel in [
+        "generators/tht/parts/tht-radial.solidcraft",
+        "generators/tht/parts/tht-radial-formed.solidcraft",
+    ] {
+        let bytes = load(rel);
+        check_clean(rel, &bytes, &BTreeMap::new());
+    }
+
+    // 5. All 4 Grid parts: top face at z = contact_height + body_height (balls) or body_height (lands).
+    for (rel, expected_z) in [
+        ("generators/grid/parts/grid-ball.solidcraft", 1.1),
+        ("generators/grid/parts/grid-ball-voids.solidcraft", 1.1),
+        ("generators/grid/parts/grid-land.solidcraft", 0.8),
+        ("generators/grid/parts/grid-land-voids.solidcraft", 0.8),
+    ] {
+        let bytes = load(rel);
+        let part = check_clean(rel, &bytes, &BTreeMap::new());
+        let s = &part.surfaces[0];
+        assert_eq!(s.name, "top", "{rel}");
+        let SurfaceGeometry::Plane(area) = &s.geometry else {
+            panic!("{rel}: expected planar marking surface");
+        };
+        let o = area.origin();
+        let sz = area.size();
+        approx(o[0], 0.0, &format!("{rel} origin.x"));
+        approx(o[1], 0.0, &format!("{rel} origin.y"));
+        approx(o[2], expected_z, &format!("{rel} origin.z"));
+        approx(area.normal[2], 1.0, &format!("{rel} normal.z"));
+        approx(area.u_axis[0], 1.0, &format!("{rel} u.x"));
+        approx(sz[0], 0.8 * (5.0 - 0.1), &format!("{rel} size.u"));
+        approx(sz[1], 0.6 * (4.0 - 0.1), &format!("{rel} size.v"));
+    }
+    // Grid preset checks: WLCSP-9 (tiny 1.4x1.4 ball) and LGA-64 (6x6 land).
+    {
+        let bytes = load("generators/grid/parts/grid-ball.solidcraft");
+        let mut vals = BTreeMap::new();
+        vals.insert("rows".into(), PartValue::Count(3));
+        vals.insert("columns".into(), PartValue::Count(3));
+        vals.insert("pitch".into(), nm_val(0.4));
+        vals.insert("row_pitch".into(), nm_val(0.4));
+        vals.insert("body_length".into(), nm_val(1.4));
+        vals.insert("body_width".into(), nm_val(1.4));
+        vals.insert("body_height".into(), nm_val(0.4));
+        vals.insert("contact_diameter".into(), nm_val(0.25));
+        vals.insert("contact_height".into(), nm_val(0.18));
+        vals.insert("edge_round".into(), nm_val(0.04));
+        vals.insert("mark_radius".into(), nm_val(0.1));
+        vals.insert("mark_depth".into(), nm_val(0.03));
+        let part = check_clean("grid-ball (WLCSP-9)", &bytes, &vals);
+        let SurfaceGeometry::Plane(area) = &part.surfaces[0].geometry else {
+            panic!("expected plane");
+        };
+        approx(area.origin()[2], 0.58, "WLCSP-9 top z");
+        assert!(area.size()[0] > 0.0 && area.size()[1] > 0.0);
+    }
+    {
+        let bytes = load("generators/grid/parts/grid-land.solidcraft");
+        let mut vals = BTreeMap::new();
+        vals.insert("rows".into(), PartValue::Count(8));
+        vals.insert("columns".into(), PartValue::Count(8));
+        vals.insert("pitch".into(), nm_val(0.65));
+        vals.insert("row_pitch".into(), nm_val(0.65));
+        vals.insert("body_length".into(), nm_val(6.0));
+        vals.insert("body_width".into(), nm_val(6.0));
+        vals.insert("body_height".into(), nm_val(0.9));
+        vals.insert("contact_diameter".into(), nm_val(0.35));
+        vals.insert("contact_height".into(), nm_val(0.03));
+        vals.insert("edge_round".into(), nm_val(0.05));
+        vals.insert("mark_radius".into(), nm_val(0.36));
+        vals.insert("mark_depth".into(), nm_val(0.03));
+        let part = check_clean("grid-land (LGA-64)", &bytes, &vals);
+        let SurfaceGeometry::Plane(area) = &part.surfaces[0].geometry else {
+            panic!("expected plane");
+        };
+        approx(area.origin()[2], 0.9, "LGA-64 top z");
     }
 }

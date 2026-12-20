@@ -1,18 +1,5 @@
 {
-  "format": "solidcraft/52",
-  "format_pending": [
-    "3d-wire-point-nodes",
-    "frame-end-caps",
-    "joint-origin-inside",
-    "nested-face-name",
-    "opus-quality",
-    "render-indirect-clamp",
-    "render-quality-controls",
-    "revolve-axis-sketch",
-    "sheet-flange-segments",
-    "sketch-link-construction-point",
-    "two-sided-cut-cap-names"
-  ],
+  "format": "solidcraft/91",
   "name": "TO package, formed leads",
   "units": "mm",
   "params": [
@@ -101,6 +88,20 @@
       "model": false
     },
     {
+      "name": "marking_front_u",
+      "expr": "0.8 * (body_length - 2 * corner_round)",
+      "unit": "mm",
+      "comment": "marking-front size along its u axis",
+      "model": false
+    },
+    {
+      "name": "marking_front_v",
+      "expr": "0.8 * (body_height - 2 * edge_round)",
+      "unit": "mm",
+      "comment": "marking-front size across it",
+      "model": false
+    },
+    {
       "name": "lead1_r1",
       "expr": "max(min(bend_radius, 0.45 * min(abs(((0.75 * standoff) - (standoff + root))), hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) / (abs(((0 * 0 * (((0.25 * standoff) - (0.75 * standoff)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) - (-(((-1 * lead_pitch) - (-1 * body_pitch)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))))) / (1 + ((0 * 0 * (((-1 * lead_pitch) - (-1 * body_pitch)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) + (-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))))))), (lead_diameter / 2) * 1.0001)",
       "unit": "mm",
@@ -165,6 +166,9 @@
       "body_names": [
         "body"
       ],
+      "requested_body_names": [
+        "body"
+      ],
       "param_names": [
         "d1",
         "d2",
@@ -201,18 +205,12 @@
         "points": [
           {
             "id": "origin",
-            "pos": [
-              0.0,
-              0.0
-            ],
+            "pos": [0.0, 0.0],
             "fixed": true
           },
           {
             "id": "p0",
-            "pos": [
-              -1.045,
-              -1.5
-            ],
+            "pos": [-1.045, -1.5],
             "fixed": true,
             "exprs": {
               "x": "((-1 * body_pitch) + ((--1) * (lead_diameter / 2)))",
@@ -221,10 +219,7 @@
           },
           {
             "id": "p1",
-            "pos": [
-              -1.045,
-              -1.0564538789252957
-            ],
+            "pos": [-1.045, -1.0564538789252957],
             "fixed": true,
             "exprs": {
               "x": "(((-1 * body_pitch) - (0 * 0 * lead1_t1)) + ((--1) * (lead_diameter / 2)))",
@@ -233,10 +228,7 @@
           },
           {
             "id": "p2",
-            "pos": [
-              -1.4727256859325009,
-              -0.4283771211938479
-            ],
+            "pos": [-1.4727256859325009, -0.4283771211938479],
             "fixed": true,
             "exprs": {
               "x": "(((-1 * body_pitch) + ((((-1 * lead_pitch) - (-1 * body_pitch)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) * lead1_t1)) + ((-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) * (lead_diameter / 2)))",
@@ -245,10 +237,7 @@
           },
           {
             "id": "p3",
-            "pos": [
-              -2.172424771355833,
-              -0.15290504031852026
-            ],
+            "pos": [-2.172424771355833, -0.15290504031852026],
             "fixed": true,
             "exprs": {
               "x": "(((-1 * lead_pitch) - ((((-1 * lead_pitch) - (-1 * body_pitch)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) * lead1_t2)) + ((-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) * (lead_diameter / 2)))",
@@ -257,10 +246,7 @@
           },
           {
             "id": "p4",
-            "pos": [
-              -2.315,
-              0.05645387892529574
-            ],
+            "pos": [-2.315, 0.05645387892529574],
             "fixed": true,
             "exprs": {
               "x": "(((-1 * lead_pitch) + (0 * 0 * lead1_t2)) + ((--1) * (lead_diameter / 2)))",
@@ -269,10 +255,7 @@
           },
           {
             "id": "p5",
-            "pos": [
-              -2.315,
-              3.0
-            ],
+            "pos": [-2.315, 3.0],
             "fixed": true,
             "exprs": {
               "x": "((-1 * lead_pitch) + ((--1) * (lead_diameter / 2)))",
@@ -281,10 +264,7 @@
           },
           {
             "id": "p6",
-            "pos": [
-              -2.765,
-              3.0
-            ],
+            "pos": [-2.765, 3.0],
             "fixed": true,
             "exprs": {
               "x": "((-1 * lead_pitch) + ((--1) * (-(lead_diameter / 2))))",
@@ -293,10 +273,7 @@
           },
           {
             "id": "p7",
-            "pos": [
-              -2.765,
-              0.05645387892529574
-            ],
+            "pos": [-2.765, 0.05645387892529574],
             "fixed": true,
             "exprs": {
               "x": "(((-1 * lead_pitch) + (0 * 0 * lead1_t2)) + ((--1) * (-(lead_diameter / 2))))",
@@ -305,10 +282,7 @@
           },
           {
             "id": "p8",
-            "pos": [
-              -2.337274314067499,
-              -0.5716228788061521
-            ],
+            "pos": [-2.337274314067499, -0.5716228788061521],
             "fixed": true,
             "exprs": {
               "x": "(((-1 * lead_pitch) - ((((-1 * lead_pitch) - (-1 * body_pitch)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) * lead1_t2)) + ((-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) * (-(lead_diameter / 2))))",
@@ -317,10 +291,7 @@
           },
           {
             "id": "p9",
-            "pos": [
-              -1.637575228644167,
-              -0.8470949596814799
-            ],
+            "pos": [-1.637575228644167, -0.8470949596814799],
             "fixed": true,
             "exprs": {
               "x": "(((-1 * body_pitch) + ((((-1 * lead_pitch) - (-1 * body_pitch)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) * lead1_t1)) + ((-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) * (-(lead_diameter / 2))))",
@@ -329,10 +300,7 @@
           },
           {
             "id": "p10",
-            "pos": [
-              -1.495,
-              -1.0564538789252957
-            ],
+            "pos": [-1.495, -1.0564538789252957],
             "fixed": true,
             "exprs": {
               "x": "(((-1 * body_pitch) - (0 * 0 * lead1_t1)) + ((--1) * (-(lead_diameter / 2))))",
@@ -341,10 +309,7 @@
           },
           {
             "id": "p11",
-            "pos": [
-              -1.495,
-              -1.5
-            ],
+            "pos": [-1.495, -1.5],
             "fixed": true,
             "exprs": {
               "x": "((-1 * body_pitch) + ((--1) * (-(lead_diameter / 2))))",
@@ -353,10 +318,7 @@
           },
           {
             "id": "c1",
-            "pos": [
-              -1.72,
-              -1.0564538789252957
-            ],
+            "pos": [-1.72, -1.0564538789252957],
             "fixed": true,
             "exprs": {
               "x": "(((-1 * body_pitch) - (0 * 0 * lead1_t1)) + ((--1) * (-lead1_r1)))",
@@ -365,10 +327,7 @@
           },
           {
             "id": "c3",
-            "pos": [
-              -2.09,
-              0.056453878925295686
-            ],
+            "pos": [-2.09, 0.056453878925295686],
             "fixed": true,
             "exprs": {
               "x": "(((-1 * lead_pitch) - ((((-1 * lead_pitch) - (-1 * body_pitch)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) * lead1_t2)) + ((-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) * lead1_r2))",
@@ -377,10 +336,7 @@
           },
           {
             "id": "c7",
-            "pos": [
-              -2.09,
-              0.056453878925295686
-            ],
+            "pos": [-2.09, 0.056453878925295686],
             "fixed": true,
             "exprs": {
               "x": "(((-1 * lead_pitch) - ((((-1 * lead_pitch) - (-1 * body_pitch)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) * lead1_t2)) + ((-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((-1 * lead_pitch) - (-1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) * lead1_r2))",
@@ -389,10 +345,7 @@
           },
           {
             "id": "c9",
-            "pos": [
-              -1.72,
-              -1.0564538789252957
-            ],
+            "pos": [-1.72, -1.0564538789252957],
             "fixed": true,
             "exprs": {
               "x": "(((-1 * body_pitch) - (0 * 0 * lead1_t1)) + ((--1) * (-lead1_r1)))",
@@ -504,6 +457,9 @@
       "body_names": [
         "lead 1"
       ],
+      "requested_body_names": [
+        "lead 1"
+      ],
       "param_names": [
         "d5"
       ],
@@ -524,6 +480,9 @@
       "name": "lead 2",
       "suppressed": false,
       "body_names": [
+        "lead 2"
+      ],
+      "requested_body_names": [
         "lead 2"
       ],
       "param_names": [
@@ -562,18 +521,12 @@
         "points": [
           {
             "id": "origin",
-            "pos": [
-              0.0,
-              0.0
-            ],
+            "pos": [0.0, 0.0],
             "fixed": true
           },
           {
             "id": "p0",
-            "pos": [
-              1.495,
-              -1.5
-            ],
+            "pos": [1.495, -1.5],
             "fixed": true,
             "exprs": {
               "x": "((1 * body_pitch) + ((--1) * (lead_diameter / 2)))",
@@ -582,10 +535,7 @@
           },
           {
             "id": "p1",
-            "pos": [
-              1.495,
-              -1.0564538789252957
-            ],
+            "pos": [1.495, -1.0564538789252957],
             "fixed": true,
             "exprs": {
               "x": "(((1 * body_pitch) - (0 * 0 * lead3_t1)) + ((--1) * (lead_diameter / 2)))",
@@ -594,10 +544,7 @@
           },
           {
             "id": "p2",
-            "pos": [
-              1.637575228644167,
-              -0.8470949596814799
-            ],
+            "pos": [1.637575228644167, -0.8470949596814799],
             "fixed": true,
             "exprs": {
               "x": "(((1 * body_pitch) + ((((1 * lead_pitch) - (1 * body_pitch)) / hypot(((1 * lead_pitch) - (1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) * lead3_t1)) + ((-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((1 * lead_pitch) - (1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) * (lead_diameter / 2)))",
@@ -606,10 +553,7 @@
           },
           {
             "id": "p3",
-            "pos": [
-              2.337274314067499,
-              -0.5716228788061521
-            ],
+            "pos": [2.337274314067499, -0.5716228788061521],
             "fixed": true,
             "exprs": {
               "x": "(((1 * lead_pitch) - ((((1 * lead_pitch) - (1 * body_pitch)) / hypot(((1 * lead_pitch) - (1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) * lead3_t2)) + ((-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((1 * lead_pitch) - (1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) * (lead_diameter / 2)))",
@@ -618,10 +562,7 @@
           },
           {
             "id": "p4",
-            "pos": [
-              2.765,
-              0.05645387892529574
-            ],
+            "pos": [2.765, 0.05645387892529574],
             "fixed": true,
             "exprs": {
               "x": "(((1 * lead_pitch) + (0 * 0 * lead3_t2)) + ((--1) * (lead_diameter / 2)))",
@@ -630,10 +571,7 @@
           },
           {
             "id": "p5",
-            "pos": [
-              2.765,
-              3.0
-            ],
+            "pos": [2.765, 3.0],
             "fixed": true,
             "exprs": {
               "x": "((1 * lead_pitch) + ((--1) * (lead_diameter / 2)))",
@@ -642,10 +580,7 @@
           },
           {
             "id": "p6",
-            "pos": [
-              2.315,
-              3.0
-            ],
+            "pos": [2.315, 3.0],
             "fixed": true,
             "exprs": {
               "x": "((1 * lead_pitch) + ((--1) * (-(lead_diameter / 2))))",
@@ -654,10 +589,7 @@
           },
           {
             "id": "p7",
-            "pos": [
-              2.315,
-              0.05645387892529574
-            ],
+            "pos": [2.315, 0.05645387892529574],
             "fixed": true,
             "exprs": {
               "x": "(((1 * lead_pitch) + (0 * 0 * lead3_t2)) + ((--1) * (-(lead_diameter / 2))))",
@@ -666,10 +598,7 @@
           },
           {
             "id": "p8",
-            "pos": [
-              2.172424771355833,
-              -0.15290504031852026
-            ],
+            "pos": [2.172424771355833, -0.15290504031852026],
             "fixed": true,
             "exprs": {
               "x": "(((1 * lead_pitch) - ((((1 * lead_pitch) - (1 * body_pitch)) / hypot(((1 * lead_pitch) - (1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) * lead3_t2)) + ((-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((1 * lead_pitch) - (1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) * (-(lead_diameter / 2))))",
@@ -678,10 +607,7 @@
           },
           {
             "id": "p9",
-            "pos": [
-              1.4727256859325009,
-              -0.4283771211938479
-            ],
+            "pos": [1.4727256859325009, -0.4283771211938479],
             "fixed": true,
             "exprs": {
               "x": "(((1 * body_pitch) + ((((1 * lead_pitch) - (1 * body_pitch)) / hypot(((1 * lead_pitch) - (1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) * lead3_t1)) + ((-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((1 * lead_pitch) - (1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) * (-(lead_diameter / 2))))",
@@ -690,10 +616,7 @@
           },
           {
             "id": "p10",
-            "pos": [
-              1.045,
-              -1.0564538789252957
-            ],
+            "pos": [1.045, -1.0564538789252957],
             "fixed": true,
             "exprs": {
               "x": "(((1 * body_pitch) - (0 * 0 * lead3_t1)) + ((--1) * (-(lead_diameter / 2))))",
@@ -702,10 +625,7 @@
           },
           {
             "id": "p11",
-            "pos": [
-              1.045,
-              -1.5
-            ],
+            "pos": [1.045, -1.5],
             "fixed": true,
             "exprs": {
               "x": "((1 * body_pitch) + ((--1) * (-(lead_diameter / 2))))",
@@ -714,10 +634,7 @@
           },
           {
             "id": "c1",
-            "pos": [
-              1.72,
-              -1.0564538789252957
-            ],
+            "pos": [1.72, -1.0564538789252957],
             "fixed": true,
             "exprs": {
               "x": "(((1 * body_pitch) - (0 * 0 * lead3_t1)) + ((--1) * lead3_r1))",
@@ -726,10 +643,7 @@
           },
           {
             "id": "c3",
-            "pos": [
-              2.09,
-              0.056453878925295686
-            ],
+            "pos": [2.09, 0.056453878925295686],
             "fixed": true,
             "exprs": {
               "x": "(((1 * lead_pitch) - ((((1 * lead_pitch) - (1 * body_pitch)) / hypot(((1 * lead_pitch) - (1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) * lead3_t2)) + ((-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((1 * lead_pitch) - (1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) * (-lead3_r2)))",
@@ -738,10 +652,7 @@
           },
           {
             "id": "c7",
-            "pos": [
-              2.09,
-              0.056453878925295686
-            ],
+            "pos": [2.09, 0.056453878925295686],
             "fixed": true,
             "exprs": {
               "x": "(((1 * lead_pitch) - ((((1 * lead_pitch) - (1 * body_pitch)) / hypot(((1 * lead_pitch) - (1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff)))) * lead3_t2)) + ((-(((0.25 * standoff) - (0.75 * standoff)) / hypot(((1 * lead_pitch) - (1 * body_pitch)), ((0.25 * standoff) - (0.75 * standoff))))) * (-lead3_r2)))",
@@ -750,10 +661,7 @@
           },
           {
             "id": "c9",
-            "pos": [
-              1.72,
-              -1.0564538789252957
-            ],
+            "pos": [1.72, -1.0564538789252957],
             "fixed": true,
             "exprs": {
               "x": "(((1 * body_pitch) - (0 * 0 * lead3_t1)) + ((--1) * lead3_r1))",
@@ -865,6 +773,9 @@
       "body_names": [
         "lead 3"
       ],
+      "requested_body_names": [
+        "lead 3"
+      ],
       "param_names": [
         "d10"
       ],
@@ -903,72 +814,24 @@
       ],
       "edge_refs": [
         {
-          "dir": [
-            0.0,
-            0.0,
-            1.0
-          ],
-          "min": [
-            -2.4,
-            -1.9,
-            0.9999999999999998
-          ],
-          "max": [
-            2.4,
-            1.9,
-            5.8
-          ]
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-2.4, -1.9, 0.9999999999999998],
+          "max": [2.4, 1.9, 5.8]
         },
         {
-          "dir": [
-            0.0,
-            0.0,
-            1.0
-          ],
-          "min": [
-            -2.4,
-            -1.9,
-            0.9999999999999998
-          ],
-          "max": [
-            2.4,
-            1.9,
-            5.8
-          ]
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-2.4, -1.9, 0.9999999999999998],
+          "max": [2.4, 1.9, 5.8]
         },
         {
-          "dir": [
-            0.0,
-            0.0,
-            1.0
-          ],
-          "min": [
-            -2.4,
-            -1.9,
-            0.9999999999999998
-          ],
-          "max": [
-            2.4,
-            1.9,
-            5.8
-          ]
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-2.4, -1.9, 0.9999999999999998],
+          "max": [2.4, 1.9, 5.8]
         },
         {
-          "dir": [
-            0.0,
-            0.0,
-            1.0
-          ],
-          "min": [
-            -2.4,
-            -1.9,
-            0.9999999999999998
-          ],
-          "max": [
-            2.4,
-            1.9,
-            5.8
-          ]
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-2.4, -1.9, 0.9999999999999998],
+          "max": [2.4, 1.9, 5.8]
         }
       ],
       "edge_names": [
@@ -979,29 +842,15 @@
       ],
       "type": "fillet",
       "edges": [
-        [
-          -2.4,
-          -1.9,
-          3.4
-        ],
-        [
-          2.4,
-          -1.9,
-          3.4
-        ],
-        [
-          2.4,
-          1.9,
-          3.4
-        ],
-        [
-          -2.4,
-          1.9,
-          3.4
-        ]
+        [-2.4, -1.9, 3.4],
+        [2.4, -1.9, 3.4],
+        [2.4, 1.9, 3.4],
+        [-2.4, 1.9, 3.4]
       ],
       "radius": "corner_round",
-      "body": "body"
+      "body": "body",
+      "turn": "auto",
+      "overflow": "keep_edges"
     },
     {
       "id": 9,
@@ -1012,72 +861,24 @@
       ],
       "edge_refs": [
         {
-          "dir": [
-            1.0,
-            0.0,
-            0.0
-          ],
-          "min": [
-            -2.4,
-            -1.9,
-            0.9999999999999998
-          ],
-          "max": [
-            2.4,
-            1.9,
-            5.8
-          ]
+          "dir": [1.0, 0.0, 0.0],
+          "min": [-2.4, -1.9, 0.9999999999999998],
+          "max": [2.4, 1.9, 5.8]
         },
         {
-          "dir": [
-            0.0,
-            1.0,
-            0.0
-          ],
-          "min": [
-            -2.4,
-            -1.9,
-            0.9999999999999998
-          ],
-          "max": [
-            2.4,
-            1.9,
-            5.8
-          ]
+          "dir": [0.0, 1.0, 0.0],
+          "min": [-2.4, -1.9, 0.9999999999999998],
+          "max": [2.4, 1.9, 5.8]
         },
         {
-          "dir": [
-            -1.0,
-            0.0,
-            0.0
-          ],
-          "min": [
-            -2.4,
-            -1.9,
-            0.9999999999999998
-          ],
-          "max": [
-            2.4,
-            1.9,
-            5.8
-          ]
+          "dir": [-1.0, 0.0, 0.0],
+          "min": [-2.4, -1.9, 0.9999999999999998],
+          "max": [2.4, 1.9, 5.8]
         },
         {
-          "dir": [
-            0.0,
-            -1.0,
-            0.0
-          ],
-          "min": [
-            -2.4,
-            -1.9,
-            0.9999999999999998
-          ],
-          "max": [
-            2.4,
-            1.9,
-            5.8
-          ]
+          "dir": [0.0, -1.0, 0.0],
+          "min": [-2.4, -1.9, 0.9999999999999998],
+          "max": [2.4, 1.9, 5.8]
         }
       ],
       "edge_names": [
@@ -1088,42 +889,47 @@
       ],
       "type": "fillet",
       "edges": [
-        [
-          0.0,
-          -1.9,
-          5.8
-        ],
-        [
-          2.4,
-          0.0,
-          5.8
-        ],
-        [
-          0.0,
-          1.9,
-          5.8
-        ],
-        [
-          -2.4,
-          0.0,
-          5.8
-        ]
+        [0.0, -1.9, 5.8],
+        [2.4, 0.0, 5.8],
+        [0.0, 1.9, 5.8],
+        [-2.4, 0.0, 5.8]
       ],
       "radius": "edge_round",
-      "body": "body"
+      "body": "body",
+      "turn": "auto",
+      "overflow": "keep_edges"
+    },
+    {
+      "id": 10,
+      "name": "marking-front",
+      "suppressed": false,
+      "param_names": [
+        "d13"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "- body_width / 2",
+            "standoff + body_height / 2"
+          ],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [-0.0, 0.0, 1.0]
+        },
+        "distance": "0 mm"
+      }
     }
   ],
-  "next_id": 10,
+  "next_id": 11,
   "next_component_color_index": 0,
   "appearances": {
     "bodies": {
       "body": {
         "name": "epoxy-mould",
-        "color": [
-          41,
-          41,
-          43
-        ],
+        "color": [41, 41, 43],
         "opacity": 1.0,
         "pbr": {
           "metallic": 0.0,
@@ -1133,11 +939,7 @@
       },
       "lead 1": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1147,11 +949,7 @@
       },
       "lead 2": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1161,11 +959,7 @@
       },
       "lead 3": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,

@@ -2,7 +2,7 @@
   "format": 1,
   "name": "tht-axial",
   "title": "Axial through-hole part",
-  "summary": "Axial lead part: a round body lying on its standoff along x, each lead leaving an end on the axis and bending down at the lead pitch (lead_pitch, lead_diameter, lead_below, standoff, root, body_diameter, body_length, bend_radius, end_round).",
+  "summary": "Axial lead part: a round body lying on its standoff along x with a cylindrical marking sleeve along its body, each lead leaving an end on the axis and bending down at the lead pitch (lead_pitch, lead_diameter, lead_below, standoff, root, body_diameter, body_length, bend_radius, end_round).",
   "use": "package_body",
   "prefix": "R",
   "lands": [],

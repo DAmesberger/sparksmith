@@ -1,18 +1,5 @@
 {
-  "format": "solidcraft/52",
-  "format_pending": [
-    "3d-wire-point-nodes",
-    "frame-end-caps",
-    "joint-origin-inside",
-    "nested-face-name",
-    "opus-quality",
-    "render-indirect-clamp",
-    "render-quality-controls",
-    "revolve-axis-sketch",
-    "sheet-flange-segments",
-    "sketch-link-construction-point",
-    "two-sided-cut-cap-names"
-  ],
+  "format": "solidcraft/91",
   "name": "TO package, straight leads",
   "units": "mm",
   "params": [
@@ -92,6 +79,20 @@
       "unit": "mm",
       "comment": "round of the body's top edges",
       "model": false
+    },
+    {
+      "name": "marking_front_u",
+      "expr": "0.8 * (body_length - 2 * corner_round)",
+      "unit": "mm",
+      "comment": "marking-front size along its u axis",
+      "model": false
+    },
+    {
+      "name": "marking_front_v",
+      "expr": "0.8 * (body_height - 2 * edge_round)",
+      "unit": "mm",
+      "comment": "marking-front size across it",
+      "model": false
     }
   ],
   "features": [
@@ -100,6 +101,9 @@
       "name": "body",
       "suppressed": false,
       "body_names": [
+        "body"
+      ],
+      "requested_body_names": [
         "body"
       ],
       "param_names": [
@@ -123,6 +127,9 @@
       "name": "lead 1",
       "suppressed": false,
       "body_names": [
+        "lead 1"
+      ],
+      "requested_body_names": [
         "lead 1"
       ],
       "param_names": [
@@ -173,19 +180,14 @@
         "d11"
       ],
       "type": "pattern",
-      "features": [
-        3
-      ],
+      "features": [3],
       "pattern": {
         "type": "rectangular",
-        "dir1": [
-          1.0,
-          0.0,
-          0.0
-        ],
+        "dir1": [1.0, 0.0, 0.0],
         "count1": "pins",
         "spacing1": "lead_pitch"
-      }
+      },
+      "blend_copies_together": true
     },
     {
       "id": 5,
@@ -264,17 +266,14 @@
       "features": [],
       "pattern": {
         "type": "rectangular",
-        "dir1": [
-          1.0,
-          0.0,
-          0.0
-        ],
+        "dir1": [1.0, 0.0, 0.0],
         "count1": "pins",
         "spacing1": "lead_pitch"
       },
       "bodies": [
         "lead 1"
-      ]
+      ],
+      "blend_copies_together": true
     },
     {
       "id": 6,
@@ -285,72 +284,24 @@
       ],
       "edge_refs": [
         {
-          "dir": [
-            0.0,
-            0.0,
-            1.0
-          ],
-          "min": [
-            -5.0,
-            -2.25,
-            1.0
-          ],
-          "max": [
-            5.0,
-            2.25,
-            16.5
-          ]
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-5.0, -2.25, 1.0],
+          "max": [5.0, 2.25, 16.5]
         },
         {
-          "dir": [
-            0.0,
-            0.0,
-            1.0
-          ],
-          "min": [
-            -5.0,
-            -2.25,
-            1.0
-          ],
-          "max": [
-            5.0,
-            2.25,
-            16.5
-          ]
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-5.0, -2.25, 1.0],
+          "max": [5.0, 2.25, 16.5]
         },
         {
-          "dir": [
-            0.0,
-            0.0,
-            1.0
-          ],
-          "min": [
-            -5.0,
-            -2.25,
-            1.0
-          ],
-          "max": [
-            5.0,
-            2.25,
-            16.5
-          ]
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-5.0, -2.25, 1.0],
+          "max": [5.0, 2.25, 16.5]
         },
         {
-          "dir": [
-            0.0,
-            0.0,
-            1.0
-          ],
-          "min": [
-            -5.0,
-            -2.25,
-            1.0
-          ],
-          "max": [
-            5.0,
-            2.25,
-            16.5
-          ]
+          "dir": [0.0, 0.0, 1.0],
+          "min": [-5.0, -2.25, 1.0],
+          "max": [5.0, 2.25, 16.5]
         }
       ],
       "edge_names": [
@@ -361,29 +312,15 @@
       ],
       "type": "fillet",
       "edges": [
-        [
-          -5.0,
-          -2.25,
-          8.75
-        ],
-        [
-          5.0,
-          -2.25,
-          8.75
-        ],
-        [
-          5.0,
-          2.25,
-          8.75
-        ],
-        [
-          -5.0,
-          2.25,
-          8.75
-        ]
+        [-5.0, -2.25, 8.75],
+        [5.0, -2.25, 8.75],
+        [5.0, 2.25, 8.75],
+        [-5.0, 2.25, 8.75]
       ],
       "radius": "corner_round",
-      "body": "body"
+      "body": "body",
+      "turn": "auto",
+      "overflow": "keep_edges"
     },
     {
       "id": 7,
@@ -394,72 +331,24 @@
       ],
       "edge_refs": [
         {
-          "dir": [
-            1.0,
-            0.0,
-            0.0
-          ],
-          "min": [
-            -5.0,
-            -2.25,
-            1.0
-          ],
-          "max": [
-            5.0,
-            2.25,
-            16.5
-          ]
+          "dir": [1.0, 0.0, 0.0],
+          "min": [-5.0, -2.25, 1.0],
+          "max": [5.0, 2.25, 16.5]
         },
         {
-          "dir": [
-            0.0,
-            1.0,
-            0.0
-          ],
-          "min": [
-            -5.0,
-            -2.25,
-            1.0
-          ],
-          "max": [
-            5.0,
-            2.25,
-            16.5
-          ]
+          "dir": [0.0, 1.0, 0.0],
+          "min": [-5.0, -2.25, 1.0],
+          "max": [5.0, 2.25, 16.5]
         },
         {
-          "dir": [
-            -1.0,
-            0.0,
-            0.0
-          ],
-          "min": [
-            -5.0,
-            -2.25,
-            1.0
-          ],
-          "max": [
-            5.0,
-            2.25,
-            16.5
-          ]
+          "dir": [-1.0, 0.0, 0.0],
+          "min": [-5.0, -2.25, 1.0],
+          "max": [5.0, 2.25, 16.5]
         },
         {
-          "dir": [
-            0.0,
-            -1.0,
-            0.0
-          ],
-          "min": [
-            -5.0,
-            -2.25,
-            1.0
-          ],
-          "max": [
-            5.0,
-            2.25,
-            16.5
-          ]
+          "dir": [0.0, -1.0, 0.0],
+          "min": [-5.0, -2.25, 1.0],
+          "max": [5.0, 2.25, 16.5]
         }
       ],
       "edge_names": [
@@ -470,42 +359,47 @@
       ],
       "type": "fillet",
       "edges": [
-        [
-          0.0,
-          -2.25,
-          16.5
-        ],
-        [
-          5.0,
-          0.0,
-          16.5
-        ],
-        [
-          0.0,
-          2.25,
-          16.5
-        ],
-        [
-          -5.0,
-          0.0,
-          16.5
-        ]
+        [0.0, -2.25, 16.5],
+        [5.0, 0.0, 16.5],
+        [0.0, 2.25, 16.5],
+        [-5.0, 0.0, 16.5]
       ],
       "radius": "edge_round",
-      "body": "body"
+      "body": "body",
+      "turn": "auto",
+      "overflow": "keep_edges"
+    },
+    {
+      "id": 8,
+      "name": "marking-front",
+      "suppressed": false,
+      "param_names": [
+        "d16"
+      ],
+      "type": "construction_plane",
+      "plane": {
+        "type": "offset",
+        "base": {
+          "type": "placed",
+          "origin": [
+            "0 mm",
+            "- body_width / 2",
+            "standoff + body_height / 2"
+          ],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [-0.0, 0.0, 1.0]
+        },
+        "distance": "0 mm"
+      }
     }
   ],
-  "next_id": 8,
+  "next_id": 9,
   "next_component_color_index": 0,
   "appearances": {
     "bodies": {
       "body": {
         "name": "epoxy-mould",
-        "color": [
-          41,
-          41,
-          43
-        ],
+        "color": [41, 41, 43],
         "opacity": 1.0,
         "pbr": {
           "metallic": 0.0,
@@ -515,11 +409,7 @@
       },
       "lead 1": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -529,11 +419,7 @@
       },
       "lead 1 (10)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -543,11 +429,7 @@
       },
       "lead 1 (11)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -557,11 +439,7 @@
       },
       "lead 1 (12)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -571,11 +449,7 @@
       },
       "lead 1 (13)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -585,11 +459,7 @@
       },
       "lead 1 (14)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -599,11 +469,7 @@
       },
       "lead 1 (15)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -613,11 +479,7 @@
       },
       "lead 1 (16)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -627,11 +489,7 @@
       },
       "lead 1 (17)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -641,11 +499,7 @@
       },
       "lead 1 (18)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -655,11 +509,7 @@
       },
       "lead 1 (19)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -669,11 +519,7 @@
       },
       "lead 1 (2)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -683,11 +529,7 @@
       },
       "lead 1 (20)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -697,11 +539,7 @@
       },
       "lead 1 (21)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -711,11 +549,7 @@
       },
       "lead 1 (22)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -725,11 +559,7 @@
       },
       "lead 1 (23)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -739,11 +569,7 @@
       },
       "lead 1 (24)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -753,11 +579,7 @@
       },
       "lead 1 (25)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -767,11 +589,7 @@
       },
       "lead 1 (26)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -781,11 +599,7 @@
       },
       "lead 1 (27)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -795,11 +609,7 @@
       },
       "lead 1 (28)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -809,11 +619,7 @@
       },
       "lead 1 (29)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -823,11 +629,7 @@
       },
       "lead 1 (3)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -837,11 +639,7 @@
       },
       "lead 1 (30)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -851,11 +649,7 @@
       },
       "lead 1 (31)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -865,11 +659,7 @@
       },
       "lead 1 (32)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -879,11 +669,7 @@
       },
       "lead 1 (33)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -893,11 +679,7 @@
       },
       "lead 1 (34)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -907,11 +689,7 @@
       },
       "lead 1 (35)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -921,11 +699,7 @@
       },
       "lead 1 (36)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -935,11 +709,7 @@
       },
       "lead 1 (37)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -949,11 +719,7 @@
       },
       "lead 1 (38)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -963,11 +729,7 @@
       },
       "lead 1 (39)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -977,11 +739,7 @@
       },
       "lead 1 (4)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -991,11 +749,7 @@
       },
       "lead 1 (40)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1005,11 +759,7 @@
       },
       "lead 1 (41)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1019,11 +769,7 @@
       },
       "lead 1 (42)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1033,11 +779,7 @@
       },
       "lead 1 (43)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1047,11 +789,7 @@
       },
       "lead 1 (44)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1061,11 +799,7 @@
       },
       "lead 1 (45)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1075,11 +809,7 @@
       },
       "lead 1 (46)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1089,11 +819,7 @@
       },
       "lead 1 (47)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1103,11 +829,7 @@
       },
       "lead 1 (48)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1117,11 +839,7 @@
       },
       "lead 1 (49)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1131,11 +849,7 @@
       },
       "lead 1 (5)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1145,11 +859,7 @@
       },
       "lead 1 (50)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1159,11 +869,7 @@
       },
       "lead 1 (51)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1173,11 +879,7 @@
       },
       "lead 1 (52)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1187,11 +889,7 @@
       },
       "lead 1 (53)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1201,11 +899,7 @@
       },
       "lead 1 (54)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1215,11 +909,7 @@
       },
       "lead 1 (55)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1229,11 +919,7 @@
       },
       "lead 1 (56)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1243,11 +929,7 @@
       },
       "lead 1 (57)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1257,11 +939,7 @@
       },
       "lead 1 (58)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1271,11 +949,7 @@
       },
       "lead 1 (59)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1285,11 +959,7 @@
       },
       "lead 1 (6)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1299,11 +969,7 @@
       },
       "lead 1 (60)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1313,11 +979,7 @@
       },
       "lead 1 (61)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1327,11 +989,7 @@
       },
       "lead 1 (62)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1341,11 +999,7 @@
       },
       "lead 1 (63)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1355,11 +1009,7 @@
       },
       "lead 1 (64)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1369,11 +1019,7 @@
       },
       "lead 1 (7)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1383,11 +1029,7 @@
       },
       "lead 1 (8)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
@@ -1397,11 +1039,7 @@
       },
       "lead 1 (9)": {
         "name": "tin-matte",
-        "color": [
-          229,
-          229,
-          231
-        ],
+        "color": [229, 229, 231],
         "opacity": 1.0,
         "pbr": {
           "metallic": 1.0,
