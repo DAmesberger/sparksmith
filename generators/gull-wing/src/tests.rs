@@ -525,7 +525,55 @@ fn gull_wing_max_body_and_height_envelopes_size_courtyard_and_clearance() -> Res
     let max_x = g.footprint.courtyard.iter().map(|p| p[0]).max().unwrap_or(0);
     // Courtyard strictly exceeds max body length 5.40 mm + 2 * 0.25 mm = 5.90 mm.
     assert!(max_x - min_x >= 5_900_000, "courtyard x {}", max_x - min_x);
-    // Envelope preserves standoff (0.175) + max body height (1.45) = 1.625 mm.
-    assert_eq!(g.package.geometry.envelope_nm[2], 175_000 + 1_450_000);
+    // Nominal envelope matches 3D model: standoff (0.175) + nominal body_height (1.17) = 1.345 mm.
+    assert_eq!(g.package.geometry.envelope_nm[2], 175_000 + 1_170_000);
+    // Max clearance envelope preserves max body length/width and standoff + body_height_max.
+    assert_eq!(
+        g.package.geometry.max_envelope_nm,
+        Some([5_400_000, 6_000_000, 175_000 + 1_450_000])
+    );
+    Ok(())
+}
+
+#[test]
+fn gull_wing_overall_height_max_is_distinct_from_body_height_max() -> Result<(), Vec<Problem>> {
+    // TSSOP-24: overall max 1.2 mm (JEDEC A), standoff 0.1 mm, body_height 0.9 mm -> nominal 1.0 mm, max 1.2 mm.
+    let mut tssop = preset("gull-wing-tssop-24-4.4");
+    tssop.push(kv("standoff", 100_000));
+    tssop.push(kv("body_height", 900_000));
+    tssop.push(kv("overall_height_max", 1_200_000));
+    let g_tssop = GullWing::generate(&request(Scope::Package, &tssop))?;
+    assert_eq!(g_tssop.package.geometry.envelope_nm[2], 1_000_000);
+    assert_eq!(
+        g_tssop.package.geometry.max_envelope_nm.map(|e| e[2]),
+        Some(1_200_000)
+    );
+
+    // SOIC-8: overall max 1.75 mm (JEDEC A), standoff 0.18 mm, body_height 1.45 mm -> nominal 1.63 mm, max 1.75 mm.
+    let mut soic = preset("gull-wing-soic-8-3.9");
+    soic.push(kv("standoff", 180_000));
+    soic.push(kv("body_height", 1_450_000));
+    soic.push(kv("overall_height_max", 1_750_000));
+    let g_soic = GullWing::generate(&request(Scope::Package, &soic))?;
+    assert_eq!(g_soic.package.geometry.envelope_nm[2], 1_630_000);
+    assert_eq!(
+        g_soic.package.geometry.max_envelope_nm.map(|e| e[2]),
+        Some(1_750_000)
+    );
+
+    // Negative control: overall_height_max < standoff + body_height is refused.
+    let mut bad = preset("gull-wing-tssop-24-4.4");
+    bad.push(kv("standoff", 100_000));
+    bad.push(kv("body_height", 900_000));
+    bad.push(kv("overall_height_max", 950_000));
+    let err = GullWing::generate(&request(Scope::Package, &bad))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.iter().any(|p| {
+            p.code == "param.inconsistent" && p.field.as_deref() == Some("overall_height_max")
+        }),
+        "expected overall_height_max refusal, got {err:?}"
+    );
     Ok(())
 }

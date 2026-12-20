@@ -50,7 +50,9 @@ const PRESETS: &str = include_str!("../presets.json");
 /// (`part_numbers`).
 /// 7: expose `min_standoff`, raise default DIP standoff to 0.51 mm, and add
 /// maximum body dimensions for courtyard sizing.
-const VERSION: u32 = 7;
+/// 8: distinct `overall_height_max` (including standoff) and separate nominal
+/// `envelope_nm` vs worst-case `max_envelope_nm`.
+const VERSION: u32 = 8;
 
 /// The share of a radial body's height its part file's `marking-sleeve`
 /// spans (`marking_sleeve_l = 0.8 * body_height`), in tenths.
@@ -412,7 +414,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
         .derived_from(&["construction", "row_pitch"]),
         length(
             "body_height",
-            "Body height (radial, DIP, TO)",
+            "Body thickness (radial, DIP, TO, excluding standoff)",
             200 * UM,
             100 * MM,
             3_300_000,
@@ -475,16 +477,28 @@ fn description_with(presets: Vec<Preset>) -> Description {
         helped(
             length(
                 "body_height_max",
-                "Maximum body height (radial, DIP, TO)",
+                "Maximum body thickness (radial, DIP, TO, excluding standoff)",
                 0,
                 100 * MM,
                 0,
                 "body",
             ),
-            "Maximum body height from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks.",
+            "Maximum moulded body thickness excluding standoff from the drawing's tolerance; 0 uses body_height. For overall seated height including standoff, use overall_height_max.",
         )
         .advanced()
         .visible_unless("construction", &["axial"]),
+        helped(
+            length(
+                "overall_height_max",
+                "Maximum overall seated height (z, including standoff)",
+                0,
+                100 * MM,
+                0,
+                "body",
+            ),
+            "Maximum overall seated height from the PCB seating plane to the top of the package (including standoff); 0 when not given. Preserved in the package's maximum clearance envelope.",
+        )
+        .advanced(),
         enumeration("symbol", "Symbol", &symbols, "box", "symbol")
             .derived_from(&["construction", "pins"]),
         style
@@ -570,6 +584,7 @@ struct Dims {
     body_width_max: i64,
     body_diameter_max: i64,
     body_height_max: i64,
+    overall_height_max: i64,
     symbol: Sym,
 }
 
@@ -609,35 +624,55 @@ impl Dims {
         }
     }
 
-    /// Body and leads above the seating plane: x, y and z (z preserves
-    /// `body_height_max` / `body_diameter_max` when given for clearance checks).
+    /// Nominal body and leads above the seating plane: x, y and z (matches the
+    /// SolidCraft 3D model bounds).
     fn envelope(&self) -> [i64; 3] {
         let (s, d) = (self.standoff, self.d);
         match self.construction {
             Construction::Axial => [
                 self.body_length.max(self.pitch + d),
                 self.body_diameter,
-                s + self.body_diameter.max(self.body_diameter_max),
+                s + self.body_diameter,
             ],
             Construction::Radial => [
                 self.body_diameter.max(self.pitch + d),
                 self.body_diameter,
-                s + self.body_height.max(self.body_height_max),
+                s + self.body_height,
             ],
             Construction::Dip => [
                 self.body_length,
                 self.body_width.max(self.row_pitch + DIP_LEAD_THICKNESS_NM),
-                s + self.body_height.max(self.body_height_max),
+                s + self.body_height,
             ],
             Construction::To => {
                 let row = (self.pins - 1) * self.pitch + d;
-                [
-                    self.body_length.max(row),
-                    self.body_width.max(d),
-                    s + self.body_height.max(self.body_height_max),
-                ]
+                [self.body_length.max(row), self.body_width.max(d), s + self.body_height]
             }
         }
+    }
+
+    /// Worst-case maximum clearance envelope (x, y, z) incorporating printed
+    /// max body dimensions and overall seated height max; `None` when equal to
+    /// nominal [`Self::envelope`].
+    fn max_envelope(&self) -> Option<[i64; 3]> {
+        let nom = self.envelope();
+        let s = self.standoff;
+        let max_x = match self.construction {
+            Construction::Radial => nom[0].max(self.body_diameter_max),
+            _ => nom[0].max(self.body_length_max),
+        };
+        let max_y = match self.construction {
+            Construction::Axial | Construction::Radial => nom[1].max(self.body_diameter_max),
+            Construction::Dip | Construction::To => nom[1].max(self.body_width_max),
+        };
+        let max_z = match self.construction {
+            Construction::Axial => {
+                (s + self.body_diameter.max(self.body_diameter_max)).max(self.overall_height_max)
+            }
+            _ => (s + self.body_height.max(self.body_height_max)).max(self.overall_height_max),
+        };
+        let max_env = [max_x, max_y, max_z];
+        (max_env != nom).then_some(max_env)
     }
 
     /// Body box sized against maximum body dimensions (never smaller than the
@@ -767,6 +802,7 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         body_width_max: args.int("body_width_max").map_err(one)?,
         body_diameter_max: args.int("body_diameter_max").map_err(one)?,
         body_height_max: args.int("body_height_max").map_err(one)?,
+        overall_height_max: args.int("overall_height_max").map_err(one)?,
         symbol,
     };
     let problems = consistency(&dims, args.int("body_pitch").map_err(one)? != 0);
@@ -993,12 +1029,22 @@ fn consistency(f: &Dims, body_pitch_given: bool) -> Vec<Problem> {
             f.body_height_max == 0 || f.body_height_max >= f.body_height,
             "body_height_max",
             format!(
-                "Maximum body height {} is shorter than body height {}.",
+                "Maximum body thickness {} is shorter than body thickness {}.",
                 mm_text(f.body_height_max),
                 mm_text(f.body_height)
             ),
         );
     }
+    let nominal_z = f.envelope()[2];
+    rule(
+        f.overall_height_max == 0 || f.overall_height_max >= nominal_z,
+        "overall_height_max",
+        format!(
+            "Maximum overall seated height {} is shorter than nominal seated height {}.",
+            mm_text(f.overall_height_max),
+            mm_text(nominal_z)
+        ),
+    );
     out
 }
 
@@ -1417,6 +1463,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         geometry: PackageGeometry {
             // Leads below the seating plane are not part of the envelope.
             envelope_nm: envelope,
+            max_envelope_nm: d.max_envelope(),
             seating_nm: 0,
             leads: pads
                 .iter()

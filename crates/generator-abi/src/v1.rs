@@ -1332,6 +1332,12 @@ pub struct PackageGeometry {
     /// Body length (x), width (y) and height (z), centred on the origin in
     /// x and y, resting on the seating plane.
     pub envelope_nm: Point3,
+    /// Optional worst-case maximum clearance envelope (x, y, z) from printed
+    /// datasheet tolerances (e.g. max body dimensions and overall seated height
+    /// max). When set, each axis is >= `envelope_nm[i]`. Omitted when equal to
+    /// `envelope_nm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_envelope_nm: Option<Point3>,
     /// Seating plane height above the board (standoff).
     pub seating_nm: i64,
     /// Where each terminal touches the board.
@@ -1707,6 +1713,7 @@ mod ux_tests {
             terminals: vec!["1".into(), "2".into()],
             geometry: PackageGeometry {
                 envelope_nm: [1_600_000, 800_000, 450_000],
+                max_envelope_nm: None,
                 seating_nm: 0,
                 leads: Vec::new(),
                 pin1: "1".into(),
@@ -1715,9 +1722,17 @@ mod ux_tests {
         };
         let bytes = codec::encode(&pkg)?;
         let text = core::str::from_utf8(&bytes).ok();
-        assert!(text.is_some_and(|s| !s.contains("ports")));
+        assert!(text.is_some_and(|s| !s.contains("ports") && !s.contains("max_envelope_nm")));
         let back: Package = codec::decode(&bytes, usize::MAX)?;
         assert_eq!(back, pkg);
+
+        let mut with_max = pkg;
+        with_max.geometry.max_envelope_nm = Some([1_700_000, 900_000, 550_000]);
+        let max_bytes = codec::encode(&with_max)?;
+        let max_text = core::str::from_utf8(&max_bytes).ok();
+        assert!(max_text.is_some_and(|s| s.contains("max_envelope_nm")));
+        let max_back: Package = codec::decode(&max_bytes, usize::MAX)?;
+        assert_eq!(max_back, with_max);
         Ok(())
     }
 

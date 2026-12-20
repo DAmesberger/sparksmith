@@ -43,7 +43,9 @@ const PRESETS: &str = include_str!("../presets.json");
 /// (`part_numbers`).
 /// 7: explicit land row / inner / outer span parameters and maximum body
 /// dimensions for courtyard sizing.
-const VERSION: u32 = 7;
+/// 8: distinct `overall_height_max` (JEDEC dimension A, including standoff)
+/// and separate nominal `envelope_nm` vs worst-case `max_envelope_nm`.
+const VERSION: u32 = 8;
 
 /// Most leads on one side: the part files' lead looks are named up to
 /// this count, and four sides of it are the core's 512 leads of a form.
@@ -231,10 +233,28 @@ fn description_with(presets: Vec<Preset>) -> Description {
         "Maximum body width (y) from the drawing's tolerance; 0 uses body_width. The courtyard encloses this."
             .into(),
     );
-    let mut body_height_max =
-        length("body_height_max", "Maximum body height (z)", 0, 0, "body").advanced();
+    let mut body_height_max = length(
+        "body_height_max",
+        "Maximum body thickness (z, excluding standoff)",
+        0,
+        0,
+        "body",
+    )
+    .advanced();
     body_height_max.help = Some(
-        "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks."
+        "Maximum moulded body thickness excluding standoff (JEDEC dimension A2); 0 uses body_height. For overall seated height including standoff (dimension A), use overall_height_max."
+            .into(),
+    );
+    let mut overall_height_max = length(
+        "overall_height_max",
+        "Maximum overall seated height (z, including standoff)",
+        0,
+        0,
+        "body",
+    )
+    .advanced();
+    overall_height_max.help = Some(
+        "Maximum overall seated height from the PCB seating plane to the top of the package (JEDEC dimension A, including standoff); 0 when not given. Preserved in the package's maximum clearance envelope."
             .into(),
     );
     let mut short = count("leads_short", "Leads per short side", 0, 0)
@@ -280,9 +300,10 @@ fn description_with(presets: Vec<Preset>) -> Description {
         body_length_max,
         body_width_max,
         body_height_max,
+        overall_height_max,
         length(
             "body_height",
-            "Body height",
+            "Body thickness (excluding standoff)",
             MIN_LENGTH_NM,
             1_450_000,
             "body",
@@ -408,6 +429,8 @@ struct Dims {
     body_length_max: i64,
     body_width_max: i64,
     body_height_max: i64,
+    /// Maximum overall seated height including standoff (0: not given).
+    overall_height_max: i64,
     body_height: i64,
     standoff: i64,
     span: i64,
@@ -523,6 +546,7 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         body_length_max: args.int("body_length_max").map_err(one)?,
         body_width_max: args.int("body_width_max").map_err(one)?,
         body_height_max: args.int("body_height_max").map_err(one)?,
+        overall_height_max: args.int("overall_height_max").map_err(one)?,
         body_height: args.int("body_height").map_err(one)?,
         standoff: args.int("standoff").map_err(one)?,
         span: args.int("span").map_err(one)?,
@@ -645,8 +669,20 @@ fn dims(args: &Args<'_>) -> Result<Dims, Vec<Problem>> {
         d.body_height_max == 0 || d.body_height_max >= d.body_height,
         "body_height_max",
         format!(
-            "Maximum body height {} mm is shorter than body height {} mm.",
+            "Maximum body thickness {} mm is shorter than body thickness {} mm.",
             mm(d.body_height_max),
+            mm(d.body_height)
+        ),
+    );
+    let nominal_height = d.standoff + d.body_height;
+    rule(
+        d.overall_height_max == 0 || d.overall_height_max >= nominal_height,
+        "overall_height_max",
+        format!(
+            "Maximum overall seated height {} mm is shorter than nominal seated height {} mm (standoff {} mm + body thickness {} mm).",
+            mm(d.overall_height_max),
+            mm(nominal_height),
+            mm(d.standoff),
             mm(d.body_height)
         ),
     );
@@ -953,15 +989,18 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
     }
     let keys: Vec<String> = (1..=d.leads()).map(|k| k.to_string()).collect();
     let size = outline.size();
+    let nominal_envelope = [size[0], size[1], d.standoff + d.body_height];
+    let max_envelope = [
+        size[0].max(d.body_length_max),
+        size[1].max(d.body_width_max),
+        (d.standoff + d.body_height.max(d.body_height_max)).max(d.overall_height_max),
+    ];
     let package = Package {
         ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
-            envelope_nm: [
-                size[0],
-                size[1],
-                d.standoff + d.body_height.max(d.body_height_max),
-            ],
+            envelope_nm: nominal_envelope,
+            max_envelope_nm: (max_envelope != nominal_envelope).then_some(max_envelope),
             seating_nm: 0,
             leads: pads
                 .iter()

@@ -1015,8 +1015,12 @@ fn max_body_and_height_envelopes_size_courtyard_and_clearance() -> Result<(), Ve
     // Courtyard strictly exceeds max body 3.60 mm + 2 * 0.25 mm clearance = 4.10 mm.
     assert!(max_x - min_x >= 4_100_000, "courtyard x {}", max_x - min_x);
     assert!(max_y - min_y >= 4_100_000, "courtyard y {}", max_y - min_y);
-    // Package envelope preserves max height while 3D model keeps nominal.
-    assert_eq!(g.package.geometry.envelope_nm[2], 1_450_000);
+    // Nominal envelope matches 3D model height while max_envelope_nm preserves worst-case clearance.
+    assert_eq!(g.package.geometry.envelope_nm, [3_000_000, 3_000_000, 1_170_000]);
+    assert_eq!(
+        g.package.geometry.max_envelope_nm,
+        Some([3_600_000, 3_600_000, 1_450_000])
+    );
     let Some(v1::Model::PartFile { values, .. }) = &g.model else {
         return Err(Vec::new());
     };

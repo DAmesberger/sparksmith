@@ -370,24 +370,50 @@ pub fn validate_courtyard_against_max_body(
     violations
 }
 
-/// Validate that the package height clearance envelope preserves the printed
-/// maximum height (so nominal-only height never silently understates max Z
-/// clearance).
+/// Validate that the package clearance height envelope (`max_envelope_height_nm`
+/// when present, otherwise nominal `envelope_height_nm`) preserves the printed
+/// maximum overall seated height while allowing nominal `envelope_nm` to match
+/// the 3D model.
 #[allow(dead_code)]
 pub fn validate_envelope_max_height(
-    envelope_height_nm: i64,
-    max_height_nm: i64,
+    nominal_envelope_height_nm: i64,
+    max_envelope_height_nm: Option<i64>,
+    printed_max_height_nm: i64,
 ) -> Option<BoundViolation> {
-    if max_height_nm > 0 && envelope_height_nm < max_height_nm {
-        Some(BoundViolation {
-            key: "envelope_z".into(),
-            actual_nm: envelope_height_nm,
-            bound_nm: max_height_nm,
+    if printed_max_height_nm <= 0 {
+        return None;
+    }
+    if let Some(max_env_z) = max_envelope_height_nm
+        && max_env_z < nominal_envelope_height_nm
+    {
+        return Some(BoundViolation {
+            key: "max_envelope_z".into(),
+            actual_nm: max_env_z,
+            bound_nm: nominal_envelope_height_nm,
             kind: BoundKind::HeightUnderMaxEnvelope,
             message: format!(
-                "envelope_z: {} mm < {} mm max body_height",
-                mm(envelope_height_nm),
-                mm(max_height_nm)
+                "max_envelope_z: {} mm < {} mm nominal envelope_z",
+                mm(max_env_z),
+                mm(nominal_envelope_height_nm)
+            ),
+        });
+    }
+    let clearance_z = max_envelope_height_nm.unwrap_or(nominal_envelope_height_nm);
+    if clearance_z < printed_max_height_nm {
+        let key = if max_envelope_height_nm.is_some() {
+            "max_envelope_z"
+        } else {
+            "envelope_z"
+        };
+        Some(BoundViolation {
+            key: key.into(),
+            actual_nm: clearance_z,
+            bound_nm: printed_max_height_nm,
+            kind: BoundKind::HeightUnderMaxEnvelope,
+            message: format!(
+                "{key}: {} mm < {} mm max overall height",
+                mm(clearance_z),
+                mm(printed_max_height_nm)
             ),
         })
     } else {
@@ -813,11 +839,27 @@ mod tests {
         );
 
         // Max height clearance envelope check: nominal-only 1.17 mm < 1.45 mm max is flagged.
-        let bad_z = validate_envelope_max_height(1_170_000, 1_450_000);
+        let bad_z = validate_envelope_max_height(1_170_000, None, 1_450_000);
         assert!(bad_z.is_some_and(|v| {
             v.kind == BoundKind::HeightUnderMaxEnvelope && v.message.contains("1.17 mm < 1.45 mm")
         }));
-        assert!(validate_envelope_max_height(1_450_000, 1_450_000).is_none());
+        // Separate max clearance envelope passes when nominal matches 3D model and max >= printed max.
+        assert!(validate_envelope_max_height(1_000_000, Some(1_200_000), 1_200_000).is_none());
+        assert!(validate_envelope_max_height(1_630_000, Some(1_750_000), 1_750_000).is_none());
+        assert!(validate_envelope_max_height(1_450_000, None, 1_450_000).is_none());
+        // Undersized max clearance envelope (below printed max or below nominal) is flagged.
+        let bad_max_z = validate_envelope_max_height(1_000_000, Some(1_100_000), 1_200_000);
+        assert!(bad_max_z.is_some_and(|v| {
+            v.kind == BoundKind::HeightUnderMaxEnvelope
+                && v.key == "max_envelope_z"
+                && v.message.contains("1.1 mm < 1.2 mm")
+        }));
+        let below_nom = validate_envelope_max_height(1_000_000, Some(950_000), 1_200_000);
+        assert!(below_nom.is_some_and(|v| {
+            v.kind == BoundKind::HeightUnderMaxEnvelope
+                && v.key == "max_envelope_z"
+                && v.message.contains("0.95 mm < 1 mm")
+        }));
     }
 
     #[test]

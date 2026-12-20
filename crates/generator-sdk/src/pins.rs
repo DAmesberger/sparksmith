@@ -311,6 +311,7 @@ mod tests {
                 terminals: vec!["1".into(), "2".into(), "3".into()],
                 geometry: PackageGeometry {
                     envelope_nm: [1, 1, 1],
+                    max_envelope_nm: None,
                     seating_nm: 0,
                     leads: Vec::new(),
                     pin1: "1".into(),

@@ -564,11 +564,41 @@ fn tht_max_height_is_preserved_in_package_envelope() -> Result<(), Vec<Problem>>
     params.push(kv("body_height", 3_300_000));
     params.push(kv("body_height_max", 4_570_000));
     let g = Tht::generate(&request(Scope::Package, &params))?;
-    // Envelope Z preserves standoff (0.51 mm) + max height (4.57 mm) = 5.08 mm.
-    assert_eq!(g.package.geometry.envelope_nm[2], 5_080_000);
+    // Nominal envelope Z matches 3D model: standoff (0.51 mm) + nominal height (3.30 mm) = 3.81 mm.
+    assert_eq!(g.package.geometry.envelope_nm[2], 3_810_000);
+    // Max clearance envelope Z preserves standoff (0.51 mm) + max height (4.57 mm) = 5.08 mm.
+    assert_eq!(
+        g.package.geometry.max_envelope_nm.map(|e| e[2]),
+        Some(5_080_000)
+    );
     let Some(v1::Model::PartFile { values, .. }) = &g.model else {
         return Err(Vec::new());
     };
     assert_eq!(values.get("body_height"), Some(&ParamValue::Int(3_300_000)));
+
+    // Overall seated height max (including standoff) is preserved directly without double-counting standoff.
+    let mut overall = preset("tht-dip-8-300-mil");
+    overall.push(kv("body_height", 3_300_000));
+    overall.push(kv("overall_height_max", 5_330_000));
+    let g_overall = Tht::generate(&request(Scope::Package, &overall))?;
+    assert_eq!(g_overall.package.geometry.envelope_nm[2], 3_810_000);
+    assert_eq!(
+        g_overall.package.geometry.max_envelope_nm.map(|e| e[2]),
+        Some(5_330_000)
+    );
+
+    // Negative control: overall_height_max < nominal seated height is refused.
+    let mut bad = preset("tht-dip-8-300-mil");
+    bad.push(kv("body_height", 3_300_000));
+    bad.push(kv("overall_height_max", 3_500_000));
+    let err = Tht::generate(&request(Scope::Package, &bad))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        err.iter().any(|p| {
+            p.code == "param.inconsistent" && p.field.as_deref() == Some("overall_height_max")
+        }),
+        "expected overall_height_max refusal, got {err:?}"
+    );
     Ok(())
 }

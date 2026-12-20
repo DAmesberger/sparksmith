@@ -423,6 +423,7 @@ mod tests {
                     terminals: vec!["1".into(), "2".into()],
                     geometry: PackageGeometry {
                         envelope_nm: [1_600_000, 800_000, 500_000],
+                        max_envelope_nm: None,
                         seating_nm: 0,
                         leads: vec![
                             Lead {

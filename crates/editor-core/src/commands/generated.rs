@@ -1423,6 +1423,7 @@ mod tests {
                 terminals: vec!["1".into(), "2".into()],
                 geometry: v1::PackageGeometry {
                     envelope_nm,
+                    max_envelope_nm: None,
                     seating_nm: 0,
                     leads: Vec::new(),
                     pin1: "1".into(),

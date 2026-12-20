@@ -569,6 +569,18 @@ pub fn generation(g: &Generation, scope: Scope) -> Result<(), Failure> {
     for v in geometry.envelope_nm {
         positive("package size", v)?;
     }
+    if let Some(max_env) = geometry.max_envelope_nm {
+        for (i, v) in max_env.into_iter().enumerate() {
+            positive("package max size", v)?;
+            if v < geometry.envelope_nm[i] {
+                return Err(invalid(format!(
+                    "The generator returned a package max size of {} mm, smaller than its nominal {} mm.",
+                    mm(v),
+                    mm(geometry.envelope_nm[i])
+                )));
+            }
+        }
+    }
     coordinate(geometry.seating_nm)?;
     // A package without terminals (a fiducial) has no pin 1 and names none.
     let no_pin1 = package_terminals.is_empty() && geometry.pin1.is_empty();

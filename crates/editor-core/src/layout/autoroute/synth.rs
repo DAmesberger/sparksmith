@@ -1517,6 +1517,7 @@ impl BoardBuilder {
             next_local: (n + 1) as u32,
             terminals: pkg_terminals,
             envelope_nm: envelope.map(nm_mm),
+            max_envelope_nm: None,
             model: PackageModel::default(),
             placement: ModelPlacement {
                 translation_nm: [Nm::ZERO, Nm::ZERO, nm_mm(0.01)],

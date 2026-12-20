@@ -523,11 +523,18 @@ pub fn generate(request: &Request, args: &Args<'_>) -> Result<Generation, Vec<Pr
         silk.push(pin_one_dot(first, e.body, mask_expansion));
     }
     let keys = e.terminals.clone();
+    let nominal_envelope = [e.body[0], e.body[1], e.body[2]];
+    let max_envelope = [
+        e.body[0].max(e.body_max[0]),
+        e.body[1].max(e.body_max[1]),
+        e.body[2].max(e.body_max[2]),
+    ];
     let package = Package {
         ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
-            envelope_nm: [e.body[0], e.body[1], e.body[2].max(e.body_max[2])],
+            envelope_nm: nominal_envelope,
+            max_envelope_nm: (max_envelope != nominal_envelope).then_some(max_envelope),
             seating_nm: 0,
             leads: keys
                 .iter()

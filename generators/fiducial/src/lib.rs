@@ -314,6 +314,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         terminals: Vec::new(),
         geometry: PackageGeometry {
             envelope_nm: [d.copper, d.copper, DOT_THICKNESS_NM],
+            max_envelope_nm: None,
             seating_nm: 0,
             leads: Vec::new(),
             pin1: "".into(),

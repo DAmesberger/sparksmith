@@ -753,14 +753,27 @@ impl Session {
         // Build PackageDefinition.
         let pkg_next_local = u32::try_from(package_terminals.len() + 1)
             .map_err(|_| invalid("package local identity overflow"))?;
+        let envelope_nm = [
+            Nm::from_mm_f64_rounded(params.envelope_mm[0])?,
+            Nm::from_mm_f64_rounded(params.envelope_mm[1])?,
+            Nm::from_mm_f64_rounded(params.envelope_mm[2])?,
+        ];
+        let max_envelope_nm = params
+            .envelope_max_mm
+            .map(|_| {
+                Ok::<_, sparksmith_core::Error>([
+                    Nm::from_mm_f64_rounded(max_envelope[0])?,
+                    Nm::from_mm_f64_rounded(max_envelope[1])?,
+                    Nm::from_mm_f64_rounded(max_envelope[2])?,
+                ])
+            })
+            .transpose()?
+            .filter(|&max_nm| max_nm != envelope_nm);
         let package = PackageDefinition {
             next_local: pkg_next_local,
             terminals: package_terminals,
-            envelope_nm: [
-                Nm::from_mm_f64_rounded(params.envelope_mm[0])?,
-                Nm::from_mm_f64_rounded(params.envelope_mm[1])?,
-                Nm::from_mm_f64_rounded(params.envelope_mm[2])?,
-            ],
+            envelope_nm,
+            max_envelope_nm,
             model: PackageModel::default(),
             placement: ModelPlacement::default(),
             leads: package_leads,
@@ -1546,6 +1559,16 @@ mod tests {
         };
         let made = session.execute(Request::CreateCustomPackage(Box::new(params)))?;
         verify_all_five_drafts_pass_check_and_publish(&mut session, &made)?;
+
+        // PackageDefinition persists both nominal envelope_nm and worst-case max_envelope_nm.
+        let pkg_id = rev_id(&made, 2)?;
+        let pkg_draft = session.engine().drafts().get(pkg_id).ok_or("package draft")?;
+        let Definition::Package(pkg) = &pkg_draft.definition else {
+            return Err("expected package draft".into());
+        };
+        assert_eq!(pkg.envelope(), [2.20, 2.00, 0.84]);
+        assert_eq!(pkg.clearance_envelope(), [2.35, 2.15, 0.99]);
+        assert!(pkg.max_envelope_nm.is_some());
 
         // Courtyard must enclose envelope_max_mm (2.35 x 2.15) and pad extents (2.53 x 1.80) + margin.
         let fp_id = rev_id(&made, 3)?;
