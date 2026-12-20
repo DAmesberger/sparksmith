@@ -8038,6 +8038,8 @@ dependencies = [
 name = "sparksmith-agent-bench"
 version = "0.3.3"
 dependencies = [
+ "base64 0.22.1",
+ "png",
  "rmcp",
  "serde",
  "serde_json",
@@ -8046,6 +8048,7 @@ dependencies = [
  "sparksmith-automation",
  "sparksmith-core",
  "sparksmith-io",
+ "sparksmith-solidcraft",
  "tempfile",
  "tokio",
 ]

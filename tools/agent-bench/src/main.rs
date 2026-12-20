@@ -6,6 +6,7 @@ mod lines;
 mod live;
 mod route_guided;
 mod run;
+mod snapshot_host;
 mod spend;
 mod trace;
 mod verify;

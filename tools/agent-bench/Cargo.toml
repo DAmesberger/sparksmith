@@ -14,6 +14,9 @@ sparksmith-assist = { workspace = true, features = ["test-fixtures"] }
 sparksmith-automation.workspace = true
 sparksmith-core.workspace = true
 sparksmith-io.workspace = true
+sparksmith-solidcraft.workspace = true
+base64 = "0.22"
+png = "0.18"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

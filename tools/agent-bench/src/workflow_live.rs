@@ -8,10 +8,11 @@
 //!   empirical un-truncated `AgentDecision` char sizes, verifying 1-step atomic
 //!   apply + undo, and emitting PG 18.7 `run_trees` + `TurnMetrics`.
 use crate::Result;
+use crate::snapshot_host::BenchSnapshotHost;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sparksmith_assist::chat::{self, ChatConfig, ChatLibrary, Tools};
-use sparksmith_assist::desk::{Called, Desk, Work};
+use sparksmith_assist::desk::{Called, Desk, Work, call_on, rehearse_on, verb_on};
 use sparksmith_assist::escalation::{EscalationPolicy, TierUsageAccounting};
 use sparksmith_assist::http::Silence;
 use sparksmith_assist::kv_cache::{KvCacheSummary, preflight_kv_cache};
@@ -345,10 +346,26 @@ impl Person for LivePerson {
 
 struct SharedSessionDesk(Arc<Mutex<Session>>);
 
+#[cfg(test)]
+pub(crate) fn shared_desk_for_test(session: Arc<Mutex<Session>>) -> impl Desk {
+    SharedSessionDesk(session)
+}
+
 impl Desk for SharedSessionDesk {
     fn verb(&mut self, grant: &Grant, turn: Option<&str>, verb: &str, input: Value) -> Called {
         match self.0.lock() {
-            Ok(mut session) => session.verb(grant, turn, verb, input),
+            Ok(mut session) => {
+                let mut host = BenchSnapshotHost;
+                verb_on(
+                    &mut session,
+                    grant,
+                    turn,
+                    Some(&mut host),
+                    &mut NoOne,
+                    verb,
+                    input,
+                )
+            }
             Err(_) => Called::refused(sparksmith_assist::verbs::failure(
                 "lock.poisoned",
                 "workflow session lock poisoned".into(),
@@ -358,7 +375,18 @@ impl Desk for SharedSessionDesk {
 
     fn call(&mut self, grant: &Grant, turn: Option<&str>, entry: &str, params: Value) -> Value {
         match self.0.lock() {
-            Ok(mut session) => session.call(grant, turn, entry, params),
+            Ok(mut session) => {
+                let mut host = BenchSnapshotHost;
+                call_on(
+                    &mut session,
+                    grant,
+                    turn,
+                    Some(&mut host),
+                    &mut NoOne,
+                    entry,
+                    params,
+                )
+            }
             Err(_) => sparksmith_assist::verbs::failure(
                 "lock.poisoned",
                 "workflow session lock poisoned".into(),
@@ -368,7 +396,18 @@ impl Desk for SharedSessionDesk {
 
     fn rehearse(&mut self, grant: &Grant, turn: Option<&str>, entry: &str, params: Value) -> Value {
         match self.0.lock() {
-            Ok(mut session) => Desk::rehearse(&mut *session, grant, turn, entry, params),
+            Ok(mut session) => {
+                let mut host = BenchSnapshotHost;
+                rehearse_on(
+                    &mut session,
+                    grant,
+                    turn,
+                    Some(&mut host),
+                    &mut NoOne,
+                    entry,
+                    params,
+                )
+            }
             Err(_) => sparksmith_assist::verbs::failure(
                 "lock.poisoned",
                 "workflow session lock poisoned".into(),
@@ -672,12 +711,13 @@ impl Tools for SharedTools {
             );
         };
         let (session, engine) = &mut *guard;
+        let mut host = BenchSnapshotHost;
         session.lend(engine, None, |s| {
             Agent {
                 session: s,
                 grant: &self.grant,
                 turn: None,
-                window: None,
+                window: Some(&mut host),
                 asker: &mut NoOne,
             }
             .verb(verb, input.clone())
