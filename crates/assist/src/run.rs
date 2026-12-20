@@ -10,8 +10,8 @@ use crate::desk::{self, Called, Desk};
 use crate::documents;
 use crate::harness::{CondenseHistory, ShapeReply, SurfaceStrategy};
 use crate::model::{
-    Budget, Image, Message, ModelBackend, ModelProfile, ModelRequest, Part, Role, StopReason,
-    ToolSpec, appended_chars,
+    Budget, DesignPhase, Image, Message, ModelBackend, ModelProfile, ModelRequest, Part, Role,
+    StopReason, ToolSpec, appended_chars,
 };
 use crate::profile::{AssistLibrary, ReachProfile, RunProfile};
 use crate::report::{RequestFacts, RunFacts};
@@ -302,10 +302,134 @@ pub(crate) struct ToolContext<'a> {
     pub(crate) pages: Option<documents::PageRenderer>,
 }
 
+/// Minimum placed-component count before the routing-phase destructive-unplace
+/// guard activates (small 1–3 part boards remain unrestricted).
+pub(crate) const MIN_PLACED_FOR_ROUTING_GUARD: usize = 4;
+
+/// Whether the active workflow/subagent phase is a routing or routing-repair
+/// phase where wholesale placement wiping must be refused.
+pub(crate) fn is_routing_phase(phase: Option<DesignPhase>, phase_label: Option<&str>) -> bool {
+    match phase {
+        Some(p) => p == DesignPhase::Routing,
+        None => phase_label.is_some_and(|label| {
+            DesignPhase::infer_from_workflow_step("", label) == DesignPhase::Routing
+        }),
+    }
+}
+
+/// Whether `verb` with `input` can potentially unplace or delete placed board
+/// components (skipping `read_only` / `dry_run` calls and pure routing/copper
+/// operations so normal routing edits stay in the open workflow undo group).
+pub(crate) fn verb_may_remove_placements(verb: &str, input: &Value) -> bool {
+    if input.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    match verb {
+        verbs::SCRIPT => input.get("read_only").and_then(Value::as_bool) != Some(true),
+        verbs::APPLY => {
+            let Some(ops) = input.get("operations").and_then(Value::as_array) else {
+                return true;
+            };
+            ops.iter().any(|op| {
+                op.get("op").and_then(Value::as_str).is_none_or(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower.contains("unplace")
+                        || lower.contains("delete")
+                        || lower.contains("remove")
+                        || lower.contains("clear")
+                        || lower.contains("reset")
+                        || lower.contains("undo")
+                        || lower.contains("apply_update")
+                        || lower.contains("new")
+                })
+            })
+        }
+        verbs::ACT => input
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.contains("unplace")
+                    || lower.contains("delete")
+                    || lower.contains("remove")
+                    || lower.contains("clear")
+                    || lower.contains("reset")
+                    || lower.contains("undo")
+                    || lower.contains("apply_update")
+                    || lower == "project.new"
+                    || lower == "project.open"
+            }),
+        _ => false,
+    }
+}
+
+/// Returns the structured refusal message when a routing-phase mutation
+/// unplaced or deleted more than 50% of placed components (`after * 2 < before`
+/// with `before >= 4`).
+pub(crate) fn destructive_unplace_refusal_message(
+    before_placed: usize,
+    after_placed: usize,
+) -> Option<String> {
+    if before_placed >= MIN_PLACED_FOR_ROUTING_GUARD
+        && after_placed.saturating_mul(2) < before_placed
+    {
+        let removed = before_placed.saturating_sub(after_placed);
+        Some(format!(
+            "Refused destructive routing-repair script: unplaced {removed} of {before_placed} placed components (>50%). Keep existing placements and adjust only local obstacles or routing parameters."
+        ))
+    } else {
+        None
+    }
+}
+
+/// Roll back the history changes introduced by a refused routing-phase call
+/// (`project.undo` if undo depth grew; `project.redo` if the script called
+/// `project.undo` past placement), preserving all earlier workflow stages intact.
+fn rollback_desk_undo_steps(
+    desk: &mut dyn Desk,
+    grant: &Grant,
+    before_undo_len: usize,
+    after_undo_len: usize,
+) {
+    let fallback_grant = Grant::default();
+    if after_undo_len > before_undo_len {
+        let steps = after_undo_len.saturating_sub(before_undo_len);
+        for _ in 0..steps {
+            let cur_len = desk::with(desk, |s| s.engine().undo_len()).unwrap_or(0);
+            if cur_len <= before_undo_len {
+                break;
+            }
+            let res = desk.call(grant, None, "project.undo", json!({}));
+            if res["ok"] != true {
+                let retry = desk.call(&fallback_grant, None, "project.undo", json!({}));
+                if retry["ok"] != true {
+                    break;
+                }
+            }
+        }
+    } else if after_undo_len < before_undo_len {
+        let steps = before_undo_len.saturating_sub(after_undo_len);
+        for _ in 0..steps {
+            let cur_len = desk::with(desk, |s| s.engine().undo_len()).unwrap_or(usize::MAX);
+            if cur_len >= before_undo_len {
+                break;
+            }
+            let res = desk.call(grant, None, "project.redo", json!({}));
+            if res["ok"] != true {
+                let retry = desk.call(&fallback_grant, None, "project.redo", json!({}));
+                if retry["ok"] != true {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// One tool call, whatever the model asked: the one door between a model and
 /// the session, answering with the label the run log gives the call. A call
 /// whose arguments could not be read never runs; its error goes back so the
 /// model can send it again.
+#[allow(clippy::too_many_arguments)]
 fn dispatch_tool_call(
     context: &mut ToolContext<'_>,
     name: &str,
@@ -314,6 +438,8 @@ fn dispatch_tool_call(
     harness: &crate::harness::HarnessProfile,
     reply_chars: usize,
     inspect_dedupe: &mut crate::chat::InspectDedupe,
+    phase: Option<DesignPhase>,
+    phase_label: Option<&str>,
 ) -> (String, ToolOutcome) {
     if let Some(why) = malformed {
         return (
@@ -351,11 +477,50 @@ fn dispatch_tool_call(
             );
         }
     }
+    let pre_guard_state =
+        if is_routing_phase(phase, phase_label) && verb_may_remove_placements(verb, &arguments) {
+            desk::with(context.desk, |session| {
+                (
+                    session.engine().project().placements.len(),
+                    session.engine().undo_len(),
+                )
+            })
+            .filter(|&(placed, _)| placed >= MIN_PLACED_FOR_ROUTING_GUARD)
+        } else {
+            None
+        };
     let Called {
         envelope: answer,
         before,
         after,
-    } = verb_call(context, verb, arguments.clone());
+    } = if pre_guard_state.is_some() {
+        // Isolate the guarded routing-phase call in its own undo step so a
+        // destructive placement wipe can be rolled back cleanly without
+        // disturbing earlier stages in the workflow's open turn.
+        verb_call_with_turn(context, None, verb, arguments.clone())
+    } else {
+        verb_call(context, verb, arguments.clone())
+    };
+    if let Some((before_placed, before_undo_len)) = pre_guard_state
+        && let Some((after_placed, after_undo_len)) = desk::with(context.desk, |session| {
+            (
+                session.engine().project().placements.len(),
+                session.engine().undo_len(),
+            )
+        })
+        && let Some(msg) = destructive_unplace_refusal_message(before_placed, after_placed)
+    {
+        rollback_desk_undo_steps(context.desk, &context.grant, before_undo_len, after_undo_len);
+        let removed = before_placed.saturating_sub(after_placed);
+        let err = json!({
+            "code": "routing.destructive_unplace",
+            "message": msg,
+            "before_placed": before_placed,
+            "after_placed": after_placed,
+            "removed": removed,
+        });
+        return (label, reply(err, true, None));
+    }
     let ok = answer["ok"] == true;
     inspect_dedupe.observe(
         verb,
@@ -428,6 +593,16 @@ fn dispatch_tool_call(
 }
 
 fn verb_call(context: &mut ToolContext<'_>, verb: &str, input: Value) -> Called {
+    let turn = context.turn.clone();
+    verb_call_with_turn(context, turn.as_deref(), verb, input)
+}
+
+fn verb_call_with_turn(
+    context: &mut ToolContext<'_>,
+    turn: Option<&str>,
+    verb: &str,
+    input: Value,
+) -> Called {
     if verb == verbs::QUERY
         && input["name"] == documents::DOCUMENT_PAGE
         && let Some(pages) = &context.pages
@@ -438,9 +613,7 @@ fn verb_call(context: &mut ToolContext<'_>, verb: &str, input: Value) -> Called 
                 "message": "The run was stopped. Nothing was changed."}}));
         }
     }
-    context
-        .desk
-        .verb(&context.grant, context.turn.as_deref(), verb, input)
+    context.desk.verb(&context.grant, turn, verb, input)
 }
 
 /// How the run log names a verb call: the verb and the entries it names.
@@ -1229,6 +1402,8 @@ pub(crate) fn converse_controlled(
                     harness,
                     reply_chars,
                     &mut inspect_dedupe,
+                    phase,
+                    phase_label,
                 )
             };
             if let Some(r) = logged {
@@ -1787,6 +1962,342 @@ mod control_tests {
 
         assert_eq!(run_mode_context(true, false), "Run mode: Guided");
         assert_eq!(run_mode_context(false, false), "Run mode: Full auto");
+        Ok(())
+    }
+
+    fn placed_six_part_session()
+    -> std::result::Result<sparksmith_automation::Session, Box<dyn std::error::Error>> {
+        let mut engine = sparksmith_core::Engine::demo()?;
+        let base = engine
+            .project()
+            .instances
+            .first()
+            .ok_or("demo missing base instance")?
+            .clone();
+        let comp = base.component;
+        let repr = base.representation;
+        let phys = base.physical;
+        let mut x = 5.0;
+        while engine.project().placements.len() < 6 {
+            let rev = engine.revision();
+            let outcome = engine.apply(
+                rev,
+                sparksmith_core::Operation::Instance(
+                    sparksmith_core::commands::InstanceCommand::Place(
+                        sparksmith_core::instances::NewInstance {
+                            sheet: None,
+                            component: comp,
+                            designator: None,
+                            properties: Vec::new(),
+                            representation: Some(repr),
+                            unit: Some(sparksmith_core::ids::UnitId(1)),
+                            position: Some(
+                                sparksmith_core::units::PointNm::from_mm_f64_rounded([x, -10.0])?,
+                            ),
+                            physical: phys,
+                        },
+                    ),
+                ),
+            )?;
+            if let sparksmith_core::commands::Outcome::InstancePlaced { instance, .. } = outcome {
+                let rev2 = engine.revision();
+                engine.apply(
+                    rev2,
+                    sparksmith_core::Operation::Layout(sparksmith_core::layout::LayoutCommand::Place {
+                        instance,
+                        position: [x, 12.0],
+                        rotation_deg: 0.0,
+                        layer: sparksmith_core::model::Layer::Top,
+                    }),
+                )?;
+            }
+            x += 8.0;
+        }
+        Ok(sparksmith_automation::Session::new(engine))
+    }
+
+    #[test]
+    fn routing_phase_destructive_script_is_refused_and_rolled_back()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let shipped = crate::profile::AssistLibrary::load(
+            &sparksmith_io::shipped::ShippedLibrary::locate()?,
+        )?;
+        let config = RunConfig::shipped_default(&shipped)?;
+        let harness = config.harness_for(None, None)?;
+
+        let mut session = placed_six_part_session()?;
+        let before_placements = session.engine().project().placements.clone();
+        assert_eq!(before_placements.len(), 6);
+
+        // Open a workflow-style turn first so we verify rollback ONLY undoes
+        // the destructive script and NEVER earlier workflow stages.
+        let turn_reply = session.dispatch(json!({
+            "command": "project.turn_begin",
+            "params": {"label": "Build board"}
+        }));
+        assert_eq!(turn_reply["ok"], true, "{turn_reply}");
+        let turn_id = turn_reply["result"]["turn"]
+            .as_str()
+            .ok_or("missing turn id")?
+            .to_owned();
+
+        // Build serialized Remove changes for 4 of 6 placed components (66.7% > 50%).
+        let changes: Vec<Value> = before_placements
+            .iter()
+            .take(4)
+            .map(|p| {
+                serde_json::to_value(sparksmith_core::updates::Change::Instance {
+                    edit: sparksmith_core::updates::InstanceChange::Remove {
+                        instance: p.instance,
+                    },
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let destructive_script = json!({
+            "input": { "changes": changes },
+            "code": r#"
+                for (const change of input.changes) {
+                    api.apply([{
+                        op: "project.apply_update",
+                        params: {
+                            change,
+                            remove_conflicting_tracks: true
+                        }
+                    }]);
+                }
+                return { removed: input.changes.length };
+            "#
+        });
+
+        let mut context = ToolContext {
+            desk: &mut session,
+            grant: Grant::new(sparksmith_automation::Mode::AutoAllowEdits, []),
+            turn: Some(turn_id),
+            facts: Vec::new(),
+            pages: None,
+        };
+        let mut dedupe = crate::chat::InspectDedupe::default();
+        let (_, outcome) = dispatch_tool_call(
+            &mut context,
+            verbs::SCRIPT,
+            &destructive_script,
+            None,
+            &harness,
+            16_384,
+            &mut dedupe,
+            Some(DesignPhase::Routing),
+            Some("autoroute_repair"),
+        );
+
+        match outcome {
+            ToolOutcome::Reply { text, error, .. } => {
+                assert!(error, "destructive routing script must be refused: {text}");
+                assert!(
+                    text.contains(
+                        "Refused destructive routing-repair script: unplaced 4 of 6 placed components (>50%). Keep existing placements and adjust only local obstacles or routing parameters."
+                    ),
+                    "unexpected refusal message: {text}"
+                );
+            }
+            other => return Err(format!("expected refusal reply, got {other:?}").into()),
+        }
+        assert_eq!(
+            session.engine().project().placements,
+            before_placements,
+            "all 6 placements must be completely rolled back and intact"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn routing_phase_local_nudge_and_small_removal_are_permitted()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let shipped = crate::profile::AssistLibrary::load(
+            &sparksmith_io::shipped::ShippedLibrary::locate()?,
+        )?;
+        let config = RunConfig::shipped_default(&shipped)?;
+        let harness = config.harness_for(None, None)?;
+
+        let mut session = placed_six_part_session()?;
+        let first = session.engine().project().placements[0].clone();
+        let first_pos = first.position.to_mm_f64();
+        let new_pos = [first_pos[0] + 1.0, first_pos[1]];
+
+        let nudge_script = json!({
+            "input": { "instance": first.instance, "position": new_pos },
+            "code": r#"
+                return api.apply([{
+                    op: "layout.move_parts",
+                    params: {
+                        moves: [{
+                            instance: input.instance,
+                            position: input.position,
+                            rotation_deg: 0,
+                            layer: "top"
+                        }]
+                    }
+                }]);
+            "#
+        });
+
+        let mut context = ToolContext {
+            desk: &mut session,
+            grant: Grant::new(sparksmith_automation::Mode::AutoAllowEdits, []),
+            turn: None,
+            facts: Vec::new(),
+            pages: None,
+        };
+        let mut dedupe = crate::chat::InspectDedupe::default();
+        let (_, outcome) = dispatch_tool_call(
+            &mut context,
+            verbs::SCRIPT,
+            &nudge_script,
+            None,
+            &harness,
+            16_384,
+            &mut dedupe,
+            Some(DesignPhase::Routing),
+            Some("autoroute_repair"),
+        );
+        match outcome {
+            ToolOutcome::Reply { text, error, .. } => {
+                assert!(!error, "local move must succeed in routing phase: {text}");
+            }
+            other => return Err(format!("unexpected outcome: {other:?}").into()),
+        }
+        assert_eq!(session.engine().project().placements.len(), 6);
+        let moved = session
+            .engine()
+            .project()
+            .placement_of(first.instance)
+            .ok_or("moved instance missing")?;
+        assert!((moved.position.to_mm_f64()[0] - new_pos[0]).abs() < 1e-3);
+
+        // Removing 1 of 6 placed components (16.7% <= 50%) is also allowed.
+        let remove_one = serde_json::to_value(sparksmith_core::updates::Change::Instance {
+            edit: sparksmith_core::updates::InstanceChange::Remove {
+                instance: first.instance,
+            },
+        })?;
+        let small_remove_script = json!({
+            "input": { "change": remove_one },
+            "code": r#"
+                return api.apply([{
+                    op: "project.apply_update",
+                    params: {
+                        change: input.change,
+                        remove_conflicting_tracks: true
+                    }
+                }]);
+            "#
+        });
+        let mut context = ToolContext {
+            desk: &mut session,
+            grant: Grant::new(sparksmith_automation::Mode::AutoAllowEdits, []),
+            turn: None,
+            facts: Vec::new(),
+            pages: None,
+        };
+        let (_, outcome2) = dispatch_tool_call(
+            &mut context,
+            verbs::SCRIPT,
+            &small_remove_script,
+            None,
+            &harness,
+            16_384,
+            &mut dedupe,
+            Some(DesignPhase::Routing),
+            Some("autoroute_repair"),
+        );
+        match outcome2 {
+            ToolOutcome::Reply { text, error, .. } => {
+                assert!(!error, "removing 1/6 (<=50%) must be allowed: {text}");
+            }
+            other => return Err(format!("unexpected outcome: {other:?}").into()),
+        }
+        assert_eq!(session.engine().project().placements.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn non_routing_phases_allow_full_replacement_scripts()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let shipped = crate::profile::AssistLibrary::load(
+            &sparksmith_io::shipped::ShippedLibrary::locate()?,
+        )?;
+        let config = RunConfig::shipped_default(&shipped)?;
+        let harness = config.harness_for(None, None)?;
+
+        for &(phase, label) in &[
+            (DesignPhase::Placement, "placement_picker"),
+            (DesignPhase::Floorplan, "floorplan_anchor_lock"),
+        ] {
+            let mut session = placed_six_part_session()?;
+            let before_placements = session.engine().project().placements.clone();
+            assert_eq!(before_placements.len(), 6);
+            let changes: Vec<Value> = before_placements
+                .iter()
+                .take(4)
+                .map(|p| {
+                    serde_json::to_value(sparksmith_core::updates::Change::Instance {
+                        edit: sparksmith_core::updates::InstanceChange::Remove {
+                            instance: p.instance,
+                        },
+                    })
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+
+            let full_wipe_script = json!({
+                "input": { "changes": changes },
+                "code": r#"
+                    for (const change of input.changes) {
+                        api.apply([{
+                            op: "project.apply_update",
+                            params: {
+                                change,
+                                remove_conflicting_tracks: true
+                            }
+                        }]);
+                    }
+                    return { removed: input.changes.length };
+                "#
+            });
+
+            let mut context = ToolContext {
+                desk: &mut session,
+                grant: Grant::new(sparksmith_automation::Mode::AutoAllowEdits, []),
+                turn: None,
+                facts: Vec::new(),
+                pages: None,
+            };
+            let mut dedupe = crate::chat::InspectDedupe::default();
+            let (_, outcome) = dispatch_tool_call(
+                &mut context,
+                verbs::SCRIPT,
+                &full_wipe_script,
+                None,
+                &harness,
+                16_384,
+                &mut dedupe,
+                Some(phase),
+                Some(label),
+            );
+            match outcome {
+                ToolOutcome::Reply { text, error, .. } => {
+                    assert!(
+                        !error,
+                        "phase {phase:?} must allow full replacement scripts: {text}"
+                    );
+                }
+                other => return Err(format!("unexpected outcome: {other:?}").into()),
+            }
+            assert_eq!(
+                session.engine().project().placements.len(),
+                2,
+                "phase {phase:?} must commit removal without rollback"
+            );
+        }
         Ok(())
     }
 }

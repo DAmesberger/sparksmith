@@ -3819,77 +3819,122 @@ pub(crate) fn route_pair_connect_with_context(
     let before_drc = drc_defect_counts(&work);
     let tracks_before = work.tracks.len();
     let vias_before = work.vias.len();
-    let mut shoved_total = 0usize;
-    let mut routed_count = 0usize;
-    let mut total_len = 0.0;
-    let mut total_straight = 0.0;
-    let mut layers_used = BTreeSet::new();
-    let mut last_blocked = None;
-    let mut last_blocker = None;
-    let mut last_cuts = Vec::new();
-
     let before_pair_imp = pair_impedance_defects(&work, &pair);
 
     // 1. Build open coupled connections between component instances carrying
     //    both halves of the differential pair FIRST, so duplicate-pad jumpers
     //    never clog the fine-pitch connector breakout ahead of the coupled pair.
+    struct PairEdgesSummary {
+        routed_count: usize,
+        total_len: f64,
+        total_straight: f64,
+        shoved_total: usize,
+        layers_used: BTreeSet<CopperLayer>,
+        last_blocked: Option<String>,
+        last_blocker: Option<ObjectRef>,
+        last_cuts: Vec<CutReport>,
+    }
+
     let pair_edges = open_pair_instance_edges(&work, &pair);
-    for (edge_idx, (start_pads, end_pads)) in pair_edges.into_iter().enumerate() {
-        let (_, via_budget) = net_constraints(&work, pair.positive, request.max_vias)?;
-        let sc = midpoint(start_pads[0].position, start_pads[1].position);
-        let ec = midpoint(end_pads[0].position, end_pads[1].position);
-        // Match multi-hop precomputed global paths (`J1 -> D1 -> U1`) by
-        // endpoint proximity (falling back to index order when unambiguous).
-        let edge_pre_path = precomputed_paths
-            .iter()
-            .find(|tp| {
-                let (Some(first), Some(last)) = (tp.legs.first(), tp.legs.last()) else {
-                    return false;
-                };
-                (euclid(first.start, sc) <= 0.5 && euclid(last.end, ec) <= 0.5)
-                    || (euclid(first.start, ec) <= 0.5 && euclid(last.end, sc) <= 0.5)
-            })
-            .or_else(|| precomputed_paths.get(edge_idx));
-        match connect_pair_endpoints_with_profile(
-            &mut work,
-            &pair,
-            &start_pads,
-            &end_pads,
-            &allowed_layers,
-            &request.prefer_layers,
-            &request.corridor,
-            request.width,
-            via_budget,
-            request.mode,
-            pricing,
-            edge_pre_path,
-            profile,
-            prefer_floorplan,
-        ) {
-            SingleOutcome::Routed {
-                length_mm,
-                straight_mm,
-                shoved,
-                layers,
-            } => {
-                routed_count += 1;
-                total_len += length_mm;
-                total_straight += straight_mm;
-                shoved_total += shoved;
-                layers_used.extend(layers);
+    let edge_total = pair_edges.len();
+    let route_edges =
+        |trial: &mut Project, edges: &[([WorldPad; 2], [WorldPad; 2])]| -> Result<PairEdgesSummary> {
+            let mut summary = PairEdgesSummary {
+                routed_count: 0,
+                total_len: 0.0,
+                total_straight: 0.0,
+                shoved_total: 0,
+                layers_used: BTreeSet::new(),
+                last_blocked: None,
+                last_blocker: None,
+                last_cuts: Vec::new(),
+            };
+            for (edge_idx, (start_pads, end_pads)) in edges.iter().enumerate() {
+                let (_, via_budget) = net_constraints(trial, pair.positive, request.max_vias)?;
+                let sc = midpoint(start_pads[0].position, start_pads[1].position);
+                let ec = midpoint(end_pads[0].position, end_pads[1].position);
+                // Match multi-hop precomputed global paths (`J1 -> D1 -> U1`) by
+                // endpoint proximity (falling back to index order when unambiguous).
+                let edge_pre_path = precomputed_paths
+                    .iter()
+                    .find(|tp| {
+                        let (Some(first), Some(last)) = (tp.legs.first(), tp.legs.last()) else {
+                            return false;
+                        };
+                        (euclid(first.start, sc) <= 0.5 && euclid(last.end, ec) <= 0.5)
+                            || (euclid(first.start, ec) <= 0.5 && euclid(last.end, sc) <= 0.5)
+                    })
+                    .or_else(|| precomputed_paths.get(edge_idx));
+                match connect_pair_endpoints_with_profile(
+                    trial,
+                    &pair,
+                    start_pads,
+                    end_pads,
+                    &allowed_layers,
+                    &request.prefer_layers,
+                    &request.corridor,
+                    request.width,
+                    via_budget,
+                    request.mode,
+                    pricing,
+                    edge_pre_path,
+                    profile,
+                    prefer_floorplan,
+                ) {
+                    SingleOutcome::Routed {
+                        length_mm,
+                        straight_mm,
+                        shoved,
+                        layers,
+                    } => {
+                        summary.routed_count += 1;
+                        summary.total_len += length_mm;
+                        summary.total_straight += straight_mm;
+                        summary.shoved_total += shoved;
+                        summary.layers_used.extend(layers);
+                    }
+                    SingleOutcome::Blocked {
+                        reason,
+                        blocker,
+                        cuts,
+                        ..
+                    } => {
+                        summary.last_blocked = Some(reason);
+                        summary.last_blocker = blocker;
+                        summary.last_cuts = cuts;
+                    }
+                }
             }
-            SingleOutcome::Blocked {
-                reason,
-                blocker,
-                cuts,
-                ..
-            } => {
-                last_blocked = Some(reason);
-                last_blocker = blocker;
-                last_cuts = cuts;
-            }
+            Ok(summary)
+        };
+
+    let mut edge_summary = route_edges(&mut work, &pair_edges)?;
+
+    // For multi-hop differential-pair chains (e.g. 3+ nodes through an inline
+    // protection/filter component), if forward hop order left at least one hop
+    // blocked, retry in reverse hop order on a fresh board clone so the tighter
+    // hop can claim its breakout first.
+    if edge_total >= 2 && edge_summary.routed_count < edge_total {
+        let mut rev_work = project.clone();
+        let rev_edges: Vec<([WorldPad; 2], [WorldPad; 2])> =
+            pair_edges.iter().rev().cloned().collect();
+        if let Ok(rev_summary) = route_edges(&mut rev_work, &rev_edges)
+            && rev_summary.routed_count > edge_summary.routed_count
+        {
+            work = rev_work;
+            edge_summary = rev_summary;
         }
     }
+    let PairEdgesSummary {
+        mut routed_count,
+        mut total_len,
+        mut total_straight,
+        mut shoved_total,
+        mut layers_used,
+        mut last_blocked,
+        mut last_blocker,
+        mut last_cuts,
+    } = edge_summary;
 
     // 2. Join duplicate pads on the same component instance (e.g. USB-C A6/B6
     //    D+ and A7/B7 D-) without introducing impedance or pair-gap violations.
@@ -4072,33 +4117,55 @@ fn join_duplicate_pair_pads(
             let layer_n = CopperLayer::from(pa_n.layer);
             if allowed_layers.contains(&layer_p) && allowed_layers.contains(&layer_n) {
                 let mut bridged_both = false;
-                for &(sign_p, sign_n) in &[(1.0_f64, -1.0_f64), (-1.0_f64, 1.0_f64)] {
-                    if let Some(after_p) = try_duplicate_pad_bridge_side(
+                // First try direct straight pass-through bridges across
+                // dual-row pass-through components (e.g. opposite-side entry
+                // and exit pins on a 6-pin protection array or filter).
+                if layer_p == layer_n
+                    && let Some(after_direct) = try_direct_passthrough_pair_bridge(
                         work,
                         pair,
-                        pair.positive,
                         w,
                         layer_p,
                         pa_p,
                         pb_p,
-                        sign_p,
-                        before_drc,
-                        before_pair_imp,
-                    ) && let Some(after_both) = try_duplicate_pad_bridge_side(
-                        &after_p,
-                        pair,
-                        pair.negative,
-                        w,
-                        layer_n,
                         pa_n,
                         pb_n,
-                        sign_n,
                         before_drc,
                         before_pair_imp,
-                    ) {
-                        *work = after_both;
-                        bridged_both = true;
-                        break;
+                    )
+                {
+                    *work = after_direct;
+                    bridged_both = true;
+                }
+                if !bridged_both {
+                    for &(sign_p, sign_n) in &[(1.0_f64, -1.0_f64), (-1.0_f64, 1.0_f64)] {
+                        if let Some(after_p) = try_duplicate_pad_bridge_side(
+                            work,
+                            pair,
+                            pair.positive,
+                            w,
+                            layer_p,
+                            pa_p,
+                            pb_p,
+                            sign_p,
+                            before_drc,
+                            before_pair_imp,
+                        ) && let Some(after_both) = try_duplicate_pad_bridge_side(
+                            &after_p,
+                            pair,
+                            pair.negative,
+                            w,
+                            layer_n,
+                            pa_n,
+                            pb_n,
+                            sign_n,
+                            before_drc,
+                            before_pair_imp,
+                        ) {
+                            *work = after_both;
+                            bridged_both = true;
+                            break;
+                        }
                     }
                 }
                 // If only one side of the pad row is open (e.g. a board-edge
@@ -4242,8 +4309,8 @@ fn join_duplicate_pair_pads(
 
             if !pa.through && !pb.through && pa.layer == pb.layer {
                 let layer = CopperLayer::from(pa.layer);
-                if allowed_layers.contains(&layer)
-                    && let Some(cand) = try_duplicate_pad_bridge(
+                if allowed_layers.contains(&layer) {
+                    if let Some(cand) = try_direct_same_instance_bridge(
                         work,
                         pair,
                         net,
@@ -4253,10 +4320,24 @@ fn join_duplicate_pair_pads(
                         &pb,
                         before_drc,
                         before_pair_imp,
-                    )
-                {
-                    *work = cand;
-                    continue;
+                    ) {
+                        *work = cand;
+                        continue;
+                    }
+                    if let Some(cand) = try_duplicate_pad_bridge(
+                        work,
+                        pair,
+                        net,
+                        w,
+                        layer,
+                        &pa,
+                        &pb,
+                        before_drc,
+                        before_pair_imp,
+                    ) {
+                        *work = cand;
+                        continue;
+                    }
                 }
             }
 
@@ -4298,6 +4379,137 @@ fn join_duplicate_pair_pads(
             }
         }
     }
+}
+
+/// Tries direct straight pass-through traces across a dual-row component
+/// carrying both halves of a differential pair (e.g. opposite-side entry and
+/// exit pads on a 6-pin pass-through package). Rejects immediately when
+/// intervening foreign pads block a direct path (such as single-row
+/// interleaved connectors), falling back to U-bridge / via-bridge logic.
+#[allow(clippy::too_many_arguments)]
+fn try_direct_passthrough_pair_bridge(
+    work: &Project,
+    pair: &DiffPair,
+    width: f64,
+    layer: CopperLayer,
+    pa_p: &WorldPad,
+    pb_p: &WorldPad,
+    pa_n: &WorldPad,
+    pb_n: &WorldPad,
+    before_drc: &LocalDrcAnchor,
+    before_pair_imp: usize,
+) -> Option<Project> {
+    let before_gap_imp = pair_gap_and_impedance_defects(work, pair);
+    let mut fallback: Option<Project> = None;
+    let legs = [
+        (pair.positive, pa_p, pb_p),
+        (pair.negative, pa_n, pb_n),
+    ];
+    for order in [[0usize, 1], [1, 0]] {
+        let mut trial = work.clone();
+        let mut ok = true;
+        for idx in order {
+            let (net, pa, pb) = legs[idx];
+            let mut leg_ok = false;
+            for flipped in [false, true] {
+                let plan = router::plan(
+                    &trial,
+                    &RouteIndex::of(&trial),
+                    &RouteStepRequest {
+                        net,
+                        width,
+                        layer,
+                        head: pa.position,
+                        to: pb.position,
+                        posture: Posture::Diagonal,
+                        flipped,
+                        via: None,
+                        via_layer: None,
+                        mode: RouteMode::Walkaround,
+                        move_vias: false,
+                        max_detour: Some(1.15),
+                    },
+                );
+                if plan.reached && apply_routes(&mut trial, plan.edits).is_ok() {
+                    leg_ok = true;
+                    break;
+                }
+            }
+            if !leg_ok {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if !pads_connected_in_graph(&trial, pair.positive, pa_p, pb_p)
+            || !pads_connected_in_graph(&trial, pair.negative, pa_n, pb_n)
+            || adds_drc_defect(before_drc, &trial)
+        {
+            continue;
+        }
+        if pair_impedance_defects(&trial, pair) <= before_pair_imp {
+            return Some(trial);
+        }
+        if fallback.is_none() && pair_gap_and_impedance_defects(&trial, pair) <= before_gap_imp {
+            fallback = Some(trial);
+        }
+    }
+    fallback
+}
+
+/// Tries a direct short straight/octilinear trace joining two same-instance
+/// pads `pa` and `pb` on `layer` without detouring around the component.
+#[allow(clippy::too_many_arguments)]
+fn try_direct_same_instance_bridge(
+    work: &Project,
+    pair: &DiffPair,
+    net: Id,
+    width: f64,
+    layer: CopperLayer,
+    pa: &WorldPad,
+    pb: &WorldPad,
+    before_drc: &LocalDrcAnchor,
+    before_pair_imp: usize,
+) -> Option<Project> {
+    let before_gap_imp = pair_gap_and_impedance_defects(work, pair);
+    let mut fallback: Option<Project> = None;
+    for flipped in [false, true] {
+        let mut trial = work.clone();
+        let plan = router::plan(
+            &trial,
+            &RouteIndex::of(&trial),
+            &RouteStepRequest {
+                net,
+                width,
+                layer,
+                head: pa.position,
+                to: pb.position,
+                posture: Posture::Diagonal,
+                flipped,
+                via: None,
+                via_layer: None,
+                mode: RouteMode::Walkaround,
+                move_vias: false,
+                max_detour: Some(1.15),
+            },
+        );
+        if !plan.reached
+            || apply_routes(&mut trial, plan.edits).is_err()
+            || !pads_connected_in_graph(&trial, net, pa, pb)
+            || adds_drc_defect(before_drc, &trial)
+        {
+            continue;
+        }
+        if pair_impedance_defects(&trial, pair) <= before_pair_imp {
+            return Some(trial);
+        }
+        if fallback.is_none() && pair_gap_and_impedance_defects(&trial, pair) <= before_gap_imp {
+            fallback = Some(trial);
+        }
+    }
+    fallback
 }
 
 /// Tries a short 3-segment U-bridge joining two duplicate SMD pads `pa` and
@@ -4835,15 +5047,143 @@ pub fn differential_endpoints(project: &Project, pair: &DiffPair) -> Vec<Differe
     differential_endpoints_from_graph(project, &graph, pair)
 }
 
-fn differential_endpoints_from_graph(
+/// One disjoint `[positive, negative]` pad port on a differential-pair node.
+#[derive(Clone, Debug)]
+struct PairPort {
+    positive: WorldPad,
+    negative: WorldPad,
+    center: Point,
+    span_mm: f64,
+}
+
+/// One component-level (or matched-discrete) node along a differential-pair
+/// chain, retaining all disjoint coupled ports on that node so multi-terminal
+/// pass-through chains can pick facing entry/exit ports on each hop.
+#[derive(Clone, Debug)]
+struct DifferentialNode {
+    kind: DifferentialEndpointKind,
+    ports: Vec<PairPort>,
+    center: Point,
+    /// Dense fine-pitch component (`>= 12` pads, min pitch `< 0.65 mm`) that
+    /// strongly prefers being a chain endpoint rather than an interior node.
+    fine_pitch_dense: bool,
+    /// Multi-port pass-through component whose disjoint ports lie on opposite
+    /// sides of a package body (offset perpendicular to the pad-pair axis)
+    /// rather than collinearly along one connector row.
+    passthrough_ports: bool,
+}
+
+impl DifferentialNode {
+    fn endpoint_for_port(&self, port_idx: usize) -> Option<DifferentialEndpoint> {
+        let port = self.ports.get(port_idx).or_else(|| self.ports.first())?;
+        Some(DifferentialEndpoint {
+            kind: self.kind,
+            positive: port.positive.clone(),
+            negative: port.negative.clone(),
+            center: port.center,
+            span_mm: port.span_mm,
+        })
+    }
+}
+
+/// Extract greedily-disjoint `[positive, negative]` pad ports on a single
+/// component instance, preferring pairs that share a copper layer and have the
+/// smallest pad-to-pad span.
+fn same_instance_pair_ports(
+    pos_pads: &[WorldPad],
+    neg_pads: &[WorldPad],
+    layers: &[CopperLayer],
+) -> Vec<PairPort> {
+    let share_copper_layer =
+        |a: &WorldPad, b: &WorldPad| -> bool { layers.iter().any(|&l| a.on(l) && b.on(l)) };
+    let mut candidates: Vec<(u8, i64, u32, u32, WorldPad, WorldPad, f64)> = Vec::new();
+    for pp in pos_pads {
+        for np in neg_pads {
+            let layer_tier = u8::from(!share_copper_layer(pp, np));
+            let d = euclid(pp.position, np.position);
+            let d_nm = (d * 1_000_000.0).round() as i64;
+            candidates.push((layer_tier, d_nm, pp.pad.0, np.pad.0, pp.clone(), np.clone(), d));
+        }
+    }
+    candidates.sort_by_key(|c| (c.0, c.1, c.2, c.3));
+    let mut used_pos: BTreeSet<u32> = BTreeSet::new();
+    let mut used_neg: BTreeSet<u32> = BTreeSet::new();
+    let mut ports = Vec::new();
+    for (_, _, p_id, n_id, pp, np, span_mm) in candidates {
+        if used_pos.contains(&p_id) || used_neg.contains(&n_id) {
+            continue;
+        }
+        used_pos.insert(p_id);
+        used_neg.insert(n_id);
+        let center = midpoint(pp.position, np.position);
+        ports.push(PairPort {
+            positive: pp,
+            negative: np,
+            center,
+            span_mm,
+        });
+    }
+    ports
+}
+
+/// Returns `true` when `ports` contains at least two disjoint ports offset
+/// across opposite sides of a package body (perpendicular to their pad-pair
+/// axis by `>= 0.8 mm`), distinguishing dual-row pass-through devices from
+/// single-row duplicate-pad connectors.
+fn has_opposite_side_passthrough_ports(ports: &[PairPort]) -> bool {
+    if ports.len() < 2 {
+        return false;
+    }
+    for (i, a) in ports.iter().enumerate() {
+        let span_a = euclid(a.positive.position, a.negative.position);
+        if span_a < 1e-4 {
+            continue;
+        }
+        let axis_a = [
+            (a.positive.position[0] - a.negative.position[0]) / span_a,
+            (a.positive.position[1] - a.negative.position[1]) / span_a,
+        ];
+        for b in ports.iter().skip(i + 1) {
+            let delta = [b.center[0] - a.center[0], b.center[1] - a.center[1]];
+            let perp = (delta[0] * axis_a[1] - delta[1] * axis_a[0]).abs();
+            if perp >= 0.8 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `inst_positions` represents a dense fine-pitch package
+/// (`>= 12` pads with minimum distinct pad-to-pad pitch `< 0.65 mm`).
+fn is_fine_pitch_dense_package(inst_positions: &[Point]) -> bool {
+    if inst_positions.len() < 12 {
+        return false;
+    }
+    let mut min_pitch = f64::INFINITY;
+    for (i, &a) in inst_positions.iter().enumerate() {
+        for &b in inst_positions.iter().skip(i + 1) {
+            let d = euclid(a, b);
+            if d > 1e-3 && d < min_pitch {
+                min_pitch = d;
+            }
+        }
+    }
+    min_pitch < 0.65
+}
+
+fn differential_nodes_from_graph(
     project: &Project,
     graph: &CopperGraph,
     pair: &DiffPair,
-) -> Vec<DifferentialEndpoint> {
+) -> Vec<DifferentialNode> {
     let mut by_inst: BTreeMap<Id, (Vec<WorldPad>, Vec<WorldPad>)> = BTreeMap::new();
-    let mut pad_count_by_inst: BTreeMap<Id, usize> = BTreeMap::new();
+    let mut pad_positions_by_inst: BTreeMap<Id, Vec<Point>> = BTreeMap::new();
     for pad in graph.pads() {
-        *pad_count_by_inst.entry(pad.instance).or_default() += 1;
+        pad_positions_by_inst
+            .entry(pad.instance)
+            .or_default()
+            .push(pad.position);
         if pad.net == pair.positive {
             by_inst.entry(pad.instance).or_default().0.push(pad.clone());
         } else if pad.net == pair.negative {
@@ -4855,32 +5195,30 @@ fn differential_endpoints_from_graph(
     let share_copper_layer =
         |a: &WorldPad, b: &WorldPad| -> bool { layers.iter().any(|&l| a.on(l) && b.on(l)) };
 
-    let mut endpoints: Vec<DifferentialEndpoint> = Vec::new();
+    let mut nodes: Vec<DifferentialNode> = Vec::new();
     let mut solo_pos: BTreeMap<Id, Vec<WorldPad>> = BTreeMap::new();
     let mut solo_neg: BTreeMap<Id, Vec<WorldPad>> = BTreeMap::new();
 
-    // 1. Same-instance endpoints: component carries both positive and negative pads.
+    // 1. Same-instance nodes: component carries both positive and negative pads.
     for (inst, (pos_pads, neg_pads)) in by_inst {
         if !pos_pads.is_empty() && !neg_pads.is_empty() {
-            let mut best: Option<(i64, u32, u32, WorldPad, WorldPad, f64)> = None;
-            for pp in &pos_pads {
-                for np in &neg_pads {
-                    let d = euclid(pp.position, np.position);
-                    let d_nm = (d * 1_000_000.0).round() as i64;
-                    let key = (d_nm, pp.pad.0, np.pad.0);
-                    if best.as_ref().is_none_or(|b| key < (b.0, b.1, b.2)) {
-                        best = Some((d_nm, pp.pad.0, np.pad.0, pp.clone(), np.clone(), d));
-                    }
-                }
-            }
-            if let Some((_, _, _, pp, np, span_mm)) = best {
-                let center = midpoint(pp.position, np.position);
-                endpoints.push(DifferentialEndpoint {
+            let ports = same_instance_pair_ports(&pos_pads, &neg_pads, &layers);
+            if !ports.is_empty() {
+                let inv_n = 1.0 / (ports.len() as f64);
+                let center = [
+                    ports.iter().map(|p| p.center[0]).sum::<f64>() * inv_n,
+                    ports.iter().map(|p| p.center[1]).sum::<f64>() * inv_n,
+                ];
+                let passthrough_ports = has_opposite_side_passthrough_ports(&ports);
+                let fine_pitch_dense = pad_positions_by_inst
+                    .get(&inst)
+                    .is_some_and(|pts| is_fine_pitch_dense_package(pts));
+                nodes.push(DifferentialNode {
                     kind: DifferentialEndpointKind::SameInstance { instance: inst },
-                    positive: pp,
-                    negative: np,
+                    ports,
                     center,
-                    span_mm,
+                    fine_pitch_dense,
+                    passthrough_ports,
                 });
             }
         } else if !pos_pads.is_empty() {
@@ -4890,7 +5228,7 @@ fn differential_endpoints_from_graph(
         }
     }
 
-    // 2. Distinct-instance matched discrete endpoints (e.g. `R_USB_DP` + `R_USB_DM`).
+    // 2. Distinct-instance matched discrete nodes (e.g. series resistors / caps).
     if !solo_pos.is_empty() && !solo_neg.is_empty() {
         let explicit_pairs: BTreeSet<(Id, Id)> = pair
             .endpoints
@@ -4917,10 +5255,10 @@ fn differential_endpoints_from_graph(
         let mut candidates: Vec<DiscretePairCandidate> = Vec::new();
         for (&p_inst, p_pads) in &solo_pos {
             let p_comp = project.instance(p_inst).map(|i| i.component.id);
-            let p_count = pad_count_by_inst.get(&p_inst).copied().unwrap_or(0);
+            let p_count = pad_positions_by_inst.get(&p_inst).map_or(0, Vec::len);
             for (&n_inst, n_pads) in &solo_neg {
                 let n_comp = project.instance(n_inst).map(|i| i.component.id);
-                let n_count = pad_count_by_inst.get(&n_inst).copied().unwrap_or(0);
+                let n_count = pad_positions_by_inst.get(&n_inst).map_or(0, Vec::len);
                 let is_explicit = explicit_pairs.contains(&(p_inst, n_inst));
                 let same_component = p_comp.is_some() && p_comp == n_comp;
                 let both_two_pin = p_count == 2 && n_count == 2;
@@ -5001,32 +5339,201 @@ fn differential_endpoints_from_graph(
             used_pos.insert(cand.pos_inst);
             used_neg.insert(cand.neg_inst);
             let center = midpoint(cand.pos_pad.position, cand.neg_pad.position);
-            endpoints.push(DifferentialEndpoint {
-                kind: DifferentialEndpointKind::MatchedDiscrete {
-                    positive_instance: cand.pos_inst,
-                    negative_instance: cand.neg_inst,
-                },
+            let port = PairPort {
                 positive: cand.pos_pad,
                 negative: cand.neg_pad,
                 center,
                 span_mm: cand.span_mm,
+            };
+            nodes.push(DifferentialNode {
+                kind: DifferentialEndpointKind::MatchedDiscrete {
+                    positive_instance: cand.pos_inst,
+                    negative_instance: cand.neg_inst,
+                },
+                ports: vec![port],
+                center,
+                fine_pitch_dense: false,
+                passthrough_ports: false,
             });
         }
     }
 
-    endpoints
+    nodes
 }
 
-/// Find Prim-MST channel edges between coupled [`DifferentialEndpoint`] stages
-/// (both same-instance and matched discrete-component endpoints) that are not
-/// yet joined on both halves in `CopperGraph`.
+fn differential_endpoints_from_graph(
+    project: &Project,
+    graph: &CopperGraph,
+    pair: &DiffPair,
+) -> Vec<DifferentialEndpoint> {
+    differential_nodes_from_graph(project, graph, pair)
+        .into_iter()
+        .filter_map(|node| node.endpoint_for_port(0))
+        .collect()
+}
+
+/// Score a candidate linear chain ordering `order` over `nodes`: total
+/// geometric hop length plus gentle topology penalties that keep dense
+/// fine-pitch packages at chain endpoints and opposite-side pass-through
+/// components in the chain interior when lengths are comparable.
+fn score_differential_chain(nodes: &[DifferentialNode], order: &[usize]) -> i64 {
+    let mut cost_mm = 0.0;
+    for w in order.windows(2) {
+        cost_mm += euclid(nodes[w[0]].center, nodes[w[1]].center);
+    }
+    if order.len() >= 3 {
+        let last_pos = order.len() - 1;
+        for (pos, &idx) in order.iter().enumerate() {
+            let is_end = pos == 0 || pos == last_pos;
+            if !is_end && nodes[idx].fine_pitch_dense {
+                cost_mm += 3.0;
+            }
+            if is_end && nodes[idx].passthrough_ports {
+                cost_mm += 3.0;
+            }
+        }
+    }
+    (cost_mm * 1_000_000.0).round() as i64
+}
+
+/// Order `n >= 2` differential-pair nodes into a minimum-cost linear chain
+/// `node[order[0]] <-> node[order[1]] <-> ... <-> node[order[n-1]]`.
+fn order_differential_chain(nodes: &[DifferentialNode]) -> Vec<usize> {
+    let n = nodes.len();
+    if n <= 2 {
+        return (0..n).collect();
+    }
+
+    if n <= 7 {
+        let mut best: Option<(i64, Vec<usize>)> = None;
+        let mut current = Vec::with_capacity(n);
+        let mut used = vec![false; n];
+        fn dfs(
+            nodes: &[DifferentialNode],
+            used: &mut [bool],
+            current: &mut Vec<usize>,
+            best: &mut Option<(i64, Vec<usize>)>,
+        ) {
+            let n = nodes.len();
+            if current.len() == n {
+                if current[0] < current[n - 1] {
+                    let score = score_differential_chain(nodes, current);
+                    if best
+                        .as_ref()
+                        .is_none_or(|(bs, bo)| score < *bs || (score == *bs && *current < *bo))
+                    {
+                        *best = Some((score, current.clone()));
+                    }
+                }
+                return;
+            }
+            for i in 0..n {
+                if !used[i] {
+                    used[i] = true;
+                    current.push(i);
+                    dfs(nodes, used, current, best);
+                    current.pop();
+                    used[i] = false;
+                }
+            }
+        }
+        dfs(nodes, &mut used, &mut current, &mut best);
+        if let Some((_, order)) = best {
+            return order;
+        }
+    }
+
+    // Fallback for `n > 7`: nearest-neighbor linear chain tried from each
+    // starting node, selecting the lowest-scoring open path.
+    let mut best: Option<(i64, Vec<usize>)> = None;
+    for start in 0..n {
+        let mut order = Vec::with_capacity(n);
+        let mut visited = vec![false; n];
+        let mut cur = start;
+        visited[cur] = true;
+        order.push(cur);
+        while order.len() < n {
+            let mut next_best: Option<(i64, usize)> = None;
+            for j in 0..n {
+                if visited[j] {
+                    continue;
+                }
+                let d_nm = (euclid(nodes[cur].center, nodes[j].center) * 1_000_000.0).round() as i64;
+                if next_best.is_none_or(|(bd, bj)| d_nm < bd || (d_nm == bd && j < bj)) {
+                    next_best = Some((d_nm, j));
+                }
+            }
+            let Some((_, next)) = next_best else { break };
+            visited[next] = true;
+            order.push(next);
+            cur = next;
+        }
+        if order.len() == n {
+            let score = score_differential_chain(nodes, &order);
+            if best
+                .as_ref()
+                .is_none_or(|(bs, bo)| score < *bs || (score == *bs && order < *bo))
+            {
+                best = Some((score, order));
+            }
+        }
+    }
+    best.map_or_else(|| (0..n).collect(), |(_, order)| order)
+}
+
+/// Choose the port index on `node` closest to `target`.
+fn closest_port_index(node: &DifferentialNode, target: Point) -> usize {
+    let mut best: Option<(i64, usize)> = None;
+    for (idx, port) in node.ports.iter().enumerate() {
+        let d_nm = (euclid(port.center, target) * 1_000_000.0).round() as i64;
+        if best.is_none_or(|(bd, bi)| d_nm < bd || (d_nm == bd && idx < bi)) {
+            best = Some((d_nm, idx));
+        }
+    }
+    best.map_or(0, |(_, idx)| idx)
+}
+
+/// Choose `(entry_port_idx, exit_port_idx)` for an interior node situated
+/// between `prev_center` and `next_center`. When the node exposes multiple
+/// disjoint ports (e.g. a dual-row pass-through protection array or filter),
+/// assigns two distinct ports minimizing total entry + exit distance so the
+/// incoming and outgoing coupled hops never fight over the same pads.
+fn interior_port_indices(
+    node: &DifferentialNode,
+    prev_center: Point,
+    next_center: Point,
+) -> (usize, usize) {
+    if node.ports.len() < 2 {
+        return (0, 0);
+    }
+    let mut best: Option<(i64, usize, usize)> = None;
+    for (i, pi) in node.ports.iter().enumerate() {
+        for (j, pj) in node.ports.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let total_nm = ((euclid(prev_center, pi.center) + euclid(pj.center, next_center))
+                * 1_000_000.0)
+                .round() as i64;
+            if best.is_none_or(|(bd, bi, bj)| (total_nm, i, j) < (bd, bi, bj)) {
+                best = Some((total_nm, i, j));
+            }
+        }
+    }
+    best.map_or((0, 0), |(_, i, j)| (i, j))
+}
+
+/// Find geometrically ordered chain-hop edges between coupled
+/// [`DifferentialEndpoint`] stages (supporting 2-node links, 3+-node
+/// pass-through chains, dual-pad pass-through components, and matched discrete
+/// components) that are not yet joined on both halves in `CopperGraph`.
 pub(crate) fn open_pair_channel_edges(
     project: &Project,
     pair: &DiffPair,
 ) -> Vec<(DifferentialEndpoint, DifferentialEndpoint)> {
     let graph = CopperGraph::of(project);
-    let endpoints = differential_endpoints_from_graph(project, &graph, pair);
-    if endpoints.len() < 2 {
+    let nodes = differential_nodes_from_graph(project, &graph, pair);
+    if nodes.len() < 2 {
         return Vec::new();
     }
 
@@ -5040,34 +5547,44 @@ pub(crate) fn open_pair_channel_edges(
         islands.iter().position(|isl| isl.pads.contains(&idx))
     };
 
-    let n = endpoints.len();
-    let mut in_tree = vec![false; n];
-    in_tree[0] = true;
-    let mut edges = Vec::new();
-    for _ in 1..n {
-        let mut best_edge: Option<(f64, usize, usize)> = None;
-        for i in 0..n {
-            if !in_tree[i] {
-                continue;
-            }
-            for j in 0..n {
-                if in_tree[j] {
-                    continue;
-                }
-                let d = euclid(endpoints[i].center, endpoints[j].center);
-                if best_edge.is_none_or(|b| d < b.0) {
-                    best_edge = Some((d, i, j));
-                }
-            }
+    let order = order_differential_chain(&nodes);
+    let n = order.len();
+    let mut in_port = vec![0usize; n];
+    let mut out_port = vec![0usize; n];
+
+    if n == 2 {
+        // Keep 2-node port selection anchored on the primary port (`0`) to
+        // preserve deterministic single-hop behavior on duplicate-pad
+        // connectors while multi-node chains select facing ports per hop.
+        out_port[0] = 0;
+        in_port[1] = 0;
+    } else {
+        out_port[0] = closest_port_index(&nodes[order[0]], nodes[order[1]].center);
+        in_port[n - 1] = closest_port_index(&nodes[order[n - 1]], nodes[order[n - 2]].center);
+        for k in 1..(n - 1) {
+            let (pi, po) = interior_port_indices(
+                &nodes[order[k]],
+                nodes[order[k - 1]].center,
+                nodes[order[k + 1]].center,
+            );
+            in_port[k] = pi;
+            out_port[k] = po;
         }
-        let Some((_, i, j)) = best_edge else { break };
-        in_tree[j] = true;
-        let already_joined = island_of_pad(&endpoints[i].positive)
-            == island_of_pad(&endpoints[j].positive)
-            && island_of_pad(&endpoints[i].negative) == island_of_pad(&endpoints[j].negative)
-            && island_of_pad(&endpoints[i].positive).is_some();
+    }
+
+    let mut edges = Vec::new();
+    for k in 0..(n - 1) {
+        let Some(ep_a) = nodes[order[k]].endpoint_for_port(out_port[k]) else {
+            continue;
+        };
+        let Some(ep_b) = nodes[order[k + 1]].endpoint_for_port(in_port[k + 1]) else {
+            continue;
+        };
+        let already_joined = island_of_pad(&ep_a.positive) == island_of_pad(&ep_b.positive)
+            && island_of_pad(&ep_a.negative) == island_of_pad(&ep_b.negative)
+            && island_of_pad(&ep_a.positive).is_some();
         if !already_joined {
-            edges.push((endpoints[i].clone(), endpoints[j].clone()));
+            edges.push((ep_a, ep_b));
         }
     }
     edges
@@ -5529,7 +6046,10 @@ fn connect_pair_endpoints_with_profile(
         }
     }
 
-    {
+    for &(dir_start_pads, dir_end_pads, dir_start_layers, dir_end_layers) in &[
+        (start_pads, end_pads, &start_layers, &end_layers),
+        (end_pads, start_pads, &end_layers, &start_layers),
+    ] {
         let mut trial_work = work.clone();
         if let Some(SingleOutcome::Routed {
             length_mm,
@@ -5539,10 +6059,10 @@ fn connect_pair_endpoints_with_profile(
         }) = try_pair_normal_approach(
             &mut trial_work,
             pair,
-            start_pads,
-            end_pads,
-            &start_layers,
-            &end_layers,
+            dir_start_pads,
+            dir_end_pads,
+            dir_start_layers,
+            dir_end_layers,
             allowed_layers,
             prefer_layers,
             corridor,
@@ -5776,9 +6296,25 @@ fn apply_pair_escape_stubs(
 /// `[pos, neg]` pad pair (`span > pair_pitch + 0.15 mm`) converging toward
 /// `toward_pt` at coupled half-pitch `half_pitch`. Both legs have identical
 /// length (`stub_mm + fan_d * √2 + launch_mm`) so intrinsic skew is zero.
+#[cfg(test)]
 fn symmetric_wide_pad_fan(
     pts: [Point; 2],
     toward_pt: Point,
+    half_pitch: f64,
+    stub_mm: f64,
+    launch_mm: f64,
+) -> Option<([Vec<Point>; 2], [Point; 2], f64)> {
+    symmetric_wide_pad_fan_signed(pts, toward_pt, 1.0, half_pitch, stub_mm, launch_mm)
+}
+
+/// Like [`symmetric_wide_pad_fan`], allowing `normal_sign = -1.0` to exit from
+/// the opposite side of a wide pad row when the facing side is already occupied
+/// (e.g. an intermediate 1-pad-per-net protection component whose facing side
+/// already carries the incoming hop or opposite-row package pads).
+fn symmetric_wide_pad_fan_signed(
+    pts: [Point; 2],
+    toward_pt: Point,
+    normal_sign: f64,
     half_pitch: f64,
     stub_mm: f64,
     launch_mm: f64,
@@ -5804,6 +6340,7 @@ fn symmetric_wide_pad_fan(
     if (toward_pt[0] - center[0]) * n[0] + (toward_pt[1] - center[1]) * n[1] < 0.0 {
         n = [-n[0], -n[1]];
     }
+    n = [n[0] * normal_sign, n[1] * normal_sign];
     let fan_d = 0.5 * span - half_pitch;
     if fan_d < 0.05 {
         return None;
@@ -5833,6 +6370,43 @@ fn symmetric_wide_pad_fan(
     }
     let leg_len = stub_mm + fan_d * std::f64::consts::SQRT_2 + launch_mm;
     Some((polys, tips, leg_len))
+}
+
+/// Returns `true` when an active foreign pad (belonging to a net outside
+/// `nets` on the same component instance and copper layer) sits directly
+/// between `pads[0]` and `pads[1]`. In that geometry, converging a wide
+/// differential-pair fan immediately (`stub_mm == 0`) traps the middle pad
+/// inside a copper triangle too tight for a breakout via.
+fn has_intervening_foreign_pad(
+    all_pads: &[WorldPad],
+    pads: &[WorldPad; 2],
+    nets: [Id; 2],
+) -> bool {
+    if pads[0].instance != pads[1].instance {
+        return false;
+    }
+    let a = pads[0].position;
+    let b = pads[1].position;
+    let ab_len = euclid(a, b);
+    if ab_len < 0.5 {
+        return false;
+    }
+    let ux = (b[0] - a[0]) / ab_len;
+    let uy = (b[1] - a[1]) / ab_len;
+    all_pads.iter().any(|p| {
+        p.instance == pads[0].instance
+            && p.net != 0
+            && p.net != nets[0]
+            && p.net != nets[1]
+            && p.layer == pads[0].layer
+            && {
+                let dx = p.position[0] - a[0];
+                let dy = p.position[1] - a[1];
+                let proj = dx * ux + dy * uy;
+                let perp = (dx * uy - dy * ux).abs();
+                proj > 0.15 && proj < ab_len - 0.15 && perp <= 0.45
+            }
+    })
 }
 
 /// Whether component instance `inst` carries duplicate pads for either half of
@@ -5920,6 +6494,11 @@ fn try_pair_symmetric_wide_pad_route(
     }
 
     const STUB_TRIES: &[f64] = &[0.0, 0.4, 0.8, 1.4, 2.0, 2.4, 2.6, 3.0];
+    // When an active foreign pad sits directly between wide differential pads
+    // (e.g. a center GND or power pin on a 6-pin protection package), prefer
+    // stubs >= 1.4 mm first so the middle pin retains a full via-sized escape
+    // bay instead of being sealed inside a 0 mm fan triangle.
+    const INTERVENING_PAD_STUB_TRIES: &[f64] = &[1.4, 2.0, 2.4, 2.6, 3.0, 0.8, 0.4, 0.0];
     // Detect whether either endpoint sits on a component carrying duplicate
     // pair pads (e.g. a USB-C receptacle's A6/B6 & A7/B7). Keeping the coupled
     // pair straight for >= 1.1 mm out of such a pad row leaves the duplicate
@@ -5927,9 +6506,12 @@ fn try_pair_symmetric_wide_pad_route(
     let all_pads = layout::pads(work);
     let start_has_dup = instance_has_duplicate_pair_pads(&all_pads, start_pads[0].instance, nets);
     let end_has_dup = instance_has_duplicate_pair_pads(&all_pads, end_pads[0].instance, nets);
+    let start_has_mid_pad = has_intervening_foreign_pad(&all_pads, start_pads, nets);
+    let end_has_mid_pad = has_intervening_foreign_pad(&all_pads, end_pads, nets);
     struct SymBest {
         out_delta: f64,
         dup_clear: bool,
+        mid_pad_clear: bool,
         edge_skew: f64,
         uncoupled: f64,
         tot_len: f64,
@@ -5954,50 +6536,88 @@ fn try_pair_symmetric_wide_pad_route(
         if !start_wide && !end_wide {
             continue;
         }
-        let s_stubs: &[f64] = if start_wide { STUB_TRIES } else { &[0.0] };
-        let e_stubs: &[f64] = if end_wide { STUB_TRIES } else { &[0.0] };
+        let s_stubs: &[f64] = if start_wide {
+            if start_has_mid_pad {
+                INTERVENING_PAD_STUB_TRIES
+            } else {
+                STUB_TRIES
+            }
+        } else {
+            &[0.0]
+        };
+        let e_stubs: &[f64] = if end_wide {
+            if end_has_mid_pad {
+                INTERVENING_PAD_STUB_TRIES
+            } else {
+                STUB_TRIES
+            }
+        } else {
+            &[0.0]
+        };
 
         let mut width_tries = vec![style.width];
         if style.fan_width + 1e-6 < style.width {
             width_tries.push(style.fan_width);
         }
 
-        for &s_stub in s_stubs {
-            for &e_stub in e_stubs {
-                let s_fan_d = if start_wide {
-                    (0.5 * start_span - half_pitch).max(0.0)
-                } else {
-                    0.0
-                };
-                let e_fan_d = if end_wide {
-                    (0.5 * end_span - half_pitch).max(0.0)
-                } else {
-                    0.0
-                };
-                let room = straight_mm - (s_stub + s_fan_d + e_stub + e_fan_d);
-                if room < 0.35 {
-                    continue;
-                }
-                let launch = if room >= 1.2 { 0.25 } else { 0.0 };
+        let mut sign_combos: Vec<(f64, f64)> = vec![(1.0, 1.0)];
+        if start_wide {
+            sign_combos.push((-1.0, 1.0));
+        }
+        if end_wide {
+            sign_combos.push((1.0, -1.0));
+        }
+        if start_wide && end_wide {
+            sign_combos.push((-1.0, -1.0));
+        }
 
-                let s_fan = if start_wide {
-                    match symmetric_wide_pad_fan(start_pts, end_center, half_pitch, s_stub, launch)
-                    {
-                        Some(f) => Some(f),
-                        None => continue,
+        for (combo_idx, &(s_sign, e_sign)) in sign_combos.iter().enumerate() {
+            // Only probe back-facing normal exits when the facing side could
+            // not produce a valid coupled route (or could not keep an
+            // intervening foreign pad unobstructed with stub >= 1.2 mm).
+            if combo_idx > 0 && best.as_ref().is_some_and(|b| b.mid_pad_clear) {
+                break;
+            }
+            for &s_stub in s_stubs {
+                for &e_stub in e_stubs {
+                    let s_fan_d = if start_wide {
+                        (0.5 * start_span - half_pitch).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let e_fan_d = if end_wide {
+                        (0.5 * end_span - half_pitch).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let inward_used = if s_sign > 0.0 { s_stub + s_fan_d } else { 0.0 }
+                        + if e_sign > 0.0 { e_stub + e_fan_d } else { 0.0 };
+                    let room = straight_mm - inward_used;
+                    if room < 0.35 {
+                        continue;
                     }
-                } else {
-                    None
-                };
-                let e_fan = if end_wide {
-                    match symmetric_wide_pad_fan(end_pts, start_center, half_pitch, e_stub, launch)
-                    {
-                        Some(f) => Some(f),
-                        None => continue,
-                    }
-                } else {
-                    None
-                };
+                    let launch = if room >= 1.2 { 0.25 } else { 0.0 };
+
+                    let s_fan = if start_wide {
+                        match symmetric_wide_pad_fan_signed(
+                            start_pts, end_center, s_sign, half_pitch, s_stub, launch,
+                        ) {
+                            Some(f) => Some(f),
+                            None => continue,
+                        }
+                    } else {
+                        None
+                    };
+                    let e_fan = if end_wide {
+                        match symmetric_wide_pad_fan_signed(
+                            end_pts, start_center, e_sign, half_pitch, e_stub, launch,
+                        ) {
+                            Some(f) => Some(f),
+                            None => continue,
+                        }
+                    } else {
+                        None
+                    };
 
                 let trunk_start = s_fan.as_ref().map_or(start_pts, |f| f.1);
                 let trunk_end = e_fan.as_ref().map_or(end_pts, |f| f.1);
@@ -6117,6 +6737,8 @@ fn try_pair_symmetric_wide_pad_route(
                             let dup_clear = (!start_has_dup
                                 || duplicate_pair_exit_is_clear(&cand, start_pads))
                                 && (!end_has_dup || duplicate_pair_exit_is_clear(&cand, end_pads));
+                            let mid_pad_clear = (!start_has_mid_pad || s_stub >= 1.2)
+                                && (!end_has_mid_pad || e_stub >= 1.2);
                             let c = layout::length::coupling(&cand, pair);
                             let uncoupled = c.uncoupled[0] + c.uncoupled[1];
                             let edge_skew = (lp - ln).abs();
@@ -6124,20 +6746,25 @@ fn try_pair_symmetric_wide_pad_route(
                             let better = best.as_ref().is_none_or(|b| {
                                 out_delta + 1e-6 < b.out_delta
                                     || ((out_delta - b.out_delta).abs() <= 1e-6
-                                        && ((dup_clear && !b.dup_clear)
-                                            || (dup_clear == b.dup_clear
-                                                && (edge_skew + 0.02 < b.edge_skew
-                                                    || ((edge_skew - b.edge_skew).abs() <= 0.02
-                                                        && (uncoupled + 0.1 < b.uncoupled
-                                                            || ((uncoupled - b.uncoupled)
-                                                                .abs()
-                                                                <= 0.1
-                                                                && tot_len < b.tot_len)))))))
+                                        && ((mid_pad_clear && !b.mid_pad_clear)
+                                            || (mid_pad_clear == b.mid_pad_clear
+                                                && ((dup_clear && !b.dup_clear)
+                                                    || (dup_clear == b.dup_clear
+                                                        && (edge_skew + 0.02 < b.edge_skew
+                                                            || ((edge_skew - b.edge_skew).abs()
+                                                                <= 0.02
+                                                                && (uncoupled + 0.1 < b.uncoupled
+                                                                    || ((uncoupled - b.uncoupled)
+                                                                        .abs()
+                                                                        <= 0.1
+                                                                        && tot_len
+                                                                            < b.tot_len)))))))))
                             });
                             if better {
                                 best = Some(SymBest {
                                     out_delta,
                                     dup_clear,
+                                    mid_pad_clear,
                                     edge_skew,
                                     uncoupled,
                                     tot_len,
@@ -6151,70 +6778,117 @@ fn try_pair_symmetric_wide_pad_route(
                 }
 
                 // If direct pair_plan couldn't bridge an obstacle between the
-                // converged heads, try topological routing between them.
-                if best.is_none()
-                    && let TopoOutcome::Found(tp) = topo::find_path(
-                        space,
-                        aux,
-                        rules,
-                        trunk_start_center,
-                        &[layer],
-                        None,
-                        trunk_end_center,
-                        &[layer],
-                        None,
-                        params,
-                        pricing,
-                    )
-                    && let Ok((cand, len, shoved, layers)) = realize_pair_topo_path(
-                        &seeded,
-                        space,
-                        rules,
-                        params,
-                        &tp,
-                        nets,
-                        trunk_start,
-                        trunk_end,
-                        style_on,
-                        drill,
-                        diameter,
-                        mode,
-                    )
-                    && !adds_drc_defect(before_drc, &cand)
-                    && pair_impedance_defects(&cand, pair) <= before_pair_imp
-                    && pads_connected_in_graph(&cand, nets[0], &start_pads[0], &end_pads[0])
-                    && pads_connected_in_graph(&cand, nets[1], &start_pads[1], &end_pads[1])
-                {
-                    let out_delta = (super::floorplan::tracks_outside_corridor_mm(&cand, &nets)
-                        - before_outside)
-                        .max(0.0);
-                    let dup_clear = (!start_has_dup
-                        || duplicate_pair_exit_is_clear(&cand, start_pads))
-                        && (!end_has_dup || duplicate_pair_exit_is_clear(&cand, end_pads));
-                    let c = layout::length::coupling(&cand, pair);
-                    let uncoupled = c.uncoupled[0] + c.uncoupled[1];
-                    let tot_len = fan_len + len;
-                    best = Some(SymBest {
-                        out_delta,
-                        dup_clear,
-                        edge_skew: 0.05,
-                        uncoupled,
-                        tot_len,
-                        cand,
-                        shoved,
-                        layers,
+                // converged heads, try topological routing between them (first
+                // in the existing space, then in the seeded space so newly
+                // placed symmetric fans and multi-layer via escapes are seen).
+                if best.is_none() {
+                    let try_topo_seeded = |sp: &RouteSpace, ax: &SpaceGraphAux| {
+                        let mut tp_params = params.clone();
+                        for attempt in 0..2usize {
+                            if attempt == 1 && tp_params.max_vias > 0 {
+                                tp_params.via_cost = (tp_params.via_cost * 0.75).max(8.0);
+                            }
+                            let TopoOutcome::Found(tp) = topo::find_path(
+                                sp,
+                                ax,
+                                rules,
+                                trunk_start_center,
+                                &[layer],
+                                None,
+                                trunk_end_center,
+                                &[layer],
+                                None,
+                                &tp_params,
+                                pricing,
+                            ) else {
+                                break;
+                            };
+                            if let Ok((cand, len, shoved, layers)) = realize_pair_topo_path(
+                                &seeded,
+                                sp,
+                                rules,
+                                &tp_params,
+                                &tp,
+                                nets,
+                                trunk_start,
+                                trunk_end,
+                                style_on,
+                                drill,
+                                diameter,
+                                mode,
+                            ) && !adds_drc_defect(before_drc, &cand)
+                                && pair_impedance_defects(&cand, pair) <= before_pair_imp
+                                && pads_connected_in_graph(
+                                    &cand,
+                                    nets[0],
+                                    &start_pads[0],
+                                    &end_pads[0],
+                                )
+                                && pads_connected_in_graph(
+                                    &cand,
+                                    nets[1],
+                                    &start_pads[1],
+                                    &end_pads[1],
+                                )
+                            {
+                                return Some((cand, len, shoved, layers));
+                            }
+                            if let Some(mid_portal) = tp.legs.first().and_then(|l| {
+                                l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p))
+                            }) {
+                                tp_params.banned_portals.insert(mid_portal);
+                            } else {
+                                break;
+                            }
+                        }
+                        None
+                    };
+                    let topo_hit = try_topo_seeded(space, aux).or_else(|| {
+                        let seeded_space = RouteSpace::of(&seeded);
+                        let seeded_ref = ReferencePlaneIndex::of(&seeded);
+                        let seeded_aux =
+                            SpaceGraphAux::with_reference_planes(&seeded_space, &seeded_ref);
+                        try_topo_seeded(&seeded_space, &seeded_aux)
                     });
+                    if let Some((cand, len, shoved, layers)) = topo_hit {
+                        let out_delta =
+                            (super::floorplan::tracks_outside_corridor_mm(&cand, &nets)
+                                - before_outside)
+                                .max(0.0);
+                        let dup_clear = (!start_has_dup
+                            || duplicate_pair_exit_is_clear(&cand, start_pads))
+                            && (!end_has_dup || duplicate_pair_exit_is_clear(&cand, end_pads));
+                        let mid_pad_clear = (!start_has_mid_pad || s_stub >= 1.2)
+                            && (!end_has_mid_pad || e_stub >= 1.2);
+                        let c = layout::length::coupling(&cand, pair);
+                        let uncoupled = c.uncoupled[0] + c.uncoupled[1];
+                        let tot_len = fan_len + len;
+                        best = Some(SymBest {
+                            out_delta,
+                            dup_clear,
+                            mid_pad_clear,
+                            edge_skew: 0.05,
+                            uncoupled,
+                            tot_len,
+                            cand,
+                            shoved,
+                            layers,
+                        });
+                    }
                 }
 
                 // Stop trying longer stubs once a clean zero-corridor-violation,
-                // low-skew symmetric fan with unobstructed duplicate-pad exit succeeds!
+                // low-skew symmetric fan with unobstructed duplicate-pad &
+                // intervening-pad exits succeeds!
                 if let Some(ref b) = best
                     && b.out_delta <= 1e-6
+                    && b.mid_pad_clear
                     && b.dup_clear
                     && b.edge_skew <= 0.08
                 {
                     let b = best?;
                     return Some((b.out_delta, b.cand, b.tot_len, b.shoved, b.layers));
+                }
                 }
             }
         }
@@ -6287,19 +6961,24 @@ fn try_pair_normal_approach(
     let corridor_portals = resolve_corridor_portals(&space, corridor);
 
     let mut best_overall: Option<(f64, f64, Project, usize, Vec<CopperLayer>)> = None;
-    for extra in [
-        0.15_f64,
-        half_pitch + 0.04,
-        half_pitch + 0.16,
-        half_pitch + 0.45,
-        1.4,
-        2.4,
-    ] {
-        let d = fan_dist + extra;
-        let approach = [
-            end_center[0] + normal[0] * sign * d,
-            end_center[1] + normal[1] * sign * d,
-        ];
+    for (sign_idx, &approach_sign) in [sign, -sign].iter().enumerate() {
+        // Only try the back-side approach if the facing side yielded no route.
+        if sign_idx > 0 && best_overall.is_some() {
+            break;
+        }
+        for extra in [
+            0.15_f64,
+            half_pitch + 0.04,
+            half_pitch + 0.16,
+            half_pitch + 0.45,
+            1.4,
+            2.4,
+        ] {
+            let d = fan_dist + extra;
+            let approach = [
+                end_center[0] + normal[0] * approach_sign * d,
+                end_center[1] + normal[1] * approach_sign * d,
+            ];
         // First try direct `router::pair_plan` (single continuous walkaround)
         // to `approach`, then one clean normal fan-in step into `end_pts`.
         let modes: &[RouteMode] = if mode == RouteMode::Shove {
@@ -6617,6 +7296,7 @@ fn try_pair_normal_approach(
             } else {
                 break;
             }
+        }
         }
     }
     if let Some((_, tot_len, final_cand, tot_shoved, layers)) = best_overall {
@@ -7588,13 +8268,10 @@ pub(crate) fn adds_drc_defect(before: &LocalDrcAnchor, after: &Project) -> bool 
     false
 }
 
-/// Counts main-trunk `impedance.mismatch`, `pair.gap`, and configured
-/// `pair.uncoupled` defects on `pair` so coupled pair routing, duplicate-pad
-/// jumpers, and skew meanders enforce tight target gap, differential impedance,
-/// and coupled-length limits across the main trunk while exempting short
-/// fine-pitch pad-escape necking segments (`<= 2.5 mm` from either endpoint pad
-/// center) from gap/impedance hard rejection during pair realization.
-pub(crate) fn pair_impedance_defects(project: &Project, pair: &DiffPair) -> usize {
+/// Counts main-trunk `impedance.mismatch` and `pair.gap` defects on `pair`
+/// (excluding `pair.uncoupled`), exempting short fine-pitch pad-escape necking
+/// segments (`<= 2.5 mm` from either endpoint pad center).
+fn pair_gap_and_impedance_defects(project: &Project, pair: &DiffPair) -> usize {
     const PAD_ESCAPE_EXEMPT_MM: f64 = 2.5;
     let pad_centers: Vec<Point> = layout::pads(project)
         .into_iter()
@@ -7658,6 +8335,20 @@ pub(crate) fn pair_impedance_defects(project: &Project, pair: &DiffPair) -> usiz
             }
         }
     }
+
+    defects
+}
+
+/// Counts main-trunk `impedance.mismatch`, `pair.gap`, and configured
+/// `pair.uncoupled` defects on `pair` so coupled pair routing, duplicate-pad
+/// jumpers, and skew meanders enforce tight target gap, differential impedance,
+/// and coupled-length limits across the main trunk while exempting short
+/// fine-pitch pad-escape necking segments (`<= 2.5 mm` from either endpoint pad
+/// center) from gap/impedance hard rejection during pair realization.
+pub(crate) fn pair_impedance_defects(project: &Project, pair: &DiffPair) -> usize {
+    let mut defects = pair_gap_and_impedance_defects(project, pair);
+    let class = layout::net_class(project, pair.positive);
+    let signal = pair.signal(project.rules.signal(class));
 
     // 3. Uncoupled-length limit (`pair.uncoupled`) when configured on the pair
     //    or its net class (e.g. catches split-layer uncoupled trunks while
@@ -7760,7 +8451,7 @@ fn tight_pad_escapes(project: &Project, pad: &WorldPad, width: f64) -> Vec<(Poin
         sum[0] += other.position[0];
         sum[1] += other.position[1];
         count += 1;
-        if other.net != pad.net && euclid(other.position, pad.position) <= 0.90 {
+        if other.net != pad.net && euclid(other.position, pad.position) <= 1.05 {
             tight = true;
         }
     }
