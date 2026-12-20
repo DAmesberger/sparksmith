@@ -3,37 +3,37 @@
   {
    "name": "DIP-8 300 mil, component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "construction": "dip", "pins": 8, "lead_pitch": 2540000, "lead_diameter": 460000, "lead_below": 3300000, "body_pitch": 0, "bend_radius": 0, "standoff_basis": "estimated", "standoff": 0, "row_pitch": 7620000, "body_length": 9270000, "body_width": 6350000, "body_height": 3300000, "body_diameter": 2500000, "symbol": "box", "resistor_style": "iec", "marking_height": 0, "min_standoff": 0, "body_length_max": 0, "body_width_max": 0, "body_diameter_max": 0, "body_height_max": 0, "overall_height_max": 0}},
-   "result": "b6cdb9aa0c4fd8655732ef0243111765fffcff242b060dcb96ce960d13f015f9"
+   "result": "f5050003923648eb21b8fdcf1208fe5b2fccee4715390a28c28eb0f8219c4c48"
   },
   {
    "name": "DIP-8 300 mil, package",
    "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "construction": "dip", "pins": 8, "lead_pitch": 2540000, "lead_diameter": 460000, "lead_below": 3300000, "body_pitch": 0, "bend_radius": 0, "standoff_basis": "estimated", "standoff": 0, "row_pitch": 7620000, "body_length": 9270000, "body_width": 6350000, "body_height": 3300000, "body_diameter": 2500000, "symbol": "box", "resistor_style": "iec", "marking_height": 0, "min_standoff": 0, "body_length_max": 0, "body_width_max": 0, "body_diameter_max": 0, "body_height_max": 0, "overall_height_max": 0}},
-   "result": "dbce644f6222455007e5836cbddbc3b968f1d31ac393df0165ddc9c272cbec7f"
+   "result": "6c3dadba56257111d5a896cd6830f013b5715ff3ecb8a66596f04f4ec02cf0d6"
   },
   {
    "name": "DIP-40 600 mil (two-digit pins), component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "construction": "dip", "pins": 40, "lead_pitch": 2540000, "lead_diameter": 460000, "lead_below": 3300000, "body_pitch": 0, "bend_radius": 0, "standoff_basis": "estimated", "standoff": 0, "row_pitch": 15240000, "body_length": 52070000, "body_width": 13970000, "body_height": 3810000, "body_diameter": 2500000, "symbol": "box", "resistor_style": "iec", "marking_height": 0, "min_standoff": 0, "body_length_max": 0, "body_width_max": 0, "body_diameter_max": 0, "body_height_max": 0, "overall_height_max": 0}},
-   "result": "e48349132560f83f3396584032865caf9a3f1a026e841bb921df6c9282344ceb"
+   "result": "dd34c4f9d0c7ad297da5136b8cff58f227822039c2397a14b5c7c2fc5d5111eb"
   },
   {
    "name": "TO-92 formed (three leads, formed file), component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "construction": "to", "pins": 3, "lead_pitch": 2540000, "lead_diameter": 450000, "lead_below": 3000000, "body_pitch": 1270000, "bend_radius": 0, "standoff_basis": "estimated", "standoff": 0, "row_pitch": 7620000, "body_length": 4800000, "body_width": 3800000, "body_height": 4800000, "body_diameter": 2500000, "symbol": "box", "resistor_style": "iec", "marking_height": 0, "min_standoff": 0, "body_length_max": 0, "body_width_max": 0, "body_diameter_max": 0, "body_height_max": 0, "overall_height_max": 0}},
-   "result": "a8e62c0c2bb5e72c0a08f8f7a706d974c913ce1a4d1d5080442b7e0689bc73d9"
+   "result": "637f1c8a3e4d2696e43f1ced22ffb6727daa8737e7b9f7761739467917d56585"
   },
   {
    "name": "TO-220-5 (straight pattern), package",
    "request": {"abi": 1, "scope": "package", "params": {"board_mask_expansion_nm": 50000, "construction": "to", "pins": 5, "lead_pitch": 1700000, "lead_diameter": 600000, "lead_below": 3500000, "body_pitch": 0, "bend_radius": 0, "standoff_basis": "estimated", "standoff": 0, "row_pitch": 7620000, "body_length": 10000000, "body_width": 4500000, "body_height": 15500000, "body_diameter": 2500000, "symbol": "box", "resistor_style": "iec", "marking_height": 0, "min_standoff": 0, "body_length_max": 0, "body_width_max": 0, "body_diameter_max": 0, "body_height_max": 0, "overall_height_max": 0}},
-   "result": "5c5d5b7a973b1994a13aacc97f37a4f262a28510d784bf9f7c8976a7f9739f87"
+   "result": "3fb90abe212bd6316633291be6e56e8c9965ba67a09da9fa4fc7d3749f7c90c3"
   },
   {
    "name": "Axial DO-35 (diode: K and A, pin-1 dot), component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "construction": "axial", "pins": 2, "lead_pitch": 7620000, "lead_diameter": 500000, "lead_below": 3000000, "body_pitch": 0, "bend_radius": 0, "standoff_basis": "estimated", "standoff": 0, "row_pitch": 7620000, "body_length": 4250000, "body_width": 6350000, "body_height": 3300000, "body_diameter": 1900000, "symbol": "diode", "resistor_style": "iec", "marking_height": 0, "min_standoff": 0, "body_length_max": 0, "body_width_max": 0, "body_diameter_max": 0, "body_height_max": 0, "overall_height_max": 0}},
-   "result": "b7ac9cdcd71263619a443d1a37133af29f18e01d585b8b50b2f6cec3f45028f8"
+   "result": "324e9be041a12fbc92cd9a6ddb53a88fc4d1cef971adf5299e37cafa79fffb41"
   },
   {
    "name": "Axial resistor, US zigzag, component",
    "request": {"abi": 1, "scope": "component", "params": {"board_mask_expansion_nm": 50000, "construction": "axial", "pins": 2, "lead_pitch": 10160000, "lead_diameter": 600000, "lead_below": 3000000, "body_pitch": 0, "bend_radius": 0, "standoff_basis": "estimated", "standoff": 0, "row_pitch": 7620000, "body_length": 6500000, "body_width": 6350000, "body_height": 3300000, "body_diameter": 2500000, "symbol": "resistor", "resistor_style": "us", "marking_height": 0, "min_standoff": 0, "body_length_max": 0, "body_width_max": 0, "body_diameter_max": 0, "body_height_max": 0, "overall_height_max": 0}},
-   "result": "f53838481c0105099cc0acac49910d5d7d25321e1f6769843dcc15f777b69043"
+   "result": "a02b16bb40431020be0c6d3bf754f521737fbb81802ae2b35f23ad450282cb54"
   },
   {
    "name": "Radial Ø5 × 11 (polarised capacitor arc), component",
@@ -41,5 +41,5 @@
    "result": "8c223016eafee799dbbbf8a5cd2cefed205326a1f6819b9a2283494ac3702c82"
   }
  ],
- "outputs": "7993e698f195ad3d9400a9796fb9d4e8ea480471f9c46b35fbac8c8e978eb007"
+ "outputs": "64c41d8fe3d892054e6bb38d6c0b9c88f926a3c0d35d35f0171052f9b9ffcfd9"
 }
