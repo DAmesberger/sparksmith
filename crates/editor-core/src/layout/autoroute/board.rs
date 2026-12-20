@@ -934,7 +934,8 @@ pub fn plan_autoroute_with_strategy_and_hooks(
                     if !rep.routed {
                         blockers.insert(dp.positive, (rep.blocked.clone(), rep.cuts.clone()));
                         blockers.insert(dp.negative, (rep.blocked, rep.cuts));
-                    } else if work.tracks.len() > t_before || work.vias.len() > v_before {
+                    }
+                    if work.tracks.len() > t_before || work.vias.len() > v_before {
                         space.patch_since(&work, t_before, v_before);
                     }
                 }

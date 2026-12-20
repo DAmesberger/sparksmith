@@ -1771,6 +1771,7 @@ fn run_single_subagent(
                             &grant,
                             &name,
                             &input,
+                            parent.phase,
                             &mut recorded_mutations,
                             &mut ops_count,
                         ),
@@ -1882,13 +1883,16 @@ fn enforce_compact_surface(verb: &str, input: &mut Value) {
 }
 
 /// Dispatch one tool call inside a subagent sandbox, strictly enforcing
-/// `MAX_DEPTH = 1` and `ReadOnly` vs `BoardClone` isolation.
+/// `MAX_DEPTH = 1`, `ReadOnly` vs `BoardClone` isolation, and the routing-phase
+/// destructive-unplace guard.
+#[allow(clippy::too_many_arguments)]
 fn dispatch_subagent_tool(
     isolation: Isolation,
     session: &mut Session,
     grant: &Grant,
     verb: &str,
     input: &Value,
+    phase: Option<DesignPhase>,
     recorded_mutations: &mut Vec<RecordedMutation>,
     ops_count: &mut u32,
 ) -> Value {
@@ -1944,6 +1948,15 @@ fn dispatch_subagent_tool(
         }
         Isolation::BoardClone => {
             let before = session.engine().revision();
+            let pre_guard = if crate::run::is_routing_phase(phase, None)
+                && crate::run::verb_may_remove_placements(verb, input)
+            {
+                let before_placed = session.engine().project().placements.len();
+                (before_placed >= crate::run::MIN_PLACED_FOR_ROUTING_GUARD)
+                    .then_some((before_placed, session.engine().undo_len()))
+            } else {
+                None
+            };
             let envelope = Agent {
                 session,
                 grant,
@@ -1952,6 +1965,77 @@ fn dispatch_subagent_tool(
                 asker: &mut NoOne,
             }
             .verb(verb, input.clone());
+            if let Some((before_placed, before_undo_len)) = pre_guard {
+                let after_placed = session.engine().project().placements.len();
+                let after_undo_len = session.engine().undo_len();
+                if let Some(msg) =
+                    crate::run::destructive_unplace_refusal_message(before_placed, after_placed)
+                {
+                    let fallback_grant = Grant::default();
+                    if after_undo_len > before_undo_len {
+                        let steps = after_undo_len.saturating_sub(before_undo_len);
+                        for _ in 0..steps {
+                            if session.engine().undo_len() <= before_undo_len {
+                                break;
+                            }
+                            let res = crate::desk::call_on(
+                                session,
+                                grant,
+                                None,
+                                None,
+                                &mut NoOne,
+                                "project.undo",
+                                json!({}),
+                            );
+                            if res["ok"] != true {
+                                let retry = crate::desk::call_on(
+                                    session,
+                                    &fallback_grant,
+                                    None,
+                                    None,
+                                    &mut NoOne,
+                                    "project.undo",
+                                    json!({}),
+                                );
+                                if retry["ok"] != true {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if after_undo_len < before_undo_len {
+                        let steps = before_undo_len.saturating_sub(after_undo_len);
+                        for _ in 0..steps {
+                            if session.engine().undo_len() >= before_undo_len {
+                                break;
+                            }
+                            let res = crate::desk::call_on(
+                                session,
+                                grant,
+                                None,
+                                None,
+                                &mut NoOne,
+                                "project.redo",
+                                json!({}),
+                            );
+                            if res["ok"] != true {
+                                let retry = crate::desk::call_on(
+                                    session,
+                                    &fallback_grant,
+                                    None,
+                                    None,
+                                    &mut NoOne,
+                                    "project.redo",
+                                    json!({}),
+                                );
+                                if retry["ok"] != true {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return crate::verbs::failure("routing.destructive_unplace", msg);
+                }
+            }
             let after = session.engine().revision();
             if envelope["ok"] == true && after != before {
                 recorded_mutations.push(RecordedMutation {

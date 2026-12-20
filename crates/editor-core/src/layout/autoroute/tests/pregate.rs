@@ -15,7 +15,10 @@
 use super::board::{
     AutorouteHooks, count_right_angle_bends, plan_autoroute, plan_autoroute_with_strategy_and_hooks,
 };
-use super::connect::{DifferentialEndpointKind, differential_endpoints};
+use super::connect::{
+    DifferentialEndpointKind, differential_endpoints, open_pair_channel_edges,
+};
+use super::tune::{TunePairsRequest, plan_tune_pairs};
 use super::escape::{FanoutRequest, plan_fanout};
 use super::global::{AutorouteBrief, solve_global};
 use super::profile::RoutingProfile;
@@ -513,7 +516,8 @@ fn usb_diff_pair_through_discrete_0402_series_resistors_routes_100_percent_coupl
         plan_a.report.findings_new
     );
 
-    let routed = apply_plan_to_clone(&project, &plan_a);
+    let mut routed = apply_plan_to_clone(&project, &plan_a);
+    super::board::refill_stale_pours_in_place(&mut routed);
     let graph = CopperGraph::of(&routed);
     assert!(
         graph.airwires().is_empty(),
@@ -1131,5 +1135,358 @@ fn arm5a_four_tier_regression_fixtures_enforce_all_track0_pregate_invariants() -
     let bends_2 = count_right_angle_bends(&phys_routed);
     assert_eq!(bends_1, bends_2);
 
+    Ok(())
+}
+
+/// Build a 4-layer board with a 3-node pass-through differential pair
+/// (`J1` -> `D1` 6-pin protection package -> `U1`), supporting both:
+/// - `dual_passthrough == false`: 1 pad per net on `D1` (Pin 1 = P, Pin 3 = N,
+///   Pin 2 = GND, Pin 5 = VBUS, Pins 4/6 unassigned)
+/// - `dual_passthrough == true`: 2 pads per net on `D1` (Pins 1 & 6 = P,
+///   Pins 3 & 4 = N, Pin 2 = GND, Pin 5 = VBUS)
+fn build_three_node_esd_passthrough_board(
+    dual_passthrough: bool,
+    esd_pos: [f64; 2],
+    esd_rotation_deg: f64,
+) -> Fallible<Project> {
+    let engine = Engine::demo()?;
+    let mut project = engine.project().clone();
+    project.tracks.clear();
+    project.vias.clear();
+    project.fills.clear();
+    project.wires.clear();
+    project.board_size = pt([48.0, 32.0])?;
+    project.stackup = Stackup::preset(4)?;
+    project.stackup.copper[1].plane = true;
+    if let Some(d0) = project.stackup.dielectrics.first_mut() {
+        d0.thickness_nm = nm(0.125)?;
+        d0.dk = Some(4.05);
+    }
+    project.rules.profile = Some(crate::rules::fixtures::fine()?);
+
+    ensure_template_terminals(&mut project, 8)?;
+    let base_inst = project.instances[0].clone();
+    let base_phys = base_inst.physical.ok_or("missing physical")?;
+
+    // J1: fine-pitch connector with DP, DM, GND, VBUS pads.
+    let conn_pads = vec![
+        Pad::smd_rect_mm(PadId(1), PackageTerminalId(1), "DP", [0.0, 0.25], [0.75, 0.28])?,
+        Pad::smd_rect_mm(PadId(2), PackageTerminalId(2), "DM", [0.0, -0.25], [0.75, 0.28])?,
+        Pad::smd_rect_mm(PadId(3), PackageTerminalId(3), "GND", [0.0, 1.25], [0.75, 0.30])?,
+        Pad::smd_rect_mm(PadId(4), PackageTerminalId(4), "VBUS", [0.0, -1.25], [0.75, 0.30])?,
+    ];
+    register_footprint_and_binding(
+        &mut project,
+        base_phys.footprint,
+        base_phys.binding,
+        9301,
+        9302,
+        "CONN_4P",
+        conn_pads,
+    )?;
+
+    // D1: 6-pin dual-row 0.95 mm pitch protection package (left row pins 1-3, right row pins 4-6).
+    let esd_pads = vec![
+        Pad::smd_rect_mm(PadId(1), PackageTerminalId(1), "1", [-1.30, 0.95], [0.85, 0.55])?,
+        Pad::smd_rect_mm(PadId(2), PackageTerminalId(2), "2", [-1.30, 0.00], [0.85, 0.55])?,
+        Pad::smd_rect_mm(PadId(3), PackageTerminalId(3), "3", [-1.30, -0.95], [0.85, 0.55])?,
+        Pad::smd_rect_mm(PadId(4), PackageTerminalId(4), "4", [1.30, -0.95], [0.85, 0.55])?,
+        Pad::smd_rect_mm(PadId(5), PackageTerminalId(5), "5", [1.30, 0.00], [0.85, 0.55])?,
+        Pad::smd_rect_mm(PadId(6), PackageTerminalId(6), "6", [1.30, 0.95], [0.85, 0.55])?,
+    ];
+    register_footprint_and_binding(
+        &mut project,
+        base_phys.footprint,
+        base_phys.binding,
+        9303,
+        9304,
+        "PROT_6P",
+        esd_pads,
+    )?;
+
+    // U1: MCU with DP, DM, GND, VBUS pads.
+    let mcu_pads = vec![
+        Pad::smd_rect_mm(PadId(1), PackageTerminalId(1), "DP", [0.0, 0.45], [0.75, 0.28])?,
+        Pad::smd_rect_mm(PadId(2), PackageTerminalId(2), "DM", [0.0, -0.45], [0.75, 0.28])?,
+        Pad::smd_rect_mm(PadId(3), PackageTerminalId(3), "GND", [0.0, 1.45], [0.75, 0.30])?,
+        Pad::smd_rect_mm(PadId(4), PackageTerminalId(4), "VBUS", [0.0, -1.45], [0.75, 0.30])?,
+    ];
+    register_footprint_and_binding(
+        &mut project,
+        base_phys.footprint,
+        base_phys.binding,
+        9305,
+        9306,
+        "MCU_4P",
+        mcu_pads,
+    )?;
+
+    let make_inst = |id: u64, des: &str, fp: u64, bind: u64| {
+        let mut inst = base_inst.clone();
+        inst.id = id;
+        inst.designator = des.into();
+        inst.no_connect.clear();
+        if let Some(p) = inst.physical.as_mut() {
+            p.footprint = DefinitionId(fp);
+            p.binding = DefinitionId(bind);
+        }
+        inst
+    };
+
+    *project.instances = vec![
+        make_inst(301, "J1", 9301, 9302),
+        make_inst(302, "D1", 9303, 9304),
+        make_inst(303, "U1", 9305, 9306),
+    ];
+    let make_place = |inst: u64, pos: [f64; 2], rot: f64| -> Fallible<Placement> {
+        Ok(Placement {
+            instance: inst,
+            position: pt(pos)?,
+            rotation_mdeg: mdeg(rot)?,
+            layer: Layer::Top,
+            locked: true,
+            fill_override: Default::default(),
+            pad_fill_overrides: Default::default(),
+        })
+    };
+    *project.placements = vec![
+        make_place(301, [8.0, 16.0], 0.0)?,
+        make_place(302, esd_pos, esd_rotation_deg)?,
+        make_place(303, [38.0, 16.0], 0.0)?,
+    ];
+
+    let ep = |instance: u64, term: u32| Endpoint {
+        instance,
+        terminal: TerminalId(term),
+    };
+    let mut pos_terms = vec![ep(301, 1), ep(302, 1), ep(303, 1)];
+    let mut neg_terms = vec![ep(301, 2), ep(302, 3), ep(303, 2)];
+    if dual_passthrough {
+        pos_terms.push(ep(302, 6));
+        neg_terms.push(ep(302, 4));
+    }
+
+    *project.nets = vec![
+        Net {
+            id: 1,
+            name: "GND".into(),
+            terminals: vec![ep(301, 3), ep(302, 2), ep(303, 3)],
+        },
+        Net {
+            id: 2,
+            name: "VBUS".into(),
+            terminals: vec![ep(301, 4), ep(302, 5), ep(303, 4)],
+        },
+        Net {
+            id: 10,
+            name: "SIG_P".into(),
+            terminals: pos_terms,
+        },
+        Net {
+            id: 11,
+            name: "SIG_N".into(),
+            terminals: neg_terms,
+        },
+    ];
+
+    project.fills.push(Fill {
+        id: 500,
+        name: "L2_GND".into(),
+        net: Some(1),
+        layer: CopperLayer::Inner(1),
+        region: FillRegion::Board,
+        outline: board_rect_outline(48.0, 32.0)?,
+        priority: 1,
+        settings: FillSettings::default(),
+        computed: None,
+        locked: false,
+    });
+
+    let diff_class = NetClass::from_spec(
+        NetClassId(1),
+        NetClassSpec {
+            name: "DIFF_90".into(),
+            track_width_nm: Some(nm(0.17)?),
+            track_width_min_nm: Some(nm(0.105)?),
+            clearance_nm: None,
+            diff_pair_width_nm: Some(nm(0.17)?),
+            diff_pair_gap_nm: Some(nm(0.11)?),
+            via_drill_nm: Some(nm(0.20)?),
+            via_diameter_nm: Some(nm(0.45)?),
+            signal: SignalRules {
+                needs_unbroken_reference: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    project.rules.net_classes = vec![diff_class];
+    project.rules.assignments = [10u64, 11]
+        .into_iter()
+        .map(|net| NetClassAssignment {
+            net,
+            class: NetClassId(1),
+        })
+        .collect();
+    project.rules.diff_pairs = vec![DiffPair {
+        id: DiffPairId(1),
+        name: "DIFF_90".into(),
+        positive: 10,
+        negative: 11,
+        target: Some(PairTarget {
+            interface: "Diff 90".into(),
+            ohms: 90.0,
+            tolerance_pct: 10.0,
+            source: "Spec".into(),
+            url: "https://example.invalid".into(),
+        }),
+        endpoints: None,
+    }];
+
+    Ok(project)
+}
+
+#[test]
+fn three_node_single_pad_esd_diff_pair_routes_100_percent_with_zero_drc() -> Fallible {
+    for &(esd_pos, esd_rot) in &[
+        ([22.0, 16.0], 0.0_f64),
+        ([20.0, 19.0], 0.0),
+        ([22.0, 20.0], 90.0),
+    ] {
+        let project = build_three_node_esd_passthrough_board(false, esd_pos, esd_rot)?;
+        let dp = &project.rules.diff_pairs[0];
+
+        // Chain decomposition produces 2 consecutive hops: J1 <-> D1 and D1 <-> U1.
+        let edges = open_pair_channel_edges(&project, dp);
+        assert_eq!(
+            edges.len(),
+            2,
+            "rot={esd_rot}: expected 2 chain hops for 3-node diff pair, got {}",
+            edges.len()
+        );
+        let hop_insts: Vec<(u64, u64)> = edges
+            .iter()
+            .map(|(a, b)| (a.positive.instance, b.positive.instance))
+            .collect();
+        assert!(
+            hop_insts == vec![(301, 302), (302, 303)]
+                || hop_insts == vec![(303, 302), (302, 301)],
+            "rot={esd_rot}: expected chain J1(301)<->D1(302)<->U1(303), got {hop_insts:?}"
+        );
+
+        let brief = AutorouteBrief::default();
+        let profile = RoutingProfile::default();
+        let plan_a = plan_autoroute(&project, &brief, &profile)?;
+        let plan_b = plan_autoroute(&project, &brief, &profile)?;
+        assert_eq!(plan_a.edits.add, plan_b.edits.add);
+        assert_eq!(plan_a.edits.vias, plan_b.edits.vias);
+        assert_eq!(
+            plan_a.report.open_connections, 0,
+            "rot={esd_rot}: expected 0 open connections on 3-node pass-through diff pair: {:?}",
+            plan_a.report.summary_lines
+        );
+        assert!(
+            plan_a.report.findings_new.is_empty(),
+            "rot={esd_rot}: expected 0 new DRC findings: {:?}",
+            plan_a.report.findings_new
+        );
+
+        let mut routed = apply_plan_to_clone(&project, &plan_a);
+        super::board::refill_stale_pours_in_place(&mut routed);
+        let graph = CopperGraph::of(&routed);
+        assert!(
+            graph.airwires().is_empty(),
+            "rot={esd_rot}: expected 0 airwires after applying edits, got {:?}",
+            graph.airwires().len()
+        );
+        let (clr, _) = BoardCopper::of(&routed).clearance(&routed);
+        assert!(
+            clr.is_empty(),
+            "rot={esd_rot}: expected 0 clearance DRC findings: {clr:?}"
+        );
+
+        let c = length::coupling(&routed, &routed.rules.diff_pairs[0]);
+        assert!(
+            c.coupled[0] + c.coupled[1] > 10.0,
+            "rot={esd_rot}: expected substantial coupled parallel length across both hops, got {c:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn four_pad_passthrough_esd_diff_pair_routes_100_percent_with_zero_drc() -> Fallible {
+    let project = build_three_node_esd_passthrough_board(true, [22.0, 16.0], 0.0)?;
+    let dp = &project.rules.diff_pairs[0];
+
+    // Dual-pad pass-through component D1 must split into distinct facing entry
+    // (Pin 1/3) and exit (Pin 6/4) ports across the 2 hops.
+    let edges = open_pair_channel_edges(&project, dp);
+    assert_eq!(
+        edges.len(),
+        2,
+        "expected 2 chain hops for 4-pad pass-through diff pair, got {}",
+        edges.len()
+    );
+    let d1_ports: Vec<(PadId, PadId)> = edges
+        .iter()
+        .flat_map(|(a, b)| [a, b])
+        .filter(|ep| ep.positive.instance == 302)
+        .map(|ep| (ep.positive.pad, ep.negative.pad))
+        .collect();
+    assert_eq!(d1_ports.len(), 2, "D1 must appear once per hop: {d1_ports:?}");
+    assert_ne!(
+        d1_ports[0], d1_ports[1],
+        "D1 entry and exit hops must use distinct facing pad ports: {d1_ports:?}"
+    );
+    assert!(
+        d1_ports.contains(&(PadId(1), PadId(3))) && d1_ports.contains(&(PadId(6), PadId(4))),
+        "expected D1 facing ports (1,3) and (6,4), got {d1_ports:?}"
+    );
+
+    let brief = AutorouteBrief::default();
+    let profile = RoutingProfile::default();
+    let plan_a = plan_autoroute(&project, &brief, &profile)?;
+    let plan_b = plan_autoroute(&project, &brief, &profile)?;
+    assert_eq!(plan_a.edits.add, plan_b.edits.add);
+    assert_eq!(plan_a.edits.vias, plan_b.edits.vias);
+    assert_eq!(
+        plan_a.report.open_connections, 0,
+        "expected 0 open connections on 4-pad pass-through diff pair: {:?}",
+        plan_a.report.summary_lines
+    );
+    assert!(
+        plan_a.report.findings_new.is_empty(),
+        "expected 0 new DRC findings: {:?}",
+        plan_a.report.findings_new
+    );
+
+    let mut routed = apply_plan_to_clone(&project, &plan_a);
+    super::board::refill_stale_pours_in_place(&mut routed);
+    let graph = CopperGraph::of(&routed);
+    assert!(
+        graph.airwires().is_empty(),
+        "expected 0 open airwires (all 4 pads on both P & N connected): {}",
+        graph.airwires().len()
+    );
+    let (clr, _) = BoardCopper::of(&routed).clearance(&routed);
+    assert!(
+        clr.is_empty(),
+        "expected 0 clearance DRC findings on 4-pad pass-through diff pair: {clr:?}"
+    );
+    let c = length::coupling(&routed, &routed.rules.diff_pairs[0]);
+    assert!(
+        c.coupled[0] + c.coupled[1] > 10.0,
+        "expected substantial coupled length across both pass-through hops, got {c:?}"
+    );
+
+    // Verify length tuning (`tune.rs`) remains completely compatible with the
+    // routed 4-pad pass-through topology.
+    let tune_plan = plan_tune_pairs(&routed, &TunePairsRequest::default())?;
+    assert!(
+        tune_plan.report.findings_new.is_empty(),
+        "tune_pairs must not introduce DRC defects on 4-pad pass-through pair: {:?}",
+        tune_plan.report.findings_new
+    );
     Ok(())
 }
