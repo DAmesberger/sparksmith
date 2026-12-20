@@ -881,6 +881,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         terminals: keys.clone(),
         geometry: PackageGeometry {
             envelope_nm: [d.body_length(), d.body_width.max(d.tail_span), z_top],
+            max_envelope_nm: None,
             seating_nm: 0,
             leads,
             pin1: "1".into(),

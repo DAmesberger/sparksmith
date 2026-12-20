@@ -949,6 +949,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         terminals: keys.clone(),
         geometry: PackageGeometry {
             envelope_nm: [d.body[0], d.body[1], d.height + d.body[2]],
+            max_envelope_nm: None,
             seating_nm: 0,
             leads: pads
                 .iter()

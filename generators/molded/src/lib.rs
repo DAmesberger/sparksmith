@@ -810,6 +810,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         terminals: vec!["1".into(), "2".into()],
         geometry: PackageGeometry {
             envelope_nm: envelope,
+            max_envelope_nm: None,
             seating_nm: 0,
             leads: vec![
                 LeadContact {

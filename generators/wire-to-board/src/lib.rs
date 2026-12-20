@@ -1121,6 +1121,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         terminals: keys.clone(),
         geometry: PackageGeometry {
             envelope_nm: [ex, ey, d.top()],
+            max_envelope_nm: None,
             seating_nm: 0,
             leads,
             pin1: "1".into(),

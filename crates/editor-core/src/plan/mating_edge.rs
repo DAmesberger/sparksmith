@@ -386,7 +386,7 @@ pub fn analyze_mating_ports(project: &Project) -> MatingEdgeReport {
                 .instance(pl.instance)
                 .and_then(|inst| instances::resolve(&project.library, inst).ok())
                 .and_then(|r| r.physical)
-                .map(|p| p.package.definition.envelope_nm[2].to_mm_f64())
+                .map(|p| p.package.definition.clearance_envelope_nm()[2].to_mm_f64())
                 .filter(|&h| h > 0.0);
             footprints.insert(pl.instance, (pl.clone(), fp, height_mm));
         }

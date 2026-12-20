@@ -190,6 +190,28 @@ pub(crate) fn generated_model(
             "its part file at the generator's values spans {lo:?} to {hi:?} mm, not the generation's {l} × {w} × {h} mm envelope"
         )));
     }
+    if let Some(max_env) = geometry.max_envelope_nm {
+        let [max_l, max_w, max_h] = max_env.map(mm);
+        if max_l.is_nan()
+            || max_w.is_nan()
+            || max_h.is_nan()
+            || max_l < l
+            || max_w < w
+            || max_h < h
+        {
+            return Err(refused(format!(
+                "the generation's maximum clearance envelope {max_l} × {max_w} × {max_h} mm is smaller than its nominal {l} × {w} × {h} mm envelope"
+            )));
+        }
+        if reach(0) > max_l / 2.0 + TOLERANCE_MM
+            || reach(1) > max_w / 2.0 + TOLERANCE_MM
+            || hi[2] > max_h + TOLERANCE_MM
+        {
+            return Err(refused(format!(
+                "its part file at the generator's values spans {lo:?} to {hi:?} mm, exceeding the generation's {max_l} × {max_w} × {max_h} mm maximum clearance envelope"
+            )));
+        }
+    }
     // Every lead contact under a lead body, each lead body bound to its
     // terminal (slice B2); package terminals are designated by their keys.
     let contacts: Vec<(String, [f64; 2])> = geometry
@@ -234,4 +256,188 @@ pub(crate) fn generated_model(
         },
         values,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparksmith_generators::abi::GeneratorRuntime;
+    use sparksmith_generators::{Limits, WasmiRuntime};
+    use std::path::Path;
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn load_bundle(name: &str) -> TestResult<GeneratorBundle> {
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../library/generators"));
+        Ok(GeneratorBundle::load_from_dir(dir, name)?)
+    }
+
+    fn nominal_generation(
+        bundle: &GeneratorBundle,
+        preset_key: &str,
+        overrides: &[(&str, v1::ParamValue)],
+    ) -> TestResult<v1::Generation> {
+        let runtime = WasmiRuntime::new(Limits::DEFAULT);
+        let desc = runtime
+            .describe(&bundle.module)
+            .map_err(|e| e.to_string())?;
+        let mut params = v1::Params::new();
+        for p in desc.params() {
+            params.insert(p.key.clone(), p.default.clone());
+        }
+        let preset = desc
+            .presets()
+            .iter()
+            .find(|p| p.key == preset_key)
+            .ok_or_else(|| format!("missing preset {preset_key}"))?;
+        for (k, v) in &preset.params {
+            params.insert(k.clone(), v.clone());
+        }
+        for (k, v) in overrides {
+            params.insert((*k).to_string(), v.clone());
+        }
+        let req = v1::Request {
+            abi: v1::ABI,
+            scope: v1::Scope::Package,
+            params,
+        };
+        Ok(runtime
+            .generate(&bundle.module, &req)
+            .map_err(|e| e.to_string())?
+            .generation)
+    }
+
+    #[test]
+    fn gull_wing_tssop24_and_soic8_with_overall_height_max_pass_solidcraft_model_validation()
+    -> TestResult {
+        let bundle = load_bundle("gull-wing")?;
+        let engine = Engine::default();
+
+        // 1. TSSOP-24: standoff 0.1 mm, body_height 0.9 mm -> nominal 1.0 mm;
+        //    overall_height_max 1.2 mm (JEDEC A), body_length_max 7.9 mm.
+        let mut tssop = nominal_generation(
+            &bundle,
+            "gull-wing-tssop-24-4.4",
+            &[
+                ("standoff", v1::ParamValue::Int(100_000)),
+                ("body_height", v1::ParamValue::Int(900_000)),
+                ("body_length", v1::ParamValue::Int(7_800_000)),
+                ("body_width", v1::ParamValue::Int(4_400_000)),
+                ("span", v1::ParamValue::Int(6_400_000)),
+            ],
+        )?;
+        assert_eq!(tssop.package.geometry.envelope_nm[2], 1_000_000);
+        tssop.package.geometry.max_envelope_nm = Some([
+            7_900_000,
+            tssop.package.geometry.envelope_nm[1],
+            1_200_000,
+        ]);
+        let made = generated_model(&engine, &tssop, Some(&bundle))?;
+        assert_eq!(made.derived.leads.len(), 24);
+
+        // 2. SOIC-8: standoff 0.18 mm, body_height 1.45 mm -> nominal 1.63 mm;
+        //    overall_height_max 1.75 mm (JEDEC A).
+        let mut soic = nominal_generation(
+            &bundle,
+            "gull-wing-soic-8-3.9",
+            &[
+                ("standoff", v1::ParamValue::Int(180_000)),
+                ("body_height", v1::ParamValue::Int(1_450_000)),
+            ],
+        )?;
+        assert_eq!(soic.package.geometry.envelope_nm[2], 1_630_000);
+        soic.package.geometry.max_envelope_nm = Some([
+            5_000_000,
+            soic.package.geometry.envelope_nm[1],
+            1_750_000,
+        ]);
+        let made_soic = generated_model(&engine, &soic, Some(&bundle))?;
+        assert_eq!(made_soic.derived.leads.len(), 8);
+
+        // 3. Gull-wing with body_height_max > body_height also passes when nominal matches 3D model.
+        let mut with_bh_max = nominal_generation(
+            &bundle,
+            "gull-wing-soic-8-3.9",
+            &[("body_height", v1::ParamValue::Int(1_170_000))],
+        )?;
+        assert_eq!(with_bh_max.package.geometry.envelope_nm[2], 175_000 + 1_170_000);
+        with_bh_max.package.geometry.max_envelope_nm = Some([
+            5_400_000,
+            with_bh_max.package.geometry.envelope_nm[1],
+            175_000 + 1_450_000,
+        ]);
+        let made_bh = generated_model(&engine, &with_bh_max, Some(&bundle))?;
+        assert_eq!(made_bh.derived.leads.len(), 8);
+
+        // 4. Negative controls:
+        //    a) max_envelope_nm smaller than nominal / model bounds is refused.
+        let mut bad_max = tssop.clone();
+        bad_max.package.geometry.max_envelope_nm = Some([
+            bad_max.package.geometry.envelope_nm[0],
+            bad_max.package.geometry.envelope_nm[1],
+            950_000,
+        ]);
+        let err = generated_model(&engine, &bad_max, Some(&bundle))
+            .err()
+            .ok_or("expected refusal for undersized max_envelope_nm")?;
+        assert!(
+            format!("{err:?}").contains("generated.model")
+                && err.to_string().contains("smaller than its nominal"),
+            "{err:?}"
+        );
+
+        //    b) Inflating nominal envelope_nm[2] to max height (old bug) is still refused.
+        let mut inflated_nom = tssop;
+        inflated_nom.package.geometry.envelope_nm[2] = 1_200_000;
+        let err = generated_model(&engine, &inflated_nom, Some(&bundle))
+            .err()
+            .ok_or("expected refusal for nominal mismatch")?;
+        assert!(
+            format!("{err:?}").contains("generated.model")
+                && err.to_string().contains("not the generation's"),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tht_and_no_lead_with_body_height_max_pass_solidcraft_model_validation() -> TestResult {
+        let engine = Engine::default();
+
+        // 1. THT DIP-8: nominal body_height 3.30 mm + standoff 0.51 mm = 3.81 mm;
+        //    body_height_max 4.57 mm -> max_envelope_nm[2] = 5.08 mm.
+        let tht_bundle = load_bundle("tht")?;
+        let mut dip = nominal_generation(
+            &tht_bundle,
+            "tht-dip-8-300-mil",
+            &[("body_height", v1::ParamValue::Int(3_300_000))],
+        )?;
+        assert_eq!(dip.package.geometry.envelope_nm[2], 3_810_000);
+        dip.package.geometry.max_envelope_nm = Some([
+            10_160_000,
+            dip.package.geometry.envelope_nm[1],
+            5_080_000,
+        ]);
+        let made_dip = generated_model(&engine, &dip, Some(&tht_bundle))?;
+        assert_eq!(made_dip.derived.leads.len(), 8);
+
+        // 2. No-lead QFN-16: nominal body_height 1.17 mm, body_height_max 1.45 mm.
+        let no_lead_bundle = load_bundle("no-lead")?;
+        let mut qfn = nominal_generation(
+            &no_lead_bundle,
+            "no-lead-qfn-16-3x3-0.5",
+            &[("body_height", v1::ParamValue::Int(1_170_000))],
+        )?;
+        assert_eq!(qfn.package.geometry.envelope_nm[2], 1_170_000);
+        qfn.package.geometry.max_envelope_nm = Some([3_600_000, 3_600_000, 1_450_000]);
+        let made_qfn = generated_model(&engine, &qfn, Some(&no_lead_bundle))?;
+        let unique_terminals: std::collections::BTreeSet<&str> = made_qfn
+            .derived
+            .leads
+            .iter()
+            .map(|l| l.terminal.as_str())
+            .collect();
+        assert_eq!(unique_terminals.len(), 17);
+        Ok(())
+    }
 }

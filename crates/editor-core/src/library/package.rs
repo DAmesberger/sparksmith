@@ -23,6 +23,11 @@ pub struct PackageDefinition {
     /// Envelope length, width and height, in the model frame from the
     /// seating plane up, centred in x and y.
     pub envelope_nm: [Nm; 3],
+    /// Optional worst-case maximum clearance envelope (x, y, z) from printed
+    /// datasheet tolerances (e.g. max body dimensions and overall seated height
+    /// max). When set, each axis is >= `envelope_nm[i]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_envelope_nm: Option<[Nm; 3]>,
     /// Where the 3D model comes from and its body materials.
     pub model: PackageModel,
     /// The model in the datum frame (`model_frame`).
@@ -144,10 +149,34 @@ impl PackageDefinition {
         self.envelope_nm.map(Nm::to_mm_f64)
     }
 
+    /// The worst-case clearance envelope's length, width and height in
+    /// nanometres (`max_envelope_nm` when set, otherwise nominal `envelope_nm`).
+    pub fn clearance_envelope_nm(&self) -> [Nm; 3] {
+        self.max_envelope_nm.unwrap_or(self.envelope_nm)
+    }
+
+    /// The worst-case clearance envelope's length, width and height in millimetres.
+    pub fn clearance_envelope(&self) -> [f64; 3] {
+        self.clearance_envelope_nm().map(Nm::to_mm_f64)
+    }
+
     /// A positive finite envelope (the placement is in range by type): the
     /// condition for a native envelope model.
     pub fn envelope_valid(&self) -> bool {
         size_valid(&self.envelope())
+    }
+
+    /// Whether the optional maximum clearance envelope, when present, is
+    /// positive, finite, and at least the nominal envelope on every axis.
+    pub fn max_envelope_valid(&self) -> bool {
+        let Some(max_nm) = self.max_envelope_nm else {
+            return true;
+        };
+        size_valid(&max_nm.map(Nm::to_mm_f64))
+            && max_nm
+                .iter()
+                .zip(self.envelope_nm)
+                .all(|(&max, nom)| max >= nom)
     }
 
     /// A two-terminal chip's construction, when the package says it is
@@ -161,11 +190,20 @@ impl PackageDefinition {
 
     /// Set the envelope to `size`.
     pub fn resize_envelope(&mut self, size: [f64; 3]) -> Result<()> {
-        self.envelope_nm = [
+        let next = [
             Nm::from_mm_f64_rounded(size[0])?,
             Nm::from_mm_f64_rounded(size[1])?,
             Nm::from_mm_f64_rounded(size[2])?,
         ];
+        self.envelope_nm = next;
+        if let Some(max) = self.max_envelope_nm {
+            let clamped = [
+                max[0].max(next[0]),
+                max[1].max(next[1]),
+                max[2].max(next[2]),
+            ];
+            self.max_envelope_nm = (clamped != next).then_some(clamped);
+        }
         Ok(())
     }
 
@@ -187,6 +225,13 @@ impl PackageDefinition {
                 .terminals
                 .iter()
                 .all(|t| t.designation.len() <= MAX_LABEL)
+            && self.max_envelope_nm.is_none_or(|max_nm| {
+                max_nm.iter().all(|&v| v > Nm::ZERO)
+                    && max_nm
+                        .iter()
+                        .zip(self.envelope_nm)
+                        .all(|(&max, nom)| max >= nom)
+            })
             && self.datums.len() <= super::datum::MAX_PACKAGE_DATUMS
             && self.ports.len() <= MAX_PACKAGE_PORTS
             && self.ports.iter().all(MatingPort::within_bounds)
@@ -201,7 +246,11 @@ impl PackageDefinition {
     }
 
     pub(super) fn geometry_finite(&self) -> bool {
-        finite_within(&self.envelope()) && self.ports.iter().all(MatingPort::geometry_finite)
+        finite_within(&self.envelope())
+            && self
+                .max_envelope_nm
+                .is_none_or(|m| finite_within(&m.map(Nm::to_mm_f64)))
+            && self.ports.iter().all(MatingPort::geometry_finite)
     }
 
     pub(super) fn local_ids(&self) -> Vec<u32> {
@@ -312,6 +361,13 @@ impl PackageDefinition {
             out.push(issue(
                 FindingCode::PackageEnvelope,
                 "The body size must be 0.01 to 1000 mm on each side (3D tab).".into(),
+                vec![this],
+            ));
+        }
+        if !self.max_envelope_valid() {
+            out.push(issue(
+                FindingCode::PackageEnvelope,
+                "The maximum clearance envelope must be 0.01 to 1000 mm on each side and at least the nominal body size.".into(),
                 vec![this],
             ));
         }
@@ -478,5 +534,30 @@ mod tests {
         );
         assert!(findings[0].blocks.is_none());
         assert!(findings[0].message.contains("1"), "{}", findings[0].message);
+    }
+
+    #[test]
+    fn clearance_envelope_uses_max_when_present_and_validates_bounds() -> Result<()> {
+        let mut p = chip();
+        assert_eq!(p.clearance_envelope(), [1.6, 0.8, 0.45]);
+        assert!(p.within_bounds());
+        assert!(p.max_envelope_valid());
+
+        p.max_envelope_nm = Some([1.7, 0.9, 0.55].map(nm));
+        assert_eq!(p.clearance_envelope(), [1.7, 0.9, 0.55]);
+        assert!(p.within_bounds());
+        assert_eq!(codes(&p), Vec::<String>::new());
+
+        // Resizing nominal above max clamps max up (and clears when equal).
+        p.resize_envelope([1.7, 0.9, 0.55])?;
+        assert_eq!(p.max_envelope_nm, None);
+        assert_eq!(p.clearance_envelope(), [1.7, 0.9, 0.55]);
+
+        // Max smaller than nominal fails within_bounds and emits PackageEnvelope finding.
+        p.max_envelope_nm = Some([1.7, 0.9, 0.50].map(nm));
+        assert!(!p.within_bounds());
+        assert!(!p.max_envelope_valid());
+        assert_eq!(codes(&p), ["package.envelope"]);
+        Ok(())
     }
 }

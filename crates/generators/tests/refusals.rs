@@ -73,6 +73,7 @@ fn generation() -> Generation {
             terminals: vec!["1".into()],
             geometry: PackageGeometry {
                 envelope_nm: [1_000_000, 1_000_000, 500_000],
+                max_envelope_nm: None,
                 seating_nm: 0,
                 leads: vec![Lead {
                     key: "1".into(),
@@ -688,5 +689,30 @@ fn overflowing_round_rect_radius_and_min_marking_wrap_are_refused() -> Result<()
     });
     let failure = refused(&runtime, &returning(&g)?)?;
     assert_eq!(code(&failure), "generator.invalid_output");
+    Ok(())
+}
+
+#[test]
+fn invalid_max_envelope_is_refused() -> Result<(), String> {
+    let runtime = WasmiRuntime::new(Limits::DEFAULT);
+    // Max envelope smaller than nominal on z.
+    let mut g = generation();
+    g.package.geometry.max_envelope_nm = Some([1_000_000, 1_000_000, 400_000]);
+    let failure = refused(&runtime, &returning(&g)?)?;
+    assert_eq!(code(&failure), "generator.invalid_output");
+    assert!(
+        failure.to_string().contains("smaller than its nominal"),
+        "{failure}"
+    );
+
+    // Non-positive max envelope axis.
+    let mut g = generation();
+    g.package.geometry.max_envelope_nm = Some([1_000_000, 0, 500_000]);
+    let failure = refused(&runtime, &returning(&g)?)?;
+    assert_eq!(code(&failure), "generator.invalid_output");
+    assert!(
+        failure.to_string().contains("package max size"),
+        "{failure}"
+    );
     Ok(())
 }

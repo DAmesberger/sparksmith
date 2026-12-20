@@ -723,6 +723,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
         terminals: package_terminals,
         geometry: PackageGeometry {
             envelope_nm: envelope,
+            max_envelope_nm: None,
             seating_nm: 0,
             leads: terminals
                 .iter()

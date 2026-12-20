@@ -230,6 +230,7 @@ fn generation_with(
             terminals: vec!["1".into(), "2".into()],
             geometry: PackageGeometry {
                 envelope_nm: [length, 800_000, 450_000],
+                max_envelope_nm: None,
                 seating_nm: 0,
                 leads: Vec::new(),
                 pin1: "1".into(),
@@ -2164,6 +2165,7 @@ fn expand_preserves_part_file_datums_and_converts_mating_ports() -> TestResult {
         footprint: FootprintRef::new(DefinitionId(4), Revision::FIRST),
     };
 
+    generated_part.package.geometry.max_envelope_nm = Some([length + 100_000, 900_000, 550_000]);
     let (defs, _) = definitions(&generated_part, refs, model.clone(), &KeyIds::default())?;
     let pkg = defs
         .iter()
@@ -2172,6 +2174,15 @@ fn expand_preserves_part_file_datums_and_converts_mating_ports() -> TestResult {
             _ => None,
         })
         .ok_or("expanded package")?;
+    assert_eq!(pkg.envelope_nm, [nm(length), nm(800_000), nm(450_000)]);
+    assert_eq!(
+        pkg.max_envelope_nm,
+        Some([nm(length + 100_000), nm(900_000), nm(550_000)])
+    );
+    assert_eq!(
+        pkg.clearance_envelope_nm(),
+        [nm(length + 100_000), nm(900_000), nm(550_000)]
+    );
 
     // Part-file datums survive expansion and are tagged PartFile.
     assert_eq!(pkg.datums.len(), 1);

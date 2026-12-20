@@ -707,6 +707,7 @@ fn adopted(
         .collect();
     let mut next = replaced.package;
     next.envelope_nm = generated.envelope_nm;
+    next.max_envelope_nm = generated.max_envelope_nm;
     next.model = generated.model.clone();
     next.placement = generated.placement;
     let mut meta = current.meta.clone();

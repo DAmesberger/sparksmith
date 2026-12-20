@@ -103,6 +103,7 @@ impl Generator for Fixture {
                 terminals: vec!["1".into()],
                 geometry: PackageGeometry {
                     envelope_nm: [2_000_000, 2_000_000, 500_000],
+                    max_envelope_nm: None,
                     seating_nm: 0,
                     leads: vec![Lead {
                         key: "1".into(),

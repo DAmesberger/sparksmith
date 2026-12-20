@@ -452,6 +452,7 @@ impl Generator for TieGenerator {
             package: Package {
                 geometry: PackageGeometry {
                     envelope_nm: envelope,
+                    max_envelope_nm: None,
                     seating_nm: 0,
                     leads,
                     pin1: keys.first().cloned().unwrap_or_default(),

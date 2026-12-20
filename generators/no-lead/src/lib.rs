@@ -50,8 +50,9 @@ const PRESETS: &str = include_str!("../presets.json");
 /// the `sawn-terminals` part file); 8 gives the TI and Sensirion presets
 /// their datasheets' pin tables (`pin_table`) and the TI and ADI presets
 /// their ordering codes (`part_numbers`); 10 adds explicit land row / inner
-/// / outer span parameters and maximum body dimensions for courtyard sizing.
-const VERSION: u32 = 10;
+/// / outer span parameters and maximum body dimensions for courtyard sizing;
+/// 11 separates nominal `envelope_nm` from worst-case `max_envelope_nm`.
+const VERSION: u32 = 11;
 
 /// Most terminals on one side: the part files' looks are assigned up to
 /// this count.
@@ -299,7 +300,7 @@ fn description_with(presets: Vec<Preset>) -> Description {
             )
             .advanced();
             param.help = Some(
-                "Maximum body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package envelope for height clearance checks."
+                "Maximum overall seated body height (z) from the drawing's tolerance; 0 uses body_height. Preserved in the package's maximum clearance envelope."
                     .into(),
             );
             param
@@ -1550,15 +1551,18 @@ fn generate(request: &Request, estimate_lands: bool) -> Result<Generation, Vec<P
         });
     }
     let keys: Vec<String> = pads.iter().map(|p| p.key.clone()).collect();
+    let nominal_envelope = [d.body[0], d.body[1], d.body[2]];
+    let max_envelope = [
+        d.body[0].max(d.body_length_max),
+        d.body[1].max(d.body_width_max),
+        d.body[2].max(d.body_height_max),
+    ];
     let package = Package {
         ports: Vec::new(),
         terminals: keys.clone(),
         geometry: PackageGeometry {
-            envelope_nm: [
-                d.body[0],
-                d.body[1],
-                d.body[2].max(d.body_height_max),
-            ],
+            envelope_nm: nominal_envelope,
+            max_envelope_nm: (max_envelope != nominal_envelope).then_some(max_envelope),
             seating_nm: 0,
             // Each terminal's centre (its land's heel may be trimmed), and
             // the exposed pad's.

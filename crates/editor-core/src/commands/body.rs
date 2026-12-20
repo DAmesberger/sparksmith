@@ -500,6 +500,12 @@ fn stage(
     let [length, width, height] = geometry.envelope_nm;
     let mut package = old.clone();
     package.envelope_nm = [Nm::new(length)?, Nm::new(width)?, Nm::new(height)?];
+    package.max_envelope_nm = geometry
+        .max_envelope_nm
+        .map(|[max_l, max_w, max_h]| {
+            Ok::<_, Error>([Nm::new(max_l)?, Nm::new(max_w)?, Nm::new(max_h)?])
+        })
+        .transpose()?;
     package.leads = leads;
     package.model = PackageModel::PartFile(Box::new(PartFileModel {
         model: ModelRef::new(DefinitionId(0), Revision::FIRST),

@@ -399,6 +399,7 @@ pub fn rewrite_refs(definition: &mut Definition, map: &mut dyn RefMap) -> Result
                 next_local: _,
                 terminals: _,
                 envelope_nm: _,
+                max_envelope_nm: _,
                 model,
                 placement,
                 mechanical: _,

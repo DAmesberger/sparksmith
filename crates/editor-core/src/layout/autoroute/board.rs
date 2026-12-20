@@ -5704,6 +5704,7 @@ mod tests {
                         crate::units::Nm::from_mm_f64_rounded(2.0)?,
                         crate::units::Nm::from_mm_f64_rounded(1.0)?,
                     ],
+                    max_envelope_nm: None,
                     model: PackageModel::NoBody,
                     placement: Default::default(),
                     mechanical: None,

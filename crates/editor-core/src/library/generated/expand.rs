@@ -770,6 +770,10 @@ fn package(
         _ => Vec::new(),
     };
     let ports = expand_ports(&generation.package.ports, terminals, &pkg_terminals)?;
+    let max_envelope_nm = geometry
+        .max_envelope_nm
+        .map(|[max_l, max_w, max_h]| Ok::<_, Error>([nm(max_l)?, nm(max_w)?, nm(max_h)?]))
+        .transpose()?;
     let package = PackageDefinition {
         next_local: terminals.next_local(),
         terminals: pkg_terminals,
@@ -777,6 +781,7 @@ fn package(
         // the generator names, at its values (slice GP2), resolved to a
         // Model revision of this project by the caller.
         envelope_nm: [nm(length)?, nm(width)?, nm(height)?],
+        max_envelope_nm,
         model,
         placement: ModelPlacement {
             translation_nm: [Nm::ZERO, Nm::ZERO, nm(geometry.seating_nm)?],

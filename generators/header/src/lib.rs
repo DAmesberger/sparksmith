@@ -1237,6 +1237,7 @@ fn generate(request: &Request) -> Result<Generation, Vec<Problem>> {
                         0
                     },
             ],
+            max_envelope_nm: None,
             seating_nm: 0,
             leads: pads
                 .iter()
