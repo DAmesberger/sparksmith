@@ -2,7 +2,7 @@
   "format": 1,
   "name": "grid-land-voids",
   "title": "Land grid array with empty positions",
-  "summary": "Land grid array (LGA) with empty positions: rows × columns gold lands less those inside up to 16 rectangular cut-outs (void_<k>_x, _y, _length, _width), set into an epoxy body, their faces flush with its underside; top edges rounded, A1 dimple (rows, columns, pitch, row_pitch, body_length, body_width, body_height, contact_diameter, contact_height, edge_round, mark_radius, mark_depth, void_1…16).",
+  "summary": "Land grid array (LGA) with empty positions: rows × columns gold lands less those inside up to 16 rectangular cut-outs (void_<k>_x, _y, _length, _width), set into an epoxy body, their faces flush with its underside; top edges rounded, A1 dimple, and a marking plane on its top (rows, columns, pitch, row_pitch, body_length, body_width, body_height, contact_diameter, contact_height, edge_round, mark_radius, mark_depth, void_1…16).",
   "use": "package_body",
   "prefix": "U",
   "lands": [],

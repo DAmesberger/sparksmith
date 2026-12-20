@@ -2,7 +2,7 @@
   "format": 1,
   "name": "grid-land",
   "title": "Land grid array",
-  "summary": "Land grid array (LGA): an epoxy body over rows × columns gold lands set into its underside, their faces flush with it, A1 at −x, +y; top edges rounded, A1 dimple (rows, columns, pitch, row_pitch, body_length, body_width, body_height, contact_diameter, contact_height, edge_round, mark_radius, mark_depth).",
+  "summary": "Land grid array (LGA): an epoxy body over rows × columns gold lands set into its underside, their faces flush with it, A1 at −x, +y; top edges rounded, A1 dimple, and a marking plane on its top (rows, columns, pitch, row_pitch, body_length, body_width, body_height, contact_diameter, contact_height, edge_round, mark_radius, mark_depth).",
   "use": "package_body",
   "prefix": "U",
   "lands": [],

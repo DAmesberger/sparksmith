@@ -370,7 +370,7 @@
     "ESP32-S3-WROOM-1-N4R8=N4R8",
     "ESP32-S3-WROOM-1-N8R8=N8R8",
     "ESP32-S3-WROOM-1-N16R8=N16R8",
-    "ESP32-S3-WROOM-1-N16R16VA7=N16R16VA7"
+    "ESP32-S3-WROOM-1-N16R16VA=N16R16VA"
    ],
    "label_fcc_id": "2AC7Z-ESPS3WROOM1",
    "label_ce": "ce-mark",
@@ -432,7 +432,7 @@
     "Espressif Systems=ESP32-S3-WROOM-1-N4R8",
     "Espressif Systems=ESP32-S3-WROOM-1-N8R8",
     "Espressif Systems=ESP32-S3-WROOM-1-N16R8",
-    "Espressif Systems=ESP32-S3-WROOM-1-N16R16VA7"
+    "Espressif Systems=ESP32-S3-WROOM-1-N16R16VA"
    ]
   },
   "citation": {
@@ -538,7 +538,7 @@
     "ESP32-S3-WROOM-1U-N4R8=N4R8",
     "ESP32-S3-WROOM-1U-N8R8=N8R8",
     "ESP32-S3-WROOM-1U-N16R8=N16R8",
-    "ESP32-S3-WROOM-1U-N16R16VA7=N16R16VA7"
+    "ESP32-S3-WROOM-1U-N16R16VA=N16R16VA"
    ],
    "pin_table": [
     "1=GND:power_input",
@@ -594,7 +594,7 @@
     "Espressif Systems=ESP32-S3-WROOM-1U-N4R8",
     "Espressif Systems=ESP32-S3-WROOM-1U-N8R8",
     "Espressif Systems=ESP32-S3-WROOM-1U-N16R8",
-    "Espressif Systems=ESP32-S3-WROOM-1U-N16R16VA7"
+    "Espressif Systems=ESP32-S3-WROOM-1U-N16R16VA"
    ]
   },
   "citation": {

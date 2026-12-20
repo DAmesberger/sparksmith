@@ -2,7 +2,7 @@
   "format": 1,
   "name": "grid-ball",
   "title": "Ball grid array",
-  "summary": "Ball grid array (BGA, WLCSP): an epoxy body standing on rows × columns solder balls, A1 at −x, +y; top edges rounded, A1 dimple (rows, columns, pitch, row_pitch, body_length, body_width, body_height, contact_diameter, contact_height, edge_round, mark_radius, mark_depth).",
+  "summary": "Ball grid array (BGA, WLCSP): an epoxy body standing on rows × columns solder balls, A1 at −x, +y; top edges rounded, A1 dimple, and a marking plane on its top (rows, columns, pitch, row_pitch, body_length, body_width, body_height, contact_diameter, contact_height, edge_round, mark_radius, mark_depth).",
   "use": "package_body",
   "prefix": "U",
   "lands": [],
