@@ -936,6 +936,7 @@ fn publishing_vectors(
             "share.json",
             json(&SharePage {
                 project: project.clone(),
+                board: sparksmith_hub_contract::ids::BoardSlug::main(),
                 title: text("Blinky")?,
                 revision: latest.clone(),
                 licence: licence.clone(),

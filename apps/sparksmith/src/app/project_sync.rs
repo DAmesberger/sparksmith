@@ -1170,6 +1170,29 @@ impl ProjectSyncWindow {
         self.program_state.is_project_sovereign_locked()
     }
 
+    pub(super) fn is_plan_sovereign_locked(&self) -> bool {
+        self.program_state.plan_locked_sovereign
+    }
+
+    pub(super) fn has_project_ai_prefs(&self) -> bool {
+        self.program_state.project_ai_prefs.is_some()
+    }
+
+    pub(super) fn clear_project_ai_prefs(&mut self) {
+        self.program_state.project_ai_prefs = None;
+    }
+
+    pub(super) fn explicit_project_ai_mode(&self) -> Option<AiPrivacyMode> {
+        self.program_state
+            .project_ai_prefs
+            .and_then(|prefs| prefs.project_ai_mode)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_project_ai_prefs(&mut self, prefs: Option<ProjectAiPreferences>) {
+        self.program_state.project_ai_prefs = prefs;
+    }
+
     pub(super) fn effective_privacy_mode(&self) -> AiPrivacyMode {
         self.program_state.effective_ai_mode()
     }
@@ -1271,6 +1294,7 @@ impl ProjectSyncWindow {
             self.review_state.changes_requested_count = 0;
             self.review_job = None;
             self.review_auto_hydrated_key = None;
+            self.program_state.project_ai_prefs = None;
         }
 
         if let Some(p) = &path
@@ -3732,6 +3756,7 @@ impl App {
 
         let signed_in = self.is_canvas_review_signed_in();
         let active_project = self.project_sync.record.as_ref().map(|r| r.project.clone());
+        self.sync_assistant_hub_policy();
         let active_rev = self
             .project_sync
             .record
@@ -4475,6 +4500,7 @@ impl App {
                         self.settings_window.ai.ai_preferences_unavailable();
                     }
                     self.project_sync.program_state.project_ai_prefs = project_ai_prefs;
+                    self.sync_assistant_hub_policy();
                 }
                 ProgramJobDone::LoadedOrgDetail(detail) => {
                     self.project_sync.program_state.org_detail = Some(detail);
@@ -4497,6 +4523,12 @@ impl App {
                     self.project_sync.program_state.allowed_ai_modes = prefs.allowed_modes.clone();
                     self.assistant.conversation.plan_locked_sovereign = prefs.plan_locked_sovereign;
                     self.assistant.conversation.allowed_ai_modes = prefs.allowed_modes.clone();
+                    self.assistant.conversation.ai_privacy_mode = if prefs.plan_locked_sovereign {
+                        sparksmith_assist::model::AiPrivacyMode::EuSovereign
+                    } else {
+                        model_ai_mode(prefs.ai_mode)
+                    };
+                    self.assistant.conversation.served_ai_mode = None;
                     self.settings_window.ai.set_ai_preferences(Some(
                         sparksmith_assist::model::account::AccountAiPreferences {
                             ai_mode: match prefs.ai_mode {
@@ -4521,6 +4553,7 @@ impl App {
                 }
                 ProgramJobDone::UpdatedProjectAiPrefs(prefs) => {
                     self.project_sync.program_state.project_ai_prefs = Some(prefs);
+                    self.sync_assistant_hub_policy();
                     self.project_sync.program_state.status_message =
                         Some("Project AI privacy preference updated.".into());
                 }
@@ -9126,6 +9159,55 @@ mod tests {
         );
 
         let _ = handle.join();
+        Ok(())
+    }
+
+    #[test]
+    fn account_ai_prefs_reply_updates_assistant_in_memory_mode() -> Fallible {
+        use sparksmith_assist::hub_review::AccountAiPreferences;
+        use sparksmith_assist::model::AiPrivacyMode as ModelMode;
+
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.assistant.conversation.ai_privacy_mode = ModelMode::EuHybrid;
+        ax.app.assistant.conversation.served_ai_mode = Some(ModelMode::EuHybrid);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(ProgramJobDone::UpdatedAccountAiPrefs(
+            AccountAiPreferences {
+                ai_mode: AiPrivacyMode::EuSovereign,
+                plan_locked_sovereign: false,
+                allowed_modes: vec![
+                    "eu-sovereign".into(),
+                    "eu-hybrid".into(),
+                    "frontier".into(),
+                ],
+            },
+        ))?;
+        ax.app.project_sync.program_job = Some(rx);
+        ax.settle();
+
+        assert_eq!(
+            ax.app.assistant.conversation.requested_mode(),
+            ModelMode::EuSovereign,
+            "Program Hub & Settings AI mode save MUST apply server reply to assistant conversation"
+        );
+        assert_eq!(ax.app.assistant.conversation.served_mode(), None);
+
+        // Plan-locked server reply forces EU Sovereign even if another mode were echoed.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        tx2.send(ProgramJobDone::UpdatedAccountAiPrefs(
+            AccountAiPreferences {
+                ai_mode: AiPrivacyMode::Frontier,
+                plan_locked_sovereign: true,
+                allowed_modes: vec!["eu-sovereign".into()],
+            },
+        ))?;
+        ax.app.project_sync.program_job = Some(rx2);
+        ax.settle();
+        assert_eq!(
+            ax.app.assistant.conversation.requested_mode(),
+            ModelMode::EuSovereign
+        );
         Ok(())
     }
 }

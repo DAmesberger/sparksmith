@@ -2755,10 +2755,19 @@ fn contract_1_14_e2ee_sync_per_asset_envelopes_and_collab_frames() -> Fallible {
         assert_eq!(asset.blob_kind(), kind);
         assert_eq!(asset.max_bytes(), max);
         assert_eq!(
-            revision_aad_for_asset("maker", "blinky", asset, 1),
-            format!("sparksmith-e2ee-v1|maker/blinky|revision|{kind}|1")
+            revision_aad_for_asset("maker", "blinky", "main", asset, 1),
+            format!("sparksmith-e2ee-v2|maker/blinky|board:main|revision|{wire}|{kind}|1")
         );
     }
+    // Distinct asset slots sharing `PreviewPng` and distinct boards MUST have distinct AADs.
+    assert_ne!(
+        revision_aad_for_asset("maker", "blinky", "main", E2eeBlobAsset::Top, 1),
+        revision_aad_for_asset("maker", "blinky", "main", E2eeBlobAsset::Bottom, 1)
+    );
+    assert_ne!(
+        revision_aad_for_asset("maker", "blinky", "main", E2eeBlobAsset::File, 1),
+        revision_aad_for_asset("maker", "blinky", "sensor", E2eeBlobAsset::File, 1)
+    );
 
     let envs: E2eeRevisionEnvelopes = serde_json::from_slice(vectors::E2EE_REVISION_ENVELOPES)?;
     envs.check()?;
@@ -3865,6 +3874,70 @@ fn org_files_contract_v1_17() -> std::result::Result<(), Box<dyn std::error::Err
     assert!(Route::parse("PUT", "/v1/orgs/acme-hw/files/content").is_err());
     assert!(Route::parse("GET", "/v1/orgs/acme-hw/files/history").is_err());
     assert!(Route::parse("DELETE", "/v1/orgs/acme-hw/files/content?path=a.pdf&expected_rev=bad").is_err());
+
+    Ok(())
+}
+
+#[test]
+fn v035_w1d_ai_codes_share_board_and_e2ee_strict_base64_checks() -> Fallible {
+    use crate::e2ee::{E2eeEnvelope, ProjectE2eePolicy, WrappedDek};
+    use crate::ids::BoardSlug;
+    use crate::project::SharePage;
+    use crate::status::codes;
+
+    // 1. X-08: all relay/hub AI and project error codes live in status::codes.
+    assert_eq!(codes::AI_INVALID_PROJECT, "ai.invalid_project");
+    assert_eq!(codes::AI_UPSTREAM, "ai.upstream");
+    assert_eq!(codes::AI_UPSTREAM_CREDITS, "ai.upstream_credits");
+    assert_eq!(codes::AI_CREDITS_ERROR, "ai.credits_error");
+    assert_eq!(codes::AI_MODEL, "ai.model");
+    assert_eq!(codes::AI_RESERVATION_UNKNOWN, "ai.reservation_unknown");
+    assert_eq!(codes::AI_PLAN_MODE_LOCKED, "ai.plan_mode_locked");
+    assert_eq!(codes::PROJECT_NOT_FOUND, "project.not_found");
+
+    // 2. R2 CONTRACT-P1-1: E2eeEnvelope, WrappedDek, and ProjectE2eePolicy enforce
+    // exact canonical Base64 decoded byte lengths.
+    let mut env: E2eeEnvelope = serde_json::from_slice(vectors::E2EE_ENVELOPE)?;
+    env.check()?;
+    env.nonce_b64 = "not!valid!base64".into();
+    assert!(matches!(env.check(), Err(Error::Invalid(_))));
+    // 11-byte nonce (too short for 96-bit AES-GCM).
+    env.nonce_b64 = base64_encode(&[1u8; 11]);
+    assert!(matches!(env.check(), Err(Error::Invalid(_))));
+
+    let deks: crate::e2ee::WrappedDekList = serde_json::from_slice(vectors::WRAPPED_DEK_LIST)?;
+    let valid_dek: WrappedDek = deks.deks[0].clone();
+    valid_dek.check()?;
+    let mut bad_pub = valid_dek.clone();
+    bad_pub.ephemeral_x25519_pub_b64 = base64_encode(&[2u8; 31]);
+    assert!(matches!(bad_pub.check(), Err(Error::Invalid(_))));
+    let mut bad_nonce = valid_dek.clone();
+    bad_nonce.nonce_b64 = base64_encode(&[3u8; 16]);
+    assert!(matches!(bad_nonce.check(), Err(Error::Invalid(_))));
+    let mut bad_wrapped = valid_dek;
+    bad_wrapped.wrapped_key_b64 = base64_encode(&[4u8; 32]);
+    assert!(matches!(bad_wrapped.check(), Err(Error::Invalid(_))));
+
+    let mut policy: ProjectE2eePolicy = serde_json::from_slice(vectors::PROJECT_E2EE_POLICY)?;
+    policy.check()?;
+    policy.org_escrow_pubkey_b64 = Some(base64_encode(&[5u8; 16]));
+    assert!(matches!(policy.check(), Err(Error::Invalid(_))));
+
+    // 3. SharePage always serializes `board` on the wire and defaults to `main` if omitted.
+    let mut share: SharePage = serde_json::from_slice(vectors::SHARE)?;
+    assert_eq!(share.board, BoardSlug::main());
+    let serialized = serde_json::to_string(&share)?;
+    assert!(serialized.contains("\"board\":\"main\""), "{serialized}");
+    let sensor = BoardSlug::parse("sensor").ok_or("board slug")?;
+    share.board = sensor.clone();
+    let sensor_json = serde_json::to_string(&share)?;
+    assert!(sensor_json.contains("\"board\":\"sensor\""), "{sensor_json}");
+    let sensor_back: SharePage = serde_json::from_str(&sensor_json)?;
+    assert_eq!(sensor_back.board, sensor);
+    // Omitting `board` in an older wire payload defaults to `main`.
+    let without_board = serialized.replace("\"board\":\"main\",", "");
+    let defaulted: SharePage = serde_json::from_str(&without_board)?;
+    assert_eq!(defaulted.board, BoardSlug::main());
 
     Ok(())
 }

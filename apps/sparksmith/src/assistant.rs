@@ -1581,6 +1581,8 @@ impl Assistant {
         let locked = self.conversation.locked_sovereign || self.conversation.plan_locked_sovereign;
         let label = if locked {
             labels::privacy_mode_label(AiPrivacyMode::EuSovereign)
+        } else if let Some(served) = self.conversation.served_mode() {
+            labels::privacy_mode_label(served)
         } else if let Some(wire) = self
             .conversation
             .relay_telemetry
@@ -1589,7 +1591,7 @@ impl Assistant {
         {
             labels::privacy_mode_label_from_wire(wire)
         } else {
-            labels::privacy_mode_label(self.conversation.ai_privacy_mode)
+            labels::privacy_mode_label(self.conversation.requested_mode())
         };
         let tooltip = if self.conversation.locked_sovereign {
             format!("{label} (locked by Hub project policy) · Click to open Settings › AI")

@@ -253,8 +253,7 @@ impl App {
         } else {
             self.chat_grant()
         };
-        let ai_mode = self.assistant.conversation.ai_privacy_mode;
-        let hub_project = self.assistant.conversation.hub_project.clone();
+        let (ai_mode, hub_project) = self.effective_ai_request_policy();
         let run_id = self.assistant.conversation.harness_run_id.clone();
         let started = grant
             .and_then(|(grant, _)| {

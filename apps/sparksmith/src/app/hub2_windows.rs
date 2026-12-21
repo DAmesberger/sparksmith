@@ -207,12 +207,73 @@ impl App {
         }
     }
 
+    /// Keep `assistant.conversation.hub_project` and `locked_sovereign` in sync
+    /// with the active Hub-linked project (`project_sync.record`) and project AI
+    /// policy, clearing them whenever a local/unsynced project becomes active.
+    pub(super) fn sync_assistant_hub_policy(&mut self) {
+        let hub_project = self.project_sync.record.as_ref().map(|rec| {
+            format!(
+                "{}/{}",
+                rec.project.publisher.as_str(),
+                rec.project.project.as_str()
+            )
+        });
+        let project_changed = self.assistant.conversation.hub_project != hub_project;
+        if project_changed {
+            self.assistant.conversation.served_ai_mode = None;
+            if hub_project.is_none() {
+                self.project_sync.clear_project_ai_prefs();
+                self.assistant.conversation.locked_sovereign = false;
+            } else if !self.project_sync.has_project_ai_prefs() {
+                self.assistant.conversation.locked_sovereign = false;
+            }
+        }
+        self.assistant.conversation.hub_project = hub_project;
+        if self.assistant.conversation.hub_project.is_some()
+            && self.project_sync.has_project_ai_prefs()
+        {
+            self.assistant.conversation.locked_sovereign = self.project_sync.is_sovereign_locked();
+        }
+    }
+
+    /// Resolve the effective `(ai_mode, hub_project)` sent on outbound AI relay
+    /// requests (`X-Sparksmith-Mode`, `X-Sparksmith-Project`).
+    ///
+    /// Always syncs `hub_project` from `project_sync.record`, enforces plan and
+    /// project/org EU Sovereign locks, respects an explicit per-project mode
+    /// override when unlocked, and otherwise uses the user's requested mode
+    /// (`conversation.ai_privacy_mode`, never a one-turn relay fallback).
+    pub(super) fn effective_ai_request_policy(
+        &mut self,
+    ) -> (sparksmith_assist::model::AiPrivacyMode, Option<String>) {
+        self.sync_assistant_hub_policy();
+        let hub_project = self.assistant.conversation.hub_project.clone();
+        let (effective_hub_mode, locked) = self.effective_sovereign_policy();
+        let plan_locked = self.assistant.conversation.plan_locked_sovereign
+            || self.project_sync.is_plan_sovereign_locked();
+        let chosen_hub_mode = if plan_locked || locked {
+            AiPrivacyMode::EuSovereign
+        } else if hub_project.is_some()
+            && let Some(project_mode) = self.project_sync.explicit_project_ai_mode()
+        {
+            project_mode
+        } else {
+            effective_hub_mode
+        };
+        let model_mode = match chosen_hub_mode {
+            AiPrivacyMode::EuSovereign => sparksmith_assist::model::AiPrivacyMode::EuSovereign,
+            AiPrivacyMode::EuHybrid => sparksmith_assist::model::AiPrivacyMode::EuHybrid,
+            AiPrivacyMode::Frontier => sparksmith_assist::model::AiPrivacyMode::Frontier,
+        };
+        (model_mode, hub_project)
+    }
+
     /// Compute the effective AI privacy mode and NDA/sovereign lock state for
     /// telemetry & stuck-route reproducer gating.
     pub(super) fn effective_sovereign_policy(&self) -> (AiPrivacyMode, bool) {
         let locked =
             self.assistant.conversation.locked_sovereign || self.project_sync.is_sovereign_locked();
-        let mode = match self.assistant.conversation.ai_privacy_mode {
+        let mode = match self.assistant.conversation.requested_mode() {
             sparksmith_assist::model::AiPrivacyMode::EuSovereign => AiPrivacyMode::EuSovereign,
             sparksmith_assist::model::AiPrivacyMode::EuHybrid => AiPrivacyMode::EuHybrid,
             sparksmith_assist::model::AiPrivacyMode::Frontier => AiPrivacyMode::Frontier,
@@ -393,6 +454,109 @@ mod tests {
         ax.key(Key::Escape);
         ax.settle();
         assert!(!ax.app.reproducer.is_open());
+        Ok(())
+    }
+
+    #[test]
+    fn hub_synced_locked_project_populates_hub_project_and_fallback_preserves_requested_mode()
+    -> Fallible {
+        use sparksmith_assist::hub_review::{AiPrivacyMode as HubMode, ProjectAiPreferences};
+        use sparksmith_assist::model::{AiPrivacyMode as ModelMode, RelayTelemetry};
+        use sparksmith_assist::project_sync::{
+            LocalSyncRecord, SyncBoardSlug, SyncHash, SyncProjectRef, SyncVisibility,
+        };
+        use sparksmith_hub_contract::publish::{EntryName, PublisherSlug};
+
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.assistant.conversation.ai_privacy_mode = ModelMode::EuHybrid;
+
+        // 1. Local/unsynced project: hub_project is None, requested mode is EuHybrid.
+        let (mode_local, proj_local) = ax.app.effective_ai_request_policy();
+        assert_eq!(proj_local, None);
+        assert_eq!(mode_local, ModelMode::EuHybrid);
+
+        // 2. X-05: A single one-turn relay fallback to eu-sovereign records served_mode
+        //    WITHOUT mutating requested_mode (`ai_privacy_mode`).
+        ax.app.assistant.conversation.apply(
+            sparksmith_assist::Event::RelayTelemetry(RelayTelemetry {
+                mode: Some("eu-sovereign".into()),
+                phase: Some("routing".into()),
+                ..RelayTelemetry::default()
+            }),
+        );
+        assert_eq!(
+            ax.app.assistant.conversation.served_mode(),
+            Some(ModelMode::EuSovereign)
+        );
+        assert_eq!(
+            ax.app.assistant.conversation.requested_mode(),
+            ModelMode::EuHybrid
+        );
+        let (mode_after_fallback, _) = ax.app.effective_ai_request_policy();
+        assert_eq!(
+            mode_after_fallback,
+            ModelMode::EuHybrid,
+            "next turn must still request user's EuHybrid mode after one-turn relay fallback"
+        );
+
+        // 3. X-01: Active Hub-synced project with EU Sovereign lock populates
+        //    `conversation.hub_project` ("acme/nda-board") and enforces `eu-sovereign`.
+        let pref = SyncProjectRef {
+            publisher: PublisherSlug::parse("acme").ok_or("publisher")?,
+            project: EntryName::parse("nda-board").ok_or("project")?,
+        };
+        let sha = SyncHash::parse(&"ab".repeat(32)).ok_or("sha")?;
+        ax.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+            pref,
+            SyncBoardSlug::main(),
+            sha,
+            SyncVisibility::Private,
+            None,
+            false,
+            1_765_000_000,
+            false,
+        ));
+        ax.app
+            .project_sync
+            .set_test_project_ai_prefs(Some(ProjectAiPreferences {
+                project_ai_mode: Some(HubMode::EuSovereign),
+                effective_ai_mode: HubMode::EuSovereign,
+                locked_sovereign: true,
+                can_edit: false,
+            }));
+        let (mode_locked, proj_locked) = ax.app.effective_ai_request_policy();
+        assert_eq!(proj_locked.as_deref(), Some("acme/nda-board"));
+        assert_eq!(
+            ax.app.assistant.conversation.hub_project.as_deref(),
+            Some("acme/nda-board")
+        );
+        assert!(ax.app.assistant.conversation.locked_sovereign);
+        assert_eq!(mode_locked, ModelMode::EuSovereign);
+
+        // 4. Verify the outbound OpenAI-compatible wire request actually sends
+        //    `X-Sparksmith-Project: acme/nda-board` and `X-Sparksmith-Mode: eu-sovereign`!
+        let headers = sparksmith_assist::model::ModelRequest {
+            system: "sys",
+            tools: &[],
+            messages: &[],
+            max_output_tokens: 64,
+            timeout: None,
+            reasoning: None,
+            phase: Some("routing"),
+            ai_mode: Some(mode_locked.as_header()),
+            hub_project: proj_locked.as_deref(),
+        };
+        assert_eq!(headers.ai_mode, Some("eu-sovereign"));
+        assert_eq!(headers.hub_project, Some("acme/nda-board"));
+
+        // 5. Switching back to a local/unsynced project clears `hub_project` & `locked_sovereign`
+        //    and restores the user's requested `eu-hybrid` mode.
+        ax.app.project_sync.record = None;
+        let (mode_unsynced, proj_unsynced) = ax.app.effective_ai_request_policy();
+        assert_eq!(proj_unsynced, None);
+        assert_eq!(ax.app.assistant.conversation.hub_project, None);
+        assert!(!ax.app.assistant.conversation.locked_sovereign);
+        assert_eq!(mode_unsynced, ModelMode::EuHybrid);
         Ok(())
     }
 }

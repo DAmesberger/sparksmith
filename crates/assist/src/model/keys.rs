@@ -77,7 +77,7 @@ impl KeySource {
                 })
             }
             Self::SparksmithAccount { registry_url } => {
-                endpoint.check_key_allowed()?;
+                endpoint.check_sparksmith_account_allowed(registry_url)?;
                 account_token_get(registry_url)?.map(Some).ok_or_else(|| {
                     Error::Config(
                         "Sign in to your Sparksmith account in Settings › Libraries to use built-in AI."
@@ -815,6 +815,27 @@ mod tests {
         assert_eq!(cached.get("svc", "acct")?.as_deref(), Some("legacy-token"));
         assert_eq!(backing.legacy_gets.load(Ordering::SeqCst), 1);
 
+        Ok(())
+    }
+
+    #[test]
+    fn sparksmith_account_key_source_refuses_untrusted_base_url() -> Result<()> {
+        let source = KeySource::SparksmithAccount {
+            registry_url: "https://hub.sparksmith.io".into(),
+        };
+        let evil = Endpoint::parse("https://evil.example.com/v1")?;
+        let err = source
+            .resolve(&evil)
+            .err()
+            .ok_or_else(|| Error::Config("expected untrusted endpoint refusal".into()))?;
+        let msg = err.to_string();
+        assert!(
+            msg.contains("refusing to send the Sparksmith account token"),
+            "unexpected error: {msg}"
+        );
+
+        let lookalike = Endpoint::parse("https://ai.sparksmith.io.attacker.test/v1")?;
+        assert!(source.resolve(&lookalike).is_err());
         Ok(())
     }
 }

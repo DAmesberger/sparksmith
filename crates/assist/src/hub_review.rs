@@ -18,7 +18,8 @@ use sparksmith_hub_contract::status::{ErrorBody, codes};
 use std::time::Duration;
 
 pub use sparksmith_hub_contract::ai::{
-    AccountAiPreferences, AiPrivacyMode, ProjectAiPreferences, UpdateProjectAiPreferences,
+    AccountAiPreferences, AiPrivacyMode, ProjectAiPreferences, UpdateAccountAiPreferences,
+    UpdateProjectAiPreferences,
 };
 pub use sparksmith_hub_contract::documents::GeneratorBundleReply;
 pub use sparksmith_hub_contract::feedback::{
@@ -682,12 +683,8 @@ impl HubReviewClient {
         ai_mode: AiPrivacyMode,
     ) -> Result<AccountAiPreferences, HubError> {
         let route = Route::UpdateAccountAiPreferences;
-        let body = serde_json::to_vec(&AccountAiPreferences {
-            ai_mode,
-            plan_locked_sovereign: false,
-            allowed_modes: vec![ai_mode.as_str().to_owned()],
-        })
-        .map_err(|e| HubError::Config(format!("cannot encode AI preferences: {e}")))?;
+        let body = serde_json::to_vec(&UpdateAccountAiPreferences { ai_mode })
+            .map_err(|e| HubError::Config(format!("cannot encode AI preferences: {e}")))?;
         self.transport.json(&route, Some(&body))
     }
 
@@ -1275,6 +1272,10 @@ mod tests {
             (recorded[1].method.as_str(), recorded[1].target.as_str()),
             ("PUT", "/v1/account/ai/preferences")
         );
+        assert_eq!(recorded[1].body, br#"{"ai_mode":"eu-sovereign"}"#);
+        let decoded_account_put: UpdateAccountAiPreferences =
+            serde_json::from_slice(&recorded[1].body)?;
+        assert_eq!(decoded_account_put.ai_mode, AiPrivacyMode::EuSovereign);
         assert_eq!(
             (recorded[2].method.as_str(), recorded[2].target.as_str()),
             ("GET", "/v1/projects/acme/flight-ctrl/ai/preferences")

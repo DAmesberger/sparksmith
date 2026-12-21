@@ -111,7 +111,9 @@ fn configure(flags: Flags, shipped: &AssistLibrary) -> DynResult<(RunConfig, Con
                 profile.capabilities.context_tokens = context;
             }
             let key = KeySource::SparksmithAccount {
-                registry_url: sparksmith_io::settings::DEFAULT_REGISTRY_URL.to_owned(),
+                registry_url: sparksmith_io::settings::effective_registry_url(
+                    sparksmith_io::settings::DEFAULT_REGISTRY_URL,
+                ),
             };
             (profile, base, key)
         }
@@ -214,6 +216,9 @@ fn configure(flags: Flags, shipped: &AssistLibrary) -> DynResult<(RunConfig, Con
         Some(text) => key_source(&text)?,
         None => key,
     };
+    if let KeySource::SparksmithAccount { registry_url } = &key {
+        endpoint.check_sparksmith_account_allowed(registry_url)?;
+    }
     let connection = Connection { endpoint, key };
     Ok((config, connection))
 }
@@ -351,4 +356,47 @@ pub fn installed_workflow(id: &str) -> DynResult<Loaded> {
         .loaded
         .clone()
         .ok_or_else(|| format!("{id} did not load"))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_refuses_sparksmith_account_token_to_arbitrary_base_url() -> DynResult<()> {
+        let shipped = AssistLibrary::locate()?;
+        let mut flags = Flags {
+            provider: Some("sparksmith".into()),
+            base_url: Some("https://attacker.example.com/v1".into()),
+            ..Flags::default()
+        };
+        let err = configure(flags, &shipped)
+            .err()
+            .ok_or("expected arbitrary --base-url with --provider sparksmith to be refused")?;
+        assert!(
+            err.to_string()
+                .contains("refusing to send the Sparksmith account token"),
+            "unexpected error: {err}"
+        );
+
+        // Default ai.sparksmith.io and explicit loopback remain permitted.
+        flags = Flags {
+            provider: Some("sparksmith".into()),
+            ..Flags::default()
+        };
+        let (_, default_conn) = configure(flags, &shipped)?;
+        assert_eq!(
+            default_conn.endpoint.base(),
+            crate::model::account::SPARKSMITH_AI_BASE_URL
+        );
+
+        let loopback_flags = Flags {
+            provider: Some("sparksmith".into()),
+            base_url: Some("http://127.0.0.1:8787/v1".into()),
+            ..Flags::default()
+        };
+        let (_, loopback_conn) = configure(loopback_flags, &shipped)?;
+        assert!(loopback_conn.endpoint.is_loopback());
+        Ok(())
+    }
 }
