@@ -987,9 +987,10 @@ impl Session {
             return Err(invalid(format!("incompatible mate ports: {msg}")));
         }
 
+        let replace_existing = params.id.is_some();
         let id = params
             .id
-            .unwrap_or_else(|| format!("mate_{}", loaded.spec.mates.len() + 1));
+            .unwrap_or_else(|| loaded.spec.next_mate_id("mate_"));
         let mate = AssemblyMate {
             id: id.clone(),
             port_a,
@@ -999,7 +1000,9 @@ impl Session {
             offset_nm: params.offset_nm,
             suppressed: params.suppressed,
         };
-        loaded.spec.mates.retain(|m| m.id != id);
+        if replace_existing {
+            loaded.spec.mates.retain(|m| m.id != id);
+        }
         loaded.spec.mates.push(mate.clone());
         loaded.spec.validate().map_err(invalid)?;
 
@@ -1045,6 +1048,7 @@ impl Session {
         let rp_a = resolved.resolve_port(&port_a, &refs).map_err(invalid)?;
         let rp_b = resolved.resolve_port(&port_b, &refs).map_err(invalid)?;
 
+        let replace_existing = params.id.is_some();
         let (connection, compat) = match params.kind {
             AssemblyConnectionKind::DirectMate => {
                 let compat = check_placed_port_compatibility(
@@ -1065,7 +1069,7 @@ impl Session {
                 }
                 let id = params
                     .id
-                    .unwrap_or_else(|| format!("b2b_{}", loaded.spec.connections.len() + 1));
+                    .unwrap_or_else(|| loaded.spec.next_connection_id("b2b_"));
                 (
                     AssemblyConnection::DirectMate {
                         id,
@@ -1108,7 +1112,7 @@ impl Session {
                 }
                 let id = params
                     .id
-                    .unwrap_or_else(|| format!("ffc_{}", loaded.spec.connections.len() + 1));
+                    .unwrap_or_else(|| loaded.spec.next_connection_id("ffc_"));
                 (
                     AssemblyConnection::FlexInterconnect {
                         id,
@@ -1144,7 +1148,7 @@ impl Session {
                 }
                 let id = params
                     .id
-                    .unwrap_or_else(|| format!("harness_{}", loaded.spec.connections.len() + 1));
+                    .unwrap_or_else(|| loaded.spec.next_connection_id("harness_"));
                 let name = params.name.unwrap_or_else(|| id.clone());
                 let mut wires = params.wires;
                 if wires.is_empty() {
@@ -1182,7 +1186,9 @@ impl Session {
         };
 
         let conn_id = connection.id().to_owned();
-        loaded.spec.connections.retain(|c| c.id() != conn_id);
+        if replace_existing {
+            loaded.spec.connections.retain(|c| c.id() != conn_id);
+        }
         loaded.spec.connections.push(connection.clone());
         loaded.spec.validate().map_err(invalid)?;
 
@@ -1226,9 +1232,10 @@ impl Session {
     pub(super) fn assembly_bridge_net(&mut self, params: AssemblyBridgeNetParams) -> Result<Value> {
         let mut loaded =
             self.load_assembly_target(params.path.as_ref(), params.assembly.as_deref())?;
+        let replace_existing = params.id.is_some();
         let id = params
             .id
-            .unwrap_or_else(|| format!("bridge_{}", loaded.spec.net_bridges.len() + 1));
+            .unwrap_or_else(|| loaded.spec.next_bridge_id("bridge_"));
         let bridge = NetBridge {
             id: id.clone(),
             connection_id: params.connection_id,
@@ -1239,7 +1246,9 @@ impl Session {
             purpose: params.purpose,
             note: params.note,
         };
-        loaded.spec.net_bridges.retain(|b| b.id != id);
+        if replace_existing {
+            loaded.spec.net_bridges.retain(|b| b.id != id);
+        }
         loaded.spec.net_bridges.push(bridge.clone());
         loaded.spec.validate().map_err(invalid)?;
 

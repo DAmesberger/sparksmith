@@ -571,7 +571,18 @@ fn run_mate(args: &[String]) -> Result<()> {
     } else if do_add {
         let port_a = parse_port_ref(port_a_raw.as_deref().ok_or("--port-a is required")?)?;
         let port_b = parse_port_ref(port_b_raw.as_deref().ok_or("--port-b is required")?)?;
-        let id = mate_id.unwrap_or_else(|| format!("mate_{}", spec.mates.len() + 1));
+        let id = match mate_id {
+            Some(explicit) => {
+                if spec.mate(&explicit).is_some() {
+                    return Err(format!(
+                        "mate '{explicit}' already exists; remove it first or choose a different --id"
+                    )
+                    .into());
+                }
+                explicit
+            }
+            None => spec.next_mate_id("mate_"),
+        };
         let kind = match kind_raw.as_deref().unwrap_or("rigid") {
             "rigid" => MateKind::Rigid,
             "coaxial" => MateKind::Coaxial,
@@ -610,7 +621,6 @@ fn run_mate(args: &[String]) -> Result<()> {
         }
         compatibility = Some(compat);
 
-        spec.mates.retain(|m| m.id != id);
         spec.mates.push(AssemblyMate {
             id,
             port_a,
@@ -620,6 +630,7 @@ fn run_mate(args: &[String]) -> Result<()> {
             offset_nm,
             suppressed: false,
         });
+        spec.validate()?;
         save_assembly_spec(asm_path, &spec)?;
     }
 
@@ -854,8 +865,18 @@ fn run_connect(args: &[String]) -> Result<()> {
                     .into());
                 }
             };
-            let id = conn_id.unwrap_or_else(|| format!("b2b_{}", spec.connections.len() + 1));
-            spec.connections.retain(|c| c.id() != id);
+            let id = match conn_id {
+                Some(explicit) => {
+                    if spec.connection(&explicit).is_some() {
+                        return Err(format!(
+                            "connection '{explicit}' already exists; remove it first or choose a different --id"
+                        )
+                        .into());
+                    }
+                    explicit
+                }
+                None => spec.next_connection_id("b2b_"),
+            };
             spec.connections.push(AssemblyConnection::DirectMate {
                 id,
                 port_a,
@@ -863,6 +884,7 @@ fn run_connect(args: &[String]) -> Result<()> {
                 pin_map,
                 isolated,
             });
+            spec.validate()?;
             save_assembly_spec(asm_path, &spec)?;
         }
         ConnectMode::Ffc => {
@@ -889,8 +911,18 @@ fn run_connect(args: &[String]) -> Result<()> {
                     .join("; ");
                 return Err(format!("incompatible FFC ports: {msg}").into());
             }
-            let id = conn_id.unwrap_or_else(|| format!("ffc_{}", spec.connections.len() + 1));
-            spec.connections.retain(|c| c.id() != id);
+            let id = match conn_id {
+                Some(explicit) => {
+                    if spec.connection(&explicit).is_some() {
+                        return Err(format!(
+                            "connection '{explicit}' already exists; remove it first or choose a different --id"
+                        )
+                        .into());
+                    }
+                    explicit
+                }
+                None => spec.next_connection_id("ffc_"),
+            };
             spec.connections.push(AssemblyConnection::FlexInterconnect {
                 id,
                 port_a,
@@ -905,10 +937,22 @@ fn run_connect(args: &[String]) -> Result<()> {
                 expect_pin1_to_pin1: true,
                 isolated,
             });
+            spec.validate()?;
             save_assembly_spec(asm_path, &spec)?;
         }
         ConnectMode::Harness => {
-            let id = conn_id.unwrap_or_else(|| format!("harness_{}", spec.connections.len() + 1));
+            let id = match conn_id {
+                Some(explicit) => {
+                    if spec.connection(&explicit).is_some() {
+                        return Err(format!(
+                            "connection '{explicit}' already exists; remove it first or choose a different --id"
+                        )
+                        .into());
+                    }
+                    explicit
+                }
+                None => spec.next_connection_id("harness_"),
+            };
             let name = harness_name.unwrap_or_else(|| id.clone());
             let mut wires: Vec<HarnessWire> = Vec::new();
             for raw in &wire_args {
@@ -959,7 +1003,6 @@ fn run_connect(args: &[String]) -> Result<()> {
                     });
                 }
             }
-            spec.connections.retain(|c| c.id() != id);
             spec.connections.push(AssemblyConnection::CableHarness {
                 id,
                 name,
@@ -969,6 +1012,7 @@ fn run_connect(args: &[String]) -> Result<()> {
                 sleeve,
                 isolated,
             });
+            spec.validate()?;
             save_assembly_spec(asm_path, &spec)?;
         }
     }
@@ -1078,8 +1122,18 @@ fn run_bridge_net(args: &[String]) -> Result<()> {
         let na = net_a.ok_or("--net-a is required")?;
         let bb = board_b.ok_or("--board-b is required")?;
         let nb = net_b.ok_or("--net-b is required")?;
-        let id = bridge_id.unwrap_or_else(|| format!("bridge_{}", spec.net_bridges.len() + 1));
-        spec.net_bridges.retain(|b| b.id != id);
+        let id = match bridge_id {
+            Some(explicit) => {
+                if spec.net_bridge(&explicit).is_some() {
+                    return Err(format!(
+                        "net_bridge '{explicit}' already exists; remove it first or choose a different --id"
+                    )
+                    .into());
+                }
+                explicit
+            }
+            None => spec.next_bridge_id("bridge_"),
+        };
         spec.net_bridges.push(NetBridge {
             id,
             connection_id,
@@ -1090,6 +1144,7 @@ fn run_bridge_net(args: &[String]) -> Result<()> {
             purpose,
             note,
         });
+        spec.validate()?;
         save_assembly_spec(asm_path, &spec)?;
     }
 
@@ -1954,6 +2009,333 @@ mod tests {
         let (final_spec, _) = load_assembly_and_projects(&asm_path)?;
         assert!(final_spec.net_bridges.is_empty());
         assert!(final_spec.mates.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_assembly_delete_and_add_never_overwrites_existing_and_refuses_duplicate_explicit_ids()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p1 = dir.path().join("main.sparksmith");
+        let p2 = dir.path().join("ui.sparksmith");
+        let asm_path = dir.path().join("ids.sparksmith-asm.json");
+
+        let attach_header =
+            |proj: &mut Project, gender: PortGender, net_name: &str| -> Result<String> {
+                if let Some(net) = proj.nets.first_mut() {
+                    net.name = net_name.to_owned();
+                }
+                let inst = proj.instances.first().ok_or("demo instance")?.clone();
+                let resolved = sparksmith_core::instances::resolve(&proj.library, &inst)?;
+                let phys = resolved.physical.ok_or("physical package")?;
+                let pkg_id = phys.package.id;
+                if let Some(pkg) = proj.library.packages.iter_mut().find(|p| p.id == pkg_id) {
+                    let t1 = pkg
+                        .definition
+                        .terminals
+                        .first()
+                        .ok_or("package terminal")?
+                        .id;
+                    pkg.definition.ports.push(MatingPort {
+                        name: "hdr".into(),
+                        frame: PortFrame {
+                            origin_nm: [Nm::ZERO, Nm::ZERO, Nm::new(3_000_000)?],
+                            mating_axis: [0.0, 0.0, 1.0],
+                            index_axis: [1.0, 0.0, 0.0],
+                        },
+                        interface: PortInterface::PinHeader {
+                            pitch_nm: Nm::new(2_540_000)?,
+                            row_pitch_nm: None,
+                            rows: 1,
+                            columns: 1,
+                            gender,
+                            shrouded: false,
+                            post_length_nm: Some(Nm::new(3_000_000)?),
+                        },
+                        keying: Keying::Symmetric180,
+                        engagement_nm: Nm::new(2_000_000)?,
+                        keepout: None,
+                        contacts: vec![PortContact {
+                            index: 1,
+                            terminal: t1,
+                            position_nm: [Nm::ZERO, Nm::ZERO, Nm::new(3_000_000)?],
+                            contact_side: None,
+                        }],
+                        external: false,
+                        origin: PortOrigin::Authored,
+                    });
+                }
+                Ok(inst.designator)
+            };
+
+        let mut e1 = Engine::demo()?.project().clone();
+        e1.board_size = PointNm::from_mm_f64_rounded([40.0, 30.0])?;
+        let mut e2 = Engine::demo()?.project().clone();
+        e2.board_size = PointNm::from_mm_f64_rounded([40.0, 30.0])?;
+        let c1 = attach_header(&mut e1, PortGender::Male, "SPI_MOSI")?;
+        let c2 = attach_header(&mut e2, PortGender::Female, "LCD_DIN")?;
+
+        sparksmith_io::persistence::write_project(
+            &p1,
+            &EditorFile {
+                version: FILE_VERSION,
+                project: e1,
+                drafts: Default::default(),
+            },
+        )?;
+        sparksmith_io::persistence::write_project(
+            &p2,
+            &EditorFile {
+                version: FILE_VERSION,
+                project: e2,
+                drafts: Default::default(),
+            },
+        )?;
+
+        let spec = AssemblySpec::new(
+            "id-safety",
+            vec![
+                BoardEntry {
+                    id: "main".into(),
+                    title: None,
+                    prefix: None,
+                    board_id: None,
+                    project_path: Some("main.sparksmith".into()),
+                    grounded: true,
+                    initial_pose: TransformSpec::IDENTITY,
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+                BoardEntry {
+                    id: "ui".into(),
+                    title: None,
+                    prefix: None,
+                    board_id: None,
+                    project_path: Some("ui.sparksmith".into()),
+                    grounded: false,
+                    initial_pose: TransformSpec::new(
+                        [Nm::ZERO, Nm::ZERO, Nm::new(15_000_000)?],
+                        [Angle::ZERO; 3],
+                    ),
+                    thickness_override_nm: None,
+                    substrate: BoardSubstrate::Rigid,
+                    bend_angle_overrides_mdeg: BTreeMap::new(),
+                },
+            ],
+        );
+        std::fs::write(&asm_path, serde_json::to_string_pretty(&spec)?)?;
+
+        let port_a = format!("main:{c1}:hdr");
+        let port_b = format!("ui:{c2}:hdr");
+        let asm_str = asm_path.display().to_string();
+
+        // 1. Add mate_1 and mate_2 without --id, remove mate_1, add another without --id:
+        //    must allocate a free ID (mate_1) and NEVER overwrite mate_2.
+        run(&[
+            "mate".into(),
+            asm_str.clone(),
+            "--add".into(),
+            "--port-a".into(),
+            port_a.clone(),
+            "--port-b".into(),
+            port_b.clone(),
+            "--offset-mm".into(),
+            "10.0".into(),
+        ])?;
+        run(&[
+            "mate".into(),
+            asm_str.clone(),
+            "--add".into(),
+            "--port-a".into(),
+            port_a.clone(),
+            "--port-b".into(),
+            port_b.clone(),
+            "--offset-mm".into(),
+            "12.0".into(),
+        ])?;
+        run(&[
+            "mate".into(),
+            asm_str.clone(),
+            "--remove".into(),
+            "mate_1".into(),
+        ])?;
+        run(&[
+            "mate".into(),
+            asm_str.clone(),
+            "--add".into(),
+            "--port-a".into(),
+            port_a.clone(),
+            "--port-b".into(),
+            port_b.clone(),
+            "--offset-mm".into(),
+            "14.0".into(),
+        ])?;
+        let (after_mates, _) = load_assembly_and_projects(&asm_path)?;
+        assert_eq!(after_mates.mates.len(), 2, "mate_2 must not be overwritten");
+        let m2 = after_mates
+            .mate("mate_2")
+            .ok_or("mate_2 was overwritten!")?;
+        assert_eq!(m2.offset_nm, Nm::from_mm_f64_rounded(12.0)?);
+
+        // Duplicate explicit --id must be refused on mate --add.
+        let dup_mate = run(&[
+            "mate".into(),
+            asm_str.clone(),
+            "--add".into(),
+            "--id".into(),
+            "mate_2".into(),
+            "--port-a".into(),
+            port_a.clone(),
+            "--port-b".into(),
+            port_b.clone(),
+        ]);
+        assert!(dup_mate.is_err(), "duplicate explicit mate --id must fail");
+
+        // 2. Same delete+add & duplicate check for connections.
+        run(&[
+            "connect".into(),
+            asm_str.clone(),
+            "--direct".into(),
+            "--port-a".into(),
+            port_a.clone(),
+            "--port-b".into(),
+            port_b.clone(),
+            "--pin-map".into(),
+            "one_to_one".into(),
+        ])?;
+        run(&[
+            "connect".into(),
+            asm_str.clone(),
+            "--direct".into(),
+            "--port-a".into(),
+            port_a.clone(),
+            "--port-b".into(),
+            port_b.clone(),
+            "--pin-map".into(),
+            "reversed".into(),
+        ])?;
+        run(&[
+            "connect".into(),
+            asm_str.clone(),
+            "--remove".into(),
+            "b2b_1".into(),
+        ])?;
+        run(&[
+            "connect".into(),
+            asm_str.clone(),
+            "--direct".into(),
+            "--port-a".into(),
+            port_a.clone(),
+            "--port-b".into(),
+            port_b.clone(),
+            "--pin-map".into(),
+            "one_to_one".into(),
+        ])?;
+        let (after_conns, _) = load_assembly_and_projects(&asm_path)?;
+        assert_eq!(
+            after_conns.connections.len(),
+            2,
+            "b2b_2 must not be overwritten"
+        );
+        assert!(after_conns.connection("b2b_2").is_some());
+
+        let dup_conn = run(&[
+            "connect".into(),
+            asm_str.clone(),
+            "--direct".into(),
+            "--id".into(),
+            "b2b_2".into(),
+            "--port-a".into(),
+            port_a,
+            "--port-b".into(),
+            port_b,
+        ]);
+        assert!(
+            dup_conn.is_err(),
+            "duplicate explicit connection --id must fail"
+        );
+
+        // 3. Same delete+add & duplicate check for net bridges.
+        run(&[
+            "bridge-net".into(),
+            asm_str.clone(),
+            "--add".into(),
+            "--board-a".into(),
+            "main".into(),
+            "--net-a".into(),
+            "SPI_MOSI".into(),
+            "--board-b".into(),
+            "ui".into(),
+            "--net-b".into(),
+            "LCD_DIN".into(),
+        ])?;
+        run(&[
+            "bridge-net".into(),
+            asm_str.clone(),
+            "--add".into(),
+            "--board-a".into(),
+            "main".into(),
+            "--net-a".into(),
+            "SPI_MOSI".into(),
+            "--board-b".into(),
+            "ui".into(),
+            "--net-b".into(),
+            "LCD_DIN".into(),
+            "--note".into(),
+            "keep bridge_2".into(),
+        ])?;
+        run(&[
+            "bridge-net".into(),
+            asm_str.clone(),
+            "--remove".into(),
+            "bridge_1".into(),
+        ])?;
+        run(&[
+            "bridge-net".into(),
+            asm_str.clone(),
+            "--add".into(),
+            "--board-a".into(),
+            "main".into(),
+            "--net-a".into(),
+            "SPI_MOSI".into(),
+            "--board-b".into(),
+            "ui".into(),
+            "--net-b".into(),
+            "LCD_DIN".into(),
+        ])?;
+        let (after_bridges, _) = load_assembly_and_projects(&asm_path)?;
+        assert_eq!(
+            after_bridges.net_bridges.len(),
+            2,
+            "bridge_2 must not be overwritten"
+        );
+        let b2 = after_bridges
+            .net_bridges
+            .iter()
+            .find(|b| b.id == "bridge_2")
+            .ok_or("bridge_2 was overwritten!")?;
+        assert_eq!(b2.note.as_deref(), Some("keep bridge_2"));
+
+        let dup_bridge = run(&[
+            "bridge-net".into(),
+            asm_str,
+            "--add".into(),
+            "--id".into(),
+            "bridge_2".into(),
+            "--board-a".into(),
+            "main".into(),
+            "--net-a".into(),
+            "SPI_MOSI".into(),
+            "--board-b".into(),
+            "ui".into(),
+            "--net-b".into(),
+            "LCD_DIN".into(),
+        ]);
+        assert!(
+            dup_bridge.is_err(),
+            "duplicate explicit bridge-net --id must fail"
+        );
         Ok(())
     }
 }

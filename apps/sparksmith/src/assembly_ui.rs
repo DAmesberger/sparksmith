@@ -412,9 +412,9 @@ impl InterconnectEditorDraft {
         };
         let next_idx = loaded.spec.connections.len() + 1;
         let id = match kind {
-            InterconnectKindChoice::WireHarness => format!("harness-{next_idx}"),
-            InterconnectKindChoice::FfcRibbon => format!("ffc-{next_idx}"),
-            InterconnectKindChoice::BoardToBoard => format!("b2b-{next_idx}"),
+            InterconnectKindChoice::WireHarness => loaded.spec.next_connection_id("harness-"),
+            InterconnectKindChoice::FfcRibbon => loaded.spec.next_connection_id("ffc-"),
+            InterconnectKindChoice::BoardToBoard => loaded.spec.next_connection_id("b2b-"),
         };
         let default_wire = WireRowDraft {
             wire_id: "W1".into(),
@@ -1948,14 +1948,7 @@ impl AssemblyInspectorState {
         };
         let prev_spec = loaded.spec.clone();
         let mut candidate = loaded.spec.clone();
-        let mut idx = candidate.mates.len() + 1;
-        let mate_id = loop {
-            let id = format!("mate_{idx}");
-            if !candidate.mates.iter().any(|m| m.id == id) {
-                break id;
-            }
-            idx += 1;
-        };
+        let mate_id = candidate.next_mate_id("mate_");
         candidate.mates.push(AssemblyMate {
             id: mate_id.clone(),
             port_a,
@@ -2030,26 +2023,10 @@ impl AssemblyInspectorState {
             (ra.local.interface.clone(), ra.local.contacts.len().max(1))
         };
 
-        let existing_ids: Vec<String> = self
-            .loaded
-            .as_ref()
-            .map(|l| {
-                l.spec
-                    .connections
-                    .iter()
-                    .map(|c| c.id().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
         let next_id = |prefix: &str| {
-            let mut n = existing_ids.len() + 1;
-            loop {
-                let candidate = format!("{prefix}{n}");
-                if !existing_ids.iter().any(|x| x == &candidate) {
-                    return candidate;
-                }
-                n += 1;
-            }
+            self.loaded
+                .as_ref()
+                .map_or_else(|| format!("{prefix}1"), |l| l.spec.next_connection_id(prefix))
         };
 
         let conn = match iface_a {
@@ -3444,7 +3421,7 @@ fn render_boards_tab(ctx: &egui::Context, ui: &mut egui::Ui, state: &mut Assembl
             .collect();
         let parent_conns = board_connector_designators(loaded.projects.get(&draft.parent_board));
         let child_conns = board_connector_designators(loaded.projects.get(&board_id));
-        let next_mate_id = format!("mate-{}", loaded.spec.mates.len() + 1);
+        let next_mate_id = loaded.spec.next_mate_id("mate-");
 
         kit::section(
             ui,
@@ -5837,9 +5814,12 @@ impl AssemblyInspectorState {
         let cand = self.find_nearest_connector_pair(&board_id).ok_or_else(|| {
             format!("No mating connector pair found for board '{board_id}' against sibling boards.")
         })?;
-        let next_idx = self.loaded.as_ref().map_or(1, |l| l.spec.mates.len() + 1);
+        let mate_id = self.loaded.as_ref().map_or_else(
+            || "snap-mate-1".to_owned(),
+            |l| l.spec.next_mate_id("snap-mate-"),
+        );
         let mate = AssemblyMate {
-            id: format!("snap-mate-{next_idx}"),
+            id: mate_id,
             port_a: PortRef::component(
                 cand.parent_board.clone(),
                 cand.parent_connector.clone(),
@@ -6783,17 +6763,10 @@ fn next_unique_bridge_id(spec: &AssemblySpec, net_a: &str, net_b: &str) -> Strin
         }
     };
     let base = format!("bridge_{}_{}", sanitize(net_a), sanitize(net_b));
-    if !spec.net_bridges.iter().any(|b| b.id == base) {
+    if spec.net_bridge(&base).is_none() {
         return base;
     }
-    let mut k = 2usize;
-    loop {
-        let candidate = format!("{base}_{k}");
-        if !spec.net_bridges.iter().any(|b| b.id == candidate) {
-            return candidate;
-        }
-        k += 1;
-    }
+    spec.next_bridge_id(&format!("{base}_"))
 }
 
 /// Evaluate whether two placed ports are compatible under their natural mating or
@@ -7331,14 +7304,7 @@ impl AssemblyInspectorState {
             }
         }
 
-        let mut idx = candidate.mates.len() + 1;
-        let mate_id = loop {
-            let id = format!("mate_dim_{idx}");
-            if !candidate.mates.iter().any(|m| m.id == id) {
-                break id;
-            }
-            idx += 1;
-        };
+        let mate_id = candidate.next_mate_id("mate_dim_");
 
         // Ensure face normals oppose each other for PlanarFlush / Rigid face-to-face
         // mating (`z_a · z_b = -1` in SolidCraft `Snap::Frame` with `flip = false`).

@@ -106,6 +106,7 @@ pub(super) enum AuthorForm {
         net: Id,
         layer: CopperLayer,
         as_plane: bool,
+        voltage_text: String,
     },
 }
 
@@ -1920,6 +1921,7 @@ impl PcbEditor {
                             net: default_net,
                             layer: default_layer,
                             as_plane: true,
+                            voltage_text: String::new(),
                         })
                     };
                 }
@@ -2615,6 +2617,7 @@ impl PcbEditor {
                 net,
                 layer,
                 as_plane,
+                voltage_text,
             } => {
                 let rail_options = sorted_power_rail_nets(project);
                 if !rail_options.is_empty() {
@@ -2631,9 +2634,32 @@ impl PcbEditor {
                     (false, "Wide track (1.0 mm)".to_owned()),
                 ];
                 kit::choice_row(ui, "Carrier", as_plane, &carrier_options);
+                kit::text_row(ui, "Voltage (V)", voltage_text);
+                let parsed_voltage = parse_explicit_voltage_mv(voltage_text);
+                match &parsed_voltage {
+                    Ok(None) => {
+                        kit::note_line(ui, "Leave blank to use the net profile voltage");
+                    }
+                    Ok(Some(_)) => {}
+                    Err(msg) => {
+                        kit::note_line(ui, msg);
+                    }
+                }
                 ui.horizontal(|ui| {
-                    if ui_kit::button(ui, "Add power rail", Button::Primary).clicked() {
-                        match build_power_rail_set(project, *net, *layer, *as_plane) {
+                    let valid = parsed_voltage.is_ok();
+                    if ui_kit::button(
+                        ui,
+                        "Add power rail",
+                        if valid {
+                            Button::Primary
+                        } else {
+                            Button::Enabled(false)
+                        },
+                    )
+                    .clicked()
+                        && let Ok(voltage_mv) = parsed_voltage
+                    {
+                        match build_power_rail_set(project, *net, *layer, *as_plane, voltage_mv) {
                             Ok(cmd) => {
                                 select_power_net = Some(*net);
                                 created = Some(Operation::Plan(cmd));
@@ -2835,23 +2861,36 @@ fn sorted_power_rail_nets(project: &Project) -> Vec<(Id, String)> {
     nets.into_iter().map(|(_, id, name)| (id, name)).collect()
 }
 
-fn infer_rail_voltage_mv(name: &str) -> Option<i64> {
-    let u = name.to_ascii_uppercase();
-    if u.contains("GND") {
-        Some(0)
-    } else if u.contains("3V3") || u.contains("3.3V") {
-        Some(3300)
-    } else if u.contains("5V") || u.contains("VBUS") {
-        Some(5000)
-    } else if u.contains("1V8") || u.contains("1.8V") {
-        Some(1800)
-    } else if u.contains("12V") {
-        Some(12_000)
-    } else if u.contains("24V") {
-        Some(24_000)
-    } else {
-        None
+/// Parse an explicit user-entered rail voltage in Volts (or millivolts with
+/// `mV` suffix). Returns `Ok(None)` when left blank so core's net profiles
+/// supply the authoritative voltage instead of guessing from net names.
+fn parse_explicit_voltage_mv(raw: &str) -> Result<Option<i64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
     }
+    let (num_text, scale_mv) = if let Some(stem) = trimmed
+        .strip_suffix("mV")
+        .or_else(|| trimmed.strip_suffix("mv"))
+        .or_else(|| trimmed.strip_suffix("MV"))
+    {
+        (stem.trim(), 1.0_f64)
+    } else if let Some(stem) = trimmed
+        .strip_suffix('V')
+        .or_else(|| trimmed.strip_suffix('v'))
+    {
+        (stem.trim(), 1000.0_f64)
+    } else {
+        (trimmed, 1000.0_f64)
+    };
+    let val: f64 = num_text
+        .parse()
+        .map_err(|_| "Enter voltage in Volts (e.g. 3.3, 15, -12) or leave blank".to_owned())?;
+    let mv = val * scale_mv;
+    if !mv.is_finite() || mv.abs() > 100_000_000.0 {
+        return Err("Voltage out of supported range".to_owned());
+    }
+    Ok(Some(mv.round() as i64))
 }
 
 fn next_free_area_name(project: &Project, layer: CopperLayer) -> String {
@@ -3006,11 +3045,14 @@ fn build_default_corridor_add(
 }
 
 /// Build a valid `PlanCommand::PowerSet` for `net` on target `layer`.
+/// Never guesses `voltage_mv` from net-name substrings: stores only an explicit
+/// user-entered voltage, or `None` so core's net profiles supply it.
 fn build_power_rail_set(
     project: &Project,
     net: Id,
     layer: CopperLayer,
     as_plane: bool,
+    voltage_mv: Option<i64>,
 ) -> Result<PlanCommand, String> {
     let net_name = project
         .net(net)
@@ -3030,7 +3072,7 @@ fn build_power_rail_set(
         net,
         plan: Some(PowerRailInput {
             source_instance: None,
-            voltage_mv: infer_rail_voltage_mv(&net_name),
+            voltage_mv,
             loads: Vec::new(),
             branches: vec![PowerBranch {
                 name: branch_name,
@@ -3208,5 +3250,65 @@ mod tests {
         assert_eq!(editor.layout_plan_overlay(), LayoutPlanOverlay::Corridors);
         let _ = editor.on_tool("plan-overlay", &engine);
         assert_eq!(editor.layout_plan_overlay(), LayoutPlanOverlay::Off);
+    }
+
+    #[test]
+    fn build_power_rail_set_never_silently_guesses_voltage_from_net_name()
+    -> Result<(), String> {
+        let mut project = Engine::default().project().clone();
+        let net_names = ["+15V", "VBUS_12V", "+3V3", "GND", "-12V"];
+        let mut net_ids = Vec::new();
+        for (i, &name) in net_names.iter().enumerate() {
+            let id = (i as u64) + 100;
+            project.nets.push(sparksmith_core::model::Net {
+                id,
+                name: name.to_owned(),
+                terminals: Vec::new(),
+            });
+            net_ids.push((id, name));
+        }
+
+        for (net_id, name) in net_ids {
+            let cmd = build_power_rail_set(&project, net_id, CopperLayer::Bottom, true, None)?;
+            let PlanCommand::PowerSet {
+                net,
+                plan: Some(plan),
+            } = cmd
+            else {
+                return Err(format!("unexpected command for '{name}': {cmd:?}"));
+            };
+            assert_eq!(net, net_id);
+            assert_eq!(
+                plan.voltage_mv, None,
+                "net '{name}' must not silently save a guessed voltage from its name"
+            );
+        }
+
+        // Explicit user-entered voltage is preserved verbatim without net-name overrides.
+        let explicit = build_power_rail_set(
+            &project,
+            100,
+            CopperLayer::Bottom,
+            true,
+            parse_explicit_voltage_mv("+15V")?,
+        )?;
+        let PlanCommand::PowerSet {
+            plan: Some(plan), ..
+        } = explicit
+        else {
+            return Err(format!("unexpected explicit command: {explicit:?}"));
+        };
+        assert_eq!(plan.voltage_mv, Some(15_000));
+
+        assert_eq!(parse_explicit_voltage_mv("")?, None);
+        assert_eq!(parse_explicit_voltage_mv("   ")?, None);
+        assert_eq!(parse_explicit_voltage_mv("3.3")?, Some(3300));
+        assert_eq!(parse_explicit_voltage_mv("3.3 V")?, Some(3300));
+        assert_eq!(parse_explicit_voltage_mv("-12V")?, Some(-12_000));
+        assert_eq!(parse_explicit_voltage_mv("0")?, Some(0));
+        assert_eq!(parse_explicit_voltage_mv("1800 mV")?, Some(1800));
+        assert!(parse_explicit_voltage_mv("VBUS_12V").is_err());
+        assert!(parse_explicit_voltage_mv("abc").is_err());
+        Ok(())
     }
 }

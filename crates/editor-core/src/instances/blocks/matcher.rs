@@ -77,18 +77,20 @@ pub fn normalize_package(raw: &str) -> String {
 }
 
 fn contains_bounded_token(haystack: &str, needle: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let nlen = needle.len();
-    if nlen == 0 || bytes.len() < nlen {
+    if needle.is_empty() {
         return false;
     }
-    for start in 0..=bytes.len() - nlen {
-        if &haystack[start..start + nlen] == needle {
-            let left_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
-            let right_ok = start + nlen == bytes.len() || !bytes[start + nlen].is_ascii_digit();
-            if left_ok && right_ok {
-                return true;
-            }
+    for (start, _) in haystack.match_indices(needle) {
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_digit());
+        let right_ok = haystack[start + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_digit());
+        if left_ok && right_ok {
+            return true;
         }
     }
     false
@@ -1311,5 +1313,28 @@ pub fn match_blueprint(project: &Project, block: &Block, bp: &BlockBlueprint) ->
         unmatched_required,
         ambiguous_slots,
         confidence,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_package_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(normalize_package("QFN-16 3×3mm"), "QFN-16 3×3mm");
+        assert_eq!(
+            normalize_package("Chip resistor 1.6 × 0.8 mm"),
+            "Chip resistor 1.6 × 0.8 mm"
+        );
+        assert_eq!(normalize_package("10µF"), "10µF");
+        assert_eq!(normalize_package("100Ω"), "100Ω");
+        assert_eq!(normalize_package("SOT-23–6"), "SOT-23–6");
+        assert_eq!(normalize_package("10µF 0603"), "0603");
+        assert_eq!(normalize_package("100Ω 0402"), "0402");
+        assert_eq!(normalize_package("Chip 0402 (1005 Metric)"), "0402");
+        assert_eq!(normalize_package("R_0805_2012Metric"), "0805");
+        assert_eq!(normalize_package("10603 0603"), "0603");
+        assert_eq!(normalize_package("R106030"), "R106030");
     }
 }
