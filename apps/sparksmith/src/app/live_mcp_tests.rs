@@ -811,3 +811,157 @@ fn d2_live_mcp_binds_admission_and_held_approvals_to_active_board() -> Fallible 
     assert_eq!(h.app.engine.undo_len(), 0);
     Ok(())
 }
+
+#[test]
+fn live_mcp_refuses_mutations_for_coop_viewer_and_allows_reads() -> Fallible {
+    use sparksmith_assist::collab_client::CollabSessionHandle;
+    use sparksmith_assist::project_sync::LocalSyncRecord;
+    use sparksmith_core::collab::CollabRole;
+    use sparksmith_hub_contract::ids::{BoardSlug as SyncBoardSlug, ContentHash as SyncHash};
+    use sparksmith_hub_contract::project::ProjectRef as SyncProjectRef;
+    use sparksmith_hub_contract::publish::{
+        EntryName as SyncEntryName, PublisherSlug as SyncPublisherSlug,
+        Visibility as SyncVisibility,
+    };
+
+    let mut h = Harness::new()?;
+    let sha = SyncHash::parse("1111111111111111111111111111111111111111111111111111111111111111")
+        .ok_or("valid sha")?;
+    let pref = SyncProjectRef {
+        publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+        project: SyncEntryName::parse("live-mcp-viewer").ok_or("proj")?,
+    };
+    h.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+        pref.clone(),
+        SyncBoardSlug::main(),
+        sha,
+        SyncVisibility::Private,
+        None,
+        false,
+        1_765_000_000,
+        false,
+    ));
+    let (viewer_handle, _ops_tx, _ev_tx, out_rx) =
+        CollabSessionHandle::for_test("room-mcp-v", "sess-viewer", CollabRole::Viewer, sha, 0);
+    h.app
+        .attach_test_coop_room(viewer_handle, pref, SyncBoardSlug::main(), sha);
+    h.frame(Vec::new());
+    h.frame(Vec::new());
+    assert!(h.app.is_coop_room_active());
+    assert!(!h.app.project_sync.coop.is_editing_live());
+
+    let revision = h.app.engine.revision();
+    let before = h.app.engine.document().clone();
+
+    // Reads still succeed for a Co-op Viewer.
+    let read = h.call(
+        live::CALL,
+        json!({"entry": "project.inspect", "params": {}}),
+    )?;
+    assert_eq!(read["ok"], true, "{read}");
+
+    // Mutating live MCP ops MUST be refused with `collab.read_only` and leave document untouched.
+    let refused = h.call(live::CALL, h.add_via(revision))?;
+    assert_eq!(refused["ok"], false, "viewer edit must be refused: {refused}");
+    assert_eq!(
+        code(&refused),
+        "collab.read_only",
+        "viewer live MCP edit must return collab.read_only: {refused}"
+    );
+    assert_eq!(h.app.engine.document(), &before);
+    assert!(out_rx.try_recv().is_err());
+
+    // Even in AskEveryTime mode, a Viewer's mutating call is refused immediately
+    // with `collab.read_only` instead of holding an approval dialog.
+    h.app.live.mode = sparksmith_automation::Mode::AskEveryTime;
+    let refused_ask = h.call(live::CALL, h.add_via(revision))?;
+    assert_eq!(code(&refused_ask), "collab.read_only", "{refused_ask}");
+    assert_eq!(h.app.live_held(), None);
+    assert_eq!(h.app.engine.document(), &before);
+    assert!(out_rx.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn live_mcp_forwards_editor_mutations_through_coop_reconciler() -> Fallible {
+    use sparksmith_assist::collab_client::{
+        CollabIncomingOp, CollabSessionHandle, CollabWsFrame,
+    };
+    use sparksmith_assist::project_sync::LocalSyncRecord;
+    use sparksmith_core::collab::CollabRole;
+    use sparksmith_hub_contract::ids::{BoardSlug as SyncBoardSlug, ContentHash as SyncHash};
+    use sparksmith_hub_contract::project::ProjectRef as SyncProjectRef;
+    use sparksmith_hub_contract::publish::{
+        EntryName as SyncEntryName, PublisherSlug as SyncPublisherSlug,
+        Visibility as SyncVisibility,
+    };
+
+    let mut h = Harness::new()?;
+    let sha = SyncHash::parse("2222222222222222222222222222222222222222222222222222222222222222")
+        .ok_or("valid sha")?;
+    let pref = SyncProjectRef {
+        publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+        project: SyncEntryName::parse("live-mcp-editor").ok_or("proj")?,
+    };
+    h.app.project_sync.record = Some(LocalSyncRecord::new_for_board(
+        pref.clone(),
+        SyncBoardSlug::main(),
+        sha,
+        SyncVisibility::Private,
+        None,
+        false,
+        1_765_000_000,
+        false,
+    ));
+    let (editor_handle, ops_tx, _ev_tx, out_rx) =
+        CollabSessionHandle::for_test("room-mcp-e", "sess-editor", CollabRole::Editor, sha, 0);
+    h.app
+        .attach_test_coop_room(editor_handle, pref, SyncBoardSlug::main(), sha);
+    h.frame(Vec::new());
+    h.frame(Vec::new());
+    assert!(h.app.project_sync.coop.is_editing_live());
+
+    let before_vias = h.app.engine.project().vias.len();
+    let revision = h.app.engine.revision();
+
+    // Editor's live MCP mutation MUST apply AND forward through CollabReconciler!
+    let reply = h.call(live::CALL, h.add_via(revision))?;
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(h.app.engine.project().vias.len(), before_vias + 1);
+
+    let frame = out_rx
+        .try_recv()
+        .map_err(|_| "live MCP editor mutation was not forwarded to Co-op Room")?;
+    let CollabWsFrame::Op(mut env) = frame else {
+        return Err("expected CollabWsFrame::Op for live MCP edit".into());
+    };
+    assert!(matches!(
+        h.app.project_sync.coop.status,
+        crate::collab_ui::LiveSessionStatus::Connected {
+            pending_ops: 1,
+            server_seq: 0,
+            ..
+        }
+    ));
+
+    // Echoing seq=1 back confirms the provisional live MCP op cleanly.
+    env.seq = 1;
+    ops_tx.send(CollabIncomingOp {
+        seq: 1,
+        actor: env.actor.clone(),
+        client_op_id: env.client_op_id.clone(),
+        operation: env.payload.operation.clone(),
+        assets: Vec::new(),
+        envelope: env,
+    })?;
+    h.frame(Vec::new());
+    assert!(matches!(
+        h.app.project_sync.coop.status,
+        crate::collab_ui::LiveSessionStatus::Connected {
+            pending_ops: 0,
+            server_seq: 1,
+            ..
+        }
+    ));
+    Ok(())
+}

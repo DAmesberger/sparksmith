@@ -134,6 +134,18 @@ impl LiveMcp {
         self.place = place;
     }
 
+    /// Record the current engine's document identifier as observed on the live
+    /// session (e.g. after a Co-op reconciler update advances `Engine::opening()`
+    /// in place on the same board).
+    pub(super) fn session_observe_live(
+        &mut self,
+        engine: &mut sparksmith_core::Engine,
+        host: &sparksmith_automation::HostFile,
+    ) {
+        self.session
+            .lend_readonly(engine, host, |s| live::observe_document(s));
+    }
+
     /// A request held for the person's answer, whose sender gave it up, is
     /// asked about no longer.
     fn drop_cancelled(&mut self) {
@@ -267,6 +279,35 @@ impl App {
         Some(reason.to_owned())
     }
 
+    /// Enforce Co-op Room read-only / paused authorization on live MCP calls
+    /// before holding or running any document-mutating request.
+    fn live_coop_refusal(&self, admitted: &Admitted) -> Option<serde_json::Value> {
+        if !self.is_coop_room_active()
+            || matches!(admitted.coop_action(), live::CoopAction::ReadOnly)
+        {
+            return None;
+        }
+        if self.project_sync.coop.is_read_only_viewer() {
+            let refused = sparksmith_automation::gate::refusal(
+                "collab.read_only",
+                admitted.subject(),
+                "Viewers have read-only access in this Co-op Room. Nothing was changed.",
+                "Ask the room owner for editor access or leave the Co-op Room.",
+            );
+            return Some(sparksmith_automation::gate::failure(&refused));
+        }
+        if !self.project_sync.coop.is_editing_live() {
+            let refused = sparksmith_automation::gate::refusal(
+                "coop.read_only_or_paused",
+                admitted.subject(),
+                "Live MCP edits are refused while the Co-op Room is connecting or paused for resync. Nothing was changed.",
+                "Wait for the Co-op Room to connect or resync from Sparksmith Hub.",
+            );
+            return Some(sparksmith_automation::gate::failure(&refused));
+        }
+        None
+    }
+
     /// Answer the requests that arrived since the last frame, before the
     /// editors draw, so this frame shows what they did. Bounded by a 4 ms
     /// wall-clock budget so UI interaction never freezes.
@@ -292,24 +333,43 @@ impl App {
                 live::admit(s, &policy, &window, &request.method, &request.params)
             });
             match verdict {
-                Verdict::Reply(reply) => {
+                Verdict::Reply(mut reply) => {
+                    if request.method == live::REVISION
+                        && self.project_sync.coop.has_handle()
+                        && let Some(result) = reply
+                            .get_mut("result")
+                            .and_then(serde_json::Value::as_object_mut)
+                    {
+                        result.insert("can_undo".into(), serde_json::json!(self.can_undo()));
+                        result.insert("can_redo".into(), serde_json::json!(self.can_redo()));
+                    }
                     let _ = request.reply.send(reply);
                 }
-                Verdict::Run(admitted) => self.run_live(ctx, request, admitted, busy, false),
+                Verdict::Run(admitted) => {
+                    if let Some(refused) = self.live_coop_refusal(&admitted) {
+                        let _ = request.reply.send(refused);
+                    } else {
+                        self.run_live(ctx, request, admitted, busy, false);
+                    }
+                }
                 Verdict::Ask(admitted, question) => {
-                    let preflight = admitted.native_export().map(|review| {
-                        export_review::Preflight::start(std::sync::Arc::clone(review), ctx)
-                    });
-                    let opening = admitted.opening();
-                    let board_id = admitted.board_id().map(str::to_owned);
-                    self.live.held = Some(Held {
-                        preflight,
-                        request,
-                        admitted,
-                        question,
-                        opening,
-                        board_id,
-                    });
+                    if let Some(refused) = self.live_coop_refusal(&admitted) {
+                        let _ = request.reply.send(refused);
+                    } else {
+                        let preflight = admitted.native_export().map(|review| {
+                            export_review::Preflight::start(std::sync::Arc::clone(review), ctx)
+                        });
+                        let opening = admitted.opening();
+                        let board_id = admitted.board_id().map(str::to_owned);
+                        self.live.held = Some(Held {
+                            preflight,
+                            request,
+                            admitted,
+                            question,
+                            opening,
+                            board_id,
+                        });
+                    }
                 }
             }
             if started.elapsed() >= crate::engine_worker::FRAME_DRAIN_BUDGET {
@@ -333,9 +393,278 @@ impl App {
         busy: Option<String>,
         asked: bool,
     ) {
+        if let Some(refused) = self.live_coop_refusal(&admitted) {
+            let _ = request.reply.send(refused);
+            return;
+        }
+        if self.is_coop_room_active() {
+            match admitted.coop_action() {
+                live::CoopAction::ReadOnly => {}
+                live::CoopAction::UnsupportedMutation => {
+                    let refused = sparksmith_automation::gate::refusal(
+                        "coop.unsupported_live_op",
+                        admitted.subject(),
+                        "This live MCP command cannot be replicated over a live Co-op Room; leave the Co-op Room first. Nothing was changed.",
+                        "Use replicated operations or leave the Co-op Room first.",
+                    );
+                    let _ = request
+                        .reply
+                        .send(sparksmith_automation::gate::failure(&refused));
+                    return;
+                }
+                live::CoopAction::Operations {
+                    expected_revision,
+                    operations,
+                    batch,
+                } => {
+                    if admitted.opening() != self.engine.opening()
+                        || admitted.board_id() != Some(self.project_workspace.active_board_id())
+                    {
+                        let code = if asked {
+                            "live.stale_approval"
+                        } else {
+                            "stale_revision"
+                        };
+                        let refused = sparksmith_automation::gate::refusal(
+                            code,
+                            admitted.subject(),
+                            "Another project or board became active after this request was admitted. Nothing was changed.",
+                            "Read the active board's revision or subscribe again, then send the request for the board open now.",
+                        );
+                        let _ = request
+                            .reply
+                            .send(sparksmith_automation::gate::failure(&refused));
+                        return;
+                    }
+                    if let Some(expected) = expected_revision
+                        && let Err(stale) = self.engine.check_revision(expected)
+                    {
+                        let err = sparksmith_automation::front::from_diagnostic(stale.diagnostic());
+                        let _ = request
+                            .reply
+                            .send(sparksmith_automation::gate::failure(&err));
+                        return;
+                    }
+                    let evaluators = sparksmith_core::Evaluators {
+                        footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
+                        board: crate::pcb_editor::board_shape::host_evaluator(),
+                    };
+                    if operations.len() > 1 {
+                        let mut fork = self.engine.fork();
+                        for op in &operations {
+                            if let Err(err) =
+                                fork.apply_hosted(fork.revision(), op.clone(), evaluators)
+                            {
+                                let diag =
+                                    sparksmith_automation::front::from_diagnostic(err.diagnostic());
+                                let _ = request
+                                    .reply
+                                    .send(sparksmith_automation::gate::failure(&diag));
+                                return;
+                            }
+                        }
+                    }
+                    let propagates_shared = operations.iter().any(|op| {
+                        op.area() == sparksmith_core::Area::Component
+                            || matches!(
+                                op,
+                                sparksmith_core::Operation::Schematic(
+                                    sparksmith_core::schematic::SchematicCommand::RenameProject { .. }
+                                )
+                            )
+                    });
+                    let mut outcomes = Vec::with_capacity(operations.len());
+                    for op in operations {
+                        match self.coop_apply_local_op(op) {
+                            Ok(outcome) => outcomes.push(outcome),
+                            Err(sparksmith_assist::collab_client::CollabError::Core(err)) => {
+                                let diag =
+                                    sparksmith_automation::front::from_diagnostic(err.diagnostic());
+                                let _ = request
+                                    .reply
+                                    .send(sparksmith_automation::gate::failure(&diag));
+                                return;
+                            }
+                            Err(sparksmith_assist::collab_client::CollabError::ReadOnly {
+                                message,
+                            }) => {
+                                let refused = sparksmith_automation::gate::refusal(
+                                    "collab.read_only",
+                                    admitted.subject(),
+                                    &message,
+                                    "Ask the room owner for editor access or leave the Co-op Room.",
+                                );
+                                let _ = request
+                                    .reply
+                                    .send(sparksmith_automation::gate::failure(&refused));
+                                return;
+                            }
+                            Err(err) => {
+                                let refused = sparksmith_automation::gate::refusal(
+                                    "coop.refused",
+                                    admitted.subject(),
+                                    &err.to_string(),
+                                    "Check the Co-op Room status and retry.",
+                                );
+                                let _ = request
+                                    .reply
+                                    .send(sparksmith_automation::gate::failure(&refused));
+                                return;
+                            }
+                        }
+                    }
+                    self.project_workspace.observe_active(&self.engine);
+                    if propagates_shared {
+                        self.project_workspace
+                            .propagate_shared_library(&self.engine);
+                    }
+                    let after = self.engine.revision();
+                    let reply = if batch {
+                        let outcomes_json: Vec<serde_json::Value> = outcomes
+                            .into_iter()
+                            .filter_map(|o| serde_json::to_value(o).ok())
+                            .collect();
+                        serde_json::json!({
+                            "ok": true,
+                            "result": {
+                                "revision": after,
+                                "can_undo": self.can_undo(),
+                                "can_redo": self.can_redo(),
+                                "outcomes": outcomes_json,
+                            }
+                        })
+                    } else {
+                        let outcome_json = outcomes
+                            .into_iter()
+                            .next()
+                            .and_then(|o| serde_json::to_value(o).ok())
+                            .unwrap_or(serde_json::Value::Null);
+                        serde_json::json!({
+                            "ok": true,
+                            "result": {
+                                "revision": after,
+                                "can_undo": self.can_undo(),
+                                "can_redo": self.can_redo(),
+                                "outcome": outcome_json,
+                            }
+                        })
+                    };
+                    let _ = request.reply.send(reply);
+                    self.finish_live_edit_toast(admitted.subject());
+                    return;
+                }
+                live::CoopAction::Undo { expected_revision }
+                | live::CoopAction::Redo { expected_revision } => {
+                    let redo = matches!(admitted.coop_action(), live::CoopAction::Redo { .. });
+                    if admitted.opening() != self.engine.opening()
+                        || admitted.board_id() != Some(self.project_workspace.active_board_id())
+                    {
+                        let code = if asked {
+                            "live.stale_approval"
+                        } else {
+                            "stale_revision"
+                        };
+                        let refused = sparksmith_automation::gate::refusal(
+                            code,
+                            admitted.subject(),
+                            "Another project or board became active after this request was admitted. Nothing was changed.",
+                            "Read the active board's revision or subscribe again, then send the request for the board open now.",
+                        );
+                        let _ = request
+                            .reply
+                            .send(sparksmith_automation::gate::failure(&refused));
+                        return;
+                    }
+                    if let Err(stale) = self.engine.check_revision(expected_revision) {
+                        let err = sparksmith_automation::front::from_diagnostic(stale.diagnostic());
+                        let _ = request
+                            .reply
+                            .send(sparksmith_automation::gate::failure(&err));
+                        return;
+                    }
+                    let title = if redo {
+                        self.project_sync.coop.redo_title()
+                    } else {
+                        self.project_sync.coop.undo_title()
+                    };
+                    let res = if redo {
+                        self.coop_redo_local()
+                    } else {
+                        self.coop_undo_local()
+                    };
+                    match res {
+                        Ok(0) => {
+                            let refused = sparksmith_automation::gate::refusal(
+                                if redo { "nothing_to_redo" } else { "nothing_to_undo" },
+                                admitted.subject(),
+                                if redo {
+                                    "Nothing to redo in this Co-op Room."
+                                } else {
+                                    "Nothing to undo in this Co-op Room."
+                                },
+                                "Make a local Co-op edit first.",
+                            );
+                            let _ = request
+                                .reply
+                                .send(sparksmith_automation::gate::failure(&refused));
+                        }
+                        Ok(steps) => {
+                            self.project_workspace.observe_active(&self.engine);
+                            self.project_workspace
+                                .propagate_shared_library(&self.engine);
+                            let after = self.engine.revision();
+                            let _ = request.reply.send(serde_json::json!({
+                                "ok": true,
+                                "result": {
+                                    "revision": after,
+                                    "can_undo": self.can_undo(),
+                                    "can_redo": self.can_redo(),
+                                    "steps": steps,
+                                    "step": title.map(|t| serde_json::json!({"title": t})),
+                                }
+                            }));
+                            let verb = if redo {
+                                "AI assistant redid"
+                            } else {
+                                "AI assistant undid"
+                            };
+                            if let Some(title) = title {
+                                self.say(Level::Info, format!("{verb}: {title}"));
+                            }
+                        }
+                        Err(sparksmith_assist::collab_client::CollabError::ReadOnly { message }) => {
+                            let refused = sparksmith_automation::gate::refusal(
+                                "collab.read_only",
+                                admitted.subject(),
+                                &message,
+                                "Ask the room owner for editor access or leave the Co-op Room.",
+                            );
+                            let _ = request
+                                .reply
+                                .send(sparksmith_automation::gate::failure(&refused));
+                        }
+                        Err(err) => {
+                            let refused = sparksmith_automation::gate::refusal(
+                                "coop.refused",
+                                admitted.subject(),
+                                &err.to_string(),
+                                "Check the Co-op Room status and retry.",
+                            );
+                            let _ = request
+                                .reply
+                                .send(sparksmith_automation::gate::failure(&refused));
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         let before = self.engine.revision();
         let host = self.host_file();
-        if busy.is_none() && crate::engine_worker::is_heavy_live_call(&admitted, &request.params) {
+        if busy.is_none()
+            && !self.is_coop_room_active()
+            && crate::engine_worker::is_heavy_live_call(&admitted, &request.params)
+        {
             match self.engine_worker.start_live(
                 ctx.clone(),
                 self.engine.opening(),
@@ -374,6 +703,11 @@ impl App {
                 asked,
             });
             return;
+        }
+        if now != before {
+            self.project_workspace.observe_active(&self.engine);
+            self.project_workspace
+                .propagate_shared_library(&self.engine);
         }
         let _ = request.reply.send(reply);
         if now != before

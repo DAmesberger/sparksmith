@@ -210,8 +210,8 @@ impl App {
         match command.action {
             Action::Key => Err("Press the key in its tool".to_owned()),
             Action::App(app) => match app {
-                AppCommand::Undo if !self.engine.can_undo() => Err("Nothing to undo".into()),
-                AppCommand::Redo if !self.engine.can_redo() => Err("Nothing to redo".into()),
+                AppCommand::Undo if !self.can_undo() => Err("Nothing to undo".into()),
+                AppCommand::Redo if !self.can_redo() => Err("Nothing to redo".into()),
                 AppCommand::Cut | AppCommand::Copy | AppCommand::Paste => clipboard_availability(
                     self.workspace,
                     &self.schematic,

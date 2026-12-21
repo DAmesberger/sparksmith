@@ -3873,7 +3873,29 @@ impl App {
         {
             if let Some(built) = live_done.built {
                 let rev_now = self.engine.revision();
-                if rev_now != live_done.base_revision {
+                if self.is_coop_room_active() {
+                    let (code, message) = if self.project_sync.coop.is_read_only_viewer() {
+                        (
+                            "collab.read_only",
+                            "Viewers have read-only access in this Co-op Room. Nothing was changed.",
+                        )
+                    } else {
+                        (
+                            "coop.read_only_or_paused",
+                            "Live MCP background edit cannot commit while a Co-op Room is active. Nothing was changed.",
+                        )
+                    };
+                    let refused = sparksmith_automation::gate::refusal(
+                        code,
+                        live_done.subject,
+                        message,
+                        "Re-send the edit against the active Co-op Room.",
+                    );
+                    let _ = live_done
+                        .request
+                        .reply
+                        .send(sparksmith_automation::gate::failure(&refused));
+                } else if rev_now != live_done.base_revision {
                     let _ = live_done
                         .request
                         .reply
@@ -3887,6 +3909,9 @@ impl App {
                     .adopt_built(live_done.base_revision, built, "AI assistant edit")
                     .is_ok()
                 {
+                    self.project_workspace.observe_active(&self.engine);
+                    self.project_workspace
+                        .propagate_shared_library(&self.engine);
                     self.file_changes(live_done.file_changes, false);
                     let _ = live_done.request.reply.send(live_done.reply);
                     self.finish_live_edit_toast(live_done.subject);
